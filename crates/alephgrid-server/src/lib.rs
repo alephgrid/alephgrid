@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod backup;
+pub mod client;
 pub mod diagnostics;
 pub mod governance;
 pub mod health;
@@ -10,6 +11,7 @@ pub mod http;
 pub mod library;
 pub mod mcp;
 pub mod metrics;
+pub mod openapi;
 pub mod ops;
 pub mod protocol;
 pub mod python;

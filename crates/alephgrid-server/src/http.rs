@@ -288,6 +288,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
     // Reachable without signing in.
     let public = Router::new()
         .route("/api/config", get(config))
+        .route("/api/openapi.json", get(crate::openapi::endpoint))
         .route("/healthz", get(crate::health::healthz))
         .route("/readyz", get(crate::health::readyz))
         // Instance admins or the metrics token; checked by the handler (9.13).

@@ -217,6 +217,26 @@ Rules the server checks: `aud` is the server's address as one string; `exp` at m
 after `iat`; each `jti` once; the algorithm is the one fixed by the key type. Revoking the
 connection revokes the key and its tokens. To change keys, make a new grant and revoke the old.
 
+## Scripts and automation
+
+The same tools from a shell, for scripts and CI. Each prints text, or the structured result
+with `--json`:
+
+```sh
+export ALEPHGRID_URL=https://grid.example.com ALEPHGRID_AGENT_TOKEN=ago_…
+alephgrid list --json
+alephgrid schema WORKBOOK --json
+alephgrid query WORKBOOK "SELECT carrier, count(*) FROM flights GROUP BY 1" --json
+alephgrid result HANDLE --offset 100 --limit 100 --json
+alephgrid tools
+alephgrid call search_catalog '{"query":"revenue"}' --json
+# A headless agent signs in with its key instead of a token:
+alephgrid list --client-id kc_… --key-file agent.pem --json
+```
+
+The HTTP API is described at `/api/openapi.json` (OpenAPI 3.1): every route with who may call
+it and its risk class, plus the MCP tools.
+
 ## Receipts
 
 Every agent read, applied change and decision is appended to a hash-chained, Ed25519-signed

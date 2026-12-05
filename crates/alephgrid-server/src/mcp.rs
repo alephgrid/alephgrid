@@ -623,6 +623,11 @@ fn obj(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
 }
 
+/// The tool definitions, for the OpenAPI document.
+pub fn tool_list() -> Vec<Value> {
+    tools()
+}
+
 fn tools() -> Vec<Value> {
     let wb = json!({ "type": "string", "description": "Workbook id from list_workbooks" });
     let wait = json!({ "type": "integer", "minimum": 0, "maximum": 60, "description": "Seconds to wait before returning a job id (default 20)" });

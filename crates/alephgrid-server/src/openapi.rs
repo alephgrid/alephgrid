@@ -1,0 +1,230 @@
+//! The HTTP API description (backlog E2.5.2), served at `/api/openapi.json`.
+//!
+//! The route table below mirrors the router in `http.rs`; a test checks that every route of
+//! the router is listed. Each entry says
+//! who may call it (`none`, `session` = a signed-in person or service token, `agent` = an
+//! agent connection) and its risk class, the same classes as `ops::Risk` plus `decide`.
+//! The WebSocket operations and MCP tools are listed under `x-websocket` and `x-mcp-tools`.
+
+use serde_json::{json, Map, Value};
+
+/// `(method, path, tag, summary, auth, risk)`.
+pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
+    ("GET", "/api/me", "me", "Me", "session", "read"),
+    ("POST", "/api/me/password", "me", "Change password", "session", "write"),
+    ("GET", "/api/me/sessions", "me", "My sessions", "session", "read"),
+    ("DELETE", "/api/me/sessions", "me", "End other sessions", "session", "write"),
+    ("DELETE", "/api/me/sessions/{id}", "me", "End session", "session", "write"),
+    ("DELETE", "/api/users/{id}/sessions", "users", "End user sessions", "session", "write"),
+    ("POST", "/api/auth/reauth", "auth", "Reauth", "session", "write"),
+    ("GET", "/api/workbooks", "workbooks", "List workbooks", "session", "read"),
+    ("POST", "/api/workbooks", "workbooks", "Create workbook", "session", "write"),
+    ("GET", "/api/workbooks/{id}", "workbooks", "Get workbook", "session", "read"),
+    ("PATCH", "/api/workbooks/{id}", "workbooks", "Update workbook", "session", "write"),
+    ("DELETE", "/api/workbooks/{id}", "workbooks", "Delete workbook", "session", "write"),
+    ("POST", "/api/workbooks/{id}/duplicate", "workbooks", "Duplicate workbook", "session", "write"),
+    ("GET", "/api/workbooks/{id}/export.xlsx", "workbooks", "Export xlsx", "session", "read"),
+    ("GET", "/api/trash", "trash", "List trash", "session", "read"),
+    ("DELETE", "/api/trash", "trash", "Empty trash", "session", "write"),
+    ("DELETE", "/api/trash/{id}", "trash", "Purge workbook", "session", "write"),
+    ("POST", "/api/trash/{id}/restore", "trash", "Restore workbook", "session", "write"),
+    ("GET", "/api/spaces", "spaces", "List spaces", "session", "read"),
+    ("POST", "/api/spaces", "spaces", "Create space", "session", "write"),
+    ("PATCH", "/api/spaces/{id}", "spaces", "Rename space", "session", "write"),
+    ("DELETE", "/api/spaces/{id}", "spaces", "Delete space", "session", "write"),
+    ("GET", "/api/spaces/{id}/members", "spaces", "Space members", "session", "read"),
+    ("PUT", "/api/spaces/{id}/members", "spaces", "Set space member", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/members/{kind}/{principal}", "spaces", "Remove space member", "session", "write"),
+    ("GET", "/api/spaces/{id}/tokens", "spaces", "List tokens", "session", "read"),
+    ("POST", "/api/spaces/{id}/tokens", "spaces", "Create token", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/tokens/{token}", "spaces", "Revoke token", "session", "write"),
+    ("GET", "/api/spaces/{id}/lake", "spaces", "List", "session", "read"),
+    ("POST", "/api/spaces/{id}/lake", "spaces", "Create", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/lake/{conn}", "spaces", "Revoke", "session", "write"),
+    ("POST", "/api/spaces/{id}/lake/{conn}/test", "spaces", "Test", "session", "write"),
+    ("GET", "/api/orgs", "orgs", "List orgs", "session", "read"),
+    ("POST", "/api/orgs", "orgs", "Create org", "session", "write"),
+    ("PATCH", "/api/orgs/{id}", "orgs", "Rename org", "session", "write"),
+    ("GET", "/api/orgs/{id}/members", "orgs", "Org members", "session", "read"),
+    ("PATCH", "/api/orgs/{id}/members/{user}", "orgs", "Set org role", "session", "write"),
+    ("DELETE", "/api/orgs/{id}/members/{user}", "orgs", "Remove org member", "session", "write"),
+    ("GET", "/api/orgs/{id}/invites", "orgs", "List invites", "session", "read"),
+    ("POST", "/api/orgs/{id}/invites", "orgs", "Create invite", "session", "write"),
+    ("DELETE", "/api/orgs/{id}/invites/{invite}", "orgs", "Revoke invite", "session", "write"),
+    ("GET", "/api/orgs/{id}/audit", "orgs", "Org audit", "session", "read"),
+    ("GET", "/api/orgs/{id}/usage", "orgs", "Org usage", "session", "read"),
+    ("PUT", "/api/spaces/{id}/quota", "spaces", "Set space quota", "session", "write"),
+    ("PUT", "/api/spaces/{id}/profiles", "spaces", "Set space profiles", "session", "write"),
+    ("GET", "/api/workbooks/{id}/profiles", "workbooks", "Workbook profiles", "session", "read"),
+    ("GET", "/api/admin/usage", "admin", "Instance usage", "session", "read"),
+    ("GET", "/api/spaces/{id}/library", "spaces", "List", "session", "read"),
+    ("POST", "/api/spaces/{id}/library", "spaces", "Publish entry", "session", "write"),
+    ("GET", "/api/spaces/{id}/library/{entry}", "spaces", "Entry", "session", "read"),
+    ("PATCH", "/api/spaces/{id}/library/{entry}", "spaces", "Change entry", "session", "write"),
+    ("POST", "/api/workbooks/{id}/library", "workbooks", "Use entry", "session", "write"),
+    ("GET", "/api/workbooks/{id}/shareable", "workbooks", "Shareable", "session", "read"),
+    ("PATCH", "/api/users/{id}", "users", "Update user", "session", "write"),
+    ("GET", "/api/workbooks/{id}/export", "workbooks", "Export", "session", "read"),
+    ("GET", "/api/workbooks/{id}/downloads/{download}", "workbooks", "Download", "session", "read"),
+    ("DELETE", "/api/workbooks/{id}/uploads/{upload}", "workbooks", "Cancel upload", "session", "write"),
+    ("POST", "/api/workbooks/{id}/uploads/{upload}/preview", "workbooks", "Preview upload", "session", "write"),
+    ("POST", "/api/workbooks/{id}/uploads/{upload}/import", "workbooks", "Import upload", "session", "write"),
+    ("GET", "/api/workbooks/{id}/jobs/{job}", "workbooks", "Job status", "session", "read"),
+    ("DELETE", "/api/workbooks/{id}/jobs/{job}", "workbooks", "Cancel job", "session", "write"),
+    ("GET", "/api/workbooks/{id}/runtime", "workbooks", "Runtime status handler", "session", "read"),
+    ("POST", "/api/workbooks/{id}/runtime", "workbooks", "Runtime action", "session", "write"),
+    ("GET", "/api/admin/resources", "admin", "Resources", "session", "read"),
+    ("GET", "/api/admin/sessions", "admin", "Sessions", "session", "read"),
+    ("POST", "/api/admin/backups", "admin", "Create backup", "session", "write"),
+    ("GET", "/api/admin/backups", "admin", "List backups", "session", "read"),
+    ("DELETE", "/api/admin/backups/{name}", "admin", "Delete backup", "session", "write"),
+    ("GET", "/api/admin/audit", "admin", "Instance audit", "session", "read"),
+    ("GET", "/api/admin/diagnostics", "admin", "Endpoint", "session", "read"),
+    ("GET", "/api/agents", "agents", "List", "session", "read"),
+    ("POST", "/api/agents", "agents", "Create", "session", "write"),
+    ("POST", "/api/agents/key-clients", "agents", "Create", "session", "write"),
+    ("DELETE", "/api/agents/{id}", "agents", "Revoke", "session", "write"),
+    ("GET", "/api/agents/{id}/activity", "agents", "Activity", "session", "read"),
+    ("GET", "/api/agents/{id}/proposals", "agents", "Proposals", "session", "read"),
+    ("POST", "/api/agents/{id}/proposals/{proposal}", "agents", "Decide", "session", "decide"),
+    ("GET", "/api/changesets", "changesets", "Inbox", "session", "read"),
+    ("POST", "/api/publish/{id}", "publish", "Decide", "session", "decide"),
+    ("GET", "/api/oauth/requests/{id}", "oauth", "Request info", "session", "read"),
+    ("POST", "/api/oauth/consent", "oauth", "Consent", "session", "write"),
+    ("GET", "/api/passkeys", "passkeys", "List", "session", "read"),
+    ("DELETE", "/api/passkeys/{id}", "passkeys", "Remove", "session", "write"),
+    ("POST", "/api/passkeys/register/start", "passkeys", "Register start", "session", "write"),
+    ("POST", "/api/passkeys/register/finish", "passkeys", "Register finish", "session", "write"),
+    ("POST", "/api/passkeys/decision-challenge", "passkeys", "Decision challenge", "session", "write"),
+    ("GET", "/api/admin/receipts", "admin", "Admin receipts", "session", "read"),
+    ("POST", "/api/admin/keys/rotate", "admin", "Rotate key", "session", "write"),
+    ("GET", "/api/workbooks/{id}/changesets", "workbooks", "List", "session", "read"),
+    ("GET", "/api/workbooks/{id}/descriptions", "workbooks", "Get", "session", "read"),
+    ("PUT", "/api/workbooks/{id}/descriptions", "workbooks", "Put", "session", "write"),
+    ("POST", "/api/workbooks/{id}/descriptions/dbt", "workbooks", "Dbt", "session", "write"),
+    ("GET", "/api/workbooks/{id}/regions", "workbooks", "List", "session", "read"),
+    ("POST", "/api/workbooks/{id}/regions", "workbooks", "Add", "session", "write"),
+    ("PATCH", "/api/workbooks/{id}/regions/{region}", "workbooks", "Update", "session", "write"),
+    ("DELETE", "/api/workbooks/{id}/regions/{region}", "workbooks", "Remove", "session", "write"),
+    ("GET", "/api/workbooks/{id}/changesets/{changeset}", "workbooks", "Get", "session", "read"),
+    ("POST", "/api/workbooks/{id}/changesets/{changeset}/decide", "workbooks", "Decide", "session", "decide"),
+    ("POST", "/api/workbooks/{id}/changesets/{changeset}/revert", "workbooks", "Revert", "session", "write"),
+    ("GET", "/ws/{id}", "ws", "Websocket", "session", "read"),
+    ("GET", "/api/config", "config", "Config", "none", "read"),
+    ("GET", "/healthz", "healthz", "Healthz", "none", "read"),
+    ("GET", "/readyz", "readyz", "Readyz", "none", "read"),
+    ("GET", "/metrics", "metrics", "Endpoint", "none", "read"),
+    ("POST", "/api/auth/setup", "auth", "Setup", "none", "write"),
+    ("POST", "/api/auth/login", "auth", "Login", "none", "write"),
+    ("POST", "/api/auth/local/redeem", "auth", "Redeem local", "none", "write"),
+    ("GET", "/.well-known/alephgrid/receipts.pub", "well-known", "Receipts pub", "none", "read"),
+    ("GET", "/.well-known/jwks.json", "well-known", "Jwks", "none", "read"),
+    ("GET", "/.well-known/oauth-authorization-server", "well-known", "As metadata", "none", "read"),
+    ("GET", "/.well-known/oauth-protected-resource", "well-known", "Resource metadata", "none", "read"),
+    ("GET", "/.well-known/oauth-protected-resource/mcp", "well-known", "Resource metadata", "none", "read"),
+    ("GET", "/oauth/authorize", "oauth", "Authorize", "none", "read"),
+    ("POST", "/oauth/token", "oauth", "Token", "none", "write"),
+    ("POST", "/oauth/revoke", "oauth", "Revoke", "none", "write"),
+    ("POST", "/api/auth/logout", "auth", "Logout", "none", "write"),
+    ("GET", "/api/auth/oidc/start", "auth", "Oidc start", "none", "read"),
+    ("GET", "/api/auth/oidc/callback", "auth", "Oidc callback", "none", "read"),
+    ("POST", "/api/invites/lookup", "invites", "Lookup invite", "none", "write"),
+    ("POST", "/api/invites/accept", "invites", "Accept invite", "none", "write"),
+];
+
+fn parameters(path: &str) -> Vec<Value> {
+    path.split('/')
+        .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .map(|name| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }))
+        .collect()
+}
+
+/// The OpenAPI 3.1 document for a server at `base`.
+pub fn document(base: &str) -> Value {
+    let mut paths = Map::new();
+    for (method, path, tag, summary, auth, risk) in ROUTES {
+        let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
+        let security = match *auth {
+            "none" => json!([]),
+            "agent" => json!([{ "agentToken": [] }, { "oauth": ["read"] }]),
+            _ => json!([{ "session": [] }, { "serviceToken": [] }]),
+        };
+        let mut op = json!({
+            "tags": [tag],
+            "summary": summary,
+            "operationId": format!("{}_{}", method.to_lowercase(), path.trim_matches('/').replace(['/', '{', '}', '.', '-'], "_")),
+            "security": security,
+            "x-risk": risk,
+            "responses": {
+                "200": { "description": "OK" },
+                "204": { "description": "Done" },
+                "400": { "description": "Bad request", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+                "401": { "description": "Sign in" },
+                "404": { "description": "Not found (also when the caller may not see it)" }
+            }
+        });
+        let params = parameters(path);
+        if !params.is_empty() {
+            op["parameters"] = Value::Array(params);
+        }
+        if matches!(*method, "POST" | "PUT" | "PATCH") {
+            op["requestBody"] = json!({ "content": { "application/json": { "schema": { "type": "object" } } } });
+        }
+        entry[method.to_lowercase()] = op;
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Alephgrid",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Agents propose, people decide. Every operation is authorized in one place (capabilities and risk); service tokens and agents only read or propose."
+        },
+        "servers": [{ "url": base }],
+        "paths": paths,
+        "components": {
+            "securitySchemes": {
+                "session": { "type": "apiKey", "in": "cookie", "name": "__Host-alephgrid_session", "description": "A person's browser session; changes also need the X-Alephgrid-CSRF header." },
+                "serviceToken": { "type": "http", "scheme": "bearer", "description": "agt_… service token (read-only)." },
+                "agentToken": { "type": "http", "scheme": "bearer", "description": "agc_… agent connection (loopback only unless allowed), or ago_… OAuth access token." },
+                "oauth": {
+                    "type": "oauth2",
+                    "flows": {
+                        "authorizationCode": { "authorizationUrl": format!("{base}/oauth/authorize"), "tokenUrl": format!("{base}/oauth/token"), "scopes": { "read": "Read workbooks and lake data", "propose": "Propose changes for a person to decide" } },
+                        "clientCredentials": { "tokenUrl": format!("{base}/oauth/token"), "scopes": { "read": "Read", "propose": "Propose" } }
+                    }
+                }
+            },
+            "schemas": {
+                "Error": { "type": "object", "properties": { "error": { "type": "string" } }, "required": ["error"] }
+            }
+        },
+        "x-websocket": { "path": "/ws/{id}", "description": "Workbook operations (web/src/protocol.ts); each is authorized by ops::authorize with its capabilities and risk." },
+        "x-mcp-tools": crate::mcp::tool_list(),
+    })
+}
+
+/// `GET /api/openapi.json`
+pub async fn endpoint(axum::extract::State(state): axum::extract::State<crate::state::Shared>) -> axum::Json<Value> {
+    let base = state.auth.config.public_url.clone().unwrap_or_default();
+    axum::Json(document(&base))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_route_is_described() {
+        let src = include_str!("http.rs");
+        let mut missing = Vec::new();
+        for line in src.lines() {
+            let Some(rest) = line.trim().strip_prefix(".route(\"") else { continue };
+            let path = &rest[..rest.find('"').unwrap()];
+            if path == "/api/openapi.json" {
+                continue;
+            }
+            if !super::ROUTES.iter().any(|r| r.1 == path) {
+                missing.push(path.to_string());
+            }
+        }
+        assert!(missing.is_empty(), "routes missing from openapi.rs: {missing:?}");
+    }
+}

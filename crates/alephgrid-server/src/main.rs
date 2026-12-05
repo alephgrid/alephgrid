@@ -335,6 +335,7 @@ async fn main() -> Result<()> {
             init_logging(LogFormat::Text);
             return python_runtime_command();
         }
+        Some(c) if alephgrid_server::client::SUBCOMMANDS.contains(&c) => return alephgrid_server::client::run(std::env::args().skip(1).collect()).await,
         Some("keys") => {
             init_logging(LogFormat::Text);
             return keys_command();
