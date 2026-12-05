@@ -113,14 +113,23 @@ impl Realms {
             bail!("realms need --auth with people signing in, not local mode");
         }
         let base = root.auth.public_url.as_deref().ok_or_else(|| anyhow!("realms need --public-url"))?;
-        if root.control_db.is_some() {
-            bail!("realms are not yet available with a shared control database (--control-db)");
-        }
         let dir = realm_dir(&self.root, slug);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let config = root.for_realm(dir, format!("{}/realms/{slug}", base.trim_end_matches('/')));
+        // In a cluster, a realm's nodes sign their messages with this node's ticket key, which
+        // the peers already trust (--cluster-trust).
+        if root.cluster.is_some() {
+            let (from, to) = (root.data_dir.join(".control").join("keys").join("ticket.key"), dir.join(".control").join("keys").join("ticket.key"));
+            if from.exists() && !to.exists() {
+                std::fs::create_dir_all(to.parent().unwrap_or(&dir))?;
+                std::fs::copy(&from, &to).with_context(|| format!("giving realm {slug} this node's ticket key"))?;
+            }
+        }
+        let config = root.for_realm(slug, dir, format!("{}/realms/{slug}", base.trim_end_matches('/')));
         let state = AppState::new(config).with_context(|| format!("opening realm {slug}"))?;
         let janitor = crate::state::start_janitor(&state);
+        if let Err(e) = crate::cluster::start(&state) {
+            tracing::warn!("realm {slug}: cluster messages are off: {e:#}");
+        }
         let router = crate::http::router(state.clone(), self.web_dir.clone());
         Ok(Arc::new(Live { state, router, _janitor: janitor }))
     }
@@ -128,7 +137,38 @@ impl Realms {
     fn get(&self, slug: &str) -> Option<Arc<Live>> {
         self.live.read().unwrap().get(slug).cloned()
     }
+
+    /// A realm another node of the cluster created since this one started: open it here on
+    /// its first request, if the shared registry has it and it is enabled.
+    fn get_or_open(&self, slug: &str) -> Option<Arc<Live>> {
+        if let Some(l) = self.get(slug) {
+            return Some(l);
+        }
+        self.root.config.control_db.as_ref()?;
+        let enabled: i64 = self.root.auth.store.txn(|c| Ok(c.query_row("SELECT count(*) FROM realms WHERE slug = ? AND id <> 'default' AND disabled_at IS NULL", params![slug], |r| r.get(0))?)).ok()?;
+        if enabled == 0 {
+            return None;
+        }
+        let _one = OPENING.lock().unwrap();
+        if let Some(l) = self.get(slug) {
+            return Some(l);
+        }
+        match self.open(slug) {
+            Ok(live) => {
+                self.live.write().unwrap().insert(slug.to_string(), live.clone());
+                tracing::info!("realm {slug} (made on another node) is open here");
+                Some(live)
+            }
+            Err(e) => {
+                tracing::error!("realm {slug} could not open: {e:#}");
+                None
+            }
+        }
+    }
 }
+
+/// One realm opened lazily at a time.
+static OPENING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ------------------------------------------------------------------ dispatcher
 
@@ -168,7 +208,10 @@ fn outer_cookie(value: &str, slug: &str) -> String {
 
 async fn forward(slug: &str, inner_path: &str, mut req: Request) -> Response {
     let Some(realms) = REALMS.get() else { return StatusCode::NOT_FOUND.into_response() };
-    let Some(live) = realms.get(slug) else { return (StatusCode::NOT_FOUND, Json(json!({ "error": "no such realm" }))).into_response() };
+    let r = realms.clone();
+    let s = slug.to_string();
+    let found = tokio::task::spawn_blocking(move || r.get_or_open(&s)).await.ok().flatten();
+    let Some(live) = found else { return (StatusCode::NOT_FOUND, Json(json!({ "error": "no such realm" }))).into_response() };
     let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
     let Ok(uri) = format!("{inner_path}{query}").parse() else { return StatusCode::BAD_REQUEST.into_response() };
     *req.uri_mut() = uri;

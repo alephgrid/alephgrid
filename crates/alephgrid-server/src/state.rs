@@ -932,6 +932,8 @@ pub struct Config {
     /// A control database shared by the nodes of a cluster (`--control-db postgres://…`);
     /// otherwise `.control/control.duckdb`.
     pub control_db: Option<String>,
+    /// The Postgres schema of this server's tables in `control_db` (a realm's); `None`: public.
+    pub control_schema: Option<String>,
     /// Where proposal notifications go (`--notify-webhook`), if anywhere.
     pub notify_webhook: Option<String>,
     /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
@@ -993,10 +995,17 @@ pub struct Config {
 }
 
 impl Config {
-    /// The configuration of a realm served under `public_url` from `data_dir` (EA.8): the same
-    /// limits and runtime as this server, its own data, keys and issuer, no cluster, no
-    /// webhooks, and no identity provider until the realm's admins set one up.
-    pub fn for_realm(&self, data_dir: PathBuf, public_url: String) -> Config {
+    /// The configuration of realm `slug` served under `public_url` from `data_dir` (EA.8): the
+    /// same limits and runtime as this server, its own data, keys and issuer, no webhooks, and
+    /// no identity provider until the realm's admins set one up. In a cluster with a shared
+    /// control database, the realm has its own schema there, and its nodes are this cluster's
+    /// nodes under `/realms/<slug>`.
+    pub fn for_realm(&self, slug: &str, data_dir: PathBuf, public_url: String) -> Config {
+        let cluster = self.cluster.as_ref().map(|c| crate::cluster::ClusterConfig {
+            node: format!("{}/realms/{slug}", c.node),
+            peers: c.peers.iter().map(|p| format!("{}/realms/{slug}", p.trim_end_matches('/'))).collect(),
+            trust_file: c.trust_file.clone(),
+        });
         let mut auth = self.auth.clone();
         auth.public_url = Some(public_url);
         auth.oidc = None;
@@ -1006,8 +1015,9 @@ impl Config {
             data_dir,
             sheet_copy_rows: self.sheet_copy_rows,
             auth,
-            cluster: None,
-            control_db: None,
+            cluster,
+            control_db: self.control_db.clone(),
+            control_schema: self.control_db.as_ref().map(|_| format!("realm_{}", slug.replace('-', "_"))),
             notify_webhook: None,
             anchor_url: None,
             quota: self.quota,
@@ -1046,6 +1056,7 @@ impl Config {
             auth: crate::auth::AuthConfig::default(),
             cluster: None,
             control_db: None,
+            control_schema: None,
             notify_webhook: None,
             anchor_url: None,
             quota: crate::quota::QuotaLimits::default(),
@@ -1349,7 +1360,7 @@ impl AppState {
             tracing::info!("marked {} allocation(s) from a previous run as lost", fixed.len());
         }
         let store = match &config.control_db {
-            Some(url) => crate::auth::Store::open_shared(url, &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
+            Some(url) => crate::auth::Store::open_shared(url, config.control_schema.as_deref(), &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
             None => crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?,
         };
         migrate_to_spaces(&config.data_dir, &store)?;

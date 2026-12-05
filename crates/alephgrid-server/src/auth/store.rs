@@ -419,6 +419,16 @@ pub struct Store {
     pub(super) provider: Box<dyn alephgrid_auth::KeyProvider>,
 }
 
+/// A Postgres connection string whose sessions put `schema` first on the search path.
+pub fn with_search_path(url: &str, schema: &str) -> String {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        format!("{url}{sep}options=-csearch_path%3D{schema}")
+    } else {
+        format!("{url} options='-csearch_path={schema}'")
+    }
+}
+
 /// Whether an error is a uniqueness conflict (DuckDB, or Postgres through it).
 pub fn is_conflict(message: &str) -> bool {
     let m = message.to_ascii_lowercase();
@@ -596,14 +606,34 @@ impl Store {
     /// 11.02): a PostgreSQL database attached through DuckDB's `postgres` extension, so every
     /// statement here runs against it unchanged. `url` is a libpq connection string or URI;
     /// `control_dir` still holds this node's keys. Every node must use the same master key.
-    pub fn open_shared(url: &str, control_dir: &Path, extensions: Option<&Path>, key: &alephgrid_auth::KeySource) -> Result<Store> {
+    /// `schema`: a Postgres schema of its own (a realm's, EA.8), made when missing; `None` is
+    /// the default realm's, the database's `public` schema.
+    pub fn open_shared(url: &str, schema: Option<&str>, control_dir: &Path, extensions: Option<&Path>, key: &alephgrid_auth::KeySource) -> Result<Store> {
         let conn = Connection::open_in_memory().context("starting the control database engine")?;
         conn.execute_batch("SET memory_limit = '256MB'; SET threads = 2; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;")?;
         if let Some(dir) = extensions {
             conn.execute_batch(&format!("SET extension_directory = {};", lit(&dir.to_string_lossy())))?;
         }
         conn.execute_batch("LOAD postgres;").context("the postgres extension is not installed: run `alephgrid extensions install` (it installs postgres with the lake extensions)")?;
-        conn.execute_batch(&format!("ATTACH {} AS ctl (TYPE postgres);", lit(url))).context("connecting to the shared control database")?;
+        let url = match schema {
+            Some(name) => {
+                if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') || name.is_empty() {
+                    bail!("a control database schema is lower-case letters, digits and underscores");
+                }
+                // Make the schema, then connect with it first on the search path, so DDL and
+                // every statement land there.
+                conn.execute_batch(&format!("ATTACH {} AS ctl_base (TYPE postgres);", lit(url))).context("connecting to the shared control database")?;
+                conn.execute(&format!("CALL postgres_execute('ctl_base', {})", lit(&format!("CREATE SCHEMA IF NOT EXISTS {name}"))), [])?;
+                conn.execute_batch("DETACH ctl_base;")?;
+                with_search_path(url, name)
+            }
+            None => url.to_string(),
+        };
+        let attach = match schema {
+            Some(name) => format!("ATTACH {} AS ctl (TYPE postgres, SCHEMA {});", lit(&url), lit(name)),
+            None => format!("ATTACH {} AS ctl (TYPE postgres);", lit(&url)),
+        };
+        conn.execute_batch(&attach).context("connecting to the shared control database")?;
         conn.execute_batch("USE ctl; SET pg_experimental_filter_pushdown = true;")?;
         // DDL runs natively in Postgres (it understands IF NOT EXISTS on columns), then the
         // engine forgets what it knew of the schema.

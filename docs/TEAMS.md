@@ -298,7 +298,9 @@ its members ends, and every agent grant, service token and invitation of its spa
 revoked; members who belong to no other organization there are disabled. Agents need new
 grants in the new realm. Receipts stay in the old realm's chain; both realms record the move.
 
-Not yet: realms together with a shared cluster control database.
+In a cluster with a shared control database, each realm keeps its tables in its own
+PostgreSQL schema (`realm_<name>`), its workbooks stay on the node that made them and are
+reached from any node, and a realm made on one node opens on the others at its first request.
 
 ## Limits and not yet done
 

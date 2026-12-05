@@ -116,7 +116,9 @@ impl Tickets {
         let message = alephgrid_auth::ticket::verify(&key, token, me.as_bytes())?;
         let c: Value = serde_json::from_slice(&message).map_err(|_| anyhow!("a ticket's claims are not JSON"))?;
         if let Some(i) = issuer {
-            if c["iss"].as_str() != Some(i.as_str()) {
+            // A node's realms speak for it under its address (`<node>/realms/<slug>`).
+            let iss = c["iss"].as_str().unwrap_or("");
+            if iss != i && !iss.strip_prefix(i.as_str()).is_some_and(|r| r.starts_with("/realms/") && !r[8..].contains('/')) {
                 bail!("a ticket's issuer does not own its key");
             }
         }
@@ -162,6 +164,8 @@ mod tests {
         let t2 = a.issue("https://a", "https://b", "epoch", "epoch", 60, json!({}));
         assert!(b.verify(&t2, "https://c", "epoch").is_err(), "audience");
         assert!(b.verify(&t2, "https://b", "other").is_err(), "scope");
+        let realm = a.issue("https://a/realms/acme", "https://b", "epoch", "epoch", 60, json!({}));
+        assert!(b.verify(&realm, "https://b", "epoch").is_ok(), "a node's realm speaks under its address");
         let forged = a.issue("https://evil", "https://b", "epoch", "epoch", 60, json!({}));
         assert!(b.verify(&forged, "https://b", "epoch").is_err(), "issuer must own the key");
         let stranger = tickets(3).issue("https://a", "https://b", "epoch", "epoch", 60, json!({}));
