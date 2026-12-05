@@ -27,6 +27,7 @@ alephgrid-auth = { path = "../alephgrid-auth" }
 zeroize = "1.8"
 hmac = "0.12"
 ed25519-dalek = "2"
+ring = "0.17"
 alephgrid-core = { path = "../alephgrid-core" }
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }

@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS receipts(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, kind VARCHAR NOT NULL, space_id VARCHAR, workbook VARCHAR,
     actor VARCHAR NOT NULL, body VARCHAR NOT NULL, prev VARCHAR NOT NULL, hash VARCHAR NOT NULL,
     alg VARCHAR NOT NULL, kid VARCHAR NOT NULL, sig VARCHAR NOT NULL);
+CREATE TABLE IF NOT EXISTS lake_connections(
+    id VARCHAR PRIMARY KEY, space_id VARCHAR NOT NULL, kind VARCHAR NOT NULL, name VARCHAR NOT NULL, config VARCHAR NOT NULL,
+    secret VARCHAR, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT);
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
 INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
@@ -381,6 +384,9 @@ pub struct AuditRecord {
 pub struct Store {
     conn: Mutex<Connection>,
     pepper: alephgrid_auth::Pepper,
+    /// The `enc` key (HKDF from the master key): seals secrets the server must read back,
+    /// such as lake connection credentials (docs/AUTH_ARCHITECTURE.md §11.2).
+    seal: zeroize::Zeroizing<[u8; 32]>,
 }
 
 fn user_row(r: &duckdb::Row) -> duckdb::Result<User> {
@@ -559,7 +565,10 @@ impl Store {
             None => PEPPER_VERSION,
         };
         let provider = key.provider(dir)?;
-        let pepper = alephgrid_auth::Pepper::from_provider(provider.as_ref(), pepper_version).context("loading the master key")?;
+        let master = provider.master().context("loading the master key")?;
+        let pepper = alephgrid_auth::Pepper::from_master(&master, pepper_version);
+        let seal = alephgrid_auth::derive(&master, "enc", 1);
+        drop(master);
         match version {
             None => {
                 let c = &conn;
@@ -585,7 +594,34 @@ impl Store {
             }
         }
         // No user SQL ever runs here; queries are fixed statements with bound parameters.
-        Ok(Store { conn: Mutex::new(conn), pepper })
+        Ok(Store { conn: Mutex::new(conn), pepper, seal })
+    }
+
+    /// Encrypt a secret for storage: AES-256-GCM under the `enc` key, a random nonce, and
+    /// `purpose` as associated data (so a value sealed for one purpose never opens as another).
+    /// Hex of nonce and ciphertext.
+    pub fn seal(&self, purpose: &str, plaintext: &[u8]) -> Result<String> {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &self.seal[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
+        let mut data = plaintext.to_vec();
+        key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(purpose.as_bytes()), &mut data).map_err(|_| anyhow::anyhow!("sealing failed"))?;
+        Ok(format!("v1:{}{}", alephgrid_auth::hex(&nonce), alephgrid_auth::hex(&data)))
+    }
+
+    /// Decrypt what [`Store::seal`] made for the same `purpose`.
+    pub fn unseal(&self, purpose: &str, sealed: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+        let raw = sealed.strip_prefix("v1:").and_then(alephgrid_auth::unhex).filter(|b| b.len() > 12 + 16).ok_or_else(|| anyhow::anyhow!("not a sealed value"))?;
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &self.seal[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&raw[..12]);
+        let mut data = raw[12..].to_vec();
+        let plain = key
+            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(purpose.as_bytes()), &mut data)
+            .map_err(|_| anyhow::anyhow!("the stored secret cannot be opened (another master key?); enter it again"))?;
+        Ok(zeroize::Zeroizing::new(plain.to_vec()))
     }
 
     /// The stored form of a secret: its keyed hash under the pepper.

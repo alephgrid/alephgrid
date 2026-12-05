@@ -633,6 +633,13 @@ fn tools() -> Vec<Value> {
             "description": "Propose table and column descriptions (the semantic context agents read in describe_workbook). Applied with source agent only when a person approves.",
             "inputSchema": obj(json!({ "workbook": wb, "items": { "type": "array", "items": { "type": "object", "properties": { "table": { "type": "string" }, "column": { "type": "string" }, "text": { "type": "string", "maxLength": 4000 } }, "required": ["table", "text"] } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 } }), &["workbook", "items", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose descriptions" } }),
+        tool("list_lake_connections", "List lake connections", "Lakehouse sources (Iceberg catalogs, S3 Parquet, Lance) this connection's space can read. Credentials are never shown.", obj(json!({}), &[])),
+        tool("browse_lake", "Browse a lake connection", "Namespaces and tables of an Iceberg catalog, or Parquet files under an S3 prefix.", obj(json!({ "connection": { "type": "string" } }), &["connection"])),
+        tool("query_lake", "Query lake data", "Read a lake table pinned to its current snapshot (or a given one) into a result handle, with an optional read-only query over the view src. Returns the first rows, the row count, the pin (source_ref) and a handle; the read gets a receipt.", obj(json!({ "connection": { "type": "string" }, "source": { "type": "string", "description": "namespace.table for Iceberg; a sub-path or glob under the prefix for S3" }, "sql": { "type": "string", "description": "SELECT … FROM src" }, "snapshot": { "type": "string" } }), &["connection"])),
+        json!({ "name": "propose_table_from_lake", "title": "Propose a table from lake data",
+            "description": "Propose a new workbook table from a query_lake handle; the table records its pinned source. Created only when a person approves.",
+            "inputSchema": obj(json!({ "workbook": wb, "handle": { "type": "string" }, "name": { "type": "string" }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 } }), &["workbook", "handle", "name", "title"]),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true, "title": "Propose a table from lake data" } }),
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
@@ -915,6 +922,60 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 taint: crate::governance::runs::taint_of(&a.conn.id),
             };
             crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the change and propose it again"))
+        }
+        "list_lake_connections" => {
+            let space = a.conn.space_id.clone();
+            on(Box::new(move |s, _a| Ok(json!({ "connections": crate::governance::lake::list(&s.auth.store, &space)? })))).await
+        }
+        "browse_lake" | "query_lake" => {
+            let cid = arg(args, "connection")?.to_string();
+            let conn = {
+                let (s, c) = (state.clone(), cid.clone());
+                tokio::task::spawn_blocking(move || crate::governance::lake::get(&s.auth.store, &c)).await.map_err(|e| tool_err(e.to_string(), "try again"))?.map_err(|e| tool_err(format!("{e:#}"), "try again"))?
+            };
+            let conn = conn.filter(|c| c.space_id == a.conn.space_id).ok_or_else(|| tool_err("no such lake connection", "list_lake_connections shows them"))?;
+            if name == "browse_lake" {
+                let secret = { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || crate::governance::lake::secret(&s.auth.store, &c)).await.map_err(|e| tool_err(e.to_string(), "try again"))?.map_err(|e| tool_err(format!("{e:#}"), "ask a space owner to check the connection"))? };
+                let job = crate::governance::lake::ReaderJob { jti: crate::auth::random_id(), config: conn.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
+                let r = crate::governance::lake::run_job(&job).await.map_err(|e| tool_err(format!("{e:#}"), "check the connection with a space owner"))?;
+                return Ok(json!({ "connection": conn.id, "listing": r.listing }));
+            }
+            let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+            let (h, rows) = crate::governance::lake::query(state, &conn, text("source"), text("sql"), text("snapshot"), &format!("agent:{}", a.conn.id))
+                .await
+                .map_err(|e| tool_err(format!("{e:#}"), "fix the query (SELECT … FROM src) or the source"))?;
+            if rows.iter().any(|r| r.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.contains(' '))))) {
+                crate::governance::runs::mark(&a.conn.id, format!("read free text from lake connection {}", conn.name));
+            }
+            state.auth.receipt("read", Some(&conn.space_id), None, &format!("agent:{}", a.conn.id), json!({ "handle": h.id, "connection": conn.id, "on_behalf_of": a.conn.on_behalf_of, "source_ref": h.source_ref, "sql": h.sql, "rows": h.rows, "replay": "lake time travel while the snapshot exists" }));
+            Ok(json!({ "handle": h.id, "rows": h.rows, "columns": h.columns, "source_ref": h.source_ref, "preview": rows }))
+        }
+        "propose_table_from_lake" => {
+            let wb = arg(args, "workbook")?.to_string();
+            a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
+            let h = crate::governance::lake::handle(&state.config.data_dir, arg(args, "handle")?).map_err(|e| tool_err(format!("{e:#}"), "query_lake returns the handle"))?;
+            if h.space_id != a.conn.space_id {
+                return Err(tool_err("no such handle", "query_lake returns the handle"));
+            }
+            // The workbook engine reads files only from its own directories: copy the immutable
+            // handle there, named after it.
+            let uploads = state.config.data_dir.join(".uploads").join(&wb);
+            std::fs::create_dir_all(&uploads).map_err(|e| tool_err(e.to_string(), "try again"))?;
+            let target = uploads.join(format!("lake-{}.parquet", h.id));
+            if !target.exists() {
+                std::fs::copy(crate::governance::lake::handles_dir(&state.config.data_dir).join(format!("{}.parquet", h.id)), &target).map_err(|e| tool_err(e.to_string(), "query_lake again"))?;
+            }
+            let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+            let p = crate::governance::changesets::Proposal {
+                op: alephgrid_core::ChangeOp::ImportFile { path: target.to_string_lossy().to_string(), name: arg(args, "name")?.trim().to_string(), source: h.source_ref.clone() },
+                title: text("title").unwrap_or_default(),
+                rationale: text("rationale").unwrap_or_default(),
+                operation_id: text("operation_id"),
+                supersedes: None,
+                run: None,
+                taint: crate::governance::runs::taint_of(&a.conn.id),
+            };
+            crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the proposal and try again"))
         }
         "changeset_status" => {
             let wb = arg(args, "workbook")?.to_string();

@@ -1,0 +1,743 @@
+//! The access plane: reading lakehouse data (docs/TARGET_ARCHITECTURE.md §7, backlog E6).
+//!
+//! * **Connections** (`lake_connections` in the control database) belong to one space and are
+//!   built from structured, allow-listed fields per kind, never raw URIs or option maps.
+//!   Credentials are sealed with the `enc` key and never appear in replies, logs or SQL text
+//!   shown to anyone. Kinds: `s3` (Parquet under a bucket prefix), `iceberg_rest` (an Iceberg
+//!   REST catalog: S3 Tables, Glue, Lakekeeper, Polaris, Unity), `lance` (a Lance dataset).
+//! * **The reader** (`alephgrid reader`) is a child process with its own in-memory DuckDB, the
+//!   network, and the lakehouse extensions from the extension directory (signed by DuckDB;
+//!   unsigned ones are refused). It gets one job on stdin: the source, the per-job secret and
+//!   the query. Its DuckDB can reach only the connection's prefixes and the output directory
+//!   (`allowed_directories` with external access off), and its configuration is locked before
+//!   the query runs. The workbook engine itself never touches the network.
+//! * **Every read is pinned**: an Iceberg snapshot id, a Lance version, or for S3 Parquet the
+//!   exact files with their sizes and modification times. The pin (a SourceRef) is in the
+//!   handle, the receipt and any table made from it.
+//! * **Handles**: each result is an immutable Parquet file under `.handles/`, with its
+//!   SourceRef. Bringing it into a workbook is a changeset (`ChangeOp::ImportFile`).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{anyhow, bail, Context, Result};
+use duckdb::{params, OptionalExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::auth::Store;
+
+/// Rows a lake query may return into a handle.
+pub const MAX_ROWS: u64 = 10_000_000;
+/// Rows shown in a reply; the rest are in the handle.
+pub const PREVIEW_ROWS: usize = 100;
+/// How long a reader job may run.
+pub const JOB_SECONDS: u64 = 600;
+
+/// Structured settings of a connection (no secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LakeConfig {
+    S3 {
+        region: String,
+        bucket: String,
+        #[serde(default)]
+        prefix: String,
+        /// For S3-compatible stores (MinIO, R2); https, or http on loopback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        endpoint: Option<String>,
+        /// `credential_chain` (instance role, IRSA, SSO, environment) or `static`.
+        auth: String,
+    },
+    IcebergRest {
+        /// The catalog's REST endpoint; https, or http on loopback.
+        uri: String,
+        /// The warehouse (an S3 Tables bucket ARN, a Glue account id, a catalog name).
+        warehouse: String,
+        /// `rest` (default), `s3_tables` or `glue` (signed with AWS credentials).
+        #[serde(default = "default_endpoint_type")]
+        endpoint_type: String,
+        #[serde(default)]
+        region: String,
+        /// `credential_chain`, `oauth2` (client id and secret) or `token`; table credentials are
+        /// vended by the catalog where it supports it.
+        auth: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        oauth2_server_uri: Option<String>,
+    },
+    Lance {
+        /// `s3://bucket/path/dataset.lance` or a path the server can read.
+        uri: String,
+        #[serde(default)]
+        region: String,
+        auth: String,
+    },
+}
+
+fn default_endpoint_type() -> String {
+    "rest".into()
+}
+
+/// The sealed part of a connection.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LakeSecret {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+
+/// A connection as listed (never its secret).
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+pub struct LakeConnection {
+    pub id: String,
+    pub space_id: String,
+    pub name: String,
+    pub config: LakeConfig,
+    pub has_secret: bool,
+    pub created_by: String,
+    #[ts(type = "number")]
+    pub created_at: u64,
+}
+
+const SEAL_PURPOSE: &str = "alephgrid lake connection secret";
+
+fn ident_ok(s: &str, what: &str, extra: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 512 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || extra.contains(c)) {
+        bail!(crate::auth::bad_request(format!("{what} {s:?} has characters that are not allowed")));
+    }
+    Ok(())
+}
+
+fn url_ok(u: &str, what: &str) -> Result<()> {
+    let rest = if let Some(r) = u.strip_prefix("https://") {
+        r
+    } else if let Some(r) = u.strip_prefix("http://") {
+        let host = r.split(['/', ':']).next().unwrap_or("");
+        if !matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+            bail!(crate::auth::bad_request(format!("{what} must use https (http only on this machine)")));
+        }
+        r
+    } else {
+        bail!(crate::auth::bad_request(format!("{what} must be an https URL")));
+    };
+    if rest.is_empty() || rest.contains(['\'', '"', ' ', '\\']) || rest.len() > 1024 {
+        bail!(crate::auth::bad_request(format!("{what} is not a plain URL")));
+    }
+    Ok(())
+}
+
+impl LakeConfig {
+    /// Refuse anything outside the allow-listed shapes.
+    pub fn validate(&self) -> Result<()> {
+        let auth_ok = |a: &str, allowed: &[&str]| -> Result<()> {
+            if !allowed.contains(&a) {
+                bail!(crate::auth::bad_request(format!("auth is one of {}", allowed.join(", "))));
+            }
+            Ok(())
+        };
+        match self {
+            LakeConfig::S3 { region, bucket, prefix, endpoint, auth } => {
+                ident_ok(region, "region", "")?;
+                ident_ok(bucket, "bucket", "")?;
+                if !prefix.is_empty() {
+                    ident_ok(prefix, "prefix", "/=*")?;
+                }
+                if let Some(e) = endpoint {
+                    url_ok(e, "endpoint")?;
+                }
+                auth_ok(auth, &["credential_chain", "static"])
+            }
+            LakeConfig::IcebergRest { uri, warehouse, endpoint_type, region, auth, oauth2_server_uri } => {
+                url_ok(uri, "uri")?;
+                ident_ok(warehouse, "warehouse", ":/")?;
+                if !region.is_empty() {
+                    ident_ok(region, "region", "")?;
+                }
+                if !matches!(endpoint_type.as_str(), "rest" | "s3_tables" | "glue") {
+                    bail!(crate::auth::bad_request("endpoint_type is rest, s3_tables or glue"));
+                }
+                if let Some(o) = oauth2_server_uri {
+                    url_ok(o, "oauth2_server_uri")?;
+                }
+                auth_ok(auth, &["credential_chain", "oauth2", "token"])
+            }
+            LakeConfig::Lance { uri, region, auth } => {
+                if !(uri.starts_with("s3://") || uri.starts_with('/')) || uri.contains(['\'', '"', ' ', '\\']) {
+                    bail!(crate::auth::bad_request("a Lance uri is s3://bucket/path or an absolute path"));
+                }
+                if !region.is_empty() {
+                    ident_ok(region, "region", "")?;
+                }
+                auth_ok(auth, &["credential_chain", "static"])
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ registry
+
+pub fn create(store: &Store, space: &str, name: &str, config: &LakeConfig, secret: Option<&LakeSecret>, by: &str) -> Result<LakeConnection> {
+    config.validate()?;
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        bail!(crate::auth::bad_request("name the connection (1 to 100 characters)"));
+    }
+    let id = crate::auth::random_id();
+    let sealed = secret.map(|s| store.seal(SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())).transpose()?;
+    let kind = serde_json::to_value(config)?["kind"].as_str().unwrap_or("").to_string();
+    store.txn(|c| {
+        c.execute(
+            "INSERT INTO lake_connections VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            params![id, space, kind, name, serde_json::to_string(config)?, sealed, by, crate::auth::now_ms() as i64],
+        )?;
+        Ok(())
+    })?;
+    get(store, &id)?.ok_or_else(|| anyhow!("connection vanished"))
+}
+
+fn row(r: &duckdb::Row) -> duckdb::Result<LakeConnection> {
+    let config: String = r.get(3)?;
+    Ok(LakeConnection {
+        id: r.get(0)?,
+        space_id: r.get(1)?,
+        name: r.get(2)?,
+        config: serde_json::from_str(&config).map_err(|e| duckdb::Error::FromSqlConversionFailure(3, duckdb::types::Type::Text, Box::new(e)))?,
+        has_secret: r.get::<_, Option<String>>(4)?.is_some(),
+        created_by: r.get(5)?,
+        created_at: r.get::<_, i64>(6)? as u64,
+    })
+}
+
+const COLS: &str = "id, space_id, name, config, secret, created_by, created_at";
+
+pub fn get(store: &Store, id: &str) -> Result<Option<LakeConnection>> {
+    store.txn(|c| Ok(c.query_row(&format!("SELECT {COLS} FROM lake_connections WHERE id = ? AND revoked_at IS NULL"), params![id], row).optional()?))
+}
+
+pub fn list(store: &Store, space: &str) -> Result<Vec<LakeConnection>> {
+    store.txn(|c| {
+        let mut s = c.prepare(&format!("SELECT {COLS} FROM lake_connections WHERE space_id = ? AND revoked_at IS NULL ORDER BY name"))?;
+        let r = s.query_map(params![space], row)?;
+        Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+    })
+}
+
+pub fn revoke(store: &Store, id: &str) -> Result<bool> {
+    store.txn(|c| Ok(c.execute("UPDATE lake_connections SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", params![crate::auth::now_ms() as i64, id])? > 0))
+}
+
+/// The sealed credentials of a connection, opened for one reader job.
+pub fn secret(store: &Store, id: &str) -> Result<Option<LakeSecret>> {
+    secret_of(store, id)
+}
+
+fn secret_of(store: &Store, id: &str) -> Result<Option<LakeSecret>> {
+    let sealed: Option<String> = store.txn(|c| Ok(c.query_row("SELECT secret FROM lake_connections WHERE id = ?", params![id], |r| r.get(0)).optional()?.flatten()))?;
+    match sealed {
+        None => Ok(None),
+        Some(s) => Ok(Some(serde_json::from_slice(&store.unseal(SEAL_PURPOSE, &s)?)?)),
+    }
+}
+
+// --------------------------------------------------------------- reader jobs
+
+/// What the reader is asked to do (sent on its stdin; it holds the job's secret, so it never
+/// goes into arguments, the environment or logs).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReaderJob {
+    pub jti: String,
+    pub config: LakeConfig,
+    #[serde(default)]
+    pub secret: Option<LakeSecret>,
+    /// `list` (namespaces and tables), `pin` (resolve the current snapshot), `query`.
+    pub action: String,
+    /// The Iceberg table (`namespace.table`) or the S3 sub-path/glob, for pin and query.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Reuse this pin instead of resolving the current one.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// A read-only query over the view `src` (already checked by the server's SQL policy).
+    #[serde(default)]
+    pub sql: Option<String>,
+    #[serde(default)]
+    pub out: Option<PathBuf>,
+    #[serde(default)]
+    pub extension_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub limit: u64,
+}
+
+/// What the reader answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReaderReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// The pin: an Iceberg snapshot id, a Lance version, or the SHA-256 of the S3 file list.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// For S3: the pinned file list (path, size, modified), so a replay reads the same files.
+    #[serde(default)]
+    pub files: Option<Vec<Value>>,
+    #[serde(default)]
+    pub rows: u64,
+    #[serde(default)]
+    pub columns: Vec<String>,
+    #[serde(default)]
+    pub listing: Option<Value>,
+}
+
+fn sql_lit(s: &str) -> String {
+    alephgrid_core::sql::lit(s)
+}
+
+/// The DuckDB statements that make the job's secret (temporary: in memory only).
+fn secret_sql(config: &LakeConfig, secret: Option<&LakeSecret>) -> Vec<String> {
+    let mut out = Vec::new();
+    let s3 = |region: &str, auth: &str, endpoint: Option<&String>| -> String {
+        let mut parts = vec!["TYPE s3".to_string()];
+        if auth == "credential_chain" {
+            parts.push("PROVIDER credential_chain".into());
+        } else if let Some(sec) = secret {
+            if let Some(k) = &sec.key_id {
+                parts.push(format!("KEY_ID {}", sql_lit(k)));
+            }
+            if let Some(k) = &sec.secret {
+                parts.push(format!("SECRET {}", sql_lit(k)));
+            }
+            if let Some(k) = &sec.session_token {
+                parts.push(format!("SESSION_TOKEN {}", sql_lit(k)));
+            }
+        }
+        if !region.is_empty() {
+            parts.push(format!("REGION {}", sql_lit(region)));
+        }
+        if let Some(e) = endpoint {
+            let host = e.trim_start_matches("https://").trim_start_matches("http://");
+            parts.push(format!("ENDPOINT {}", sql_lit(host)));
+            parts.push(format!("USE_SSL {}", e.starts_with("https://")));
+            parts.push("URL_STYLE 'path'".into());
+        }
+        format!("CREATE TEMPORARY SECRET lake_s3 ({})", parts.join(", "))
+    };
+    match config {
+        LakeConfig::S3 { region, auth, endpoint, .. } => out.push(s3(region, auth, endpoint.as_ref())),
+        LakeConfig::Lance { region, auth, .. } => out.push(s3(region, auth, None)),
+        LakeConfig::IcebergRest { region, auth, oauth2_server_uri, endpoint_type, .. } => {
+            if auth == "credential_chain" || endpoint_type != "rest" {
+                out.push(s3(region, "credential_chain", None));
+            }
+            match (auth.as_str(), secret) {
+                ("oauth2", Some(s)) => {
+                    let mut parts = vec!["TYPE iceberg".to_string()];
+                    if let Some(c) = &s.client_id {
+                        parts.push(format!("CLIENT_ID {}", sql_lit(c)));
+                    }
+                    if let Some(c) = &s.client_secret {
+                        parts.push(format!("CLIENT_SECRET {}", sql_lit(c)));
+                    }
+                    if let Some(u) = oauth2_server_uri {
+                        parts.push(format!("OAUTH2_SERVER_URI {}", sql_lit(u)));
+                    }
+                    out.push(format!("CREATE TEMPORARY SECRET lake_catalog ({})", parts.join(", ")));
+                }
+                ("token", Some(s)) => {
+                    if let Some(t) = &s.token {
+                        out.push(format!("CREATE TEMPORARY SECRET lake_catalog (TYPE iceberg, TOKEN {})", sql_lit(t)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// The prefixes the reader's DuckDB may reach for this connection.
+fn allowed_prefixes(config: &LakeConfig, out_dir: Option<&Path>) -> Vec<String> {
+    let mut v: Vec<String> = out_dir.map(|d| d.to_string_lossy().to_string()).into_iter().collect();
+    match config {
+        LakeConfig::S3 { bucket, prefix, endpoint, .. } => {
+            v.push(format!("s3://{bucket}/{prefix}"));
+            if let Some(e) = endpoint {
+                v.push(e.clone());
+            }
+        }
+        LakeConfig::IcebergRest { uri, oauth2_server_uri, .. } => {
+            v.push(uri.clone());
+            v.extend(oauth2_server_uri.clone());
+            // Vended table locations: the catalog decides; s3:// is reachable only with the
+            // credentials it vends for that table.
+            v.push("s3://".into());
+        }
+        LakeConfig::Lance { uri, .. } => v.push(uri.clone()),
+    }
+    v
+}
+
+/// Run one job inside the reader process (`alephgrid reader`).
+pub fn run_reader_job(job: &ReaderJob) -> ReaderReply {
+    match reader_inner(job) {
+        Ok(r) => r,
+        Err(e) => ReaderReply { ok: false, error: Some(format!("{e:#}")), snapshot: None, files: None, rows: 0, columns: vec![], listing: None },
+    }
+}
+
+fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    conn.execute_batch("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;")?;
+    if let Some(d) = &job.extension_dir {
+        conn.execute_batch(&format!("SET extension_directory = {};", sql_lit(&d.to_string_lossy())))?;
+    }
+    let needs: &[&str] = match job.config {
+        LakeConfig::S3 { .. } => &["httpfs", "aws"],
+        LakeConfig::IcebergRest { .. } => &["httpfs", "aws", "avro", "iceberg"],
+        LakeConfig::Lance { .. } => &["httpfs", "aws", "lance"],
+    };
+    for ext in needs {
+        conn.execute_batch(&format!("LOAD {ext};")).with_context(|| format!("the {ext} extension is not installed: run `alephgrid extensions install`"))?;
+    }
+    for s in secret_sql(&job.config, job.secret.as_ref()) {
+        conn.execute_batch(&s)?;
+    }
+    if let LakeConfig::IcebergRest { uri, warehouse, endpoint_type, .. } = &job.config {
+        let mut opts = vec!["TYPE iceberg".to_string()];
+        match endpoint_type.as_str() {
+            "s3_tables" => opts.push("ENDPOINT_TYPE s3_tables".into()),
+            "glue" => opts.push("ENDPOINT_TYPE glue".into()),
+            _ => opts.push(format!("ENDPOINT {}", sql_lit(uri))),
+        }
+        if job.secret.is_some() {
+            opts.push("SECRET lake_catalog".into());
+        }
+        conn.execute_batch(&format!("ATTACH {} AS lake ({});", sql_lit(warehouse), opts.join(", ")))?;
+    }
+    // Egress allow-list and no more configuration changes from here on.
+    let allowed: Vec<String> = allowed_prefixes(&job.config, job.out.as_deref().and_then(Path::parent)).iter().map(|p| sql_lit(p)).collect();
+    conn.execute_batch(&format!("SET allowed_directories = [{}]; SET enable_external_access = false; SET lock_configuration = true;", allowed.join(", ")))?;
+
+    let mut reply = ReaderReply { ok: true, error: None, snapshot: None, files: None, rows: 0, columns: vec![], listing: None };
+    if job.action == "list" {
+        let listing = match &job.config {
+            LakeConfig::IcebergRest { .. } => {
+                let mut s = conn.prepare("SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'lake' ORDER BY 1, 2 LIMIT 1000")?;
+                let r = s.query_map([], |r| Ok(json!({ "namespace": r.get::<_, String>(0)?, "table": r.get::<_, String>(1)? })))?;
+                json!(r.collect::<duckdb::Result<Vec<_>>>()?)
+            }
+            LakeConfig::S3 { bucket, prefix, .. } => {
+                let glob = format!("s3://{bucket}/{prefix}**/*.parquet");
+                let mut s = conn.prepare(&format!("SELECT file FROM glob({}) LIMIT 1000", sql_lit(&glob)))?;
+                let r = s.query_map([], |r| r.get::<_, String>(0))?;
+                json!(r.collect::<duckdb::Result<Vec<_>>>()?)
+            }
+            LakeConfig::Lance { uri, .. } => json!([uri]),
+        };
+        reply.listing = Some(listing);
+        return Ok(reply);
+    }
+    // Pin the source and define `src` over exactly that version.
+    let source = job.source.clone().unwrap_or_default();
+    let src_sql = match &job.config {
+        LakeConfig::IcebergRest { .. } => {
+            let (ns, table) = source.rsplit_once('.').ok_or_else(|| anyhow!("name the table as namespace.table"))?;
+            ident_ok(ns, "namespace", ".")?;
+            ident_ok(table, "table", "")?;
+            let qualified = format!("lake.{}.{}", alephgrid_core::sql::ident(ns), alephgrid_core::sql::ident(table));
+            let snap = match &job.snapshot {
+                Some(s) => s.clone(),
+                None => conn
+                    .query_row(&format!("SELECT CAST(snapshot_id AS VARCHAR) FROM iceberg_snapshots({qualified}) ORDER BY timestamp_ms DESC LIMIT 1"), [], |r| r.get::<_, String>(0))
+                    .context("reading the table's current snapshot")?,
+            };
+            if !snap.chars().all(|c| c.is_ascii_digit()) {
+                bail!("a snapshot id is a number");
+            }
+            reply.snapshot = Some(snap.clone());
+            format!("SELECT * FROM {qualified} AT (VERSION => {snap})")
+        }
+        LakeConfig::S3 { bucket, prefix, .. } => {
+            let sub = if source.is_empty() { "**/*.parquet".to_string() } else { source.clone() };
+            ident_ok(&sub, "path", "/*=")?;
+            let glob = format!("s3://{bucket}/{prefix}{sub}");
+            let mut s = conn.prepare(&format!("SELECT filename, size, CAST(last_modified AS VARCHAR) FROM read_blob({}) ORDER BY filename LIMIT 10000", sql_lit(&glob)))?;
+            let files: Vec<(String, i64, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<duckdb::Result<_>>()?;
+            if files.is_empty() {
+                bail!("no Parquet files under {glob}");
+            }
+            let listing: Vec<Value> = files.iter().map(|(f, s, m)| json!({ "file": f, "size": s, "modified": m })).collect();
+            let digest = alephgrid_auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&listing)?));
+            if let Some(want) = &job.snapshot {
+                if want != &digest {
+                    bail!("the files changed since this source was pinned ({want}); query it again to pin the current files");
+                }
+            }
+            reply.snapshot = Some(digest);
+            reply.files = Some(listing);
+            let list: Vec<String> = files.iter().map(|(f, _, _)| sql_lit(f)).collect();
+            format!("SELECT * FROM read_parquet([{}])", list.join(", "))
+        }
+        LakeConfig::Lance { uri, .. } => {
+            let version = job.snapshot.clone();
+            if let Some(v) = &version {
+                if !v.chars().all(|c| c.is_ascii_digit()) {
+                    bail!("a Lance version is a number");
+                }
+            }
+            reply.snapshot = version.clone();
+            match version {
+                Some(v) => format!("SELECT * FROM lance_scan({}, version => {v})", sql_lit(uri)),
+                None => format!("SELECT * FROM lance_scan({})", sql_lit(uri)),
+            }
+        }
+    };
+    conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
+    if job.action == "pin" {
+        return Ok(reply);
+    }
+    let sql = job.sql.clone().unwrap_or_else(|| "SELECT * FROM src".into());
+    let out = job.out.clone().ok_or_else(|| anyhow!("no output file"))?;
+    let limit = job.limit.clamp(1, MAX_ROWS);
+    conn.execute_batch(&format!("COPY (SELECT * FROM ({sql}) LIMIT {limit}) TO {} (FORMAT parquet);", sql_lit(&out.to_string_lossy())))?;
+    reply.rows = conn.query_row(&format!("SELECT count(*) FROM read_parquet({})", sql_lit(&out.to_string_lossy())), [], |r| r.get::<_, i64>(0))? as u64;
+    let mut s = conn.prepare(&format!("SELECT column_name || ': ' || column_type FROM (DESCRIBE SELECT * FROM read_parquet({}))", sql_lit(&out.to_string_lossy())))?;
+    reply.columns = s.query_map([], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<_>>()?;
+    Ok(reply)
+}
+
+/// `alephgrid reader`: read one job from stdin, answer on stdout, exit.
+pub fn reader_main() -> Result<()> {
+    let mut input = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+    let job: ReaderJob = serde_json::from_str(&input).context("the reader job")?;
+    let reply = run_reader_job(&job);
+    let mut out = std::io::stdout();
+    writeln!(out, "{}", serde_json::to_string(&reply)?)?;
+    Ok(())
+}
+
+/// Run a job in a fresh reader process with a cleared environment (plus what the AWS
+/// credential chain needs when the connection uses it) and a time limit.
+pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
+    let exe = std::env::current_exe()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("reader").env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let chain = matches!(&job.config, LakeConfig::S3 { auth, .. } | LakeConfig::Lance { auth, .. } | LakeConfig::IcebergRest { auth, .. } if auth == "credential_chain");
+    if chain {
+        for k in ["HOME", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN"] {
+            if let Ok(v) = std::env::var(k) {
+                cmd.env(k, v);
+            }
+        }
+    }
+    let input = serde_json::to_vec(job)?;
+    let reply = tokio::task::spawn_blocking(move || -> Result<ReaderReply> {
+        let mut child = cmd.spawn().context("starting the reader")?;
+        child.stdin.take().ok_or_else(|| anyhow!("reader stdin"))?.write_all(&input)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(JOB_SECONDS);
+        loop {
+            if child.try_wait()?.is_some() {
+                break;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                bail!("the lake read took longer than {JOB_SECONDS} s and was stopped");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let out = child.wait_with_output()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        serde_json::from_str(text.lines().last().unwrap_or("")).with_context(|| format!("the reader failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")))
+    })
+    .await??;
+    if !reply.ok {
+        bail!(crate::auth::bad_request(reply.error.clone().unwrap_or_else(|| "the lake read failed".into())));
+    }
+    Ok(reply)
+}
+
+// ------------------------------------------------------------------ handles
+
+/// Where handles live.
+pub fn handles_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(".handles")
+}
+
+/// A lake result: the Parquet file and where it came from.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Handle {
+    pub id: String,
+    pub connection: String,
+    pub space_id: String,
+    /// The pinned source (docs/TARGET_ARCHITECTURE.md §7: SourceRef).
+    pub source_ref: Value,
+    pub sql: String,
+    pub rows: u64,
+    pub columns: Vec<String>,
+    pub created_by: String,
+    pub created_at: u64,
+}
+
+/// Read a lake source pinned to its current (or a given) version into a new handle.
+pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str) -> Result<(Handle, Vec<Value>)> {
+    if let Some(q) = &sql {
+        // The server's SQL policy: one read-only SELECT, no file, network or system functions.
+        let parser = duckdb::Connection::open_in_memory()?;
+        alephgrid_core::sqlpolicy::check_select(&parser, &["src".to_string()], q).map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+    }
+    let dir = handles_dir(&state.config.data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let id = crate::auth::random_id();
+    let out = dir.join(format!("{id}.parquet"));
+    let job = ReaderJob {
+        jti: crate::auth::random_id(),
+        config: conn.config.clone(),
+        secret: { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || secret_of(&s.auth.store, &c)).await?? },
+        action: "query".into(),
+        source: source.clone(),
+        snapshot,
+        sql: sql.clone(),
+        out: Some(out.clone()),
+        extension_dir: Some(state.config.data_dir.join("extensions")),
+        limit: MAX_ROWS,
+    };
+    let reply = run_job(&job).await?;
+    if !out.starts_with(&dir) || !out.exists() {
+        bail!("the reader wrote no result");
+    }
+    let source_ref = json!({ "connection": conn.id, "kind": serde_json::to_value(&conn.config)?["kind"], "source": source, "snapshot": reply.snapshot, "files": reply.files });
+    let h = Handle { id: id.clone(), connection: conn.id.clone(), space_id: conn.space_id.clone(), source_ref, sql: sql.unwrap_or_else(|| "SELECT * FROM src".into()), rows: reply.rows, columns: reply.columns, created_by: by.into(), created_at: crate::auth::now_ms() };
+    std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&h)?)?;
+    let preview = preview(&out, PREVIEW_ROWS)?;
+    Ok((h, preview))
+}
+
+/// The first rows of a handle, read by a locked-down in-memory engine.
+pub fn preview(file: &Path, n: usize) -> Result<Vec<Value>> {
+    let conn = duckdb::Connection::open_in_memory()?;
+    let dir = file.parent().ok_or_else(|| anyhow!("no directory"))?;
+    conn.execute_batch(&format!(
+        "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        sql_lit(&dir.to_string_lossy())
+    ))?;
+    let mut s = conn.prepare(&format!("SELECT CAST(to_json(x) AS VARCHAR) FROM read_parquet({}) x LIMIT {n}", sql_lit(&file.to_string_lossy())))?;
+    let r = s.query_map([], |r| r.get::<_, String>(0))?;
+    r.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
+}
+
+pub fn handle(data_dir: &Path, id: &str) -> Result<Handle> {
+    if !id.chars().all(|c| c.is_ascii_hexdigit()) || id.len() != 16 {
+        bail!(crate::auth::not_found("no such handle"));
+    }
+    let text = std::fs::read(handles_dir(data_dir).join(format!("{id}.json"))).map_err(|_| crate::auth::not_found("no such handle"))?;
+    Ok(serde_json::from_slice(&text)?)
+}
+
+/// `alephgrid extensions install [--dir DIR]`: install the lakehouse extensions (httpfs, aws,
+/// avro, iceberg, lance) for this DuckDB version from DuckDB's repository. DuckDB checks each
+/// extension's signature; unsigned ones are refused. Run once with network access; servers
+/// then load them offline from `<data dir>/extensions`.
+pub fn install_extensions(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let conn = duckdb::Connection::open_in_memory()?;
+    conn.execute_batch(&format!("SET extension_directory = {}; SET allow_unsigned_extensions = false;", sql_lit(&dir.to_string_lossy())))?;
+    for ext in ["httpfs", "aws", "avro", "iceberg"] {
+        conn.execute_batch(&format!("INSTALL {ext}; LOAD {ext};")).with_context(|| format!("installing {ext}"))?;
+        println!("installed {ext}");
+    }
+    match conn.execute_batch("INSTALL lance FROM core; LOAD lance;").or_else(|_| conn.execute_batch("INSTALL lance; LOAD lance;")) {
+        Ok(()) => println!("installed lance"),
+        Err(e) => println!("lance not available for this DuckDB version ({e}); Lance connections will not work"),
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------- HTTP (space owners)
+
+pub mod routes {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::{Extension, Json};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    use crate::auth::{Cap, Principal};
+    use crate::http::{blocking, ApiResult};
+    use crate::state::Shared;
+
+    /// `GET /api/spaces/{id}/lake`: the space's connections (members who can view).
+    pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            blocking(move || {
+                state.auth.require_space(&p, &id, Cap::View)?;
+                Ok(json!(super::list(&state.auth.store, &id)?))
+            })
+            .await?,
+        ))
+    }
+
+    #[derive(Deserialize)]
+    pub struct CreateBody {
+        name: String,
+        config: super::LakeConfig,
+        #[serde(default)]
+        secret: Option<super::LakeSecret>,
+    }
+
+    /// `POST /api/spaces/{id}/lake {name, config, secret?}` (owners, people only).
+    pub async fn create(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            blocking(move || {
+                if !p.is_person() {
+                    return Err(crate::auth::forbidden("add lake connections with a token"));
+                }
+                let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+                let c = super::create(&state.auth.store, &id, &b.name, &b.config, b.secret.as_ref(), &p.actor())?;
+                state.auth.audit(&p, "lake_connection_created", Some(&space.org_id), Some(&id), None, json!({ "connection": c.id, "name": c.name, "kind": json!(c.config)["kind"] }));
+                Ok(json!(c))
+            })
+            .await?,
+        ))
+    }
+
+    /// `DELETE /api/spaces/{id}/lake/{conn}` (owners).
+    pub async fn revoke(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, conn)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
+        blocking(move || {
+            let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+            super::get(&state.auth.store, &conn)?.filter(|c| c.space_id == id).ok_or_else(|| crate::auth::not_found("connection not found"))?;
+            super::revoke(&state.auth.store, &conn)?;
+            state.auth.audit(&p, "lake_connection_revoked", Some(&space.org_id), Some(&id), None, json!({ "connection": conn }));
+            Ok(())
+        })
+        .await?;
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    /// `POST /api/spaces/{id}/lake/{conn}/test`: list what the connection reaches (owners).
+    pub async fn test(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, conn)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (s, pp, i, c) = (state.clone(), p.clone(), id.clone(), conn.clone());
+        let (c, secret) = blocking(move || {
+            s.auth.require_space(&pp, &i, Cap::ManageSpace)?;
+            let c = super::get(&s.auth.store, &c)?.filter(|x| x.space_id == i).ok_or_else(|| crate::auth::not_found("connection not found"))?;
+            let secret = super::secret_of(&s.auth.store, &c.id)?;
+            Ok((c, secret))
+        })
+        .await?;
+        let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
+        let r = super::run_job(&job).await?;
+        Ok(Json(json!({ "ok": true, "listing": r.listing })))
+    }
+}

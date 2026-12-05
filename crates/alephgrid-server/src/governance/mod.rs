@@ -2,6 +2,7 @@
 //! budgets, runs, changesets and the receipt ledger.
 
 pub mod changesets;
+pub mod lake;
 pub mod ledger;
 pub mod runs;
 pub mod scopes;

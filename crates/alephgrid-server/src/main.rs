@@ -305,6 +305,11 @@ async fn main() -> Result<()> {
         Some("health") => return health_command().await,
         Some("diagnose") => return diagnose_command(),
         Some("open") => return open_command(),
+        Some("reader") => return alephgrid_server::governance::lake::reader_main(),
+        Some("extensions") => {
+            let dir = std::env::args().skip(2).collect::<Vec<_>>().windows(2).find(|w| w[0] == "--dir").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| PathBuf::from("./alephgrid-data/extensions"));
+            return alephgrid_server::governance::lake::install_extensions(&dir);
+        }
         Some("receipts") => {
             init_logging(LogFormat::Text);
             return alephgrid_server::governance::ledger::command(std::env::args().skip(2).collect());

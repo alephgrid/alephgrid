@@ -17,8 +17,8 @@ use crate::auth::{Auth, AuthMode, Principal, SpaceRole};
 /// The scope a tool needs, or `None` for a tool agents may never call.
 pub fn tool_scope(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" => "read",
-        "propose_saved_query" | "proposal_status" | "propose_table_from_query" | "propose_sql_change" | "propose_append_rows" | "propose_descriptions" | "changeset_status" | "list_changesets" | "withdraw_changeset" => "propose",
+        "list_lake_connections" | "browse_lake" | "query_lake" | "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" => "read",
+        "propose_table_from_lake" | "propose_saved_query" | "proposal_status" | "propose_table_from_query" | "propose_sql_change" | "propose_append_rows" | "propose_descriptions" | "changeset_status" | "list_changesets" | "withdraw_changeset" => "propose",
         _ => return None,
     })
 }

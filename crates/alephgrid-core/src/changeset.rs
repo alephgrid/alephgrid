@@ -37,6 +37,10 @@ pub enum ChangeOp {
     AppendRows { table: String, columns: Vec<String>, rows: Vec<Vec<Value>> },
     /// Set table and column descriptions (applied with source `agent`).
     SetDescriptions { items: Vec<crate::descriptions::Description> },
+    /// A new table from a Parquet file the server wrote into the workbook's upload directory
+    /// (a pinned lake read, docs/TARGET_ARCHITECTURE.md flow 4). Built only by the server, never
+    /// from an agent's input; `source` records where the rows came from.
+    ImportFile { path: String, name: String, #[serde(default)] source: Value },
 }
 
 /// Most rows [`ChangeOp::AppendRows`] may carry.
@@ -181,6 +185,7 @@ impl Workbook {
             ChangeOp::CreateTableFromQuery { name, .. } => vec![name.clone()],
             ChangeOp::AppendRows { table, .. } => vec![self.existing_table(table)?],
             ChangeOp::SetDescriptions { .. } => vec!["_rf_descriptions".to_string()],
+            ChangeOp::ImportFile { name, .. } => vec![name.clone()],
         })
     }
 
@@ -196,6 +201,7 @@ impl Workbook {
         match op {
             ChangeOp::SqlChange { sql, params } => Ok(serde_json::to_value(self.sql_change(sql, params)?)?),
             ChangeOp::CreateTableFromQuery { name, sql } => Ok(serde_json::to_value(self.create_table_from_query(name, sql)?)?),
+            ChangeOp::ImportFile { path, name, .. } => Ok(serde_json::to_value(self.import_file(std::path::Path::new(path), Some(name))?)?),
             ChangeOp::SetDescriptions { items } => {
                 let author = self.txn_actor.clone().unwrap_or_default();
                 self.set_descriptions(items, "agent", &author)
