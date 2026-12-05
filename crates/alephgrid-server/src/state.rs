@@ -1293,6 +1293,7 @@ impl AppState {
         migrate_to_spaces(&config.data_dir, &store)?;
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
         auth.ledger = Some(crate::governance::ledger::Ledger::open(&control)?);
+        auth.wid = Some(crate::governance::broker::Wid::open(&control)?);
         if config.auth.mode == crate::auth::AuthMode::Local && !config.auth.trust_loopback {
             auth.local = Some(crate::auth::local::LocalAuth::new(&control)?);
         }

@@ -953,7 +953,7 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 return Ok(json!({ "connection": conn.id, "listing": r.listing }));
             }
             let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
-            let (h, rows) = crate::governance::lake::query(state, &conn, text("source"), text("sql"), text("snapshot"), &format!("agent:{}", a.conn.id))
+            let (h, rows) = crate::governance::lake::query(state, &conn, text("source"), text("sql"), text("snapshot"), &format!("agent:{}", a.conn.id), a.conn.on_behalf_of.as_ref().map(|u| format!("user:{u}")))
                 .await
                 .map_err(|e| tool_err(format!("{e:#}"), "fix the query (SELECT … FROM src) or the source"))?;
             if rows.iter().any(|r| r.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.contains(' '))))) {

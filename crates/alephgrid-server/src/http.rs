@@ -292,6 +292,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
+        .route("/.well-known/jwks.json", get(jwks))
         .route("/.well-known/oauth-authorization-server", get(crate::auth::oauth::as_metadata))
         .route("/.well-known/oauth-protected-resource", get(crate::auth::oauth::resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(crate::auth::oauth::resource_metadata))
@@ -1386,4 +1387,11 @@ async fn admin_receipts(State(state): State<Shared>, Extension(p): Extension<Pri
     })
     .await?;
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+/// `/.well-known/jwks.json`: the workload identity key that third parties (AWS STS, catalogs)
+/// trust for on-behalf-of reads.
+async fn jwks(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let w = state.auth.wid.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no workload identity key"))?;
+    Ok(Json(w.jwks()))
 }

@@ -48,8 +48,13 @@ pub enum LakeConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         endpoint: Option<String>,
-        /// `credential_chain` (instance role, IRSA, SSO, environment) or `static`.
+        /// `credential_chain` (instance role, IRSA, SSO, environment), `static`, or
+        /// `on_behalf_of` (the person's own identity through `role_arn`, backlog E10).
         auth: String,
+        /// With `on_behalf_of`: the IAM role whose trust policy names this server as issuer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        role_arn: Option<String>,
     },
     IcebergRest {
         /// The catalog's REST endpoint; https, or http on loopback.
@@ -148,7 +153,13 @@ impl LakeConfig {
             Ok(())
         };
         match self {
-            LakeConfig::S3 { region, bucket, prefix, endpoint, auth } => {
+            LakeConfig::S3 { region, bucket, prefix, endpoint, auth, role_arn } => {
+                if auth == "on_behalf_of" {
+                    let arn = role_arn.as_deref().unwrap_or("");
+                    if !arn.starts_with("arn:aws:iam::") || arn.contains(['\'', '"', ' ']) {
+                        bail!(crate::auth::bad_request("on_behalf_of needs role_arn (arn:aws:iam::…:role/…)"));
+                    }
+                }
                 ident_ok(region, "region", "")?;
                 ident_ok(bucket, "bucket", "")?;
                 if !prefix.is_empty() {
@@ -157,7 +168,7 @@ impl LakeConfig {
                 if let Some(e) = endpoint {
                     url_ok(e, "endpoint")?;
                 }
-                auth_ok(auth, &["credential_chain", "static"])
+                auth_ok(auth, &["credential_chain", "static", "on_behalf_of"])
             }
             LakeConfig::IcebergRest { uri, warehouse, endpoint_type, region, auth, oauth2_server_uri } => {
                 url_ok(uri, "uri")?;
@@ -618,7 +629,7 @@ pub struct Handle {
 }
 
 /// Read a lake source pinned to its current (or a given) version into a new handle.
-pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str) -> Result<(Handle, Vec<Value>)> {
+pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>) -> Result<(Handle, Vec<Value>)> {
     if let Some(q) = &sql {
         // The server's SQL policy: one read-only SELECT, no file, network or system functions.
         let parser = duckdb::Connection::open_in_memory()?;
@@ -628,10 +639,26 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
     std::fs::create_dir_all(&dir)?;
     let id = crate::auth::random_id();
     let out = dir.join(format!("{id}.parquet"));
+    // On-behalf-of (E10): the person's own short-lived credentials, never the connection's.
+    let (config, secret) = match &conn.config {
+        LakeConfig::S3 { region, bucket, prefix, endpoint, auth, role_arn } if auth == "on_behalf_of" => {
+            let subject = subject.ok_or_else(|| crate::auth::forbidden("read this connection: it reads as a person, and none is behind this request"))?;
+            let issuer = state.auth.config.public_url.clone().ok_or_else(|| crate::auth::bad_request("on-behalf-of reads need --public-url (the issuer AWS trusts)"))?;
+            let wid = state.auth.wid.as_ref().ok_or_else(|| anyhow!("no workload identity key"))?;
+            let token = wid.token(&issuer, &subject, "sts.amazonaws.com", json!({ "connection": conn.id }))?;
+            let session = format!("alephgrid-{}", subject.replace([':', '@'], "-").chars().take(48).collect::<String>());
+            let creds = super::broker::assume_role(region, role_arn.as_deref().unwrap_or(""), &token, &session, &super::broker::read_policy(bucket, prefix)).await?;
+            (
+                LakeConfig::S3 { region: region.clone(), bucket: bucket.clone(), prefix: prefix.clone(), endpoint: endpoint.clone(), auth: "static".into(), role_arn: None },
+                Some(LakeSecret { key_id: Some(creds.key_id.clone()), secret: Some(creds.secret.to_string()), session_token: Some(creds.session_token.to_string()), ..Default::default() }),
+            )
+        }
+        _ => (conn.config.clone(), { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || secret_of(&s.auth.store, &c)).await?? }),
+    };
     let job = ReaderJob {
         jti: crate::auth::random_id(),
-        config: conn.config.clone(),
-        secret: { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || secret_of(&s.auth.store, &c)).await?? },
+        config,
+        secret,
         action: "query".into(),
         source: source.clone(),
         snapshot,

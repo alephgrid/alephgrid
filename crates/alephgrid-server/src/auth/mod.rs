@@ -368,6 +368,8 @@ pub struct Auth {
     pub local: Option<local::LocalAuth>,
     /// The receipt ledger's signing key; set by the server at start.
     pub ledger: Option<crate::governance::ledger::Ledger>,
+    /// The workload identity key for on-behalf-of lake reads; set by the server at start.
+    pub wid: Option<crate::governance::broker::Wid>,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -536,6 +538,7 @@ impl Auth {
             oidc,
             local: None,
             ledger: None,
+            wid: None,
         };
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;
