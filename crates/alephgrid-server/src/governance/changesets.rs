@@ -510,6 +510,90 @@ pub mod regions {
         Ok(StatusCode::NO_CONTENT)
     }
 
+    #[derive(Deserialize)]
+    pub struct PageQuery {
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        limit: Option<u64>,
+    }
+
+    /// A page of a Parquet handle of `space`, read by a locked-down in-memory engine.
+    fn handle_page(state: &Shared, space: &str, handle: &str, offset: u64, limit: u64) -> anyhow::Result<alephgrid_core::RegionPage> {
+        let h = crate::governance::lake::handle(&state.config.data_dir, handle)?;
+        if h.space_id != space {
+            anyhow::bail!(crate::auth::not_found("no such handle"));
+        }
+        let file = crate::governance::lake::handles_dir(&state.config.data_dir).join(format!("{handle}.parquet"));
+        let conn = duckdb::Connection::open_in_memory()?;
+        let dir = file.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        conn.execute_batch(&format!(
+            "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+            alephgrid_core::sql::lit(&dir)
+        ))?;
+        let (columns, rows, total) = alephgrid_core::regions::page_of(&conn, &format!("SELECT * FROM read_parquet({})", alephgrid_core::sql::lit(&file.to_string_lossy())), "", offset, limit.min(1000))?;
+        Ok(alephgrid_core::RegionPage { columns, rows, total, editable: false })
+    }
+
+    /// `GET /api/workbooks/{id}/regions/{region}/rows?offset&limit`: what the grid draws.
+    /// Tables page from the workbook; handles and refreshed lake regions from their Parquet.
+    pub async fn rows(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, region)): Path<(String, String)>, axum::extract::Query(q): axum::extract::Query<PageQuery>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        let (space, role) = crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View)).await?;
+        let limit = q.limit.unwrap_or(200);
+        let rid = region.clone();
+        let found = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| Ok(wb.regions(None)?.into_iter().find(|r| r.id == rid))).await?;
+        let Some(r) = found else { return Err(crate::auth::not_found("region not found").into()) };
+        let page = match &r.relation {
+            alephgrid_core::RegionRelation::Table { .. } => {
+                let rid = region.clone();
+                let mut page = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.region_page(&rid, q.offset, limit)).await?.ok_or_else(|| crate::auth::not_found("region not found"))?;
+                page.editable = role >= crate::auth::SpaceRole::Editor && p.is_person();
+                page
+            }
+            alephgrid_core::RegionRelation::Handle { handle } => {
+                let (s, sp, h) = (state.clone(), space.id.clone(), handle.clone());
+                crate::http::blocking(move || handle_page(&s, &sp, &h, q.offset, limit)).await?
+            }
+            alephgrid_core::RegionRelation::Lake { .. } => {
+                let Some(h) = r.overlay.get("handle").and_then(Value::as_str).map(str::to_string) else {
+                    return Err(crate::auth::conflict("this lake region has not been read yet; refresh it").into());
+                };
+                let (s, sp) = (state.clone(), space.id.clone());
+                crate::http::blocking(move || handle_page(&s, &sp, &h, q.offset, limit)).await?
+            }
+        };
+        Ok(Json(json!(page)))
+    }
+
+    /// `POST /api/workbooks/{id}/regions/{region}/refresh` (editors): read a lake region at its
+    /// pinned snapshot into a handle (with a receipt) and remember the handle.
+    pub async fn refresh(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, region)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        let (space, _) = crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::Edit)).await?;
+        let rid = region.clone();
+        let found = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| Ok(wb.regions(None)?.into_iter().find(|r| r.id == rid))).await?;
+        let Some(r) = found else { return Err(crate::auth::not_found("region not found").into()) };
+        let alephgrid_core::RegionRelation::Lake { connection, source, snapshot } = r.relation.clone() else {
+            return Err(crate::auth::bad_request("only lake regions are refreshed").into());
+        };
+        let (s, c) = (state.clone(), connection.clone());
+        let conn = crate::http::blocking(move || crate::governance::lake::get(&s.auth.store, &c)).await?;
+        let conn = conn.filter(|c| c.space_id == space.id).ok_or_else(|| crate::auth::not_found("connection not found"))?;
+        let subject = crate::governance::broker::subject_of(&p, None);
+        let pin = if snapshot.is_empty() { None } else { Some(snapshot) };
+        let (h, _) = crate::governance::lake::query(&state, &conn, Some(source), None, pin, &p.actor(), subject).await.map_err(crate::http::ApiError::from)?;
+        let mut overlay = if r.overlay.is_object() { r.overlay.clone() } else { json!({}) };
+        overlay["handle"] = json!(h.id);
+        let actor = p.actor();
+        let rid = region.clone();
+        super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.acting_as(&actor, |wb| wb.update_region(&rid, None, None, None, Some(overlay)))).await?;
+        if let Ok(hd) = state.get(&id) {
+            let _ = hd.events.send(crate::ws::Event::Resync { revision: None });
+        }
+        Ok(Json(json!({ "handle": h.id, "rows": h.rows, "source_ref": h.source_ref })))
+    }
+
     /// `DELETE /api/workbooks/{id}/regions/{region}` (editors)
     pub async fn remove(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, region)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
         allowed(&state, &p, &id, Cap::Edit).await?;

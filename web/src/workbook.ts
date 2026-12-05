@@ -40,6 +40,7 @@ import { CommentsPane } from "./commentspane";
 import { SheetChartsLayer } from "./sheetcharts";
 import { setTheme, THEME_CHOICES, themeButton, themePreference } from "./theme";
 import { shareDialog } from "./share";
+import { label as regionLabel, RegionLayer, regionApi } from "./regions";
 
 const FILTER_OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
   { value: "eq", label: "is equal to", needsValue: true },
@@ -223,6 +224,8 @@ export class WorkbookScreen {
   private commentsPane: CommentsPane | null = null;
   /** S.09: the open range chart, redrawn when the sheet changes. */
   private chartsLayer!: SheetChartsLayer;
+  /** Tables, results and lake reads placed in the open sheet (E8). */
+  private regionLayer = new RegionLayer(() => this.regionsChanged());
   /** S.10: the open sheet's colour and validation rules. */
   private sheetRules: SheetRules = { colors: [], validations: [] };
   /** S.01: the sheet format toolbar (hidden for tables). */
@@ -300,22 +303,33 @@ export class WorkbookScreen {
         frozenRows: () => this.isSheet() ? (this.sheets.find((s) => this.active?.kind === "sheet" && s.index === this.active.index)?.frozen_rows ?? 0) : 0,
         format: (value, column) => displayValue(value, column, this.presentation.formats[column.name]),
         color: (value, column) => cellColor(value, column.name, this.presentation.rules),
-        rowCount: () => (this.isSheet() ? this.sheetDims.rows : this.view?.row_count ?? 0),
+        rowCount: () => (this.isSheet() ? Math.max(this.sheetDims.rows, this.regionLayer.extentRows() + 20) : this.view?.row_count ?? 0),
         columns: () => (this.isSheet() ? this.sheetCols : this.view?.columns ?? []),
         canAppend: () => !this.isSheet() && (this.view?.can_append ?? false),
         choices: (column: string) => this.isSheet() ? this.sheetChoices() : this.rules.filter(r => r.column === column && r.rule.kind === "one_of").flatMap(r => r.rule.kind === "one_of" ? r.rule.values : []),
         sort: () => (this.isSheet() ? [] : this.spec.sort),
         filters: () => (this.isSheet() ? [] : this.spec.filters),
         value: (r, c) => this.cache.value(r, c),
-        ensure: (a, b, c0, c1) => (this.isSheet() ? this.sheetCache.ensure(a, b) : this.cache.ensure(a, b, c0, c1)),
+        ensure: (a, b, c0, c1) => {
+          if (!this.isSheet()) return this.cache.ensure(a, b, c0, c1);
+          this.regionLayer.ensure(a, b);
+          this.sheetCache.ensure(a, b);
+        },
         mode: () => (this.isSheet() ? "sheet" : "table"),
         cell: (r, c) => {
+          const hit = this.regionLayer.hit(r, c);
+          if (hit) return this.regionLayer.cell(hit);
           const cell = this.sheetCache.cell(r, c);
           return cell ? { text: cell[0], align: cell[1] } : cell;
         },
-        style: (r, c) => this.ruleStyle(r, c),
+        style: (r, c) => {
+          const hit = this.regionLayer.hit(r, c);
+          return hit ? this.regionLayer.style(hit) : this.ruleStyle(r, c);
+        },
         comment: (r, c) => this.commentCells.has(`${r}:${c}`),
         editText: (r, c) => {
+          const hit = this.regionLayer.hit(r, c);
+          if (hit) return this.regionLayer.cell(hit)?.text ?? "";
           const cell = this.sheetCache.cell(r, c);
           return cell ? cell[2] ?? cell[0] : "";
         },
@@ -1275,6 +1289,8 @@ export class WorkbookScreen {
     const info = this.sheets.find((s) => s.index === index);
     if (!info) return;
     this.active = { kind: "sheet", index, name: info.name };
+    this.regionLayer.clear();
+    void this.regionLayer.load(this.meta.id, index);
     this.presentation = emptyPresentation();
     this.grid.setLabel(`Sheet ${info.name}`);
     this.applySheetInfo(info, true);
@@ -1307,6 +1323,8 @@ export class WorkbookScreen {
   private async refreshSheet(): Promise<void> {
     if (this.active?.kind !== "sheet") return;
     const index = this.active.index;
+    // A region's table may have changed too.
+    void this.regionLayer.reload();
     // Cell values may have changed: look the active cell's error up again when data arrives.
     this.cellNoteKey = "";
     try {
@@ -1602,6 +1620,15 @@ export class WorkbookScreen {
   private async commitEdits(edits: GridEdit[], force = false, rebased = false): Promise<boolean> {
     if (!edits.length) return true;
     if (this.active?.kind === "sheet") {
+      const inRegion = edits.filter((e) => this.regionLayer.hit(e.r, e.c));
+      if (inRegion.length) {
+        const hit = this.regionLayer.hit(inRegion[0].r, inRegion[0].c)!;
+        this.refuse(hit.region.info.relation.kind === "table"
+          ? `These cells show the table ${hit.region.info.relation.name}; open the table to change it.`
+          : "These cells show a read-only result; it cannot be edited here.");
+        edits = edits.filter((e) => !this.regionLayer.hit(e.r, e.c));
+        if (!edits.length) return false;
+      }
       const index = this.active.index;
       const [only] = edits;
       return this.inSheetOrder(async () => {
@@ -2978,6 +3005,49 @@ export class WorkbookScreen {
     showMenu(items, x, y);
   }
 
+  /** Grow the sheet's columns to show every region, and redraw. */
+  private regionsChanged(): void {
+    if (this.isSheet() && this.regionLayer.extentCols() + 2 > this.sheetDims.cols) {
+      const cols = this.regionLayer.extentCols() + 6;
+      this.sheetDims = { rows: this.sheetDims.rows, cols };
+      this.sheetCols = sheetColumns(cols);
+      this.sheetCache.columns = cols;
+      this.grid.setColumns(this.sheetWidths());
+    }
+    this.grid.invalidate();
+  }
+
+  /** Cell menu entries for placing, opening, refreshing and removing regions (E8). */
+  private regionMenu(r: number, c: number): MenuItem[] {
+    if (this.active?.kind !== "sheet") return [];
+    const sheet = this.active.index;
+    const hit = this.regionLayer.hit(r, c);
+    const editor = this.role !== "viewer";
+    if (hit) {
+      const info = hit.region.info;
+      const rel = info.relation;
+      return [
+        "sep",
+        ...(rel.kind === "table" ? [{ label: `Open table ${rel.name}`, action: () => void this.openTable(rel.name) }] : []),
+        ...(rel.kind === "lake" && editor ? [{ label: "Read again at the pinned snapshot", action: async () => {
+          try { const out = await regionApi.refresh(this.meta.id, info.id); toast(`Read ${formatCompact(out.rows)} rows`, "success"); await this.regionLayer.reload(); }
+          catch (e) { toastError(e); }
+        } }] : []),
+        ...(editor ? [{ label: `Remove ${regionLabel(info)} from the sheet`, action: async () => {
+          try { await regionApi.remove(this.meta.id, info.id); await this.regionLayer.reload(); }
+          catch (e) { toastError(e); }
+        } }] : []),
+      ];
+    }
+    if (!editor || !this.tables.length) return [];
+    return ["sep", { label: "Show a table here…", action: async () => {
+      const v = await formDialog("Show a table in the sheet", [
+        { name: "table", label: "Table", type: "select", options: this.tables.map((t) => ({ value: t.name, label: t.name })) },
+      ], "Show", (x) => refusal(() => regionApi.add(this.meta.id, { sheet, row: r, column: c, relation: { kind: "table", name: x.table } })));
+      if (v) await this.regionLayer.reload();
+    } }];
+  }
+
   private rowMenu(r: number, x: number, y: number): void {
     const sel = this.grid.selection();
     if (this.isSheet()) {
@@ -3008,6 +3078,7 @@ export class WorkbookScreen {
           "sep" as const,
         ] : []),
         ...(rows > 1 && cols > 1 ? [{ label: "Insert chart", action: () => this.insertChart() }] : []),
+        ...this.regionMenu(sel.r0, sel.c0),
         { label: "Conditional colour…", action: () => void this.editRules("color") },
         { label: "Allowed values…", action: () => void this.editRules("list") },
         { label: "Clear colour and value rules here", action: () => void this.clearRules() },

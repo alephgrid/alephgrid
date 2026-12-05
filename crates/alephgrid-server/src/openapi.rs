@@ -146,6 +146,8 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("PUT", "/scim/v2/Groups/{id}", "scim", "Replace group", "scim", "write"),
     ("PATCH", "/scim/v2/Groups/{id}", "scim", "Patch group", "scim", "write"),
     ("DELETE", "/scim/v2/Groups/{id}", "scim", "Delete group", "scim", "write"),
+    ("GET", "/api/workbooks/{id}/regions/{region}/rows", "workbooks", "Region rows", "session", "read"),
+    ("POST", "/api/workbooks/{id}/regions/{region}/refresh", "workbooks", "Refresh lake region", "session", "write"),
 ];
 
 fn parameters(path: &str) -> Vec<Value> {

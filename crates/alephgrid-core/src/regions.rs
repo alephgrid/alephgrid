@@ -121,3 +121,51 @@ impl Workbook {
         })
     }
 }
+
+/// A page of a region's rows, for drawing it in the grid.
+#[derive(Debug, Clone, Serialize, TS)]
+pub struct RegionPage {
+    pub columns: Vec<String>,
+    /// Row values in `columns` order.
+    #[ts(type = "unknown[][]")]
+    pub rows: Vec<Vec<Value>>,
+    #[ts(type = "number")]
+    pub total: u64,
+    pub editable: bool,
+}
+
+/// Rows `[offset, offset + limit)` of a relation read by `select` (a query yielding the
+/// relation), as JSON values.
+pub fn page_of(conn: &duckdb::Connection, select: &str, order: &str, offset: u64, limit: u64) -> Result<(Vec<String>, Vec<Vec<Value>>, u64)> {
+    let total: i64 = conn.query_row(&format!("SELECT count(*) FROM ({select}) t"), [], |r| r.get(0))?;
+    let mut d = conn.prepare(&format!("DESCRIBE SELECT * FROM ({select}) t"))?;
+    let columns: Vec<String> = d.query_map([], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<_>>()?;
+    let mut s = conn.prepare(&format!("SELECT CAST(to_json(t) AS VARCHAR) FROM (SELECT * FROM ({select}) t {order} LIMIT {limit} OFFSET {offset}) t"))?;
+    let objs = s.query_map([], |r| r.get::<_, String>(0))?;
+    let mut rows = Vec::new();
+    for o in objs {
+        let v: Value = serde_json::from_str(&o?)?;
+        rows.push(columns.iter().map(|c| v.get(c).cloned().unwrap_or(Value::Null)).collect());
+    }
+    Ok((columns, rows, total as u64))
+}
+
+impl Workbook {
+    /// A page of a table region (other relations are read by the server from their handle).
+    pub fn region_page(&self, id: &str, offset: u64, limit: u64) -> Result<Option<RegionPage>> {
+        let Some(region) = rows(&self.conn, None)?.into_iter().find(|r| r.id == id) else { return Ok(None) };
+        let RegionRelation::Table { name } = &region.relation else { bail!("this region is not a table") };
+        if !crate::storage::user_tables(&self.conn)?.iter().any(|t| t == name) {
+            bail!("the table {name:?} no longer exists");
+        }
+        let q = crate::sql::ident(name);
+        let (columns, rows, total) = page_of(&self.conn, &format!("SELECT * EXCLUDE (_rf_id, _rf_ord), _rf_ord AS __ord FROM {q}"), "ORDER BY __ord", offset, limit.min(1000))?;
+        let keep: Vec<usize> = columns.iter().enumerate().filter(|(_, c)| c.as_str() != "__ord").map(|(i, _)| i).collect();
+        Ok(Some(RegionPage {
+            columns: keep.iter().map(|&i| columns[i].clone()).collect(),
+            rows: rows.into_iter().map(|r| keep.iter().map(|&i| r[i].clone()).collect()).collect(),
+            total,
+            editable: true,
+        }))
+    }
+}
