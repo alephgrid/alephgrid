@@ -1,0 +1,36 @@
+# Fuzz targets for the identity building blocks (backlog EA.13.1). Not a workspace member:
+#   cargo install cargo-fuzz && cd crates/alephgrid-auth/fuzz && cargo +nightly fuzz run ticket
+[package]
+name = "alephgrid-auth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+alephgrid-auth = { path = ".." }
+ed25519-dalek = "2"
+serde_json = "1"
+
+[workspace]
+
+[[bin]]
+name = "ticket"
+path = "fuzz_targets/ticket.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "webauthn"
+path = "fuzz_targets/webauthn.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hex"
+path = "fuzz_targets/hex.rs"
+test = false
+doc = false
