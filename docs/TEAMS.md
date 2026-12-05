@@ -12,9 +12,9 @@ routes), the guards in `http.rs` and the per-operation check in `ws.rs`. Tests:
 | Space | control database | Belongs to one organization; holds workbooks; grants roles. The first start creates *General*. |
 | Workbook | its directory | `workbook.json` names its `space`. Its data never enters the control database. |
 | User | control database | Email (unique, case-insensitive), name, Argon2id password hash and/or an identity-provider identity (issuer + subject), the groups of the last sign-in. |
-| Session | control database | SHA-256 of the cookie secret, user, expiry. |
-| Service token | control database | One space, read-only (`viewer`), an expiry (at most 366 days); SHA-256 of its secret. |
-| Invitation | control database | Organization role, optionally a space role, an email, an expiry (1–30 days); SHA-256 of its secret. |
+| Session | control database | Keyed hash of the cookie secret, user, expiry. |
+| Service token | control database | One space, read-only (`viewer`), an expiry (at most 366 days); keyed hash of its secret. |
+| Invitation | control database | Organization role, optionally a space role, an email, an expiry (1–30 days); keyed hash of its secret. |
 | Audit event | control database | Actor, action, organization/space/workbook, outcome, detail. |
 
 The control database is `<data-dir>/.control/control.duckdb`. Backups (`backup.rs`, format 2) copy
@@ -130,7 +130,11 @@ Rules:
   `Sec-Fetch-Site: same-origin`.
 * No secret is placed in a URL: sessions are cookies, tokens are headers, invitation links carry
   their code in the fragment (`/invite#<code>`), which browsers send neither to servers nor in
-  `Referer`. The setup code is shown only on the server's console. Only hashes are stored.
+  `Referer`. The setup code is shown only on the server's console. Only hashes are stored: each secret
+  as `HMAC-SHA256(pepper, SHA-256(secret))`, where the pepper is derived from the master key
+  (`.control/keys/master.key`, `--master-key-file` or `ALEPHGRID_MASTER_KEY`). The control
+  database alone, or a backup, cannot be used to check a guessed secret or to plant one; see
+  OPERATIONS.md, Backups.
 * Errors and the admin session list never contain cookies, tokens or hashes; error messages have
   the data directory redacted.
 

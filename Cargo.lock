@@ -32,6 +32,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "alephgrid-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "getrandom 0.3.4",
+ "hkdf",
+ "hmac",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "alephgrid-core"
 version = "0.1.0"
 dependencies = [
@@ -51,6 +65,7 @@ dependencies = [
 name = "alephgrid-server"
 version = "0.1.0"
 dependencies = [
+ "alephgrid-auth",
  "alephgrid-core",
  "anyhow",
  "argon2",
@@ -77,6 +92,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
+ "zeroize",
  "zip",
 ]
 

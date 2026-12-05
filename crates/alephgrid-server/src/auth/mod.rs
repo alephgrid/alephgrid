@@ -28,7 +28,6 @@ use anyhow::{anyhow, bail, Result};
 use axum::http::HeaderMap;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 pub use store::{MemberKind, Org, Space, Store, User};
@@ -285,6 +284,9 @@ pub struct AuthConfig {
     /// Host names (without port) requests may address; `None` accepts any. Protects a
     /// loopback server from DNS rebinding.
     pub allowed_hosts: Option<Vec<String>>,
+    /// Where the master key is (`--master-key-file`, `ALEPHGRID_MASTER_KEY`, or
+    /// `.control/keys/master.key`). Every stored secret is hashed under a key derived from it.
+    pub master_key: alephgrid_auth::KeySource,
     /// Let service tokens made as `editor` keep their role, for one release
     /// (`--legacy-writing-tokens`). Off: every service token is read-only.
     pub legacy_writing_tokens: bool,
@@ -304,6 +306,7 @@ impl Default for AuthConfig {
             oidc: None,
             bootstrap: None,
             allowed_hosts: Some(loopback_hosts()),
+            master_key: alephgrid_auth::KeySource::Default,
             legacy_writing_tokens: false,
         }
     }
@@ -341,11 +344,6 @@ pub fn random_id() -> String {
     crate::runtime::hex(&b)
 }
 
-/// SHA-256 of a secret, hex. Secrets are stored only this way.
-pub fn hash(secret: &str) -> String {
-    crate::runtime::hex(&Sha256::digest(secret.as_bytes()))
-}
-
 /// The bearer token of a request, if it has an `Authorization` header. The scheme is matched
 /// without regard to case (RFC 9110); any other scheme is refused rather than ignored, so a
 /// request never falls back to a session cookie it may not have meant to send.
@@ -360,7 +358,7 @@ pub fn bearer(headers: &HeaderMap) -> Result<Option<&str>> {
 
 /// Constant-time equality of two hashes.
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    alephgrid_auth::ct_eq(a, b)
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -386,7 +384,7 @@ fn decoy_hash() -> &'static str {
 /// an instance admin who lost theirs: there is no other way back in without one. Ends the
 /// user's sessions and records `password_reset` in the audit log. Refuses while a server holds
 /// the data directory, for an unknown email and for a single-sign-on-only account.
-pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password: &str) -> Result<store::User> {
+pub fn reset_password_offline(data_dir: &std::path::Path, key: &alephgrid_auth::KeySource, email: &str, password: &str) -> Result<store::User> {
     let control = data_dir.join(".control");
     let db = control.join("control.duckdb");
     if !db.exists() {
@@ -397,7 +395,7 @@ pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password:
         bail!("an Alephgrid server is using {}; stop it first", data_dir.display());
     }
     check_password_rules(password)?;
-    let store = Store::open(&db)?;
+    let store = Store::open_keyed(&db, &[], key)?;
     let user = store.user_by_email(email)?.ok_or_else(|| anyhow!("no user has the email {email}"))?;
     if user.password_hash.is_none() {
         bail!("{email} signs in with single sign-on only; it has no password to reset");
@@ -562,7 +560,7 @@ impl Auth {
     pub fn complete_setup(&self, code: &str, email: &str, name: &str, password: &str) -> Result<User> {
         let mut guard = self.setup_code.lock().unwrap();
         match guard.as_deref() {
-            Some(c) if same(&hash(c), &hash(code.trim())) => {}
+            Some(c) if same(&self.store.hash(c), &self.store.hash(code.trim())) => {}
             Some(_) => bail!(Denied::Refused("the setup code is wrong (it is printed when the server starts)".into())),
             None => bail!(Denied::BadRequest("this server is already set up; sign in instead".into())),
         }
@@ -615,12 +613,12 @@ impl Auth {
     pub fn start_session(&self, user: &User, via: &str) -> Result<(String, u64)> {
         let s = secret();
         let expires = now_ms() + self.config.session_ttl.as_millis() as u64;
-        self.store.create_session(&hash(&s), &user.id, expires, via)?;
+        self.store.create_session(&self.store.hash(&s), &user.id, expires, via)?;
         Ok((s, expires))
     }
 
     pub fn end_session(&self, secret: &str) -> Result<()> {
-        self.store.delete_session(&hash(secret))?;
+        self.store.delete_session(&self.store.hash(secret))?;
         self.bump();
         Ok(())
     }
@@ -650,7 +648,7 @@ impl Auth {
     }
 
     fn session_principal(&self, secret: &str) -> Result<Principal> {
-        let h = hash(secret);
+        let h = self.store.hash(secret);
         let Some(s) = self.store.session(&h)? else { bail!(Denied::Unauthenticated) };
         if s.expires_at <= now_ms() {
             self.store.delete_session(&h)?;
@@ -666,7 +664,7 @@ impl Auth {
         let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Denied::Unauthenticated)?;
         let (id, secret) = rest.split_once('_').ok_or(Denied::Unauthenticated)?;
         let Some((t, stored)) = self.store.token(id)? else { bail!(Denied::Unauthenticated) };
-        if !same(&hash(secret), &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
+        if !self.store.verify(secret, &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
             bail!(Denied::Unauthenticated);
         }
         if self.store.space(&t.space_id)?.is_none() {

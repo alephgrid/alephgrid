@@ -107,8 +107,7 @@ fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
     let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
     let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
     let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-    let given = crate::auth::hash(secret);
-    if !crate::auth::same(&given, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
+    if !state.auth.store.verify(secret, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
         bail!(crate::auth::Denied::Unauthenticated);
     }
     if state.auth.store.space(&conn.space_id)?.is_none() {
@@ -1068,7 +1067,7 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
             };
             let (sp, _) = state.auth.require_space(&p, &space, Cap::ManageMembers)?;
             let (id, secret) = (crate::auth::random_id(), crate::auth::secret());
-            let conn = state.auth.store.create_agent(&id, &crate::auth::hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000)?;
+            let conn = state.auth.store.create_agent(&id, &state.auth.store.hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000)?;
             state.auth.audit(&p, "agent_connection_created", Some(&sp.org_id), Some(&space), None, json!({ "connection": id, "name": name, "workbooks": b.workbooks }));
             Ok(json!({ "connection": conn, "secret": format!("{AGENT_PREFIX}{id}_{secret}") }))
         })

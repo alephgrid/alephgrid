@@ -460,7 +460,7 @@ async fn service_tokens_are_scoped_to_their_space_and_role() {
     assert_eq!(token.get(&format!("/api/workbooks/{}", t.wa)).await.0, 401);
     // Expired.
     let store = &t.server.state.auth.store;
-    let h = format!("{:x}", Sha256::digest(b"expired-secret"));
+    let h = store.hash("expired-secret");
     store.create_token("deadbeef00000000", &h, "old", &alpha, alephgrid_server::auth::SpaceRole::Viewer, "test", alephgrid_server::auth::now_ms() - 1).unwrap();
     assert_eq!(t.server.bearer("agt_deadbeef00000000_expired-secret").get("/api/spaces").await.0, 401);
     t.server.stop().await;
@@ -1364,7 +1364,7 @@ async fn space_libraries_share_saved_objects_with_distinct_permissions() {
 /// store (the API no longer makes one).
 fn old_editor_token(t: &Team, id: &str) -> Session {
     let secret = format!("{id}-secret");
-    let h = format!("{:x}", Sha256::digest(secret.as_bytes()));
+    let h = t.server.state.auth.store.hash(&secret);
     t.server.state.auth.store.create_token(id, &h, "old ci", &t.alpha, alephgrid_server::auth::SpaceRole::Editor, "test", alephgrid_server::auth::now_ms() + 86_400_000).unwrap();
     t.server.bearer(&format!("agt_{id}_{secret}"))
 }

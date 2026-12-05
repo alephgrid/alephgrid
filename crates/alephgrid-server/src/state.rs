@@ -1289,7 +1289,7 @@ impl AppState {
         if !fixed.is_empty() {
             tracing::info!("marked {} allocation(s) from a previous run as lost", fixed.len());
         }
-        let store = crate::auth::Store::open(&control.join("control.duckdb"))?;
+        let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?;
         migrate_to_spaces(&config.data_dir, &store)?;
         let auth = crate::auth::Auth::new(config.auth.clone(), store)?;
         Ok(Arc::new(AppState {
