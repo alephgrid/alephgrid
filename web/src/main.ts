@@ -11,6 +11,7 @@ import { isNotFound, showNotFound, waitForCompute } from "./compute";
 import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
+import { lakeDialog } from "./lake";
 import { inboxButton, reviewDialog } from "./changesets";
 import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
@@ -551,7 +552,8 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
       { label: owner ? "Members…" : "Who has access…", action: () => membersDialog(sp, () => {}) },
       ...(owner ? [{ label: "Service tokens…", action: () => tokensDialog(sp) }] : []));
   }
-  if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP, read-only", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) });
+  if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP, read-only", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) },
+    { label: "Lake connections…", hint: "Iceberg, S3, warehouses", action: () => lakeDialog(sp) });
   {
     const admin = !!home.me && home.me.kind !== "local" && isOrgAdmin(home.me, sp.org_id);
     items.push({ label: "Settings…", action: () => spaceSettingsDialog(sp, home.me ?? null,

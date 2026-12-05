@@ -80,6 +80,51 @@ pub enum LakeConfig {
         region: String,
         auth: String,
     },
+    /// A warehouse: queries run inside Athena (backlog E10.2, `governance/warehouse.rs`).
+    Athena {
+        region: String,
+        #[serde(default = "default_workgroup")]
+        workgroup: String,
+        #[serde(default = "default_athena_catalog")]
+        catalog: String,
+        database: String,
+        /// `s3://…` for results, unless the workgroup sets one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        output_location: Option<String>,
+        /// `credential_chain` (the server's AWS environment keys), `static`, or
+        /// `on_behalf_of` (the person's own identity through `role_arn`).
+        auth: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        role_arn: Option<String>,
+    },
+    /// A warehouse: queries run on a Databricks SQL warehouse.
+    DatabricksSql {
+        /// The workspace host, `adb-….azuredatabricks.net` or `….cloud.databricks.com`.
+        host: String,
+        warehouse_id: String,
+        catalog: String,
+        schema: String,
+        /// `token` (a service principal or personal access token, sealed) or `on_behalf_of`
+        /// (the person's own token from Databricks token federation).
+        auth: String,
+    },
+}
+
+fn default_workgroup() -> String {
+    "primary".into()
+}
+
+fn default_athena_catalog() -> String {
+    "AwsDataCatalog".into()
+}
+
+impl LakeConfig {
+    /// Whether queries run inside a warehouse engine rather than the reader.
+    pub fn is_warehouse(&self) -> bool {
+        matches!(self, LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. })
+    }
 }
 
 fn default_endpoint_type() -> String {
@@ -192,6 +237,31 @@ impl LakeConfig {
                     ident_ok(region, "region", "")?;
                 }
                 auth_ok(auth, &["credential_chain", "static"])
+            }
+            LakeConfig::Athena { region, workgroup, catalog, database, output_location, auth, role_arn } => {
+                ident_ok(region, "region", "")?;
+                ident_ok(workgroup, "workgroup", "")?;
+                ident_ok(catalog, "catalog", "")?;
+                ident_ok(database, "database", "")?;
+                if let Some(o) = output_location {
+                    if !o.starts_with("s3://") || o.contains(['\'', '"', ' ', '\\']) {
+                        bail!(crate::auth::bad_request("output_location is an s3:// URL"));
+                    }
+                }
+                if auth == "on_behalf_of" && !role_arn.as_deref().unwrap_or("").starts_with("arn:aws:iam::") {
+                    bail!(crate::auth::bad_request("on_behalf_of needs role_arn (arn:aws:iam::…:role/…)"));
+                }
+                auth_ok(auth, &["credential_chain", "static", "on_behalf_of"])
+            }
+            LakeConfig::DatabricksSql { host, warehouse_id, catalog, schema, auth } => {
+                let h = host.to_ascii_lowercase();
+                if !(h.ends_with(".cloud.databricks.com") || h.ends_with(".azuredatabricks.net") || h.ends_with(".gcp.databricks.com")) || !h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+                    bail!(crate::auth::bad_request("host is a Databricks workspace host name (….cloud.databricks.com, ….azuredatabricks.net or ….gcp.databricks.com)"));
+                }
+                ident_ok(warehouse_id, "warehouse_id", "")?;
+                ident_ok(catalog, "catalog", "")?;
+                ident_ok(schema, "schema", "")?;
+                auth_ok(auth, &["token", "on_behalf_of"])
             }
         }
     }
@@ -347,6 +417,7 @@ fn secret_sql(config: &LakeConfig, secret: Option<&LakeSecret>) -> Vec<String> {
     match config {
         LakeConfig::S3 { region, auth, endpoint, .. } => out.push(s3(region, auth, endpoint.as_ref())),
         LakeConfig::Lance { region, auth, .. } => out.push(s3(region, auth, None)),
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => {}
         LakeConfig::IcebergRest { region, auth, oauth2_server_uri, endpoint_type, .. } => {
             if auth == "credential_chain" || endpoint_type != "rest" {
                 out.push(s3(region, "credential_chain", None));
@@ -395,6 +466,7 @@ fn allowed_prefixes(config: &LakeConfig, out_dir: Option<&Path>) -> Vec<String> 
             v.push("s3://".into());
         }
         LakeConfig::Lance { uri, .. } => v.push(uri.clone()),
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => {}
     }
     v
 }
@@ -417,6 +489,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
         LakeConfig::S3 { .. } => &["httpfs", "aws"],
         LakeConfig::IcebergRest { .. } => &["httpfs", "aws", "avro", "iceberg"],
         LakeConfig::Lance { .. } => &["httpfs", "aws", "lance"],
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => bail!("warehouse connections run in the warehouse, not the reader"),
     };
     for ext in needs {
         conn.execute_batch(&format!("LOAD {ext};")).with_context(|| format!("the {ext} extension is not installed: run `alephgrid extensions install`"))?;
@@ -482,6 +555,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 json!(r.collect::<duckdb::Result<Vec<_>>>()?)
             }
             LakeConfig::Lance { uri, .. } => json!([uri]),
+            LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => unreachable!("refused above"),
         };
         reply.listing = Some(listing);
         return Ok(reply);
@@ -540,6 +614,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 None => format!("SELECT * FROM lance_scan({})", sql_lit(uri)),
             }
         }
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => unreachable!("refused above"),
     };
     conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
     if job.action == "pin" {
@@ -569,6 +644,12 @@ pub fn reader_main() -> Result<()> {
 /// Run a job in a fresh reader process with a cleared environment (plus what the AWS
 /// credential chain needs when the connection uses it) and a time limit.
 pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
+    if job.config.is_warehouse() {
+        return super::warehouse::run(job).await.map_err(|e| match e.downcast_ref::<crate::auth::Denied>() {
+            Some(_) => e,
+            None => crate::auth::bad_request(format!("{e:#}")),
+        });
+    }
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("reader").env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -653,6 +734,29 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
                 Some(LakeSecret { key_id: Some(creds.key_id.clone()), secret: Some(creds.secret.to_string()), session_token: Some(creds.session_token.to_string()), ..Default::default() }),
             )
         }
+        LakeConfig::Athena { region, workgroup, catalog, database, output_location, auth, role_arn } if auth == "on_behalf_of" => {
+            let subject = subject.ok_or_else(|| crate::auth::forbidden("read this connection: it reads as a person, and none is behind this request"))?;
+            let issuer = state.auth.config.public_url.clone().ok_or_else(|| crate::auth::bad_request("on-behalf-of reads need --public-url (the issuer AWS trusts)"))?;
+            let wid = state.auth.wid.as_ref().ok_or_else(|| anyhow!("no workload identity key"))?;
+            let token = wid.token(&issuer, &subject, "sts.amazonaws.com", json!({ "connection": conn.id }))?;
+            let session = format!("alephgrid-{}", subject.replace([':', '@'], "-").chars().take(48).collect::<String>());
+            let creds = super::broker::assume_role(region, role_arn.as_deref().unwrap_or(""), &token, &session, &super::broker::athena_policy()).await?;
+            (
+                LakeConfig::Athena { region: region.clone(), workgroup: workgroup.clone(), catalog: catalog.clone(), database: database.clone(), output_location: output_location.clone(), auth: "static".into(), role_arn: None },
+                Some(LakeSecret { key_id: Some(creds.key_id.clone()), secret: Some(creds.secret.to_string()), session_token: Some(creds.session_token.to_string()), ..Default::default() }),
+            )
+        }
+        LakeConfig::DatabricksSql { host, warehouse_id, catalog, schema, auth } if auth == "on_behalf_of" => {
+            let subject = subject.ok_or_else(|| crate::auth::forbidden("read this connection: it reads as a person, and none is behind this request"))?;
+            let issuer = state.auth.config.public_url.clone().ok_or_else(|| crate::auth::bad_request("on-behalf-of reads need --public-url (the issuer Databricks trusts)"))?;
+            let wid = state.auth.wid.as_ref().ok_or_else(|| anyhow!("no workload identity key"))?;
+            let token = wid.token(&issuer, &subject, host, json!({ "connection": conn.id }))?;
+            let access = super::broker::token_exchange(&format!("https://{host}/oidc/v1/token"), &token, host, Some("all-apis")).await?;
+            (
+                LakeConfig::DatabricksSql { host: host.clone(), warehouse_id: warehouse_id.clone(), catalog: catalog.clone(), schema: schema.clone(), auth: "token".into() },
+                Some(LakeSecret { token: Some(access.to_string()), ..Default::default() }),
+            )
+        }
         _ => (conn.config.clone(), { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || secret_of(&s.auth.store, &c)).await?? }),
     };
     let job = ReaderJob {
@@ -671,7 +775,12 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
     if !out.starts_with(&dir) || !out.exists() {
         bail!("the reader wrote no result");
     }
-    let source_ref = json!({ "connection": conn.id, "kind": serde_json::to_value(&conn.config)?["kind"], "source": source, "snapshot": reply.snapshot, "files": reply.files });
+    let mut source_ref = json!({ "connection": conn.id, "kind": serde_json::to_value(&conn.config)?["kind"], "source": source, "snapshot": reply.snapshot, "files": reply.files });
+    if conn.config.is_warehouse() {
+        // Pinned by the engine's query id, not a table version: not replayable exactly.
+        source_ref["replayable"] = json!(false);
+        source_ref["executor"] = json!("warehouse");
+    }
     let h = Handle { id: id.clone(), connection: conn.id.clone(), space_id: conn.space_id.clone(), source_ref, sql: sql.unwrap_or_else(|| "SELECT * FROM src".into()), rows: reply.rows, columns: reply.columns, created_by: by.into(), created_at: crate::auth::now_ms() };
     std::fs::write(dir.join(format!("{id}.json")), serde_json::to_vec(&h)?)?;
     let preview = preview(&out, PREVIEW_ROWS)?;

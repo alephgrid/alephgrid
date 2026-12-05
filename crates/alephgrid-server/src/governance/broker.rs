@@ -222,6 +222,17 @@ pub fn read_policy(bucket: &str, prefix: &str) -> Value {
     ] })
 }
 
+/// The session policy for an Athena query: run and read queries, read the Glue catalog, read
+/// table data and write query results. The role's own policy still bounds it.
+pub fn athena_policy() -> Value {
+    json!({ "Version": "2012-10-17", "Statement": [
+        { "Effect": "Allow", "Action": ["athena:StartQueryExecution", "athena:GetQueryExecution", "athena:GetQueryResults", "athena:StopQueryExecution", "athena:ListTableMetadata", "athena:GetWorkGroup"], "Resource": "*" },
+        { "Effect": "Allow", "Action": ["glue:GetDatabase", "glue:GetDatabases", "glue:GetTable", "glue:GetTables", "glue:GetPartition", "glue:GetPartitions"], "Resource": "*" },
+        { "Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation", "s3:PutObject", "s3:AbortMultipartUpload"], "Resource": "*" },
+        { "Effect": "Allow", "Action": ["lakeformation:GetDataAccess"], "Resource": "*" }
+    ] })
+}
+
 /// Who a lake read is for: the person an agent acts for, or the person reading.
 pub fn subject_of(p: &crate::auth::Principal, on_behalf_of: Option<&str>) -> Option<String> {
     match (p, on_behalf_of) {

@@ -174,6 +174,17 @@ Space owners add connections under `/api/spaces/{id}/lake`; credentials are encr
 shown. Connections with `auth: on_behalf_of` read as the person the agent acts for (AWS STS with
 this server's workload identity, `/.well-known/jwks.json`).
 
+### Warehouses
+
+A lake connection can also be a warehouse: **Athena** or **Databricks SQL**. Then `query_lake`
+runs inside the warehouse: the agent's read-only query over `src` is sent as
+`WITH src AS (SELECT * FROM <table>) …`, the rows come back into a result handle, and the
+receipt names the engine's query id. Such a result is marked not replayable (a warehouse table
+has no snapshot to pin). Give the connection a read-only principal: the warehouse's own
+permissions are the last line. With `on_behalf_of`, Athena runs under the person's own
+15-minute AWS credentials and Databricks under a token from Databricks token federation, both
+from this server's workload identity token.
+
 ## Getting started and remote clients
 
 - Local, one command: `alephgrid mcp --serve ./data` (stdio; the review page is printed to stderr).
