@@ -1,0 +1,508 @@
+//! Changesets: pull requests for data (docs/AGENT_ACCOUNTABILITY.md §4.3–4.4, backlog E3).
+//!
+//! An agent proposes an operation ([`ChangeOp`]). The workbook **previews** it: the real
+//! operation runs inside a transaction, its effect on the tables it touches is captured
+//! ([`Effect`]: rows inserted, updated and deleted, samples, a digest), and the transaction is
+//! rolled back. A person reviews the effect. **Applying** runs the same stored operation again
+//! as one mutation and commits only if its effect digest equals the reviewed one; otherwise
+//! nothing is written and the changeset goes `stale`. There is no second implementation that
+//! could drift from what was reviewed (invariant 2).
+//!
+//! The record lives in the workbook file (`_rf_changesets`, storage format 10), so the state
+//! change and the data change commit in the same transaction (invariant 3).
+//!
+//! Digest rules: updated and deleted rows are identified by `_rf_id` (stable); inserted rows
+//! by their values only (their ids are assigned at run time). `_rf_ord` is never part of it.
+
+use anyhow::{anyhow, bail, Context, Result};
+use duckdb::{params, OptionalExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use ts_rs::TS;
+
+use crate::sql::{ident, lit};
+use crate::storage::{self, ID, ORD};
+use crate::workbook::{Committed, Mutation, Workbook};
+use crate::QueryParam;
+
+/// An operation an agent may propose.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChangeOp {
+    /// `INSERT`, `UPDATE` or `DELETE` through the same checks as people's SQL changes.
+    SqlChange { sql: String, #[serde(default)] params: Vec<QueryParam> },
+    /// A new table from a read-only query.
+    CreateTableFromQuery { name: String, sql: String },
+    /// Append rows of values to a table, by column name.
+    AppendRows { table: String, columns: Vec<String>, rows: Vec<Vec<Value>> },
+}
+
+/// Most rows [`ChangeOp::AppendRows`] may carry.
+pub const MAX_APPEND_ROWS: usize = 5_000;
+
+/// What a change did to one table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TableEffect {
+    pub table: String,
+    /// The change created the table.
+    pub created: bool,
+    #[ts(type = "number")]
+    pub inserted: u64,
+    #[ts(type = "number")]
+    pub updated: u64,
+    #[ts(type = "number")]
+    pub deleted: u64,
+    /// The table's columns after the change (`name: type`).
+    pub columns: Vec<String>,
+    /// Up to the sample size of each kind, as JSON rows.
+    pub sample_inserted: Vec<Value>,
+    pub sample_updated_before: Vec<Value>,
+    pub sample_updated_after: Vec<Value>,
+    pub sample_deleted: Vec<Value>,
+}
+
+/// The captured effect of a change.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct Effect {
+    pub tables: Vec<TableEffect>,
+    /// SHA-256 over every table's schema and canonical rows; apply commits only when it
+    /// matches the reviewed one.
+    pub digest: String,
+    /// The workbook revision the effect was computed against.
+    #[ts(type = "number")]
+    pub base_revision: u64,
+}
+
+/// A changeset as stored.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct Changeset {
+    pub id: String,
+    pub op: ChangeOp,
+    pub title: String,
+    pub rationale: String,
+    /// Who proposed it (`agent:<connection>`).
+    pub proposer: String,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    pub effect: Effect,
+    /// Reasons a reviewer should look closer (the run read untrusted text, §6.3).
+    pub taint: Vec<String>,
+    /// `pending`, `applied`, `rejected`, `withdrawn`, `stale`, `failed`, `reverted`.
+    pub state: String,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<u64>,
+    #[ts(optional, type = "number")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_revision: Option<u64>,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    #[ts(type = "number")]
+    pub created_at: u64,
+}
+
+/// The fields of a new changeset that the caller chooses.
+pub struct NewChangeset<'a> {
+    pub op: &'a ChangeOp,
+    pub title: &'a str,
+    pub rationale: &'a str,
+    pub proposer: &'a str,
+    pub run: Option<&'a str>,
+    pub taint: &'a [String],
+    pub supersedes: Option<&'a str>,
+    pub operation_id: Option<&'a str>,
+}
+
+/// Raised inside a capture to roll the transaction back while keeping the effect.
+#[derive(Debug)]
+struct Held;
+
+impl std::fmt::Display for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("change held for review")
+    }
+}
+
+impl std::error::Error for Held {}
+
+const COLS: &str = "id, op, title, rationale, proposer, run, effect, taint, state, reason, decided_by, decided_at, applied_revision, supersedes, operation_id, created_at";
+
+fn changeset_row(r: &duckdb::Row) -> duckdb::Result<(Changeset, String)> {
+    let op: String = r.get(1)?;
+    let effect: String = r.get(6)?;
+    let taint: String = r.get(7)?;
+    let bad = |e: serde_json::Error| duckdb::Error::FromSqlConversionFailure(0, duckdb::types::Type::Text, Box::new(e));
+    Ok((
+        Changeset {
+            id: r.get(0)?,
+            op: serde_json::from_str(&op).map_err(bad)?,
+            title: r.get(2)?,
+            rationale: r.get(3)?,
+            proposer: r.get(4)?,
+            run: r.get(5)?,
+            effect: serde_json::from_str(&effect).map_err(bad)?,
+            taint: serde_json::from_str(&taint).map_err(bad)?,
+            state: r.get(8)?,
+            reason: r.get(9)?,
+            decided_by: r.get(10)?,
+            decided_at: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+            applied_revision: r.get::<_, Option<i64>>(12)?.map(|v| v as u64),
+            supersedes: r.get(13)?,
+            operation_id: r.get(14)?,
+            created_at: r.get::<_, i64>(15)? as u64,
+        },
+        effect,
+    ))
+}
+
+impl Workbook {
+    /// A random 16-hex-character id (from the engine's UUID generator).
+    fn new_id(&self) -> Result<String> {
+        Ok(self.conn.query_row("SELECT substr(replace(CAST(gen_random_uuid() AS VARCHAR), '-', ''), 1, 16)", [], |r| r.get(0))?)
+    }
+
+    /// The tables `op` changes (or creates).
+    pub fn change_targets(&self, op: &ChangeOp) -> Result<Vec<String>> {
+        Ok(match op {
+            ChangeOp::SqlChange { sql, .. } => vec![self.sql_change_target(sql)?],
+            ChangeOp::CreateTableFromQuery { name, .. } => vec![name.clone()],
+            ChangeOp::AppendRows { table, .. } => vec![self.existing_table(table)?],
+        })
+    }
+
+    fn existing_table(&self, name: &str) -> Result<String> {
+        storage::user_tables(&self.conn)?
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(name))
+            .ok_or_else(|| anyhow!("there is no table named {name:?} in this workbook"))
+    }
+
+    /// Run `op` (inside a mutation).
+    fn run_change(&mut self, op: &ChangeOp) -> Result<Value> {
+        match op {
+            ChangeOp::SqlChange { sql, params } => Ok(serde_json::to_value(self.sql_change(sql, params)?)?),
+            ChangeOp::CreateTableFromQuery { name, sql } => Ok(serde_json::to_value(self.create_table_from_query(name, sql)?)?),
+            ChangeOp::AppendRows { table, columns, rows } => {
+                if rows.is_empty() {
+                    bail!("append at least one row");
+                }
+                if rows.len() > MAX_APPEND_ROWS {
+                    bail!("append at most {MAX_APPEND_ROWS} rows at once; split the rest into another proposal");
+                }
+                let table = self.existing_table(table)?;
+                if columns.is_empty() {
+                    bail!("name the columns the values go in");
+                }
+                let mut values = Vec::with_capacity(rows.len());
+                for (i, row) in rows.iter().enumerate() {
+                    if row.len() != columns.len() {
+                        bail!("row {} has {} value(s) for {} column(s)", i + 1, row.len(), columns.len());
+                    }
+                    let cells: Vec<String> = row
+                        .iter()
+                        .map(|v| match v {
+                            Value::Null => Ok("NULL".to_string()),
+                            Value::Bool(b) => Ok(b.to_string().to_uppercase()),
+                            Value::Number(n) => Ok(n.to_string()),
+                            Value::String(s) => Ok(lit(s)),
+                            other => Err(anyhow!("row {}: values are text, numbers, booleans or null, not {other}", i + 1)),
+                        })
+                        .collect::<Result<_>>()?;
+                    values.push(format!("({})", cells.join(", ")));
+                }
+                let cols: Vec<String> = columns.iter().map(|c| ident(c)).collect();
+                let sql = format!("INSERT INTO {} ({}) VALUES {}", ident(&table), cols.join(", "), values.join(", "));
+                Ok(serde_json::to_value(self.sql_change(&sql, &[])?)?)
+            }
+        }
+    }
+
+    /// Run `op` as mutation `m`, capture its effect on the tables it touches, and commit only
+    /// if `keep(&effect)` says so (then `on_keep` runs in the same transaction, before the
+    /// commit). Otherwise everything is rolled back. Returns the effect and, when committed,
+    /// the commit.
+    pub fn capture_change(
+        &mut self,
+        m: Mutation,
+        op: &ChangeOp,
+        sample: usize,
+        keep: impl FnOnce(&Effect) -> bool,
+        on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
+    ) -> Result<(Effect, Option<Committed>)> {
+        let targets = self.change_targets(op)?;
+        let base_revision = storage::revision(&self.conn)?;
+        let mut captured: Option<Effect> = None;
+        let slot = &mut captured;
+        let ran = self.mutate(m, None, move |wb| {
+            let snaps = wb.snapshot(&targets)?;
+            let out = wb.run_change(op);
+            let effect = out.and_then(|_| wb.effect_of(&targets, &snaps, sample, base_revision));
+            wb.drop_snapshots(&snaps)?;
+            let effect = effect?;
+            let kept = keep(&effect);
+            if kept {
+                let rev = wb.txn_revision;
+                on_keep(wb, &effect, rev)?;
+            }
+            *slot = Some(effect);
+            if !kept {
+                return Err(anyhow::Error::new(Held));
+            }
+            Ok(Value::Null)
+        });
+        match ran {
+            Ok(c) => Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, Some(c))),
+            Err(e) if e.downcast_ref::<Held>().is_some() => Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, None)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Preview `op`: its effect, with nothing written.
+    pub fn preview_change(&mut self, actor: &str, op: &ChangeOp, sample: usize) -> Result<Effect> {
+        let m = Mutation { id: None, op: "preview_change", actor: Some(actor), summary: "preview".into() };
+        Ok(self.capture_change(m, op, sample, |_| false, |_, _, _| Ok(()))?.0)
+    }
+
+    /// Copies of the target tables that exist, inside the change's transaction (main database:
+    /// a transaction writes one database). Returns `(table, copy or None if it did not exist)`.
+    fn snapshot(&mut self, tables: &[String]) -> Result<Vec<(String, Option<String>)>> {
+        let existing = storage::user_tables(&self.conn)?;
+        let mut out = Vec::new();
+        for (i, t) in tables.iter().enumerate() {
+            match existing.iter().find(|e| e.eq_ignore_ascii_case(t)) {
+                Some(real) => {
+                    let copy = format!("_rf_preview_{i}_{}", self.new_id()?);
+                    self.conn.execute_batch(&format!("CREATE TABLE {} AS SELECT * FROM main.{}", ident(&copy), ident(real)))?;
+                    out.push((real.clone(), Some(copy)));
+                }
+                None => out.push((t.clone(), None)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn drop_snapshots(&mut self, snaps: &[(String, Option<String>)]) -> Result<()> {
+        for (_, copy) in snaps {
+            if let Some(c) = copy {
+                self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", ident(c)))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn effect_of(&mut self, tables: &[String], snaps: &[(String, Option<String>)], sample: usize, base_revision: u64) -> Result<Effect> {
+        let existing = storage::user_tables(&self.conn)?;
+        let mut effects = Vec::new();
+        let mut parts = Vec::new();
+        for (t, copy) in snaps {
+            let Some(real) = existing.iter().find(|e| e.eq_ignore_ascii_case(t)).cloned() else {
+                // Dropped by the change: only destructive changes do that, and they cannot be proposed.
+                bail!("the change removed table {t:?}");
+            };
+            let cur = format!("main.{}", ident(&real));
+            let columns = self.columns_of(&real)?;
+            let (ins, del, upd_a, upd_b) = match copy {
+                Some(p) => {
+                    let p = ident(p);
+                    (
+                        format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
+                        format!("SELECT * EXCLUDE ({ORD}) FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
+                        format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}) FROM {p}))"),
+                        format!("SELECT * EXCLUDE ({ORD}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}) FROM {p}))"),
+                    )
+                }
+                None => (
+                    format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM {cur}"),
+                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
+                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
+                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
+                ),
+            };
+            let count = |q: &str| -> Result<u64> { Ok(self.conn.query_row(&format!("SELECT count(*) FROM ({q})"), [], |r| r.get::<_, i64>(0))? as u64) };
+            let digest = |q: &str| -> Result<String> {
+                Ok(self.conn.query_row(
+                    &format!("SELECT coalesce(sha256(string_agg(h, ',' ORDER BY h)), '') FROM (SELECT md5(CAST(x AS VARCHAR)) AS h FROM ({q}) x)"),
+                    [],
+                    |r| r.get::<_, String>(0),
+                )?)
+            };
+            let rows = |q: &str| -> Result<Vec<Value>> {
+                let mut s = self.conn.prepare(&format!("SELECT CAST(to_json(x) AS VARCHAR) FROM ({q}) x LIMIT {sample}"))?;
+                let r = s.query_map([], |r| r.get::<_, String>(0))?;
+                r.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
+            };
+            let e = TableEffect {
+                table: real.clone(),
+                created: copy.is_none(),
+                inserted: count(&ins)?,
+                updated: count(&upd_a)?,
+                deleted: count(&del)?,
+                columns: columns.clone(),
+                sample_inserted: rows(&ins)?,
+                sample_updated_before: rows(&upd_b)?,
+                sample_updated_after: rows(&upd_a)?,
+                sample_deleted: rows(&del)?,
+            };
+            parts.push(format!("{real}|{}|{}|{}|{}|{}", columns.join(";"), digest(&ins)?, digest(&del)?, digest(&upd_a)?, digest(&upd_b)?));
+            effects.push(e);
+        }
+        let _ = tables;
+        let joined = parts.join("\n");
+        let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
+        Ok(Effect { tables: effects, digest, base_revision })
+    }
+
+    fn columns_of(&self, table: &str) -> Result<Vec<String>> {
+        let mut s = self.conn.prepare(
+            "SELECT column_name || ': ' || data_type FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = ? AND column_name NOT IN ('_rf_id', '_rf_ord') ORDER BY column_index",
+        )?;
+        let r = s.query_map(params![table], |r| r.get::<_, String>(0))?;
+        Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+    }
+
+    // ------------------------------------------------------------- records
+
+    /// Record a previewed change as `pending`. With an `operation_id` already used by the same
+    /// proposer, the earlier changeset is returned instead (idempotency).
+    pub fn create_changeset(&mut self, n: NewChangeset, effect: &Effect) -> Result<Changeset> {
+        if let Some(op) = n.operation_id {
+            let found: Option<String> =
+                self.conn.query_row("SELECT id FROM _rf_changesets WHERE proposer = ? AND operation_id = ?", params![n.proposer, op], |r| r.get(0)).optional()?;
+            if let Some(id) = found {
+                return self.changeset(&id)?.ok_or_else(|| anyhow!("changeset {id} vanished"));
+            }
+        }
+        let id = self.new_id()?;
+        self.conn.execute(
+            &format!("INSERT INTO _rf_changesets ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, ?, ?, ?)"),
+            params![
+                id,
+                serde_json::to_string(n.op)?,
+                n.title,
+                n.rationale,
+                n.proposer,
+                n.run,
+                serde_json::to_string(effect)?,
+                serde_json::to_string(n.taint)?,
+                n.supersedes,
+                n.operation_id,
+                storage::now_ms() as i64
+            ],
+        )?;
+        if let Some(prev) = n.supersedes {
+            self.conn.execute("UPDATE _rf_changesets SET state = 'withdrawn', reason = 'revised' WHERE id = ? AND state IN ('pending', 'stale')", params![prev])?;
+        }
+        self.changeset(&id)?.ok_or_else(|| anyhow!("changeset {id} vanished"))
+    }
+
+    pub fn changeset(&self, id: &str) -> Result<Option<Changeset>> {
+        Ok(self.conn.query_row(&format!("SELECT {COLS} FROM _rf_changesets WHERE id = ?"), params![id], changeset_row).optional()?.map(|(c, _)| c))
+    }
+
+    /// Changesets, newest first; `state` filters.
+    pub fn changesets(&self, state: Option<&str>, proposer: Option<&str>) -> Result<Vec<Changeset>> {
+        let mut s = self.conn.prepare(&format!(
+            "SELECT {COLS} FROM _rf_changesets WHERE (? IS NULL OR state = ?) AND (? IS NULL OR proposer = ?) ORDER BY created_at DESC LIMIT 500"
+        ))?;
+        let r = s.query_map(params![state, state, proposer, proposer], changeset_row)?;
+        Ok(r.map(|x| x.map(|(c, _)| c)).collect::<duckdb::Result<Vec<_>>>()?)
+    }
+
+    /// Move a changeset between states outside an apply: `from` must match (a decision races
+    /// with nothing). Returns whether it moved.
+    pub fn set_changeset_state(&mut self, id: &str, from: &[&str], to: &str, by: Option<&str>, reason: Option<&str>) -> Result<bool> {
+        let from_list = from.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ");
+        let n = self.conn.execute(
+            &format!("UPDATE _rf_changesets SET state = ?, decided_by = coalesce(?, decided_by), decided_at = ?, reason = ? WHERE id = ? AND state IN ({from_list})"),
+            params![to, by, storage::now_ms() as i64, reason, id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Apply a pending changeset as `approver`: run its op again and commit only if the effect
+    /// equals the reviewed one. `Ok(Err(reason))`: it went stale and nothing was written.
+    pub fn apply_changeset(&mut self, id: &str, approver: &str) -> Result<std::result::Result<(Changeset, Committed), String>> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        if cs.state != "pending" {
+            bail!("this changeset is {}; only a pending one can be applied", cs.state);
+        }
+        let reviewed = cs.effect.digest.clone();
+        let summary = format!("apply changeset {:?} proposed by {}", cs.title, cs.proposer);
+        let m = Mutation { id: None, op: "apply_changeset", actor: Some(approver), summary };
+        let cid = cs.id.clone();
+        let who = approver.to_string();
+        let ran = self.capture_change(m, &cs.op, 50, |e| e.digest == reviewed, move |wb, _e, rev| {
+            let n = wb.conn.execute(
+                "UPDATE _rf_changesets SET state = 'applied', decided_by = ?, decided_at = ?, applied_revision = ? WHERE id = ? AND state = 'pending'",
+                params![who, storage::now_ms() as i64, rev as i64, cid],
+            )?;
+            if n == 0 {
+                bail!("someone else decided this changeset");
+            }
+            Ok(())
+        });
+        match ran {
+            Ok((_, Some(c))) => Ok(Ok((self.changeset(id)?.context("changeset vanished")?, c))),
+            Ok((effect, None)) => {
+                let reason = stale_reason(&cs.effect, &effect);
+                self.set_changeset_state(id, &["pending"], "stale", None, Some(&reason))?;
+                Ok(Err(reason))
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                self.set_changeset_state(id, &["pending"], "failed", Some(approver), Some(&reason))?;
+                Err(e)
+            }
+        }
+    }
+
+    /// Take back an applied changeset through the table undo rules (refused when later work
+    /// touched the same rows).
+    pub fn revert_changeset(&mut self, id: &str, by: &str) -> Result<Changeset> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        let rev = match (cs.state.as_str(), cs.applied_revision) {
+            ("applied", Some(r)) => r,
+            (s, _) => bail!("this changeset is {s}; only an applied one can be reverted"),
+        };
+        self.acting_as(by, |wb| wb.undo_change(Some(rev), false))?.ok_or_else(|| anyhow!("this change can no longer be undone"))?;
+        self.set_changeset_state(id, &["applied"], "reverted", Some(by), None)?;
+        self.changeset(id)?.context("changeset vanished")
+    }
+}
+
+/// Why an apply found a different effect than the reviewed one.
+fn stale_reason(reviewed: &Effect, now: &Effect) -> String {
+    let mut why = Vec::new();
+    for (a, b) in reviewed.tables.iter().zip(now.tables.iter()) {
+        if (a.inserted, a.updated, a.deleted) != (b.inserted, b.updated, b.deleted) {
+            why.push(format!(
+                "{}: reviewed +{} ~{} -{}, now +{} ~{} -{}",
+                a.table, a.inserted, a.updated, a.deleted, b.inserted, b.updated, b.deleted
+            ));
+        } else if a.columns != b.columns {
+            why.push(format!("{}: its columns changed", a.table));
+        } else {
+            why.push(format!("{}: the rows it touches changed", a.table));
+        }
+    }
+    if why.is_empty() {
+        why.push("the data moved since the preview".into());
+    }
+    format!("the data changed since it was reviewed ({}); preview it again", why.join("; "))
+}
+
+/// A summary for listings and receipts.
+pub fn effect_summary(e: &Effect) -> Value {
+    json!(e.tables.iter().map(|t| json!({ "table": t.table, "created": t.created, "inserted": t.inserted, "updated": t.updated, "deleted": t.deleted })).collect::<Vec<_>>())
+}

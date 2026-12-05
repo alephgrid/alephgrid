@@ -39,7 +39,7 @@ use crate::faults;
 use crate::sql::{ident, lit};
 
 /// The format this build writes.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 10;
 /// Spacing of `_rf_ord` values for rows written in order, leaving room for inserts.
 pub const ORD_GAP: i64 = 1 << 20;
 /// History entries kept; a mutation id older than this many revisions can be applied again.
@@ -295,9 +295,18 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Format 10: changesets, proposals of agents that people decide on (crate::changeset).
+const V10_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_changesets(
+    id VARCHAR PRIMARY KEY, op VARCHAR NOT NULL, title VARCHAR NOT NULL, rationale VARCHAR NOT NULL DEFAULT '',
+    proposer VARCHAR NOT NULL, run VARCHAR, effect VARCHAR NOT NULL, taint VARCHAR NOT NULL DEFAULT '[]',
+    state VARCHAR NOT NULL, reason VARCHAR, decided_by VARCHAR, decided_at BIGINT, applied_revision BIGINT,
+    supersedes VARCHAR, operation_id VARCHAR, created_at BIGINT NOT NULL);
+";
+
 fn create_fresh(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
-        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA}
+        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA}
          ALTER TABLE _rf_tables ADD COLUMN data_rev BIGINT NOT NULL DEFAULT 0;
          INSERT INTO _rf_meta VALUES ('format', '{FORMAT}'), ('revision', '0');
          COMMIT;"
@@ -340,6 +349,10 @@ fn migrate(conn: &Connection, from: u32) -> Result<()> {
         if from < 9 {
             conn.execute_batch(V9_SCHEMA)?;
             meta_set(conn, "format", "9")?;
+        }
+        if from < 10 {
+            conn.execute_batch(V10_SCHEMA)?;
+            meta_set(conn, "format", "10")?;
         }
         faults::check("migrate")?;
         Ok(())

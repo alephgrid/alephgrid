@@ -202,6 +202,21 @@ fn parse_change(sql: &str) -> Result<Change> {
 }
 
 impl Workbook {
+    /// The table an `INSERT`, `UPDATE` or `DELETE` would change (changesets, crate::changeset).
+    pub fn sql_change_target(&self, sql: &str) -> Result<String> {
+        let sql = sqllex::trim_statement(sql).to_string();
+        let name = match parse_change(&sql)? {
+            Change::Insert { table, .. } | Change::Update { table, .. } | Change::Delete { table, .. } => table,
+        };
+        if name.to_lowercase().starts_with("_rf_") {
+            bail!(refuse(format!("{name} is internal to Alephgrid and cannot be changed")));
+        }
+        storage::user_tables(&self.conn)?
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| refuse(format!("there is no table named {name:?} in this workbook")))
+    }
+
     /// Apply an `INSERT`, `UPDATE` or `DELETE` as one Alephgrid change. See the module docs.
     pub fn sql_change(&mut self, sql: &str, params: &[QueryParam]) -> Result<SqlChangeOutcome> {
         let sql = sqllex::trim_statement(sql).to_string();
