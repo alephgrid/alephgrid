@@ -258,14 +258,15 @@ export function tokensDialog(space: SpaceListing): void {
     const tokens: Token[] = await api.tokens(space.id);
     const fresh = el("div", { class: "token-secret" });
     const name = el("input", { placeholder: "e.g. nightly import", "aria-label": "Token name" });
-    const role = roleSelect("viewer", ["viewer", "editor"], ROLE_LABEL, undefined, "Token role");
+    // Service tokens only read: changes are made by people (and proposed by agents).
+    const role = el("span", { class: "muted", title: "Service tokens read; only people change data" }, "read only");
     const days = el("input", { type: "number", min: 1, max: 366, value: "90", "aria-label": "Days valid" });
     const error = el("div", { class: "dialog-error", role: "alert" });
     const form = el("form", { class: "member-add", onsubmit: async (e: Event) => {
       e.preventDefault();
       error.textContent = "";
       try {
-        const t = await api.createToken(space.id, name.value, role.value as SpaceRole, Number(days.value));
+        const t = await api.createToken(space.id, name.value, "viewer", Number(days.value));
         await render(body);
         const out = el("input", { readonly: true, class: "mono", value: t.secret, "aria-label": "New token" });
         body.prepend(el("div", { class: "token-secret", role: "status" },

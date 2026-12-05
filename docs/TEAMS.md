@@ -13,7 +13,7 @@ routes), the guards in `http.rs` and the per-operation check in `ws.rs`. Tests:
 | Workbook | its directory | `workbook.json` names its `space`. Its data never enters the control database. |
 | User | control database | Email (unique, case-insensitive), name, Argon2id password hash and/or an identity-provider identity (issuer + subject), the groups of the last sign-in. |
 | Session | control database | SHA-256 of the cookie secret, user, expiry. |
-| Service token | control database | One space, `viewer` or `editor`, an expiry (at most 366 days); SHA-256 of its secret. |
+| Service token | control database | One space, read-only (`viewer`), an expiry (at most 366 days); SHA-256 of its secret. |
 | Invitation | control database | Organization role, optionally a space role, an email, an expiry (1–30 days); SHA-256 of its secret. |
 | Audit event | control database | Actor, action, organization/space/workbook, outcome, detail. |
 
@@ -46,7 +46,13 @@ invitation lookup/accept routes:
 * **Session cookie** `alephgrid_session`: `HttpOnly`, `SameSite=Lax`, `Secure` when `--public-url`
   is https, lasting `--session-hours` (default 12). Signing out deletes the session.
 * **Service token** `Authorization: Bearer agt_<id>_<secret>`, header only. A token in a URL
-  is never accepted.
+  is never accepted. The scheme is matched in any case; a request whose `Authorization` header
+  uses another scheme is refused, not answered from its session cookie.
+* **Only people change data and decide.** A service token reads: whatever role it was made
+  with, it acts as a viewer, and deciding on what an agent proposes needs a signed-in person.
+  Tokens made as `editor` before 0.2.0 keep writing only while the server runs with
+  `--legacy-writing-tokens` (for one release). Each change they make is recorded in the audit log
+  with `"unreviewed_automation": true`, and the server warns at start.
 
 Setup: with no user, the server prints a one-time setup code at start (on its own console), and
 `/setup` asks for it to create the **instance admin**, who is an admin of every organization and
@@ -65,8 +71,8 @@ A principal's role in a space is the highest of:
 * its direct role in the space;
 * the roles the space grants to identity-provider groups the user was in at their last sign-in.
 
-Only members of the space's organization receive the last two. A service token has exactly its
-role in its own space and nothing elsewhere.
+Only members of the space's organization receive the last two. A service token is a viewer in
+its own space and has nothing elsewhere (see Sign-in for `--legacy-writing-tokens`).
 
 | Capability | viewer | editor | owner |
 |---|---|---|---|

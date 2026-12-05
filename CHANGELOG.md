@@ -4,6 +4,19 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Changed
+
+- **Service tokens only read.** Changes to data are made by people, and only a signed-in
+  person decides on what an agent proposes. Tokens made as `editor` now act as viewers; the
+  server says at start how many there are. To keep them writing while you move automation
+  over, start with `--legacy-writing-tokens`, which is available for this release only and
+  records each such change in the audit log as unreviewed automation. New tokens are
+  read-only.
+- `Authorization` headers: the `Bearer` scheme is matched in any case, and a header with
+  another scheme is refused instead of being ignored in favour of the session cookie.
+
 ## 0.1.0 - 2026-11-08
 
 The first release of Alephgrid: an open-source, self-hosted spreadsheet for data that doesn't

@@ -43,7 +43,7 @@ fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
             json!({ "kind": "user", "user": user.public(), "instance_admin": user.instance_admin, "orgs": orgs, "expires_at": expires_at })
         }
         Principal::Token { id, name, space, role, expires_at } => {
-            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": role, "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
+            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": auth.token_role(*role), "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
         }
     })
 }
@@ -811,7 +811,11 @@ pub async fn list_tokens(State(state): State<Shared>, Extension(p): Extension<Pr
     Ok(Json(
         blocking(move || {
             state.auth.require_space(&p, &id, Cap::ManageMembers)?;
-            state.auth.store.tokens_of_space(&id)
+            // The role each token acts with now: read-only unless --legacy-writing-tokens.
+            Ok(state.auth.store.tokens_of_space(&id)?.into_iter().map(|mut t| {
+                t.role = state.auth.token_role(t.role);
+                t
+            }).collect::<Vec<_>>())
         })
         .await?,
     ))
@@ -825,13 +829,18 @@ pub struct TokenBody {
     days: u64,
 }
 
-/// Create a service token for one space (`viewer` or `editor`). Its secret is shown once.
+/// Create a service token for one space. Its secret is shown once. Tokens are `viewer`:
+/// they read, and only people change data. `editor` is accepted only under
+/// `--legacy-writing-tokens`.
 pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<TokenBody>) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         blocking(move || {
             let (space, _) = state.auth.require_space(&p, &id, Cap::ManageMembers)?;
             if b.role == SpaceRole::Owner {
                 return Err(bad("a service token can be a viewer or an editor, not an owner"));
+            }
+            if b.role == SpaceRole::Editor && !state.auth.config.legacy_writing_tokens {
+                return Err(bad("service tokens only read; changes are made by people (start the server with --legacy-writing-tokens to keep editor tokens for one release)"));
             }
             if !(1..=super::MAX_TOKEN_DAYS).contains(&b.days) {
                 return Err(bad(format!("a token lasts 1 to {} days", super::MAX_TOKEN_DAYS)));
