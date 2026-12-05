@@ -103,13 +103,11 @@ struct Agent {
 }
 
 fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
-    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
-    let token = bearer.ok_or(crate::auth::Denied::Unauthenticated)?;
+    let token = crate::auth::bearer(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
     let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
     let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
     let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-    let given = crate::auth::hash(secret);
-    if !crate::auth::same(&given, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
+    if !state.auth.store.verify(secret, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
         bail!(crate::auth::Denied::Unauthenticated);
     }
     if state.auth.store.space(&conn.space_id)?.is_none() {
@@ -1069,7 +1067,7 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
             };
             let (sp, _) = state.auth.require_space(&p, &space, Cap::ManageMembers)?;
             let (id, secret) = (crate::auth::random_id(), crate::auth::secret());
-            let conn = state.auth.store.create_agent(&id, &crate::auth::hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000)?;
+            let conn = state.auth.store.create_agent(&id, &state.auth.store.hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000)?;
             state.auth.audit(&p, "agent_connection_created", Some(&sp.org_id), Some(&space), None, json!({ "connection": id, "name": name, "workbooks": b.workbooks }));
             Ok(json!({ "connection": conn, "secret": format!("{AGENT_PREFIX}{id}_{secret}") }))
         })
@@ -1193,9 +1191,13 @@ pub struct DecideBody {
 }
 
 /// Approve (save the query in the workbook, as one change by the approver naming the agent) or
-/// reject a pending proposal. The approver needs to edit the workbook; the change goes through
-/// the workbook's ordinary write path, history and events.
+/// reject a pending proposal. Only a person decides: a token is refused whatever its role.
+/// The approver needs to edit the workbook; the change goes through the workbook's ordinary
+/// write path, history and events.
 pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, proposal)): Path<(String, String)>, Json(b): Json<DecideBody>) -> ApiResult<Json<AgentProposal>> {
+    if !p.is_person() {
+        return Err(crate::auth::forbidden("decide on agent proposals: only a signed-in person can").into());
+    }
     let (s, pp, cid, pid) = (state.clone(), p.clone(), id.clone(), proposal.clone());
     let (conn, prop, space) = blocking(move || {
         let conn = managed(&s, &pp, &cid)?;

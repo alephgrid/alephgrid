@@ -216,6 +216,13 @@ A backup is a plain directory: `manifest.json` (version, revisions and SHA-256 c
 `control.duckdb` (accounts, roles, sessions, tokens, audit log) and one folder per workbook.
 Trash, staged uploads, exports and Python scratch space are left out.
 
+**Back up the master key separately.** Every stored secret (sessions, service tokens, agent
+connections, invitations) is a keyed hash under a key derived from the master key,
+`<data dir>/.control/keys/master.key` (or the file given with `--master-key-file`, or
+`ALEPHGRID_MASTER_KEY`). Backups never contain it, so a copied backup cannot be used to check or
+plant a credential. Keep a copy of the key somewhere other than the backups, such as a password
+manager or a secrets store.
+
 **Copy every backup to another device or host**; a backup on the same disk does not survive
 the disk. Any file copy works, because restore checks every checksum and refuses a damaged copy:
 
@@ -242,7 +249,11 @@ On the same host or a clean one:
    ```
 
    (the backup must be readable by uid 10001).
-4. Start the server on that directory. Users, roles, spaces, service tokens and agent
+4. Put the old master key back: copy `master.key` into `<data dir>/.control/keys/`, replacing
+   the one the restore made, or start with the same `--master-key-file`. Without it the
+   restore still works, but everyone signs in again and service tokens and agent connections
+   must be made again.
+5. Start the server on that directory. Users, roles, spaces, service tokens and agent
    connections come back; so do sign-in sessions that had not expired when the backup was made.
    To end those sessions, disable and re-enable the users concerned, or reset passwords.
 

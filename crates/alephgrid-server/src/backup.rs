@@ -146,6 +146,12 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
 
 /// Back up a data directory no server is using.
 pub fn backup_offline(data_dir: &Path, dest: &Path) -> Result<BackupManifest> {
+    backup_offline_keyed(data_dir, dest, &alephgrid_auth::KeySource::Default)
+}
+
+/// [`backup_offline`] with the server's master key, so a control database still at an older
+/// schema is migrated under the right key.
+pub fn backup_offline_keyed(data_dir: &Path, dest: &Path, key: &alephgrid_auth::KeySource) -> Result<BackupManifest> {
     let control = data_dir.join(".control");
     std::fs::create_dir_all(&control)?;
     let lock = std::fs::File::create(control.join("controller.lock"))?;
@@ -175,7 +181,7 @@ pub fn backup_offline(data_dir: &Path, dest: &Path) -> Result<BackupManifest> {
             alephgrid_core::storage::copy_durably(&src.join(META_FILE), &dir.join(META_FILE))?;
             entries.push(entry(&meta, &db, revision)?);
         }
-        let store = crate::auth::Store::open_allowing(&control.join("control.duckdb"), &[dest.to_path_buf()])?;
+        let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[dest.to_path_buf()], key)?;
         crate::state::migrate_to_spaces(data_dir, &store)?;
         let sum = self::control(&store, dest)?;
         drop(store);
@@ -189,7 +195,18 @@ pub fn backup_offline(data_dir: &Path, dest: &Path) -> Result<BackupManifest> {
 
 /// Restore a backup into an empty (or missing) data directory. Writes nothing unless
 /// every check passes.
+///
+/// A backup holds no master key (`.control/keys/master.key`), so a copied backup alone cannot
+/// check or plant a credential. Sessions, service tokens, agent connections and invitations
+/// keep working only when the restored directory gets the old key: copy it into
+/// `<data dir>/.control/keys/` before the first start, or start with the same
+/// `--master-key-file`. Without it people sign in again and tokens are made again.
 pub fn restore(src: &Path, data_dir: &Path) -> Result<BackupManifest> {
+    restore_keyed(src, data_dir, &alephgrid_auth::KeySource::Default)
+}
+
+/// [`restore`] with the master key the restored server will use.
+pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySource) -> Result<BackupManifest> {
     let manifest: BackupManifest = serde_json::from_slice(
         &std::fs::read(src.join("manifest.json")).with_context(|| format!("{} has no manifest.json; it is not a complete backup", src.display()))?,
     )
@@ -265,7 +282,7 @@ pub fn restore(src: &Path, data_dir: &Path) -> Result<BackupManifest> {
         if manifest.format >= 2 {
             std::fs::create_dir_all(staging.join(".control"))?;
             alephgrid_core::storage::copy_durably(&src.join("control.duckdb"), &staging.join(".control").join("control.duckdb"))?;
-            crate::auth::Store::open(&staging.join(".control").join("control.duckdb")).context("the restored control database does not open")?;
+            crate::auth::Store::open_keyed(&staging.join(".control").join("control.duckdb"), &[], key).context("the restored control database does not open")?;
         } else if src.join("workspaces.json").exists() {
             alephgrid_core::storage::copy_durably(&src.join("workspaces.json"), &staging.join("workspaces.json"))?;
         }

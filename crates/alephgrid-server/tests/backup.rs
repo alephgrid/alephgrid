@@ -178,6 +178,8 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
         .unwrap();
     assert!(out.status.success(), "--backup-to: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("backed up 1 workbook(s)"));
+    // The operator keeps the master key apart from the backups.
+    let key = std::fs::read(original.path().join(".control").join("keys").join("master.key")).unwrap();
     // The original host is gone.
     drop(original);
 
@@ -195,6 +197,9 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
         .output()
         .unwrap();
     assert!(!out.status.success(), "a second restore into the same directory must fail");
+    assert!(!std::fs::read_dir(&backup).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("key")), "a backup holds no master key");
+    // ... and puts it back before the first start.
+    std::fs::write(data.join(".control").join("keys").join("master.key"), &key).unwrap();
 
     let restored = TestServer::start_accounts(&data, |_| {}).await;
     assert_eq!(restored.get("/readyz").await.0, 200);

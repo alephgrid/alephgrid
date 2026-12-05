@@ -2,9 +2,16 @@
 //! spaces, memberships, sessions, service tokens, invitations and the audit log.
 //!
 //! It is small and changes rarely, so one connection behind a mutex serves it; every change
-//! is one transaction. Secrets (session ids, token and invitation secrets) are stored only
-//! as SHA-256 hashes, passwords only as Argon2id hashes. Workbook data never lives here: a
-//! workbook names its space in its own `workbook.json`.
+//! is one transaction. Secrets (session ids, token, agent connection and invitation secrets)
+//! are stored only as keyed hashes under the pepper derived from the master key
+//! (`.control/keys/master.key`, see [`alephgrid_auth::hash`]); passwords only as Argon2id
+//! hashes. Workbook data never lives here: a workbook names its space in its own
+//! `workbook.json`.
+//!
+//! Schema versions migrate step by step, after a copy of the file is kept
+//! (`control.duckdb.schema<N>.bak`):
+//! * 1 → 2: plain SHA-256 secret hashes become keyed hashes, in place, so nobody is signed
+//!   out.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,7 +26,10 @@ use ts_rs::TS;
 use super::{OrgRole, SpaceRole};
 
 /// Schema version of the control database.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+
+/// Version of the pepper secrets are hashed under (`auth.pepper_version`).
+const PEPPER_VERSION: u32 = 1;
 
 const DDL: &str = "
 CREATE TABLE IF NOT EXISTS settings(key VARCHAR PRIMARY KEY, value VARCHAR NOT NULL);
@@ -298,6 +308,7 @@ pub struct AuditRecord {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    pepper: alephgrid_auth::Pepper,
 }
 
 fn user_row(r: &duckdb::Row) -> duckdb::Result<User> {
@@ -353,10 +364,95 @@ fn invite_row(r: &duckdb::Row) -> duckdb::Result<Invite> {
 
 const INVITE_COLS: &str = "id, org_id, email, org_role, space_id, space_role, created_by, created_at, expires_at, accepted_at, revoked_at";
 
+/// Commit or roll back the transaction `r` ran in.
+fn finish<T>(c: &Connection, r: Result<T>) -> Result<T> {
+    match r {
+        Ok(v) => match c.execute_batch("COMMIT;") {
+            Ok(()) => Ok(v),
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK;");
+                Err(e.into())
+            }
+        },
+        Err(e) => {
+            let _ = c.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+/// A consistent copy of the database `conn` holds into the new file `path`.
+fn copy_database(conn: &Connection, path: &Path) -> Result<()> {
+    if path.exists() {
+        bail!("{} already exists", path.display());
+    }
+    let target = lit(&path.to_string_lossy());
+    let db: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
+    let copy = (|| -> Result<()> {
+        conn.execute_batch(&format!("ATTACH {target} AS ag_backup;"))?;
+        conn.execute_batch("BEGIN TRANSACTION;")?;
+        let r = conn.execute_batch(&format!("COPY FROM DATABASE {} TO ag_backup;", ident(&db))).map_err(anyhow::Error::from);
+        finish(conn, r)
+    })();
+    let _ = conn.execute_batch("DETACH ag_backup;");
+    copy
+}
+
+/// Bring the control database at `path` from schema `from` to [`SCHEMA`]: keep a copy of the
+/// file first, then run each step in its own transaction and record the new version.
+fn migrate(conn: &Connection, path: &Path, from: u32, pepper: &alephgrid_auth::Pepper) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "control.duckdb".into());
+    let mut copy = dir.join(format!("{name}.schema{from}.bak"));
+    if copy.exists() {
+        copy = dir.join(format!("{name}.schema{from}.{}.bak", now_ms()));
+    }
+    copy_database(conn, &copy).with_context(|| format!("keeping a copy of the control database before migrating it ({})", copy.display()))?;
+    tracing::info!("migrating the control database from schema {from} to {SCHEMA}; the old file is kept as {}", copy.display());
+    for step in from..SCHEMA {
+        conn.execute_batch("BEGIN TRANSACTION;")?;
+        let r = match step {
+            1 => rehash_secrets(conn, pepper),
+            _ => Err(anyhow::anyhow!("no migration from control database schema {step}")),
+        }
+        .and_then(|()| Store::set_setting(conn, "schema", &(step + 1).to_string()));
+        finish(conn, r).with_context(|| format!("migrating the control database from schema {step} to {}", step + 1))?;
+    }
+    Ok(())
+}
+
+/// Schema 1 → 2: every stored secret hash, a plain SHA-256, becomes the keyed hash of the same
+/// secret, so sessions, tokens, agent connections and invitations keep working. A value that
+/// is not a SHA-256 is left as it is; it can never verify under a keyed hash.
+fn rehash_secrets(c: &Connection, pepper: &alephgrid_auth::Pepper) -> Result<()> {
+    // Sessions are keyed by their hash: replace the rows rather than update the key.
+    let mut s = c.prepare("SELECT hash, user_id, created_at, expires_at, via FROM sessions")?;
+    let sessions: Vec<(String, String, i64, i64, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<duckdb::Result<_>>()?;
+    c.execute("DELETE FROM sessions", [])?;
+    for (hash, user, created, expires, via) in sessions {
+        if let Some(h) = pepper.rehash(&hash) {
+            c.execute("INSERT INTO sessions(hash, user_id, created_at, expires_at, via) VALUES (?, ?, ?, ?, ?)", params![h, user, created, expires, via])?;
+        }
+    }
+    for table in ["agent_connections", "tokens", "invites"] {
+        let mut s = c.prepare(&format!("SELECT id, hash FROM {table}"))?;
+        let rows: Vec<(String, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<duckdb::Result<_>>()?;
+        for (id, hash) in rows {
+            if let Some(h) = pepper.rehash(&hash) {
+                c.execute(&format!("UPDATE {table} SET hash = ? WHERE id = ?"), params![h, id])?;
+            }
+        }
+    }
+    Store::set_setting(c, "auth.pepper_version", &pepper.version().to_string())?;
+    Store::set_setting(c, "auth.pepper_fingerprint", &pepper.fingerprint())?;
+    Ok(())
+}
+
 impl Store {
-    /// Open the control database at `<data dir>/.control/control.duckdb`.
+    /// Open the control database at `<data dir>/.control/control.duckdb`, with the master key
+    /// in its default place (`.control/keys/master.key`, made at first start).
     pub fn open(path: &Path) -> Result<Store> {
-        Store::open_allowing(path, &[])
+        Store::open_keyed(path, &[], &alephgrid_auth::KeySource::Default)
     }
 
     /// [`Store::open`], also allowing backups into `extra` directories. A control database
@@ -364,6 +460,11 @@ impl Store {
     /// with the engine locked down before anything in it is read: no extensions, and files
     /// only in its own directory and the data directory's `.backups`.
     pub fn open_allowing(path: &Path, extra: &[PathBuf]) -> Result<Store> {
+        Store::open_keyed(path, extra, &alephgrid_auth::KeySource::Default)
+    }
+
+    /// [`Store::open_allowing`] with the master key from `key`.
+    pub fn open_keyed(path: &Path, extra: &[PathBuf], key: &alephgrid_auth::KeySource) -> Result<Store> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut allowed = vec![dir.to_path_buf()];
         if let Some(data_dir) = dir.parent() {
@@ -374,17 +475,55 @@ impl Store {
         let conn = alephgrid_core::storage::connect_locked(path, &lock).with_context(|| format!("opening the control database {}", path.display()))?;
         conn.execute_batch("SET memory_limit = '128MB'; SET threads = 1;")?;
         conn.execute_batch(DDL)?;
-        let version: Option<String> = conn.query_row("SELECT value FROM settings WHERE key = 'schema'", [], |r| r.get(0)).optional()?;
-        match version.as_deref().map(str::parse::<u32>) {
-            None => {
-                conn.execute("INSERT INTO settings VALUES ('schema', ?)", params![SCHEMA.to_string()])?;
-            }
-            Some(Ok(v)) if v == SCHEMA => {}
+        let get = |key: &str| -> Result<Option<String>> { Ok(conn.query_row("SELECT value FROM settings WHERE key = ?", params![key], |r| r.get(0)).optional()?) };
+        let version = match get("schema")?.as_deref().map(str::parse::<u32>) {
+            None => None,
             Some(Ok(v)) if v > SCHEMA => bail!("the control database has schema {v}, newer than this server understands ({SCHEMA}); upgrade Alephgrid"),
+            Some(Ok(v)) if v >= 1 => Some(v),
             Some(v) => bail!("unexpected control database schema {v:?}"),
+        };
+        let pepper_version = match get("auth.pepper_version")? {
+            Some(v) => v.parse().map_err(|_| anyhow::anyhow!("unexpected auth.pepper_version {v:?}"))?,
+            None => PEPPER_VERSION,
+        };
+        let provider = key.provider(dir)?;
+        let pepper = alephgrid_auth::Pepper::from_provider(provider.as_ref(), pepper_version).context("loading the master key")?;
+        match version {
+            None => {
+                let c = &conn;
+                c.execute_batch("BEGIN TRANSACTION;")?;
+                let r = (|| -> Result<()> {
+                    Store::set_setting(c, "schema", &SCHEMA.to_string())?;
+                    Store::set_setting(c, "auth.pepper_version", &pepper.version().to_string())?;
+                    Store::set_setting(c, "auth.pepper_fingerprint", &pepper.fingerprint())?;
+                    Ok(())
+                })();
+                finish(c, r)?;
+            }
+            Some(v) => {
+                if v < SCHEMA {
+                    migrate(&conn, path, v, &pepper)?;
+                }
+                if get("auth.pepper_fingerprint")?.as_deref() != Some(pepper.fingerprint().as_str()) {
+                    tracing::warn!(
+                        "the control database's secrets were hashed under another master key (key from {}); every session, service token, agent connection and invitation made before no longer works. Restore .control/keys/master.key, or pass --master-key-file, to keep them",
+                        provider.id()
+                    );
+                }
+            }
         }
         // No user SQL ever runs here; queries are fixed statements with bound parameters.
-        Ok(Store { conn: Mutex::new(conn) })
+        Ok(Store { conn: Mutex::new(conn), pepper })
+    }
+
+    /// The stored form of a secret: its keyed hash under the pepper.
+    pub fn hash(&self, secret: &str) -> String {
+        self.pepper.hash(secret)
+    }
+
+    /// Whether `secret` matches a stored hash, in constant time.
+    pub fn verify(&self, secret: &str, stored: &str) -> bool {
+        self.pepper.verify(secret, stored)
     }
 
     /// Run `f` in one transaction.
@@ -412,32 +551,7 @@ impl Store {
 
     /// A consistent copy of the whole database into a new file (backups).
     pub fn backup_to(&self, path: &Path) -> Result<()> {
-        if path.exists() {
-            bail!("{} already exists", path.display());
-        }
-        let conn = self.conn.lock().unwrap();
-        let target = lit(&path.to_string_lossy());
-        let db: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
-        let copy = (|| -> Result<()> {
-            conn.execute_batch(&format!("ATTACH {target} AS ag_backup;"))?;
-            conn.execute_batch("BEGIN TRANSACTION;")?;
-            let r = conn.execute_batch(&format!("COPY FROM DATABASE {} TO ag_backup;", ident(&db)));
-            match r {
-                Ok(()) => {
-                    if let Err(e) = conn.execute_batch("COMMIT;") {
-                        let _ = conn.execute_batch("ROLLBACK;");
-                        return Err(e.into());
-                    }
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
-                    return Err(e.into());
-                }
-            }
-            Ok(())
-        })();
-        let _ = conn.execute_batch("DETACH ag_backup;");
-        copy
+        copy_database(&self.conn.lock().unwrap(), path)
     }
 
     pub fn setting(&self, key: &str) -> Result<Option<String>> {
@@ -890,6 +1004,11 @@ impl Store {
             let rows = s.query_map(params![space], token_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
+    }
+
+    /// How many service tokens that are neither revoked nor expired were made as `editor`.
+    pub fn writing_tokens(&self) -> Result<u64> {
+        self.read(|c| Ok(c.query_row("SELECT count(*) FROM tokens WHERE role = 'editor' AND revoked_at IS NULL AND expires_at > ?", params![now_ms() as i64], |r| r.get::<_, i64>(0))? as u64))
     }
 
     pub fn revoke_token(&self, id: &str) -> Result<()> {

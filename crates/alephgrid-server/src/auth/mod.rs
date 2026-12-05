@@ -8,8 +8,11 @@
 //!   organization receive a space's roles, directly or through a group.
 //! * A request acts as a [`Principal`]: the local user (`--auth local`, loopback only), a
 //!   signed-in user (cookie session) or a service token (`Authorization: Bearer`, one
-//!   space, `viewer` or `editor`). Every HTTP route and WebSocket operation names the
-//!   [`Cap`] it needs; [`Auth::require_space`] decides.
+//!   space, read-only). Every HTTP route and WebSocket operation names the [`Cap`] it needs;
+//!   [`Auth::require_space`] decides.
+//! * Only people change data or decide on what agents propose. A service token reads; the
+//!   `--legacy-writing-tokens` flag lets tokens made as `editor` before this rule keep
+//!   writing for one release, each change recorded as unreviewed automation.
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
@@ -25,7 +28,6 @@ use anyhow::{anyhow, bail, Result};
 use axum::http::HeaderMap;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 pub use store::{MemberKind, Org, Space, Store, User};
@@ -253,6 +255,12 @@ impl Principal {
     }
 
     /// When this principal's credential stops being valid (ms), if ever.
+    /// Whether a person is behind this principal (the local user or a signed-in user), as
+    /// opposed to a token. Only people decide on what agents propose.
+    pub fn is_person(&self) -> bool {
+        matches!(self, Principal::Local | Principal::User { .. })
+    }
+
     pub fn expires_at(&self) -> Option<u64> {
         match self {
             Principal::Local => None,
@@ -276,6 +284,12 @@ pub struct AuthConfig {
     /// Host names (without port) requests may address; `None` accepts any. Protects a
     /// loopback server from DNS rebinding.
     pub allowed_hosts: Option<Vec<String>>,
+    /// Where the master key is (`--master-key-file`, `ALEPHGRID_MASTER_KEY`, or
+    /// `.control/keys/master.key`). Every stored secret is hashed under a key derived from it.
+    pub master_key: alephgrid_auth::KeySource,
+    /// Let service tokens made as `editor` keep their role, for one release
+    /// (`--legacy-writing-tokens`). Off: every service token is read-only.
+    pub legacy_writing_tokens: bool,
 }
 
 /// Names of this machine's loopback interface.
@@ -292,6 +306,8 @@ impl Default for AuthConfig {
             oidc: None,
             bootstrap: None,
             allowed_hosts: Some(loopback_hosts()),
+            master_key: alephgrid_auth::KeySource::Default,
+            legacy_writing_tokens: false,
         }
     }
 }
@@ -328,14 +344,21 @@ pub fn random_id() -> String {
     crate::runtime::hex(&b)
 }
 
-/// SHA-256 of a secret, hex. Secrets are stored only this way.
-pub fn hash(secret: &str) -> String {
-    crate::runtime::hex(&Sha256::digest(secret.as_bytes()))
+/// The bearer token of a request, if it has an `Authorization` header. The scheme is matched
+/// without regard to case (RFC 9110); any other scheme is refused rather than ignored, so a
+/// request never falls back to a session cookie it may not have meant to send.
+pub fn bearer(headers: &HeaderMap) -> Result<Option<&str>> {
+    let Some(v) = headers.get(axum::http::header::AUTHORIZATION) else { return Ok(None) };
+    let v = v.to_str().map_err(|_| Denied::Unauthenticated)?;
+    match v.trim_start().split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() => Ok(Some(token.trim())),
+        _ => bail!(Denied::Unauthenticated),
+    }
 }
 
 /// Constant-time equality of two hashes.
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    alephgrid_auth::ct_eq(a, b)
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -361,7 +384,7 @@ fn decoy_hash() -> &'static str {
 /// an instance admin who lost theirs: there is no other way back in without one. Ends the
 /// user's sessions and records `password_reset` in the audit log. Refuses while a server holds
 /// the data directory, for an unknown email and for a single-sign-on-only account.
-pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password: &str) -> Result<store::User> {
+pub fn reset_password_offline(data_dir: &std::path::Path, key: &alephgrid_auth::KeySource, email: &str, password: &str) -> Result<store::User> {
     let control = data_dir.join(".control");
     let db = control.join("control.duckdb");
     if !db.exists() {
@@ -372,7 +395,7 @@ pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password:
         bail!("an Alephgrid server is using {}; stop it first", data_dir.display());
     }
     check_password_rules(password)?;
-    let store = Store::open(&db)?;
+    let store = Store::open_keyed(&db, &[], key)?;
     let user = store.user_by_email(email)?.ok_or_else(|| anyhow!("no user has the email {email}"))?;
     if user.password_hash.is_none() {
         bail!("{email} signs in with single sign-on only; it has no password to reset");
@@ -467,6 +490,14 @@ impl Auth {
             setup_code: Mutex::new(None),
             oidc,
         };
+        if auth.config.mode == AuthMode::Accounts {
+            let writing = auth.store.writing_tokens()?;
+            if auth.config.legacy_writing_tokens {
+                tracing::warn!("--legacy-writing-tokens: {writing} service token(s) made as editor change data without review; each change is recorded as unreviewed automation. This flag will be removed in the next release");
+            } else if writing > 0 {
+                tracing::warn!("{writing} service token(s) made as editor now only read; to keep them writing for one release, start with --legacy-writing-tokens");
+            }
+        }
         if auth.config.mode == AuthMode::Accounts && auth.store.user_count()? == 0 {
             match auth.config.bootstrap.clone() {
                 Some((email, password)) => {
@@ -529,7 +560,7 @@ impl Auth {
     pub fn complete_setup(&self, code: &str, email: &str, name: &str, password: &str) -> Result<User> {
         let mut guard = self.setup_code.lock().unwrap();
         match guard.as_deref() {
-            Some(c) if same(&hash(c), &hash(code.trim())) => {}
+            Some(c) if same(&self.store.hash(c), &self.store.hash(code.trim())) => {}
             Some(_) => bail!(Denied::Refused("the setup code is wrong (it is printed when the server starts)".into())),
             None => bail!(Denied::BadRequest("this server is already set up; sign in instead".into())),
         }
@@ -582,12 +613,12 @@ impl Auth {
     pub fn start_session(&self, user: &User, via: &str) -> Result<(String, u64)> {
         let s = secret();
         let expires = now_ms() + self.config.session_ttl.as_millis() as u64;
-        self.store.create_session(&hash(&s), &user.id, expires, via)?;
+        self.store.create_session(&self.store.hash(&s), &user.id, expires, via)?;
         Ok((s, expires))
     }
 
     pub fn end_session(&self, secret: &str) -> Result<()> {
-        self.store.delete_session(&hash(secret))?;
+        self.store.delete_session(&self.store.hash(secret))?;
         self.bump();
         Ok(())
     }
@@ -607,9 +638,8 @@ impl Auth {
         if self.config.mode == AuthMode::Local {
             return Ok(Principal::Local);
         }
-        let bearer = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        if let Some(b) = bearer {
-            return self.token_principal(b.trim());
+        if let Some(b) = bearer(headers)? {
+            return self.token_principal(b);
         }
         match cookie(headers, SESSION_COOKIE) {
             Some(s) if !s.is_empty() => self.session_principal(s),
@@ -618,7 +648,7 @@ impl Auth {
     }
 
     fn session_principal(&self, secret: &str) -> Result<Principal> {
-        let h = hash(secret);
+        let h = self.store.hash(secret);
         let Some(s) = self.store.session(&h)? else { bail!(Denied::Unauthenticated) };
         if s.expires_at <= now_ms() {
             self.store.delete_session(&h)?;
@@ -634,7 +664,7 @@ impl Auth {
         let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Denied::Unauthenticated)?;
         let (id, secret) = rest.split_once('_').ok_or(Denied::Unauthenticated)?;
         let Some((t, stored)) = self.store.token(id)? else { bail!(Denied::Unauthenticated) };
-        if !same(&hash(secret), &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
+        if !self.store.verify(secret, &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
             bail!(Denied::Unauthenticated);
         }
         if self.store.space(&t.space_id)?.is_none() {
@@ -684,7 +714,7 @@ impl Auth {
     pub fn space_role(&self, p: &Principal, space: &Space) -> Result<Option<SpaceRole>> {
         match p {
             Principal::Local => Ok(Some(SpaceRole::Owner)),
-            Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(*role)),
+            Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(self.token_role(*role))),
             Principal::User { user, .. } => {
                 match self.org_role(p, &space.org_id)? {
                     None => return Ok(None),
@@ -704,6 +734,22 @@ impl Auth {
                 Ok(best)
             }
         }
+    }
+
+    /// The role a service token acts with: read-only, unless `--legacy-writing-tokens` lets a
+    /// token made as `editor` keep that role.
+    pub fn token_role(&self, stored: SpaceRole) -> SpaceRole {
+        if self.config.legacy_writing_tokens {
+            stored
+        } else {
+            stored.min(SpaceRole::Viewer)
+        }
+    }
+
+    /// Whether `p` writes as unreviewed automation: a service token keeping its `editor` role
+    /// under `--legacy-writing-tokens`. Its changes are labelled so in the audit log.
+    pub fn unreviewed_automation(&self, p: &Principal) -> bool {
+        matches!(p, Principal::Token { role, .. } if self.token_role(*role) > SpaceRole::Viewer)
     }
 
     /// The space, if `p` may do `cap` in it. A space it cannot see is "not found".
@@ -749,7 +795,15 @@ impl Auth {
     /// audit writer, which commits in batches within [`AUDIT_DELAY`]; the change itself does not
     /// wait. A server crash can lose the records of the last fraction of a second; the
     /// workbook's own history (same transaction as each change) still names their actors.
-    pub fn record(&self, p: &Principal, action: &str, space: &Space, workbook: &str, detail: serde_json::Value) {
+    pub fn record(&self, p: &Principal, action: &str, space: &Space, workbook: &str, mut detail: serde_json::Value) {
+        if self.unreviewed_automation(p) {
+            match detail.as_object_mut() {
+                Some(o) => {
+                    o.insert("unreviewed_automation".into(), true.into());
+                }
+                None => detail = serde_json::json!({ "detail": detail, "unreviewed_automation": true }),
+            }
+        }
         let r = store::AuditRecord {
             actor: p.actor(),
             action: action.to_string(),

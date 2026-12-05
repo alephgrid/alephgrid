@@ -24,7 +24,7 @@ fn with_cookie(cookie: String, body: Value) -> Response {
 fn new_session(state: &Shared, user: super::User, via: &str) -> anyhow::Result<(Principal, String)> {
     let (secret, expires) = state.auth.start_session(&user, via)?;
     let cookie = state.auth.session_cookie(Some((&secret, expires)));
-    Ok((Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires }, cookie))
+    Ok((Principal::User { user: std::sync::Arc::new(user), session: state.auth.store.hash(&secret), expires_at: expires }, cookie))
 }
 
 fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
@@ -43,7 +43,7 @@ fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
             json!({ "kind": "user", "user": user.public(), "instance_admin": user.instance_admin, "orgs": orgs, "expires_at": expires_at })
         }
         Principal::Token { id, name, space, role, expires_at } => {
-            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": role, "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
+            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": auth.token_role(*role), "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
         }
     })
 }
@@ -93,7 +93,7 @@ pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> Api
         };
         let (secret, expires) = state.auth.start_session(&user, "password")?;
         state.auth.store.record_login(&user.id, None)?;
-        let p = Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires };
+        let p = Principal::User { user: std::sync::Arc::new(user), session: state.auth.store.hash(&secret), expires_at: expires };
         state.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "password" }));
         Ok(with_cookie(state.auth.session_cookie(Some((&secret, expires))), describe(&state, &p)?))
     })
@@ -200,7 +200,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
     let signed = blocking(move || {
         let user = oidc_user(&s, &claims)?;
         let (secret, expires) = s.auth.start_session(&user, "sso")?;
-        let p = Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires };
+        let p = Principal::User { user: std::sync::Arc::new(user), session: s.auth.store.hash(&secret), expires_at: expires };
         s.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "sso", "groups": claims.groups.len() }));
         Ok(s.auth.session_cookie(Some((&secret, expires))))
     })
@@ -273,7 +273,7 @@ fn open_invite(state: &Shared, code: &str) -> anyhow::Result<Invite> {
     let invalid = || not_found("this invitation is not valid; ask for a new one");
     let (id, secret) = parse_code(code).ok_or_else(invalid)?;
     let (inv, stored) = state.auth.store.invite(id)?.ok_or_else(invalid)?;
-    if !super::same(&super::hash(secret), &stored) {
+    if !state.auth.store.verify(secret, &stored) {
         return Err(invalid());
     }
     if inv.accepted_at.is_some() || inv.revoked_at.is_some() || inv.expires_at <= super::now_ms() {
@@ -417,7 +417,7 @@ pub async fn create_invite(State(state): State<Shared>, Extension(p): Extension<
                 accepted_at: None,
                 revoked_at: None,
             };
-            state.auth.store.create_invite(&inv, &super::hash(&secret))?;
+            state.auth.store.create_invite(&inv, &state.auth.store.hash(&secret))?;
             state.auth.audit(&p, "invitation_created", Some(&org), inv.space_id.as_deref(), None, json!({ "invitation": inv.id, "email": inv.email, "org_role": inv.org_role, "space_role": inv.space_role }));
             let code = format!("{}.{secret}", inv.id);
             // The code goes in the fragment: browsers do not send it to servers or in Referer.
@@ -811,7 +811,11 @@ pub async fn list_tokens(State(state): State<Shared>, Extension(p): Extension<Pr
     Ok(Json(
         blocking(move || {
             state.auth.require_space(&p, &id, Cap::ManageMembers)?;
-            state.auth.store.tokens_of_space(&id)
+            // The role each token acts with now: read-only unless --legacy-writing-tokens.
+            Ok(state.auth.store.tokens_of_space(&id)?.into_iter().map(|mut t| {
+                t.role = state.auth.token_role(t.role);
+                t
+            }).collect::<Vec<_>>())
         })
         .await?,
     ))
@@ -825,13 +829,18 @@ pub struct TokenBody {
     days: u64,
 }
 
-/// Create a service token for one space (`viewer` or `editor`). Its secret is shown once.
+/// Create a service token for one space. Its secret is shown once. Tokens are `viewer`:
+/// they read, and only people change data. `editor` is accepted only under
+/// `--legacy-writing-tokens`.
 pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<TokenBody>) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         blocking(move || {
             let (space, _) = state.auth.require_space(&p, &id, Cap::ManageMembers)?;
             if b.role == SpaceRole::Owner {
                 return Err(bad("a service token can be a viewer or an editor, not an owner"));
+            }
+            if b.role == SpaceRole::Editor && !state.auth.config.legacy_writing_tokens {
+                return Err(bad("service tokens only read; changes are made by people (start the server with --legacy-writing-tokens to keep editor tokens for one release)"));
             }
             if !(1..=super::MAX_TOKEN_DAYS).contains(&b.days) {
                 return Err(bad(format!("a token lasts 1 to {} days", super::MAX_TOKEN_DAYS)));
@@ -841,7 +850,7 @@ pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<P
                 return Err(bad("name the token after what uses it"));
             }
             let (tid, secret) = (super::random_id(), super::secret());
-            let token = state.auth.store.create_token(&tid, &super::hash(&secret), name, &id, b.role, &p.actor(), super::now_ms() + b.days * 86_400_000)?;
+            let token = state.auth.store.create_token(&tid, &state.auth.store.hash(&secret), name, &id, b.role, &p.actor(), super::now_ms() + b.days * 86_400_000)?;
             state.auth.audit(&p, "token_created", Some(&space.org_id), Some(&id), None, json!({ "token": tid, "name": name, "role": b.role }));
             Ok(json!({ "token": token, "secret": format!("{}{tid}_{secret}", super::TOKEN_PREFIX) }))
         })

@@ -4,6 +4,26 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Changed
+
+- **Service tokens only read.** Changes to data are made by people, and only a signed-in
+  person decides on what an agent proposes. Tokens made as `editor` now act as viewers; the
+  server says at start how many there are. To keep them writing while you move automation
+  over, start with `--legacy-writing-tokens`, which is available for this release only and
+  records each such change in the audit log as unreviewed automation. New tokens are
+  read-only.
+- **Secrets are stored as keyed hashes.** Sessions, service tokens, agent connections and
+  invitations are stored as `HMAC-SHA256(pepper, SHA-256(secret))`, where the pepper is derived
+  from a master key: `.control/keys/master.key`, made at first start, or `--master-key-file`, or
+  `ALEPHGRID_MASTER_KEY`. The control database (schema 2) migrates in place on first start,
+  keeping a copy as `control.duckdb.schema1.bak`; nobody is signed out. Backups do not include
+  the master key: keep a copy of it elsewhere, and put it back after a restore to keep sessions
+  and tokens (docs/OPERATIONS.md).
+- `Authorization` headers: the `Bearer` scheme is matched in any case, and a header with
+  another scheme is refused instead of being ignored in favour of the session cookie.
+
 ## 0.1.0 - 2026-11-08
 
 The first release of Alephgrid: an open-source, self-hosted spreadsheet for data that doesn't

@@ -206,6 +206,20 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_DISABLE_SQL")]
     disable_sql: bool,
 
+    /// Let service tokens made as `editor` before this release keep changing data, for one
+    /// release. Without it every service token only reads, because only people change data
+    /// and decide on what agents propose. Each change such a token makes is recorded in the
+    /// audit log as unreviewed automation.
+    #[arg(long, env = "ALEPHGRID_LEGACY_WRITING_TOKENS")]
+    legacy_writing_tokens: bool,
+
+    /// File holding the 32-byte master key that every stored secret (sessions, tokens, agent
+    /// connections, invitations) is hashed under. Default: `.control/keys/master.key` in the
+    /// data directory, made at first start. Back it up apart from the data. The key can
+    /// instead be given as 64 hex characters in ALEPHGRID_MASTER_KEY.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", value_name = "FILE")]
+    master_key_file: Option<std::path::PathBuf>,
+
     /// Most rows copied from a table or query into a sheet.
     #[arg(long, env = "ALEPHGRID_SHEET_COPY_ROWS", default_value_t = alephgrid_server::ws::SHEET_COPY_ROWS)]
     sheet_copy_rows: usize,
@@ -279,15 +293,22 @@ async fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     init_logging(cli.log_format);
+    let master_key = master_key_source(&cli)?;
 
     if let Some(dest) = &cli.backup_to {
-        let m = alephgrid_server::backup::backup_offline(&cli.data_dir, dest)?;
+        let m = alephgrid_server::backup::backup_offline_keyed(&cli.data_dir, dest, &master_key)?;
         println!("backed up {} workbook(s) to {}", m.workbooks.len(), dest.display());
         return Ok(());
     }
     if let Some(src) = &cli.restore_from {
-        let m = alephgrid_server::backup::restore(src, &cli.data_dir)?;
+        let m = alephgrid_server::backup::restore_keyed(src, &cli.data_dir, &master_key)?;
         println!("restored {} workbook(s) into {}", m.workbooks.len(), cli.data_dir.display());
+        if matches!(master_key, alephgrid_auth::KeySource::Default) {
+            println!(
+                "backups hold no master key: to keep sign-in sessions, service tokens, agent connections and invitations, copy master.key from the old data directory's .control/keys/ into {} before starting (otherwise people sign in again and tokens are made again)",
+                cli.data_dir.join(".control").join("keys").display()
+            );
+        }
         return Ok(());
     }
 
@@ -300,7 +321,7 @@ async fn main() -> Result<()> {
                 line.trim_end_matches(['\r', '\n']).to_string()
             }
         };
-        let user = alephgrid_server::auth::reset_password_offline(&cli.data_dir, email, &password)?;
+        let user = alephgrid_server::auth::reset_password_offline(&cli.data_dir, &master_key, email, &password)?;
         println!("set a new password for {} and ended their sessions", user.email);
         if user.disabled {
             println!("note: this account is disabled; another instance admin can enable it");
@@ -457,6 +478,8 @@ fn build_config(cli: &Cli) -> Result<Config> {
         oidc,
         bootstrap,
         allowed_hosts,
+        master_key: master_key_source(&cli)?,
+        legacy_writing_tokens: cli.legacy_writing_tokens,
     };
     config.allow_sql = !cli.disable_sql;
     config.memory_budget = cli.memory_budget;
@@ -643,4 +666,15 @@ async fn mcp_command() -> Result<()> {
     let args = std::iter::once("alephgrid mcp".to_string()).chain(std::env::args().skip(2));
     let cli = McpCli::parse_from(args);
     alephgrid_server::mcp::stdio_bridge(&cli.url, &cli.token).await
+}
+
+/// Where the master key is: `--master-key-file`, `ALEPHGRID_MASTER_KEY` (64 hex characters) or
+/// the default file in the data directory.
+fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
+    Ok(match (&cli.master_key_file, std::env::var("ALEPHGRID_MASTER_KEY").ok().filter(|v| !v.is_empty())) {
+        (Some(_), Some(_)) => anyhow::bail!("give the master key either with --master-key-file or with ALEPHGRID_MASTER_KEY, not both"),
+        (Some(f), None) => alephgrid_auth::KeySource::File(f.clone()),
+        (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
+        (None, None) => alephgrid_auth::KeySource::Default,
+    })
 }

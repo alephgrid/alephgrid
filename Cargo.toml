@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/alephgrid-core", "crates/alephgrid-server"]
+members = ["crates/alephgrid-auth", "crates/alephgrid-core", "crates/alephgrid-server"]
 
 [workspace.package]
 version = "0.1.0"
