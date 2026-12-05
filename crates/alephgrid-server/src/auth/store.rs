@@ -122,6 +122,9 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE invites ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
+ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS jkt VARCHAR;
+ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS dpop_required BOOLEAN DEFAULT false;
+CREATE TABLE IF NOT EXISTS used_once(scope VARCHAR NOT NULL, key VARCHAR NOT NULL, until_ms BIGINT NOT NULL, PRIMARY KEY (scope, key));
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);
@@ -689,6 +692,18 @@ impl Store {
                 Err(e)
             }
         }
+    }
+
+    /// Record that `key` was used in `scope` until `until_ms`; false when it already was.
+    /// The replay sets of key-client assertions and DPoP proofs live here, so every node
+    /// sharing this database refuses a second use (backlog E11.1.4).
+    pub fn use_once(&self, scope: &str, key: &str, until_ms: u64) -> Result<bool> {
+        self.txn(|c| {
+            let now = now_ms() as i64;
+            c.execute("DELETE FROM used_once WHERE scope = ? AND until_ms < ?", params![scope, now])?;
+            let fresh = c.execute("INSERT INTO used_once (scope, key, until_ms) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", params![scope, key, until_ms as i64])?;
+            Ok(fresh == 1)
+        })
     }
 
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

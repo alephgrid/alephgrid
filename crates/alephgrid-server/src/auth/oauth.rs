@@ -79,13 +79,15 @@ pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> 
         "scopes_supported": ["read", "propose"],
         "client_id_metadata_document_supported": true,
         "authorization_response_iss_parameter_supported": true,
+        // Optional sender-constrained tokens (RFC 9449, EA.14.9).
+        "dpop_signing_alg_values_supported": super::dpop::ALGS,
     })))
 }
 
 /// `/.well-known/oauth-protected-resource` and `…/mcp`
 pub async fn resource_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> {
     let b = base(&state)?;
-    Ok(Json(json!({ "resource": format!("{b}/mcp"), "authorization_servers": [b], "scopes_supported": ["read", "propose"], "bearer_methods_supported": ["header"], "resource_name": "Alephgrid" })))
+    Ok(Json(json!({ "resource": format!("{b}/mcp"), "authorization_servers": [b], "scopes_supported": ["read", "propose"], "bearer_methods_supported": ["header"], "resource_name": "Alephgrid", "dpop_signing_alg_values_supported": super::dpop::ALGS, "dpop_bound_access_tokens_required": false })))
 }
 
 /// The `WWW-Authenticate` challenge `/mcp` sends with a 401.
@@ -343,14 +345,16 @@ fn token_error(err: &str, desc: &str) -> Response {
     (StatusCode::BAD_REQUEST, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": err, "error_description": desc }))).into_response()
 }
 
-fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, ttl: u64) -> Result<String> {
+/// `jkt`: the DPoP key thumbprint the token is bound to (RFC 9449), if any.
+#[allow(clippy::too_many_arguments)]
+fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, ttl: u64, jkt: Option<&str>) -> Result<String> {
     let (id, secret) = (super::random_id(), super::secret());
     let prefix = if kind == "access" { ACCESS_PREFIX } else { REFRESH_PREFIX };
     let h = state.auth.store.hash(&secret);
     state.auth.store.txn(|c| {
         c.execute(
-            "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![h, id, kind, family, connection, client, serde_json::to_string(scopes)?, resource, (super::now_ms() + ttl) as i64],
+            "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at, jkt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![h, id, kind, family, connection, client, serde_json::to_string(scopes)?, resource, (super::now_ms() + ttl) as i64, jkt],
         )?;
         Ok(())
     })?;
@@ -358,20 +362,30 @@ fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &st
 }
 
 /// A 1-hour access token for a connection (key clients get no refresh token).
-pub fn issue_access(state: &Shared, connection: &str, client: &str, scopes: &[String], resource: &str) -> Result<String> {
-    issue(state, "access", &super::random_id(), connection, client, scopes, resource, ACCESS_MS)
+pub fn issue_access(state: &Shared, connection: &str, client: &str, scopes: &[String], resource: &str, jkt: Option<&str>) -> Result<String> {
+    issue(state, "access", &super::random_id(), connection, client, scopes, resource, ACCESS_MS, jkt)
 }
 
-fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str) -> Result<Value> {
-    let access = issue(state, "access", family, connection, client, scopes, resource, ACCESS_MS)?;
-    let refresh = issue(state, "refresh", family, connection, client, scopes, resource, REFRESH_IDLE_MS)?;
-    Ok(json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_MS / 1000, "refresh_token": refresh, "scope": scopes.join(" ") }))
+#[allow(clippy::too_many_arguments)]
+fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, jkt: Option<&str>) -> Result<Value> {
+    let access = issue(state, "access", family, connection, client, scopes, resource, ACCESS_MS, jkt)?;
+    let refresh = issue(state, "refresh", family, connection, client, scopes, resource, REFRESH_IDLE_MS, jkt)?;
+    Ok(json!({ "access_token": access, "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" }, "expires_in": ACCESS_MS / 1000, "refresh_token": refresh, "scope": scopes.join(" ") }))
 }
 
-/// `POST /oauth/token` (form-encoded).
-pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Response {
+/// `POST /oauth/token` (form-encoded). A `DPoP` proof header binds the tokens issued.
+pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
     let s = state.clone();
     let out = crate::http::blocking(move || -> Result<std::result::Result<Value, (&'static str, String)>> {
+        // An optional DPoP proof for this request (RFC 9449 §5).
+        let jkt = match super::dpop::proof_header(&headers) {
+            Err(why) => return Ok(Err(("invalid_dpop_proof", why))),
+            Ok(None) => None,
+            Ok(Some(proof)) => match super::dpop::check(&s, proof, "POST", &format!("{}/oauth/token", base(&s)?), None) {
+                Ok(jkt) => Some(jkt),
+                Err(why) => return Ok(Err(("invalid_dpop_proof", why))),
+            },
+        };
         match f.grant_type.as_str() {
             "authorization_code" => {
                 let code = f.code.unwrap_or_default();
@@ -396,22 +410,29 @@ pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Res
                     Ok(())
                 })?;
                 let family = super::random_id();
-                Ok(Ok(pair(&s, &family, &id, &c.pending.client_id, &c.scopes, &c.pending.resource)?))
+                Ok(Ok(pair(&s, &family, &id, &c.pending.client_id, &c.scopes, &c.pending.resource, jkt.as_deref())?))
             }
             "refresh_token" => {
                 let tok = f.refresh_token.unwrap_or_default();
                 let Some((id, secret)) = tok.strip_prefix(REFRESH_PREFIX).and_then(|r| r.split_once('_')) else { return Ok(Err(("invalid_grant", "not a refresh token".into()))) };
-                let row: Option<(String, String, String, String, String, String, i64, Option<String>, Option<i64>)> = s.auth.store.txn(|c| {
+                #[allow(clippy::type_complexity)]
+                let row: Option<(String, String, String, String, String, String, i64, Option<String>, Option<i64>, Option<String>)> = s.auth.store.txn(|c| {
                     Ok(c.query_row(
-                        "SELECT hash, family_id, connection_id, client_id, scopes, resource, expires_at, rotated_to, revoked_at FROM oauth_tokens WHERE id = ? AND kind = 'refresh'",
+                        "SELECT hash, family_id, connection_id, client_id, scopes, resource, expires_at, rotated_to, revoked_at, jkt FROM oauth_tokens WHERE id = ? AND kind = 'refresh'",
                         params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?)),
                     )
                     .optional()?)
                 })?;
-                let Some((hash, family, conn, client, scopes, res, expires, rotated, revoked)) = row else { return Ok(Err(("invalid_grant", "unknown refresh token".into()))) };
+                let Some((hash, family, conn, client, scopes, res, expires, rotated, revoked, bound)) = row else { return Ok(Err(("invalid_grant", "unknown refresh token".into()))) };
                 if !s.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || f.client_id.as_deref().is_some_and(|c| c != client) {
                     return Ok(Err(("invalid_grant", "the refresh token is not valid".into())));
+                }
+                // A DPoP-bound refresh token needs a proof by the same key (RFC 9449 §5).
+                if let Some(b) = &bound {
+                    if jkt.as_deref() != Some(b.as_str()) {
+                        return Ok(Err(("invalid_dpop_proof", "this refresh token is bound to a DPoP key; send a proof signed by it".into())));
+                    }
                 }
                 if rotated.is_some() {
                     // Reuse of a rotated token: someone else has a copy. End the whole family.
@@ -431,7 +452,7 @@ pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Res
                 if f.resource.as_deref().is_some_and(|r| r != res) {
                     return Ok(Err(("invalid_target", "a refresh never changes the resource".into())));
                 }
-                let out = pair(&s, &family, &conn, &client, &scopes, &res)?;
+                let out = pair(&s, &family, &conn, &client, &scopes, &res, bound.as_deref().or(jkt.as_deref()))?;
                 s.auth.store.txn(|c| {
                     c.execute("UPDATE oauth_tokens SET rotated_to = 'rotated', used_at = ? WHERE id = ?", params![super::now_ms() as i64, id])?;
                     Ok(())
@@ -441,7 +462,7 @@ pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Res
             "client_credentials" => {
                 let issuer = base(&s)?;
                 let mcp = resource(&s)?;
-                super::keyclient::client_credentials(&s, f.client_assertion_type.as_deref(), f.client_assertion.as_deref(), f.resource.as_deref(), f.scope.as_deref(), &issuer, &mcp)
+                super::keyclient::client_credentials(&s, f.client_assertion_type.as_deref(), f.client_assertion.as_deref(), f.resource.as_deref(), f.scope.as_deref(), &issuer, &mcp, jkt.as_deref())
             }
             _ => Ok(Err(("unsupported_grant_type", "authorization_code, refresh_token or client_credentials".into()))),
         }
@@ -481,17 +502,19 @@ pub async fn revoke(State(state): State<Shared>, Form(f): Form<RevokeForm>) -> S
     StatusCode::OK
 }
 
-/// The connection an `ago_` access token stands for, if it is valid for `resource`.
-pub fn access_connection(state: &Shared, token: &str) -> Result<String> {
+/// The connection an `ago_` access token stands for, if it is valid for `resource`, and the
+/// DPoP key thumbprint it is bound to, if any.
+pub fn access_connection(state: &Shared, token: &str) -> Result<(String, Option<String>)> {
     let (id, secret) = token.strip_prefix(ACCESS_PREFIX).and_then(|r| r.split_once('_')).ok_or(super::Denied::Unauthenticated)?;
-    let row: Option<(String, String, String, i64, Option<i64>)> = state.auth.store.txn(|c| {
-        Ok(c.query_row("SELECT hash, connection_id, resource, expires_at, revoked_at FROM oauth_tokens WHERE id = ? AND kind = 'access'", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?)
+    #[allow(clippy::type_complexity)]
+    let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = state.auth.store.txn(|c| {
+        Ok(c.query_row("SELECT hash, connection_id, resource, expires_at, revoked_at, jkt FROM oauth_tokens WHERE id = ? AND kind = 'access'", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?)
     })?;
-    let Some((hash, conn, res, expires, revoked)) = row else { bail!(super::Denied::Unauthenticated) };
+    let Some((hash, conn, res, expires, revoked, jkt)) = row else { bail!(super::Denied::Unauthenticated) };
     if !state.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || resource(state).ok().as_deref() != Some(res.as_str()) {
         bail!(super::Denied::Unauthenticated);
     }
-    Ok(conn)
+    Ok((conn, jkt))
 }
 
 /// Clear the error/headers helper used by `/mcp` when it answers 401.

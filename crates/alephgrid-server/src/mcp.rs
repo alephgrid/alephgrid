@@ -113,7 +113,7 @@ pub fn direct_loopback(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) 
 }
 
 fn agent_of(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Result<Agent> {
-    let token = crate::auth::bearer(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
+    let (dpop_scheme, token) = crate::auth::bearer_or_dpop(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
     let oauth = token.starts_with(crate::auth::oauth::ACCESS_PREFIX);
     // Static tokens only from this machine unless the operator allows them remotely (EA.5.7).
     if !oauth && !state.auth.config.allow_static_agent_tokens_remote && !direct_loopback(peer, headers) {
@@ -122,29 +122,44 @@ fn agent_of(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAd
     // The verified cache (EA.5.6): keyed by the token's keyed hash, current epoch only.
     let epoch = state.auth.generation();
     let key = state.auth.store.hash(token);
-    let conn = match state.auth.tokens.get(&key, epoch) {
-        Some(conn) => conn,
+    let (conn, bound) = match state.auth.tokens.get(&key, epoch) {
+        Some(v) => v,
         None => {
             // OAuth access tokens (remote clients, E7) or static connection tokens.
-            let (conn, stored, secret) = if oauth {
-                let cid = crate::auth::oauth::access_connection(state, token)?;
+            let (conn, stored, secret, jkt) = if oauth {
+                let (cid, jkt) = crate::auth::oauth::access_connection(state, token)?;
                 let Some((conn, _)) = state.auth.store.agent(&cid)? else { bail!(crate::auth::Denied::Unauthenticated) };
-                (conn, String::new(), None)
+                (conn, String::new(), None, jkt)
             } else {
                 let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
                 let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
                 let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-                (conn, stored, Some(secret.to_string()))
+                (conn, stored, Some(secret.to_string()), None)
             };
             if secret.as_deref().is_some_and(|s| !state.auth.store.verify(s, &stored)) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
                 bail!(crate::auth::Denied::Unauthenticated);
             }
             // An OAuth access token lives an hour at most; never cache past the connection.
             let until = if oauth { conn.expires_at.min(crate::auth::now_ms() + 3_600_000) } else { conn.expires_at };
-            state.auth.tokens.put(key, conn.clone(), epoch, until);
-            conn
+            state.auth.tokens.put(key, (conn.clone(), jkt.clone()), epoch, until);
+            (conn, jkt)
         }
     };
+    // A DPoP-bound token (RFC 9449): the DPoP scheme and a fresh proof by its key, naming this
+    // token, on every request. A bound token sent as a bearer is refused.
+    match (&bound, dpop_scheme) {
+        (None, false) => {}
+        (None, true) => bail!(crate::auth::Denied::Unauthenticated),
+        (Some(_), false) => bail!(crate::auth::Denied::Unauthenticated),
+        (Some(jkt), true) => {
+            let proof = crate::auth::dpop::proof_header(headers).ok().flatten().ok_or(crate::auth::Denied::Unauthenticated)?;
+            let htu = format!("{}/mcp", state.auth.config.public_url.as_deref().ok_or(crate::auth::Denied::Unauthenticated)?.trim_end_matches('/'));
+            match crate::auth::dpop::check(state, proof, "POST", &htu, Some(token)) {
+                Ok(k) if crate::auth::same(&k, jkt) => {}
+                _ => bail!(crate::auth::Denied::Unauthenticated),
+            }
+        }
+    }
     // Its person's current access, every call (EA.4.4): read and propose at most.
     let role = crate::governance::scopes::agent_authority(&state.auth, &conn)?;
     let principal = Principal::Token { id: format!("agent-{}", conn.id), name: conn.name.clone(), space: conn.space_id.clone(), role, expires_at: conn.expires_at };
@@ -1134,6 +1149,14 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
     let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h, peer)).await {
         Ok(Ok(a)) => a,
         _ => {
+            // A DPoP request is answered with a DPoP challenge (RFC 9449 §7.1).
+            if matches!(crate::auth::bearer_or_dpop(&headers), Ok(Some((true, _)))) {
+                let mut r = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "invalid_dpop_proof" }))).into_response();
+                if let Ok(v) = axum::http::HeaderValue::from_str(&crate::auth::dpop::challenge("invalid_dpop_proof", "send Authorization: DPoP with a fresh proof signed by the token's key")) {
+                    r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
+                }
+                return r;
+            }
             if state.auth.config.public_url.is_some() {
                 return crate::auth::oauth::unauthorized(&state);
             }

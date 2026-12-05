@@ -8,10 +8,9 @@
 //!
 //! The assertion: header `alg` equal to the algorithm pinned from the key type, `typ` absent
 //! or `JWT`; claims `iss = sub = client_id`, `aud` = our issuer as a single string, `exp` at
-//! most 5 minutes after `iat`, and a `jti` used once (kept until `exp`).
-
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+//! most 5 minutes after `iat`, and a `jti` used once (kept until `exp`, in the control
+//! database). A client created with `dpop: true` must also send a DPoP proof, and its tokens
+//! are bound to that key (RFC 9449).
 
 use anyhow::{bail, Result};
 use duckdb::{params, OptionalExt};
@@ -30,12 +29,6 @@ const LEEWAY_SECS: u64 = 60;
 
 fn unb64(s: &str) -> Option<Vec<u8>> {
     alephgrid_auth::webauthn::unb64(s).ok()
-}
-
-/// `jti`s already used, until their assertion expires.
-fn seen() -> &'static Mutex<HashMap<String, u64>> {
-    static S: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    S.get_or_init(Default::default)
 }
 
 /// A public key a person pasted, checked: `(alg, normalized JWK)`.
@@ -67,7 +60,7 @@ pub fn parse_jwk(jwk: &Value) -> Result<(&'static str, Value)> {
     }
 }
 
-fn verify_signature(alg: &str, jwk: &Value, input: &[u8], sig: &[u8]) -> bool {
+pub(super) fn verify_signature(alg: &str, jwk: &Value, input: &[u8], sig: &[u8]) -> bool {
     let un = |k: &str| jwk[k].as_str().and_then(unb64);
     match alg {
         "EdDSA" => {
@@ -132,14 +125,11 @@ pub fn check_assertion(state: &Shared, assertion: &str, issuer: &str) -> std::re
     if !verify_signature(&alg, &jwk, format!("{h}.{c}").as_bytes(), &sig) {
         return Err("the assertion's signature does not verify".into());
     }
-    {
-        let mut used = seen().lock().unwrap();
-        used.retain(|_, until| *until + LEEWAY_SECS >= now);
-        let key = format!("{client} {jti}");
-        if used.contains_key(&key) {
-            return Err("this assertion was already used".into());
-        }
-        used.insert(key, exp);
+    // Used once, across every node that shares the control database (E11.1.4).
+    match state.auth.store.use_once("key_client", &format!("{client} {jti}"), (exp + LEEWAY_SECS) * 1000) {
+        Ok(true) => {}
+        Ok(false) => return Err("this assertion was already used".into()),
+        Err(_) => return Err("the assertion could not be checked".into()),
     }
     Ok((client, connection))
 }
@@ -155,6 +145,9 @@ pub struct CreateBody {
     #[serde(default)]
     days: Option<u64>,
     jwk: Value,
+    /// Require DPoP-bound tokens (RFC 9449) for this client.
+    #[serde(default)]
+    dpop: bool,
 }
 
 /// `POST /api/agents/key-clients`: bind a headless agent's public key to a grant (space
@@ -186,14 +179,14 @@ pub async fn create(axum::extract::State(state): axum::extract::State<Shared>, a
         state.auth.store.txn(|c| {
             c.execute("UPDATE agent_connections SET kind = 'key' WHERE id = ?", params![conn_id])?;
             c.execute(
-                "INSERT INTO oauth_clients (id, kind, jwk, alg, connection_id, created_by, created_at) VALUES (?, 'key', ?, ?, ?, ?, ?)",
-                params![client_id, jwk.to_string(), alg, conn_id, user.id, super::now_ms() as i64],
+                "INSERT INTO oauth_clients (id, kind, jwk, alg, connection_id, created_by, created_at, dpop_required) VALUES (?, 'key', ?, ?, ?, ?, ?, ?)",
+                params![client_id, jwk.to_string(), alg, conn_id, user.id, super::now_ms() as i64, b.dpop],
             )?;
             Ok(())
         })?;
         let org = state.auth.store.space(&b.space)?.map(|s| s.org_id);
-        state.auth.audit(&p, "key_client_created", org.as_deref(), Some(&b.space), None, json!({ "client": client_id, "connection": conn_id, "alg": alg, "scopes": scopes }));
-        Ok(json!({ "client_id": client_id, "alg": alg, "connection": conn, "token_endpoint": "/oauth/token" }))
+        state.auth.audit(&p, "key_client_created", org.as_deref(), Some(&b.space), None, json!({ "client": client_id, "connection": conn_id, "alg": alg, "scopes": scopes, "dpop": b.dpop }));
+        Ok(json!({ "client_id": client_id, "alg": alg, "connection": conn, "token_endpoint": "/oauth/token", "dpop": b.dpop }))
     })
     .await?;
     Ok(axum::Json(out))
@@ -209,7 +202,9 @@ pub fn revoke_for(state: &Shared, connection: &str) -> Result<()> {
 }
 
 /// `client_credentials` at `/oauth/token`: an `ago_` for a verified key client, no refresh token.
-pub fn client_credentials(state: &Shared, assertion_type: Option<&str>, assertion: Option<&str>, resource: Option<&str>, scope: Option<&str>, issuer: &str, mcp: &str) -> Result<std::result::Result<Value, (&'static str, String)>> {
+/// `jkt`: the thumbprint of a verified DPoP proof sent with the request, if any.
+#[allow(clippy::too_many_arguments)]
+pub fn client_credentials(state: &Shared, assertion_type: Option<&str>, assertion: Option<&str>, resource: Option<&str>, scope: Option<&str>, issuer: &str, mcp: &str, jkt: Option<&str>) -> Result<std::result::Result<Value, (&'static str, String)>> {
     if assertion_type != Some(ASSERTION_TYPE) {
         return Ok(Err(("invalid_client", format!("client_credentials needs client_assertion_type={ASSERTION_TYPE}"))));
     }
@@ -239,8 +234,12 @@ pub fn client_credentials(state: &Shared, assertion_type: Option<&str>, assertio
         }
         None => conn.scopes.clone(),
     };
-    let access = super::oauth::issue_access(state, &connection, &client, &scopes, mcp)?;
-    Ok(Ok(json!({ "access_token": access, "token_type": "Bearer", "expires_in": super::oauth::ACCESS_MS / 1000, "scope": scopes.join(" ") })))
+    let required: bool = state.auth.store.txn(|c| Ok(c.query_row("SELECT coalesce(dpop_required, false) FROM oauth_clients WHERE id = ?", params![client], |r| r.get(0))?))?;
+    if required && jkt.is_none() {
+        return Ok(Err(("invalid_dpop_proof", "this client must send a DPoP proof".into())));
+    }
+    let access = super::oauth::issue_access(state, &connection, &client, &scopes, mcp, jkt)?;
+    Ok(Ok(json!({ "access_token": access, "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" }, "expires_in": super::oauth::ACCESS_MS / 1000, "scope": scopes.join(" ") })))
 }
 
 #[cfg(test)]

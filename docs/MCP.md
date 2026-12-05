@@ -233,6 +233,32 @@ Rules the server checks: `aud` is the server's address as one string; `exp` at m
 after `iat`; each `jti` once; the algorithm is the one fixed by the key type. Revoking the
 connection revokes the key and its tokens. To change keys, make a new grant and revoke the old.
 
+### DPoP-bound tokens
+
+Any client may send a `DPoP` proof (RFC 9449) to `/oauth/token`; its tokens are then bound to
+that key (`token_type: DPoP`) and a stolen token is useless without the key. A headless agent
+created with "Require DPoP-bound tokens" must do so. Each `/mcp` call then sends
+`Authorization: DPoP <token>` and a new proof:
+
+```python
+import base64, hashlib, json
+def b64(b): return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+pub = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)   # Ed25519
+jwk = {"kty": "OKP", "crv": "Ed25519", "x": b64(pub)}
+def proof(method, url, token=None):
+    claims = {"htm": method, "htu": url, "iat": int(time.time()), "jti": str(uuid.uuid4())}
+    if token: claims["ath"] = b64(hashlib.sha256(token.encode()).digest())
+    return jwt.encode(claims, key, algorithm="EdDSA", headers={"typ": "dpop+jwt", "jwk": jwk})
+r = requests.post(f"{BASE}/oauth/token", headers={"DPoP": proof("POST", f"{BASE}/oauth/token")}, data={...})
+token = r.json()["access_token"]
+requests.post(f"{BASE}/mcp", headers={"Authorization": f"DPoP {token}", "DPoP": proof("POST", f"{BASE}/mcp", token)}, json=...)
+```
+
+The server checks: `typ` `dpop+jwt`; `alg` EdDSA or ES256 matching the `jwk`; `htm` and `htu`
+naming the request; `iat` within a minute; each `jti` once; `ath` naming the token; the key's
+thumbprint equal to the one the token is bound to. A bound refresh token needs a proof by the
+same key. A bound token sent as `Bearer` is refused.
+
 ## Scripts and automation
 
 The same tools from a shell, for scripts and CI. Each prints text, or the structured result

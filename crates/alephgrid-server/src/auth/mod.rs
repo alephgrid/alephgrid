@@ -19,6 +19,7 @@
 pub mod backend;
 pub mod cache;
 pub mod csrf;
+pub mod dpop;
 pub mod keyclient;
 pub mod keys;
 pub mod local;
@@ -383,7 +384,8 @@ pub struct Auth {
     /// The workload identity key for on-behalf-of lake reads; set by the server at start.
     pub wid: Option<crate::governance::broker::Wid>,
     /// Agent tokens that verified recently (EA.5.6), valid only at the current epoch.
-    pub tokens: cache::TokenCache<store::AgentConnection>,
+    /// Verified agent tokens: the connection and the DPoP key a token is bound to, if any.
+    pub tokens: cache::TokenCache<(store::AgentConnection, Option<String>)>,
     /// The ticket key (EA.14.4); set by the server at start.
     pub tickets: Option<tickets::Tickets>,
     /// Changes of access made on this node (not those a cluster peer reported).
@@ -407,6 +409,17 @@ pub fn random_id() -> String {
 /// The bearer token of a request, if it has an `Authorization` header. The scheme is matched
 /// without regard to case (RFC 9110); any other scheme is refused rather than ignored, so a
 /// request never falls back to a session cookie it may not have meant to send.
+/// The `Authorization` scheme and credential: `Bearer` or `DPoP` (RFC 9449 §7.1).
+pub fn bearer_or_dpop(headers: &HeaderMap) -> Result<Option<(bool, &str)>> {
+    let Some(v) = headers.get(axum::http::header::AUTHORIZATION) else { return Ok(None) };
+    let v = v.to_str().map_err(|_| Denied::Unauthenticated)?;
+    match v.trim_start().split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() => Ok(Some((false, token.trim()))),
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("dpop") && !token.trim().is_empty() => Ok(Some((true, token.trim()))),
+        _ => bail!(Denied::Unauthenticated),
+    }
+}
+
 pub fn bearer(headers: &HeaderMap) -> Result<Option<&str>> {
     let Some(v) = headers.get(axum::http::header::AUTHORIZATION) else { return Ok(None) };
     let v = v.to_str().map_err(|_| Denied::Unauthenticated)?;
