@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials(
     sign_count BIGINT NOT NULL DEFAULT 0, label VARCHAR NOT NULL, registered_receipt BIGINT, created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT);
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
 INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS idp_seen_at BIGINT;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
@@ -390,10 +391,15 @@ pub struct AuditRecord {
 
 pub struct Store {
     conn: Mutex<Connection>,
-    pepper: alephgrid_auth::Pepper,
-    /// The `enc` key (HKDF from the master key): seals secrets the server must read back,
-    /// such as lake connection credentials (docs/AUTH_ARCHITECTURE.md §11.2).
-    seal: zeroize::Zeroizing<[u8; 32]>,
+    pub(super) pepper: alephgrid_auth::Pepper,
+    /// The `enc` key (HKDF from the master key) and its version: seals secrets the server must
+    /// read back, such as lake connection credentials (docs/AUTH_ARCHITECTURE.md §11.2).
+    pub(super) seal: std::sync::RwLock<(u32, zeroize::Zeroizing<[u8; 32]>)>,
+    /// The `mac` key and its version: OIDC flow cookies and other short-lived signed state.
+    /// Rotating it ends flows in progress only (§11.4).
+    pub(super) mac: std::sync::RwLock<(u32, zeroize::Zeroizing<[u8; 32]>)>,
+    /// Where the master key comes from, to derive new versions on rotation.
+    pub(super) provider: Box<dyn alephgrid_auth::KeyProvider>,
 }
 
 fn user_row(r: &duckdb::Row) -> duckdb::Result<User> {
@@ -571,10 +577,22 @@ impl Store {
             Some(v) => v.parse().map_err(|_| anyhow::anyhow!("unexpected auth.pepper_version {v:?}"))?,
             None => PEPPER_VERSION,
         };
+        if let Some(key_path) = key.path(dir) {
+            super::keys::finish_pending_rotation(&conn, &key_path)?;
+        }
         let provider = key.provider(dir)?;
         let master = provider.master().context("loading the master key")?;
         let pepper = alephgrid_auth::Pepper::from_master(&master, pepper_version);
-        let seal = alephgrid_auth::derive(&master, "enc", 1);
+        let version_of = |key: &str| -> Result<u32> {
+            Ok(match get(key)? {
+                Some(v) => v.parse().map_err(|_| anyhow::anyhow!("unexpected {key} {v:?}"))?,
+                None => 1,
+            })
+        };
+        let enc_version = version_of("auth.enc_version")?;
+        let mac_version = version_of("auth.mac_version")?;
+        let seal = alephgrid_auth::derive(&master, "enc", enc_version);
+        let mac = alephgrid_auth::derive(&master, "mac", mac_version);
         drop(master);
         match version {
             None => {
@@ -601,7 +619,13 @@ impl Store {
             }
         }
         // No user SQL ever runs here; queries are fixed statements with bound parameters.
-        Ok(Store { conn: Mutex::new(conn), pepper, seal })
+        Ok(Store {
+            conn: Mutex::new(conn),
+            pepper,
+            seal: std::sync::RwLock::new((enc_version, seal)),
+            mac: std::sync::RwLock::new((mac_version, mac)),
+            provider,
+        })
     }
 
     /// Encrypt a secret for storage: AES-256-GCM under the `enc` key, a random nonce, and
@@ -609,19 +633,21 @@ impl Store {
     /// Hex of nonce and ciphertext.
     pub fn seal(&self, purpose: &str, plaintext: &[u8]) -> Result<String> {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &self.seal[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+        let seal = self.seal.read().unwrap();
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &seal.1[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
         let mut data = plaintext.to_vec();
         key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(purpose.as_bytes()), &mut data).map_err(|_| anyhow::anyhow!("sealing failed"))?;
-        Ok(format!("v1:{}{}", alephgrid_auth::hex(&nonce), alephgrid_auth::hex(&data)))
+        Ok(format!("v{}:{}{}", seal.0, alephgrid_auth::hex(&nonce), alephgrid_auth::hex(&data)))
     }
 
     /// Decrypt what [`Store::seal`] made for the same `purpose`.
     pub fn unseal(&self, purpose: &str, sealed: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-        let raw = sealed.strip_prefix("v1:").and_then(alephgrid_auth::unhex).filter(|b| b.len() > 12 + 16).ok_or_else(|| anyhow::anyhow!("not a sealed value"))?;
-        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &self.seal[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+        let seal = self.seal.read().unwrap();
+        let raw = sealed.strip_prefix(&format!("v{}:", seal.0)).and_then(alephgrid_auth::unhex).filter(|b| b.len() > 12 + 16).ok_or_else(|| anyhow::anyhow!("not a sealed value of the current key"))?;
+        let key = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &seal.1[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
         let mut nonce = [0u8; 12];
         nonce.copy_from_slice(&raw[..12]);
         let mut data = raw[12..].to_vec();
@@ -1507,6 +1533,14 @@ impl Store {
     }
 
     /// Suspend a connection with a reason (or clear it with `None`).
+    /// Note that the identity provider vouched for this user just now (EA.7.3).
+    pub fn idp_seen(&self, user: &str) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE users SET idp_seen_at = ? WHERE realm_id = 'default' AND id = ?", params![super::now_ms() as i64, user])?;
+            Ok(())
+        })
+    }
+
     pub fn suspend_agent(&self, id: &str, reason: Option<&str>) -> Result<()> {
         self.txn(|c| {
             let at = reason.map(|_| now_ms() as i64);

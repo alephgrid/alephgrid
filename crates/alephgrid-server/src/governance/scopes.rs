@@ -27,7 +27,11 @@ pub fn tool_scope(tool: &str) -> Option<&'static str> {
 /// proposals that a person decides on).
 pub fn agent_authority(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole> {
     let refuse = |reason: &str| -> anyhow::Error {
-        let _ = auth.store.suspend_agent(&conn.id, Some(reason));
+        if conn.suspended_reason.as_deref() != Some(reason) {
+            let _ = auth.store.suspend_agent(&conn.id, Some(reason));
+            // Drops this connection from the verified token cache (EA.5.6).
+            auth.bump();
+        }
         anyhow::Error::new(crate::auth::Denied::Refused(format!("this agent connection is suspended ({reason}); ask a space owner to revoke it or restore its person's access")))
     };
     if let Some(r) = &conn.suspended_reason {
@@ -55,6 +59,7 @@ pub fn agent_authority(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole>
     };
     if conn.suspended_reason.is_some() {
         let _ = auth.store.suspend_agent(&conn.id, None);
+        auth.bump();
     }
     Ok(role.min(SpaceRole::Viewer))
 }

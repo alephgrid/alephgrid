@@ -19,50 +19,110 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
-/// The workload identity key (`wid`): a P-256 key in `.control/keys/wid.key`.
+/// The workload identity key (`wid`): a P-256 key in `.control/keys/wid.key`. After a
+/// rotation the previous key (`wid.prev.key`) stays published in the JWKS so tokens signed
+/// just before still verify; it signs nothing.
 pub struct Wid {
-    key: p256::ecdsa::SigningKey,
-    kid: String,
+    dir: std::path::PathBuf,
+    current: std::sync::RwLock<(p256::ecdsa::SigningKey, String)>,
+    previous: std::sync::RwLock<Option<(p256::ecdsa::VerifyingKey, String)>>,
+}
+
+fn kid_of(key: &p256::ecdsa::VerifyingKey) -> String {
+    let point = key.to_encoded_point(false);
+    format!("wid-{}", &alephgrid_auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(point.as_bytes()))[..12])
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path).with_context(|| format!("creating {}", path.display()))?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    f.sync_all()?;
+    Ok(())
+}
+
+fn new_key() -> Result<Zeroizing<Vec<u8>>> {
+    let mut b = Zeroizing::new(vec![0u8; 32]);
+    loop {
+        getrandom::fill(&mut b[..]).map_err(|e| anyhow!("random source: {e}"))?;
+        if p256::ecdsa::SigningKey::from_slice(&b).is_ok() {
+            return Ok(b);
+        }
+    }
+}
+
+fn read_key(path: &Path) -> Result<Option<p256::ecdsa::SigningKey>> {
+    match std::fs::read(path) {
+        Ok(b) => {
+            let b = Zeroizing::new(b);
+            Ok(Some(p256::ecdsa::SigningKey::from_slice(&b).map_err(|e| anyhow!("{}: {e}", path.display()))?))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(anyhow!(e)).with_context(|| format!("reading {}", path.display())),
+    }
 }
 
 impl Wid {
     pub fn open(control_dir: &Path) -> Result<Wid> {
-        let path = control_dir.join("keys").join("wid.key");
-        let bytes: Zeroizing<Vec<u8>> = match std::fs::read(&path) {
-            Ok(b) => Zeroizing::new(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut b = Zeroizing::new(vec![0u8; 32]);
-                loop {
-                    getrandom::fill(&mut b[..]).map_err(|e| anyhow!("random source: {e}"))?;
-                    if p256::ecdsa::SigningKey::from_slice(&b).is_ok() {
-                        break;
-                    }
-                }
-                std::fs::create_dir_all(path.parent().unwrap_or(control_dir))?;
-                let mut o = std::fs::OpenOptions::new();
-                o.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    o.mode(0o600);
-                }
-                std::io::Write::write_all(&mut o.open(&path)?, &b)?;
-                b
+        let dir = control_dir.join("keys");
+        let path = dir.join("wid.key");
+        let key = match read_key(&path)? {
+            Some(k) => k,
+            None => {
+                let b = new_key()?;
+                write_private(&path, &b)?;
+                p256::ecdsa::SigningKey::from_slice(&b).map_err(|e| anyhow!("{e}"))?
             }
-            Err(e) => return Err(anyhow!(e)).with_context(|| format!("reading {}", path.display())),
         };
-        let key = p256::ecdsa::SigningKey::from_slice(&bytes).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-        let point = key.verifying_key().to_encoded_point(false);
-        let kid = format!("wid-{}", &alephgrid_auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(point.as_bytes()))[..12]);
-        Ok(Wid { key, kid })
+        let previous = read_key(&dir.join("wid.prev.key"))?.map(|k| {
+            let v = *k.verifying_key();
+            let kid = kid_of(&v);
+            (v, kid)
+        });
+        let kid = kid_of(key.verifying_key());
+        Ok(Wid { dir, current: std::sync::RwLock::new((key, kid)), previous: std::sync::RwLock::new(previous) })
+    }
+
+    /// A new signing key; the current one becomes the previous (published, signing nothing).
+    pub fn rotate(&self) -> Result<String> {
+        let mut current = self.current.write().unwrap();
+        let path = self.dir.join("wid.key");
+        let prev_path = self.dir.join("wid.prev.key");
+        let next_path = self.dir.join("wid.key.next");
+        let _ = std::fs::remove_file(&next_path);
+        let b = new_key()?;
+        write_private(&next_path, &b)?;
+        let _ = std::fs::remove_file(&prev_path);
+        std::fs::rename(&path, &prev_path).with_context(|| format!("moving {}", path.display()))?;
+        std::fs::rename(&next_path, &path).with_context(|| format!("moving {}", next_path.display()))?;
+        let key = p256::ecdsa::SigningKey::from_slice(&b).map_err(|e| anyhow!("{e}"))?;
+        let kid = kid_of(key.verifying_key());
+        let old = std::mem::replace(&mut *current, (key, kid.clone()));
+        *self.previous.write().unwrap() = Some((*old.0.verifying_key(), old.1));
+        Ok(kid)
     }
 
     /// The JWKS document (`/.well-known/jwks.json`).
     pub fn jwks(&self) -> Value {
-        let point = self.key.verifying_key().to_encoded_point(false);
         let b64 = |b: &[u8]| alephgrid_auth::webauthn::b64(b);
-        json!({ "keys": [{ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": self.kid,
-            "x": b64(point.x().map(|x| x.as_slice()).unwrap_or(&[])), "y": b64(point.y().map(|y| y.as_slice()).unwrap_or(&[])) }] })
+        let jwk = |key: &p256::ecdsa::VerifyingKey, kid: &str| {
+            let point = key.to_encoded_point(false);
+            json!({ "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+                "x": b64(point.x().map(|x| x.as_slice()).unwrap_or(&[])), "y": b64(point.y().map(|y| y.as_slice()).unwrap_or(&[])) })
+        };
+        let current = self.current.read().unwrap();
+        let mut keys = vec![jwk(current.0.verifying_key(), &current.1)];
+        if let Some((k, kid)) = self.previous.read().unwrap().as_ref() {
+            keys.push(jwk(k, kid));
+        }
+        json!({ "keys": keys })
     }
 
     /// A token for `audience` saying this server vouches for `subject` (5 minutes).
@@ -70,7 +130,8 @@ impl Wid {
         use p256::ecdsa::signature::Signer;
         let b64 = |b: &[u8]| alephgrid_auth::webauthn::b64(b);
         let now = crate::auth::now_ms() / 1000;
-        let header = json!({ "alg": "ES256", "typ": "JWT", "kid": self.kid });
+        let current = self.current.read().unwrap();
+        let header = json!({ "alg": "ES256", "typ": "JWT", "kid": current.1 });
         let mut claims = json!({ "iss": issuer, "sub": subject, "aud": audience, "iat": now, "nbf": now, "exp": now + 300, "jti": crate::auth::random_id() });
         if let (Some(c), Some(e)) = (claims.as_object_mut(), extra.as_object()) {
             for (k, v) in e {
@@ -78,7 +139,7 @@ impl Wid {
             }
         }
         let signing_input = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
-        let sig: p256::ecdsa::Signature = self.key.sign(signing_input.as_bytes());
+        let sig: p256::ecdsa::Signature = current.0.sign(signing_input.as_bytes());
         Ok(format!("{signing_input}.{}", b64(&sig.to_bytes())))
     }
 }

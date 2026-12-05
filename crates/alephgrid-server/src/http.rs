@@ -272,6 +272,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/passkeys/register/finish", post(crate::auth::passkeys::register_finish))
         .route("/api/passkeys/decision-challenge", post(crate::auth::passkeys::decision_challenge))
         .route("/api/admin/receipts", get(admin_receipts))
+        .route("/api/admin/keys/rotate", post(rotate_key))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
         .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
         .route("/api/workbooks/{id}/descriptions/dbt", post(crate::governance::changesets::descriptions::dbt))
@@ -1389,6 +1390,34 @@ async fn admin_receipts(State(state): State<Shared>, Extension(p): Extension<Pri
     })
     .await?;
     Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct RotateBody {
+    purpose: String,
+}
+
+/// `POST /api/admin/keys/rotate {purpose}` (instance admins, recent sign-in; EA.12.1): a new
+/// version of `mac` (ends sign-ins in progress), `enc` (seals every stored secret again) or
+/// `wid` (the previous key stays published). Writes an audit event and bumps the epoch.
+async fn rotate_key(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<RotateBody>) -> ApiResult<Json<serde_json::Value>> {
+    let r = blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        state.auth.require_recent_auth(&p, "rotating keys")?;
+        let rotated = if b.purpose == "wid" {
+            let w = state.auth.wid.as_ref().ok_or_else(|| anyhow::anyhow!(crate::auth::Denied::BadRequest("this server has no workload identity key".into())))?;
+            let kid = w.rotate()?;
+            serde_json::json!({ "purpose": "wid", "kid": kid })
+        } else {
+            serde_json::to_value(state.auth.store.rotate(&b.purpose)?)?
+        };
+        state.auth.tokens.clear();
+        state.auth.bump();
+        state.auth.audit(&p, "key_rotated", None, None, None, rotated.clone());
+        Ok(rotated)
+    })
+    .await?;
+    Ok(Json(r))
 }
 
 /// `/.well-known/jwks.json`: the workload identity key that third parties (AWS STS, catalogs)

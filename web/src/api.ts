@@ -121,7 +121,8 @@ export const api = {
   }>("GET", "/api/config"),
   me: () => http<Me>("GET", "/api/me"),
   login: (email: string, password: string) => http<Me>("POST", "/api/auth/login", { email, password }),
-  logout: () => http<void>("POST", "/api/auth/logout"),
+  /** Ends this browser's session; `logout_url` is where to sign out of the identity provider too. */
+  logout: () => http<{ logout_url?: string } | undefined>("POST", "/api/auth/logout"),
   setup: (code: string, email: string, name: string, password: string) => http<Me>("POST", "/api/auth/setup", { code, email, name, password }),
   changePassword: (current: string, next: string) => http<void>("POST", "/api/me/password", { current, new: next }),
   reauth: (password: string) => http<void>("POST", "/api/auth/reauth", { password }),

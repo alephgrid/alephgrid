@@ -173,7 +173,20 @@ pub fn scrub(line: &str, secrets: &[String], data_dir: &Path) -> String {
     if dir.len() > 1 {
         out = out.replace(&dir, "<data-dir>");
     }
-    for prefix in [crate::auth::TOKEN_PREFIX, crate::mcp::AGENT_PREFIX, "alephgrid_session=", "Bearer "] {
+    for prefix in [
+        crate::auth::TOKEN_PREFIX,
+        crate::mcp::AGENT_PREFIX,
+        crate::auth::oauth::ACCESS_PREFIX,
+        crate::auth::oauth::REFRESH_PREFIX,
+        "alephgrid_session=",
+        "__Host-alephgrid_session=",
+        "alephgrid_sso=",
+        "x-alephgrid-local: ",
+        "X-Alephgrid-Local: ",
+        "alephgrid-local.",
+        "launch=",
+        "Bearer ",
+    ] {
         out = cut_after(&out, prefix);
     }
     redact_emails(&out)

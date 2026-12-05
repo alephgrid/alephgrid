@@ -109,21 +109,33 @@ pub async fn login(State(state): State<Shared>, headers: HeaderMap, Json(b): Jso
     .await
 }
 
-/// End the session of this browser (connections using it close at once).
+/// End the session of this browser (connections using it close at once). A person who
+/// signed in through the identity provider gets `{logout_url}` to sign out there too
+/// (RP-initiated logout, EA.7.4); otherwise 204.
 pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
     let cookie = super::session_secret(&headers).map(str::to_string);
     let s = state.clone();
-    blocking(move || {
+    let via_sso = blocking(move || {
+        let mut sso = false;
         if let Some(c) = cookie.filter(|c| !c.is_empty()) {
             if let Ok(p) = s.auth.authenticate(&headers) {
+                if let Principal::User { user, .. } = &p {
+                    sso = user.oidc_subject.is_some();
+                }
                 s.auth.audit(&p, "signed_out", None, None, None, json!({}));
             }
             s.auth.end_session(&c)?;
         }
-        Ok(())
+        Ok(sso)
     })
     .await?;
-    Ok(([(header::SET_COOKIE, state.auth.session_cookie(None))], StatusCode::NO_CONTENT).into_response())
+    let clear = state.auth.session_cookie(None);
+    if let (true, Some(oidc), Some(base)) = (via_sso, state.auth.oidc.as_ref(), state.auth.config.public_url.as_deref()) {
+        if let Some(url) = oidc.logout_url(&format!("{base}/login")).await {
+            return Ok(([(header::SET_COOKIE, clear)], Json(json!({ "logout_url": url }))).into_response());
+        }
+    }
+    Ok(([(header::SET_COOKIE, clear)], StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]
@@ -156,11 +168,16 @@ pub async fn change_password(State(state): State<Shared>, Extension(p): Extensio
 pub struct StartQuery {
     #[serde(default)]
     next: String,
+    /// `1`: a step-up for the person already signed in (EA.7.2): the provider asks them to
+    /// sign in again and the session is marked as recently authenticated.
+    #[serde(default)]
+    reauth: Option<String>,
 }
 
 pub async fn oidc_start(State(state): State<Shared>, Query(q): Query<StartQuery>) -> ApiResult<Response> {
     let Some(oidc) = state.auth.oidc.as_ref() else { return Err(ApiError::new(StatusCode::NOT_FOUND, "single sign-on is not configured")) };
-    let (url, flow) = oidc.begin(&q.next).await.map_err(ApiError::from)?;
+    let reauth = q.reauth.as_deref().is_some_and(|r| r == "1" || r == "true");
+    let (url, flow) = oidc.begin(&state.auth.store, &q.next, reauth).await.map_err(ApiError::from)?;
     Ok(([(header::SET_COOKIE, oidc.flow_cookie(Some(&flow))), (header::CACHE_CONTROL, "no-store".to_string())], Redirect::to(&url)).into_response())
 }
 
@@ -170,6 +187,9 @@ pub struct CallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+    /// RFC 9207 issuer identifier.
+    #[serde(default)]
+    iss: Option<String>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -195,7 +215,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
     if let Some(e) = q.error {
         return to_login(&format!("the identity provider did not sign you in ({})", q.error_description.unwrap_or(e)));
     }
-    let (claims, next) = match oidc.finish(&q.code, &q.state, super::cookie(headers, super::oidc::FLOW_COOKIE)).await {
+    let finished = match oidc.finish(&state.auth.store, &q.code, &q.state, q.iss.as_deref(), super::cookie(headers, super::oidc::FLOW_COOKIE)).await {
         Ok(v) => v,
         Err(e) => {
             tracing::info!("single sign-on refused: {e:#}");
@@ -205,10 +225,34 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
             });
         }
     };
+    let super::oidc::Finished { claims, next, reauth } = finished;
+    if reauth {
+        // A step-up: the provider's person must be the one signed in here.
+        let s = state.clone();
+        let h = headers.clone();
+        let done = blocking(move || {
+            let p = s.auth.authenticate(&h)?;
+            let Principal::User { user, session, .. } = &p else { return Err(refused("sign in first")) };
+            let fresh = s.auth.store.user(&user.id)?.ok_or_else(|| anyhow::Error::new(Denied::Unauthenticated))?;
+            if fresh.oidc_issuer.as_deref() != Some(claims.issuer.as_str()) || fresh.oidc_subject.as_deref() != Some(claims.subject.as_str()) {
+                return Err(refused("the identity provider signed in someone else; sign out and in again"));
+            }
+            s.auth.store.reauthenticated(session, "sso")?;
+            s.auth.store.idp_seen(&user.id)?;
+            s.auth.audit(&p, "reauthenticated", None, None, None, json!({ "via": "sso" }));
+            Ok(())
+        })
+        .await;
+        return match done {
+            Ok(()) => Redirect::to(&next).into_response(),
+            Err(e) => to_login(&e.1),
+        };
+    }
     let s = state.clone();
     let presented = super::session_secret(&headers).map(str::to_string);
     let signed = blocking(move || {
         let user = oidc_user(&s, &claims)?;
+        s.auth.store.idp_seen(&user.id)?;
         if let Some(old) = &presented {
             let _ = s.auth.end_session(old);
         }

@@ -347,3 +347,134 @@ pub fn prune(root: &Path, keep: usize) -> Result<usize> {
     }
     Ok(removed)
 }
+
+// ------------------------------------------------------------- keys in a backup (EA.12.3)
+
+/// The file in a backup holding the master and receipt keys, wrapped under a passphrase.
+pub const KEYS_FILE: &str = "keys.sealed";
+
+#[derive(Serialize, Deserialize)]
+struct SealedKeys {
+    format: u32,
+    kdf: String,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyBundle {
+    master: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipts: Option<String>,
+}
+
+fn passphrase_key(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    if passphrase.chars().count() < 12 {
+        bail!("the backup passphrase must be at least 12 characters");
+    }
+    let params = argon2::Params::new(m_kib, t, p, Some(32)).map_err(|e| anyhow::anyhow!("argon2 parameters: {e}"))?;
+    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    a.hash_password_into(passphrase.as_bytes(), salt, &mut out[..]).map_err(|e| anyhow::anyhow!("deriving the backup key: {e}"))?;
+    Ok(out)
+}
+
+/// Write the master key (and the receipt key, if there is one) into `dest/keys.sealed`,
+/// encrypted with AES-256-GCM under a key derived from `passphrase` with Argon2id.
+pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySource, passphrase: &str) -> Result<()> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let master = key.provider(control_dir)?.master().context("loading the master key")?;
+    let receipts = match std::fs::read(control_dir.join("keys").join("receipts.key")) {
+        Ok(b) => Some(alephgrid_auth::hex(&zeroize::Zeroizing::new(b))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("reading the receipt key"),
+    };
+    let bundle = zeroize::Zeroizing::new(serde_json::to_vec(&KeyBundle { master: alephgrid_auth::hex(&master[..]), receipts })?);
+    let (m_kib, t, p) = (64 * 1024, 3, 1);
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
+    getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
+    let k = passphrase_key(passphrase, &salt, m_kib, t, p)?;
+    let sealing = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+    let mut data = bundle.to_vec();
+    sealing.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(KEYS_FILE.as_bytes()), &mut data).map_err(|_| anyhow::anyhow!("sealing failed"))?;
+    let sealed = SealedKeys {
+        format: 1,
+        kdf: "argon2id".into(),
+        m_kib,
+        t,
+        p,
+        salt: alephgrid_auth::hex(&salt),
+        nonce: alephgrid_auth::hex(&nonce),
+        ciphertext: alephgrid_auth::hex(&data),
+    };
+    let path = dest.join(KEYS_FILE);
+    std::fs::write(&path, serde_json::to_vec_pretty(&sealed)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// The keys in a backup's `keys.sealed`: `(master key as hex, receipt key bytes)`.
+pub fn read_keys(src: &Path, passphrase: &str) -> Result<(zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<Vec<u8>>>)> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+    let sealed: SealedKeys = serde_json::from_slice(&std::fs::read(src.join(KEYS_FILE)).with_context(|| format!("{} has no {KEYS_FILE}", src.display()))?)?;
+    if sealed.format != 1 || sealed.kdf != "argon2id" {
+        bail!("{KEYS_FILE} uses format {} / {}, which this version cannot read", sealed.format, sealed.kdf);
+    }
+    if sealed.m_kib > 1024 * 1024 || sealed.t > 16 || sealed.p > 16 {
+        bail!("{KEYS_FILE} asks for unreasonable key derivation parameters");
+    }
+    let salt = alephgrid_auth::unhex(&sealed.salt).context("salt")?;
+    let nonce_bytes: [u8; 12] = alephgrid_auth::unhex(&sealed.nonce).and_then(|n| n.try_into().ok()).context("nonce")?;
+    let mut data = alephgrid_auth::unhex(&sealed.ciphertext).context("ciphertext")?;
+    let k = passphrase_key(passphrase, &salt, sealed.m_kib, sealed.t, sealed.p)?;
+    let opening = LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &k[..]).map_err(|_| anyhow::anyhow!("sealing key"))?);
+    let plain = opening
+        .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(KEYS_FILE.as_bytes()), &mut data)
+        .map_err(|_| anyhow::anyhow!("the passphrase does not open {KEYS_FILE}"))?;
+    let bundle: KeyBundle = serde_json::from_slice(plain)?;
+    let receipts = bundle.receipts.map(|r| alephgrid_auth::unhex(&r).map(zeroize::Zeroizing::new).context("receipt key")).transpose()?;
+    Ok((zeroize::Zeroizing::new(bundle.master), receipts))
+}
+
+/// Restore a backup and, when it holds `keys.sealed` and a passphrase is given, its keys:
+/// the restored control database is opened under the backed-up master key, and both keys are
+/// written to `<data dir>/.control/keys/` (unless the server is told to use another key).
+pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySource, passphrase: Option<&str>) -> Result<BackupManifest> {
+    let Some(passphrase) = passphrase.filter(|_| src.join(KEYS_FILE).exists()) else {
+        return restore_keyed(src, data_dir, key);
+    };
+    let (master, receipts) = read_keys(src, passphrase)?;
+    let manifest = restore_keyed(src, data_dir, &alephgrid_auth::KeySource::Value(master.clone()))?;
+    let keys = data_dir.join(".control").join("keys");
+    std::fs::create_dir_all(&keys)?;
+    let write = |name: &str, bytes: &[u8]| -> Result<()> {
+        let path = keys.join(name);
+        let _ = std::fs::remove_file(&path);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        std::io::Write::write_all(&mut o.open(&path)?, bytes)?;
+        Ok(())
+    };
+    if matches!(key, alephgrid_auth::KeySource::Default) {
+        write("master.key", &zeroize::Zeroizing::new(alephgrid_auth::unhex(&master).context("master key")?))?;
+    }
+    if let Some(r) = receipts {
+        write("receipts.key", &r)?;
+    }
+    Ok(manifest)
+}

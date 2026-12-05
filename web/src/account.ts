@@ -177,7 +177,8 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       } }] : []),
       ...(admin.length || me.user?.sign_in.includes("password") ? ["sep" as const] : []),
       { label: "Sign out", action: async () => {
-        await api.logout().catch(() => {});
+        const r = await api.logout().catch(() => undefined);
+        if (r?.logout_url) { location.assign(r.logout_url); return; }
         navigate("/login");
       } },
     ], r.left, r.bottom + 4);

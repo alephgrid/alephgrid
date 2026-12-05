@@ -12,8 +12,16 @@ export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
     return await f();
   } catch (e) {
     if (!needsStepUp(e)) throw e;
+    const me = await api.me().catch(() => null);
+    if (me?.user && !me.user.sign_in.includes("password")) {
+      // Single sign-on: the identity provider asks the person to sign in again, then brings
+      // them back here; they repeat the action.
+      const ok = await confirmDialog("Confirm it is you", "Deciding on agent changes needs a recent sign-in. Your identity provider will ask you to sign in again, then bring you back here.", "Continue");
+      if (ok) location.assign(`/api/auth/oidc/start?reauth=1&next=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+      throw e;
+    }
     const ok = await formDialog("Confirm it is you", [
-      { name: "password", label: "Password", type: "password", hint: "Deciding on agent proposals needs a recent sign-in. Single sign-on users: sign out and in again." },
+      { name: "password", label: "Password", type: "password", hint: "Deciding on agent proposals needs a recent sign-in." },
     ], "Confirm", async (v) => {
       try { await api.reauth(v.password); return null; } catch (err) { return (err as Error).message; }
     });

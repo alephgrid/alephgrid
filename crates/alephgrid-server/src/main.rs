@@ -232,6 +232,12 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_LEGACY_WRITING_TOKENS")]
     legacy_writing_tokens: bool,
 
+    /// Accept static agent connection tokens (`agc_…`) at /mcp from other machines. Without
+    /// it they work only from this machine (a loopback peer with no forwarding header);
+    /// remote MCP clients sign in through this server's OAuth flow instead.
+    #[arg(long, env = "ALEPHGRID_ALLOW_STATIC_AGENT_TOKENS_REMOTE")]
+    allow_static_agent_tokens_remote: bool,
+
     /// File holding the 32-byte master key that every stored secret (sessions, tokens, agent
     /// connections, invitations) is hashed under. Default: `.control/keys/master.key` in the
     /// data directory, made at first start. Back it up apart from the data. The key can
@@ -251,6 +257,17 @@ struct Cli {
     /// Restore the backup in this directory into --data-dir (which must be empty), then exit.
     #[arg(long, value_name = "DIR", conflicts_with = "backup_to")]
     restore_from: Option<PathBuf>,
+
+    /// With --backup-to: also store the master key and the receipt key in the backup,
+    /// encrypted under a passphrase (ALEPHGRID_BACKUP_PASSPHRASE or --keys-passphrase-file).
+    /// With --restore-from, a backup holding keys is restored with them when the passphrase
+    /// is given.
+    #[arg(long)]
+    include_keys: bool,
+
+    /// File whose first line is the passphrase for --include-keys.
+    #[arg(long, value_name = "FILE")]
+    keys_passphrase_file: Option<PathBuf>,
 
     /// Set a new password for the user with this email in --data-dir, end their sessions,
     /// then exit. For a lost instance admin password; the server must be stopped. The new
@@ -318,6 +335,10 @@ async fn main() -> Result<()> {
             init_logging(LogFormat::Text);
             return python_runtime_command();
         }
+        Some("keys") => {
+            init_logging(LogFormat::Text);
+            return keys_command();
+        }
         _ => {}
     }
     let cli = Cli::parse();
@@ -326,13 +347,22 @@ async fn main() -> Result<()> {
 
     if let Some(dest) = &cli.backup_to {
         let m = alephgrid_server::backup::backup_offline_keyed(&cli.data_dir, dest, &master_key)?;
+        if cli.include_keys {
+            let pass = backup_passphrase(&cli)?.context("--include-keys needs a passphrase: set ALEPHGRID_BACKUP_PASSPHRASE or pass --keys-passphrase-file")?;
+            alephgrid_server::backup::write_keys(dest, &cli.data_dir.join(".control"), &master_key, &pass)?;
+            println!("the backup holds the master and receipt keys, encrypted under your passphrase");
+        }
         println!("backed up {} workbook(s) to {}", m.workbooks.len(), dest.display());
         return Ok(());
     }
     if let Some(src) = &cli.restore_from {
-        let m = alephgrid_server::backup::restore_keyed(src, &cli.data_dir, &master_key)?;
+        let pass = backup_passphrase(&cli)?;
+        let with_keys = pass.is_some() && src.join(alephgrid_server::backup::KEYS_FILE).exists();
+        let m = alephgrid_server::backup::restore_with_keys(src, &cli.data_dir, &master_key, pass.as_deref().map(|p| p.as_str()))?;
         println!("restored {} workbook(s) into {}", m.workbooks.len(), cli.data_dir.display());
-        if matches!(master_key, alephgrid_auth::KeySource::Default) {
+        if with_keys {
+            println!("restored the master and receipt keys from the backup: sessions, tokens and agent connections keep working");
+        } else if matches!(master_key, alephgrid_auth::KeySource::Default) {
             println!(
                 "backups hold no master key: to keep sign-in sessions, service tokens, agent connections and invitations, copy master.key from the old data directory's .control/keys/ into {} before starting (otherwise people sign in again and tokens are made again)",
                 cli.data_dir.join(".control").join("keys").display()
@@ -412,7 +442,7 @@ async fn main() -> Result<()> {
     let stopping = state.clone();
     let (begun_tx, begun_rx) = tokio::sync::oneshot::channel::<()>();
     let grace = Duration::from_secs(cli.shutdown_grace) + Duration::from_secs(10);
-    let serve = axum::serve(listener, app)
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // Listen for a second signal before anything announces the drain: a signal sent
@@ -523,6 +553,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         master_key: master_key_source(&cli)?,
         trust_loopback: cli.unsafe_trust_loopback,
         legacy_writing_tokens: cli.legacy_writing_tokens,
+        allow_static_agent_tokens_remote: cli.allow_static_agent_tokens_remote,
     };
     config.allow_sql = !cli.disable_sql;
     config.memory_budget = cli.memory_budget;
@@ -735,7 +766,7 @@ async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
     // A connection for this process only: read and propose, one day, revoked on exit.
     let space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
@@ -760,6 +791,15 @@ async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
 
 /// Where the master key is: `--master-key-file`, `ALEPHGRID_MASTER_KEY` (64 hex characters) or
 /// the default file in the data directory.
+/// The passphrase for keys in a backup, if one was given.
+fn backup_passphrase(cli: &Cli) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
+    if let Some(f) = &cli.keys_passphrase_file {
+        let text = zeroize::Zeroizing::new(std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?);
+        return Ok(Some(zeroize::Zeroizing::new(text.lines().next().unwrap_or("").to_string())));
+    }
+    Ok(std::env::var("ALEPHGRID_BACKUP_PASSPHRASE").ok().filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new))
+}
+
 fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
     Ok(match (&cli.master_key_file, std::env::var("ALEPHGRID_MASTER_KEY").ok().filter(|v| !v.is_empty())) {
         (Some(_), Some(_)) => anyhow::bail!("give the master key either with --master-key-file or with ALEPHGRID_MASTER_KEY, not both"),
@@ -767,6 +807,59 @@ fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
         (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
         (None, None) => alephgrid_auth::KeySource::Default,
     })
+}
+
+/// `alephgrid keys rotate-master|compromise [--data-dir DIR] [--master-key-file FILE]`:
+/// rekey the control database with the server stopped (docs/OPERATIONS.md, "Keys").
+fn keys_command() -> anyhow::Result<()> {
+    #[derive(Parser, Debug)]
+    #[command(name = "alephgrid keys", about = "Rotate the master key with the server stopped.")]
+    struct KeysCli {
+        #[command(subcommand)]
+        command: KeysCommand,
+        /// The server's data directory.
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data", global = true)]
+        data_dir: PathBuf,
+        /// The master key file, when it is not `.control/keys/master.key`.
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", global = true)]
+        master_key_file: Option<PathBuf>,
+        /// Do it without asking.
+        #[arg(long, global = true)]
+        yes: bool,
+    }
+    #[derive(clap::Subcommand, Debug)]
+    enum KeysCommand {
+        /// A new master key: every sign-in session, service token, agent connection, OAuth
+        /// grant and invitation ends. Stored lake credentials are sealed again and kept.
+        RotateMaster,
+        /// After a suspected key leak: rotate-master, and also a new workload identity key.
+        /// The receipt key is kept, so old receipts still verify.
+        Compromise,
+    }
+    let args = std::iter::once("alephgrid keys".to_string()).chain(std::env::args().skip(2));
+    let cli = KeysCli::parse_from(args);
+    let compromise = matches!(cli.command, KeysCommand::Compromise);
+    let key = match (&cli.master_key_file, std::env::var("ALEPHGRID_MASTER_KEY").ok().filter(|v| !v.is_empty())) {
+        (Some(f), _) => alephgrid_auth::KeySource::File(f.clone()),
+        (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
+        (None, None) => alephgrid_auth::KeySource::Default,
+    };
+    if !cli.yes {
+        eprint!("This ends every sign-in session, service token, agent connection and invitation. The server must be stopped. Continue? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            anyhow::bail!("nothing changed");
+        }
+    }
+    let control = cli.data_dir.join(".control");
+    let r = alephgrid_server::auth::keys::rotate_master(&control, &key, compromise)?;
+    println!("rotated the master key: pepper version {}, {} sealed secret(s) kept, {} credential(s) ended", r.version, r.resealed, r.ended);
+    if compromise {
+        println!("a new workload identity key is made at the next start; trust policies that pin the old key id must be updated");
+    }
+    println!("back up the new master key apart from the data; people sign in again and agent connections are made again");
+    Ok(())
 }
 
 /// `alephgrid open [--data-dir DIR] [--print] [PATH]`: open a browser window that holds the

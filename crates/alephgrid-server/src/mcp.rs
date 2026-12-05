@@ -105,22 +105,46 @@ struct Agent {
     principal: Principal,
 }
 
-fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
+/// Whether a request came straight from this machine: a loopback peer and no header saying
+/// a proxy forwarded it. Unknown peers (no connection info) count as remote.
+pub fn direct_loopback(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) -> bool {
+    let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-host"].iter().any(|h| headers.contains_key(*h));
+    !forwarded && peer.is_some_and(|p| p.ip().is_loopback())
+}
+
+fn agent_of(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Result<Agent> {
     let token = crate::auth::bearer(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
-    // OAuth access tokens (remote clients, E7) or static connection tokens.
-    let (conn, stored, secret) = if token.starts_with(crate::auth::oauth::ACCESS_PREFIX) {
-        let cid = crate::auth::oauth::access_connection(state, token)?;
-        let Some((conn, _)) = state.auth.store.agent(&cid)? else { bail!(crate::auth::Denied::Unauthenticated) };
-        (conn, String::new(), None)
-    } else {
-        let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
-        let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
-        let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-        (conn, stored, Some(secret.to_string()))
-    };
-    if secret.as_deref().is_some_and(|s| !state.auth.store.verify(s, &stored)) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
+    let oauth = token.starts_with(crate::auth::oauth::ACCESS_PREFIX);
+    // Static tokens only from this machine unless the operator allows them remotely (EA.5.7).
+    if !oauth && !state.auth.config.allow_static_agent_tokens_remote && !direct_loopback(peer, headers) {
         bail!(crate::auth::Denied::Unauthenticated);
     }
+    // The verified cache (EA.5.6): keyed by the token's keyed hash, current epoch only.
+    let epoch = state.auth.generation();
+    let key = state.auth.store.hash(token);
+    let conn = match state.auth.tokens.get(&key, epoch) {
+        Some(conn) => conn,
+        None => {
+            // OAuth access tokens (remote clients, E7) or static connection tokens.
+            let (conn, stored, secret) = if oauth {
+                let cid = crate::auth::oauth::access_connection(state, token)?;
+                let Some((conn, _)) = state.auth.store.agent(&cid)? else { bail!(crate::auth::Denied::Unauthenticated) };
+                (conn, String::new(), None)
+            } else {
+                let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
+                let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
+                let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
+                (conn, stored, Some(secret.to_string()))
+            };
+            if secret.as_deref().is_some_and(|s| !state.auth.store.verify(s, &stored)) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
+                bail!(crate::auth::Denied::Unauthenticated);
+            }
+            // An OAuth access token lives an hour at most; never cache past the connection.
+            let until = if oauth { conn.expires_at.min(crate::auth::now_ms() + 3_600_000) } else { conn.expires_at };
+            state.auth.tokens.put(key, conn.clone(), epoch, until);
+            conn
+        }
+    };
     // Its person's current access, every call (EA.4.4): read and propose at most.
     let role = crate::governance::scopes::agent_authority(&state.auth, &conn)?;
     let principal = Principal::Token { id: format!("agent-{}", conn.id), name: conn.name.clone(), space: conn.space_id.clone(), role, expires_at: conn.expires_at };
@@ -1093,7 +1117,8 @@ fn rpc_ok(id: &Value, result: Value) -> Value {
 }
 
 /// `POST /mcp`: one JSON-RPC message; requests get a JSON reply, notifications 202.
-pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+pub async fn post(State(state): State<Shared>, extensions: axum::http::Extensions, headers: HeaderMap, body: Bytes) -> Response {
+    let peer = extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0);
     if let Some(v) = headers.get("mcp-protocol-version").and_then(|v| v.to_str().ok()) {
         if !PROTOCOL_VERSIONS.contains(&v) {
             return (StatusCode::BAD_REQUEST, Json(rpc_error(&Value::Null, -32600, format!("unsupported protocol version {v}; this server speaks {}", PROTOCOL_VERSIONS.join(", "))))).into_response();
@@ -1101,7 +1126,7 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
     }
     let s = state.clone();
     let h = headers.clone();
-    let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h)).await {
+    let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h, peer)).await {
         Ok(Ok(a)) => a,
         _ => {
             if state.auth.config.public_url.is_some() {
@@ -1314,6 +1339,7 @@ pub async fn revoke(State(state): State<Shared>, Extension(p): Extension<Princip
     blocking(move || {
         let c = managed(&state, &p, &id)?;
         state.auth.store.revoke_agent(&id)?;
+        state.auth.bump();
         let org = state.auth.store.space(&c.space_id)?.map(|s| s.org_id);
         state.auth.audit(&p, "agent_connection_revoked", org.as_deref(), Some(&c.space_id), None, json!({ "connection": id }));
         Ok(())

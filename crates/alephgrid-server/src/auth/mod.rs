@@ -16,7 +16,9 @@
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
+pub mod cache;
 pub mod csrf;
+pub mod keys;
 pub mod local;
 pub mod oauth;
 pub mod oidc;
@@ -325,6 +327,10 @@ pub struct AuthConfig {
     /// Let service tokens made as `editor` keep their role, for one release
     /// (`--legacy-writing-tokens`). Off: every service token is read-only.
     pub legacy_writing_tokens: bool,
+    /// Accept static agent tokens (`agc_`) at `/mcp` from any peer
+    /// (`--allow-static-agent-tokens-remote`). Off: only from a loopback peer with no
+    /// forwarding header; remote clients use OAuth (docs/decisions/0001-auth-election.md Q5).
+    pub allow_static_agent_tokens_remote: bool,
 }
 
 /// Names of this machine's loopback interface.
@@ -346,6 +352,7 @@ impl Default for AuthConfig {
             master_key: alephgrid_auth::KeySource::Default,
             trust_loopback: false,
             legacy_writing_tokens: false,
+            allow_static_agent_tokens_remote: false,
         }
     }
 }
@@ -370,6 +377,8 @@ pub struct Auth {
     pub ledger: Option<crate::governance::ledger::Ledger>,
     /// The workload identity key for on-behalf-of lake reads; set by the server at start.
     pub wid: Option<crate::governance::broker::Wid>,
+    /// Agent tokens that verified recently (EA.5.6), valid only at the current epoch.
+    pub tokens: cache::TokenCache<store::AgentConnection>,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -539,6 +548,7 @@ impl Auth {
             local: None,
             ledger: None,
             wid: None,
+            tokens: cache::TokenCache::default(),
         };
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;

@@ -83,6 +83,31 @@ fn create_key_file(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     }
 }
 
+/// The file a rotation writes the next master key to before it is used:
+/// `master.key` becomes `master.key.next`.
+pub fn next_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".next");
+    path.with_file_name(name)
+}
+
+/// A new random master key written to `path` (which must not exist), synced to disk.
+pub fn write_new_key(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+    if path.exists() {
+        bail!("{} already exists; remove it if no rotation is running", path.display());
+    }
+    create_key_file(path)
+}
+
+/// Replace `path` with `next` atomically and sync the directory.
+pub fn promote_key(next: &Path, path: &Path) -> Result<()> {
+    std::fs::rename(next, path).with_context(|| format!("moving {} over {}", next.display(), path.display()))?;
+    if let Some(d) = path.parent().and_then(|d| std::fs::File::open(d).ok()) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 fn create_private_dir(dir: &Path) -> Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
@@ -145,6 +170,15 @@ impl KeySource {
     /// The default key file of a control directory.
     pub fn default_path(control_dir: &Path) -> PathBuf {
         control_dir.join("keys").join("master.key")
+    }
+
+    /// The file holding the master key, if it is kept in one.
+    pub fn path(&self, control_dir: &Path) -> Option<PathBuf> {
+        match self {
+            KeySource::Default => Some(Self::default_path(control_dir)),
+            KeySource::File(p) => Some(p.clone()),
+            KeySource::Value(_) => None,
+        }
     }
 
     /// The provider for a control database kept in `control_dir`.

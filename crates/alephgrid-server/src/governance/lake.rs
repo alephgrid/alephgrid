@@ -116,7 +116,7 @@ pub struct LakeConnection {
     pub created_at: u64,
 }
 
-const SEAL_PURPOSE: &str = "alephgrid lake connection secret";
+pub const SEAL_PURPOSE: &str = "alephgrid lake connection secret";
 
 fn ident_ok(s: &str, what: &str, extra: &str) -> Result<()> {
     if s.is_empty() || s.len() > 512 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || extra.contains(c)) {
