@@ -65,6 +65,8 @@ pub enum Event {
     RoleChanged { role: SpaceRole },
     /// A long request's progress (sent to the session that made it).
     Progress { request: u64, percentage: f64 },
+    /// A changeset was proposed, decided, withdrawn or reverted (backlog E3.4).
+    ChangesetChanged { origin: u64, changeset: String, state: String },
 }
 
 impl Event {

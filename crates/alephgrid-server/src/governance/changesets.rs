@@ -1,0 +1,349 @@
+//! Changesets on the server (docs/AGENT_ACCOUNTABILITY.md §4.4, §5, backlog E3.4–E3.7):
+//! agents propose, people decide.
+//!
+//! * [`propose`]: an agent's operation is previewed in the workbook (the real change, rolled
+//!   back) and recorded as a pending changeset; a row in the control database's
+//!   `agent_proposals` (kind `changeset`) indexes it for the inbox across workbooks.
+//! * [`decide`]: a person approves (the workbook reruns the op and commits only on an equal
+//!   effect, else the changeset goes stale) or rejects, with a comment.
+//! * [`revert`], [`withdraw`], [`status`], [`list`].
+//!
+//! Write policy (§6.1): at most [`MAX_PENDING`] pending changesets per connection and
+//! [`MAX_ROWS`] rows touched per changeset; destructive operations cannot be proposed.
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+
+use crate::auth::store::AgentConnection;
+use crate::auth::{Cap, Principal};
+use crate::sched::Class;
+use crate::state::{Shared, Work};
+use alephgrid_core::{ChangeOp, Changeset, NewChangeset};
+
+/// Rows shown per kind in a preview.
+pub const SAMPLE: usize = 50;
+/// Pending changesets one connection may have open.
+pub const MAX_PENDING: usize = 50;
+/// Rows one changeset may touch (inserted + updated + deleted).
+pub const MAX_ROWS: u64 = 1_000_000;
+
+/// What an agent asks for.
+pub struct Proposal {
+    pub op: ChangeOp,
+    pub title: String,
+    pub rationale: String,
+    pub operation_id: Option<String>,
+    pub supersedes: Option<String>,
+    pub run: Option<String>,
+    pub taint: Vec<String>,
+}
+
+fn proposer_of(conn: &AgentConnection) -> String {
+    format!("agent:{}", conn.id)
+}
+
+async fn lease(state: &Shared, workbook: &str) -> Result<crate::state::Lease> {
+    let (s, w) = (state.clone(), workbook.to_string());
+    tokio::task::spawn_blocking(move || s.get(&w)).await.map_err(|e| anyhow!("{e}"))?
+}
+
+async fn on_workbook<T: Send + 'static>(state: &Shared, workbook: &str, class: Class, f: impl FnOnce(&mut alephgrid_core::Workbook) -> Result<T> + Send + 'static) -> Result<T> {
+    let h = lease(state, workbook).await?;
+    h.run(crate::http::http_job(class, state), None, None, Work::Write(Box::new(f))).await
+}
+
+fn notify(state: &Shared, workbook: &str, changeset: &str, cs_state: &str) {
+    if let Ok(h) = state.get(workbook) {
+        let _ = h.events.send(crate::ws::Event::ChangesetChanged { origin: 0, changeset: changeset.to_string(), state: cs_state.to_string() });
+    }
+}
+
+/// A changeset as agents and listings see it: the effect summary, samples, taint, the link a
+/// person opens to review it.
+pub fn view(workbook: &str, cs: &Changeset) -> Value {
+    json!({
+        "changeset": cs.id,
+        "workbook": workbook,
+        "state": cs.state,
+        "title": cs.title,
+        "rationale": cs.rationale,
+        "proposer": cs.proposer,
+        "op": cs.op,
+        "effect": alephgrid_core::changeset::effect_summary(&cs.effect),
+        "samples": cs.effect.tables,
+        "digest": cs.effect.digest,
+        "base_revision": cs.effect.base_revision,
+        "taint": cs.taint,
+        "reason": cs.reason,
+        "decided_by": cs.decided_by,
+        "decided_at": cs.decided_at,
+        "applied_revision": cs.applied_revision,
+        "supersedes": cs.supersedes,
+        "created_at": cs.created_at,
+        "review_link": format!("/w/{workbook}?changeset={}", cs.id),
+    })
+}
+
+/// Preview an agent's operation and record it as a pending changeset.
+pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: Proposal) -> Result<Value> {
+    if p.title.trim().is_empty() || p.title.chars().count() > 200 {
+        bail!(crate::auth::bad_request("give the change a title (1 to 200 characters) that says what it does"));
+    }
+    if p.rationale.chars().count() > 4000 {
+        bail!(crate::auth::bad_request("keep the rationale under 4,000 characters"));
+    }
+    {
+        let (s, id) = (state.clone(), conn.id.clone());
+        let pending = tokio::task::spawn_blocking(move || s.auth.store.proposals(&id)).await??.into_iter().filter(|x| x.kind == "changeset" && x.status == "pending").count();
+        if pending >= MAX_PENDING {
+            bail!(crate::auth::conflict(format!("this connection has {pending} pending changesets; wait for decisions or withdraw some (at most {MAX_PENDING})")));
+        }
+    }
+    let proposer = proposer_of(conn);
+    let op = p.op.clone();
+    let (title, rationale, op_id, supersedes, run, taint) = (p.title.trim().to_string(), p.rationale.clone(), p.operation_id.clone(), p.supersedes.clone(), p.run.clone(), p.taint.clone());
+    let who = proposer.clone();
+    let cs = on_workbook(state, workbook, Class::Bulk, move |wb| {
+        let effect = wb.preview_change(&who, &op, SAMPLE)?;
+        let touched: u64 = effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
+        if touched > MAX_ROWS {
+            bail!(crate::auth::bad_request(format!("this change touches {touched} rows; split it into changesets of at most {MAX_ROWS}")));
+        }
+        if touched == 0 && effect.tables.iter().all(|t| !t.created) {
+            bail!(crate::auth::bad_request("this change would change nothing; check its conditions"));
+        }
+        wb.create_changeset(
+            NewChangeset { op: &op, title: &title, rationale: &rationale, proposer: &who, run: run.as_deref(), taint: &taint, supersedes: supersedes.as_deref(), operation_id: op_id.as_deref() },
+            &effect,
+        )
+    })
+    .await?;
+    // The inbox index (control database).
+    {
+        let (s, c, w, cs2) = (state.clone(), conn.id.clone(), workbook.to_string(), cs.clone());
+        let op_id = p.operation_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint });
+            s.auth.store.create_proposal(&cs2.id, &c, op_id.as_deref(), &w, "changeset", &cs2.title, &payload, cs2.effect.base_revision)
+        })
+        .await??;
+    }
+    notify(state, workbook, &cs.id, &cs.state);
+    let mut v = view(workbook, &cs);
+    v["note"] = json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.");
+    Ok(v)
+}
+
+/// The changeset, if the agent proposed it.
+pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: &str) -> Result<Value> {
+    let (who, id2) = (proposer_of(conn), id.to_string());
+    let w = workbook.to_string();
+    on_workbook(state, workbook, Class::Interactive, move |wb| {
+        let cs = wb.changeset(&id2)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+        Ok(view(&w, &cs))
+    })
+    .await
+}
+
+/// Changesets in a workbook: all of them for people, the agent's own for agents.
+pub async fn list(state: &Shared, workbook: &str, proposer: Option<String>, filter: Option<String>) -> Result<Value> {
+    let w = workbook.to_string();
+    on_workbook(state, workbook, Class::Interactive, move |wb| {
+        let all = wb.changesets(filter.as_deref(), proposer.as_deref())?;
+        Ok(json!(all.iter().map(|c| view(&w, c)).collect::<Vec<_>>()))
+    })
+    .await
+}
+
+/// The agent takes its own pending (or stale) changeset back.
+pub async fn withdraw(state: &Shared, conn: &AgentConnection, workbook: &str, id: &str) -> Result<Value> {
+    let (who, id2, w) = (proposer_of(conn), id.to_string(), workbook.to_string());
+    let v = on_workbook(state, workbook, Class::Interactive, move |wb| {
+        let cs = wb.changeset(&id2)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+        if !wb.set_changeset_state(&cs.id, &["pending", "stale"], "withdrawn", Some(&who), Some("withdrawn by the agent"))? {
+            bail!(crate::auth::conflict(format!("this changeset is already {}", cs.state)));
+        }
+        Ok(view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?))
+    })
+    .await?;
+    let (s, i) = (state.clone(), id.to_string());
+    let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "withdrawn", "agent", None)).await;
+    notify(state, workbook, id, "withdrawn");
+    Ok(v)
+}
+
+/// A person approves or rejects a pending changeset.
+pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
+    }
+    let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
+    let space = tokio::task::spawn_blocking(move || -> Result<crate::auth::Space> {
+        let (space, _) = s.require_workbook(&pp, &w, Cap::Decide)?;
+        s.auth.require_recent_auth(&pp, "decide on changesets")?;
+        Ok(space)
+    })
+    .await??;
+    let actor = p.actor();
+    let w = workbook.to_string();
+    let (id2, a2) = (id.to_string(), actor.clone());
+    // Who proposed it, for separation of duties.
+    let proposer = on_workbook(state, workbook, Class::Interactive, move |wb| Ok(wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?.proposer)).await?;
+    let separation = {
+        let (s, pr, pp) = (state.clone(), proposer.clone(), p.clone());
+        tokio::task::spawn_blocking(move || -> Result<&'static str> {
+            let person = pr.strip_prefix("agent:").and_then(|c| s.auth.store.agent(c).ok().flatten()).and_then(|(c, _)| c.on_behalf_of);
+            Ok(match (&pp, person) {
+                (Principal::Local, _) => "none (local mode)",
+                (Principal::User { user, .. }, Some(u)) if user.id == u => "self",
+                _ => "another person",
+            })
+        })
+        .await??
+    };
+    if approve && separation == "self" && !space.allow_self_approval {
+        bail!(crate::auth::forbidden("approve a changeset of an agent acting for you: another person decides, unless an owner allows self-approval in this space"));
+    }
+    let id2 = id.to_string();
+    let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
+        if approve {
+            match wb.apply_changeset(&id2, &a2) {
+                Ok(Ok((cs, c))) => Ok((view(&w, &cs), Some(c.revision))),
+                Ok(Err(_)) => Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None)),
+                Err(e) => Err(e),
+            }
+        } else {
+            let cs = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+            if !wb.set_changeset_state(&id2, &["pending", "stale"], "rejected", Some(&a2), comment.as_deref())? {
+                bail!(crate::auth::conflict(format!("this changeset is already {}", cs.state)));
+            }
+            Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None))
+        }
+    })
+    .await?;
+    let (v, revision) = outcome;
+    let cs_state = v["state"].as_str().unwrap_or("").to_string();
+    {
+        let (s, i, a, st, r) = (state.clone(), id.to_string(), actor.clone(), cs_state.clone(), v["reason"].clone());
+        let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, &st, &a, Some(&json!({ "reason": r })))).await;
+    }
+    if let Some(rev) = revision {
+        if let Ok(h) = state.get(workbook) {
+            let _ = h.events.send(crate::ws::Event::TablesChanged { origin: 0, revision: rev });
+        }
+    }
+    notify(state, workbook, id, &cs_state);
+    let action = match cs_state.as_str() {
+        "applied" => "changeset_applied",
+        "stale" => "changeset_stale",
+        "rejected" => "changeset_rejected",
+        _ => "changeset_decided",
+    };
+    state.auth.record(p, action, &space, workbook, json!({ "changeset": id, "proposer": proposer, "separation": separation, "self_approved": separation == "self", "revision": revision, "digest": v["digest"] }));
+    Ok(v)
+}
+
+/// A person takes back an applied changeset (refused when later work touched the same rows).
+pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
+    }
+    let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
+    let space = tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)).await??;
+    let (id2, a, w) = (id.to_string(), p.actor(), workbook.to_string());
+    let v = on_workbook(state, workbook, Class::Bulk, move |wb| Ok(view(&w, &wb.revert_changeset(&id2, &a)?))).await?;
+    let (s, i, a) = (state.clone(), id.to_string(), p.actor());
+    let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "reverted", &a, None)).await;
+    if let Ok(h) = state.get(workbook) {
+        let _ = h.events.send(crate::ws::Event::Resync { revision: None });
+    }
+    notify(state, workbook, id, "reverted");
+    state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
+    Ok(v)
+}
+
+// ------------------------------------------------------------------ HTTP (people)
+
+pub mod routes {
+    use axum::extract::{Path, Query, State};
+    use axum::{Extension, Json};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    use crate::auth::{Cap, Principal};
+    use crate::http::ApiResult;
+    use crate::state::Shared;
+
+    #[derive(Deserialize)]
+    pub struct ListQuery {
+        #[serde(default)]
+        state: Option<String>,
+    }
+
+    /// `GET /api/workbooks/{id}/changesets[?state=pending]`
+    pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View).map(|_| ())).await?;
+        Ok(Json(super::list(&state, &id, None, q.state).await?))
+    }
+
+    /// `GET /api/workbooks/{id}/changesets/{changeset}`
+    pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View).map(|_| ())).await?;
+        let w = id.clone();
+        let v = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
+            let c = wb.changeset(&cs)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+            Ok(super::view(&w, &c))
+        })
+        .await?;
+        Ok(Json(v))
+    }
+
+    #[derive(Deserialize)]
+    pub struct DecideBody {
+        approve: bool,
+        #[serde(default)]
+        comment: Option<String>,
+    }
+
+    /// `POST /api/workbooks/{id}/changesets/{changeset}/decide {approve, comment}`
+    pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>, Json(b): Json<DecideBody>) -> ApiResult<Json<Value>> {
+        if b.comment.as_ref().is_some_and(|c| c.chars().count() > 4000) {
+            return Err(crate::auth::bad_request("keep the comment under 4,000 characters").into());
+        }
+        Ok(Json(super::decide(&state, &p, &id, &cs, b.approve, b.comment).await?))
+    }
+
+    /// `POST /api/workbooks/{id}/changesets/{changeset}/revert`
+    pub async fn revert(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        Ok(Json(super::revert(&state, &p, &id, &cs).await?))
+    }
+
+    /// `GET /api/changesets`: pending changesets across the workbooks this person may decide
+    /// on (the inbox, backlog E4.1).
+    pub async fn inbox(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            crate::http::blocking(move || {
+                let mut out = Vec::new();
+                for c in state.auth.store.agents()? {
+                    for prop in state.auth.store.proposals(&c.id)? {
+                        if prop.kind != "changeset" || prop.status != "pending" {
+                            continue;
+                        }
+                        if state.require_workbook(&p, &prop.workbook, Cap::Decide).is_err() {
+                            continue;
+                        }
+                        out.push(json!({
+                            "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
+                            "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
+                            "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
+                        }));
+                    }
+                }
+                Ok(json!(out))
+            })
+            .await?,
+        ))
+    }
+}

@@ -259,6 +259,11 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/agents/{id}/activity", get(crate::mcp::activity))
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
+        .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
+        .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
+        .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
+        .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
+        .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
         .route("/ws/{id}", get(websocket))
         .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
