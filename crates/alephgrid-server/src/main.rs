@@ -305,6 +305,10 @@ async fn main() -> Result<()> {
         Some("health") => return health_command().await,
         Some("diagnose") => return diagnose_command(),
         Some("open") => return open_command(),
+        Some("receipts") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::ledger::command(std::env::args().skip(2).collect());
+        }
         Some("python-runtime") => {
             init_logging(LogFormat::Text);
             return python_runtime_command();

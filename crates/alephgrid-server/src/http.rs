@@ -260,6 +260,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
         .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
+        .route("/api/admin/receipts", get(admin_receipts))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
@@ -277,6 +278,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/setup", post(crate::auth::routes::setup))
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
+        .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
         .route("/api/auth/logout", post(crate::auth::routes::logout))
         .route("/api/auth/oidc/start", get(crate::auth::routes::oidc_start))
         .route("/api/auth/oidc/callback", get(crate::auth::routes::oidc_callback))
@@ -1325,4 +1327,39 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(ApiError::from)
+}
+
+/// `/.well-known/alephgrid/receipts.pub`: the receipt public key (alg, kid, hex).
+async fn receipts_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
+    Ok(Json(l.public()))
+}
+
+#[derive(Deserialize)]
+struct ReceiptsQuery {
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// `GET /api/admin/receipts[?after=SEQ&format=jsonl|openlineage]`: the ledger as JSON lines
+/// (instance admins), for `alephgrid receipts verify` or a SIEM.
+async fn admin_receipts(State(state): State<Shared>, Extension(p): Extension<Principal>, Query(q): Query<ReceiptsQuery>) -> ApiResult<Response> {
+    let body = blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        let entries = crate::governance::ledger::entries(&state.auth.store, q.after.unwrap_or(0), 100_000)?;
+        let mut out = String::new();
+        for e in &entries {
+            let line = match q.format.as_deref() {
+                Some("openlineage") => crate::governance::ledger::openlineage(e, concat!("https://alephgrid.dev/", env!("CARGO_PKG_VERSION"))).to_string(),
+                _ => serde_json::to_string(e)?,
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
 }

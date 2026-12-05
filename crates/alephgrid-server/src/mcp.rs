@@ -414,6 +414,15 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed) -> Result<
     };
     std::fs::write(dir.join(format!("{handle}.data.json")), &bytes)?;
     std::fs::write(dir.join(format!("{handle}.receipt.json")), serde_json::to_vec(&receipt)?)?;
+    // The durable record (E3.9): kept after the result bytes expire.
+    let space = state.workbook_space(req.workbook()).ok();
+    state.auth.receipt(
+        "read",
+        space.as_deref(),
+        Some(req.workbook()),
+        &format!("agent:{}", agent.conn.id),
+        json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": crate::governance::runs::touch(&agent.conn.id, None), "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources, "replay": "recomputable while the revision is current; proof of what was returned afterwards" }),
+    );
     Ok((receipt, c))
 }
 

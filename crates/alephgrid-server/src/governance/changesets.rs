@@ -240,6 +240,20 @@ pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, app
         _ => "changeset_decided",
     };
     state.auth.record(p, action, &space, workbook, json!({ "changeset": id, "proposer": proposer, "separation": separation, "self_approved": separation == "self", "revision": revision, "digest": v["digest"] }));
+    let kind = if cs_state == "applied" { "change" } else { "decision" };
+    if let Some(r) = state.auth.receipt(
+        kind,
+        Some(&space.id),
+        Some(workbook),
+        &p.actor(),
+        json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": p.actor(), "separation": separation, "self_approved": separation == "self",
+                "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
+                "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
+    ) {
+        let mut v = v;
+        v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
+        return Ok(v);
+    }
     Ok(v)
 }
 
@@ -259,6 +273,7 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     }
     notify(state, workbook, id, "reverted");
     state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
+    state.auth.receipt("decision", Some(&space.id), Some(workbook), &p.actor(), json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"] }));
     Ok(v)
 }
 

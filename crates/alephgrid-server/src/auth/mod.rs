@@ -364,6 +364,8 @@ pub struct Auth {
     pub oidc: Option<oidc::Oidc>,
     /// The local session (`--auth local`); set by the server at start.
     pub local: Option<local::LocalAuth>,
+    /// The receipt ledger's signing key; set by the server at start.
+    pub ledger: Option<crate::governance::ledger::Ledger>,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -525,6 +527,7 @@ impl Auth {
             setup_code: Mutex::new(None),
             oidc,
             local: None,
+            ledger: None,
         };
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;
@@ -899,6 +902,18 @@ impl Auth {
             detail,
         };
         let _ = self.audit_tx.lock().unwrap().send(AuditMessage::Record(Box::new(r)));
+    }
+
+    /// Append a receipt to the ledger (logged, never hidden, if it cannot be written).
+    pub fn receipt(&self, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, body: serde_json::Value) -> Option<crate::governance::ledger::Receipt> {
+        let ledger = self.ledger.as_ref()?;
+        match ledger.append(&self.store, kind, space, workbook, actor, &body) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::error!("writing a {kind} receipt: {e:#}");
+                None
+            }
+        }
     }
 
     /// Wait until every record queued so far is written.
