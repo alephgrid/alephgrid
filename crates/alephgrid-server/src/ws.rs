@@ -67,6 +67,9 @@ pub enum Event {
     Progress { request: u64, percentage: f64 },
     /// A changeset was proposed, decided, withdrawn or reverted (backlog E3.4).
     ChangesetChanged { origin: u64, changeset: String, state: String },
+    /// An agent is working on this workbook: the tool it called and whether it succeeded
+    /// (agent presence, backlog E4.5).
+    AgentActivity { connection: String, agent: String, tool: String, ok: bool },
 }
 
 impl Event {

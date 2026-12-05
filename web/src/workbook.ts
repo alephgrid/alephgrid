@@ -1035,6 +1035,23 @@ export class WorkbookScreen {
     this.reportCopy(copy, t.name);
   }
 
+  private agentChips = new Map<string, { el: HTMLElement; timer: number }>();
+
+  /** A chip in the toolbar for each agent that called a tool on this workbook in the last minute. */
+  private showAgentPresence(agent: string, tool: string, ok: boolean): void {
+    let chip = this.agentChips.get(agent);
+    if (!chip) {
+      const node = el("span", { class: "agent-chip", role: "status" });
+      document.querySelector(".toolbar")?.append(node);
+      chip = { el: node, timer: 0 };
+      this.agentChips.set(agent, chip);
+    }
+    chip.el.textContent = `🤖 ${agent}: ${tool.replace(/_/g, " ")}${ok ? "" : " (refused)"}`;
+    chip.el.title = `Agent “${agent}” is working on this workbook through MCP`;
+    window.clearTimeout(chip.timer);
+    chip.timer = window.setTimeout(() => { chip!.el.remove(); this.agentChips.delete(agent); }, 60_000);
+  }
+
   private updateToolbar(): void {
     if (this.active) this.showToolbar();
     const sheet = this.isSheet();
@@ -3522,6 +3539,13 @@ export class WorkbookScreen {
       case "access_revoked":
         // Signed out or no longer allowed to see this workbook; the server closed the connection.
         location.assign(e.reason === "signed_out" ? `/login?next=${encodeURIComponent(location.pathname)}` : "/");
+        break;
+      case "agent_activity":
+        // Agent presence (E4.5): who is working on this workbook right now.
+        this.showAgentPresence(e.agent, e.tool, e.ok);
+        break;
+      case "changeset_changed":
+        if (e.state === "pending") toast("An agent proposed a change to this workbook", "info");
         break;
       case "role_changed":
         this.role = e.role;

@@ -1053,6 +1053,11 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
                 rpc_error(&id, -32602, format!("unknown tool {name:?}"))
             } else {
                 let out = call(&state, &agent, &name, &args).await;
+                if let Some(w) = args.get("workbook").and_then(Value::as_str) {
+                    if let Ok(h) = state.get(w) {
+                        let _ = h.events.send(crate::ws::Event::AgentActivity { connection: agent.conn.id.clone(), agent: agent.conn.name.clone(), tool: name.clone(), ok: out.is_ok() });
+                    }
+                }
                 let (s, a, d, wb, ok) = (state.clone(), agent.clone(), detail_of(&name, &args, &out), args.get("workbook").and_then(Value::as_str).map(str::to_string), out.is_ok());
                 let tool_name = name.clone();
                 tokio::task::spawn_blocking(move || {

@@ -11,6 +11,7 @@ import { isNotFound, showNotFound, waitForCompute } from "./compute";
 import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
+import { inboxButton, reviewDialog } from "./changesets";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
 
@@ -123,6 +124,9 @@ async function showWorkbook(id: string): Promise<void> {
   current = screen;
   app.replaceChildren(screen.root);
   await screen.start();
+  // A review link (`/w/{id}?changeset={cs}`) opens the change over the workbook (E4.2).
+  const cs = new URLSearchParams(location.search).get("changeset");
+  if (cs) reviewDialog(id, cs, () => history.replaceState(null, "", location.pathname));
 }
 
 // ------------------------------------------------------------------ home
@@ -453,6 +457,7 @@ function renderHome(): void {
     el("div", { class: "home-top" },
       el("label", { class: "search-box" }, icon("search", 15), search),
       el("div", { class: "spacer" }),
+      home.me && (home.me.kind === "user" || home.me.kind === "local") ? inboxButton() : null,
       home.me ? accountButton(home.me, navigate) : null,
     ),
     // U.03a: an empty account gets one short line and a sample, not a marketing banner.

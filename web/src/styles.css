@@ -969,3 +969,28 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 /* --auth local without the local session (auth/local.rs). */
 .readonly-notice { padding: 6px 12px; background: var(--warning-bg, #fff4ce); color: var(--warning-fg, #5c4400); border-bottom: 1px solid var(--border, #e5e5e5); font-size: 13px; text-align: center; }
 .readonly-notice code { font-family: var(--mono, ui-monospace, monospace); }
+
+/* Changeset review (changesets.ts). */
+.cs-dialog { max-width: min(1100px, 96vw); }
+.cs-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 8px; }
+.cs-title { font-size: 15px; }
+.cs-state-pending { background: var(--accent-bg, #e8f0fe); }
+.cs-state-applied { background: #e6f4ea; color: #1e6b35; }
+.cs-state-stale, .cs-state-failed { background: #fdecea; color: #a1281d; }
+.cs-taint { padding: 8px 10px; margin: 8px 0; border-left: 3px solid #e3a008; background: var(--warning-bg, #fff8e1); }
+.cs-rationale { margin: 8px 0; padding-left: 10px; border-left: 3px solid var(--border, #ddd); color: var(--muted, #555); }
+.cs-sql { max-height: 160px; overflow: auto; padding: 8px; background: var(--code-bg, #f6f8fa); border-radius: 4px; }
+.cs-effect h3 { font-size: 13px; margin: 12px 0 4px; }
+.cs-effect h4 { font-size: 12px; margin: 8px 0 2px; color: var(--muted, #555); font-weight: 600; }
+.cs-sample { max-height: 220px; overflow: auto; border: 1px solid var(--border, #e5e5e5); border-radius: 4px; }
+.cs-table { border-collapse: collapse; font-size: 12px; width: 100%; }
+.cs-table th, .cs-table td { padding: 2px 6px; border-bottom: 1px solid var(--border, #eee); text-align: left; white-space: nowrap; }
+.cs-inserted { background: rgba(46, 160, 67, 0.12); }
+.cs-deleted td { text-decoration: line-through; color: #a1281d; background: rgba(248, 81, 73, 0.08); }
+.cs-changed { background: rgba(210, 153, 34, 0.22); font-weight: 600; }
+.cs-digest { font-size: 11px; margin-top: 8px; }
+@media (prefers-color-scheme: dark) {
+  .cs-state-applied { background: #12351f; color: #8fd19e; }
+  .cs-state-stale, .cs-state-failed { background: #3d1512; color: #f2a39b; }
+}
+.agent-chip { margin-left: 8px; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--accent-bg, #e8f0fe); white-space: nowrap; }

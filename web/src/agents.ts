@@ -7,7 +7,7 @@ import type { AgentActivity, AgentConnection, AgentProposal } from "./types";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
 /** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
-async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
+export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
   try {
     return await f();
   } catch (e) {
