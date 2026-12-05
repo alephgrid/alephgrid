@@ -1761,6 +1761,48 @@ impl AppState {
         result
     }
 
+    /// Close a workbook and move its directory (live or in the trash) out of this server's
+    /// data directory into `to/<id>` (moving an organization to another realm, EA.8.3).
+    /// Returns whether it was in the trash.
+    pub fn move_workbook_out(&self, id: &str, to: &Path) -> Result<bool> {
+        if !valid_id(id) {
+            bail!("invalid workbook id");
+        }
+        let (dir, trashed) = if self.workbook_dir(id).join(META_FILE).exists() { (self.workbook_dir(id), false) } else { (self.trash_dir().join(id), true) };
+        if !dir.join(META_FILE).exists() {
+            bail!("workbook {id} not found");
+        }
+        if !self.controller.block(id) {
+            bail!("workbook {id} is busy being deleted or moved");
+        }
+        let result = (|| -> Result<()> {
+            if !trashed {
+                self.controller.stop(id, &operation_id("move"), StopReason::Deleted)?;
+            }
+            std::fs::create_dir_all(to)?;
+            std::fs::rename(&dir, to.join(id)).with_context(|| format!("moving workbook {id}"))?;
+            Ok(())
+        })();
+        self.controller.unblock(id);
+        self.unplace_local(id);
+        result.map(|_| trashed)
+    }
+
+    /// Take in a workbook directory moved from another realm (see
+    /// [`AppState::move_workbook_out`]).
+    pub fn adopt_workbook(&self, from: &Path, id: &str, trashed: bool) -> Result<()> {
+        let target = if trashed { self.trash_dir().join(id) } else { self.workbook_dir(id) };
+        if target.exists() {
+            bail!("a workbook with id {id} already exists here");
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from, &target).with_context(|| format!("adopting workbook {id}"))?;
+        self.place_local(id);
+        Ok(())
+    }
+
     fn move_to_trash(&self, id: &str, dir: &Path) -> Result<()> {
         let trash = self.trash_dir();
         std::fs::create_dir_all(&trash)?;

@@ -292,7 +292,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
     #[cfg(feature = "realms")]
     let api = api
         .route("/api/admin/realms", get(crate::realms::list).post(crate::realms::create))
-        .route("/api/admin/realms/{slug}/state", post(crate::realms::set_state));
+        .route("/api/admin/realms/{slug}/state", post(crate::realms::set_state))
+        .route("/api/admin/realms/move-org", post(crate::realms::move_org));
     let api = api.route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
     // Reachable without signing in.

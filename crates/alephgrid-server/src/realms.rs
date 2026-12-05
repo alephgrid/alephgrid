@@ -342,6 +342,210 @@ pub async fn set_state(State(state): State<Shared>, Extension(p): Extension<Prin
     .await?))
 }
 
+// ------------------------------------------------------- moving an organization
+
+/// One move at a time (two stores are locked in a fixed order inside it).
+static MOVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A realm's state by slug; `default` is this server's own.
+fn state_of(slug: &str) -> Result<Shared> {
+    let realms = REALMS.get().ok_or_else(|| anyhow!("realms are not running on this server"))?;
+    if slug == "default" {
+        return Ok(realms.root.clone());
+    }
+    realms.get(slug).map(|l| l.state.clone()).ok_or_else(|| crate::auth::not_found(format!("no open realm {slug}")))
+}
+
+/// The column names of `table` in the connection's schema.
+fn columns(c: &duckdb::Connection, table: &str) -> Result<Vec<String>> {
+    let mut s = c.prepare("SELECT column_name FROM information_schema.columns WHERE table_name = ? ORDER BY ordinal_position")?;
+    let rows = s.query_map(params![table], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+}
+
+/// Copy the rows of `table` matching `filter` (with `ids` bound to its single `?` list) from
+/// `src` to `dst`, by column name (the two databases may have grown columns in another order).
+/// `edit` may change a row before it is written (resealing secrets).
+fn copy_rows(src: &duckdb::Connection, dst: &duckdb::Connection, table: &str, filter: &str, ids: &[String], edit: &dyn Fn(&[String], &mut Vec<duckdb::types::Value>) -> Result<()>) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let theirs = columns(dst, table)?;
+    let cols: Vec<String> = columns(src, table)?.into_iter().filter(|c| theirs.contains(c)).collect();
+    let list = vec!["?"; ids.len()].join(", ");
+    let select = format!("SELECT {} FROM {table} WHERE {}", cols.join(", "), filter.replace("(?)", &format!("({list})")));
+    let mut stmt = src.prepare(&select)?;
+    let mut rows = stmt.query(duckdb::params_from_iter(ids.iter()))?;
+    let insert = format!("INSERT INTO {table} ({}) VALUES ({})", cols.join(", "), vec!["?"; cols.len()].join(", "));
+    let mut n = 0;
+    while let Some(r) = rows.next()? {
+        let mut values: Vec<duckdb::types::Value> = (0..cols.len()).map(|i| r.get::<_, duckdb::types::Value>(i)).collect::<duckdb::Result<_>>()?;
+        edit(&cols, &mut values)?;
+        dst.execute(&insert, duckdb::params_from_iter(values.iter()))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+fn strings(c: &duckdb::Connection, sql: &str, ids: &[String]) -> Result<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = vec!["?"; ids.len()].join(", ");
+    let mut s = c.prepare(&sql.replace("(?)", &format!("({list})")))?;
+    let rows = s.query_map(duckdb::params_from_iter(ids.iter()), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+}
+
+#[derive(Deserialize)]
+pub struct MoveBody {
+    org: String,
+    from: String,
+    to: String,
+}
+
+/// `POST /api/admin/realms/move-org {org, from, to}` (`from`/`to`: a realm's slug, or
+/// `default`): move an organization, its spaces, members, passkeys, lake connections,
+/// libraries and workbooks to another realm (EA.8.3). In the realm it leaves, every session of
+/// its members, every agent grant, service token and invitation of its spaces ends; members
+/// left in no organization there are disabled. Receipts stay in the old realm's chain, and
+/// each realm records the move in its own.
+pub async fn move_org(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<MoveBody>) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::http::blocking(move || {
+        require_admin(&state, &p)?;
+        if b.from == b.to {
+            bail!(crate::auth::bad_request("the organization is already in that realm"));
+        }
+        let _one = MOVING.lock().unwrap();
+        let (src, dst) = (state_of(&b.from)?, state_of(&b.to)?);
+        let org = b.org.clone();
+        // 1. What moves.
+        let (spaces, members) = src.auth.store.txn(|c| {
+            let n: i64 = c.query_row("SELECT count(*) FROM orgs WHERE id = ?", params![org], |r| r.get(0))?;
+            if n == 0 {
+                bail!(crate::auth::not_found("no such organization in that realm"));
+            }
+            Ok((strings(c, "SELECT id FROM spaces WHERE org_id IN (?)", std::slice::from_ref(&org))?, strings(c, "SELECT user_id FROM org_members WHERE org_id IN (?)", std::slice::from_ref(&org))?))
+        })?;
+        let workbooks: Vec<(String, bool)> = {
+            let mut w: Vec<(String, bool)> = src.list()?.into_iter().filter(|x| spaces.contains(&x.meta.space)).map(|x| (x.meta.id, false)).collect();
+            w.extend(src.trash()?.into_iter().filter(|x| spaces.contains(&x.meta.space)).map(|x| (x.meta.id, true)));
+            w
+        };
+        // 2. Copy into the target, in one transaction there.
+        let one = std::slice::from_ref(&org);
+        let copied = src.auth.store.txn(|sc| {
+            dst.auth.store.txn(|dc| {
+                let clash = strings(dc, "SELECT id FROM orgs WHERE id IN (?)", one)?;
+                if !clash.is_empty() {
+                    bail!(crate::auth::conflict("the target realm already has an organization with this id"));
+                }
+                // People: an email already used by another person there stops the move.
+                let emails = strings(sc, "SELECT email FROM users WHERE id IN (?)", &members)?;
+                let taken = strings(dc, "SELECT email FROM users WHERE email IN (?)", &emails)?;
+                let present = strings(dc, "SELECT id FROM users WHERE id IN (?)", &members)?;
+                let new_users: Vec<String> = members.iter().filter(|m| !present.contains(m)).cloned().collect();
+                let new_emails = strings(sc, "SELECT email FROM users WHERE id IN (?)", &new_users)?;
+                if let Some(e) = new_emails.iter().find(|e| taken.contains(e)) {
+                    bail!(crate::auth::conflict(format!("the target realm already has a person with the email {e}")));
+                }
+                let none = |_: &[String], _: &mut Vec<duckdb::types::Value>| -> Result<()> { Ok(()) };
+                // Inside each realm's own database every row carries `realm_id = 'default'`;
+                // an instance admin of one realm is nobody special in another.
+                let realm_label = |cols: &[String], v: &mut Vec<duckdb::types::Value>| -> Result<()> {
+                    if let Some(i) = cols.iter().position(|c| c == "realm_id") {
+                        v[i] = duckdb::types::Value::Text("default".into());
+                    }
+                    if let Some(i) = cols.iter().position(|c| c == "instance_admin") {
+                        v[i] = duckdb::types::Value::Boolean(false);
+                    }
+                    Ok(())
+                };
+                let mut n = 0;
+                n += copy_rows(sc, dc, "orgs", "id IN (?)", one, &realm_label)?;
+                n += copy_rows(sc, dc, "users", "id IN (?)", &new_users, &realm_label)?;
+                n += copy_rows(sc, dc, "webauthn_credentials", "user_id IN (?) AND revoked_at IS NULL", &new_users, &realm_label)?;
+                n += copy_rows(sc, dc, "org_members", "org_id IN (?)", one, &none)?;
+                n += copy_rows(sc, dc, "spaces", "id IN (?)", &spaces, &none)?;
+                n += copy_rows(sc, dc, "space_members", "space_id IN (?)", &spaces, &none)?;
+                n += copy_rows(sc, dc, "space_quotas", "space_id IN (?)", &spaces, &none)?;
+                n += copy_rows(sc, dc, "space_profiles", "space_id IN (?)", &spaces, &none)?;
+                n += copy_rows(sc, dc, "library_entries", "space_id IN (?)", &spaces, &none)?;
+                let entries = strings(sc, "SELECT id FROM library_entries WHERE space_id IN (?)", &spaces)?;
+                n += copy_rows(sc, dc, "library_versions", "entry_id IN (?)", &entries, &none)?;
+                // Lake credentials are sealed under each realm's own key: open, seal again.
+                let reseal = |cols: &[String], v: &mut Vec<duckdb::types::Value>| -> Result<()> {
+                    if let Some(i) = cols.iter().position(|c| c == "secret") {
+                        if let duckdb::types::Value::Text(sealed) = &v[i] {
+                            let plain = src.auth.store.unseal(crate::governance::lake::SEAL_PURPOSE, sealed)?;
+                            v[i] = duckdb::types::Value::Text(dst.auth.store.seal(crate::governance::lake::SEAL_PURPOSE, &plain)?);
+                        }
+                    }
+                    Ok(())
+                };
+                n += copy_rows(sc, dc, "lake_connections", "space_id IN (?) AND revoked_at IS NULL", &spaces, &reseal)?;
+                Ok(n)
+            })
+        })?;
+        // 3. Move the workbook files (each closed first).
+        let staging = src.config.data_dir.join(".moving").join(&org);
+        let mut moved = 0;
+        for (id, trashed) in &workbooks {
+            match src.move_workbook_out(id, &staging).and_then(|_| dst.adopt_workbook(&staging.join(id), id, *trashed)) {
+                Ok(()) => moved += 1,
+                Err(e) => tracing::error!("moving workbook {id} of organization {org}: {e:#} (left in {})", staging.display()),
+            }
+        }
+        let _ = std::fs::remove_dir(&staging);
+        // 4. Remove it from the source and end what it held there.
+        let now = crate::auth::now_ms() as i64;
+        let ended = src.auth.store.txn(|c| {
+            let mut ended = 0;
+            let list = |ids: &[String]| vec!["?"; ids.len().max(1)].join(", ");
+            let exec = |sql: &str, ids: &[String], first: Option<i64>| -> Result<usize> {
+                if ids.is_empty() {
+                    return Ok(0);
+                }
+                let sql = sql.replace("(?)", &format!("({})", list(ids)));
+                let mut values: Vec<duckdb::types::Value> = first.into_iter().map(duckdb::types::Value::BigInt).collect();
+                values.extend(ids.iter().map(|s| duckdb::types::Value::Text(s.clone())));
+                Ok(c.execute(&sql, duckdb::params_from_iter(values.iter()))?)
+            };
+            ended += exec("UPDATE agent_connections SET revoked_at = ? WHERE revoked_at IS NULL AND space_id IN (?)", &spaces, Some(now))?;
+            ended += exec("UPDATE tokens SET revoked_at = ? WHERE revoked_at IS NULL AND space_id IN (?)", &spaces, Some(now))?;
+            ended += exec("UPDATE invites SET revoked_at = ? WHERE revoked_at IS NULL AND accepted_at IS NULL AND org_id IN (?)", one, Some(now))?;
+            ended += exec("UPDATE lake_connections SET revoked_at = ? WHERE revoked_at IS NULL AND space_id IN (?)", &spaces, Some(now))?;
+            ended += exec("DELETE FROM sessions WHERE user_id IN (?)", &members, None)?;
+            for t in ["space_members", "space_quotas", "space_profiles"] {
+                exec(&format!("DELETE FROM {t} WHERE space_id IN (?)"), &spaces, None)?;
+            }
+            let entries = strings(c, "SELECT id FROM library_entries WHERE space_id IN (?)", &spaces)?;
+            exec("DELETE FROM library_versions WHERE entry_id IN (?)", &entries, None)?;
+            exec("DELETE FROM library_entries WHERE space_id IN (?)", &spaces, None)?;
+            exec("DELETE FROM spaces WHERE id IN (?)", &spaces, None)?;
+            exec("DELETE FROM org_members WHERE org_id IN (?)", one, None)?;
+            exec("DELETE FROM orgs WHERE id IN (?)", one, None)?;
+            // People who belong nowhere here any more cannot sign in to an empty realm.
+            let still = strings(c, "SELECT DISTINCT user_id FROM org_members WHERE user_id IN (?)", &members)?;
+            let gone: Vec<String> = members.iter().filter(|m| !still.contains(m)).cloned().collect();
+            exec("UPDATE users SET disabled = true WHERE id IN (?) AND NOT instance_admin", &gone, None)?;
+            Ok(ended)
+        })?;
+        src.auth.tokens.clear();
+        src.auth.bump();
+        dst.auth.bump();
+        let detail = json!({ "org": org, "from": b.from, "to": b.to, "spaces": spaces.len(), "members": members.len(), "workbooks": moved, "rows": copied, "ended": ended });
+        src.auth.receipt("decision", None, None, &p.actor(), json!({ "event": "org_moved_out", "detail": detail }));
+        dst.auth.receipt("decision", None, None, &p.actor(), json!({ "event": "org_moved_in", "detail": detail }));
+        state.auth.audit(&p, "org_moved", Some(&org), None, None, detail.clone());
+        if moved < workbooks.len() {
+            bail!(anyhow!("the organization moved, but {} of {} workbooks did not; see the server log", workbooks.len() - moved, workbooks.len()));
+        }
+        Ok(detail)
+    })
+    .await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

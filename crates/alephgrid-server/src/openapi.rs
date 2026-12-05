@@ -155,7 +155,9 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("DELETE", "/api/admin/sso", "admin", "Remove saved single sign-on", "session", "write"),
     // The realms module (EA.8): listed only when the server is built with it.
     ("GET", "/api/admin/realms", "admin", "List realms", "session", "read"),
+    ("POST", "/api/admin/realms", "admin", "Create a realm", "session", "write"),
     ("POST", "/api/admin/realms/{slug}/state", "admin", "Disable or enable a realm", "session", "write"),
+    ("POST", "/api/admin/realms/move-org", "admin", "Move an organization to another realm", "session", "write"),
     ("ANY", "/realms/{slug}", "realms", "A realm's own API and pages (every route of this document, under /realms/{slug})", "none", "read"),
     ("ANY", "/realms/{slug}/{*rest}", "realms", "A realm's own API and pages (every route of this document, under /realms/{slug})", "none", "read"),
     ("GET", "/.well-known/oauth-authorization-server/realms/{slug}", "well-known", "A realm's authorization server metadata", "none", "read"),

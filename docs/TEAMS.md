@@ -290,8 +290,15 @@ How it is kept apart:
 Each realm's admins set up its own single sign-on (Administration → Single sign-on inside the
 realm); its callback is `https://grid.example.com/realms/<name>/api/auth/oidc/callback`.
 
-Not yet: moving an organization between realms, and realms together with a shared cluster
-control database.
+Moving an organization (Administration → Realms → Move an organization, or
+`POST /api/admin/realms/move-org {org, from, to}`, instance admins of the default realm):
+its spaces, members, passkeys, libraries, lake connections (credentials sealed again under the
+new realm's key) and workbooks go to the other realm. In the realm it leaves, every session of
+its members ends, and every agent grant, service token and invitation of its spaces is
+revoked; members who belong to no other organization there are disabled. Agents need new
+grants in the new realm. Receipts stay in the old realm's chain; both realms record the move.
+
+Not yet: realms together with a shared cluster control database.
 
 ## Limits and not yet done
 

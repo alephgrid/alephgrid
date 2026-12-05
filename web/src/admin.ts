@@ -130,10 +130,26 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
           const state = r.disabled_at ? "disabled" : r.needs_setup ? "waiting for its first admin" : r.open ? "open" : "not open (see the server log)";
           return [r.name ?? r.slug, r.issuer, state, toggle] as (string | Node)[];
         });
+        const move = el("button", { class: "btn", type: "button", hidden: rows.length === 0 }, "Move an organization…");
+        move.addEventListener("click", async () => {
+          const names = ["default", ...rows.filter((r) => !r.disabled_at).map((r) => r.slug)].join(", ");
+          let done: Record<string, unknown> | null = null;
+          await formDialog("Move an organization to another realm", [
+            { name: "org", label: "Organization id", hint: "shown in the organization's settings" },
+            { name: "from", label: "From realm", value: "default", hint: names },
+            { name: "to", label: "To realm", hint: names },
+          ], "Move", async (v) => {
+            try {
+              done = await http<Record<string, unknown>>("POST", "/api/admin/realms/move-org", { org: v.org.trim(), from: v.from.trim(), to: v.to.trim() });
+              return null;
+            } catch (e) { return (e as Error).message; }
+          });
+          if (done) toast("The organization moved. Its members sign in again in the new realm.", "success");
+        });
         body.replaceChildren(
-          el("p", { class: "dialog-lede" }, "Each realm has its own people, sign-in, agent grants, receipts and workbooks; nothing is shared between realms. Its own admins run it once it is set up."),
+          el("p", { class: "dialog-lede" }, "Each realm has its own people, sign-in, agent grants, receipts and workbooks; nothing is shared between realms. Its own admins run it once it is set up. Moving an organization ends its sessions, agent grants, service tokens and invitations in the realm it leaves."),
           table("Realms", ["Name", "Address", "State", ""], lines),
-          el("div", { class: "dialog-actions" }, add));
+          el("div", { class: "dialog-actions" }, add, move));
       };
       await draw();
       break;
