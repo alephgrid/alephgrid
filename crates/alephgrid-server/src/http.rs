@@ -263,6 +263,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
         .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
+        .route("/api/oauth/requests/{id}", get(crate::auth::oauth::request_info))
+        .route("/api/oauth/consent", post(crate::auth::oauth::consent))
         .route("/api/admin/receipts", get(admin_receipts))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
         .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
@@ -284,6 +286,12 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
+        .route("/.well-known/oauth-authorization-server", get(crate::auth::oauth::as_metadata))
+        .route("/.well-known/oauth-protected-resource", get(crate::auth::oauth::resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(crate::auth::oauth::resource_metadata))
+        .route("/oauth/authorize", get(crate::auth::oauth::authorize))
+        .route("/oauth/token", post(crate::auth::oauth::token))
+        .route("/oauth/revoke", post(crate::auth::oauth::revoke))
         .route("/api/auth/logout", post(crate::auth::routes::logout))
         .route("/api/auth/oidc/start", get(crate::auth::routes::oidc_start))
         .route("/api/auth/oidc/callback", get(crate::auth::routes::oidc_callback))
@@ -365,8 +373,13 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
             return ApiError::new(StatusCode::MISDIRECTED_REQUEST, "this server does not answer to that host name").into_response();
         }
     }
-    if let Err(why) = crate::auth::csrf::check(headers, req.method(), state.config.auth.public_url.as_deref()) {
+    // OAuth clients post to the token and revocation endpoints from their own origin, with no
+    // cookies (EA.5.5).
+    let oauth_client = matches!(req.uri().path(), "/oauth/token" | "/oauth/revoke") && crate::auth::session_secret(headers).is_none();
+    if !oauth_client {
+        if let Err(why) = crate::auth::csrf::check(headers, req.method(), state.config.auth.public_url.as_deref()) {
         return ApiError::new(StatusCode::FORBIDDEN, why).into_response();
+    }
     }
     let res = next.run(req).await;
     if !(res.status().is_client_error() || res.status().is_server_error()) {

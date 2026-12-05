@@ -18,6 +18,7 @@
 
 pub mod csrf;
 pub mod local;
+pub mod oauth;
 pub mod oidc;
 pub mod realm;
 pub mod routes;
@@ -392,6 +393,12 @@ pub fn bearer(headers: &HeaderMap) -> Result<Option<&str>> {
         Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() => Ok(Some(token.trim())),
         _ => bail!(Denied::Unauthenticated),
     }
+}
+
+/// Plain SHA-256 (hex), only for values kept in memory (OAuth codes); stored secrets use
+/// [`Store::hash`].
+pub fn hash_plain(s: &str) -> String {
+    alephgrid_auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(s.as_bytes()))
 }
 
 /// Constant-time equality of two hashes.

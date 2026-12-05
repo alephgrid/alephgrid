@@ -1,0 +1,495 @@
+//! The built-in OAuth 2.1 authorization server for remote MCP clients (docs/AUTH_ARCHITECTURE.md
+//! §12.6–12.10, backlog EA.5, EA.6, E7).
+//!
+//! * Metadata: `/.well-known/oauth-authorization-server` (RFC 8414) and
+//!   `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728). The issuer is the server's root.
+//! * Clients are identified by a **client ID metadata document**: the `client_id` is an https
+//!   URL whose JSON names the client and its redirect URIs. It is fetched by [`safe_fetch`]
+//!   (https on port 443 only, no proxy, no redirects, private and metadata addresses refused,
+//!   5 s, 64 KiB). There is no dynamic registration. Public clients only, PKCE S256 required.
+//! * `/oauth/authorize` checks the request and hands the person to the consent page in the web
+//!   client (`/oauth/consent?request=…`), which shows the client, its redirect host, the space,
+//!   the scopes and "never approves", and posts the decision to `/api/oauth/consent`.
+//! * `/oauth/token` redeems a code (with the PKCE verifier and the same redirect URI and
+//!   resource) for an opaque access token `ago_` (1 hour) and a rotating refresh token `agr_`
+//!   (30 days idle). Each redemption creates its own agent connection (kind `oauth`), acting for
+//!   the person who consented, with the scopes they chose: one revocation surface. Refresh
+//!   never widens scope or resource; reusing a rotated refresh token revokes the whole family.
+//! * `/oauth/revoke` (RFC 7009). Access tokens are checked against the database on every call,
+//!   so revocation is immediate.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use axum::extract::{Form, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::{Extension, Json};
+use duckdb::{params, OptionalExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::Principal;
+use crate::http::ApiResult;
+use crate::state::Shared;
+
+pub const ACCESS_PREFIX: &str = "ago_";
+pub const REFRESH_PREFIX: &str = "agr_";
+const ACCESS_MS: u64 = 3600 * 1000;
+const REFRESH_IDLE_MS: u64 = 30 * 86_400_000;
+const CODE_MS: u64 = 60 * 1000;
+const REQUEST_MS: u64 = 10 * 60 * 1000;
+const GRANT_DAYS: u64 = 90;
+
+pub const DDL: &str = "
+CREATE TABLE IF NOT EXISTS oauth_tokens(
+    hash VARCHAR PRIMARY KEY, id VARCHAR UNIQUE, kind VARCHAR NOT NULL, family_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
+    client_id VARCHAR NOT NULL, scopes VARCHAR NOT NULL, resource VARCHAR NOT NULL, expires_at BIGINT NOT NULL,
+    rotated_to VARCHAR, used_at BIGINT, revoked_at BIGINT);
+";
+
+fn base(state: &Shared) -> Result<String> {
+    state.auth.config.public_url.clone().ok_or_else(|| anyhow!(super::Denied::BadRequest("remote agents need --public-url (https) so clients know this server's address".into())))
+}
+
+fn resource(state: &Shared) -> Result<String> {
+    Ok(format!("{}/mcp", base(state)?))
+}
+
+// ------------------------------------------------------------------ metadata
+
+/// `/.well-known/oauth-authorization-server`
+pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> {
+    let b = base(&state)?;
+    Ok(Json(json!({
+        "issuer": b,
+        "authorization_endpoint": format!("{b}/oauth/authorize"),
+        "token_endpoint": format!("{b}/oauth/token"),
+        "revocation_endpoint": format!("{b}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["read", "propose"],
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
+    })))
+}
+
+/// `/.well-known/oauth-protected-resource` and `…/mcp`
+pub async fn resource_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> {
+    let b = base(&state)?;
+    Ok(Json(json!({ "resource": format!("{b}/mcp"), "authorization_servers": [b], "scopes_supported": ["read", "propose"], "bearer_methods_supported": ["header"], "resource_name": "Alephgrid" })))
+}
+
+/// The `WWW-Authenticate` challenge `/mcp` sends with a 401.
+pub fn challenge(state: &Shared) -> Option<String> {
+    let b = state.auth.config.public_url.clone()?;
+    Some(format!("Bearer resource_metadata=\"{b}/.well-known/oauth-protected-resource/mcp\", scope=\"read propose\", error=\"invalid_token\""))
+}
+
+// ------------------------------------------------------------ safe fetching
+
+/// Whether an address is one a fetch on a client's behalf must never reach.
+pub fn forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_documentation() || v.is_multicast()
+                || o[0] == 0 || o[0] == 100 && (64..128).contains(&o[1]) || o[0] == 192 && o[1] == 0 && o[2] == 0 || o[0] >= 240
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            v.is_loopback() || v.is_unspecified() || v.is_multicast()
+                || (s[0] & 0xfe00) == 0xfc00 // unique local
+                || (s[0] & 0xffc0) == 0xfe80 // link local
+                || s[0] == 0x2002 // 6to4
+                || s[0] == 0x2001 && s[1] == 0 // Teredo
+                || s[0] == 0x64 && s[1] == 0xff9b // NAT64
+                || v.to_ipv4_mapped().is_some_and(|m| forbidden_ip(IpAddr::V4(m)))
+        }
+    }
+}
+
+/// GET an https URL on port 443 for a client metadata document: no proxy, no redirects, a
+/// public address checked before connecting (and pinned for the connection), 5 s, 64 KiB.
+pub async fn safe_fetch(url: &str) -> Result<Value> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| anyhow!("a client id is an https URL"))?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') || authority.is_empty() {
+        bail!("the client id URL has no plain host");
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || authority.starts_with('[') => (h, p.parse::<u16>().map_err(|_| anyhow!("bad port"))?),
+        _ => (authority, 443),
+    };
+    if port != 443 {
+        bail!("a client id URL uses port 443");
+    }
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, 443)).await?.collect();
+    let addr = *addrs.first().ok_or_else(|| anyhow!("{host} does not resolve"))?;
+    if addrs.iter().any(|a| forbidden_ip(a.ip())) {
+        bail!("{host} resolves to an address this server never contacts");
+    }
+    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(5)).resolve(host, addr).build()?;
+    let mut res = client.get(url).header(header::ACCEPT, "application/json").send().await?;
+    if !res.status().is_success() {
+        bail!("the client metadata document answered {}", res.status());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+        body.extend_from_slice(&chunk);
+        if body.len() > 64 * 1024 {
+            bail!("the client metadata document is larger than 64 KiB");
+        }
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// A client from its metadata document: its name and allowed redirect URIs.
+pub struct Client {
+    pub id: String,
+    pub name: String,
+    pub redirect_uris: Vec<String>,
+}
+
+async fn client(client_id: &str) -> Result<Client> {
+    let doc = safe_fetch(client_id).await?;
+    if doc.get("client_id").and_then(Value::as_str) != Some(client_id) {
+        bail!("the client metadata document does not name itself");
+    }
+    let redirect_uris: Vec<String> = doc.get("redirect_uris").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    for r in &redirect_uris {
+        let ok = r.starts_with("https://") || r.starts_with("http://127.0.0.1:") || r.starts_with("http://localhost:") || r.starts_with("http://[::1]:");
+        if !ok {
+            bail!("redirect URIs are https or loopback");
+        }
+    }
+    let name = doc.get("client_name").and_then(Value::as_str).unwrap_or(client_id).chars().take(100).collect();
+    Ok(Client { id: client_id.into(), name, redirect_uris })
+}
+
+// ------------------------------------------------------- requests and codes
+
+#[derive(Clone)]
+struct Pending {
+    client_id: String,
+    client_name: String,
+    redirect_uri: String,
+    state: Option<String>,
+    challenge: String,
+    resource: String,
+    scopes: Vec<String>,
+    expires: u64,
+}
+
+#[derive(Clone)]
+struct Code {
+    pending: Pending,
+    user: String,
+    space: String,
+    workbooks: Option<Vec<String>>,
+    scopes: Vec<String>,
+    expires: u64,
+}
+
+fn requests() -> &'static Mutex<HashMap<String, Pending>> {
+    static R: OnceLock<Mutex<HashMap<String, Pending>>> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+fn codes() -> &'static Mutex<HashMap<String, Code>> {
+    static C: OnceLock<Mutex<HashMap<String, Code>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+fn b64url(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[derive(Deserialize)]
+pub struct AuthorizeQuery {
+    response_type: Option<String>,
+    client_id: Option<String>,
+    redirect_uri: Option<String>,
+    state: Option<String>,
+    code_challenge: Option<String>,
+    code_challenge_method: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+}
+
+fn error_page(msg: &str) -> Response {
+    (StatusCode::BAD_REQUEST, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], format!("This authorization request cannot continue: {msg}")).into_response()
+}
+
+/// `GET /oauth/authorize`: check the request; send the person to the consent page.
+pub async fn authorize(State(state): State<Shared>, Query(q): Query<AuthorizeQuery>) -> Response {
+    let (Some(client_id), Some(redirect_uri)) = (q.client_id.clone(), q.redirect_uri.clone()) else { return error_page("client_id and redirect_uri are required") };
+    // Until the redirect URI is known to belong to the client, errors are shown here, never redirected.
+    let c = match client(&client_id).await {
+        Ok(c) => c,
+        Err(e) => return error_page(&format!("{e:#}")),
+    };
+    if !c.redirect_uris.contains(&redirect_uri) {
+        return error_page("the redirect URI is not one the client lists");
+    }
+    let back = |err: &str| -> Response {
+        let mut u = format!("{redirect_uri}{}error={err}", if redirect_uri.contains('?') { "&" } else { "?" });
+        if let Some(s) = &q.state {
+            u.push_str(&format!("&state={}", enc(s)));
+        }
+        Redirect::to(&u).into_response()
+    };
+    let Ok(our_resource) = resource(&state) else { return error_page("this server has no --public-url") };
+    if q.response_type.as_deref() != Some("code") {
+        return back("unsupported_response_type");
+    }
+    if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.as_ref().is_none_or(|c| c.len() < 43) {
+        return back("invalid_request");
+    }
+    if q.resource.as_deref().is_some_and(|r| r != our_resource) {
+        return back("invalid_target");
+    }
+    let scopes: Vec<String> = q.scope.as_deref().unwrap_or("read").split_whitespace().map(str::to_string).collect();
+    if scopes.iter().any(|s| s != "read" && s != "propose") {
+        return back("invalid_scope");
+    }
+    let id = super::random_id();
+    let now = super::now_ms();
+    let mut r = requests().lock().unwrap();
+    r.retain(|_, p| p.expires > now);
+    r.insert(id.clone(), Pending { client_id, client_name: c.name, redirect_uri, state: q.state.clone(), challenge: q.code_challenge.clone().unwrap_or_default(), resource: our_resource, scopes, expires: now + REQUEST_MS });
+    Redirect::to(&format!("/oauth/consent?request={id}")).into_response()
+}
+
+/// `GET /api/oauth/requests/{id}`: what the consent page shows.
+pub async fn request_info(Extension(p): Extension<Principal>, axum::extract::Path(id): axum::extract::Path<String>) -> ApiResult<Json<Value>> {
+    if !matches!(p, Principal::User { .. } | Principal::Local) {
+        return Err(super::forbidden("consent with a token").into());
+    }
+    let r = requests().lock().unwrap().get(&id).cloned().filter(|r| r.expires > super::now_ms()).ok_or_else(|| super::not_found("this request has expired; start again from the app"))?;
+    let host = r.redirect_uri.split("://").nth(1).and_then(|x| x.split('/').next()).unwrap_or("").to_string();
+    let loopback = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
+    Ok(Json(json!({ "client": r.client_name, "client_id": r.client_id, "redirect_host": if loopback { "an app on your computer".to_string() } else { host }, "scopes": r.scopes, "verified": false })))
+}
+
+#[derive(Deserialize)]
+pub struct ConsentBody {
+    request: String,
+    approve: bool,
+    space: Option<String>,
+    #[serde(default)]
+    workbooks: Option<Vec<String>>,
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+/// `POST /api/oauth/consent`: the person's answer; returns where the browser goes next.
+pub async fn consent(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<ConsentBody>) -> ApiResult<Json<Value>> {
+    let user = match &p {
+        Principal::User { user, .. } => user.id.clone(),
+        Principal::Local => "local".into(),
+        _ => return Err(super::forbidden("consent with a token").into()),
+    };
+    let pending = requests().lock().unwrap().remove(&b.request).filter(|r| r.expires > super::now_ms()).ok_or_else(|| super::not_found("this request has expired; start again from the app"))?;
+    let sep = if pending.redirect_uri.contains('?') { "&" } else { "?" };
+    let iss = enc(&base(&state)?);
+    let st = pending.state.as_deref().map(|s| format!("&state={}", enc(s))).unwrap_or_default();
+    if !b.approve {
+        return Ok(Json(json!({ "redirect": format!("{}{sep}error=access_denied{st}&iss={iss}", pending.redirect_uri) })));
+    }
+    let space = b.space.clone().ok_or_else(|| super::bad_request("choose a space"))?;
+    let scopes: Vec<String> = b.scopes.clone().unwrap_or_else(|| pending.scopes.clone()).into_iter().filter(|s| pending.scopes.contains(s) || s == "read").collect();
+    let (s, pp, sp) = (state.clone(), p.clone(), space.clone());
+    let needs_propose = scopes.iter().any(|x| x == "propose");
+    crate::http::blocking(move || {
+        // Consent needs the space's agent-connect role (owner); propose needs at least an editor.
+        s.auth.require_space(&pp, &sp, super::Cap::ManageMembers)?;
+        let _ = needs_propose;
+        Ok(())
+    })
+    .await?;
+    let code = super::secret();
+    codes().lock().unwrap().insert(super::hash_plain(&code), Code { pending: pending.clone(), user, space, workbooks: b.workbooks.clone(), scopes, expires: super::now_ms() + CODE_MS });
+    state.auth.audit(&p, "oauth_consent_given", None, Some(&b.space.unwrap_or_default()), None, json!({ "client": pending.client_id }));
+    Ok(Json(json!({ "redirect": format!("{}{sep}code={code}{st}&iss={iss}", pending.redirect_uri) })))
+}
+
+// --------------------------------------------------------------------- tokens
+
+#[derive(Deserialize)]
+pub struct TokenForm {
+    grant_type: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    client_id: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+    resource: Option<String>,
+    scope: Option<String>,
+}
+
+fn token_error(err: &str, desc: &str) -> Response {
+    (StatusCode::BAD_REQUEST, [(header::CACHE_CONTROL, "no-store")], Json(json!({ "error": err, "error_description": desc }))).into_response()
+}
+
+fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, ttl: u64) -> Result<String> {
+    let (id, secret) = (super::random_id(), super::secret());
+    let prefix = if kind == "access" { ACCESS_PREFIX } else { REFRESH_PREFIX };
+    let h = state.auth.store.hash(&secret);
+    state.auth.store.txn(|c| {
+        c.execute(
+            "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![h, id, kind, family, connection, client, serde_json::to_string(scopes)?, resource, (super::now_ms() + ttl) as i64],
+        )?;
+        Ok(())
+    })?;
+    Ok(format!("{prefix}{id}_{secret}"))
+}
+
+fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str) -> Result<Value> {
+    let access = issue(state, "access", family, connection, client, scopes, resource, ACCESS_MS)?;
+    let refresh = issue(state, "refresh", family, connection, client, scopes, resource, REFRESH_IDLE_MS)?;
+    Ok(json!({ "access_token": access, "token_type": "Bearer", "expires_in": ACCESS_MS / 1000, "refresh_token": refresh, "scope": scopes.join(" ") }))
+}
+
+/// `POST /oauth/token` (form-encoded).
+pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Response {
+    let s = state.clone();
+    let out = crate::http::blocking(move || -> Result<std::result::Result<Value, (&'static str, String)>> {
+        match f.grant_type.as_str() {
+            "authorization_code" => {
+                let code = f.code.unwrap_or_default();
+                let Some(c) = codes().lock().unwrap().remove(&super::hash_plain(&code)) else { return Ok(Err(("invalid_grant", "the code is unknown, used or expired".into()))) };
+                if c.expires <= super::now_ms() || f.client_id.as_deref() != Some(&c.pending.client_id) || f.redirect_uri.as_deref() != Some(&c.pending.redirect_uri) {
+                    return Ok(Err(("invalid_grant", "the code does not match this client or redirect URI".into())));
+                }
+                if f.resource.as_deref().is_some_and(|r| r != c.pending.resource) {
+                    return Ok(Err(("invalid_target", "the resource is not this server's /mcp".into())));
+                }
+                let verifier = f.code_verifier.unwrap_or_default();
+                if verifier.len() < 43 || b64url(&Sha256::digest(verifier.as_bytes())) != c.pending.challenge {
+                    return Ok(Err(("invalid_grant", "the PKCE verifier does not match".into())));
+                }
+                // One connection per redemption, acting for the person who consented.
+                let id = super::random_id();
+                let by = if c.user == "local" { "local".to_string() } else { format!("user:{}", c.user) };
+                let scopes: Vec<&str> = c.scopes.iter().map(String::as_str).collect();
+                s.auth.store.create_agent_scoped(&id, "", &c.pending.client_name, &c.space, c.workbooks.as_deref(), &by, super::now_ms() + GRANT_DAYS * 86_400_000, &scopes)?;
+                s.auth.store.txn(|cn| {
+                    cn.execute("UPDATE agent_connections SET kind = 'oauth' WHERE id = ?", params![id])?;
+                    Ok(())
+                })?;
+                let family = super::random_id();
+                Ok(Ok(pair(&s, &family, &id, &c.pending.client_id, &c.scopes, &c.pending.resource)?))
+            }
+            "refresh_token" => {
+                let tok = f.refresh_token.unwrap_or_default();
+                let Some((id, secret)) = tok.strip_prefix(REFRESH_PREFIX).and_then(|r| r.split_once('_')) else { return Ok(Err(("invalid_grant", "not a refresh token".into()))) };
+                let row: Option<(String, String, String, String, String, String, i64, Option<String>, Option<i64>)> = s.auth.store.txn(|c| {
+                    Ok(c.query_row(
+                        "SELECT hash, family_id, connection_id, client_id, scopes, resource, expires_at, rotated_to, revoked_at FROM oauth_tokens WHERE id = ? AND kind = 'refresh'",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+                    )
+                    .optional()?)
+                })?;
+                let Some((hash, family, conn, client, scopes, res, expires, rotated, revoked)) = row else { return Ok(Err(("invalid_grant", "unknown refresh token".into()))) };
+                if !s.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || f.client_id.as_deref().is_some_and(|c| c != client) {
+                    return Ok(Err(("invalid_grant", "the refresh token is not valid".into())));
+                }
+                if rotated.is_some() {
+                    // Reuse of a rotated token: someone else has a copy. End the whole family.
+                    s.auth.store.txn(|c| {
+                        c.execute("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ?", params![super::now_ms() as i64, family])?;
+                        Ok(())
+                    })?;
+                    s.auth.bump();
+                    return Ok(Err(("invalid_grant", "this refresh token was already used; sign in again".into())));
+                }
+                let scopes: Vec<String> = serde_json::from_str(&scopes)?;
+                if let Some(asked) = &f.scope {
+                    if asked.split_whitespace().any(|x| !scopes.iter().any(|s| s == x)) {
+                        return Ok(Err(("invalid_scope", "a refresh never widens scope".into())));
+                    }
+                }
+                if f.resource.as_deref().is_some_and(|r| r != res) {
+                    return Ok(Err(("invalid_target", "a refresh never changes the resource".into())));
+                }
+                let out = pair(&s, &family, &conn, &client, &scopes, &res)?;
+                s.auth.store.txn(|c| {
+                    c.execute("UPDATE oauth_tokens SET rotated_to = 'rotated', used_at = ? WHERE id = ?", params![super::now_ms() as i64, id])?;
+                    Ok(())
+                })?;
+                Ok(Ok(out))
+            }
+            _ => Ok(Err(("unsupported_grant_type", "authorization_code or refresh_token".into()))),
+        }
+    })
+    .await;
+    match out {
+        Ok(Ok(v)) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Ok(Err((e, d))) => token_error(e, &d),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RevokeForm {
+    token: String,
+}
+
+/// `POST /oauth/revoke` (RFC 7009): always 200.
+pub async fn revoke(State(state): State<Shared>, Form(f): Form<RevokeForm>) -> StatusCode {
+    let id = f.token.strip_prefix(ACCESS_PREFIX).or_else(|| f.token.strip_prefix(REFRESH_PREFIX)).and_then(|r| r.split_once('_')).map(|(i, s)| (i.to_string(), s.to_string()));
+    if let Some((id, secret)) = id {
+        let _ = crate::http::blocking(move || {
+            let h: Option<(String, String)> = state.auth.store.txn(|c| Ok(c.query_row("SELECT hash, family_id FROM oauth_tokens WHERE id = ?", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?))?;
+            if let Some((hash, family)) = h {
+                if state.auth.store.verify(&secret, &hash) {
+                    state.auth.store.txn(|c| {
+                        c.execute("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ?", params![super::now_ms() as i64, family])?;
+                        Ok(())
+                    })?;
+                    state.auth.bump();
+                }
+            }
+            Ok(())
+        })
+        .await;
+    }
+    StatusCode::OK
+}
+
+/// The connection an `ago_` access token stands for, if it is valid for `resource`.
+pub fn access_connection(state: &Shared, token: &str) -> Result<String> {
+    let (id, secret) = token.strip_prefix(ACCESS_PREFIX).and_then(|r| r.split_once('_')).ok_or(super::Denied::Unauthenticated)?;
+    let row: Option<(String, String, String, i64, Option<i64>)> = state.auth.store.txn(|c| {
+        Ok(c.query_row("SELECT hash, connection_id, resource, expires_at, revoked_at FROM oauth_tokens WHERE id = ? AND kind = 'access'", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()?)
+    })?;
+    let Some((hash, conn, res, expires, revoked)) = row else { bail!(super::Denied::Unauthenticated) };
+    if !state.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || resource(state).ok().as_deref() != Some(res.as_str()) {
+        bail!(super::Denied::Unauthenticated);
+    }
+    Ok(conn)
+}
+
+/// Clear the error/headers helper used by `/mcp` when it answers 401.
+pub fn unauthorized(state: &Shared) -> Response {
+    let mut h = HeaderMap::new();
+    if let Some(c) = challenge(state).and_then(|c| c.parse().ok()) {
+        h.insert(header::WWW_AUTHENTICATE, c);
+    }
+    (StatusCode::UNAUTHORIZED, h, Json(json!({ "error": "sign in through this server's authorization server" }))).into_response()
+}
+
+/// Percent-encode a query value.
+fn enc(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}

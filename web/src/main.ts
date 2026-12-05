@@ -12,6 +12,7 @@ import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
 import { inboxButton, reviewDialog } from "./changesets";
+import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
 
@@ -83,6 +84,7 @@ async function route(): Promise<void> {
       if (location.pathname === "/login") return loginPage(app, config, navigate);
       if (location.pathname === "/invite") return await invitePage(app, config, navigate);
     }
+    if (location.pathname === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
     if (m) await showWorkbook(m[1]);
     else await showHome();
   } catch (e) {

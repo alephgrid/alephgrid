@@ -107,10 +107,18 @@ struct Agent {
 
 fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
     let token = crate::auth::bearer(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
-    let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
-    let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
-    let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-    if !state.auth.store.verify(secret, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
+    // OAuth access tokens (remote clients, E7) or static connection tokens.
+    let (conn, stored, secret) = if token.starts_with(crate::auth::oauth::ACCESS_PREFIX) {
+        let cid = crate::auth::oauth::access_connection(state, token)?;
+        let Some((conn, _)) = state.auth.store.agent(&cid)? else { bail!(crate::auth::Denied::Unauthenticated) };
+        (conn, String::new(), None)
+    } else {
+        let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
+        let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
+        let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
+        (conn, stored, Some(secret.to_string()))
+    };
+    if secret.as_deref().is_some_and(|s| !state.auth.store.verify(s, &stored)) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
         bail!(crate::auth::Denied::Unauthenticated);
     }
     // Its person's current access, every call (EA.4.4): read and propose at most.
@@ -1085,6 +1093,9 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
     let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h)).await {
         Ok(Ok(a)) => a,
         _ => {
+            if state.auth.config.public_url.is_some() {
+                return crate::auth::oauth::unauthorized(&state);
+            }
             let mut r = (StatusCode::UNAUTHORIZED, Json(json!({ "error": "an agent connection token is required (Authorization: Bearer agc_…); create one under Agent connections" }))).into_response();
             r.headers_mut().insert(header::WWW_AUTHENTICATE, axum::http::HeaderValue::from_static("Bearer realm=\"alephgrid-mcp\""));
             return r;
