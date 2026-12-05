@@ -440,3 +440,84 @@ pub mod descriptions {
         Ok(Json(json!({ "imported": n })))
     }
 }
+
+// ------------------------------------------------------------------ regions (E8)
+
+pub mod regions {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::{Extension, Json};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    use crate::auth::{Cap, Principal};
+    use crate::http::ApiResult;
+    use crate::state::Shared;
+
+    async fn allowed(state: &Shared, p: &Principal, id: &str, cap: Cap) -> ApiResult<()> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.to_string());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, cap).map(|_| ())).await
+    }
+
+    /// `GET /api/workbooks/{id}/regions`
+    pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+        allowed(&state, &p, &id, Cap::View).await?;
+        Ok(Json(super::on_workbook(&state, &id, crate::sched::Class::Interactive, |wb| Ok(json!(wb.regions(None)?))).await?))
+    }
+
+    #[derive(Deserialize)]
+    pub struct AddBody {
+        sheet: u32,
+        row: u32,
+        column: u32,
+        relation: alephgrid_core::RegionRelation,
+        #[serde(default)]
+        view: Value,
+    }
+
+    /// `POST /api/workbooks/{id}/regions` (editors)
+    pub async fn add(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<AddBody>) -> ApiResult<Json<Value>> {
+        allowed(&state, &p, &id, Cap::Edit).await?;
+        let actor = p.actor();
+        let r = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.acting_as(&actor, |wb| wb.add_region(b.sheet, b.row, b.column, b.relation, b.view))).await?;
+        if let Ok(h) = state.get(&id) {
+            let _ = h.events.send(crate::ws::Event::Resync { revision: None });
+        }
+        Ok(Json(json!(r)))
+    }
+
+    #[derive(Deserialize)]
+    pub struct UpdateBody {
+        #[serde(default)]
+        row: Option<u32>,
+        #[serde(default)]
+        column: Option<u32>,
+        #[serde(default)]
+        view: Option<Value>,
+        #[serde(default)]
+        overlay: Option<Value>,
+    }
+
+    /// `PATCH /api/workbooks/{id}/regions/{region}` (editors)
+    pub async fn update(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, region)): Path<(String, String)>, Json(b): Json<UpdateBody>) -> ApiResult<impl IntoResponse> {
+        allowed(&state, &p, &id, Cap::Edit).await?;
+        let actor = p.actor();
+        let ok = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.acting_as(&actor, |wb| wb.update_region(&region, b.row, b.column, b.view, b.overlay))).await?;
+        if !ok {
+            return Err(crate::auth::not_found("region not found").into());
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }
+
+    /// `DELETE /api/workbooks/{id}/regions/{region}` (editors)
+    pub async fn remove(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, region)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
+        allowed(&state, &p, &id, Cap::Edit).await?;
+        let actor = p.actor();
+        let ok = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.acting_as(&actor, |wb| wb.remove_region(&region))).await?;
+        if !ok {
+            return Err(crate::auth::not_found("region not found").into());
+        }
+        Ok(StatusCode::NO_CONTENT)
+    }
+}

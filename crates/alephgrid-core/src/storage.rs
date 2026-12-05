@@ -302,6 +302,9 @@ CREATE TABLE IF NOT EXISTS _rf_changesets(
     proposer VARCHAR NOT NULL, run VARCHAR, effect VARCHAR NOT NULL, taint VARCHAR NOT NULL DEFAULT '[]',
     state VARCHAR NOT NULL, reason VARCHAR, decided_by VARCHAR, decided_at BIGINT, applied_revision BIGINT,
     supersedes VARCHAR, operation_id VARCHAR, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_regions(
+    id VARCHAR PRIMARY KEY, sheet BIGINT NOT NULL, anchor_row BIGINT NOT NULL, anchor_col BIGINT NOT NULL,
+    relation VARCHAR NOT NULL, view VARCHAR NOT NULL DEFAULT 'null', overlay VARCHAR NOT NULL DEFAULT '{}', created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS _rf_descriptions(
     _rf_id VARCHAR PRIMARY KEY, _rf_ord BIGINT NOT NULL DEFAULT 0, table_name VARCHAR NOT NULL, column_name VARCHAR,
     description VARCHAR NOT NULL, source VARCHAR NOT NULL, author VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
