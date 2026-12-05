@@ -1604,6 +1604,14 @@ pub const MAX_PENDING_PROPOSALS: i64 = 50;
 impl Store {
     /// Record a proposal; with `operation_id`, asking again returns the first one (idempotent).
     #[allow(clippy::too_many_arguments)]
+    /// Update a proposal's status and payload (publish proposals move through stages).
+    pub fn update_proposal_payload(&self, id: &str, status: &str, by: &str, payload: &serde_json::Value) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE agent_proposals SET status = ?, payload = ?, decided_by = ?, decided_at = ? WHERE id = ?", params![status, payload.to_string(), by, now_ms() as i64, id])?;
+            Ok(())
+        })
+    }
+
     pub fn create_proposal(&self, id: &str, connection: &str, operation_id: Option<&str>, workbook: &str, kind: &str, name: &str, payload: &serde_json::Value, revision: u64) -> Result<AgentProposal> {
         self.txn(|c| {
             if let Some(op) = operation_id {

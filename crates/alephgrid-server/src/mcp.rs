@@ -648,6 +648,10 @@ fn tools() -> Vec<Value> {
             "description": "Propose a new workbook table from a query_lake handle; the table records its pinned source. Created only when a person approves.",
             "inputSchema": obj(json!({ "workbook": wb, "handle": { "type": "string" }, "name": { "type": "string" }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 } }), &["workbook", "handle", "name", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true, "title": "Propose a table from lake data" } }),
+        json!({ "name": "propose_publish", "title": "Propose publishing to the lake",
+            "description": "Propose publishing a workbook table to an Iceberg catalog. A person approves (the table is written to the staging namespace) and then promotes it to the target; nothing reaches the target without both steps.",
+            "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "connection": { "type": "string" }, "staging": { "type": "string", "description": "namespace.table" }, "target": { "type": "string", "description": "namespace.table" }, "title": { "type": "string", "maxLength": 200 } }), &["workbook", "table", "connection", "staging", "target", "title"]),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true, "title": "Propose publishing to the lake" } }),
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
@@ -958,6 +962,13 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             state.auth.receipt("read", Some(&conn.space_id), None, &format!("agent:{}", a.conn.id), json!({ "handle": h.id, "connection": conn.id, "on_behalf_of": a.conn.on_behalf_of, "source_ref": h.source_ref, "sql": h.sql, "rows": h.rows, "replay": "lake time travel while the snapshot exists" }));
             Ok(json!({ "handle": h.id, "rows": h.rows, "columns": h.columns, "source_ref": h.source_ref, "preview": rows }))
         }
+        "propose_publish" => {
+            let wb = arg(args, "workbook")?.to_string();
+            a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
+            crate::governance::publish::propose(state, &a.conn, &wb, arg(args, "table")?, arg(args, "connection")?, arg(args, "staging")?, arg(args, "target")?, arg(args, "title")?)
+                .await
+                .map_err(|e| tool_err(format!("{e:#}"), "check the connection and names"))
+        }
         "propose_table_from_lake" => {
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
@@ -1125,7 +1136,8 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
             session = Some(crate::state::new_id());
             rpc_ok(&id, json!({
                 "protocolVersion": version,
-                "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false } },
+                "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false },
+                    "experimental": { "dev.alephgrid/changesets": { "version": "0.1", "kinds": ["sql_change", "create_table", "append_rows", "descriptions", "import_lake", "publish"], "receipts": "ed25519", "passkey_decisions": true } } },
                 "serverInfo": { "name": "alephgrid", "title": "Alephgrid", "version": env!("CARGO_PKG_VERSION") },
                 "instructions": INSTRUCTIONS,
             }))

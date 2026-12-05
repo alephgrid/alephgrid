@@ -430,6 +430,33 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
     conn.execute_batch(&format!("SET allowed_directories = [{}]; SET enable_external_access = false; SET lock_configuration = true;", allowed.join(", ")))?;
 
     let mut reply = ReaderReply { ok: true, error: None, snapshot: None, files: None, rows: 0, columns: vec![], listing: None };
+    if job.action == "publish" || job.action == "promote" {
+        // Lake writes (E9): only Iceberg catalogs; `source` is the target `namespace.table`.
+        if !matches!(job.config, LakeConfig::IcebergRest { .. }) {
+            bail!("publishing needs an Iceberg catalog connection");
+        }
+        let target = job.source.clone().unwrap_or_default();
+        let (ns, table) = target.rsplit_once('.').ok_or_else(|| anyhow!("name the target as namespace.table"))?;
+        ident_ok(ns, "namespace", ".")?;
+        ident_ok(table, "table", "")?;
+        let qualified = format!("lake.{}.{}", alephgrid_core::sql::ident(ns), alephgrid_core::sql::ident(table));
+        let from = if job.action == "publish" {
+            let file = job.out.clone().ok_or_else(|| anyhow!("no file to publish"))?;
+            format!("SELECT * FROM read_parquet({})", sql_lit(&file.to_string_lossy()))
+        } else {
+            // Promote: the staged table at its pinned snapshot.
+            let staged = job.sql.clone().ok_or_else(|| anyhow!("no staged table"))?;
+            let (sns, st) = staged.rsplit_once('.').ok_or_else(|| anyhow!("staged table as namespace.table"))?;
+            ident_ok(sns, "namespace", ".")?;
+            ident_ok(st, "table", "")?;
+            let snap = job.snapshot.clone().filter(|s| s.chars().all(|c| c.is_ascii_digit())).ok_or_else(|| anyhow!("promote needs the staged snapshot"))?;
+            format!("SELECT * FROM lake.{}.{} AT (VERSION => {snap})", alephgrid_core::sql::ident(sns), alephgrid_core::sql::ident(st))
+        };
+        conn.execute_batch(&format!("CREATE TABLE {qualified} AS {from};")).context("writing the table to the catalog")?;
+        reply.snapshot = Some(conn.query_row(&format!("SELECT CAST(snapshot_id AS VARCHAR) FROM iceberg_snapshots({qualified}) ORDER BY timestamp_ms DESC LIMIT 1"), [], |r| r.get::<_, String>(0))?);
+        reply.rows = conn.query_row(&format!("SELECT count(*) FROM {qualified}"), [], |r| r.get::<_, i64>(0))? as u64;
+        return Ok(reply);
+    }
     if job.action == "list" {
         let listing = match &job.config {
             LakeConfig::IcebergRest { .. } => {

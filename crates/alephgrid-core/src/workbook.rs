@@ -1915,6 +1915,13 @@ fn update_view(db: &Db, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
 }
 
 impl Reader {
+    /// Write a table's rows to a Parquet file (publishing to a lake, backlog E9).
+    pub fn export_table_parquet(&self, table: &str, path: &std::path::Path) -> Result<()> {
+        self.db().export_table(table, path, crate::ExportFormat::Parquet)
+    }
+}
+
+impl Reader {
     pub(crate) fn connection(&self) -> &Connection {
         &self.conn
     }

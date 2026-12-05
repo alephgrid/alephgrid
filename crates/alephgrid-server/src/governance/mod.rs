@@ -3,6 +3,7 @@
 
 pub mod changesets;
 pub mod lake;
+pub mod publish;
 pub mod ledger;
 pub mod runs;
 pub mod scopes;
