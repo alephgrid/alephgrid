@@ -28,6 +28,12 @@ use super::{OrgRole, SpaceRole};
 /// Schema version of the control database.
 pub const SCHEMA: u32 = 2;
 
+/// The one realm a server has until a second one is usable (docs/AUTH_ARCHITECTURE.md §6).
+/// Every identity row (organizations, users, sessions, invitations, agent connections) carries
+/// `realm_id`, and every lookup here filters on this realm, so a row of another realm is
+/// never seen and never authenticates.
+pub const DEFAULT_REALM: &str = "default";
+
 /// Version of the pepper secrets are hashed under (`auth.pepper_version`).
 const PEPPER_VERSION: u32 = 1;
 
@@ -69,6 +75,13 @@ CREATE TABLE IF NOT EXISTS invites(
 CREATE TABLE IF NOT EXISTS space_quotas(space_id VARCHAR PRIMARY KEY, storage_bytes BIGINT, workbooks BIGINT, jobs BIGINT, open_workbooks BIGINT);
 ALTER TABLE space_quotas ADD COLUMN IF NOT EXISTS compute_memory_bytes BIGINT;
 CREATE TABLE IF NOT EXISTS space_profiles(space_id VARCHAR NOT NULL, profile VARCHAR NOT NULL, PRIMARY KEY(space_id, profile));
+CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
+INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
+ALTER TABLE orgs ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
+ALTER TABLE invites ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);
@@ -567,13 +580,13 @@ impl Store {
 
     pub fn create_org(c: &Connection, id: &str, name: &str) -> Result<Org> {
         let org = Org { id: id.to_string(), name: name.to_string(), created_at: now_ms() };
-        c.execute("INSERT INTO orgs VALUES (?, ?, ?)", params![org.id, org.name, org.created_at as i64])?;
+        c.execute("INSERT INTO orgs (id, name, created_at) VALUES (?, ?, ?)", params![org.id, org.name, org.created_at as i64])?;
         Ok(org)
     }
 
     pub fn orgs(&self) -> Result<Vec<Org>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT id, name, created_at FROM orgs ORDER BY created_at, id")?;
+            let mut s = c.prepare("SELECT id, name, created_at FROM orgs WHERE realm_id = 'default' ORDER BY created_at, id")?;
             let rows = s.query_map([], |r| Ok(Org { id: r.get(0)?, name: r.get(1)?, created_at: r.get::<_, i64>(2)? as u64 }))?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -585,7 +598,7 @@ impl Store {
 
     pub fn rename_org(&self, id: &str, name: &str) -> Result<()> {
         self.txn(|c| {
-            if c.execute("UPDATE orgs SET name = ? WHERE id = ?", params![name, id])? == 0 {
+            if c.execute("UPDATE orgs SET name = ? WHERE realm_id = 'default' AND id = ?", params![name, id])? == 0 {
                 bail!("organization not found");
             }
             Ok(())
@@ -595,7 +608,7 @@ impl Store {
     // ----------------------------------------------------------------- users
 
     pub fn user(&self, id: &str) -> Result<Option<User>> {
-        self.read(|c| Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE id = ?"), params![id], user_row).optional()?))
+        self.read(|c| Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm_id = 'default' AND id = ?"), params![id], user_row).optional()?))
     }
 
     pub fn user_by_email(&self, email: &str) -> Result<Option<User>> {
@@ -603,18 +616,18 @@ impl Store {
     }
 
     pub fn user_by_email_in(c: &Connection, email: &str) -> Result<Option<User>> {
-        Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE email = ?"), params![email.to_lowercase()], user_row).optional()?)
+        Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm_id = 'default' AND email = ?"), params![email.to_lowercase()], user_row).optional()?)
     }
 
     pub fn user_by_oidc(&self, issuer: &str, subject: &str) -> Result<Option<User>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE oidc_issuer = ? AND oidc_subject = ?"), params![issuer, subject], user_row)
+            Ok(c.query_row(&format!("SELECT {USER_COLS} FROM users WHERE realm_id = 'default' AND oidc_issuer = ? AND oidc_subject = ?"), params![issuer, subject], user_row)
                 .optional()?)
         })
     }
 
     pub fn user_count(&self) -> Result<u64> {
-        self.read(|c| Ok(c.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))? as u64))
+        self.read(|c| Ok(c.query_row("SELECT count(*) FROM users WHERE realm_id = 'default'", [], |r| r.get::<_, i64>(0))? as u64))
     }
 
     /// Create a user. Emails are unique (case-insensitively); so are identity-provider
@@ -635,7 +648,7 @@ impl Store {
             bail!("a user with the email {email} already exists");
         }
         if let Some((iss, sub)) = oidc {
-            let n: i64 = c.query_row("SELECT count(*) FROM users WHERE oidc_issuer = ? AND oidc_subject = ?", params![iss, sub], |r| r.get(0))?;
+            let n: i64 = c.query_row("SELECT count(*) FROM users WHERE realm_id = 'default' AND oidc_issuer = ? AND oidc_subject = ?", params![iss, sub], |r| r.get(0))?;
             if n > 0 {
                 bail!("this identity-provider account is already linked to a user");
             }
@@ -663,9 +676,9 @@ impl Store {
     /// Record a sign-in: time, and for an identity-provider sign-in the groups it carried.
     pub fn record_login(&self, user: &str, groups: Option<&[String]>) -> Result<()> {
         self.txn(|c| {
-            c.execute("UPDATE users SET last_login = ? WHERE id = ?", params![now_ms() as i64, user])?;
+            c.execute("UPDATE users SET last_login = ? WHERE realm_id = 'default' AND id = ?", params![now_ms() as i64, user])?;
             if let Some(g) = groups {
-                c.execute("UPDATE users SET groups = ? WHERE id = ?", params![serde_json::to_string(g)?, user])?;
+                c.execute("UPDATE users SET groups = ? WHERE realm_id = 'default' AND id = ?", params![serde_json::to_string(g)?, user])?;
             }
             Ok(())
         })
@@ -673,14 +686,14 @@ impl Store {
 
     pub fn set_password(&self, user: &str, hash: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("UPDATE users SET password_hash = ? WHERE id = ?", params![hash, user])?;
+            c.execute("UPDATE users SET password_hash = ? WHERE realm_id = 'default' AND id = ?", params![hash, user])?;
             Ok(())
         })
     }
 
     pub fn set_user_name(&self, user: &str, name: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("UPDATE users SET name = ? WHERE id = ?", params![name, user])?;
+            c.execute("UPDATE users SET name = ? WHERE realm_id = 'default' AND id = ?", params![name, user])?;
             Ok(())
         })
     }
@@ -688,11 +701,11 @@ impl Store {
     /// Disable or re-enable a user; disabling also ends their sessions.
     pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
         self.txn(|c| {
-            if c.execute("UPDATE users SET disabled = ? WHERE id = ?", params![disabled, user])? == 0 {
+            if c.execute("UPDATE users SET disabled = ? WHERE realm_id = 'default' AND id = ?", params![disabled, user])? == 0 {
                 bail!("user not found");
             }
             if disabled {
-                c.execute("DELETE FROM sessions WHERE user_id = ?", params![user])?;
+                c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND user_id = ?", params![user])?;
             }
             Ok(())
         })
@@ -738,7 +751,7 @@ impl Store {
 
     fn keep_an_admin(c: &Connection, org: &str, leaving: &str) -> Result<()> {
         let others: i64 = c.query_row(
-            "SELECT count(*) FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? AND m.role = 'admin' AND m.user_id <> ? AND NOT u.disabled",
+            "SELECT count(*) FROM org_members m JOIN users u ON u.id = m.user_id AND u.realm_id = 'default' WHERE m.org_id = ? AND m.role = 'admin' AND m.user_id <> ? AND NOT u.disabled",
             params![org, leaving],
             |r| r.get(0),
         )?;
@@ -765,7 +778,7 @@ impl Store {
     pub fn org_members(&self, org: &str) -> Result<Vec<OrgMember>> {
         self.read(|c| {
             let cols = USER_COLS.split(", ").map(|c| format!("u.{c}")).collect::<Vec<_>>().join(", ");
-            let mut s = c.prepare(&format!("SELECT {cols}, m.role FROM org_members m JOIN users u ON u.id = m.user_id WHERE m.org_id = ? ORDER BY u.email"))?;
+            let mut s = c.prepare(&format!("SELECT {cols}, m.role FROM org_members m JOIN users u ON u.id = m.user_id AND u.realm_id = 'default' WHERE m.org_id = ? ORDER BY u.email"))?;
             let rows = s.query_map(params![org], |r| {
                 let u = user_row(r)?;
                 let role: String = r.get(11)?;
@@ -778,7 +791,7 @@ impl Store {
     /// Organizations a user belongs to, with their role.
     pub fn orgs_of(&self, user: &str) -> Result<Vec<(Org, OrgRole)>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT o.id, o.name, o.created_at, m.role FROM org_members m JOIN orgs o ON o.id = m.org_id WHERE m.user_id = ? ORDER BY o.created_at")?;
+            let mut s = c.prepare("SELECT o.id, o.name, o.created_at, m.role FROM org_members m JOIN orgs o ON o.id = m.org_id AND o.realm_id = 'default' WHERE m.user_id = ? ORDER BY o.created_at")?;
             let rows = s.query_map(params![user], |r| {
                 let role: String = r.get(3)?;
                 Ok((Org { id: r.get(0)?, name: r.get(1)?, created_at: r.get::<_, i64>(2)? as u64 }, OrgRole::parse(&role).unwrap_or(OrgRole::Member)))
@@ -805,12 +818,12 @@ impl Store {
     }
 
     pub fn space_in(c: &Connection, id: &str) -> Result<Option<Space>> {
-        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python FROM spaces WHERE id = ?", params![id], space_row).optional()?)
+        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python FROM spaces WHERE id = ? AND org_id IN (SELECT id FROM orgs WHERE realm_id = 'default')", params![id], space_row).optional()?)
     }
 
     pub fn spaces(&self) -> Result<Vec<Space>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python FROM spaces ORDER BY lower(name), id")?;
+            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python FROM spaces WHERE org_id IN (SELECT id FROM orgs WHERE realm_id = 'default') ORDER BY lower(name), id")?;
             let rows = s.query_map([], space_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -857,7 +870,7 @@ impl Store {
             c.execute("DELETE FROM library_versions WHERE entry_id IN (SELECT id FROM library_entries WHERE space_id = ?)", params![id])?;
             c.execute("DELETE FROM library_entries WHERE space_id = ?", params![id])?;
             c.execute("UPDATE tokens SET revoked_at = ? WHERE space_id = ? AND revoked_at IS NULL", params![now_ms() as i64, id])?;
-            c.execute("UPDATE invites SET revoked_at = ? WHERE space_id = ? AND accepted_at IS NULL AND revoked_at IS NULL", params![now_ms() as i64, id])?;
+            c.execute("UPDATE invites SET revoked_at = ? WHERE realm_id = 'default' AND space_id = ? AND accepted_at IS NULL AND revoked_at IS NULL", params![now_ms() as i64, id])?;
             c.execute("DELETE FROM spaces WHERE id = ?", params![id])?;
             Ok(())
         })
@@ -939,16 +952,16 @@ impl Store {
 
     pub fn create_session(&self, hash: &str, user: &str, expires_at: u64, via: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)", params![hash, user, now_ms() as i64, expires_at as i64, via])?;
+            c.execute("INSERT INTO sessions (hash, user_id, created_at, expires_at, via) VALUES (?, ?, ?, ?, ?)", params![hash, user, now_ms() as i64, expires_at as i64, via])?;
             // Expired sessions are removed as new ones are made.
-            c.execute("DELETE FROM sessions WHERE expires_at < ?", params![now_ms() as i64])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND expires_at < ?", params![now_ms() as i64])?;
             Ok(())
         })
     }
 
     pub fn session(&self, hash: &str) -> Result<Option<Session>> {
         self.read(|c| {
-            Ok(c.query_row("SELECT user_id, created_at, expires_at FROM sessions WHERE hash = ?", params![hash], |r| {
+            Ok(c.query_row("SELECT user_id, created_at, expires_at FROM sessions WHERE realm_id = 'default' AND hash = ?", params![hash], |r| {
                 Ok(Session { user_id: r.get(0)?, created_at: r.get::<_, i64>(1)? as u64, expires_at: r.get::<_, i64>(2)? as u64 })
             })
             .optional()?)
@@ -957,7 +970,7 @@ impl Store {
 
     pub fn delete_session(&self, hash: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("DELETE FROM sessions WHERE hash = ?", params![hash])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND hash = ?", params![hash])?;
             Ok(())
         })
     }
@@ -965,7 +978,7 @@ impl Store {
     /// End every session of `user` but the one hashed `keep`.
     pub fn delete_sessions_except(&self, user: &str, keep: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("DELETE FROM sessions WHERE user_id = ? AND hash <> ?", params![user, keep])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND user_id = ? AND hash <> ?", params![user, keep])?;
             Ok(())
         })
     }
@@ -1043,7 +1056,7 @@ impl Store {
 
     pub fn invite(&self, id: &str) -> Result<Option<(Invite, String)>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {INVITE_COLS}, hash FROM invites WHERE id = ?"), params![id], |r| Ok((invite_row(r)?, r.get::<_, String>(11)?)))
+            Ok(c.query_row(&format!("SELECT {INVITE_COLS}, hash FROM invites WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((invite_row(r)?, r.get::<_, String>(11)?)))
                 .optional()?)
         })
     }
@@ -1052,7 +1065,7 @@ impl Store {
     pub fn open_invites_for(&self, email: &str) -> Result<Vec<Invite>> {
         self.read(|c| {
             let mut s = c.prepare(&format!(
-                "SELECT {INVITE_COLS} FROM invites WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at"
+                "SELECT {INVITE_COLS} FROM invites WHERE realm_id = 'default' AND email = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at"
             ))?;
             let rows = s.query_map(params![email.to_lowercase(), now_ms() as i64], invite_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
@@ -1061,7 +1074,7 @@ impl Store {
 
     pub fn invites_of_org(&self, org: &str) -> Result<Vec<Invite>> {
         self.read(|c| {
-            let mut s = c.prepare(&format!("SELECT {INVITE_COLS} FROM invites WHERE org_id = ? ORDER BY created_at DESC"))?;
+            let mut s = c.prepare(&format!("SELECT {INVITE_COLS} FROM invites WHERE realm_id = 'default' AND org_id = ? ORDER BY created_at DESC"))?;
             let rows = s.query_map(params![org], invite_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -1070,7 +1083,7 @@ impl Store {
     /// Apply an invitation to `user` (memberships) and mark it used, in `c`'s transaction.
     pub fn accept_invite(c: &Connection, inv: &Invite, user: &str) -> Result<()> {
         let n = c.execute(
-            "UPDATE invites SET accepted_by = ?, accepted_at = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
+            "UPDATE invites SET accepted_by = ?, accepted_at = ? WHERE realm_id = 'default' AND id = ? AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > ?",
             params![user, now_ms() as i64, inv.id, now_ms() as i64],
         )?;
         if n == 0 {
@@ -1091,7 +1104,7 @@ impl Store {
 
     pub fn revoke_invite(&self, id: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("UPDATE invites SET revoked_at = ? WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL", params![now_ms() as i64, id])?;
+            c.execute("UPDATE invites SET revoked_at = ? WHERE realm_id = 'default' AND id = ? AND accepted_at IS NULL AND revoked_at IS NULL", params![now_ms() as i64, id])?;
             Ok(())
         })
     }
@@ -1228,20 +1241,20 @@ impl Store {
                 "INSERT INTO agent_connections (id, hash, name, space_id, workbooks, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 params![id, hash, name, space, w, by, super::now_ms() as i64, expires_at as i64],
             )?;
-            Ok(c.query_row(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE id = ?"), params![id], agent_row)?)
+            Ok(c.query_row(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], agent_row)?)
         })
     }
 
     pub fn agent(&self, id: &str) -> Result<Option<(AgentConnection, String)>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(9)?)))
+            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(9)?)))
                 .optional()?)
         })
     }
 
     pub fn agents(&self) -> Result<Vec<AgentConnection>> {
         self.read(|c| {
-            let mut s = c.prepare(&format!("SELECT {AGENT_COLS} FROM agent_connections ORDER BY created_at DESC"))?;
+            let mut s = c.prepare(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE realm_id = 'default' ORDER BY created_at DESC"))?;
             let rows = s.query_map([], agent_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -1249,7 +1262,7 @@ impl Store {
 
     pub fn revoke_agent(&self, id: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("UPDATE agent_connections SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", params![super::now_ms() as i64, id])?;
+            c.execute("UPDATE agent_connections SET revoked_at = ? WHERE realm_id = 'default' AND id = ? AND revoked_at IS NULL", params![super::now_ms() as i64, id])?;
             Ok(())
         })
     }
@@ -1258,7 +1271,7 @@ impl Store {
     pub fn log_agent(&self, id: &str, tool: &str, workbook: Option<&str>, ok: bool, detail: &serde_json::Value) -> Result<()> {
         self.txn(|c| {
             let now = super::now_ms() as i64;
-            c.execute("UPDATE agent_connections SET last_used = ? WHERE id = ?", params![now, id])?;
+            c.execute("UPDATE agent_connections SET last_used = ? WHERE realm_id = 'default' AND id = ?", params![now, id])?;
             c.execute("INSERT INTO agent_activity VALUES (?, ?, ?, ?, ?, ?)", params![id, now, tool, workbook, ok, detail.to_string()])?;
             c.execute(
                 "DELETE FROM agent_activity WHERE connection_id = ? AND at_ms < (SELECT min(at_ms) FROM (SELECT at_ms FROM agent_activity WHERE connection_id = ? ORDER BY at_ms DESC LIMIT ?))",

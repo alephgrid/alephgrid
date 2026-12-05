@@ -17,6 +17,7 @@
 //!   from another space reveals nothing.
 
 pub mod oidc;
+pub mod realm;
 pub mod routes;
 pub mod store;
 
