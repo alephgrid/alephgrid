@@ -2,6 +2,7 @@
 // organization people dialogs. The server enforces every role (docs/TEAMS.md); these screens
 // only offer what the signed-in principal may do.
 
+import { registerPasskey } from "./passkeys";
 import { api, HttpError, type InviteInfo, type Me, type SpaceListing } from "./api";
 import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, SpaceRole, Token } from "./types";
 import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, toastError } from "./ui";
@@ -170,6 +171,10 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Usage of ${o.org.name}…` : "Usage and limits…", action: () => usageDialog(o.org.id) })),
       ...(me.user?.sign_in.includes("password") ? [{ label: "Change password…", action: changePassword }] : []),
       ...(me.kind === "user" ? [{ label: "Devices…", action: devicesDialog }] : []),
+      ...(me.kind === "user" ? [{ label: "Add a passkey…", action: async () => {
+        try { await registerPasskey("Passkey"); toast("Passkey added: your decisions on agent changes are now signed with it", "success"); }
+        catch (e) { toast((e as Error).message, "error"); }
+      } }] : []),
       ...(admin.length || me.user?.sign_in.includes("password") ? ["sep" as const] : []),
       { label: "Sign out", action: async () => {
         await api.logout().catch(() => {});

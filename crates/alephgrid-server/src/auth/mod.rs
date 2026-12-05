@@ -20,6 +20,7 @@ pub mod csrf;
 pub mod local;
 pub mod oauth;
 pub mod oidc;
+pub mod passkeys;
 pub mod realm;
 pub mod routes;
 pub mod store;

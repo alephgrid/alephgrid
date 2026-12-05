@@ -7,6 +7,7 @@
 import { api, http, seg } from "./api";
 import { withStepUp } from "./agents";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
+import { needsPasskey, signDecision, type PasskeyAssertion } from "./passkeys";
 
 type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
@@ -31,8 +32,17 @@ export const changesetApi = {
   inbox: () => http<InboxItem[]>("GET", "/api/changesets"),
   list: (wb: string, state?: string) => http<ChangesetView[]>("GET", `/api/workbooks/${seg(wb)}/changesets${state ? `?state=${encodeURIComponent(state)}` : ""}`),
   get: (wb: string, id: string) => http<ChangesetView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}`),
-  decide: (wb: string, id: string, approve: boolean, comment?: string) =>
-    http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/decide`, { approve, comment }),
+  decide: (wb: string, id: string, approve: boolean, comment?: string, assertion?: PasskeyAssertion) =>
+    http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/decide`, { approve, comment, assertion }),
+  /** Decide; when you have a passkey, the server asks for it and the decision is signed with it. */
+  decideSigned: async (wb: string, id: string, approve: boolean, comment?: string): Promise<ChangesetView> => {
+    try {
+      return await changesetApi.decide(wb, id, approve, comment);
+    } catch (e) {
+      if (!needsPasskey(e)) throw e;
+      return await changesetApi.decide(wb, id, approve, comment, await signDecision(wb, id, approve));
+    }
+  },
   revert: (wb: string, id: string) => http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`),
 };
 
@@ -86,7 +96,7 @@ export function reviewDialog(workbook: string, id: string, onDone?: () => void):
     const reject = async () => {
       const v = await formDialog("Reject this change", [{ name: "comment", label: "What should the agent change?", type: "textarea" }], "Reject");
       if (!v) return;
-      await act(() => changesetApi.decide(workbook, id, false, v.comment), "Rejected; the agent sees your comment")();
+      await act(() => changesetApi.decideSigned(workbook, id, false, v.comment), "Rejected; the agent sees your comment")();
     };
     const pending = cs.state === "pending";
     const parts: (Node | null)[] = [
@@ -110,7 +120,7 @@ export function reviewDialog(workbook: string, id: string, onDone?: () => void):
         sampleTable(t.sample_deleted, "deleted"))),
       el("p", { class: "muted mono cs-digest" }, `effect ${cs.digest.slice(0, 16)}… · from revision ${cs.base_revision}${cs.receipt ? ` · receipt #${cs.receipt.seq}` : ""}`),
       el("div", { class: "dialog-actions" },
-        pending ? el("button", { class: "btn btn-primary", type: "button", onclick: act(() => changesetApi.decide(workbook, id, true), "Applied") }, "Approve and apply") : null,
+        pending ? el("button", { class: "btn btn-primary", type: "button", onclick: act(() => changesetApi.decideSigned(workbook, id, true), "Applied") }, "Approve and apply") : null,
         pending || cs.state === "stale" ? el("button", { class: "btn", type: "button", onclick: reject }, "Reject…") : null,
         cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: act(() => changesetApi.revert(workbook, id), "Reverted") }, "Revert") : null,
         el("button", { class: "btn", type: "button", onclick: () => { modal.close(); onDone?.(); } }, "Close")),

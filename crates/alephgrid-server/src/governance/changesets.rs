@@ -172,15 +172,52 @@ pub async fn withdraw(state: &Shared, conn: &AgentConnection, workbook: &str, id
     Ok(v)
 }
 
+/// The effect digest of a changeset (what a passkey decision signs).
+pub async fn digest_of(state: &Shared, workbook: &str, id: &str) -> Result<String> {
+    let id2 = id.to_string();
+    on_workbook(state, workbook, Class::Interactive, move |wb| Ok(wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?.effect.digest)).await
+}
+
+/// A person approves or rejects a pending changeset. A person with a passkey must sign the
+/// decision with it (`assertion`); the receipt keeps the signature.
+#[allow(clippy::too_many_arguments)]
+pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::HeaderMap, workbook: &str, id: &str, approve: bool, comment: Option<String>, assertion: Option<crate::auth::passkeys::Assertion>) -> Result<Value> {
+    let signed = {
+        let (s, pp) = (state.clone(), p.clone());
+        let has = tokio::task::spawn_blocking(move || crate::auth::passkeys::has_passkey(&s, &pp)).await??;
+        match (has, assertion) {
+            (false, _) => None,
+            (true, None) => bail!(crate::auth::Denied::StepUp("decide on changesets: confirm with your passkey".into())),
+            (true, Some(a)) => {
+                let digest = digest_of(state, workbook, id).await?;
+                let (s, pp, h, w, c) = (state.clone(), p.clone(), headers.clone(), workbook.to_string(), id.to_string());
+                Some(tokio::task::spawn_blocking(move || crate::auth::passkeys::verify_decision(&s, &pp, &h, &w, &c, &digest, approve, &a)).await??)
+            }
+        }
+    };
+    let mut v = decide_inner(state, p, workbook, id, approve, comment, signed.is_some()).await?;
+    if let Some(sig) = signed {
+        state.auth.receipt("decision", None, Some(workbook), &p.actor(), json!({ "changeset": id, "approve": approve, "passkey_assertion": sig, "digest": v["digest"] }));
+        v["passkey_signed"] = json!(true);
+    }
+    Ok(v)
+}
+
 /// A person approves or rejects a pending changeset.
 pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>) -> Result<Value> {
+    decide_inner(state, p, workbook, id, approve, comment, false).await
+}
+
+async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, passkey: bool) -> Result<Value> {
     if !p.is_person() {
         bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
     }
     let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
     let space = tokio::task::spawn_blocking(move || -> Result<crate::auth::Space> {
         let (space, _) = s.require_workbook(&pp, &w, Cap::Decide)?;
-        s.auth.require_recent_auth(&pp, "decide on changesets")?;
+        if !passkey {
+            s.auth.require_recent_auth(&pp, "decide on changesets")?;
+        }
         Ok(space)
     })
     .await??;
@@ -320,14 +357,17 @@ pub mod routes {
         approve: bool,
         #[serde(default)]
         comment: Option<String>,
+        /// A passkey assertion over the decision challenge (people with passkeys).
+        #[serde(default)]
+        assertion: Option<crate::auth::passkeys::Assertion>,
     }
 
     /// `POST /api/workbooks/{id}/changesets/{changeset}/decide {approve, comment}`
-    pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>, Json(b): Json<DecideBody>) -> ApiResult<Json<Value>> {
+    pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Principal>, headers: axum::http::HeaderMap, Path((id, cs)): Path<(String, String)>, Json(b): Json<DecideBody>) -> ApiResult<Json<Value>> {
         if b.comment.as_ref().is_some_and(|c| c.chars().count() > 4000) {
             return Err(crate::auth::bad_request("keep the comment under 4,000 characters").into());
         }
-        Ok(Json(super::decide(&state, &p, &id, &cs, b.approve, b.comment).await?))
+        Ok(Json(super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion).await?))
     }
 
     /// `POST /api/workbooks/{id}/changesets/{changeset}/revert`

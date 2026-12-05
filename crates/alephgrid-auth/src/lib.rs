@@ -8,6 +8,7 @@
 
 pub mod hash;
 pub mod keys;
+pub mod webauthn;
 
 pub use hash::{ct_eq, Pepper};
 pub use keys::{derive, KeyProvider, KeySource};
