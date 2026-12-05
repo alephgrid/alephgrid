@@ -39,7 +39,7 @@ use crate::state::Shared;
 
 pub const ACCESS_PREFIX: &str = "ago_";
 pub const REFRESH_PREFIX: &str = "agr_";
-const ACCESS_MS: u64 = 3600 * 1000;
+pub const ACCESS_MS: u64 = 3600 * 1000;
 const REFRESH_IDLE_MS: u64 = 30 * 86_400_000;
 const CODE_MS: u64 = 60 * 1000;
 const REQUEST_MS: u64 = 10 * 60 * 1000;
@@ -71,9 +71,11 @@ pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> 
         "token_endpoint": format!("{b}/oauth/token"),
         "revocation_endpoint": format!("{b}/oauth/revoke"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
         "code_challenge_methods_supported": ["S256"],
-        "token_endpoint_auth_methods_supported": ["none"],
+        // `private_key_jwt` for headless key clients only (EA.15).
+        "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+        "token_endpoint_auth_signing_alg_values_supported": ["EdDSA", "ES256"],
         "scopes_supported": ["read", "propose"],
         "client_id_metadata_document_supported": true,
         "authorization_response_iss_parameter_supported": true,
@@ -333,6 +335,8 @@ pub struct TokenForm {
     refresh_token: Option<String>,
     resource: Option<String>,
     scope: Option<String>,
+    client_assertion_type: Option<String>,
+    client_assertion: Option<String>,
 }
 
 fn token_error(err: &str, desc: &str) -> Response {
@@ -351,6 +355,11 @@ fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &st
         Ok(())
     })?;
     Ok(format!("{prefix}{id}_{secret}"))
+}
+
+/// A 1-hour access token for a connection (key clients get no refresh token).
+pub fn issue_access(state: &Shared, connection: &str, client: &str, scopes: &[String], resource: &str) -> Result<String> {
+    issue(state, "access", &super::random_id(), connection, client, scopes, resource, ACCESS_MS)
 }
 
 fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str) -> Result<Value> {
@@ -429,7 +438,12 @@ pub async fn token(State(state): State<Shared>, Form(f): Form<TokenForm>) -> Res
                 })?;
                 Ok(Ok(out))
             }
-            _ => Ok(Err(("unsupported_grant_type", "authorization_code or refresh_token".into()))),
+            "client_credentials" => {
+                let issuer = base(&s)?;
+                let mcp = resource(&s)?;
+                super::keyclient::client_credentials(&s, f.client_assertion_type.as_deref(), f.client_assertion.as_deref(), f.resource.as_deref(), f.scope.as_deref(), &issuer, &mcp)
+            }
+            _ => Ok(Err(("unsupported_grant_type", "authorization_code, refresh_token or client_credentials".into()))),
         }
     })
     .await;

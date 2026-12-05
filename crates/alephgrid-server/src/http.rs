@@ -258,6 +258,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/audit", get(crate::auth::routes::instance_audit))
         .route("/api/admin/diagnostics", get(crate::diagnostics::endpoint))
         .route("/api/agents", get(crate::mcp::list).post(crate::mcp::create))
+        .route("/api/agents/key-clients", post(crate::auth::keyclient::create))
         .route("/api/agents/{id}", axum::routing::delete(crate::mcp::revoke))
         .route("/api/agents/{id}/activity", get(crate::mcp::activity))
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))

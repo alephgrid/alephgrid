@@ -161,6 +161,9 @@ export const api = {
   agents: () => http<AgentConnection[]>("GET", "/api/agents"),
   createAgent: (name: string, space: string, workbooks: string[] | null, days: number) =>
     http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}) }),
+  /** A headless agent: bind a client's public key (JWK) to a grant; it signs assertions for 1-hour tokens. */
+  createKeyClient: (b: { name: string; space: string; workbooks?: string[]; scopes: string[]; days: number; jwk: unknown }) =>
+    http<{ client_id: string; alg: string; connection: AgentConnection; token_endpoint: string }>("POST", "/api/agents/key-clients", b),
   revokeAgent: (id: string) => http<void>("DELETE", `/api/agents/${seg(id)}`),
   agentActivity: (id: string) => http<AgentActivity[]>("GET", `/api/agents/${seg(id)}/activity`),
   agentProposals: (id: string) => http<AgentProposal[]>("GET", `/api/agents/${seg(id)}/proposals`),

@@ -1339,6 +1339,8 @@ pub async fn revoke(State(state): State<Shared>, Extension(p): Extension<Princip
     blocking(move || {
         let c = managed(&state, &p, &id)?;
         state.auth.store.revoke_agent(&id)?;
+        // Its OAuth tokens and, for a headless agent, its key go with it.
+        crate::auth::keyclient::revoke_for(&state, &id)?;
         state.auth.bump();
         let org = state.auth.store.space(&c.space_id)?.map(|s| s.org_id);
         state.auth.audit(&p, "agent_connection_revoked", org.as_deref(), Some(&c.space_id), None, json!({ "connection": id }));

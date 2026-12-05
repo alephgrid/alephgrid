@@ -387,6 +387,30 @@ the UI. An instance admin who lost theirs:
 - **Bootstrap admin password** (`ALEPHGRID_BOOTSTRAP_PASSWORD`): used only while there are no
   users; remove it from the environment after the first start.
 
+### Keys
+
+The master key (`.control/keys/master.key`) is the root of every derived key: the pepper that
+stored secrets are hashed under, `mac` (sign-in flows) and `enc` (sealed lake credentials). The
+receipt key (`receipts.key`) and the workload identity key (`wid.key`) are separate files.
+
+- **On a running server**, an instance admin rotates one purpose with
+  `POST /api/admin/keys/rotate {"purpose": "mac" | "enc" | "wid"}` (needs a recent sign-in).
+  `mac` ends sign-ins in progress only; `enc` seals every stored lake credential again; `wid`
+  makes a new workload identity key and keeps the old one published until the next rotation.
+- **With the server stopped**, `alephgrid keys rotate-master` writes a new master key. Every
+  sign-in session, service token, agent connection, OAuth grant and invitation ends (they were
+  hashed under the old key); lake credentials are sealed again and kept. A rotation that stops
+  half way is finished or undone at the next start.
+- **After a suspected leak**, stop the server and run `alephgrid keys compromise`: the same as
+  `rotate-master`, plus a new workload identity key. Update AWS trust policies that pin the old
+  key id. The receipt key is kept, so old receipts still verify. Then: check the audit log
+  (`GET /api/admin/audit`) and the receipt ledger (`alephgrid receipts verify`), ask people to
+  sign in again, and re-create agent connections and service tokens.
+- **Backups with keys**: `--backup-to DIR --include-keys` stores the master and receipt keys in
+  `keys.sealed`, encrypted under a passphrase (`ALEPHGRID_BACKUP_PASSPHRASE` or
+  `--keys-passphrase-file`, at least 12 characters, Argon2id). `--restore-from DIR` with the
+  same passphrase restores them. Keep the passphrase apart from the backup.
+
 ### Incident: data looks wrong
 
 1. Open the workbook's **History**. Every change shows who made it and when. Table changes can be

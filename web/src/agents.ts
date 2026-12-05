@@ -168,14 +168,43 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
       await render();
     } catch (err) { error.textContent = (err as Error).message; }
   });
+  const headless = el("button", { class: "btn", type: "button", onclick: () => headlessDialog(space, () => void render(), (n) => fresh.replaceChildren(n)) }, "Headless agent…");
   const close = el("button", { class: "btn", type: "button" }, "Close");
   const dialog = el("div", { class: "dialog wide agents-dialog" },
     el("h2", {}, `Agent connections · ${space.name}`),
     el("p", { class: "dialog-lede" }, "Let an AI agent (an MCP client such as Claude) read workbooks here: discover tables, run read-only queries and analyses, with every result pinned to a receipt. Connections cannot change anything themselves: an agent may propose a saved query, which is saved only when you approve it. What the agent reads goes to its model provider, under that provider's terms."),
     fresh, list, el("h3", {}, "New connection"), form, error,
-    el("div", { class: "dialog-actions" }, close));
+    el("div", { class: "dialog-actions" }, headless, close));
   const modal = openModal(dialog, () => modal.close());
   close.addEventListener("click", () => modal.close());
   void render();
   name.focus();
+}
+
+/**
+ * A headless agent (CI job, worker): the person pastes the client's public key; the client
+ * signs a short assertion for each 1-hour access token. No secret is shown or stored.
+ */
+async function headlessDialog(space: SpaceListing, done: () => void, show: (n: HTMLElement) => void): Promise<void> {
+  await formDialog("Headless agent", [
+    { name: "name", label: "Name", hint: "e.g. Nightly reconciliation job" },
+    { name: "jwk", label: "Public key (JWK)", hint: "Ed25519 ({\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":…}) or P-256. Never paste the private key." },
+    { name: "days", label: "Days valid", type: "number", value: "90" },
+    { name: "propose", label: "May propose changes (yes/no)", value: "no" },
+  ], "Create", async (v) => {
+    let jwk: unknown;
+    try { jwk = JSON.parse(v.jwk); } catch { return "The public key must be a JSON object (a JWK)."; }
+    try {
+      const out = await withStepUp(() => api.createKeyClient({
+        name: v.name.trim(), space: space.id, days: Number(v.days) || 90, jwk,
+        scopes: /^y/i.test(v.propose.trim()) ? ["read", "propose"] : ["read"],
+      }));
+      const origin = location.origin;
+      show(el("div", { class: "token-secret agent-setup", role: "status" },
+        el("p", {}, el("strong", {}, `Client id: ${out.client_id}`), ` (signs with ${out.alg})`),
+        el("p", { class: "dialog-lede" }, `The agent posts grant_type=client_credentials to ${origin}/oauth/token with client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer, a client_assertion JWT (iss = sub = the client id, aud = ${origin}, exp within 5 minutes, a fresh jti) and resource=${origin}/mcp. See docs/MCP.md.`)));
+      done();
+      return null;
+    } catch (err) { return (err as Error).message; }
+  });
 }

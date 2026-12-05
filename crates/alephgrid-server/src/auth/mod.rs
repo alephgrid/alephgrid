@@ -18,6 +18,7 @@
 
 pub mod cache;
 pub mod csrf;
+pub mod keyclient;
 pub mod keys;
 pub mod local;
 pub mod oauth;

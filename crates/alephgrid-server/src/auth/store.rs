@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS oauth_tokens(
     hash VARCHAR PRIMARY KEY, id VARCHAR UNIQUE, kind VARCHAR NOT NULL, family_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
     client_id VARCHAR NOT NULL, scopes VARCHAR NOT NULL, resource VARCHAR NOT NULL, expires_at BIGINT NOT NULL,
     rotated_to VARCHAR, used_at BIGINT, revoked_at BIGINT);
+CREATE TABLE IF NOT EXISTS oauth_clients(
+    id VARCHAR PRIMARY KEY, realm_id VARCHAR NOT NULL DEFAULT 'default', kind VARCHAR NOT NULL, jwk VARCHAR, alg VARCHAR,
+    connection_id VARCHAR, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT);
 CREATE TABLE IF NOT EXISTS webauthn_credentials(
     id VARCHAR PRIMARY KEY, realm_id VARCHAR NOT NULL DEFAULT 'default', user_id VARCHAR NOT NULL, public_key VARCHAR NOT NULL, alg INTEGER NOT NULL,
     sign_count BIGINT NOT NULL DEFAULT 0, label VARCHAR NOT NULL, registered_receipt BIGINT, created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT);

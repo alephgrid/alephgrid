@@ -181,6 +181,41 @@ this server's workload identity, `/.well-known/jwks.json`).
   its own OAuth 2.1 authorization server (client ID metadata documents, PKCE, consent page,
   refresh rotation). Metadata: `/.well-known/oauth-authorization-server` and
   `/.well-known/oauth-protected-resource/mcp`.
+- Static `agc_` tokens work at `/mcp` only from this machine (a loopback peer with no
+  forwarding header). `--allow-static-agent-tokens-remote` accepts them from anywhere; prefer
+  OAuth or a headless agent instead.
+
+### Headless agents (CI jobs, workers)
+
+A headless agent holds a private key; the server keeps only the public key. Under Agent
+connections → Headless agent…, paste the public key as a JWK (Ed25519 or P-256), choose the
+scopes and how long the grant lasts, and note the client id (`kc_…`). For each token the agent
+signs a short assertion and asks for a 1-hour access token. There is no refresh token.
+
+```python
+# pip install pyjwt cryptography requests
+import time, uuid, jwt, requests
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+BASE = "https://grid.example.com"
+CLIENT = "kc_..."                      # shown when the grant was made
+key = load_pem_private_key(open("agent.pem", "rb").read(), None)   # Ed25519
+now = int(time.time())
+assertion = jwt.encode(
+    {"iss": CLIENT, "sub": CLIENT, "aud": BASE, "iat": now, "exp": now + 120, "jti": str(uuid.uuid4())},
+    key, algorithm="EdDSA")
+r = requests.post(f"{BASE}/oauth/token", data={
+    "grant_type": "client_credentials",
+    "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+    "client_assertion": assertion,
+    "resource": f"{BASE}/mcp",
+})
+token = r.json()["access_token"]       # ago_…, valid 1 hour: Authorization: Bearer <token>
+```
+
+Rules the server checks: `aud` is the server's address as one string; `exp` at most 5 minutes
+after `iat`; each `jti` once; the algorithm is the one fixed by the key type. Revoking the
+connection revokes the key and its tokens. To change keys, make a new grant and revoke the old.
 
 ## Receipts
 
