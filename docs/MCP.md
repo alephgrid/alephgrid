@@ -140,3 +140,55 @@ Known limits:
 - Not tested from here: Claude Desktop (needs the desktop app) and ChatGPT (needs a public HTTPS
   endpoint). These are owner checks.
 
+
+## Agents propose, people decide (changesets)
+
+Agents never change data directly. A connection has scopes: `read` (the tools above) and
+`propose`. Proposal tools preview the real change (it runs and is rolled back) and record a
+**changeset** that a person approves or rejects at its `review_link`:
+
+| Tool | Proposes |
+|---|---|
+| `propose_sql_change` | `INSERT`, `UPDATE` or `DELETE` on one table |
+| `propose_table_from_query` | A new table from a read-only query |
+| `propose_append_rows` | Up to 5,000 rows by column name |
+| `propose_descriptions` | Table and column descriptions |
+| `propose_table_from_lake` | A table from a `query_lake` handle |
+| `propose_publish` | Publishing a table to an Iceberg catalog (stage, then promote) |
+| `changeset_status`, `list_changesets`, `withdraw_changeset` | Follow and manage proposals |
+
+- Approving reruns the stored change and commits only if its effect equals the reviewed one;
+  otherwise the changeset is `stale` and nothing is written.
+- The person an agent acts for cannot approve its proposals unless a space owner allows it.
+- People with a passkey sign every decision with it; the receipt carries the signature.
+- Rejections carry the reviewer's comment back to the agent; a revision can `supersede` it.
+
+The protocol is written up as an open draft: [spec/governed-changes.md](spec/governed-changes.md).
+
+## Lake data
+
+`list_lake_connections`, `browse_lake` and `query_lake` read Iceberg catalogs, S3 Parquet and
+Lance through a sandboxed reader process. Every read is pinned (snapshot id, version or exact
+file list) and gets a receipt. Install the extensions once with `alephgrid extensions install`.
+Space owners add connections under `/api/spaces/{id}/lake`; credentials are encrypted and never
+shown. Connections with `auth: on_behalf_of` read as the person the agent acts for (AWS STS with
+this server's workload identity, `/.well-known/jwks.json`).
+
+## Getting started and remote clients
+
+- Local, one command: `alephgrid mcp --serve ./data` (stdio; the review page is printed to stderr).
+- Remote clients (claude.ai, ChatGPT, others): run with `--public-url https://…`; the server is
+  its own OAuth 2.1 authorization server (client ID metadata documents, PKCE, consent page,
+  refresh rotation). Metadata: `/.well-known/oauth-authorization-server` and
+  `/.well-known/oauth-protected-resource/mcp`.
+
+## Receipts
+
+Every agent read, applied change and decision is appended to a hash-chained, Ed25519-signed
+ledger. Instance admins export it (`GET /api/admin/receipts`, or `alephgrid receipts export`
+with the server stopped); anyone verifies it offline:
+
+```sh
+curl -s https://grid.example.com/.well-known/alephgrid/receipts.pub > receipts.pub
+alephgrid receipts verify ledger.jsonl --public-key receipts.pub
+```
