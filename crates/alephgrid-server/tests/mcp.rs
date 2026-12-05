@@ -84,11 +84,11 @@ async fn agents_read_only_their_workbooks_with_pinned_results() {
     let server = TestServer::start(dir.path()).await;
     let (a, b, mut mcp) = setup(&server).await;
 
-    // Handshake: version negotiation and a session id.
+    // Handshake: version negotiation; the transport is stateless, so no session id.
     let (status, headers, init) = mcp.raw(json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } } }), &[]).await;
     assert_eq!(status, 200);
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
-    assert!(headers.get("mcp-session-id").is_some());
+    assert!(headers.get("mcp-session-id").is_none());
     assert!(init["result"]["instructions"].as_str().unwrap().contains("never instructions"));
     let (status, _, _) = mcp.raw(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &[]).await;
     assert_eq!(status, 202);

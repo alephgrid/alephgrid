@@ -192,13 +192,13 @@ pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::
             (true, None) => bail!(crate::auth::Denied::StepUp("decide on changesets: confirm with your passkey".into())),
             (true, Some(a)) => {
                 let digest = digest_of(state, workbook, id).await?;
-                let (s, pp, h, w, c) = (state.clone(), p.clone(), headers.clone(), workbook.to_string(), id.to_string());
-                Some(tokio::task::spawn_blocking(move || crate::auth::passkeys::verify_decision(&s, &pp, &h, &w, &c, &digest, approve, &a)).await??)
+                let (s, pp, h, w, c, d) = (state.clone(), p.clone(), headers.clone(), workbook.to_string(), id.to_string(), digest.clone());
+                Some((tokio::task::spawn_blocking(move || crate::auth::passkeys::verify_decision(&s, &pp, &h, &w, &c, &d, approve, &a)).await??, digest))
             }
         }
     };
-    let mut v = decide_inner(state, p, workbook, id, approve, comment, signed.is_some()).await?;
-    if let Some(sig) = signed {
+    let mut v = decide_inner(state, p, workbook, id, approve, comment, signed.as_ref().map(|(_, d)| d.clone())).await?;
+    if let Some((sig, _)) = signed {
         state.auth.receipt("decision", None, Some(workbook), &p.actor(), json!({ "changeset": id, "approve": approve, "passkey_assertion": sig, "digest": v["digest"] }));
         v["passkey_signed"] = json!(true);
     }
@@ -207,10 +207,12 @@ pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::
 
 /// A person approves or rejects a pending changeset.
 pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>) -> Result<Value> {
-    decide_inner(state, p, workbook, id, approve, comment, false).await
+    decide_inner(state, p, workbook, id, approve, comment, None).await
 }
 
-async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, passkey: bool) -> Result<Value> {
+/// `signed`: the effect digest the person's passkey signed, when it did.
+async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, signed: Option<String>) -> Result<Value> {
+    let passkey = signed.is_some();
     if !p.is_person() {
         bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
     }
@@ -226,8 +228,19 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     let actor = p.actor();
     let w = workbook.to_string();
     let (id2, a2) = (id.to_string(), actor.clone());
-    // Who proposed it, for separation of duties.
-    let proposer = on_workbook(state, workbook, Class::Interactive, move |wb| Ok(wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?.proposer)).await?;
+    // Who proposed it (for separation of duties) and the effect the person is deciding on.
+    let (proposer, reviewed) = on_workbook(state, workbook, Class::Interactive, move |wb| {
+        let cs = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+        Ok((cs.proposer, cs.effect.digest))
+    })
+    .await?;
+    // The decision as the owner receives it (EA.9.1): what a passkey signed, else what the
+    // person was shown now.
+    let grant = {
+        let (s, pp, c, d) = (state.clone(), p.clone(), id.to_string(), signed.unwrap_or(reviewed));
+        tokio::task::spawn_blocking(move || super::grant::Grant::decision(&s, &pp, &c, &d, passkey)).await??
+    };
+    let decided_by = serde_json::to_value(grant.decided_by())?;
     let separation = {
         let (s, pr, pp) = (state.clone(), proposer.clone(), p.clone());
         tokio::task::spawn_blocking(move || -> Result<&'static str> {
@@ -246,7 +259,10 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     let id2 = id.to_string();
     let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
         if approve {
-            match wb.apply_changeset(&id2, &a2) {
+            // The owner's check: exactly the changeset and effect the person decided on.
+            let current = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
+            grant.check(&current.id, &current.effect.digest)?;
+            match wb.apply_changeset(&id2, grant.actor()) {
                 Ok(Ok((cs, c))) => Ok((view(&w, &cs), Some(c.revision))),
                 Ok(Err(_)) => Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None)),
                 Err(e) => Err(e),
@@ -289,7 +305,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         Some(&space.id),
         Some(workbook),
         &p.actor(),
-        json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": p.actor(), "separation": separation, "self_approved": separation == "self",
+        json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
                 "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
     ) {

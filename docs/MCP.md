@@ -107,10 +107,15 @@ the result was issued.
 
 `POST /mcp` takes one JSON-RPC message per request (no batches) and replies with JSON.
 
-- Protocol versions: 2025-06-18, 2025-03-26 and 2024-11-05. An unknown `MCP-Protocol-Version`
-  header is refused with 400.
-- `initialize` returns an `Mcp-Session-Id`.
+- Protocol versions: 2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. An
+  unknown `MCP-Protocol-Version` header is refused with 400.
+- The transport is stateless: `initialize` issues no `Mcp-Session-Id`, and every request
+  stands alone. `DELETE /mcp` returns 405.
 - `GET /mcp` returns 405: the server sends no messages of its own.
+- A tool call that needs a scope the connection lacks (`propose` on a read-only connection) is
+  refused with HTTP 403 and `WWW-Authenticate: Bearer error="insufficient_scope",
+  scope="read propose"`, so an OAuth client can ask the person for more. `tools/list` still
+  lists every tool.
 
 ## Tested clients
 

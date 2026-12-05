@@ -35,7 +35,7 @@ use crate::state::Shared;
 /// credential is refused everywhere except `/mcp`).
 pub const AGENT_PREFIX: &str = "agc_";
 /// Protocol versions this server speaks, newest first.
-pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSIONS: &[&str] = &["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Rows a tool reply shows; the rest are fetched from the result handle.
 pub const PREVIEW_ROWS: usize = 100;
 /// Rows one `fetch_result` page returns.
@@ -1158,12 +1158,21 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
         return StatusCode::ACCEPTED.into_response();
     };
     let params = msg.get("params").cloned().unwrap_or(json!({}));
-    let mut session = None;
+    // A call that needs a scope the connection lacks is an HTTP 403 step-up challenge
+    // (EA.5.4), so an OAuth client can ask the person for more; `tools/list` still lists all.
+    if method == "tools/call" {
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        if let Some(scope) = crate::governance::scopes::tool_scope(name) {
+            if !agent.conn.has_scope(scope) {
+                return insufficient_scope(&state, &id, name, scope);
+            }
+        }
+    }
     let reply = match method {
         "initialize" => {
+            // The transport is stateless (E7.3): no Mcp-Session-Id is issued, and none is needed.
             let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSIONS[0]);
             let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
-            session = Some(crate::state::new_id());
             rpc_ok(&id, json!({
                 "protocolVersion": version,
                 "capabilities": { "tools": { "listChanged": false }, "resources": { "listChanged": false, "subscribe": false },
@@ -1239,9 +1248,17 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
         "prompts/list" => rpc_ok(&id, json!({ "prompts": [] })),
         _ => rpc_error(&id, -32601, format!("method {method:?} is not supported")),
     };
-    let mut r = Json(reply).into_response();
-    if let Some(sid) = session.and_then(|s| axum::http::HeaderValue::from_str(&s).ok()) {
-        r.headers_mut().insert("mcp-session-id", sid);
+    Json(reply).into_response()
+}
+
+/// HTTP 403 with `WWW-Authenticate: Bearer error="insufficient_scope"` (RFC 6750 §3.1, MCP
+/// 2025-11-25 step-up), naming every scope a connection can hold.
+fn insufficient_scope(state: &Shared, id: &Value, tool: &str, scope: &str) -> Response {
+    let metadata = state.auth.config.public_url.as_deref().map(|b| format!(", resource_metadata=\"{b}/.well-known/oauth-protected-resource/mcp\"")).unwrap_or_default();
+    let challenge = format!("Bearer error=\"insufficient_scope\", scope=\"read propose\"{metadata}, error_description=\"{tool} needs the {scope} scope\"");
+    let mut r = (StatusCode::FORBIDDEN, Json(rpc_error(id, -32003, format!("this connection lacks the {scope:?} scope for {tool}; ask a space owner for a connection with that scope")))).into_response();
+    if let Ok(v) = axum::http::HeaderValue::from_str(&challenge) {
+        r.headers_mut().insert(header::WWW_AUTHENTICATE, v);
     }
     r
 }
@@ -1251,9 +1268,9 @@ pub async fn get() -> Response {
     (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST, DELETE")]).into_response()
 }
 
-/// `DELETE /mcp`: end a session (sessions hold nothing here).
+/// `DELETE /mcp`: no sessions exist (the transport is stateless), so nothing to end.
 pub async fn delete() -> Response {
-    StatusCode::NO_CONTENT.into_response()
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "POST")]).into_response()
 }
 
 // ------------------------------------------------- managing connections (M.07)
