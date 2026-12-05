@@ -173,6 +173,21 @@ Removing someone from the identity provider, or from a group, takes effect at th
 Alephgrid does not poll the identity provider. Removing an organization member or a space role
 takes effect immediately.
 
+## Provisioning with SCIM
+
+An identity provider can create, update and deactivate people, and keep group memberships in
+step, through SCIM 2.0 at `<public-url>/scim/v2`. An instance admin makes the token once
+(`POST /api/admin/scim/token`, recent sign-in; making a new one stops the old) and gives the
+base URL and token to the identity provider.
+
+- `userName` (or the primary email) is the email; `displayName` the name; `externalId` is
+  kept. New people join the default organization as members with no space roles.
+- `active: false` and `DELETE` disable the person: their sessions end and their agents are
+  suspended. Nothing is erased; history and receipts keep naming them.
+- A SCIM group's `displayName` is a group name, the same names group grants use. A person SCIM
+  manages keeps the groups SCIM gives them; single sign-on does not overwrite them.
+- Filters: `attribute eq "value"` on `userName`, `externalId`, `id` and group `displayName`.
+
 ## Sharing: space libraries
 
 Saved queries, saved views and function versions are shared within a space through its library

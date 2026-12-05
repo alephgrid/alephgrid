@@ -113,6 +113,10 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials(
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
 INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS idp_seen_at BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_external_id VARCHAR;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_managed BOOLEAN DEFAULT false;
+CREATE TABLE IF NOT EXISTS scim_groups(id VARCHAR PRIMARY KEY, display_name VARCHAR NOT NULL, external_id VARCHAR, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS scim_group_members(group_id VARCHAR NOT NULL, user_id VARCHAR NOT NULL, PRIMARY KEY (group_id, user_id));
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE sessions ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
@@ -809,7 +813,8 @@ impl Store {
         self.txn(|c| {
             c.execute("UPDATE users SET last_login = ? WHERE realm_id = 'default' AND id = ?", params![now_ms() as i64, user])?;
             if let Some(g) = groups {
-                c.execute("UPDATE users SET groups = ? WHERE realm_id = 'default' AND id = ?", params![serde_json::to_string(g)?, user])?;
+                // People provisioned by SCIM keep the groups SCIM gives them.
+                c.execute("UPDATE users SET groups = ? WHERE realm_id = 'default' AND id = ? AND NOT coalesce(scim_managed, false)", params![serde_json::to_string(g)?, user])?;
             }
             Ok(())
         })

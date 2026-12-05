@@ -274,6 +274,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/passkeys/decision-challenge", post(crate::auth::passkeys::decision_challenge))
         .route("/api/admin/receipts", get(admin_receipts))
         .route("/api/admin/keys/rotate", post(rotate_key))
+        .route("/api/admin/scim/token", post(crate::auth::scim::new_token))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
         .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
         .route("/api/workbooks/{id}/descriptions/dbt", post(crate::governance::changesets::descriptions::dbt))
@@ -309,6 +310,14 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/oidc/callback", get(crate::auth::routes::oidc_callback))
         .route("/api/invites/lookup", post(crate::auth::routes::lookup_invite))
         .route("/api/invites/accept", post(crate::auth::routes::accept_invite))
+        // SCIM 2.0 provisioning: the identity provider's SCIM token, checked by each handler.
+        .route("/scim/v2/ServiceProviderConfig", get(crate::auth::scim::service_provider_config))
+        .route("/scim/v2/ResourceTypes", get(crate::auth::scim::resource_types))
+        .route("/scim/v2/Schemas", get(crate::auth::scim::schemas))
+        .route("/scim/v2/Users", get(crate::auth::scim::list_users).post(crate::auth::scim::create_user))
+        .route("/scim/v2/Users/{id}", get(crate::auth::scim::get_user).put(crate::auth::scim::replace_user).patch(crate::auth::scim::patch_user).delete(crate::auth::scim::delete_user))
+        .route("/scim/v2/Groups", get(crate::auth::scim::list_groups).post(crate::auth::scim::create_group))
+        .route("/scim/v2/Groups/{id}", get(crate::auth::scim::get_group).put(crate::auth::scim::replace_group).patch(crate::auth::scim::patch_group).delete(crate::auth::scim::delete_group))
         // L.04: agents authenticate with their own connection token, in every auth mode.
         .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete));
 

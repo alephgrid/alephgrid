@@ -26,6 +26,7 @@ pub mod oidc;
 pub mod passkeys;
 pub mod realm;
 pub mod routes;
+pub mod scim;
 pub mod store;
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};

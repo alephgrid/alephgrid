@@ -130,6 +130,22 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/auth/oidc/callback", "auth", "Oidc callback", "none", "read"),
     ("POST", "/api/invites/lookup", "invites", "Lookup invite", "none", "write"),
     ("POST", "/api/invites/accept", "invites", "Accept invite", "none", "write"),
+    ("POST", "/api/admin/scim/token", "admin", "New SCIM token", "session", "write"),
+    ("GET", "/scim/v2/ServiceProviderConfig", "scim", "Service provider config", "scim", "read"),
+    ("GET", "/scim/v2/ResourceTypes", "scim", "Resource types", "scim", "read"),
+    ("GET", "/scim/v2/Schemas", "scim", "Schemas", "scim", "read"),
+    ("GET", "/scim/v2/Users", "scim", "List users", "scim", "read"),
+    ("POST", "/scim/v2/Users", "scim", "Create user", "scim", "write"),
+    ("GET", "/scim/v2/Users/{id}", "scim", "Get user", "scim", "read"),
+    ("PUT", "/scim/v2/Users/{id}", "scim", "Replace user", "scim", "write"),
+    ("PATCH", "/scim/v2/Users/{id}", "scim", "Patch user", "scim", "write"),
+    ("DELETE", "/scim/v2/Users/{id}", "scim", "Deactivate user", "scim", "write"),
+    ("GET", "/scim/v2/Groups", "scim", "List groups", "scim", "read"),
+    ("POST", "/scim/v2/Groups", "scim", "Create group", "scim", "write"),
+    ("GET", "/scim/v2/Groups/{id}", "scim", "Get group", "scim", "read"),
+    ("PUT", "/scim/v2/Groups/{id}", "scim", "Replace group", "scim", "write"),
+    ("PATCH", "/scim/v2/Groups/{id}", "scim", "Patch group", "scim", "write"),
+    ("DELETE", "/scim/v2/Groups/{id}", "scim", "Delete group", "scim", "write"),
 ];
 
 fn parameters(path: &str) -> Vec<Value> {
@@ -147,6 +163,7 @@ pub fn document(base: &str) -> Value {
         let security = match *auth {
             "none" => json!([]),
             "agent" => json!([{ "agentToken": [] }, { "oauth": ["read"] }]),
+            "scim" => json!([{ "scimToken": [] }]),
             _ => json!([{ "session": [] }, { "serviceToken": [] }]),
         };
         let mut op = json!({
@@ -185,6 +202,7 @@ pub fn document(base: &str) -> Value {
             "securitySchemes": {
                 "session": { "type": "apiKey", "in": "cookie", "name": "__Host-alephgrid_session", "description": "A person's browser session; changes also need the X-Alephgrid-CSRF header." },
                 "serviceToken": { "type": "http", "scheme": "bearer", "description": "agt_… service token (read-only)." },
+                "scimToken": { "type": "http", "scheme": "bearer", "description": "ags_… SCIM provisioning token (POST /api/admin/scim/token)." },
                 "agentToken": { "type": "http", "scheme": "bearer", "description": "agc_… agent connection (loopback only unless allowed), or ago_… OAuth access token." },
                 "oauth": {
                     "type": "oauth2",
