@@ -2,6 +2,7 @@
 // organization people dialogs. The server enforces every role (docs/TEAMS.md); these screens
 // only offer what the signed-in principal may do.
 
+import { appPath } from "./base";
 import { registerPasskey } from "./passkeys";
 import { api, HttpError, type InviteInfo, type Me, type SpaceListing } from "./api";
 import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, SpaceRole, Token } from "./types";
@@ -26,7 +27,8 @@ function nextPath(): string {
 }
 
 export function loginUrl(): string {
-  const here = location.pathname + location.search + location.hash;
+  // App paths, without a realm's prefix: the server and the router both add it back.
+  const here = appPath() + location.search + location.hash;
   return here === "/" ? "/login" : `/login?next=${encodeURIComponent(here)}`;
 }
 

@@ -255,10 +255,39 @@ lose the records of the last quarter second, but the workbook's own history (wri
 transaction as each change, last 10,000 revisions) names every change's actor too. Refused requests
 change nothing and are not `workbook_changed`. The log is not pruned yet.
 
+## Realms
+
+A realm is a separate tenant on one server: its own people, organizations, sign-in, agent
+grants, OAuth clients and tokens, passkeys, receipts and workbooks. Most servers need one
+realm; a second is for unrelated tenants, such as a consultancy hosting two clients. A second
+identity provider is not a reason for a second realm.
+
+Realms come with the `realms` module (build with `--features realms`) and need accounts mode
+and `--public-url`. An instance admin opens Administration → Realms → New realm, chooses a
+short name, and gives the realm's first admin the setup address
+(`https://grid.example.com/realms/<name>/setup`) and the one-time code shown. From then on the
+realm's own admins run it; the default realm's admins can only disable or enable it.
+
+How it is kept apart:
+
+* Each realm lives in `<data dir>/.realms/<name>/` with its own control database, its own
+  master key, its own receipt chain and its own workbooks. A row of one realm cannot be found
+  from another; the store's `realm_id` filter stays as a second wall.
+* The server reaches a realm only through `/realms/<name>/…`. A realm sees only its own
+  cookies (`__Host-alephgrid_session_<name>`), so a session or token of one realm never
+  authenticates in another, and consent in one realm never grants access to another's spaces.
+* Its OAuth issuer is `https://grid.example.com/realms/<name>`, with metadata at
+  `/.well-known/oauth-authorization-server/realms/<name>` and
+  `/.well-known/oauth-protected-resource/realms/<name>/mcp`. MCP clients connect to
+  `https://grid.example.com/realms/<name>/mcp`.
+
+Not yet: single sign-on per realm (realms sign in with passwords and passkeys), moving an
+organization between realms, and realms together with a shared cluster control database.
+
 ## Limits and not yet done
 
 * One process serves every space (`shared_process`); roles are an authorization boundary, not a
   resource-isolation boundary (see DURABILITY.md). Quotas and profiles bound DuckDB's memory and
   threads per workbook and per space, not the process's total memory.
-* No per-user stars, per-workbook grants, SCIM provisioning or identity-provider back-channel logout.
+* No per-user stars, per-workbook grants or identity-provider back-channel logout.
 * The audit log has no retention limit or export yet.

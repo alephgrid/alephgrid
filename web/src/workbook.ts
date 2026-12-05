@@ -1,3 +1,4 @@
+import { appPath, withBase } from "./base";
 import { formulaHelp } from "./catalog";
 import { applyReferenceLock, referenceInsertion, referenceRanges } from "./references";
 import { goToDialog, namesDialog, parseAddress, quoteSheet, type Address, type NamesContext } from "./names";
@@ -3609,7 +3610,7 @@ export class WorkbookScreen {
         break;
       case "access_revoked":
         // Signed out or no longer allowed to see this workbook; the server closed the connection.
-        location.assign(e.reason === "signed_out" ? `/login?next=${encodeURIComponent(location.pathname)}` : "/");
+        location.assign(withBase(e.reason === "signed_out" ? `/login?next=${encodeURIComponent(appPath())}` : "/"));
         break;
       case "agent_activity":
         // Agent presence (E4.5): who is working on this workbook right now.

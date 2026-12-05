@@ -5,7 +5,7 @@
 import { http } from "./api";
 import { bytes } from "./format";
 import type { AuditEvent, ResourceUsage, SpaceUsage } from "./protocol";
-import { confirmDialog, el, openModal, toast, toastError } from "./ui";
+import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
 type Backup = { name: string; created_at_ms: number; workbooks: number; bytes: number };
 type Session = { session: number; workbook: string; outbox_bytes: number; peak_outbox_bytes: number };
@@ -18,7 +18,9 @@ function table(caption: string, head: string[], rows: (string | Node)[][]): HTML
     el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c))))));
 }
 
-const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log"] as const;
+const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Realms"] as const;
+
+interface RealmRow { id: string; slug: string; name: string | null; created_at: number; disabled_at: number | null; issuer: string; open: boolean; needs_setup: boolean }
 type Section = (typeof SECTIONS)[number];
 
 async function render(section: Section, body: HTMLElement): Promise<void> {
@@ -41,6 +43,54 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
             : r.disk_reserve_held ? `${bytes(r.disk_reserve_bytes)} kept for a full disk`
             : `released: the disk filled up. Free space; the ${bytes(r.disk_reserve_bytes)} reserve comes back by itself`),
         el("dt", {}, "Open workbooks"), el("dd", {}, String(r.allocations.length))));
+      break;
+    }
+    case "Realms": {
+      // More than one usable realm (EA.8): unrelated tenants on this server, each with its own
+      // people, sign-in, agents, receipts and workbooks under /realms/<slug>.
+      const c = await http<{ realms?: boolean }>("GET", "/api/config");
+      if (!c.realms) {
+        body.replaceChildren(el("p", { class: "dialog-lede" }, "This server hosts one realm. Several realms (unrelated tenants under /realms/<name>) come with the realms module."));
+        break;
+      }
+      const draw = async (): Promise<void> => {
+        const rows = await http<RealmRow[]>("GET", "/api/admin/realms");
+        const out = el("pre", { class: "mono", hidden: true });
+        const add = el("button", { class: "btn btn-primary", type: "button" }, "New realm…");
+        add.addEventListener("click", async () => {
+          let made: { setup_url: string; setup_code: string | null } | null = null;
+          await formDialog("New realm", [
+            { name: "slug", label: "Short name", hint: "a-z, 0-9 and hyphens; its address is /realms/<short name>" },
+            { name: "name", label: "Display name" },
+          ], "Create", async (v) => {
+            try {
+              made = await http<{ setup_url: string; setup_code: string | null }>("POST", "/api/admin/realms", { slug: v.slug.trim(), name: v.name.trim() || v.slug.trim() });
+              return null;
+            } catch (e) { return (e as Error).message; }
+          });
+          if (!made) return;
+          const m: { setup_url: string; setup_code: string | null } = made;
+          toast("Realm created", "success");
+          await draw();
+          out.hidden = false;
+          out.textContent = `Give the realm's first admin this address and code (shown once):\n${m.setup_url}\nSetup code: ${m.setup_code ?? "(already set up)"}`;
+          body.append(out);
+        });
+        const lines = rows.map((r) => {
+          const toggle = el("button", { class: "btn btn-small", type: "button" }, r.disabled_at ? "Enable" : "Disable");
+          toggle.addEventListener("click", async () => {
+            if (!r.disabled_at && !(await confirmDialog(`Disable ${r.slug}?`, "Nobody can reach the realm until it is enabled again. Its data stays.", "Disable"))) return;
+            try { await http("POST", `/api/admin/realms/${encodeURIComponent(r.slug)}/state`, { enabled: !!r.disabled_at }); await draw(); } catch (e) { toastError(e); }
+          });
+          const state = r.disabled_at ? "disabled" : r.needs_setup ? "waiting for its first admin" : r.open ? "open" : "not open (see the server log)";
+          return [r.name ?? r.slug, r.issuer, state, toggle] as (string | Node)[];
+        });
+        body.replaceChildren(
+          el("p", { class: "dialog-lede" }, "Each realm has its own people, sign-in, agent grants, receipts and workbooks; nothing is shared between realms. Its own admins run it once it is set up."),
+          table("Realms", ["Name", "Address", "State", ""], lines),
+          el("div", { class: "dialog-actions" }, add));
+      };
+      await draw();
       break;
     }
     case "Workbooks and memory": {

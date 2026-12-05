@@ -471,6 +471,8 @@ async fn main() -> Result<()> {
         open_path = format!("w/{}", h.meta.lock().unwrap().id);
     }
 
+    #[cfg(feature = "realms")]
+    let _realms = alephgrid_server::realms::start(&state, cli.web_dir.clone())?;
     let app = http::router(state.clone(), cli.web_dir.clone());
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse().context("invalid host/port")?;
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
@@ -507,7 +509,11 @@ async fn main() -> Result<()> {
             // when their workbook closes, which lets the server finish.
             stopping.begin_shutdown();
             let s = stopping.clone();
-            tokio::task::spawn_blocking(move || s.checkpoint_all());
+            tokio::task::spawn_blocking(move || {
+                #[cfg(feature = "realms")]
+                alephgrid_server::realms::checkpoint_all();
+                s.checkpoint_all()
+            });
             tokio::spawn(async move {
                 second.await;
                 tracing::warn!("second signal: exiting without waiting for running work (committed changes are safe)");

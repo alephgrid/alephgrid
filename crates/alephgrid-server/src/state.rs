@@ -993,6 +993,52 @@ pub struct Config {
 }
 
 impl Config {
+    /// The configuration of a realm served under `public_url` from `data_dir` (EA.8): the same
+    /// limits and runtime as this server, its own data, keys and issuer, no cluster, no
+    /// webhooks, and no identity provider until the realm's admins set one up.
+    pub fn for_realm(&self, data_dir: PathBuf, public_url: String) -> Config {
+        let mut auth = self.auth.clone();
+        auth.public_url = Some(public_url);
+        auth.oidc = None;
+        auth.bootstrap = None;
+        auth.master_key = alephgrid_auth::KeySource::Default;
+        Config {
+            data_dir,
+            sheet_copy_rows: self.sheet_copy_rows,
+            auth,
+            cluster: None,
+            control_db: None,
+            notify_webhook: None,
+            anchor_url: None,
+            quota: self.quota,
+            allow_sql: self.allow_sql,
+            memory_budget: self.memory_budget,
+            threads: self.threads,
+            temp_budget: self.temp_budget,
+            disk_reserve: self.disk_reserve,
+            min_workbook_memory: self.min_workbook_memory,
+            idle_timeout: self.idle_timeout,
+            profiles: self.profiles.clone(),
+            python_runtime: self.python_runtime.clone(),
+            python_isolation: self.python_isolation.clone(),
+            python_limits: self.python_limits,
+            start_queue_timeout: self.start_queue_timeout,
+            view_ttl: self.view_ttl,
+            shutdown_grace: self.shutdown_grace,
+            stage_hook: None,
+            max_message_bytes: self.max_message_bytes,
+            max_upload_bytes: self.max_upload_bytes,
+            max_workbook_bytes: self.max_workbook_bytes,
+            backups_kept: self.backups_kept,
+            backup_interval: self.backup_interval,
+            request_timeout: self.request_timeout,
+            job_timeout: self.job_timeout,
+            outbox_pause_bytes: self.outbox_pause_bytes,
+            outbox_max_bytes: self.outbox_max_bytes,
+            metrics_token: None,
+        }
+    }
+
     pub fn new(data_dir: impl Into<PathBuf>) -> Config {
         Config {
             data_dir: data_dir.into(),

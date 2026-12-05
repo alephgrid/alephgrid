@@ -2,6 +2,7 @@
 // workbooks (all of them, or some), for a number of days; the token is shown once with
 // setup instructions; connections can be revoked, and each one's tool calls are listed.
 
+import { appPath, withBase } from "./base";
 import { api, needsStepUp, type SpaceListing } from "./api";
 import type { AgentActivity, AgentConnection, AgentProposal } from "./types";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
@@ -17,7 +18,7 @@ export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
       // Single sign-on: the identity provider asks the person to sign in again, then brings
       // them back here; they repeat the action.
       const ok = await confirmDialog("Confirm it is you", "Deciding on agent changes needs a recent sign-in. Your identity provider will ask you to sign in again, then bring you back here.", "Continue");
-      if (ok) location.assign(`/api/auth/oidc/start?reauth=1&next=${encodeURIComponent(location.pathname + location.search + location.hash)}`);
+      if (ok) location.assign(withBase(`/api/auth/oidc/start?reauth=1&next=${encodeURIComponent(appPath() + location.search + location.hash)}`));
       throw e;
     }
     const ok = await formDialog("Confirm it is you", [

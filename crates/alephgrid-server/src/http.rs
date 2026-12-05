@@ -285,8 +285,13 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
         .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
-        .route("/ws/{id}", get(websocket))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .route("/ws/{id}", get(websocket));
+    // Realms beyond `default` (EA.8, paid module): created by this realm's instance admins.
+    #[cfg(feature = "realms")]
+    let api = api
+        .route("/api/admin/realms", get(crate::realms::list).post(crate::realms::create))
+        .route("/api/admin/realms/{slug}/state", post(crate::realms::set_state));
+    let api = api.route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
     // Reachable without signing in.
     let public = Router::new()
@@ -324,6 +329,13 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/scim/v2/Groups/{id}", get(crate::auth::scim::get_group).put(crate::auth::scim::replace_group).patch(crate::auth::scim::patch_group).delete(crate::auth::scim::delete_group))
         // L.04: agents authenticate with their own connection token, in every auth mode.
         .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete));
+    // Each realm authenticates its own requests behind the dispatcher.
+    #[cfg(feature = "realms")]
+    let public = public
+        .route("/realms/{slug}", axum::routing::any(crate::realms::dispatch))
+        .route("/realms/{slug}/{*rest}", axum::routing::any(crate::realms::dispatch))
+        .route("/.well-known/oauth-authorization-server/realms/{slug}", get(crate::realms::as_metadata))
+        .route("/.well-known/oauth-protected-resource/realms/{slug}/mcp", get(crate::realms::resource_metadata));
 
     let app = public.merge(api);
     let app = match web_dir {
@@ -447,6 +459,8 @@ async fn config(State(state): State<Shared>) -> Json<serde_json::Value> {
         "max_upload_bytes": state.config.max_upload_bytes,
         "max_edit_cells": alephgrid_core::limits::MAX_EDIT_CELLS,
         "profiles": state.controller.policy.profiles,
+        // Whether this server can host more than one realm (the paid `realms` module).
+        "realms": cfg!(feature = "realms"),
     }))
 }
 

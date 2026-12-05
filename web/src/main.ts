@@ -1,3 +1,5 @@
+import { appPath, installBase } from "./base";
+installBase();
 import "./styles.css";
 import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
@@ -74,18 +76,18 @@ async function route(): Promise<void> {
   shownPath = location.pathname + location.search;
   current?.dispose();
   current = null;
-  const m = location.pathname.match(/^\/w\/([A-Za-z0-9_-]+)/);
+  const m = appPath().match(/^\/w\/([A-Za-z0-9_-]+)/);
   try {
     config ??= await api.config();
     await launch();
     if (config.auth === "accounts") {
       // Pages that work without signing in.
-      if (location.pathname === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
+      if (appPath() === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
       if (config.setup_required) return navigate("/setup");
-      if (location.pathname === "/login") return loginPage(app, config, navigate);
-      if (location.pathname === "/invite") return await invitePage(app, config, navigate);
+      if (appPath() === "/login") return loginPage(app, config, navigate);
+      if (appPath() === "/invite") return await invitePage(app, config, navigate);
     }
-    if (location.pathname === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
+    if (appPath() === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
     if (m) await showWorkbook(m[1]);
     else await showHome();
   } catch (e) {

@@ -17,6 +17,8 @@ pub mod ops;
 pub mod protocol;
 pub mod python;
 pub mod quota;
+#[cfg(feature = "realms")]
+pub mod realms;
 pub mod reserve;
 pub mod runtime;
 pub mod sched;
