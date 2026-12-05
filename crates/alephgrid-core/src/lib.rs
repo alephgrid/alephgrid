@@ -14,6 +14,7 @@ pub mod analysis;
 pub use analysis::*;
 pub mod catalog;
 pub mod changeset;
+pub mod descriptions;
 pub mod faults;
 mod formula;
 pub mod external;
@@ -41,6 +42,7 @@ mod workbook;
 
 pub use model::*;
 pub use changeset::{ChangeOp, Changeset, Effect, NewChangeset, TableEffect};
+pub use descriptions::Description;
 pub use comments::CellComment;
 pub use sheetrules::{SheetColorRule, SheetRules, SheetValidation};
 pub use sheetcharts::SheetChart;

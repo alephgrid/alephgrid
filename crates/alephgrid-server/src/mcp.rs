@@ -35,7 +35,7 @@ use crate::state::Shared;
 /// credential is refused everywhere except `/mcp`).
 pub const AGENT_PREFIX: &str = "agc_";
 /// Protocol versions this server speaks, newest first.
-pub const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 /// Rows a tool reply shows; the rest are fetched from the result handle.
 pub const PREVIEW_ROWS: usize = 100;
 /// Rows one `fetch_result` page returns.
@@ -629,6 +629,10 @@ fn tools() -> Vec<Value> {
             "description": "Propose appending up to 5,000 rows of values to a table, by column name. Previewed now, appended only when a person approves.",
             "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "columns": { "type": "array", "items": { "type": "string" } }, "rows": { "type": "array", "maxItems": 5000, "items": { "type": "array" } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" } }), &["workbook", "table", "columns", "rows", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose new rows" } }),
+        json!({ "name": "propose_descriptions", "title": "Propose descriptions",
+            "description": "Propose table and column descriptions (the semantic context agents read in describe_workbook). Applied with source agent only when a person approves.",
+            "inputSchema": obj(json!({ "workbook": wb, "items": { "type": "array", "items": { "type": "object", "properties": { "table": { "type": "string" }, "column": { "type": "string" }, "text": { "type": "string", "maxLength": 4000 } }, "required": ["table", "text"] } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 } }), &["workbook", "items", "title"]),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose descriptions" } }),
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
@@ -662,6 +666,7 @@ fn describe(state: &Shared, agent: &Agent, id: &str) -> Result<Value> {
     let name = lease.meta.lock().unwrap().name.clone();
     let id = id.to_string();
     scheduled(state, agent, &lease, None, move |r| {
+        let descriptions = r.descriptions().unwrap_or_default();
         let mut tables = Vec::new();
         for t in r.schema()? {
             let mut columns = Vec::new();
@@ -674,7 +679,14 @@ fn describe(state: &Shared, agent: &Agent, id: &str) -> Result<Value> {
                 }
                 columns.push(col);
             }
-            tables.push(json!({ "name": t.name, "rows": t.row_count, "columns": columns }));
+            let about = descriptions.iter().find(|d| d.table == t.name && d.column.is_none()).map(|d| d.text.clone());
+            for col in columns.iter_mut() {
+                if let Some(d) = descriptions.iter().find(|d| d.table == t.name && d.column.as_deref() == col["name"].as_str()) {
+                    col["description"] = json!(d.text);
+                    col["description_source"] = json!(d.source);
+                }
+            }
+            tables.push(json!({ "name": t.name, "rows": t.row_count, "description": about, "columns": columns }));
         }
         let sheets: Vec<Value> = r.sheets().list().into_iter().map(|s| json!({ "name": s.name, "used_rows": s.rows, "used_columns": s.columns })).collect();
         let queries: Vec<Value> = r.saved_queries()?.into_iter().map(|q| json!({ "id": q.id, "name": q.name, "kind": q.kind, "sql": q.sql, "params": q.params })).collect();
@@ -870,7 +882,7 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             }))
             .await
         }
-        "propose_sql_change" | "propose_table_from_query" | "propose_append_rows" => {
+        "propose_sql_change" | "propose_table_from_query" | "propose_append_rows" | "propose_descriptions" => {
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
             let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
@@ -880,6 +892,10 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                     alephgrid_core::ChangeOp::SqlChange { sql: arg(args, "sql")?.to_string(), params }
                 }
                 "propose_table_from_query" => alephgrid_core::ChangeOp::CreateTableFromQuery { name: arg(args, "name")?.trim().to_string(), sql: arg(args, "sql")?.to_string() },
+                "propose_descriptions" => {
+                    let items: Vec<alephgrid_core::Description> = serde_json::from_value(args.get("items").cloned().unwrap_or(json!([]))).map_err(|e| tool_err(format!("items: {e}"), "each item is {table, column?, text}"))?;
+                    alephgrid_core::ChangeOp::SetDescriptions { items }
+                }
                 _ => {
                     let columns: Vec<String> = serde_json::from_value(args.get("columns").cloned().unwrap_or(json!([]))).map_err(|e| tool_err(format!("columns: {e}"), "a list of column names"))?;
                     let rows: Vec<Vec<Value>> = serde_json::from_value(args.get("rows").cloned().unwrap_or(json!([]))).map_err(|e| tool_err(format!("rows: {e}"), "a list of rows, each a list of values"))?;
@@ -1043,7 +1059,19 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
             }))
         }
         "ping" => rpc_ok(&id, json!({})),
-        "tools/list" => rpc_ok(&id, json!({ "tools": tools() })),
+        "tools/list" => {
+            // Every tool declares an output schema (E2.2): its structured result is an object.
+            let list: Vec<Value> = tools()
+                .into_iter()
+                .map(|mut t| {
+                    if t.get("outputSchema").is_none() {
+                        t["outputSchema"] = json!({ "type": "object" });
+                    }
+                    t
+                })
+                .collect();
+            rpc_ok(&id, json!({ "tools": list }))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -1066,7 +1094,11 @@ pub async fn post(State(state): State<Shared>, headers: HeaderMap, body: Bytes) 
                     s.auth.audit(&a.principal, &format!("agent_{tool_name}"), org.as_deref(), Some(&a.conn.space_id), wb.as_deref(), d);
                 });
                 let result = match out {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": v.to_string() }], "structuredContent": v, "isError": false }),
+                    Ok(v) => {
+                        // Structured content is an object; lists come wrapped as {items}.
+                        let structured = if v.is_object() { v.clone() } else { json!({ "items": v }) };
+                        json!({ "content": [{ "type": "text", "text": v.to_string() }], "structuredContent": structured, "isError": false })
+                    }
                     Err(e) => {
                         let v = json!({ "error": e.message, "hint": e.hint });
                         json!({ "content": [{ "type": "text", "text": format!("{} — {}", e.message, e.hint) }], "structuredContent": v, "isError": true })

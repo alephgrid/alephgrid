@@ -262,6 +262,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
         .route("/api/admin/receipts", get(admin_receipts))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
+        .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
+        .route("/api/workbooks/{id}/descriptions/dbt", post(crate::governance::changesets::descriptions::dbt))
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
         .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))

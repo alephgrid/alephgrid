@@ -362,3 +362,41 @@ pub mod routes {
         ))
     }
 }
+
+// ------------------------------------------------------------- descriptions (people)
+
+pub mod descriptions {
+    use axum::extract::{Path, State};
+    use axum::{Extension, Json};
+    use serde_json::{json, Value};
+
+    use crate::auth::{Cap, Principal};
+    use crate::http::ApiResult;
+    use crate::state::Shared;
+
+    /// `GET /api/workbooks/{id}/descriptions`
+    pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View).map(|_| ())).await?;
+        let v = super::on_workbook(&state, &id, crate::sched::Class::Interactive, |wb| Ok(json!(wb.descriptions()?))).await?;
+        Ok(Json(v))
+    }
+
+    /// `PUT /api/workbooks/{id}/descriptions [{table, column?, text}]` (people who edit).
+    pub async fn put(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(items): Json<Vec<alephgrid_core::Description>>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::Edit).map(|_| ())).await?;
+        let actor = p.actor();
+        let v = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| wb.acting_as(&actor, |wb| wb.set_descriptions(&items, "person", &actor))).await?;
+        Ok(Json(v))
+    }
+
+    /// `POST /api/workbooks/{id}/descriptions/dbt` with a dbt `manifest.json` body.
+    pub async fn dbt(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(manifest): Json<Value>) -> ApiResult<Json<Value>> {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::Edit).map(|_| ())).await?;
+        let actor = p.actor();
+        let n = super::on_workbook(&state, &id, crate::sched::Class::Bulk, move |wb| wb.acting_as(&actor, |wb| wb.import_dbt_manifest(&manifest, &actor))).await?;
+        Ok(Json(json!({ "imported": n })))
+    }
+}

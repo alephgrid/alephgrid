@@ -696,14 +696,61 @@ struct McpCli {
     #[arg(long, env = "ALEPHGRID_URL", default_value = "http://127.0.0.1:7878")]
     url: String,
     /// An agent connection token (agc_…), made under Agent connections.
-    #[arg(long, env = "ALEPHGRID_AGENT_TOKEN", hide_env_values = true)]
-    token: String,
+    #[arg(long, env = "ALEPHGRID_AGENT_TOKEN", hide_env_values = true, required_unless_present = "serve")]
+    token: Option<String>,
+    /// Serve this data directory in-process instead (`alephgrid mcp --serve ./data`): starts
+    /// a local server on a free loopback port, gives this process a short-lived read+propose
+    /// agent connection, speaks MCP on stdin/stdout, and writes the page a person opens to
+    /// review changes to stderr. Nothing else is needed.
+    #[arg(long, value_name = "DIR")]
+    serve: Option<PathBuf>,
+    /// With --serve, also open that page in the browser.
+    #[arg(long)]
+    open: bool,
 }
 
 async fn mcp_command() -> Result<()> {
     let args = std::iter::once("alephgrid mcp".to_string()).chain(std::env::args().skip(2));
     let cli = McpCli::parse_from(args);
-    alephgrid_server::mcp::stdio_bridge(&cli.url, &cli.token).await
+    match &cli.serve {
+        None => alephgrid_server::mcp::stdio_bridge(&cli.url, cli.token.as_deref().unwrap_or_default()).await,
+        Some(dir) => serve_mcp(dir, cli.open).await,
+    }
+}
+
+/// `alephgrid mcp --serve DIR` (backlog E2.1). Logs go to stderr: stdout carries MCP.
+async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(tracing_subscriber::EnvFilter::new("warn")).try_init().ok();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut config = Config::new(dir.to_path_buf());
+    config.auth = AuthConfig::default();
+    let state = AppState::new(config)?;
+    let janitor = alephgrid_server::state::start_janitor(&state);
+    let app = http::router(state.clone(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    // A connection for this process only: read and propose, one day, revoked on exit.
+    let space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
+    let (id, secret) = (alephgrid_server::auth::random_id(), alephgrid_server::auth::secret());
+    state.auth.store.create_agent_scoped(&id, &state.auth.store.hash(&secret), "agent (mcp --serve)", &space, None, "local", alephgrid_server::auth::now_ms() + 86_400_000, &["read", "propose"])?;
+    if let Some(local) = &state.auth.local {
+        local.record_address(&base)?;
+        let page = local.launch_file(&base, "")?;
+        eprintln!("alephgrid: serving {} at {base}; to review agent changes, open {}", dir.display(), page.display());
+        if open {
+            let _ = alephgrid_server::auth::local::open_in_browser(&page);
+        }
+    }
+    let token = format!("agc_{id}_{secret}");
+    let result = alephgrid_server::mcp::stdio_bridge(&base, &token).await;
+    let _ = state.auth.store.revoke_agent(&id);
+    janitor.abort();
+    server.abort();
+    state.checkpoint_all();
+    result
 }
 
 /// Where the master key is: `--master-key-file`, `ALEPHGRID_MASTER_KEY` (64 hex characters) or

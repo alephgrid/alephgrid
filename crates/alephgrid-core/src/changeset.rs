@@ -35,6 +35,8 @@ pub enum ChangeOp {
     CreateTableFromQuery { name: String, sql: String },
     /// Append rows of values to a table, by column name.
     AppendRows { table: String, columns: Vec<String>, rows: Vec<Vec<Value>> },
+    /// Set table and column descriptions (applied with source `agent`).
+    SetDescriptions { items: Vec<crate::descriptions::Description> },
 }
 
 /// Most rows [`ChangeOp::AppendRows`] may carry.
@@ -178,6 +180,7 @@ impl Workbook {
             ChangeOp::SqlChange { sql, .. } => vec![self.sql_change_target(sql)?],
             ChangeOp::CreateTableFromQuery { name, .. } => vec![name.clone()],
             ChangeOp::AppendRows { table, .. } => vec![self.existing_table(table)?],
+            ChangeOp::SetDescriptions { .. } => vec!["_rf_descriptions".to_string()],
         })
     }
 
@@ -193,6 +196,10 @@ impl Workbook {
         match op {
             ChangeOp::SqlChange { sql, params } => Ok(serde_json::to_value(self.sql_change(sql, params)?)?),
             ChangeOp::CreateTableFromQuery { name, sql } => Ok(serde_json::to_value(self.create_table_from_query(name, sql)?)?),
+            ChangeOp::SetDescriptions { items } => {
+                let author = self.txn_actor.clone().unwrap_or_default();
+                self.set_descriptions(items, "agent", &author)
+            }
             ChangeOp::AppendRows { table, columns, rows } => {
                 if rows.is_empty() {
                     bail!("append at least one row");
@@ -276,8 +283,15 @@ impl Workbook {
 
     /// Copies of the target tables that exist, inside the change's transaction (main database:
     /// a transaction writes one database). Returns `(table, copy or None if it did not exist)`.
+    /// User tables, plus the internal tables a changeset may change.
+    fn changeable_tables(&self) -> Result<Vec<String>> {
+        let mut t = storage::user_tables(&self.conn)?;
+        t.push("_rf_descriptions".to_string());
+        Ok(t)
+    }
+
     fn snapshot(&mut self, tables: &[String]) -> Result<Vec<(String, Option<String>)>> {
-        let existing = storage::user_tables(&self.conn)?;
+        let existing = self.changeable_tables()?;
         let mut out = Vec::new();
         for (i, t) in tables.iter().enumerate() {
             match existing.iter().find(|e| e.eq_ignore_ascii_case(t)) {
@@ -302,7 +316,7 @@ impl Workbook {
     }
 
     fn effect_of(&mut self, tables: &[String], snaps: &[(String, Option<String>)], sample: usize, base_revision: u64) -> Result<Effect> {
-        let existing = storage::user_tables(&self.conn)?;
+        let existing = self.changeable_tables()?;
         let mut effects = Vec::new();
         let mut parts = Vec::new();
         for (t, copy) in snaps {
@@ -312,21 +326,23 @@ impl Workbook {
             };
             let cur = format!("main.{}", ident(&real));
             let columns = self.columns_of(&real)?;
+            // Who and when differ between preview and apply by design; they are not the effect.
+            let x = if real == "_rf_descriptions" { ", updated_at, author" } else { "" };
             let (ins, del, upd_a, upd_b) = match copy {
                 Some(p) => {
                     let p = ident(p);
                     (
-                        format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
-                        format!("SELECT * EXCLUDE ({ORD}) FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
-                        format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}) FROM {p}))"),
-                        format!("SELECT * EXCLUDE ({ORD}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}) FROM {p}))"),
+                        format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p}))"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p}))"),
                     )
                 }
                 None => (
-                    format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM {cur}"),
-                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
-                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
-                    format!("SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE false"),
+                    format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur}"),
+                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
+                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
+                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
                 ),
             };
             let count = |q: &str| -> Result<u64> { Ok(self.conn.query_row(&format!("SELECT count(*) FROM ({q})"), [], |r| r.get::<_, i64>(0))? as u64) };
