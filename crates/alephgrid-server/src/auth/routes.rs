@@ -82,7 +82,9 @@ pub struct LoginBody {
     password: String,
 }
 
-pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> ApiResult<Response> {
+pub async fn login(State(state): State<Shared>, headers: HeaderMap, Json(b): Json<LoginBody>) -> ApiResult<Response> {
+    // A session this browser already had ends at sign-in, so a planted one cannot be kept.
+    let presented = super::session_secret(&headers).map(str::to_string);
     if state.auth.mode() != super::AuthMode::Accounts {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "this server does not use accounts"));
     }
@@ -95,6 +97,9 @@ pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> Api
                 return Err(e);
             }
         };
+        if let Some(old) = &presented {
+            let _ = state.auth.end_session(old);
+        }
         let (secret, expires) = state.auth.start_session(&user, "password")?;
         state.auth.store.record_login(&user.id, None)?;
         let p = Principal::User { user: std::sync::Arc::new(user), session: state.auth.store.hash(&secret), expires_at: expires };
@@ -106,7 +111,7 @@ pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> Api
 
 /// End the session of this browser (connections using it close at once).
 pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
-    let cookie = super::cookie(&headers, super::SESSION_COOKIE).map(str::to_string);
+    let cookie = super::session_secret(&headers).map(str::to_string);
     let s = state.clone();
     blocking(move || {
         if let Some(c) = cookie.filter(|c| !c.is_empty()) {
@@ -201,8 +206,12 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
         }
     };
     let s = state.clone();
+    let presented = super::session_secret(&headers).map(str::to_string);
     let signed = blocking(move || {
         let user = oidc_user(&s, &claims)?;
+        if let Some(old) = &presented {
+            let _ = s.auth.end_session(old);
+        }
         let (secret, expires) = s.auth.start_session(&user, "sso")?;
         let p = Principal::User { user: std::sync::Arc::new(user), session: s.auth.store.hash(&secret), expires_at: expires };
         s.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "sso", "groups": claims.groups.len() }));
@@ -994,4 +1003,85 @@ pub async fn redeem_local(State(state): State<Shared>, Json(b): Json<RedeemBody>
         })
         .await?,
     ))
+}
+
+// ------------------------------------------------------------- devices (EA.3.3)
+
+/// `GET /api/me/sessions`: the signed-in person's sessions (devices), newest first.
+pub async fn my_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        blocking(move || {
+            let Principal::User { user, session, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+            state.auth.store.sessions_of(&user.id, session)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct EndSessionsQuery {
+    #[serde(default)]
+    others: Option<u8>,
+}
+
+/// `DELETE /api/me/sessions?others=1`: end every session of this person but this one.
+pub async fn end_other_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>, Query(q): Query<EndSessionsQuery>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        let Principal::User { user, session, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+        if q.others != Some(1) {
+            return Err(bad("pass others=1 to end your other sessions, or end one by its id"));
+        }
+        state.auth.store.delete_sessions_except(&user.id, session)?;
+        state.auth.bump();
+        state.auth.audit(&p, "sessions_ended", None, None, None, json!({ "others": true }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/me/sessions/{id}`: end one of this person's sessions.
+pub async fn end_session(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        let Principal::User { user, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+        if !state.auth.store.delete_session_by_id(&user.id, &id)? {
+            return Err(not_found("session not found"));
+        }
+        state.auth.bump();
+        state.auth.audit(&p, "session_ended", None, None, None, json!({ "session": id }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/users/{id}/sessions`: an instance admin ends every session of a user.
+pub async fn end_user_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        state.auth.store.user(&id)?.ok_or_else(|| not_found("user not found"))?;
+        state.auth.store.delete_sessions_except(&id, "")?;
+        state.auth.bump();
+        state.auth.audit(&p, "user_sessions_ended", None, None, None, json!({ "user": id }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ReauthBody {
+    password: String,
+}
+
+/// `POST /api/auth/reauth`: confirm it is you with your password before a sensitive action
+/// (deciding on agent proposals, EA.3.5). Single sign-on users sign in again instead.
+pub async fn reauth(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<ReauthBody>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        state.auth.reauthenticate(&p, &b.password)?;
+        state.auth.audit(&p, "reauthenticated", None, None, None, json!({ "via": "password" }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

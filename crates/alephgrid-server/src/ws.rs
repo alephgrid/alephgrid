@@ -1390,13 +1390,16 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     // Access: rechecked whenever identities or roles change and when the credential expires.
     // Losing it ends the connection; a changed role applies to the next request.
     let access = Arc::new(Mutex::new((principal, role, space)));
+    let mut last_touch = std::time::Instant::now();
     let guard = {
         let (outbox, stop_tx, access, state, workbook) = (outbox.clone(), stop_tx.clone(), access.clone(), state.clone(), handle.id.clone());
         let mut changes = state.auth.subscribe();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
             loop {
-                let expires = access.lock().unwrap().0.expires_at();
+                let p = access.lock().unwrap().0.clone();
+                // The session's expiry, or its idle limit if that comes first (EA.3.4).
+                let expires = { let s = state.clone(); tokio::task::spawn_blocking(move || s.auth.recheck_by(&p)).await.ok().flatten() };
                 let until = expires.map(|e| Duration::from_millis(e.saturating_sub(crate::auth::now_ms()))).unwrap_or(Duration::from_secs(3600));
                 tokio::select! {
                     r = changes.changed() => if r.is_err() { break },
@@ -1482,6 +1485,14 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
             let e = anyhow::Error::new(crate::auth::Denied::Unauthenticated);
             outbox.push(error_reply(id, &e, &state.config.data_dir).to_string(), true);
             continue;
+        }
+        // Work over the WebSocket keeps the session from going idle.
+        if last_touch.elapsed() >= Duration::from_millis(crate::auth::store::TOUCH_MS) {
+            last_touch = std::time::Instant::now();
+            if let crate::auth::Principal::User { session, .. } = &access.lock().unwrap().0 {
+                let (s, h) = (state.clone(), session.clone());
+                tokio::task::spawn_blocking(move || s.auth.store.touch_session(&h, 0));
+            }
         }
         if let Some(cap) = required_caps(&envelope.op).iter().find(|c| !space_now.allows(role, **c)) {
             let e = crate::auth::forbidden(cap.describe());

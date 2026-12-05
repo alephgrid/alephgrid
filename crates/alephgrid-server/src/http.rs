@@ -68,6 +68,7 @@ impl From<anyhow::Error> for ApiError {
                 Denied::NotFound(_) => StatusCode::NOT_FOUND,
                 Denied::BadRequest(_) => StatusCode::BAD_REQUEST,
                 Denied::Conflict(_) => StatusCode::CONFLICT,
+                Denied::StepUp(_) => StatusCode::FORBIDDEN,
             };
             return ApiError::new(status, d.to_string());
         }
@@ -198,6 +199,10 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/api/me", get(crate::auth::routes::me))
         .route("/api/me/password", post(crate::auth::routes::change_password))
+        .route("/api/me/sessions", get(crate::auth::routes::my_sessions).delete(crate::auth::routes::end_other_sessions))
+        .route("/api/me/sessions/{id}", axum::routing::delete(crate::auth::routes::end_session))
+        .route("/api/users/{id}/sessions", axum::routing::delete(crate::auth::routes::end_user_sessions))
+        .route("/api/auth/reauth", post(crate::auth::routes::reauth))
         .route("/api/workbooks", get(list_workbooks).post(create_workbook))
         .route("/api/workbooks/{id}", get(get_workbook).patch(update_workbook).delete(delete_workbook))
         .route("/api/workbooks/{id}/duplicate", post(duplicate_workbook))

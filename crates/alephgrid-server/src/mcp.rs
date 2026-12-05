@@ -1198,6 +1198,10 @@ pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Princip
     if !p.is_person() {
         return Err(crate::auth::forbidden("decide on agent proposals: only a signed-in person can").into());
     }
+    {
+        let (s, pp) = (state.clone(), p.clone());
+        blocking(move || s.auth.require_recent_auth(&pp, "decide on agent proposals")).await?;
+    }
     let (s, pp, cid, pid) = (state.clone(), p.clone(), id.clone(), proposal.clone());
     let (conn, prop, space, separation) = blocking(move || {
         let (conn, _) = s.auth.store.agent(&cid)?.ok_or_else(|| crate::auth::not_found("connection not found"))?;

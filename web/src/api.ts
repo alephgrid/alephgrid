@@ -10,6 +10,14 @@ import type {
 /** A space as listed for the signed-in principal. */
 export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole };
 
+/** A sign-in session as the device list shows it. */
+export type SessionListing = { id: string; created_at: number; expires_at: number; auth_time: number; last_seen: number; amr: string; ua_label?: string; current: boolean };
+
+/** Whether an error asks the person to confirm it is them (step-up, `step_up_required`). */
+export function needsStepUp(e: unknown): boolean {
+  return e instanceof HttpError && e.status === 403 && e.message.startsWith("confirm it is you");
+}
+
 /** Who is signed in (`/api/me`). */
 export type Me = {
   kind: "local" | "local_reader" | "user" | "token";
@@ -116,6 +124,10 @@ export const api = {
   logout: () => http<void>("POST", "/api/auth/logout"),
   setup: (code: string, email: string, name: string, password: string) => http<Me>("POST", "/api/auth/setup", { code, email, name, password }),
   changePassword: (current: string, next: string) => http<void>("POST", "/api/me/password", { current, new: next }),
+  reauth: (password: string) => http<void>("POST", "/api/auth/reauth", { password }),
+  mySessions: () => http<SessionListing[]>("GET", "/api/me/sessions"),
+  endSession: (id: string) => http<void>("DELETE", `/api/me/sessions/${seg(id)}`),
+  endOtherSessions: () => http<void>("DELETE", "/api/me/sessions?others=1"),
   lookupInvite: (code: string) => http<InviteInfo>("POST", "/api/invites/lookup", { code }),
   acceptInvite: (code: string, name: string, password: string) => http<Me>("POST", "/api/invites/accept", { code, name, password }),
   // A listing entry whose id is not a plain segment is dropped, never linked (SEC.06).

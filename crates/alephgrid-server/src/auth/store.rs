@@ -75,6 +75,15 @@ CREATE TABLE IF NOT EXISTS invites(
 CREATE TABLE IF NOT EXISTS space_quotas(space_id VARCHAR PRIMARY KEY, storage_bytes BIGINT, workbooks BIGINT, jobs BIGINT, open_workbooks BIGINT);
 ALTER TABLE space_quotas ADD COLUMN IF NOT EXISTS compute_memory_bytes BIGINT;
 CREATE TABLE IF NOT EXISTS space_profiles(space_id VARCHAR NOT NULL, profile VARCHAR NOT NULL, PRIMARY KEY(space_id, profile));
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS id VARCHAR;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS amr VARCHAR;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auth_time BIGINT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen BIGINT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ua_label VARCHAR;
+UPDATE sessions SET id = substr(sha256(hash), 1, 16) WHERE id IS NULL;
+UPDATE sessions SET auth_time = created_at WHERE auth_time IS NULL;
+UPDATE sessions SET last_seen = created_at WHERE last_seen IS NULL;
+UPDATE sessions SET amr = via WHERE amr IS NULL;
 CREATE TABLE IF NOT EXISTS signin_throttle(key VARCHAR PRIMARY KEY, failures INTEGER NOT NULL, window_start BIGINT NOT NULL);
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS decide_role VARCHAR DEFAULT 'owner';
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS allow_self_approval BOOLEAN DEFAULT false;
@@ -242,7 +251,35 @@ pub struct Session {
     pub user_id: String,
     pub created_at: u64,
     pub expires_at: u64,
+    /// Shown in the device list; never a credential.
+    pub id: String,
+    /// When the person last proved who they are (sign-in or re-authentication).
+    pub auth_time: u64,
+    /// How: `password`, `sso`.
+    pub amr: String,
+    /// Last request, written at most every [`TOUCH_MS`].
+    pub last_seen: u64,
+    pub ua_label: Option<String>,
 }
+
+/// A session as the device list shows it.
+#[derive(Debug, Clone, Serialize, TS)]
+pub struct SessionListing {
+    pub id: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub auth_time: u64,
+    pub last_seen: u64,
+    pub amr: String,
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ua_label: Option<String>,
+    /// The session this listing was asked from.
+    pub current: bool,
+}
+
+/// `last_seen` is written at most this often per session.
+pub const TOUCH_MS: u64 = 5 * 60 * 1000;
 
 /// A service token as listed (never its secret).
 #[derive(Debug, Clone, Serialize, TS)]
@@ -717,7 +754,7 @@ impl Store {
                 bail!("user not found");
             }
             if disabled {
-                c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND user_id = ?", params![user])?;
+                c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND user_id = ?", params![user])?;
             }
             Ok(())
         })
@@ -976,18 +1013,36 @@ impl Store {
     // -------------------------------------------------------------- sessions
 
     pub fn create_session(&self, hash: &str, user: &str, expires_at: u64, via: &str) -> Result<()> {
+        self.create_session_from(hash, user, expires_at, via, None)
+    }
+
+    /// [`Store::create_session`], with a label of the browser it was made from.
+    pub fn create_session_from(&self, hash: &str, user: &str, expires_at: u64, via: &str, ua_label: Option<&str>) -> Result<()> {
         self.txn(|c| {
-            c.execute("INSERT INTO sessions (hash, user_id, created_at, expires_at, via) VALUES (?, ?, ?, ?, ?)", params![hash, user, now_ms() as i64, expires_at as i64, via])?;
+            let now = now_ms() as i64;
+            c.execute(
+                "INSERT INTO sessions (hash, user_id, created_at, expires_at, via, id, amr, auth_time, last_seen, ua_label) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![hash, user, now, expires_at as i64, via, super::random_id(), via, now, now, ua_label],
+            )?;
             // Expired sessions are removed as new ones are made.
-            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND expires_at < ?", params![now_ms() as i64])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND expires_at < ?", params![now_ms() as i64])?;
             Ok(())
         })
     }
 
     pub fn session(&self, hash: &str) -> Result<Option<Session>> {
         self.read(|c| {
-            Ok(c.query_row("SELECT user_id, created_at, expires_at FROM sessions WHERE realm_id = 'default' AND hash = ?", params![hash], |r| {
-                Ok(Session { user_id: r.get(0)?, created_at: r.get::<_, i64>(1)? as u64, expires_at: r.get::<_, i64>(2)? as u64 })
+            Ok(c.query_row("SELECT user_id, created_at, expires_at, id, auth_time, amr, last_seen, ua_label FROM sessions WHERE realm_id = 'default' AND hash = ?", params![hash], |r| {
+                Ok(Session {
+                    user_id: r.get(0)?,
+                    created_at: r.get::<_, i64>(1)? as u64,
+                    expires_at: r.get::<_, i64>(2)? as u64,
+                    id: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    auth_time: r.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64,
+                    amr: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    last_seen: r.get::<_, Option<i64>>(6)?.unwrap_or(0) as u64,
+                    ua_label: r.get(7)?,
+                })
             })
             .optional()?)
         })
@@ -995,15 +1050,62 @@ impl Store {
 
     pub fn delete_session(&self, hash: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND hash = ?", params![hash])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND hash = ?", params![hash])?;
             Ok(())
         })
     }
 
     /// End every session of `user` but the one hashed `keep`.
+    /// Note a request on a session, at most every [`TOUCH_MS`].
+    pub fn touch_session(&self, hash: &str, last_seen: u64) -> Result<()> {
+        let now = now_ms();
+        if now.saturating_sub(last_seen) < TOUCH_MS {
+            return Ok(());
+        }
+        self.txn(|c| {
+            c.execute("UPDATE sessions SET last_seen = ? WHERE realm_id = 'default' AND hash = ?", params![now as i64, hash])?;
+            Ok(())
+        })
+    }
+
+    /// Record a re-authentication on a session (step-up).
+    pub fn reauthenticated(&self, hash: &str, amr: &str) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE sessions SET auth_time = ?, amr = ? WHERE realm_id = 'default' AND hash = ?", params![now_ms() as i64, amr, hash])?;
+            Ok(())
+        })
+    }
+
+    /// A user's live sessions, newest first; `current` marks the one with hash `mine`.
+    pub fn sessions_of(&self, user: &str, mine: &str) -> Result<Vec<SessionListing>> {
+        self.read(|c| {
+            let mut s = c.prepare(
+                "SELECT id, created_at, expires_at, auth_time, last_seen, amr, ua_label, hash = ? FROM sessions WHERE realm_id = 'default' AND user_id = ? AND expires_at > ? ORDER BY last_seen DESC",
+            )?;
+            let rows = s.query_map(params![mine, user, now_ms() as i64], |r| {
+                Ok(SessionListing {
+                    id: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                    created_at: r.get::<_, i64>(1)? as u64,
+                    expires_at: r.get::<_, i64>(2)? as u64,
+                    auth_time: r.get::<_, Option<i64>>(3)?.unwrap_or(0) as u64,
+                    last_seen: r.get::<_, Option<i64>>(4)?.unwrap_or(0) as u64,
+                    amr: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    ua_label: r.get(6)?,
+                    current: r.get(7)?,
+                })
+            })?;
+            Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// End one of a user's sessions by its listed id; whether it existed.
+    pub fn delete_session_by_id(&self, user: &str, id: &str) -> Result<bool> {
+        self.txn(|c| Ok(c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND user_id = ? AND id = ?", params![user, id])? > 0))
+    }
+
     pub fn delete_sessions_except(&self, user: &str, keep: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND realm_id = 'default' AND user_id = ? AND hash <> ?", params![user, keep])?;
+            c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND user_id = ? AND hash <> ?", params![user, keep])?;
             Ok(())
         })
     }

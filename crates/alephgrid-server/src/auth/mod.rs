@@ -34,8 +34,16 @@ use ts_rs::TS;
 
 pub use store::{MemberKind, Org, Space, Store, User};
 
-/// Name of the session cookie.
+/// Name of the session cookie over http.
 pub const SESSION_COOKIE: &str = "alephgrid_session";
+/// Name of the session cookie when `--public-url` is https: `__Host-` makes browsers refuse it
+/// from a sibling subdomain or with a `Domain` or a path other than `/`.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-alephgrid_session";
+
+/// The session cookie a request carries; `__Host-` wins when both arrive.
+pub fn session_secret(headers: &HeaderMap) -> Option<&str> {
+    cookie(headers, SECURE_SESSION_COOKIE).or_else(|| cookie(headers, SESSION_COOKIE)).filter(|s| !s.is_empty())
+}
 /// Prefix of service-token secrets.
 pub const TOKEN_PREFIX: &str = "agt_";
 /// Longest a service token may live.
@@ -192,6 +200,10 @@ pub enum Denied {
     /// Refused for now: something else is running, or it ran moments ago (HTTP 409).
     #[error("{0}")]
     Conflict(String),
+    /// The sign-in is too old for this action: re-authenticate (`POST /api/auth/reauth`, or sign
+    /// in again with single sign-on) and retry.
+    #[error("confirm it is you: sign in again to {0}")]
+    StepUp(String),
 }
 
 impl Denied {
@@ -202,6 +214,7 @@ impl Denied {
             Denied::NotFound(_) => "not_found",
             Denied::BadRequest(_) => "bad_request",
             Denied::Conflict(_) => "conflict",
+            Denied::StepUp(_) => "step_up_required",
         }
     }
 }
@@ -290,6 +303,11 @@ pub struct AuthConfig {
     /// and hosts accepted.
     pub public_url: Option<String>,
     pub session_ttl: Duration,
+    /// A session unused this long ends (`--session-idle-minutes`, 120).
+    pub session_idle: Duration,
+    /// Deciding on agent proposals needs a sign-in at most this old (`--step-up-minutes`, 60;
+    /// zero turns the check off).
+    pub step_up: Duration,
     pub oidc: Option<oidc::OidcConfig>,
     /// Create this instance admin at first start instead of printing a setup code.
     pub bootstrap: Option<(String, String)>,
@@ -318,6 +336,8 @@ impl Default for AuthConfig {
             mode: AuthMode::Local,
             public_url: None,
             session_ttl: Duration::from_secs(12 * 3600),
+            session_idle: Duration::from_secs(120 * 60),
+            step_up: Duration::from_secs(60 * 60),
             oidc: None,
             bootstrap: None,
             allowed_hosts: Some(loopback_hosts()),
@@ -633,9 +653,10 @@ impl Auth {
     pub fn session_cookie(&self, value: Option<(&str, u64)>) -> String {
         let secure = self.config.public_url.as_deref().is_some_and(|u| u.starts_with("https://"));
         let attrs = format!("Path=/; HttpOnly; SameSite=Lax{}", if secure { "; Secure" } else { "" });
+        let name = if secure { SECURE_SESSION_COOKIE } else { SESSION_COOKIE };
         match value {
-            Some((v, expires)) => format!("{SESSION_COOKIE}={v}; {attrs}; Max-Age={}", expires.saturating_sub(now_ms()) / 1000),
-            None => format!("{SESSION_COOKIE}=; {attrs}; Max-Age=0"),
+            Some((v, expires)) => format!("{name}={v}; {attrs}; Max-Age={}", expires.saturating_sub(now_ms()) / 1000),
+            None => format!("{name}=; {attrs}; Max-Age=0"),
         }
     }
 
@@ -651,19 +672,20 @@ impl Auth {
         if let Some(b) = bearer(headers)? {
             return self.token_principal(b);
         }
-        match cookie(headers, SESSION_COOKIE) {
-            Some(s) if !s.is_empty() => self.session_principal(s),
-            _ => bail!(Denied::Unauthenticated),
+        match session_secret(headers) {
+            Some(s) => self.session_principal(s),
+            None => bail!(Denied::Unauthenticated),
         }
     }
 
     fn session_principal(&self, secret: &str) -> Result<Principal> {
         let h = self.store.hash(secret);
         let Some(s) = self.store.session(&h)? else { bail!(Denied::Unauthenticated) };
-        if s.expires_at <= now_ms() {
+        if s.expires_at <= now_ms() || self.idle_expired(&s) {
             self.store.delete_session(&h)?;
             bail!(Denied::Unauthenticated);
         }
+        let _ = self.store.touch_session(&h, s.last_seen);
         match self.store.user(&s.user_id)? {
             Some(u) if !u.disabled => Ok(Principal::User { user: Arc::new(u), session: h, expires_at: s.expires_at }),
             _ => bail!(Denied::Unauthenticated),
@@ -691,7 +713,7 @@ impl Auth {
             Principal::LocalReader => Ok(Principal::LocalReader),
             Principal::User { session, .. } => {
                 let Some(s) = self.store.session(session)? else { bail!(Denied::Unauthenticated) };
-                if s.expires_at <= now_ms() {
+                if s.expires_at <= now_ms() || self.idle_expired(&s) {
                     bail!(Denied::Unauthenticated);
                 }
                 match self.store.user(&s.user_id)? {
@@ -706,6 +728,56 @@ impl Auth {
                 _ => bail!(Denied::Unauthenticated),
             },
         }
+    }
+
+    /// Whether a session went unused longer than the idle limit.
+    fn idle_expired(&self, s: &store::Session) -> bool {
+        s.last_seen.saturating_add(self.config.session_idle.as_millis() as u64) <= now_ms()
+    }
+
+    /// When an open connection of `p` must recheck its session at the latest (ms).
+    pub fn recheck_by(&self, p: &Principal) -> Option<u64> {
+        match p {
+            Principal::User { session, expires_at, .. } => {
+                let idle = self.store.session(session).ok().flatten().map(|s| s.last_seen.saturating_add(self.config.session_idle.as_millis() as u64));
+                Some(idle.map_or(*expires_at, |i| i.min(*expires_at)))
+            }
+            other => other.expires_at(),
+        }
+    }
+
+    /// Refuse `what` unless `p` proved who they are recently enough (`--step-up-minutes`).
+    /// Tokens never pass; the local user does (there is no one else to ask).
+    pub fn require_recent_auth(&self, p: &Principal, what: &str) -> Result<()> {
+        match p {
+            Principal::Local => Ok(()),
+            Principal::User { session, .. } => {
+                if self.config.step_up.is_zero() {
+                    return Ok(());
+                }
+                let s = self.store.session(session)?.ok_or(Denied::Unauthenticated)?;
+                if now_ms().saturating_sub(s.auth_time) > self.config.step_up.as_millis() as u64 {
+                    bail!(Denied::StepUp(what.to_string()));
+                }
+                Ok(())
+            }
+            _ => Err(forbidden(what.to_string())),
+        }
+    }
+
+    /// Re-authenticate the person behind session `p` with their password (step-up). The same
+    /// throttle as sign-in applies.
+    pub fn reauthenticate(&self, p: &Principal, password: &str) -> Result<()> {
+        let Principal::User { user, session, .. } = p else { bail!(Denied::BadRequest("only a signed-in person re-authenticates".into())) };
+        if user.password_hash.is_none() {
+            bail!(Denied::BadRequest("you sign in with single sign-on: sign out and in again to confirm it is you".into()));
+        }
+        let checked = self.password_login(&user.email, password)?;
+        if checked.id != user.id {
+            bail!(Denied::Refused("the email or password is wrong".into()));
+        }
+        self.store.reauthenticated(session, "password")?;
+        Ok(())
     }
 
     // -------------------------------------------------------- authorization

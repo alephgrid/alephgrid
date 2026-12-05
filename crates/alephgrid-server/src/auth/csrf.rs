@@ -31,7 +31,7 @@ pub fn check(headers: &HeaderMap, method: &Method, public_url: Option<&str>) -> 
             return Err("requests from other sites are refused");
         }
     }
-    let by_cookie = headers.get(header::AUTHORIZATION).is_none() && headers.get(super::local::HEADER).is_none() && super::cookie(headers, super::SESSION_COOKIE).is_some_and(|c| !c.is_empty());
+    let by_cookie = headers.get(header::AUTHORIZATION).is_none() && headers.get(super::local::HEADER).is_none() && super::session_secret(headers).is_some();
     if by_cookie {
         if origin.is_none() {
             let same = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("same-origin");

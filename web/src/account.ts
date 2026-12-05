@@ -169,6 +169,7 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Activity of ${o.org.name}…` : "Activity…", action: () => auditDialog(o.org.id) })),
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Usage of ${o.org.name}…` : "Usage and limits…", action: () => usageDialog(o.org.id) })),
       ...(me.user?.sign_in.includes("password") ? [{ label: "Change password…", action: changePassword }] : []),
+      ...(me.kind === "user" ? [{ label: "Devices…", action: devicesDialog }] : []),
       ...(admin.length || me.user?.sign_in.includes("password") ? ["sep" as const] : []),
       { label: "Sign out", action: async () => {
         await api.logout().catch(() => {});
@@ -177,6 +178,26 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
     ], r.left, r.bottom + 4);
   });
   return btn;
+}
+
+/** The person's sign-in sessions: when each was made and last used; end one or all others. */
+function devicesDialog(): void {
+  panelDialog("Devices", async function render(body) {
+    const sessions = await api.mySessions();
+    const rows = sessions.map((s) => el("div", { class: "member-row", role: "row" },
+      el("span", { role: "cell" }, s.ua_label ?? "Browser", s.current ? el("span", { class: "badge" }, "this device") : null),
+      el("span", { role: "cell", class: "muted" }, `signed in ${new Date(s.auth_time).toLocaleString()} (${s.amr})`),
+      el("span", { role: "cell", class: "muted" }, `last used ${new Date(s.last_seen).toLocaleString()}`),
+      el("span", { role: "cell" }, s.current ? null : el("button", { class: "btn small", onclick: async () => {
+        try { await api.endSession(s.id); await render(body); } catch (e) { toastError(e, body); }
+      } }, "Sign out"))));
+    const others = sessions.some((s) => !s.current)
+      ? el("button", { class: "btn", onclick: async () => {
+        try { await api.endOtherSessions(); await render(body); } catch (e) { toastError(e, body); }
+      } }, "Sign out everywhere else")
+      : null;
+    body.replaceChildren(el("div", { class: "member-table", role: "table", "aria-label": "Devices" }, ...rows), ...(others ? [others] : []));
+  });
 }
 
 async function changePassword(): Promise<void> {

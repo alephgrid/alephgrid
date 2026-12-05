@@ -2,9 +2,25 @@
 // workbooks (all of them, or some), for a number of days; the token is shown once with
 // setup instructions; connections can be revoked, and each one's tool calls are listed.
 
-import { api, type SpaceListing } from "./api";
+import { api, needsStepUp, type SpaceListing } from "./api";
 import type { AgentActivity, AgentConnection, AgentProposal } from "./types";
-import { confirmDialog, el, openModal, toast, toastError } from "./ui";
+import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
+
+/** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
+async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    if (!needsStepUp(e)) throw e;
+    const ok = await formDialog("Confirm it is you", [
+      { name: "password", label: "Password", type: "password", hint: "Deciding on agent proposals needs a recent sign-in. Single sign-on users: sign out and in again." },
+    ], "Confirm", async (v) => {
+      try { await api.reauth(v.password); return null; } catch (err) { return (err as Error).message; }
+    });
+    if (!ok) throw e;
+    return await f();
+  }
+}
 
 function when(ms?: number | null): string {
   return ms ? new Date(ms).toLocaleString() : "never";
@@ -77,7 +93,7 @@ function proposalsDialog(c: AgentConnection, workbooks: { id: string; name: stri
     body.replaceChildren(...list.map((p) => {
       const payload = p.payload as { sql?: string };
       const decide = (approve: boolean) => async () => {
-        try { await api.decideProposal(c.id, p.id, approve); toast(approve ? `Saved “${p.name}”` : "Rejected", approve ? "success" : "info"); await render(); }
+        try { await withStepUp(() => api.decideProposal(c.id, p.id, approve)); toast(approve ? `Saved “${p.name}”` : "Rejected", approve ? "success" : "info"); await render(); }
         catch (e) { toastError(e, body); }
       };
       return el("section", { class: "proposal", "aria-label": `Proposal ${p.name}` },

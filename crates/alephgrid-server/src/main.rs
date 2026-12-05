@@ -46,6 +46,15 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_SESSION_HOURS", default_value_t = 12)]
     session_hours: u64,
 
+    /// Minutes a sign-in may go unused before it ends.
+    #[arg(long, env = "ALEPHGRID_SESSION_IDLE_MINUTES", default_value_t = 120)]
+    session_idle_minutes: u64,
+
+    /// Deciding on agent proposals needs a sign-in (or re-authentication) at most this many
+    /// minutes old; 0 turns the check off.
+    #[arg(long, env = "ALEPHGRID_STEP_UP_MINUTES", default_value_t = 60)]
+    step_up_minutes: u64,
+
     /// OpenID Connect issuer URL for single sign-on (https).
     #[arg(long, env = "ALEPHGRID_OIDC_ISSUER", requires = "oidc_client_id")]
     oidc_issuer: Option<String>,
@@ -497,6 +506,8 @@ fn build_config(cli: &Cli) -> Result<Config> {
         mode: cli.auth,
         public_url: public_url.clone(),
         session_ttl: Duration::from_secs(cli.session_hours.clamp(1, 24 * 30) * 3600),
+        session_idle: Duration::from_secs(cli.session_idle_minutes.clamp(5, 24 * 60 * 30) * 60),
+        step_up: Duration::from_secs(cli.step_up_minutes * 60),
         oidc,
         bootstrap,
         allowed_hosts,
