@@ -35,7 +35,9 @@ export class Server {
 
   async start(): Promise<void> {
     if (!this.port) this.port = await freePort();
-    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", ...this.extraArgs],
+    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", "--no-browser",
+      // Scripted browsers have no launch ticket; the local-session gate has its own Rust tests.
+      ...(this.extraArgs.includes("accounts") ? [] : ["--unsafe-trust-loopback"]), ...this.extraArgs],
       { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...this.env } });
     this.proc.stdout?.on("data", (d: Buffer) => { this.output = (this.output + d.toString()).slice(-16_384); });
     const deadline = Date.now() + 30_000;

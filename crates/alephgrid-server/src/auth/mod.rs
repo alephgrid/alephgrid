@@ -16,6 +16,7 @@
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
+pub mod local;
 pub mod oidc;
 pub mod realm;
 pub mod routes;
@@ -224,8 +225,12 @@ pub fn conflict(message: impl Into<String>) -> anyhow::Error {
 /// Who is making a request.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    /// `--auth local`: the person at this machine.
+    /// `--auth local`: the person at this machine, holding the local session (see
+    /// [`local`]).
     Local,
+    /// `--auth local` without the local session: another program on this machine, or a page
+    /// that was not opened by the server. It reads; it never changes anything or decides.
+    LocalReader,
     User { user: Arc<User>, session: String, expires_at: u64 },
     Token { id: String, name: String, space: String, role: SpaceRole, expires_at: u64 },
 }
@@ -235,6 +240,7 @@ impl Principal {
     pub fn actor(&self) -> String {
         match self {
             Principal::Local => "local".into(),
+            Principal::LocalReader => "local:reader".into(),
             Principal::User { user, .. } => format!("user:{}", user.id),
             Principal::Token { id, .. } => format!("token:{id}"),
         }
@@ -250,6 +256,7 @@ impl Principal {
     pub fn is_instance_admin(&self) -> bool {
         match self {
             Principal::Local => true,
+            Principal::LocalReader => false,
             Principal::User { user, .. } => user.instance_admin,
             Principal::Token { .. } => false,
         }
@@ -264,7 +271,7 @@ impl Principal {
 
     pub fn expires_at(&self) -> Option<u64> {
         match self {
-            Principal::Local => None,
+            Principal::Local | Principal::LocalReader => None,
             Principal::User { expires_at, .. } | Principal::Token { expires_at, .. } => Some(*expires_at),
         }
     }
@@ -285,6 +292,9 @@ pub struct AuthConfig {
     /// Host names (without port) requests may address; `None` accepts any. Protects a
     /// loopback server from DNS rebinding.
     pub allowed_hosts: Option<Vec<String>>,
+    /// `--unsafe-trust-loopback`: in `--auth local`, treat every request as the local user,
+    /// without the local session (the behaviour before 0.2.0; scripted browsers in tests).
+    pub trust_loopback: bool,
     /// Where the master key is (`--master-key-file`, `ALEPHGRID_MASTER_KEY`, or
     /// `.control/keys/master.key`). Every stored secret is hashed under a key derived from it.
     pub master_key: alephgrid_auth::KeySource,
@@ -308,6 +318,7 @@ impl Default for AuthConfig {
             bootstrap: None,
             allowed_hosts: Some(loopback_hosts()),
             master_key: alephgrid_auth::KeySource::Default,
+            trust_loopback: false,
             legacy_writing_tokens: false,
         }
     }
@@ -329,6 +340,8 @@ pub struct Auth {
     /// One-time code that creates the instance admin while no user exists.
     setup_code: Mutex<Option<String>>,
     pub oidc: Option<oidc::Oidc>,
+    /// The local session (`--auth local`); set by the server at start.
+    pub local: Option<local::LocalAuth>,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -490,6 +503,7 @@ impl Auth {
             hashing: Gate::new(std::thread::available_parallelism().map_or(2, |n| n.get()).max(2)),
             setup_code: Mutex::new(None),
             oidc,
+            local: None,
         };
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;
@@ -637,7 +651,11 @@ impl Auth {
     /// Who sent a request: the local user, a session cookie or a bearer token.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
         if self.config.mode == AuthMode::Local {
-            return Ok(Principal::Local);
+            if self.config.trust_loopback {
+                return Ok(Principal::Local);
+            }
+            let held = local::presented(headers).is_some_and(|s| self.local.as_ref().is_some_and(|l| l.check(&s)));
+            return Ok(if held { Principal::Local } else { Principal::LocalReader });
         }
         if let Some(b) = bearer(headers)? {
             return self.token_principal(b);
@@ -679,6 +697,7 @@ impl Auth {
     pub fn still_valid(&self, p: &Principal) -> Result<Principal> {
         match p {
             Principal::Local => Ok(Principal::Local),
+            Principal::LocalReader => Ok(Principal::LocalReader),
             Principal::User { session, .. } => {
                 let Some(s) = self.store.session(session)? else { bail!(Denied::Unauthenticated) };
                 if s.expires_at <= now_ms() {
@@ -704,6 +723,7 @@ impl Auth {
     pub fn org_role(&self, p: &Principal, org: &str) -> Result<Option<OrgRole>> {
         Ok(match p {
             Principal::Local => Some(OrgRole::Admin),
+            Principal::LocalReader => Some(OrgRole::Member),
             Principal::User { user, .. } if user.instance_admin => Some(OrgRole::Admin),
             Principal::User { user, .. } => self.store.org_role(org, &user.id)?,
             Principal::Token { .. } => None,
@@ -715,6 +735,7 @@ impl Auth {
     pub fn space_role(&self, p: &Principal, space: &Space) -> Result<Option<SpaceRole>> {
         match p {
             Principal::Local => Ok(Some(SpaceRole::Owner)),
+            Principal::LocalReader => Ok(Some(SpaceRole::Viewer)),
             Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(self.token_role(*role))),
             Principal::User { user, .. } => {
                 match self.org_role(p, &space.org_id)? {

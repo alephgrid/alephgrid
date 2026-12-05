@@ -21,6 +21,8 @@ pub struct TestServer {
     task: Option<tokio::task::JoinHandle<()>>,
     janitor: Option<tokio::task::JoinHandle<()>>,
     pub http: reqwest::Client,
+    /// The local session (`--auth local`), redeemed as the browser the server opens would.
+    pub local: Option<String>,
 }
 
 /// A test that fails before `stop()` drops its server here. Stop the server's work then:
@@ -66,7 +68,8 @@ impl TestServer {
                 .await
                 .unwrap();
         });
-        TestServer { addr, state, data_dir: data_dir.to_path_buf(), shutdown: Some(tx), task: Some(task), janitor: Some(janitor), http: reqwest::Client::builder().timeout(REPLY_WITHIN).build().unwrap() }
+        let local = state.auth.local.as_ref().map(|l| l.redeem(&l.mint()).unwrap());
+        TestServer { addr, state, data_dir: data_dir.to_path_buf(), shutdown: Some(tx), task: Some(task), janitor: Some(janitor), http: reqwest::Client::builder().timeout(REPLY_WITHIN).build().unwrap(), local }
     }
 
     /// Graceful stop, as on SIGTERM: stop admitting, drain and close every workbook (which
@@ -104,15 +107,24 @@ impl TestServer {
         format!("http://{}{}", self.addr, path)
     }
 
+    /// A request carrying the local session, if any.
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.request(method, self.url(path));
+        match &self.local {
+            Some(s) => req.header(alephgrid_server::auth::local::HEADER, s),
+            None => req,
+        }
+    }
+
     pub async fn get(&self, path: &str) -> (u16, Value) {
-        let res = self.http.get(self.url(path)).send().await.unwrap();
+        let res = self.request(reqwest::Method::GET, path).send().await.unwrap();
         let status = res.status().as_u16();
         let text = res.text().await.unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
     pub async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut req = self.http.request(method, self.url(path));
+        let mut req = self.request(method, path);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -130,8 +142,7 @@ impl TestServer {
 
     pub async fn upload(&self, workbook: &str, filename: &str, bytes: Vec<u8>) -> (u16, Value) {
         let res = self
-            .http
-            .post(self.url(&format!("/api/workbooks/{workbook}/import?filename={}", urlencode(filename))))
+            .request(reqwest::Method::POST, &format!("/api/workbooks/{workbook}/import?filename={}", urlencode(filename)))
             .body(bytes)
             .send()
             .await
@@ -142,14 +153,17 @@ impl TestServer {
     }
 
     pub async fn download(&self, path: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
-        let res = self.http.get(self.url(path)).send().await.unwrap();
+        let res = self.request(reqwest::Method::GET, path).send().await.unwrap();
         let status = res.status().as_u16();
         let headers = res.headers().clone();
         (status, headers, res.bytes().await.unwrap().to_vec())
     }
 
     pub async fn ws(&self, workbook: &str) -> Ws {
-        Ws::connect(self.addr, workbook).await
+        match &self.local {
+            Some(s) => Ws::try_connect_with(self.addr, workbook, &[("Sec-WebSocket-Protocol".to_string(), format!("{}{s}", alephgrid_server::auth::local::SUBPROTOCOL))]).await.unwrap(),
+            None => Ws::connect(self.addr, workbook).await,
+        }
     }
 }
 

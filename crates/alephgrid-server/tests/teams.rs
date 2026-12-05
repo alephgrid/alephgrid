@@ -1433,3 +1433,40 @@ async fn legacy_writing_tokens_write_as_labelled_unreviewed_automation() {
     assert!(person.is_none_or(|e| e.detail.get("unreviewed_automation").is_none()));
     t.server.stop().await;
 }
+
+/// EA.2.4–2.5, gate G-K: with `--auth local`, only the holder of the local session changes
+/// data or decides; other loopback clients read. A launch ticket works once.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mode_changes_need_the_local_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("w").await;
+    let (s, v) = server.upload(&wb, "t.csv", csv()).await;
+    assert_eq!(s, 200, "{v}");
+    let reader = server.anonymous();
+    assert_eq!(reader.get("/api/me").await.1["kind"], "local_reader");
+    assert_eq!(reader.get(&format!("/api/workbooks/{wb}")).await.0, 200, "reads stay open on loopback");
+    assert_eq!(reader.post("/api/workbooks", json!({ "name": "x" })).await.0, 403);
+    assert_eq!(reader.send(Method::DELETE, &format!("/api/workbooks/{wb}"), None).await.0, 403);
+    assert_eq!(reader.post("/api/agents", json!({ "name": "a", "days": 1 })).await.0, 403, "no agent connections without the session");
+    let (s, _) = reader.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "no decisions without the session");
+    let mut ws = reader.ws(&wb).await.unwrap();
+    assert_eq!(ws.hello["role"], "viewer");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    assert_eq!(ws.code("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await.as_deref(), Some("forbidden"));
+    // The session holder writes, over HTTP and the WebSocket.
+    let mut owner = server.ws(&wb).await;
+    assert_eq!(owner.hello["role"], "owner");
+    let view = owner.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    owner.ok("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await;
+    // A ticket redeems once; a forged one never.
+    let local = server.state.auth.local.as_ref().unwrap();
+    let ticket = local.mint();
+    let (s, v) = reader.post("/api/auth/local/redeem", json!({ "ticket": ticket })).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["secret"].is_string());
+    assert_eq!(reader.post("/api/auth/local/redeem", json!({ "ticket": ticket })).await.0, 403);
+    assert_eq!(reader.post("/api/auth/local/redeem", json!({ "ticket": "1.2.3" })).await.0, 403);
+    server.stop().await;
+}

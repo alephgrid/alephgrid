@@ -1291,7 +1291,10 @@ impl AppState {
         }
         let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?;
         migrate_to_spaces(&config.data_dir, &store)?;
-        let auth = crate::auth::Auth::new(config.auth.clone(), store)?;
+        let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
+        if config.auth.mode == crate::auth::AuthMode::Local && !config.auth.trust_loopback {
+            auth.local = Some(crate::auth::local::LocalAuth::new(&control)?);
+        }
         Ok(Arc::new(AppState {
             config,
             uploads: open_uploads(),

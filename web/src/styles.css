@@ -965,3 +965,7 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .sheet-list-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet-list-detail { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .sheet-list-empty { margin: 8px; color: var(--muted); font-size: 13px; }
+
+/* --auth local without the local session (auth/local.rs). */
+.readonly-notice { padding: 6px 12px; background: var(--warning-bg, #fff4ce); color: var(--warning-fg, #5c4400); border-bottom: 1px solid var(--border, #e5e5e5); font-size: 13px; text-align: center; }
+.readonly-notice code { font-family: var(--mono, ui-monospace, monospace); }

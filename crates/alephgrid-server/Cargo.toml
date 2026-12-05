@@ -25,6 +25,7 @@ serde.workspace = true
 serde_json.workspace = true
 alephgrid-auth = { path = "../alephgrid-auth" }
 zeroize = "1.8"
+hmac = "0.12"
 alephgrid-core = { path = "../alephgrid-core" }
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive", "env"] }

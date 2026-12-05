@@ -30,6 +30,10 @@ fn new_session(state: &Shared, user: super::User, via: &str) -> anyhow::Result<(
 fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
     let auth = &state.auth;
     Ok(match p {
+        Principal::LocalReader => {
+            let orgs: Vec<Value> = auth.store.orgs()?.into_iter().map(|o| json!({ "org": o, "role": OrgRole::Member })).collect();
+            json!({ "kind": "local_reader", "instance_admin": false, "orgs": orgs })
+        }
         Principal::Local => {
             let orgs: Vec<Value> = auth.store.orgs()?.into_iter().map(|o| json!({ "org": o, "role": OrgRole::Admin })).collect();
             json!({ "kind": "local", "instance_admin": true, "orgs": orgs })
@@ -951,6 +955,25 @@ pub async fn set_space_quota(
             state.quota.forget(&id);
             state.auth.audit(&p, "space_quota_changed", Some(&space.org_id), Some(&id), None, json!(q));
             Ok(state.usage(Some(&space.org_id))?.into_iter().find(|u| u.space.id == id))
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RedeemBody {
+    ticket: String,
+}
+
+/// `POST /api/auth/local/redeem`: exchange a launch ticket (from the page the server opened, or
+/// from `alephgrid open`) for the local session secret. Only in `--auth local`.
+pub async fn redeem_local(State(state): State<Shared>, Json(b): Json<RedeemBody>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        blocking(move || {
+            let local = state.auth.local.as_ref().filter(|_| state.auth.mode() == super::AuthMode::Local).ok_or_else(|| not_found("no local session on this server"))?;
+            let secret = local.redeem(&b.ticket)?;
+            state.auth.audit(&Principal::Local, "local_session_started", None, None, None, json!({}));
+            Ok(json!({ "secret": secret, "header": super::local::HEADER, "subprotocol": super::local::SUBPROTOCOL }))
         })
         .await?,
     ))

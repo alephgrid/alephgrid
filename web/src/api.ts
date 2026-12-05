@@ -12,7 +12,7 @@ export type SpaceListing = { id: string; name: string; org_id: string; org_name:
 
 /** Who is signed in (`/api/me`). */
 export type Me = {
-  kind: "local" | "user" | "token";
+  kind: "local" | "local_reader" | "user" | "token";
   user?: PublicUser;
   instance_admin: boolean;
   orgs: { org: Org; role: OrgRole }[];
@@ -35,11 +35,45 @@ export function isRuntimeFailure(e: unknown): e is HttpError {
   return e instanceof HttpError && (e.status === 409 || e.status === 423 || e.status === 503);
 }
 
+/** Where this origin keeps the local session secret (`--auth local`, see auth/local.rs). */
+const LOCAL_KEY = "ag.local";
+
+/** The local session secret, if this browser holds one. */
+export function localSecret(): string | null {
+  try { return localStorage.getItem(LOCAL_KEY); } catch { return null; }
+}
+
+/** Headers that carry the local session. */
+function localHeaders(): Record<string, string> {
+  const s = localSecret();
+  return s ? { "X-Alephgrid-Local": s } : {};
+}
+
+/**
+ * Redeem a launch ticket the server put in the address (`#launch=…`, from the page it opened or
+ * from `alephgrid open`) for the local session. The ticket leaves the address bar first.
+ */
+export async function redeemLaunch(): Promise<void> {
+  const m = location.hash.match(/(?:^#|&)launch=([^&]+)/);
+  if (!m) return;
+  history.replaceState(null, "", location.pathname + location.search);
+  try {
+    const res = await fetch("/api/auth/local/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket: decodeURIComponent(m[1]) }),
+    });
+    if (!res.ok) return;
+    const body = await res.json() as { secret: string };
+    try { localStorage.setItem(LOCAL_KEY, body.secret); } catch { /* storage refused: this window only reads */ }
+  } catch { /* offline: this window only reads */ }
+}
+
 /** A JSON request; a failure throws HttpError with the server's message. */
 export async function http<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...localHeaders() },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) {
@@ -171,6 +205,7 @@ export function stageUpload(
   const xhr = new XMLHttpRequest();
   const done = new Promise<UploadCreated>((resolve, reject) => {
     xhr.open("POST", `/api/workbooks/${seg(workbookId)}/uploads?filename=${encodeURIComponent(file.name)}`);
+    for (const [k, v] of Object.entries(localHeaders())) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     xhr.onload = () => {
       let body: (UploadCreated & { error?: string; problem?: ImportProblem }) | null = null;
@@ -307,7 +342,8 @@ export class Rpc {
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const url = `${proto}://${location.host}/ws/${seg(this.workbookId)}`;
       this.onStatus("connecting");
-      const ws = new WebSocket(url);
+      const local = localSecret();
+      const ws = local ? new WebSocket(url, [`alephgrid-local.${local}`]) : new WebSocket(url);
       let opened = false;
       ws.onopen = async () => {
         if (this.closed) return;

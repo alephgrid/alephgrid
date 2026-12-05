@@ -266,6 +266,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/metrics", get(crate::metrics::endpoint))
         .route("/api/auth/setup", post(crate::auth::routes::setup))
         .route("/api/auth/login", post(crate::auth::routes::login))
+        .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/api/auth/logout", post(crate::auth::routes::logout))
         .route("/api/auth/oidc/start", get(crate::auth::routes::oidc_start))
         .route("/api/auth/oidc/callback", get(crate::auth::routes::oidc_callback))
@@ -1265,11 +1266,15 @@ async fn websocket(
     State(state): State<Shared>,
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let (space, role) = allowed(&state, &p, &id, Cap::View).await?;
     let handle = open(&state, &id).await?;
+    // A local session offered as a subprotocol is echoed back, as the protocol requires.
+    let offered: Vec<String> = crate::auth::local::presented(&headers).map(|s| format!("{}{s}", crate::auth::local::SUBPROTOCOL)).into_iter().collect();
     Ok(upgrade
+        .protocols(offered)
         .max_message_size(state.config.max_message_bytes)
         .on_upgrade(move |socket| ws::serve_socket(socket, state, handle, p, role, space)))
 }

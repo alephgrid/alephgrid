@@ -101,6 +101,16 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_UNSAFE_NO_AUTH")]
     unsafe_no_auth: bool,
 
+    /// With --auth local, let every program on this machine change data, as before 0.2.0.
+    /// Without it, changes need the local session that only the browser the server opened
+    /// (or `alephgrid open`) gets; other loopback clients only read.
+    #[arg(long, env = "ALEPHGRID_UNSAFE_TRUST_LOOPBACK")]
+    unsafe_trust_loopback: bool,
+
+    /// Do not open a browser at start (with --auth local, run `alephgrid open` later).
+    #[arg(long, env = "ALEPHGRID_NO_BROWSER")]
+    no_browser: bool,
+
     /// Create a demo workbook with this many synthetic flight rows.
     #[arg(long)]
     demo_rows: Option<u64>,
@@ -285,6 +295,7 @@ async fn main() -> Result<()> {
         Some("mcp") => return mcp_command().await,
         Some("health") => return health_command().await,
         Some("diagnose") => return diagnose_command(),
+        Some("open") => return open_command(),
         Some("python-runtime") => {
             init_logging(LogFormat::Text);
             return python_runtime_command();
@@ -364,6 +375,17 @@ async fn main() -> Result<()> {
     let shown_host = if cli.host == "0.0.0.0" { "localhost" } else { cli.host.as_str() };
     let base = public_url.clone().unwrap_or_else(|| format!("http://{shown_host}:{bound_port}"));
     println!("\n  Alephgrid is running → {base}/{open_path}\n  Data: {}\n", cli.data_dir.display());
+    if let Some(local) = &state.auth.local {
+        local.record_address(&base)?;
+        let page = local.launch_file(&base, &open_path)?;
+        if cli.no_browser {
+            println!("  To make changes, open {} in your browser (or run `alephgrid open`).\n", page.display());
+        } else if let Err(e) = alephgrid_server::auth::local::open_in_browser(&page) {
+            println!("  Could not open a browser ({e:#}); open {} in one to make changes.\n", page.display());
+        } else {
+            println!("  Opened your browser. Pages opened any other way only read; run `alephgrid open` for a new window that can make changes.\n");
+        }
+    }
     if let Some(code) = state.auth.setup_code() {
         // Shown only on the console of whoever started the server; it creates the admin once.
         println!("  First start: open {base}/setup and enter the setup code {code}\n");
@@ -479,6 +501,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         bootstrap,
         allowed_hosts,
         master_key: master_key_source(&cli)?,
+        trust_loopback: cli.unsafe_trust_loopback,
         legacy_writing_tokens: cli.legacy_writing_tokens,
     };
     config.allow_sql = !cli.disable_sql;
@@ -677,4 +700,28 @@ fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
         (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
         (None, None) => alephgrid_auth::KeySource::Default,
     })
+}
+
+/// `alephgrid open [--data-dir DIR] [--print] [PATH]`: open a browser window that holds the
+/// local session of the `--auth local` server using DIR (or print the launch page).
+fn open_command() -> anyhow::Result<()> {
+    #[derive(Parser, Debug)]
+    #[command(name = "alephgrid open", about = "Open Alephgrid in your browser, able to make changes (--auth local).")]
+    struct OpenCli {
+        /// The server's data directory.
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data")]
+        data_dir: PathBuf,
+        /// Print the launch page's path instead of opening it.
+        #[arg(long)]
+        print: bool,
+        /// Page to open, such as `w/<workbook id>`.
+        #[arg(default_value = "")]
+        path: String,
+    }
+    let cli = OpenCli::parse_from(std::iter::once("alephgrid open".to_string()).chain(std::env::args().skip(2)));
+    let page = alephgrid_server::auth::local::open_command(&cli.data_dir, &cli.path, cli.print)?;
+    if cli.print {
+        println!("{}", page.display());
+    }
+    Ok(())
 }

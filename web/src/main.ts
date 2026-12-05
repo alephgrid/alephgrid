@@ -1,7 +1,7 @@
 import "./styles.css";
 import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
-import { api, isRuntimeFailure, seg, type Me, type SpaceListing } from "./api";
+import { api, isRuntimeFailure, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
 import { importFile } from "./importer";
 import { bytes, formatCompact, formatCount } from "./format";
 import type { WorkbookListing } from "./types";
@@ -50,6 +50,23 @@ window.addEventListener("beforeunload", (e) => {
 
 let config: Awaited<ReturnType<typeof api.config>> | null = null;
 
+let launched = false;
+
+/** Once per page: take a launch ticket from the address, and say so when this window only reads. */
+async function launch(): Promise<void> {
+  if (launched) return;
+  launched = true;
+  await redeemLaunch();
+  if (config?.auth !== "local") return;
+  try {
+    const me = await api.me();
+    if (me.kind === "local_reader") {
+      document.body.prepend(el("div", { class: "readonly-notice", role: "status" },
+        "This window can only read. To make changes, run ", el("code", {}, "alephgrid open"), " in a terminal on this computer."));
+    }
+  } catch { /* the page shows its own error */ }
+}
+
 async function route(): Promise<void> {
   shownPath = location.pathname + location.search;
   current?.dispose();
@@ -57,6 +74,7 @@ async function route(): Promise<void> {
   const m = location.pathname.match(/^\/w\/([A-Za-z0-9_-]+)/);
   try {
     config ??= await api.config();
+    await launch();
     if (config.auth === "accounts") {
       // Pages that work without signing in.
       if (location.pathname === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
