@@ -46,7 +46,8 @@ export function localSecret(): string | null {
 /** Headers that carry the local session. */
 function localHeaders(): Record<string, string> {
   const s = localSecret();
-  return s ? { "X-Alephgrid-Local": s } : {};
+  // X-Alephgrid-CSRF: a cross-site form cannot set it, so cookie-authenticated changes carry it (auth/csrf.rs).
+  return s ? { "X-Alephgrid-Local": s, "X-Alephgrid-CSRF": "1" } : { "X-Alephgrid-CSRF": "1" };
 }
 
 /**

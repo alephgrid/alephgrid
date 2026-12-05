@@ -1199,17 +1199,35 @@ pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Princip
         return Err(crate::auth::forbidden("decide on agent proposals: only a signed-in person can").into());
     }
     let (s, pp, cid, pid) = (state.clone(), p.clone(), id.clone(), proposal.clone());
-    let (conn, prop, space) = blocking(move || {
-        let conn = managed(&s, &pp, &cid)?;
+    let (conn, prop, space, separation) = blocking(move || {
+        let (conn, _) = s.auth.store.agent(&cid)?.ok_or_else(|| crate::auth::not_found("connection not found"))?;
+        let (space, _) = match s.auth.require_space(&pp, &conn.space_id, Cap::Decide) {
+            Ok(x) => x,
+            Err(e) if matches!(e.downcast_ref::<crate::auth::Denied>(), Some(crate::auth::Denied::Forbidden(_))) => return Err(e),
+            Err(_) => bail!(crate::auth::not_found("connection not found")),
+        };
         let prop = s.auth.store.proposal(&pid)?.filter(|x| x.connection_id == cid).ok_or_else(|| crate::auth::not_found("proposal not found"))?;
         if prop.status != "pending" {
             bail!(crate::auth::Denied::Conflict(format!("this proposal is already {}", prop.status)));
         }
-        let (space, _) = s.require_workbook(&pp, &prop.workbook, if b.approve { Cap::Edit } else { Cap::View })?;
+        // Separation of duties (docs/AUTH_ARCHITECTURE.md §7.4): the person an agent acts for
+        // does not approve its proposals, unless the space allows it.
+        let acts_for = conn.created_by.strip_prefix("user:");
+        let separation = match (&pp, acts_for) {
+            (Principal::Local, _) => "none (local mode)",
+            (Principal::User { user, .. }, Some(u)) if user.id == u => {
+                if b.approve && !space.allow_self_approval {
+                    bail!(crate::auth::forbidden("approve a proposal of an agent acting for you: another person decides, unless an owner allows self-approval in this space"));
+                }
+                "self"
+            }
+            _ => "another person",
+        };
+        s.require_workbook(&pp, &prop.workbook, if b.approve { Cap::Edit } else { Cap::View })?;
         if !s.auth.store.claim_proposal(&pid)? {
             bail!(crate::auth::Denied::Conflict("someone else is deciding this proposal".into()));
         }
-        Ok((conn, prop, space))
+        Ok((conn, prop, space, separation))
     })
     .await?;
     let actor = p.actor();
@@ -1221,7 +1239,7 @@ pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Princip
             s.auth.store.proposal(&pid)?.ok_or_else(|| anyhow!("proposal vanished"))
         })
         .await?;
-        state.auth.record(&p, "agent_proposal_rejected", &space, &prop.workbook, json!({ "proposal": prop.id, "connection": conn.id }));
+        state.auth.record(&p, "agent_proposal_rejected", &space, &prop.workbook, json!({ "proposal": prop.id, "connection": conn.id, "separation": separation }));
         return Ok(Json(out));
     }
     let h = {
@@ -1254,7 +1272,7 @@ pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Princip
     let out = match written {
         Ok((result, revision)) => {
             let r = json!({ "saved_query": result, "revision": revision, "proposed_at_revision": prop.revision });
-            state.auth.record(&p, "agent_proposal_approved", &space, &prop.workbook, json!({ "proposal": prop.id, "connection": conn.id, "revision": revision }));
+            state.auth.record(&p, "agent_proposal_approved", &space, &prop.workbook, json!({ "proposal": prop.id, "connection": conn.id, "revision": revision, "separation": separation, "self_approved": separation == "self" }));
             blocking(move || {
                 s.auth.store.decide_proposal(&pid, "approved", &a3, Some(&r))?;
                 s.auth.store.proposal(&pid)?.ok_or_else(|| anyhow!("proposal vanished"))

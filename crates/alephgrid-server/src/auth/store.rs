@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS invites(
 CREATE TABLE IF NOT EXISTS space_quotas(space_id VARCHAR PRIMARY KEY, storage_bytes BIGINT, workbooks BIGINT, jobs BIGINT, open_workbooks BIGINT);
 ALTER TABLE space_quotas ADD COLUMN IF NOT EXISTS compute_memory_bytes BIGINT;
 CREATE TABLE IF NOT EXISTS space_profiles(space_id VARCHAR NOT NULL, profile VARCHAR NOT NULL, PRIMARY KEY(space_id, profile));
+CREATE TABLE IF NOT EXISTS signin_throttle(key VARCHAR PRIMARY KEY, failures INTEGER NOT NULL, window_start BIGINT NOT NULL);
+ALTER TABLE spaces ADD COLUMN IF NOT EXISTS decide_role VARCHAR DEFAULT 'owner';
+ALTER TABLE spaces ADD COLUMN IF NOT EXISTS allow_self_approval BOOLEAN DEFAULT false;
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
 INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
 ALTER TABLE orgs ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
@@ -106,6 +109,12 @@ pub struct Space {
     /// Whether Python functions may run for its workbooks (phase 8); organization admins
     /// turn it off.
     pub python: bool,
+    /// The least role that decides on what agents propose here: `owner` (default) or
+    /// `editor` (docs/AUTH_ARCHITECTURE.md §7.4).
+    pub decide_role: SpaceRole,
+    /// Whether the person an agent acts for may approve that agent's proposals (off by
+    /// default: separation of duties; owners turn it on, audited).
+    pub allow_self_approval: bool,
 }
 
 impl Space {
@@ -113,6 +122,7 @@ impl Space {
     pub fn allows(&self, role: SpaceRole, cap: super::Cap) -> bool {
         match cap {
             super::Cap::Publish => role >= self.publish_role.max(SpaceRole::Editor),
+            super::Cap::Decide => role >= self.decide_role.max(SpaceRole::Editor),
             _ => role.allows(cap),
         }
     }
@@ -127,6 +137,8 @@ fn space_row(r: &duckdb::Row) -> duckdb::Result<Space> {
         created_at: r.get::<_, i64>(3)? as u64,
         publish_role: SpaceRole::parse(&publish).unwrap_or(SpaceRole::Editor),
         python: r.get::<_, Option<bool>>(5)?.unwrap_or(true),
+        decide_role: r.get::<_, Option<String>>(6)?.and_then(|s| SpaceRole::parse(&s)).unwrap_or(SpaceRole::Owner),
+        allow_self_approval: r.get::<_, Option<bool>>(7)?.unwrap_or(false),
     })
 }
 
@@ -808,7 +820,7 @@ impl Store {
         if n > 0 {
             bail!("a space named {name:?} already exists");
         }
-        let s = Space { id: id.to_string(), org_id: org.to_string(), name: name.to_string(), created_at: now_ms(), publish_role: SpaceRole::Editor, python: true };
+        let s = Space { id: id.to_string(), org_id: org.to_string(), name: name.to_string(), created_at: now_ms(), publish_role: SpaceRole::Editor, python: true, decide_role: SpaceRole::Owner, allow_self_approval: false };
         c.execute("INSERT INTO spaces (id, org_id, name, created_at, publish_role, python) VALUES (?, ?, ?, ?, 'editor', true)", params![s.id, s.org_id, s.name, s.created_at as i64])?;
         Ok(s)
     }
@@ -818,12 +830,12 @@ impl Store {
     }
 
     pub fn space_in(c: &Connection, id: &str) -> Result<Option<Space>> {
-        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python FROM spaces WHERE id = ? AND org_id IN (SELECT id FROM orgs WHERE realm_id = 'default')", params![id], space_row).optional()?)
+        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval FROM spaces WHERE id = ? AND org_id IN (SELECT id FROM orgs WHERE realm_id = 'default')", params![id], space_row).optional()?)
     }
 
     pub fn spaces(&self) -> Result<Vec<Space>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python FROM spaces WHERE org_id IN (SELECT id FROM orgs WHERE realm_id = 'default') ORDER BY lower(name), id")?;
+            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval FROM spaces WHERE org_id IN (SELECT id FROM orgs WHERE realm_id = 'default') ORDER BY lower(name), id")?;
             let rows = s.query_map([], space_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -849,6 +861,19 @@ impl Store {
     pub fn set_space_python(&self, id: &str, allowed: bool) -> Result<()> {
         self.txn(|c| {
             c.execute("UPDATE spaces SET python = ? WHERE id = ?", params![allowed, id])?;
+            Ok(())
+        })
+    }
+
+    /// Who decides on agent proposals in a space, and whether self-approval is allowed.
+    pub fn set_space_decisions(&self, id: &str, decide_role: Option<SpaceRole>, allow_self_approval: Option<bool>) -> Result<()> {
+        self.txn(|c| {
+            if let Some(r) = decide_role {
+                c.execute("UPDATE spaces SET decide_role = ? WHERE id = ?", params![r.as_str(), id])?;
+            }
+            if let Some(a) = allow_self_approval {
+                c.execute("UPDATE spaces SET allow_self_approval = ? WHERE id = ?", params![a, id])?;
+            }
             Ok(())
         })
     }
@@ -1022,6 +1047,39 @@ impl Store {
     /// How many service tokens that are neither revoked nor expired were made as `editor`.
     pub fn writing_tokens(&self) -> Result<u64> {
         self.read(|c| Ok(c.query_row("SELECT count(*) FROM tokens WHERE role = 'editor' AND revoked_at IS NULL AND expires_at > ?", params![now_ms() as i64], |r| r.get::<_, i64>(0))? as u64))
+    }
+
+    /// Count a sign-in attempt for `key` (`email:<address>`) before it is checked, in one
+    /// transaction, so attempts at the same time cannot all slip under the limit, and a restart
+    /// does not reset the count. `Err(ms)`: refused, `key` already has `max` failures within the
+    /// last `window_ms`; `ms` is the time left.
+    pub fn throttle_attempt(&self, key: &str, max: u32, window_ms: u64) -> Result<std::result::Result<(), u64>> {
+        self.txn(|c| {
+            let now = now_ms();
+            let row: Option<(i64, i64)> = c.query_row("SELECT failures, window_start FROM signin_throttle WHERE key = ?", params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (mut failures, mut start) = row.map(|(f, s)| (f as u32, s as u64)).unwrap_or((0, now));
+            if now.saturating_sub(start) >= window_ms {
+                (failures, start) = (0, now);
+            }
+            if failures >= max {
+                return Ok(Err(window_ms.saturating_sub(now.saturating_sub(start))));
+            }
+            failures += 1;
+            start = now;
+            c.execute(
+                "INSERT INTO signin_throttle VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET failures = excluded.failures, window_start = excluded.window_start",
+                params![key, failures as i64, start as i64],
+            )?;
+            Ok(Ok(()))
+        })
+    }
+
+    /// Forget the attempts of `key` (a successful sign-in).
+    pub fn throttle_clear(&self, key: &str) -> Result<()> {
+        self.txn(|c| {
+            c.execute("DELETE FROM signin_throttle WHERE key = ?", params![key])?;
+            Ok(())
+        })
     }
 
     pub fn revoke_token(&self, id: &str) -> Result<()> {

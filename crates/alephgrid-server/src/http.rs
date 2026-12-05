@@ -348,25 +348,8 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
             return ApiError::new(StatusCode::MISDIRECTED_REQUEST, "this server does not answer to that host name").into_response();
         }
     }
-    let method = req.method().clone();
-    let upgrade = headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let changes = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
-    if changes || upgrade {
-        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let own = |o: &str| {
-            let authority = o.split_once("://").map(|(_, a)| a).unwrap_or("");
-            authority.eq_ignore_ascii_case(host) || state.config.auth.public_url.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(o))
-        };
-        match origin {
-            Some(o) if !own(o) => return ApiError::new(StatusCode::FORBIDDEN, "requests from other sites are refused").into_response(),
-            None if changes && crate::auth::cookie(headers, crate::auth::SESSION_COOKIE).is_some() && headers.get(header::AUTHORIZATION).is_none() => {
-                let same = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("same-origin");
-                if !same {
-                    return ApiError::new(StatusCode::FORBIDDEN, "a change made with a session cookie must come from this server's pages").into_response();
-                }
-            }
-            _ => {}
-        }
+    if let Err(why) = crate::auth::csrf::check(headers, req.method(), state.config.auth.public_url.as_deref()) {
+        return ApiError::new(StatusCode::FORBIDDEN, why).into_response();
     }
     let res = next.run(req).await;
     if !(res.status().is_client_error() || res.status().is_server_error()) {

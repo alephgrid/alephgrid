@@ -617,12 +617,14 @@ pub const SUMMARY_BYTES: usize = 512;
 /// Results longer than this are not kept for replay; a replay then returns `null`.
 pub const RESULT_BYTES: usize = 64 * 1024;
 
-/// The revision and result recorded for `mutation_id`, if it is in the history.
-pub fn find_mutation(conn: &Connection, mutation_id: &str) -> Result<Option<(u64, Option<String>)>> {
+/// The revision and result recorded for `mutation_id` by `actor`, if it is in the history.
+/// Ids are scoped to their actor (backlog EA.2.9): one principal reusing another's id gets
+/// its own change applied, never the other's recorded outcome.
+pub fn find_mutation(conn: &Connection, mutation_id: &str, actor: Option<&str>) -> Result<Option<(u64, Option<String>)>> {
     Ok(conn
         .query_row(
-            "SELECT revision, result FROM _rf_history WHERE mutation_id = ? ORDER BY revision DESC LIMIT 1",
-            [mutation_id],
+            "SELECT revision, result FROM _rf_history WHERE mutation_id = ? AND actor IS NOT DISTINCT FROM ? ORDER BY revision DESC LIMIT 1",
+            duckdb::params![mutation_id, actor],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?)

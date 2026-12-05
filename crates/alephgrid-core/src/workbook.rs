@@ -278,7 +278,7 @@ impl Workbook {
     /// database and a transaction may write only one database.
     pub fn mutate(&mut self, m: Mutation, view: Option<u64>, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Committed> {
         if let Some(id) = m.id {
-            if let Some((revision, result)) = storage::find_mutation(&self.conn, id)? {
+            if let Some((revision, result)) = storage::find_mutation(&self.conn, id, m.actor)? {
                 let result = result.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
                 return Ok(Committed { revision, result, replayed: true });
             }

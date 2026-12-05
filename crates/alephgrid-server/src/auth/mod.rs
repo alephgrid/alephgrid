@@ -16,15 +16,15 @@
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
+pub mod csrf;
 pub mod local;
 pub mod oidc;
 pub mod realm;
 pub mod routes;
 pub mod store;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use axum::http::HeaderMap;
@@ -133,6 +133,9 @@ pub enum Cap {
     /// Choose a workbook's compute profile (7.15); dedicated profiles also need an
     /// organization admin.
     ChooseCompute,
+    /// Approve or reject what agents propose (the space's `decide_role`, owner by default).
+    /// Only people hold it: tokens are refused whatever their role.
+    Decide,
 }
 
 impl Cap {
@@ -140,7 +143,7 @@ impl Cap {
         match self {
             Cap::View | Cap::Query | Cap::Export => SpaceRole::Viewer,
             Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook => SpaceRole::Editor,
-            Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute => SpaceRole::Owner,
+            Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide => SpaceRole::Owner,
         }
     }
 
@@ -157,6 +160,7 @@ impl Cap {
             Cap::ManageMembers => "manage this space's members",
             Cap::ManageSpace => "rename or delete this space",
             Cap::ChooseCompute => "choose compute profiles in this space",
+            Cap::Decide => "decide on agent proposals in this space",
         }
     }
 }
@@ -333,8 +337,6 @@ pub struct Auth {
     /// Bumped by every change to identities, roles, sessions, tokens or a workbook's
     /// space; open connections recheck their access when it moves.
     generation: tokio::sync::watch::Sender<u64>,
-    /// Sign-in attempts per email: (count, last attempt).
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
     /// Bounds how many password checks run at once.
     hashing: Gate,
     /// One-time code that creates the instance admin while no user exists.
@@ -499,7 +501,6 @@ impl Auth {
             audit_tx: Mutex::new(tx),
             audit_thread: Mutex::new(Some(thread)),
             generation: tokio::sync::watch::Sender::new(1),
-            failures: Mutex::new(HashMap::new()),
             hashing: Gate::new(std::thread::available_parallelism().map_or(2, |n| n.get()).max(2)),
             setup_code: Mutex::new(None),
             oidc,
@@ -589,24 +590,14 @@ impl Auth {
     /// Count a sign-in attempt for `key` before checking it, in one step, so attempts made
     /// at the same time cannot all slip under the limit. Refused (with the time left) when
     /// `key` already has `MAX_FAILURES` failures within `LOCKOUT`.
-    fn begin_attempt(&self, key: &str) -> std::result::Result<(), Duration> {
-        let mut f = self.failures.lock().unwrap();
-        let e = f.entry(key.to_string()).or_insert((0, Instant::now()));
-        if e.1.elapsed() >= LOCKOUT {
-            *e = (0, Instant::now());
-        }
-        if e.0 >= MAX_FAILURES {
-            return Err(LOCKOUT.saturating_sub(e.1.elapsed()));
-        }
-        e.0 += 1;
-        e.1 = Instant::now();
-        Ok(())
+    fn begin_attempt(&self, key: &str) -> Result<std::result::Result<(), Duration>> {
+        Ok(self.store.throttle_attempt(&format!("email:{key}"), MAX_FAILURES, LOCKOUT.as_millis() as u64)?.map_err(Duration::from_millis))
     }
 
     /// Check an email and password; the same message whatever was wrong.
     pub fn password_login(&self, email: &str, password: &str) -> Result<User> {
         let key = email.trim().to_lowercase();
-        if let Err(left) = self.begin_attempt(&key) {
+        if let Err(left) = self.begin_attempt(&key)? {
             bail!(Denied::Refused(format!("too many failed sign-ins; try again in {} minute(s)", left.as_secs().div_ceil(60))));
         }
         // Argon2 holds about 19 MiB while it runs: a few at a time.
@@ -616,7 +607,7 @@ impl Auth {
         let ok = verify_password(password, hash.as_deref().unwrap_or_else(|| decoy_hash()));
         match user {
             Some(u) if ok && hash.is_some() && !u.disabled => {
-                self.failures.lock().unwrap().remove(&key);
+                self.store.throttle_clear(&format!("email:{key}"))?;
                 Ok(u)
             }
             // The attempt was counted when it began.

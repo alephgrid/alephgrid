@@ -664,7 +664,7 @@ impl Session {
 
     fn credentials(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(c) = &self.cookie {
-            req = req.header("Cookie", format!("alephgrid_session={c}"));
+            req = req.header("Cookie", format!("alephgrid_session={c}")).header(alephgrid_server::auth::csrf::HEADER, "1");
         }
         if let Some(b) = &self.bearer {
             req = req.header("Authorization", format!("Bearer {b}"));

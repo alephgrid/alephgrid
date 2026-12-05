@@ -685,6 +685,12 @@ pub struct SpacePatch {
     /// Whether Python functions may run (organization admins).
     #[serde(default)]
     python: Option<bool>,
+    /// The least role that decides on agent proposals: `editor` or `owner` (owners).
+    #[serde(default)]
+    decide_role: Option<SpaceRole>,
+    /// Whether the person an agent acts for may approve its proposals (owners).
+    #[serde(default)]
+    allow_self_approval: Option<bool>,
 }
 
 /// Rename a space, or change who may publish in it (owners).
@@ -703,6 +709,17 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 state.auth.store.set_publish_role(&id, role)?;
                 state.auth.bump();
                 state.auth.audit(&p, "space_publish_role_changed", Some(&space.org_id), Some(&id), None, json!({ "role": role }));
+            }
+            if b.decide_role.is_some() || b.allow_self_approval.is_some() {
+                if !p.is_person() {
+                    return Err(forbidden("change who decides on agent proposals with a token"));
+                }
+                if b.decide_role == Some(SpaceRole::Viewer) {
+                    return Err(bad("deciding on agent proposals needs at least an editor"));
+                }
+                state.auth.store.set_space_decisions(&id, b.decide_role, b.allow_self_approval)?;
+                state.auth.bump();
+                state.auth.audit(&p, "space_decisions_changed", Some(&space.org_id), Some(&id), None, json!({ "decide_role": b.decide_role, "allow_self_approval": b.allow_self_approval }));
             }
             if let Some(allowed) = b.python {
                 state.auth.require_org_admin(&p, &space.org_id)?;
