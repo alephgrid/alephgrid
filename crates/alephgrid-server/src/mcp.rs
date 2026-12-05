@@ -103,8 +103,7 @@ struct Agent {
 }
 
 fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
-    let bearer = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim);
-    let token = bearer.ok_or(crate::auth::Denied::Unauthenticated)?;
+    let token = crate::auth::bearer(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
     let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
     let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
     let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
@@ -1193,9 +1192,13 @@ pub struct DecideBody {
 }
 
 /// Approve (save the query in the workbook, as one change by the approver naming the agent) or
-/// reject a pending proposal. The approver needs to edit the workbook; the change goes through
-/// the workbook's ordinary write path, history and events.
+/// reject a pending proposal. Only a person decides: a token is refused whatever its role.
+/// The approver needs to edit the workbook; the change goes through the workbook's ordinary
+/// write path, history and events.
 pub async fn decide(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, proposal)): Path<(String, String)>, Json(b): Json<DecideBody>) -> ApiResult<Json<AgentProposal>> {
+    if !p.is_person() {
+        return Err(crate::auth::forbidden("decide on agent proposals: only a signed-in person can").into());
+    }
     let (s, pp, cid, pid) = (state.clone(), p.clone(), id.clone(), proposal.clone());
     let (conn, prop, space) = blocking(move || {
         let conn = managed(&s, &pp, &cid)?;

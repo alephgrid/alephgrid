@@ -206,6 +206,13 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_DISABLE_SQL")]
     disable_sql: bool,
 
+    /// Let service tokens made as `editor` before this release keep changing data, for one
+    /// release. Without it every service token only reads, because only people change data
+    /// and decide on what agents propose. Each change such a token makes is recorded in the
+    /// audit log as unreviewed automation.
+    #[arg(long, env = "ALEPHGRID_LEGACY_WRITING_TOKENS")]
+    legacy_writing_tokens: bool,
+
     /// Most rows copied from a table or query into a sheet.
     #[arg(long, env = "ALEPHGRID_SHEET_COPY_ROWS", default_value_t = alephgrid_server::ws::SHEET_COPY_ROWS)]
     sheet_copy_rows: usize,
@@ -457,6 +464,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         oidc,
         bootstrap,
         allowed_hosts,
+        legacy_writing_tokens: cli.legacy_writing_tokens,
     };
     config.allow_sql = !cli.disable_sql;
     config.memory_budget = cli.memory_budget;

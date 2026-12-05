@@ -892,6 +892,11 @@ impl Store {
         })
     }
 
+    /// How many service tokens that are neither revoked nor expired were made as `editor`.
+    pub fn writing_tokens(&self) -> Result<u64> {
+        self.read(|c| Ok(c.query_row("SELECT count(*) FROM tokens WHERE role = 'editor' AND revoked_at IS NULL AND expires_at > ?", params![now_ms() as i64], |r| r.get::<_, i64>(0))? as u64))
+    }
+
     pub fn revoke_token(&self, id: &str) -> Result<()> {
         self.txn(|c| {
             c.execute("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", params![now_ms() as i64, id])?;

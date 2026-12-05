@@ -687,7 +687,7 @@ async fn membership_rules() {
 async fn secrets_stay_out_of_replies_and_the_audit_log_attributes_actions() {
     let dir = tempfile::tempdir().unwrap();
     let t = team(dir.path()).await;
-    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "editor", "days": 1 }))).await;
+    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "viewer", "days": 1 }))).await;
     let secret = made["secret"].as_str().unwrap().to_string();
     let session = t.owner.cookie.clone().unwrap();
     let mut texts = Vec::new();
@@ -1357,5 +1357,79 @@ async fn space_libraries_share_saved_objects_with_distinct_permissions() {
     for w in [ed, viewer, owner] {
         w.close().await;
     }
+    t.server.stop().await;
+}
+
+/// A service token made as `editor` before tokens became read-only, written straight into the
+/// store (the API no longer makes one).
+fn old_editor_token(t: &Team, id: &str) -> Session {
+    let secret = format!("{id}-secret");
+    let h = format!("{:x}", Sha256::digest(secret.as_bytes()));
+    t.server.state.auth.store.create_token(id, &h, "old ci", &t.alpha, alephgrid_server::auth::SpaceRole::Editor, "test", alephgrid_server::auth::now_ms() + 86_400_000).unwrap();
+    t.server.bearer(&format!("agt_{id}_{secret}"))
+}
+
+/// EA.2: service tokens only read, and only people decide on what agents propose. A token
+/// made as `editor` earlier acts as a viewer on every path: HTTP, WebSocket and the decide
+/// endpoint. Other `Authorization` schemes are refused instead of falling back to the cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_tokens_never_write_and_only_people_decide() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let alpha = t.alpha.clone();
+    let (s, v) = t.owner.post(&format!("/api/spaces/{alpha}/tokens"), json!({ "name": "ci", "role": "editor", "days": 1 })).await;
+    assert_eq!(s, 400, "the API makes only read-only tokens: {v}");
+    let token = old_editor_token(&t, "feedface00000000");
+    assert_eq!(token.get("/api/me").await.1["token"]["role"], "viewer");
+    let (_, list) = t.owner.get(&format!("/api/spaces/{alpha}/tokens")).await;
+    let listed = list.as_array().unwrap().iter().find(|x| x["id"] == "feedface00000000").cloned().unwrap();
+    assert_eq!(listed["role"], "viewer", "listed with the role it acts with: {listed}");
+    // Reads still work; writes are refused over the WebSocket and over HTTP.
+    assert_eq!(token.get(&format!("/api/workbooks/{}", t.wa)).await.0, 200);
+    let mut ws = token.ws(&t.wa).await.unwrap();
+    assert_eq!(ws.hello["role"], "viewer");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    assert_eq!(ws.code("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await.as_deref(), Some("forbidden"));
+    assert_eq!(token.send(Method::DELETE, &format!("/api/workbooks/{}", t.wa), None).await.0, 403);
+    // Deciding needs a person: a token is refused before anything is looked up.
+    let (s, v) = token.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "{v}");
+    // The scheme is case-insensitive; any other scheme is refused, never answered from the cookie.
+    let lower = t.server.bearer("unused");
+    let res = lower.http.get(lower.url("/api/me")).header("authorization", "bearer agt_feedface00000000_feedface00000000-secret").send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let cookie = t.owner.cookie.clone().unwrap();
+    let res = lower
+        .http
+        .get(lower.url("/api/me"))
+        .header("cookie", format!("{}={cookie}", alephgrid_server::auth::SESSION_COOKIE))
+        .header("authorization", "Basic b3duZXI6cGFzc3dvcmQ=")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401, "a Basic header does not fall back to the session cookie");
+    t.server.stop().await;
+}
+
+/// EA.2, `--legacy-writing-tokens`: tokens made as `editor` keep writing for one release, and
+/// each change is recorded as unreviewed automation. They still cannot decide.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_writing_tokens_write_as_labelled_unreviewed_automation() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team_with(dir.path(), |c| c.auth.legacy_writing_tokens = true).await;
+    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "editor", "days": 1 }))).await;
+    let token = t.server.bearer(made["secret"].as_str().unwrap());
+    let mut ws = token.ws(&t.wa).await.unwrap();
+    assert_eq!(ws.hello["role"], "editor");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    ws.ok("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await;
+    let (s, _) = token.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "even a writing token never decides");
+    t.server.state.auth.flush_audit();
+    let events = t.server.state.auth.store.audit_events(Some(&t.org), None, None, 1000).unwrap();
+    let change = events.iter().find(|e| e.action == "workbook_changed" && e.actor.starts_with("token:")).unwrap_or_else(|| panic!("no token change in {events:?}"));
+    assert_eq!(change.detail["unreviewed_automation"], true, "{:?}", change.detail);
+    let person = events.iter().find(|e| e.action == "workbook_changed" && e.actor.starts_with("user:"));
+    assert!(person.is_none_or(|e| e.detail.get("unreviewed_automation").is_none()));
     t.server.stop().await;
 }
