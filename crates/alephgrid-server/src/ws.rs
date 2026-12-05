@@ -472,7 +472,7 @@ pub fn required_caps(op: &Op) -> &'static [Cap] {
 }
 
 /// Where a request runs (see `sched.rs`): `(is_write, class)`; `None` is answered at once.
-fn classify(op: &Op) -> Option<(bool, Class)> {
+pub(crate) fn classify(op: &Op) -> Option<(bool, Class)> {
     use Op::*;
     match op {
         Analyses | Dashboards | Dashboard { .. } | Drill { .. } | XlsxCompatibility | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. } | Presentation { .. } | Functions | FunctionUsage { .. } | Tables | ViewInfo { .. } | Fetch { .. } | Stats { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetCharts { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. }
@@ -1494,8 +1494,13 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                 tokio::task::spawn_blocking(move || s.auth.store.touch_session(&h, 0));
             }
         }
-        if let Some(cap) = required_caps(&envelope.op).iter().find(|c| !space_now.allows(role, **c)) {
-            let e = crate::auth::forbidden(cap.describe());
+        // The command layer decides (E1): capabilities in the space, and the risk the
+        // principal may take (tokens never commit changes).
+        let authorized = {
+            let a = access.lock().unwrap();
+            crate::ops::authorize(&crate::ops::OpCtx { principal: &a.0, role, space: &space_now, mode: crate::ops::Mode::Commit, legacy_writing_tokens: state.auth.config.legacy_writing_tokens }, &envelope.op)
+        };
+        if let Err(e) = authorized {
             outbox.push(error_reply(id, &e, &state.config.data_dir).to_string(), true);
             continue;
         }

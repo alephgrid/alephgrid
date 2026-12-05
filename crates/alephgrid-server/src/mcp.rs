@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth::store::{AgentActivity, AgentConnection, AgentProposal};
-use crate::auth::{bad_request as bad, Cap, Principal, SpaceRole};
+use crate::auth::{bad_request as bad, Cap, Principal};
 use crate::http::{blocking, ApiResult};
 use crate::runtime::hex;
 use crate::state::Shared;
@@ -110,10 +110,9 @@ fn agent_of(state: &Shared, headers: &HeaderMap) -> Result<Agent> {
     if !state.auth.store.verify(secret, &stored) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
         bail!(crate::auth::Denied::Unauthenticated);
     }
-    if state.auth.store.space(&conn.space_id)?.is_none() {
-        bail!(crate::auth::Denied::Unauthenticated);
-    }
-    let principal = Principal::Token { id: format!("agent-{}", conn.id), name: conn.name.clone(), space: conn.space_id.clone(), role: SpaceRole::Viewer, expires_at: conn.expires_at };
+    // Its person's current access, every call (EA.4.4): read and propose at most.
+    let role = crate::governance::scopes::agent_authority(&state.auth, &conn)?;
+    let principal = Principal::Token { id: format!("agent-{}", conn.id), name: conn.name.clone(), space: conn.space_id.clone(), role, expires_at: conn.expires_at };
     Ok(Agent { conn, principal })
 }
 
@@ -689,6 +688,12 @@ fn search(state: &Shared, agent: &Agent, query: &str, limit: usize) -> Result<Va
 type ToolWork = Box<dyn FnOnce(&Shared, &Agent) -> std::result::Result<Value, ToolError> + Send>;
 
 async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::result::Result<Value, ToolError> {
+    // The connection's scopes open tools (EA.4.3); anything not on the list is refused.
+    match crate::governance::scopes::tool_scope(name) {
+        Some(scope) if agent.conn.has_scope(scope) => {}
+        Some(scope) => return Err(tool_err(format!("this connection lacks the {scope:?} scope for {name}"), "ask a space owner for a connection with that scope")),
+        None => return Err(tool_err(format!("unknown tool {name:?}"), "call tools/list for the tools of this server")),
+    }
     let (s, a) = (state.clone(), agent.clone());
     let on = |f: ToolWork| {
         let (s, a) = (s.clone(), a.clone());
@@ -1027,6 +1032,9 @@ pub struct CreateBody {
     #[serde(default)]
     workbooks: Option<Vec<String>>,
     days: u64,
+    /// `read`, optionally `propose`; absent: both.
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
 }
 
 /// Connections the caller manages (owners of their spaces).
@@ -1050,6 +1058,21 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
             if !(1..=crate::auth::MAX_TOKEN_DAYS).contains(&b.days) {
                 bail!(bad(format!("a connection lasts 1 to {} days", crate::auth::MAX_TOKEN_DAYS)));
             }
+            let scopes: Vec<&str> = match &b.scopes {
+                None => vec!["read", "propose"],
+                Some(list) => {
+                    if list.iter().any(|s| s != "read" && s != "propose") {
+                        bail!(bad("an agent connection's scopes are read and propose; agents never write directly"));
+                    }
+                    if !list.iter().any(|s| s == "read") {
+                        bail!(bad("an agent connection always has the read scope"));
+                    }
+                    if list.iter().any(|s| s == "propose") { vec!["read", "propose"] } else { vec!["read"] }
+                }
+            };
+            if !p.is_person() {
+                bail!(crate::auth::forbidden("create agent connections with a token"));
+            }
             let space = match (&b.workbooks, &b.space) {
                 (Some(w), _) if w.is_empty() => bail!(bad("choose at least one workbook, or leave the list out for every workbook of the space")),
                 (Some(w), _) => {
@@ -1067,7 +1090,7 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
             };
             let (sp, _) = state.auth.require_space(&p, &space, Cap::ManageMembers)?;
             let (id, secret) = (crate::auth::random_id(), crate::auth::secret());
-            let conn = state.auth.store.create_agent(&id, &state.auth.store.hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000)?;
+            let conn = state.auth.store.create_agent_scoped(&id, &state.auth.store.hash(&secret), name, &space, b.workbooks.as_deref(), &p.actor(), crate::auth::now_ms() + b.days * 86_400_000, &scopes)?;
             state.auth.audit(&p, "agent_connection_created", Some(&sp.org_id), Some(&space), None, json!({ "connection": id, "name": name, "workbooks": b.workbooks }));
             Ok(json!({ "connection": conn, "secret": format!("{AGENT_PREFIX}{id}_{secret}") }))
         })

@@ -84,6 +84,12 @@ UPDATE sessions SET id = substr(sha256(hash), 1, 16) WHERE id IS NULL;
 UPDATE sessions SET auth_time = created_at WHERE auth_time IS NULL;
 UPDATE sessions SET last_seen = created_at WHERE last_seen IS NULL;
 UPDATE sessions SET amr = via WHERE amr IS NULL;
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS kind VARCHAR DEFAULT 'pat';
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS scopes VARCHAR DEFAULT '[\"read\",\"propose\"]';
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS on_behalf_of VARCHAR;
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS suspended_at BIGINT;
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS suspended_reason VARCHAR;
+UPDATE agent_connections SET on_behalf_of = substr(created_by, 6) WHERE on_behalf_of IS NULL AND created_by LIKE 'user:%';
 CREATE TABLE IF NOT EXISTS signin_throttle(key VARCHAR PRIMARY KEY, failures INTEGER NOT NULL, window_start BIGINT NOT NULL);
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS decide_role VARCHAR DEFAULT 'owner';
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS allow_self_approval BOOLEAN DEFAULT false;
@@ -1356,6 +1362,26 @@ pub struct AgentConnection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<u64>,
+    /// `pat` (a token made in the UI), later `oauth`, `key`.
+    pub kind: String,
+    /// What it may do: `read`, `propose` (docs/AUTH_ARCHITECTURE.md §7.2). There is no
+    /// `write` scope: agents never commit changes.
+    pub scopes: Vec<String>,
+    /// The person it acts for (a user id); absent for connections made in local mode.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    /// Why it is suspended (the person lost access or was disabled); a suspended connection is
+    /// refused until it is revoked or its person regains access.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspended_reason: Option<String>,
+}
+
+impl AgentConnection {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
 }
 
 /// One tool call of an agent connection (M.07 activity, M.08 inspectable work).
@@ -1372,7 +1398,7 @@ pub struct AgentActivity {
     pub detail: serde_json::Value,
 }
 
-const AGENT_COLS: &str = "id, name, space_id, workbooks, created_by, created_at, expires_at, revoked_at, last_used";
+const AGENT_COLS: &str = "id, name, space_id, workbooks, created_by, created_at, expires_at, revoked_at, last_used, kind, scopes, on_behalf_of, suspended_reason";
 
 fn agent_row(r: &duckdb::Row) -> duckdb::Result<AgentConnection> {
     let workbooks: Option<String> = r.get(3)?;
@@ -1386,6 +1412,10 @@ fn agent_row(r: &duckdb::Row) -> duckdb::Result<AgentConnection> {
         expires_at: r.get::<_, i64>(6)? as u64,
         revoked_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
         last_used: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        kind: r.get::<_, Option<String>>(9)?.unwrap_or_else(|| "pat".into()),
+        scopes: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| vec!["read".into()]),
+        on_behalf_of: r.get(11)?,
+        suspended_reason: r.get(12)?,
     })
 }
 
@@ -1395,11 +1425,20 @@ pub const AGENT_ACTIVITY_KEPT: i64 = 2_000;
 impl Store {
     #[allow(clippy::too_many_arguments)]
     pub fn create_agent(&self, id: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64) -> Result<AgentConnection> {
+        self.create_agent_scoped(id, hash, name, space, workbooks, by, expires_at, &["read", "propose"])
+    }
+
+    /// [`Store::create_agent`] with explicit scopes. The person it acts for is its creator when
+    /// that is a user.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_scoped(&self, id: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64, scopes: &[&str]) -> Result<AgentConnection> {
         let w = workbooks.map(serde_json::to_string).transpose()?;
+        let scopes = serde_json::to_string(scopes)?;
+        let person = by.strip_prefix("user:");
         self.txn(|c| {
             c.execute(
-                "INSERT INTO agent_connections (id, hash, name, space_id, workbooks, created_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, hash, name, space, w, by, super::now_ms() as i64, expires_at as i64],
+                "INSERT INTO agent_connections (id, hash, name, space_id, workbooks, created_by, created_at, expires_at, kind, scopes, on_behalf_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pat', ?, ?)",
+                params![id, hash, name, space, w, by, super::now_ms() as i64, expires_at as i64, scopes, person],
             )?;
             Ok(c.query_row(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], agent_row)?)
         })
@@ -1407,7 +1446,7 @@ impl Store {
 
     pub fn agent(&self, id: &str) -> Result<Option<(AgentConnection, String)>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(9)?)))
+            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(13)?)))
                 .optional()?)
         })
     }
@@ -1417,6 +1456,15 @@ impl Store {
             let mut s = c.prepare(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE realm_id = 'default' ORDER BY created_at DESC"))?;
             let rows = s.query_map([], agent_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Suspend a connection with a reason (or clear it with `None`).
+    pub fn suspend_agent(&self, id: &str, reason: Option<&str>) -> Result<()> {
+        self.txn(|c| {
+            let at = reason.map(|_| now_ms() as i64);
+            c.execute("UPDATE agent_connections SET suspended_at = ?, suspended_reason = ? WHERE realm_id = 'default' AND id = ?", params![at, reason, id])?;
+            Ok(())
         })
     }
 

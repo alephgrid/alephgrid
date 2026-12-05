@@ -1,0 +1,4 @@
+//! The governance plane (docs/TARGET_ARCHITECTURE.md §5): who may do what as an agent,
+//! budgets, runs, changesets and the receipt ledger.
+
+pub mod scopes;

@@ -134,8 +134,10 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
     try { all = (await api.agents()).filter((c) => c.space_id === space.id); } catch (e) { error.textContent = (e as Error).message; }
     const label = (c: AgentConnection) => c.workbooks ? c.workbooks.map((id) => workbooks.find((w) => w.id === id)?.name ?? id).join(", ") : "every workbook";
     list.replaceChildren(...(all.length ? all.map((c) => el("div", { class: "member-row agent-row", role: "row" },
-      el("span", { role: "cell" }, el("strong", {}, c.name), el("span", { class: "muted agent-scope" }, ` reads ${label(c)}`)),
-      el("span", { role: "cell", class: "muted" }, c.revoked_at ? "revoked" : c.expires_at < Date.now() ? "expired" : `until ${new Date(c.expires_at).toLocaleDateString()}`),
+      el("span", { role: "cell" }, el("strong", {}, c.name),
+        el("span", { class: "muted agent-scope" }, ` ${c.scopes.includes("propose") ? "reads and proposes changes to" : "reads"} ${label(c)}`),
+        el("span", { class: "muted agent-scope" }, c.on_behalf_of ? " · acts for its creator" : " · not tied to a person")),
+      el("span", { role: "cell", class: "muted" }, c.revoked_at ? "revoked" : c.suspended_reason ? `suspended (${c.suspended_reason.replace(/_/g, " ")})` : c.expires_at < Date.now() ? "expired" : `until ${new Date(c.expires_at).toLocaleDateString()}`),
       el("span", { role: "cell", class: "muted" }, `last used ${when(c.last_used)}`),
       el("span", { role: "cell", class: "agent-actions" },
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
