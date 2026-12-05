@@ -104,6 +104,11 @@ impl Ledger {
         &self.kid
     }
 
+    /// Hex Ed25519 signature of `data` with the receipt key (anchors sign the chain head).
+    pub fn sign_hex(&self, data: &[u8]) -> String {
+        alephgrid_auth::hex(&self.key.sign(data).to_bytes())
+    }
+
     /// The public key, as served at `/.well-known/alephgrid/receipts.pub`.
     pub fn public(&self) -> Value {
         json!({ "alg": ALG, "kid": self.kid, "public_key": alephgrid_auth::hex(self.key.verifying_key().as_bytes()) })
@@ -151,6 +156,11 @@ fn create_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     f.write_all(&seed[..])?;
     f.sync_all()?;
     Ok(seed)
+}
+
+/// The chain's head: `(seq, hash)` of the newest entry.
+pub fn head(store: &Store) -> Result<Option<(u64, String)>> {
+    store.txn(|c| Ok(c.query_row("SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))).optional()?))
 }
 
 /// Every entry, oldest first (`after`: only entries with a larger `seq`).

@@ -8,6 +8,7 @@
 
 pub mod hash;
 pub mod keys;
+pub mod ticket;
 pub mod webauthn;
 
 pub use hash::{ct_eq, Pepper};

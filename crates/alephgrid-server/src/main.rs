@@ -238,6 +238,32 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_ALLOW_STATIC_AGENT_TOKENS_REMOTE")]
     allow_static_agent_tokens_remote: bool,
 
+    /// Cluster mode: this node's address as its peers reach it (https://node-a:7878).
+    #[arg(long, env = "ALEPHGRID_CLUSTER_NODE", value_name = "URL")]
+    cluster_node: Option<String>,
+
+    /// Cluster mode: the other nodes' addresses, comma separated.
+    #[arg(long, env = "ALEPHGRID_CLUSTER_PEERS", value_name = "URLS", value_delimiter = ',')]
+    cluster_peers: Vec<String>,
+
+    /// Cluster mode: a file with the peers' ticket keys (their
+    /// /.well-known/alephgrid/keys.json documents merged into {"keys": [...]}).
+    #[arg(long, env = "ALEPHGRID_CLUSTER_TRUST", value_name = "FILE")]
+    cluster_trust: Option<PathBuf>,
+
+    /// Post an event (ids, counts and the review link; never rows) here when an agent
+    /// proposes a change or a person decides on one. Each carries a signed ticket.
+    #[arg(long, env = "ALEPHGRID_NOTIFY_WEBHOOK", value_name = "URL")]
+    notify_webhook: Option<String>,
+
+    /// Post the receipt chain's signed head here every --anchor-minutes, so history before
+    /// it cannot be rewritten unnoticed.
+    #[arg(long, env = "ALEPHGRID_ANCHOR_URL", value_name = "URL")]
+    anchor_url: Option<String>,
+
+    #[arg(long, env = "ALEPHGRID_ANCHOR_MINUTES", default_value_t = 10)]
+    anchor_minutes: u64,
+
     /// File holding the 32-byte master key that every stored secret (sessions, tokens, agent
     /// connections, invitations) is hashed under. Default: `.control/keys/master.key` in the
     /// data directory, made at first start. Back it up apart from the data. The key can
@@ -393,6 +419,8 @@ async fn main() -> Result<()> {
     let public_url = config.auth.public_url.clone();
     let state = AppState::new(config)?;
     let janitor = alephgrid_server::state::start_janitor(&state);
+    let _cluster = alephgrid_server::cluster::start(&state)?;
+    let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
     let default_space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
 
     let mut open_path = String::new();
@@ -557,6 +585,21 @@ fn build_config(cli: &Cli) -> Result<Config> {
         allow_static_agent_tokens_remote: cli.allow_static_agent_tokens_remote,
     };
     config.allow_sql = !cli.disable_sql;
+    if let Some(node) = &cli.cluster_node {
+        if cli.cluster_peers.is_empty() {
+            anyhow::bail!("--cluster-node needs --cluster-peers");
+        }
+        config.cluster = Some(alephgrid_server::cluster::ClusterConfig { node: node.trim_end_matches('/').to_string(), peers: cli.cluster_peers.clone(), trust_file: cli.cluster_trust.clone() });
+    }
+    for (flag, url) in [("--notify-webhook", &cli.notify_webhook), ("--anchor-url", &cli.anchor_url)] {
+        if let Some(u) = url {
+            if !u.starts_with("https://") && !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+                anyhow::bail!("{flag} must be an https URL (http only on this machine)");
+            }
+        }
+    }
+    config.notify_webhook = cli.notify_webhook.clone();
+    config.anchor_url = cli.anchor_url.clone();
     config.memory_budget = cli.memory_budget;
     config.threads = cli.threads;
     config.temp_budget = Some(cli.temp_budget);

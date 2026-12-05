@@ -300,6 +300,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
+        .route("/.well-known/alephgrid/keys.json", get(ticket_keys))
+        .route("/internal/cluster/epoch", post(crate::cluster::epoch))
         .route("/.well-known/jwks.json", get(jwks))
         .route("/.well-known/oauth-authorization-server", get(crate::auth::oauth::as_metadata))
         .route("/.well-known/oauth-protected-resource", get(crate::auth::oauth::resource_metadata))
@@ -1371,6 +1373,13 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
 }
 
 /// `/.well-known/alephgrid/receipts.pub`: the receipt public key (alg, kid, hex).
+/// `/.well-known/alephgrid/keys.json`: the ticket key other nodes trust (EA.14.4).
+async fn ticket_keys(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let t = state.auth.tickets.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no ticket key"))?;
+    let issuer = state.config.cluster.as_ref().map(|c| c.node.clone()).or_else(|| state.auth.config.public_url.clone()).unwrap_or_default();
+    Ok(Json(t.keys_json(&issuer)))
+}
+
 async fn receipts_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
     Ok(Json(l.public()))

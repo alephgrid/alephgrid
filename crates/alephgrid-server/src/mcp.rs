@@ -1195,6 +1195,7 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
                 rpc_error(&id, -32602, format!("unknown tool {name:?}"))
             } else {
                 let out = call(&state, &agent, &name, &args).await;
+                state.metrics.inc("alephgrid_mcp_tool_calls_total", &[("tool", crate::metrics::tool_label(&name)), ("outcome", if out.is_ok() { "ok" } else { "refused" })]);
                 if let Some(w) = args.get("workbook").and_then(Value::as_str) {
                     if let Ok(h) = state.get(w) {
                         let _ = h.events.send(crate::ws::Event::AgentActivity { connection: agent.conn.id.clone(), agent: agent.conn.name.clone(), tool: name.clone(), ok: out.is_ok() });

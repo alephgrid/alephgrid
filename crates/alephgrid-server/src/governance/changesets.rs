@@ -53,6 +53,7 @@ async fn on_workbook<T: Send + 'static>(state: &Shared, workbook: &str, class: C
 }
 
 fn notify(state: &Shared, workbook: &str, changeset: &str, cs_state: &str) {
+    state.metrics.inc("alephgrid_changesets_total", &[("event", crate::metrics::changeset_label(cs_state))]);
     if let Ok(h) = state.get(workbook) {
         let _ = h.events.send(crate::ws::Event::ChangesetChanged { origin: 0, changeset: changeset.to_string(), state: cs_state.to_string() });
     }
@@ -129,6 +130,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         .await??;
     }
     notify(state, workbook, &cs.id, &cs.state);
+    super::plane::changeset_event(state, workbook, &cs.id, &cs.state, Some(&cs.title), Some(&alephgrid_core::changeset::effect_summary(&cs.effect)));
     let mut v = view(workbook, &cs);
     v["note"] = json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.");
     Ok(v)
@@ -260,6 +262,9 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     .await?;
     let (v, revision) = outcome;
     let cs_state = v["state"].as_str().unwrap_or("").to_string();
+    if let Some(created) = v["created_at"].as_u64() {
+        state.metrics.observe("alephgrid_changeset_decision_seconds", &[], std::time::Duration::from_millis(crate::auth::now_ms().saturating_sub(created)));
+    }
     {
         let (s, i, a, st, r) = (state.clone(), id.to_string(), actor.clone(), cs_state.clone(), v["reason"].clone());
         let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, &st, &a, Some(&json!({ "reason": r })))).await;
@@ -270,6 +275,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         }
     }
     notify(state, workbook, id, &cs_state);
+    super::plane::changeset_event(state, workbook, id, &cs_state, None, None);
     let action = match cs_state.as_str() {
         "applied" => "changeset_applied",
         "stale" => "changeset_stale",

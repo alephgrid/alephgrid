@@ -148,6 +148,8 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("DELETE", "/scim/v2/Groups/{id}", "scim", "Delete group", "scim", "write"),
     ("GET", "/api/workbooks/{id}/regions/{region}/rows", "workbooks", "Region rows", "session", "read"),
     ("POST", "/api/workbooks/{id}/regions/{region}/refresh", "workbooks", "Refresh lake region", "session", "write"),
+    ("GET", "/.well-known/alephgrid/keys.json", "well-known", "Ticket keys", "none", "read"),
+    ("POST", "/internal/cluster/epoch", "cluster", "Peer epoch", "ticket", "write"),
 ];
 
 fn parameters(path: &str) -> Vec<Value> {
@@ -166,6 +168,7 @@ pub fn document(base: &str) -> Value {
             "none" => json!([]),
             "agent" => json!([{ "agentToken": [] }, { "oauth": ["read"] }]),
             "scim" => json!([{ "scimToken": [] }]),
+            "ticket" => json!([{ "ticket": [] }]),
             _ => json!([{ "session": [] }, { "serviceToken": [] }]),
         };
         let mut op = json!({
@@ -204,6 +207,7 @@ pub fn document(base: &str) -> Value {
             "securitySchemes": {
                 "session": { "type": "apiKey", "in": "cookie", "name": "__Host-alephgrid_session", "description": "A person's browser session; changes also need the X-Alephgrid-CSRF header." },
                 "serviceToken": { "type": "http", "scheme": "bearer", "description": "agt_… service token (read-only)." },
+                "ticket": { "type": "http", "scheme": "bearer", "description": "A PASETO v4.public ticket from a trusted node (keys at /.well-known/alephgrid/keys.json)." },
                 "scimToken": { "type": "http", "scheme": "bearer", "description": "ags_… SCIM provisioning token (POST /api/admin/scim/token)." },
                 "agentToken": { "type": "http", "scheme": "bearer", "description": "agc_… agent connection (loopback only unless allowed), or ago_… OAuth access token." },
                 "oauth": {

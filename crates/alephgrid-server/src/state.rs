@@ -927,6 +927,12 @@ pub struct Config {
     pub sheet_copy_rows: usize,
     /// Sign-in and sessions.
     pub auth: crate::auth::AuthConfig,
+    /// Cluster mode (`--cluster-node`): peers told about changes of access.
+    pub cluster: Option<crate::cluster::ClusterConfig>,
+    /// Where proposal notifications go (`--notify-webhook`), if anywhere.
+    pub notify_webhook: Option<String>,
+    /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
+    pub anchor_url: Option<String>,
     /// Default limits of every space (7.07); a space's own override wins.
     pub quota: crate::quota::QuotaLimits,
     pub allow_sql: bool,
@@ -989,6 +995,9 @@ impl Config {
             data_dir: data_dir.into(),
             sheet_copy_rows: crate::ws::SHEET_COPY_ROWS,
             auth: crate::auth::AuthConfig::default(),
+            cluster: None,
+            notify_webhook: None,
+            anchor_url: None,
             quota: crate::quota::QuotaLimits::default(),
             allow_sql: true,
             memory_budget: None,
@@ -1294,6 +1303,7 @@ impl AppState {
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
         auth.ledger = Some(crate::governance::ledger::Ledger::open(&control)?);
         auth.wid = Some(crate::governance::broker::Wid::open(&control)?);
+        auth.tickets = Some(crate::auth::tickets::Tickets::open(&control)?);
         if config.auth.mode == crate::auth::AuthMode::Local && !config.auth.trust_loopback {
             auth.local = Some(crate::auth::local::LocalAuth::new(&control)?);
         }

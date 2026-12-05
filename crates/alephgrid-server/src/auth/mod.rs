@@ -28,6 +28,7 @@ pub mod realm;
 pub mod routes;
 pub mod scim;
 pub mod store;
+pub mod tickets;
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
@@ -381,6 +382,10 @@ pub struct Auth {
     pub wid: Option<crate::governance::broker::Wid>,
     /// Agent tokens that verified recently (EA.5.6), valid only at the current epoch.
     pub tokens: cache::TokenCache<store::AgentConnection>,
+    /// The ticket key (EA.14.4); set by the server at start.
+    pub tickets: Option<tickets::Tickets>,
+    /// Changes of access made on this node (not those a cluster peer reported).
+    local_bumps: std::sync::atomic::AtomicU64,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -551,6 +556,8 @@ impl Auth {
             ledger: None,
             wid: None,
             tokens: cache::TokenCache::default(),
+            tickets: None,
+            local_bumps: std::sync::atomic::AtomicU64::new(0),
         };
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;
@@ -582,7 +589,18 @@ impl Auth {
 
     /// Note a change that may alter someone's access.
     pub fn bump(&self) {
+        self.local_bumps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// A cluster peer reported a change of access: move the epoch without passing it on.
+    pub fn bump_from_peer(&self) {
+        self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// How many changes of access this node made since start.
+    pub fn local_bumps(&self) -> u64 {
+        self.local_bumps.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Notified at every [`Auth::bump`].

@@ -421,6 +421,26 @@ receipt key (`receipts.key`) and the workload identity key (`wid.key`) are separ
    and copy the workbook across (see "Restore from a backup", step 5). Restoring is per data
    directory, so do not restore over the live one.
 
+### Cluster mode (first part)
+
+Several servers can tell each other when access changes, so a revoked agent or a disabled
+person is refused on every node at once rather than after the 30-second token cache limit.
+Start each node with `--cluster-node https://this-node`, `--cluster-peers https://a,https://b`
+and `--cluster-trust peers.json` (the peers' `/.well-known/alephgrid/keys.json` documents
+merged into one `{"keys": [...]}`). Nodes sign each message with their ticket key
+(`.control/keys/ticket.key`, PASETO v4.public, 5 minutes at most, used once). A lost message
+delays a revocation by at most 30 seconds. Nodes do not yet share one control database.
+
+### Notifications and receipt anchoring
+
+- `--notify-webhook URL` posts an event when an agent proposes a change and when a person
+  decides: ids, state, title, row counts and the review link, never rows. Each carries an
+  `Alephgrid-Ticket` header (audience = the URL, scope `notify`, `body_sha256` of the body);
+  check it with the server's `/.well-known/alephgrid/keys.json`.
+- `--anchor-url URL` posts the receipt chain's head (sequence number and hash, signed with the
+  receipt key) every `--anchor-minutes` (10) when it moved. Whoever keeps those heads can
+  later show that history before them was not rewritten.
+
 ## Limits
 
 - One process and one machine. Workbooks are distributed only in a cluster deployment (not part

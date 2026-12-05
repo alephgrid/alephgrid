@@ -54,7 +54,34 @@ const HELP: &[(&str, &str, &str)] = &[
     ("alephgrid_imports_total", "counter", "File imports, by result."),
     ("alephgrid_import_bytes_total", "counter", "Bytes of files imported successfully."),
     ("alephgrid_disk_reserve_releases_total", "counter", "Times the disk reserve was given back because the disk filled up."),
+    ("alephgrid_mcp_tool_calls_total", "counter", "Agent tool calls, by tool and outcome."),
+    ("alephgrid_changesets_total", "counter", "Changesets by what happened: proposed, applied, rejected, stale, withdrawn, reverted."),
+    ("alephgrid_changeset_decision_seconds", "histogram", "Time from a changeset's proposal to a person's decision."),
+    ("alephgrid_token_cache_total", "counter", "Agent token checks answered by the verified cache (hit) or the store (miss)."),
 ];
+
+/// Changeset events counted in `alephgrid_changesets_total`.
+pub const CHANGESET_EVENTS: [&str; 6] = ["proposed", "applied", "rejected", "stale", "withdrawn", "reverted"];
+
+/// A changeset state as a fixed label (anything else is `other`).
+pub fn changeset_label(state: &str) -> &'static str {
+    match state {
+        "pending" | "proposed" => "proposed",
+        "applied" => "applied",
+        "rejected" => "rejected",
+        "stale" => "stale",
+        "withdrawn" => "withdrawn",
+        "reverted" => "reverted",
+        _ => "other",
+    }
+}
+
+/// A tool name as a fixed label: one of the server's tools, or `unknown`.
+pub fn tool_label(name: &str) -> &'static str {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| crate::mcp::tool_list().iter().filter_map(|t| t["name"].as_str()).map(|n| &*Box::leak(n.to_string().into_boxed_str())).collect());
+    names.iter().copied().find(|n| *n == name).unwrap_or("unknown")
+}
 
 pub fn failure_label(kind: FailureKind) -> &'static str {
     match kind {
@@ -139,6 +166,10 @@ impl Metrics {
         }
         m.add("alephgrid_import_bytes_total", &[], 0);
         m.add("alephgrid_disk_reserve_releases_total", &[], 0);
+        for e in CHANGESET_EVENTS {
+            m.add("alephgrid_changesets_total", &[("event", e)], 0);
+        }
+        m.histogram("alephgrid_changeset_decision_seconds", &[]);
         m
     }
 
@@ -246,6 +277,9 @@ fn b(v: bool) -> f64 {
 
 /// Everything read at scrape time (blocking: readiness writes a small file).
 pub fn gauges(state: &Shared) -> Vec<Gauge> {
+    let (hits, misses) = state.auth.tokens.stats();
+    state.metrics.set("alephgrid_token_cache_total", &[("result", "hit")], hits);
+    state.metrics.set("alephgrid_token_cache_total", &[("result", "miss")], misses);
     let c = &state.controller;
     let ready = crate::health::readiness(state);
     let (budget, reserved, uploads, upload_budget) = c.budget_use();
