@@ -179,7 +179,7 @@ fn format_amz(secs: u64) -> String {
     format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
-fn env_keys() -> Result<AwsKeys> {
+pub(crate) fn env_keys() -> Result<AwsKeys> {
     let id = std::env::var("AWS_ACCESS_KEY_ID").map_err(|_| anyhow!("credential_chain for Athena reads AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY from the server's environment; neither is set"))?;
     let secret = std::env::var("AWS_SECRET_ACCESS_KEY").map_err(|_| anyhow!("AWS_SECRET_ACCESS_KEY is not set"))?;
     Ok(AwsKeys { key_id: id, secret: zeroize::Zeroizing::new(secret), session_token: std::env::var("AWS_SESSION_TOKEN").ok().map(zeroize::Zeroizing::new) })

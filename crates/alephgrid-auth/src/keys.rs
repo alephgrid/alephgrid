@@ -19,11 +19,57 @@ use zeroize::Zeroizing;
 pub const KEY_LEN: usize = 32;
 
 /// Where the master key comes from.
+///
+/// A rotation (docs/AUTH_ARCHITECTURE.md §11.4) is crash safe in three steps: the provider
+/// stores a new key aside ([`stage_next`](KeyProvider::stage_next)), the control database is
+/// rekeyed to it in one transaction, and the provider makes it current
+/// ([`promote`](KeyProvider::promote)). At start, a staged key the database already uses is
+/// promoted; any other staged key is discarded.
 pub trait KeyProvider: Send + Sync {
     /// The master key. Zeroed when dropped.
     fn master(&self) -> Result<Zeroizing<[u8; KEY_LEN]>>;
-    /// What holds it, for logs: `file`, `value`.
+    /// What holds it, for logs: `file`, `value`, `keychain`, `command`, `kms:<key>`.
     fn id(&self) -> &str;
+    /// Make and store a new master key aside, not yet in use; returns a provider for it.
+    fn stage_next(&self) -> Result<Box<dyn KeyProvider>> {
+        bail!("the master key held by {} cannot be rotated by Alephgrid; rotate it where it is kept", self.id())
+    }
+    /// The staged key of a rotation that stopped before its last step, if any.
+    fn staged(&self) -> Result<Option<Box<dyn KeyProvider>>> {
+        Ok(None)
+    }
+    /// Make the staged key the master key.
+    fn promote(&self) -> Result<()> {
+        bail!("the master key held by {} cannot be rotated by Alephgrid", self.id())
+    }
+    /// Throw away the staged key.
+    fn discard_staged(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A provider shared by reference (so [`KeySource`] stays `Clone`).
+struct SharedProvider(std::sync::Arc<dyn KeyProvider>);
+
+impl KeyProvider for SharedProvider {
+    fn master(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        self.0.master()
+    }
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+    fn stage_next(&self) -> Result<Box<dyn KeyProvider>> {
+        self.0.stage_next()
+    }
+    fn staged(&self) -> Result<Option<Box<dyn KeyProvider>>> {
+        self.0.staged()
+    }
+    fn promote(&self) -> Result<()> {
+        self.0.promote()
+    }
+    fn discard_staged(&self) -> Result<()> {
+        self.0.discard_staged()
+    }
 }
 
 /// The master key in a file of exactly 32 bytes, created on first use when allowed.
@@ -52,6 +98,30 @@ impl KeyProvider for FileKeyProvider {
 
     fn id(&self) -> &str {
         "file"
+    }
+
+    fn stage_next(&self) -> Result<Box<dyn KeyProvider>> {
+        let next = next_path(&self.path);
+        write_new_key(&next)?;
+        Ok(Box::new(FileKeyProvider { path: next, create: false }))
+    }
+
+    fn staged(&self) -> Result<Option<Box<dyn KeyProvider>>> {
+        let next = next_path(&self.path);
+        Ok(next.exists().then(|| Box::new(FileKeyProvider { path: next, create: false }) as Box<dyn KeyProvider>))
+    }
+
+    fn promote(&self) -> Result<()> {
+        promote_key(&next_path(&self.path), &self.path)
+    }
+
+    fn discard_staged(&self) -> Result<()> {
+        let next = next_path(&self.path);
+        match std::fs::remove_file(&next) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow!(e)).with_context(|| format!("removing {}", next.display())),
+        }
     }
 }
 
@@ -154,6 +224,8 @@ pub enum KeySource {
     File(PathBuf),
     /// `ALEPHGRID_MASTER_KEY`: 64 hex characters.
     Value(Zeroizing<String>),
+    /// A keychain, a command or a KMS (the server builds these; this crate stays pure).
+    External(std::sync::Arc<dyn KeyProvider>),
 }
 
 impl std::fmt::Debug for KeySource {
@@ -162,6 +234,7 @@ impl std::fmt::Debug for KeySource {
             KeySource::Default => f.write_str("Default"),
             KeySource::File(p) => f.debug_tuple("File").field(p).finish(),
             KeySource::Value(_) => f.write_str("Value(<redacted>)"),
+            KeySource::External(p) => f.debug_tuple("External").field(&p.id()).finish(),
         }
     }
 }
@@ -177,7 +250,7 @@ impl KeySource {
         match self {
             KeySource::Default => Some(Self::default_path(control_dir)),
             KeySource::File(p) => Some(p.clone()),
-            KeySource::Value(_) => None,
+            KeySource::Value(_) | KeySource::External(_) => None,
         }
     }
 
@@ -187,6 +260,7 @@ impl KeySource {
             KeySource::Default => Box::new(FileKeyProvider { path: Self::default_path(control_dir), create: true }),
             KeySource::File(p) => Box::new(FileKeyProvider { path: p.clone(), create: false }),
             KeySource::Value(v) => Box::new(ValueKeyProvider::parse(v)?),
+            KeySource::External(p) => Box::new(SharedProvider(p.clone())),
         })
     }
 }

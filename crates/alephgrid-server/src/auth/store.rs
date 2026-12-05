@@ -584,10 +584,8 @@ impl Store {
             Some(v) => v.parse().map_err(|_| anyhow::anyhow!("unexpected auth.pepper_version {v:?}"))?,
             None => PEPPER_VERSION,
         };
-        if let Some(key_path) = key.path(dir) {
-            super::keys::finish_pending_rotation(&conn, &key_path)?;
-        }
         let provider = key.provider(dir)?;
+        super::keys::finish_pending_rotation(&conn, provider.as_ref())?;
         let master = provider.master().context("loading the master key")?;
         let pepper = alephgrid_auth::Pepper::from_master(&master, pepper_version);
         let version_of = |key: &str| -> Result<u32> {

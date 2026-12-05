@@ -66,7 +66,8 @@ pub fn start_anchoring(state: &Shared, every: Duration) -> Option<tokio::task::J
                 let Some((seq, hash)) = crate::governance::ledger::head(&st.auth.store)? else { return Ok(None) };
                 let server = st.auth.config.public_url.clone().unwrap_or_default();
                 let statement = format!("alephgrid-anchor\n{server}\n{seq}\n{hash}");
-                Ok(Some(json!({ "server": server, "seq": seq, "head": hash, "at_ms": crate::auth::now_ms(), "kid": ledger.kid(), "public": ledger.public(), "sig": ledger.sign_hex(statement.as_bytes()) })))
+                Ok(Some(json!({ "server": server, "seq": seq, "head": hash, "at_ms": crate::auth::now_ms(), "kid": ledger.kid(), "public": ledger.public(), "sig": ledger.sign_hex(statement.as_bytes()),
+                    "pq_kid": ledger.pq_kid(), "pq_sig": ledger.pq_sign_hex(b"alephgrid-anchor", statement.as_bytes()).ok() })))
             })
             .await;
             if let Ok(Ok(Some(h))) = head {

@@ -150,35 +150,31 @@ impl Store {
     }
 }
 
-/// Finish or undo a rotation that stopped before renaming `master.key.next` (called at start,
-/// before the master key is read). The database says which key it was rekeyed to.
-pub fn finish_pending_rotation(c: &Connection, key_path: &Path) -> Result<()> {
-    let next = alephgrid_auth::keys::next_path(key_path);
-    if !next.exists() {
-        return Ok(());
-    }
-    let new = alephgrid_auth::keys::FileKeyProvider { path: next.clone(), create: false };
-    let master = alephgrid_auth::KeyProvider::master(&new)?;
+/// Finish or undo a rotation that stopped before its last step (called at start, before the
+/// master key is read). The database says which key it was rekeyed to.
+pub fn finish_pending_rotation(c: &Connection, provider: &dyn alephgrid_auth::KeyProvider) -> Result<()> {
+    let Some(staged) = provider.staged()? else { return Ok(()) };
+    let master = staged.master()?;
     let pepper = alephgrid_auth::Pepper::from_master(&master, version(c, "auth.pepper_version")?);
     if setting(c, "auth.pepper_fingerprint")?.as_deref() == Some(pepper.fingerprint().as_str()) {
-        tracing::warn!("finishing a master key rotation that stopped before its last step");
-        alephgrid_auth::keys::promote_key(&next, key_path)
+        tracing::warn!("finishing a master key rotation ({}) that stopped before its last step", provider.id());
+        provider.promote()
     } else {
-        tracing::warn!("removing {}: a master key rotation stopped before it changed anything", next.display());
-        std::fs::remove_file(&next).with_context(|| format!("removing {}", next.display()))
+        tracing::warn!("discarding a staged master key ({}): its rotation stopped before it changed anything", provider.id());
+        provider.discard_staged()
     }
 }
 
 /// Offline: write a new master key and rekey the control database (`alephgrid keys
 /// rotate-master`, or `compromise` with `compromise = true`). The server must be stopped.
 pub fn rotate_master(control_dir: &Path, key: &alephgrid_auth::KeySource, compromise: bool) -> Result<Rotated> {
-    let Some(key_path) = key.path(control_dir) else {
-        bail!("the master key is given in ALEPHGRID_MASTER_KEY; keep it in a file (--master-key-file) to rotate it here");
-    };
+    if matches!(key, alephgrid_auth::KeySource::Value(_)) {
+        bail!("the master key is given in ALEPHGRID_MASTER_KEY; keep it in a file (--master-key-file), a keychain or a KMS to rotate it here");
+    }
     let db = control_dir.join("control.duckdb");
     let store = Store::open_keyed(&db, &[], key).with_context(|| format!("opening {} (is the server stopped?)", db.display()))?;
-    let next_path = alephgrid_auth::keys::next_path(&key_path);
-    let new_master = alephgrid_auth::keys::write_new_key(&next_path)?;
+    let provider = key.provider(control_dir)?;
+    let new_master = provider.stage_next()?.master()?;
     let result = store.txn(|c| {
         let pepper_v = version(c, "auth.pepper_version")? + 1;
         let enc_v = version(c, "auth.enc_version")? + 1;
@@ -204,12 +200,12 @@ pub fn rotate_master(control_dir: &Path, key: &alephgrid_auth::KeySource, compro
     let rotated = match result {
         Ok(r) => r,
         Err(e) => {
-            let _ = std::fs::remove_file(&next_path);
+            let _ = provider.discard_staged();
             return Err(e);
         }
     };
     drop(store);
-    alephgrid_auth::keys::promote_key(&next_path, &key_path)?;
+    provider.promote()?;
     if compromise {
         // A new workload identity key at next start; third parties fetch it from the JWKS.
         let wid = control_dir.join("keys").join("wid.key");

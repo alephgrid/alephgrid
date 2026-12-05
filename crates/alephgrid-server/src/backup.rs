@@ -370,6 +370,9 @@ struct KeyBundle {
     master: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipts: Option<String>,
+    /// The post-quantum receipt key's seed (`receipts.mldsa.key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipts_pq: Option<String>,
 }
 
 fn passphrase_key(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
@@ -388,12 +391,16 @@ fn passphrase_key(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> 
 pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySource, passphrase: &str) -> Result<()> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     let master = key.provider(control_dir)?.master().context("loading the master key")?;
-    let receipts = match std::fs::read(control_dir.join("keys").join("receipts.key")) {
-        Ok(b) => Some(alephgrid_auth::hex(&zeroize::Zeroizing::new(b))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).context("reading the receipt key"),
+    let read = |name: &str| -> Result<Option<String>> {
+        match std::fs::read(control_dir.join("keys").join(name)) {
+            Ok(b) => Ok(Some(alephgrid_auth::hex(&zeroize::Zeroizing::new(b)))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {name}")),
+        }
     };
-    let bundle = zeroize::Zeroizing::new(serde_json::to_vec(&KeyBundle { master: alephgrid_auth::hex(&master[..]), receipts })?);
+    let receipts = read("receipts.key")?;
+    let receipts_pq = read("receipts.mldsa.key")?;
+    let bundle = zeroize::Zeroizing::new(serde_json::to_vec(&KeyBundle { master: alephgrid_auth::hex(&master[..]), receipts, receipts_pq })?);
     let (m_kib, t, p) = (64 * 1024, 3, 1);
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
@@ -424,7 +431,11 @@ pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySour
 }
 
 /// The keys in a backup's `keys.sealed`: `(master key as hex, receipt key bytes)`.
-pub fn read_keys(src: &Path, passphrase: &str) -> Result<(zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<Vec<u8>>>)> {
+/// The keys in a backup: the master key (hex), the receipt key and the post-quantum receipt
+/// key, when present.
+pub type BackedUpKeys = (zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<Vec<u8>>>, Option<zeroize::Zeroizing<Vec<u8>>>);
+
+pub fn read_keys(src: &Path, passphrase: &str) -> Result<BackedUpKeys> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     let sealed: SealedKeys = serde_json::from_slice(&std::fs::read(src.join(KEYS_FILE)).with_context(|| format!("{} has no {KEYS_FILE}", src.display()))?)?;
     if sealed.format != 1 || sealed.kdf != "argon2id" {
@@ -443,7 +454,8 @@ pub fn read_keys(src: &Path, passphrase: &str) -> Result<(zeroize::Zeroizing<Str
         .map_err(|_| anyhow::anyhow!("the passphrase does not open {KEYS_FILE}"))?;
     let bundle: KeyBundle = serde_json::from_slice(plain)?;
     let receipts = bundle.receipts.map(|r| alephgrid_auth::unhex(&r).map(zeroize::Zeroizing::new).context("receipt key")).transpose()?;
-    Ok((zeroize::Zeroizing::new(bundle.master), receipts))
+    let receipts_pq = bundle.receipts_pq.map(|r| alephgrid_auth::unhex(&r).map(zeroize::Zeroizing::new).context("post-quantum receipt key")).transpose()?;
+    Ok((zeroize::Zeroizing::new(bundle.master), receipts, receipts_pq))
 }
 
 /// Restore a backup and, when it holds `keys.sealed` and a passphrase is given, its keys:
@@ -453,7 +465,7 @@ pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeyS
     let Some(passphrase) = passphrase.filter(|_| src.join(KEYS_FILE).exists()) else {
         return restore_keyed(src, data_dir, key);
     };
-    let (master, receipts) = read_keys(src, passphrase)?;
+    let (master, receipts, receipts_pq) = read_keys(src, passphrase)?;
     let manifest = restore_keyed(src, data_dir, &alephgrid_auth::KeySource::Value(master.clone()))?;
     let keys = data_dir.join(".control").join("keys");
     std::fs::create_dir_all(&keys)?;
@@ -475,6 +487,9 @@ pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeyS
     }
     if let Some(r) = receipts {
         write("receipts.key", &r)?;
+    }
+    if let Some(r) = receipts_pq {
+        write("receipts.mldsa.key", &r)?;
     }
     Ok(manifest)
 }

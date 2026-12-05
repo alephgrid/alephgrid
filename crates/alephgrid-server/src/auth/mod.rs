@@ -25,6 +25,7 @@ pub mod local;
 pub mod oauth;
 pub mod oidc;
 pub mod passkeys;
+pub mod providers;
 pub mod realm;
 pub mod routes;
 pub mod scim;

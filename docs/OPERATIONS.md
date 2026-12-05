@@ -391,7 +391,31 @@ the UI. An instance admin who lost theirs:
 
 The master key (`.control/keys/master.key`) is the root of every derived key: the pepper that
 stored secrets are hashed under, `mac` (sign-in flows) and `enc` (sealed lake credentials). The
-receipt key (`receipts.key`) and the workload identity key (`wid.key`) are separate files.
+receipt keys (`receipts.key`, Ed25519, and `receipts.mldsa.key`, ML-DSA-65) and the workload
+identity key (`wid.key`) are separate files.
+
+**Where the master key lives.** Give one of:
+
+| Flag | Where | Rotated by `keys rotate-master` |
+|---|---|---|
+| (none) | `.control/keys/master.key`, made at first start | yes |
+| `--master-key-file FILE` | a file you manage | yes |
+| `ALEPHGRID_MASTER_KEY` | 64 hex characters in the environment | no |
+| `--master-key-keychain SERVICE[/ACCOUNT]` | the macOS keychain, or the Secret Service (`secret-tool`) on Linux; made at first start | yes |
+| `--master-key-command CMD` | the first line a command prints (Vault, 1Password, a hardware token) | no: rotate it where it is kept |
+| `--master-key-kms KEY` | wrapped by an AWS KMS key: only `.control/keys/master.key.kms` is on disk, and each start calls KMS `Decrypt` | yes |
+
+With KMS, the server reads AWS credentials from its environment and the region from the key
+ARN, `--master-key-kms-region` or `AWS_REGION`. Losing access to the KMS key loses every
+session and token and every sealed lake credential: back up `master.key.kms` and keep the KMS
+key.
+
+**Receipts are signed twice.** Each new receipt carries an Ed25519 signature and an
+ML-DSA-65 (FIPS 204) signature over its hash. Receipts written before the post-quantum key
+existed are covered by a `pq_anchor` receipt written at the first start: its hash chains to
+all of them. `alephgrid receipts verify FILE --public-key receipts.pub` checks both when the
+file is the `/.well-known/alephgrid/receipts.pub` document (or pass `--pq-public-key HEX`).
+Anchors sent to `--anchor-url` carry both signatures as well.
 
 - **On a running server**, an instance admin rotates one purpose with
   `POST /api/admin/keys/rotate {"purpose": "mac" | "enc" | "wid"}` (needs a recent sign-in).
@@ -406,8 +430,8 @@ receipt key (`receipts.key`) and the workload identity key (`wid.key`) are separ
   key id. The receipt key is kept, so old receipts still verify. Then: check the audit log
   (`GET /api/admin/audit`) and the receipt ledger (`alephgrid receipts verify`), ask people to
   sign in again, and re-create agent connections and service tokens.
-- **Backups with keys**: `--backup-to DIR --include-keys` stores the master and receipt keys in
-  `keys.sealed`, encrypted under a passphrase (`ALEPHGRID_BACKUP_PASSPHRASE` or
+- **Backups with keys**: `--backup-to DIR --include-keys` stores the master key and both
+  receipt keys in `keys.sealed`, encrypted under a passphrase (`ALEPHGRID_BACKUP_PASSPHRASE` or
   `--keys-passphrase-file`, at least 12 characters, Argon2id). `--restore-from DIR` with the
   same passphrase restores them. Keep the passphrase apart from the backup.
 

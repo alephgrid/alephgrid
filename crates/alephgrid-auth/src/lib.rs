@@ -3,11 +3,13 @@
 //! * [`keys`]: the master key, where it comes from, and the purpose keys derived from it.
 //! * [`hash`]: how every stored secret is hashed (a keyed hash under the pepper) and
 //!   constant-time comparison.
+//! * [`pq`]: ML-DSA-65 signatures beside Ed25519 (post-quantum readiness).
 //!
 //! The crate has no HTTP and no database, so it can be tested, fuzzed and audited alone.
 
 pub mod hash;
 pub mod keys;
+pub mod pq;
 pub mod ticket;
 pub mod webauthn;
 

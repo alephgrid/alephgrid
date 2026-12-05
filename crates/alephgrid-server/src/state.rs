@@ -1301,7 +1301,12 @@ impl AppState {
         let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?;
         migrate_to_spaces(&config.data_dir, &store)?;
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
-        auth.ledger = Some(crate::governance::ledger::Ledger::open(&control)?);
+        let ledger = crate::governance::ledger::Ledger::open(&control)?;
+        // Cover receipts written before post-quantum signatures existed (EA.14.7).
+        if let Some(r) = ledger.anchor_history(&auth.store)? {
+            tracing::info!("receipt history up to entry {} is now covered by an ML-DSA signature (entry {})", r.seq.saturating_sub(1), r.seq);
+        }
+        auth.ledger = Some(ledger);
         auth.wid = Some(crate::governance::broker::Wid::open(&control)?);
         auth.tickets = Some(crate::auth::tickets::Tickets::open(&control)?);
         if config.auth.mode == crate::auth::AuthMode::Local && !config.auth.trust_loopback {

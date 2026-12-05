@@ -271,6 +271,25 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", value_name = "FILE")]
     master_key_file: Option<std::path::PathBuf>,
 
+    /// Keep the master key in the OS keychain (macOS keychain, or the Secret Service through
+    /// secret-tool on Linux) under SERVICE[/ACCOUNT]; made at first start.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", value_name = "SERVICE[/ACCOUNT]")]
+    master_key_keychain: Option<String>,
+
+    /// Run this command (sh -c) at start; its first line is the master key in 64 hex
+    /// characters (Vault, 1Password, a hardware token).
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_COMMAND", value_name = "CMD")]
+    master_key_command: Option<String>,
+
+    /// Wrap the master key with this AWS KMS key (id, ARN or alias); only the wrapped key is
+    /// kept, in .control/keys/master.key.kms. Credentials come from the environment.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS", value_name = "KEY")]
+    master_key_kms: Option<String>,
+
+    /// The region of --master-key-kms when the key is not an ARN (default AWS_REGION).
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS_REGION", value_name = "REGION")]
+    master_key_kms_region: Option<String>,
+
     /// Most rows copied from a table or query into a sheet.
     #[arg(long, env = "ALEPHGRID_SHEET_COPY_ROWS", default_value_t = alephgrid_server::ws::SHEET_COPY_ROWS)]
     sheet_copy_rows: usize,
@@ -845,12 +864,14 @@ fn backup_passphrase(cli: &Cli) -> anyhow::Result<Option<zeroize::Zeroizing<Stri
 }
 
 fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
-    Ok(match (&cli.master_key_file, std::env::var("ALEPHGRID_MASTER_KEY").ok().filter(|v| !v.is_empty())) {
-        (Some(_), Some(_)) => anyhow::bail!("give the master key either with --master-key-file or with ALEPHGRID_MASTER_KEY, not both"),
-        (Some(f), None) => alephgrid_auth::KeySource::File(f.clone()),
-        (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
-        (None, None) => alephgrid_auth::KeySource::Default,
-    })
+    alephgrid_server::auth::providers::source(
+        &cli.data_dir.join(".control"),
+        cli.master_key_file.as_deref(),
+        cli.master_key_keychain.as_deref(),
+        cli.master_key_command.as_deref(),
+        cli.master_key_kms.as_deref(),
+        cli.master_key_kms_region.as_deref(),
+    )
 }
 
 /// `alephgrid keys rotate-master|compromise [--data-dir DIR] [--master-key-file FILE]`:
@@ -867,6 +888,14 @@ fn keys_command() -> anyhow::Result<()> {
         /// The master key file, when it is not `.control/keys/master.key`.
         #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", global = true)]
         master_key_file: Option<PathBuf>,
+        /// The keychain entry holding the master key (SERVICE[/ACCOUNT]).
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", global = true)]
+        master_key_keychain: Option<String>,
+        /// The AWS KMS key wrapping the master key.
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS", global = true)]
+        master_key_kms: Option<String>,
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS_REGION", global = true)]
+        master_key_kms_region: Option<String>,
         /// Do it without asking.
         #[arg(long, global = true)]
         yes: bool,
@@ -883,11 +912,14 @@ fn keys_command() -> anyhow::Result<()> {
     let args = std::iter::once("alephgrid keys".to_string()).chain(std::env::args().skip(2));
     let cli = KeysCli::parse_from(args);
     let compromise = matches!(cli.command, KeysCommand::Compromise);
-    let key = match (&cli.master_key_file, std::env::var("ALEPHGRID_MASTER_KEY").ok().filter(|v| !v.is_empty())) {
-        (Some(f), _) => alephgrid_auth::KeySource::File(f.clone()),
-        (None, Some(v)) => alephgrid_auth::KeySource::Value(zeroize::Zeroizing::new(v)),
-        (None, None) => alephgrid_auth::KeySource::Default,
-    };
+    let key = alephgrid_server::auth::providers::source(
+        &cli.data_dir.join(".control"),
+        cli.master_key_file.as_deref(),
+        cli.master_key_keychain.as_deref(),
+        None,
+        cli.master_key_kms.as_deref(),
+        cli.master_key_kms_region.as_deref(),
+    )?;
     if !cli.yes {
         eprint!("This ends every sign-in session, service token, agent connection and invitation. The server must be stopped. Continue? [y/N] ");
         let mut answer = String::new();
