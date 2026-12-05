@@ -421,3 +421,187 @@ impl Oidc {
 fn form_encode(s: &str) -> String {
     crate::http::percent_encode(s)
 }
+
+// ------------------------------------------------- settings saved by an admin (EA.14.2)
+
+/// What the client secret of a saved identity provider is sealed for.
+pub const SEAL_PURPOSE: &str = "oidc-client-secret";
+
+/// The identity provider an instance admin saved in this control database, if any. Its
+/// callback is `<public_url>/api/auth/oidc/callback`.
+pub fn stored_config(store: &super::Store, public_url: Option<&str>) -> Result<Option<OidcConfig>> {
+    let Some(issuer) = store.setting("oidc.issuer")? else { return Ok(None) };
+    let Some(base) = public_url else {
+        tracing::warn!("single sign-on is saved but --public-url is not set; it stays off");
+        return Ok(None);
+    };
+    let client_id = store.setting("oidc.client_id")?.ok_or_else(|| anyhow!("the saved single sign-on has no client id"))?;
+    let client_secret = match store.setting("oidc.client_secret")? {
+        Some(sealed) => Some(String::from_utf8(store.unseal(SEAL_PURPOSE, &sealed)?.to_vec()).map_err(|_| anyhow!("the saved client secret is not text"))?),
+        None => None,
+    };
+    Ok(Some(OidcConfig {
+        issuer,
+        client_id,
+        client_secret,
+        scopes: store.setting("oidc.scopes")?.unwrap_or_else(|| "openid email profile".into()),
+        groups_claim: store.setting("oidc.groups_claim")?.unwrap_or_else(|| "groups".into()),
+        label: store.setting("oidc.label")?.unwrap_or_else(|| "Sign in with SSO".into()),
+        join: if store.setting("oidc.join")?.as_deref() == Some("any") { OidcJoin::Any } else { OidcJoin::Invite },
+        redirect_uri: format!("{}/api/auth/oidc/callback", base.trim_end_matches('/')),
+    }))
+}
+
+const SETTINGS: &[&str] = &["oidc.issuer", "oidc.client_id", "oidc.client_secret", "oidc.scopes", "oidc.groups_claim", "oidc.label", "oidc.join"];
+
+pub mod admin {
+    use axum::extract::State;
+    use axum::{Extension, Json};
+    use serde::Deserialize;
+    use serde_json::{json, Value};
+
+    use super::{Oidc, OidcConfig, OidcJoin, SEAL_PURPOSE, SETTINGS};
+    use crate::auth::{Principal, Store};
+    use crate::http::ApiResult;
+    use crate::state::Shared;
+
+    fn require(state: &Shared, p: &Principal) -> anyhow::Result<()> {
+        if !p.is_instance_admin() {
+            anyhow::bail!(crate::auth::not_found("not found"));
+        }
+        state.auth.require_recent_auth(p, "changing single sign-on")
+    }
+
+    fn describe(state: &Shared) -> Value {
+        let from_flags = state.auth.config.oidc.is_some();
+        match state.auth.oidc() {
+            Some(o) => json!({
+                "configured": true, "source": if from_flags { "command line" } else { "saved" },
+                "issuer": o.config.issuer, "client_id": o.config.client_id, "client_secret": o.config.client_secret.is_some(),
+                "scopes": o.config.scopes, "groups_claim": o.config.groups_claim, "label": o.config.label,
+                "join": match o.config.join { OidcJoin::Any => "any", OidcJoin::Invite => "invite" },
+                "redirect_uri": o.config.redirect_uri,
+            }),
+            None => json!({ "configured": false, "redirect_uri": state.auth.config.public_url.as_deref().map(|b| format!("{}/api/auth/oidc/callback", b.trim_end_matches('/'))) }),
+        }
+    }
+
+    /// `GET /api/admin/sso`
+    pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<Value>> {
+        if !p.is_instance_admin() {
+            return Err(crate::auth::not_found("not found").into());
+        }
+        Ok(Json(describe(&state)))
+    }
+
+    #[derive(Deserialize)]
+    pub struct Body {
+        issuer: String,
+        client_id: String,
+        /// Absent: keep the saved one. Empty: a public client (PKCE only).
+        #[serde(default)]
+        client_secret: Option<String>,
+        #[serde(default)]
+        scopes: Option<String>,
+        #[serde(default)]
+        groups_claim: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        join: Option<String>,
+    }
+
+    /// `PUT /api/admin/sso`: save an identity provider for this server (or realm) and use it
+    /// at once. Its discovery document is fetched first (through the safe fetcher) and must
+    /// name the same issuer. Command-line settings, when given, win at every start.
+    pub async fn put(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<Body>) -> ApiResult<Json<Value>> {
+        let (s, pp) = (state.clone(), p.clone());
+        crate::http::blocking(move || require(&s, &pp)).await?;
+        if state.auth.config.oidc.is_some() {
+            return Err(crate::auth::conflict("single sign-on is set on the command line; change it there").into());
+        }
+        let base = state.auth.config.public_url.clone().ok_or_else(|| crate::auth::bad_request("single sign-on needs --public-url"))?;
+        let issuer = b.issuer.trim().trim_end_matches('/').to_string();
+        let client_id = b.client_id.trim().to_string();
+        if issuer.is_empty() || client_id.is_empty() {
+            return Err(crate::auth::bad_request("give the issuer and the client id").into());
+        }
+        let join = match b.join.as_deref().unwrap_or("invite") {
+            "invite" => OidcJoin::Invite,
+            "any" => OidcJoin::Any,
+            _ => return Err(crate::auth::bad_request("join is invite or any").into()),
+        };
+        // The provider must answer, and say it is this issuer.
+        let discovery = crate::auth::oauth::safe_fetch(&format!("{issuer}/.well-known/openid-configuration")).await.map_err(|e| crate::auth::bad_request(format!("the identity provider's discovery document could not be read: {e:#}")))?;
+        if discovery["issuer"].as_str().map(|i| i.trim_end_matches('/')) != Some(issuer.as_str()) {
+            return Err(crate::auth::bad_request("the discovery document names another issuer").into());
+        }
+        let keep_secret = b.client_secret.is_none();
+        let secret = b.client_secret.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let saved_secret = if keep_secret { super::stored_config(&state.auth.store, Some(&base)).ok().flatten().and_then(|c| c.client_secret) } else { secret.clone() };
+        let config = OidcConfig {
+            issuer: issuer.clone(),
+            client_id: client_id.clone(),
+            client_secret: saved_secret,
+            scopes: b.scopes.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "openid email profile".into()),
+            groups_claim: b.groups_claim.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "groups".into()),
+            label: b.label.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "Sign in with SSO".into()),
+            join,
+            redirect_uri: format!("{}/api/auth/oidc/callback", base.trim_end_matches('/')),
+        };
+        let oidc = Oidc::new(config.clone()).map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+        let s = state.clone();
+        let pp = p.clone();
+        crate::http::blocking(move || {
+            let sealed = match (&secret, keep_secret) {
+                (Some(v), _) => Some(s.auth.store.seal(SEAL_PURPOSE, v.as_bytes())?),
+                (None, true) => s.auth.store.setting("oidc.client_secret")?,
+                (None, false) => None,
+            };
+            s.auth.store.txn(|c| {
+                Store::set_setting(c, "oidc.issuer", &config.issuer)?;
+                Store::set_setting(c, "oidc.client_id", &config.client_id)?;
+                match &sealed {
+                    Some(v) => Store::set_setting(c, "oidc.client_secret", v)?,
+                    None => {
+                        c.execute("DELETE FROM settings WHERE key = 'oidc.client_secret'", [])?;
+                    }
+                }
+                Store::set_setting(c, "oidc.scopes", &config.scopes)?;
+                Store::set_setting(c, "oidc.groups_claim", &config.groups_claim)?;
+                Store::set_setting(c, "oidc.label", &config.label)?;
+                Store::set_setting(c, "oidc.join", match config.join { OidcJoin::Any => "any", OidcJoin::Invite => "invite" })?;
+                Ok(())
+            })?;
+            s.auth.audit(&pp, "sso_configured", None, None, None, json!({ "issuer": config.issuer, "client_id": config.client_id, "secret": sealed.is_some() }));
+            Ok(())
+        })
+        .await?;
+        state.auth.set_oidc(Some(oidc));
+        Ok(Json(describe(&state)))
+    }
+
+    /// `DELETE /api/admin/sso`: stop single sign-on (saved settings only). People who signed in
+    /// through it keep their sessions until they end; they sign in with a password or passkey
+    /// afterwards, if they have one.
+    pub async fn delete(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<Value>> {
+        let s = state.clone();
+        crate::http::blocking(move || {
+            require(&s, &p)?;
+            if s.auth.config.oidc.is_some() {
+                anyhow::bail!(crate::auth::conflict("single sign-on is set on the command line; remove it there"));
+            }
+            s.auth.store.txn(|c| {
+                for k in SETTINGS {
+                    c.execute("DELETE FROM settings WHERE key = ?", duckdb::params![k])?;
+                }
+                Ok(())
+            })?;
+            s.auth.audit(&p, "sso_removed", None, None, None, json!({}));
+            Ok(())
+        })
+        .await?;
+        state.auth.set_oidc(None);
+        Ok(Json(describe(&state)))
+    }
+}

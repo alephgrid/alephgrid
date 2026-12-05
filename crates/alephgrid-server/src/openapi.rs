@@ -150,11 +150,21 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/workbooks/{id}/regions/{region}/refresh", "workbooks", "Refresh lake region", "session", "write"),
     ("GET", "/.well-known/alephgrid/keys.json", "well-known", "Ticket keys", "none", "read"),
     ("POST", "/internal/cluster/epoch", "cluster", "Peer epoch", "ticket", "write"),
+    ("GET", "/api/admin/sso", "admin", "Single sign-on settings", "session", "read"),
+    ("PUT", "/api/admin/sso", "admin", "Save single sign-on", "session", "write"),
+    ("DELETE", "/api/admin/sso", "admin", "Remove saved single sign-on", "session", "write"),
+    // The realms module (EA.8): listed only when the server is built with it.
+    ("GET", "/api/admin/realms", "admin", "List realms", "session", "read"),
+    ("POST", "/api/admin/realms/{slug}/state", "admin", "Disable or enable a realm", "session", "write"),
+    ("ANY", "/realms/{slug}", "realms", "A realm's own API and pages (every route of this document, under /realms/{slug})", "none", "read"),
+    ("ANY", "/realms/{slug}/{*rest}", "realms", "A realm's own API and pages (every route of this document, under /realms/{slug})", "none", "read"),
+    ("GET", "/.well-known/oauth-authorization-server/realms/{slug}", "well-known", "A realm's authorization server metadata", "none", "read"),
+    ("GET", "/.well-known/oauth-protected-resource/realms/{slug}/mcp", "well-known", "A realm's protected resource metadata", "none", "read"),
 ];
 
 fn parameters(path: &str) -> Vec<Value> {
     path.split('/')
-        .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
+        .filter_map(|s| s.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map(|s| s.trim_start_matches('*')))
         .map(|name| json!({ "name": name, "in": "path", "required": true, "schema": { "type": "string" } }))
         .collect()
 }
@@ -163,6 +173,9 @@ fn parameters(path: &str) -> Vec<Value> {
 pub fn document(base: &str) -> Value {
     let mut paths = Map::new();
     for (method, path, tag, summary, auth, risk) in ROUTES {
+        if !cfg!(feature = "realms") && path.contains("realms") {
+            continue;
+        }
         let entry = paths.entry(path.to_string()).or_insert_with(|| json!({}));
         let security = match *auth {
             "none" => json!([]),
@@ -192,7 +205,15 @@ pub fn document(base: &str) -> Value {
         if matches!(*method, "POST" | "PUT" | "PATCH") {
             op["requestBody"] = json!({ "content": { "application/json": { "schema": { "type": "object" } } } });
         }
-        entry[method.to_lowercase()] = op;
+        if *method == "ANY" {
+            for m in ["get", "post", "put", "patch", "delete"] {
+                let mut o = op.clone();
+                o["operationId"] = json!(format!("{m}_{}", path.trim_matches('/').replace(['/', '{', '}', '.', '-', '*'], "_")));
+                entry[m] = o;
+            }
+        } else {
+            entry[method.to_lowercase()] = op;
+        }
     }
     json!({
         "openapi": "3.1.0",

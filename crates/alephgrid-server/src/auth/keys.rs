@@ -57,14 +57,18 @@ fn unseal_with(key: &[u8; 32], version: u32, purpose: &str, sealed: &str) -> Res
 }
 
 /// Every sealed column: `(table, id column, sealed column, seal purpose)`.
-const SEALED: &[(&str, &str, &str, &str)] = &[("lake_connections", "id", "secret", crate::governance::lake::SEAL_PURPOSE)];
+/// Every sealed value: `(table, id column, sealed column, purpose, which rows)`.
+const SEALED: &[(&str, &str, &str, &str, &str)] = &[
+    ("lake_connections", "id", "secret", crate::governance::lake::SEAL_PURPOSE, "secret IS NOT NULL"),
+    ("settings", "key", "value", super::oidc::SEAL_PURPOSE, "key = 'oidc.client_secret'"),
+];
 
 /// Open every sealed value under `old` and seal it again under `new`, inside `c`'s transaction.
 fn reseal_all(c: &Connection, old: (u32, &[u8; 32]), new: (u32, &[u8; 32])) -> Result<usize> {
     let mut n = 0;
-    for (table, id, col, purpose) in SEALED {
+    for (table, id, col, purpose, filter) in SEALED {
         let rows: Vec<(String, String)> = {
-            let mut s = c.prepare(&format!("SELECT {id}, {col} FROM {table} WHERE {col} IS NOT NULL"))?;
+            let mut s = c.prepare(&format!("SELECT {id}, {col} FROM {table} WHERE {filter}"))?;
             let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             r.collect::<duckdb::Result<_>>()?
         };

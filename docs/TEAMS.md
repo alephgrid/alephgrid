@@ -146,6 +146,12 @@ confidential client, `ALEPHGRID_OIDC_CLIENT_SECRET`; register
 `<public-url>/api/auth/oidc/callback` as the redirect URI. Discovery must report exactly the
 configured issuer; endpoints must be https (http only for loopback, for tests).
 
+Without those flags, an instance admin can set single sign-on up in Administration → Single
+sign-on (`PUT /api/admin/sso`): the issuer's discovery document is read first, the client
+secret is sealed under the `enc` key (and sealed again when `enc` or the master key rotates),
+and the new provider is used at once. Flags, when given, win at every start. Each realm sets
+up its own provider the same way.
+
 The ID token must be signed with an asymmetric algorithm (RS/PS 256–512, ES256/384, EdDSA) by a key
 in the issuer's JWKS (refetched once for an unknown key), and its `iss`, `aud`, `azp` (when
 several audiences), `exp` (60 s leeway) and `nonce` must match. The sign-in in progress (`state`, nonce
@@ -281,8 +287,11 @@ How it is kept apart:
   `/.well-known/oauth-protected-resource/realms/<name>/mcp`. MCP clients connect to
   `https://grid.example.com/realms/<name>/mcp`.
 
-Not yet: single sign-on per realm (realms sign in with passwords and passkeys), moving an
-organization between realms, and realms together with a shared cluster control database.
+Each realm's admins set up its own single sign-on (Administration → Single sign-on inside the
+realm); its callback is `https://grid.example.com/realms/<name>/api/auth/oidc/callback`.
+
+Not yet: moving an organization between realms, and realms together with a shared cluster
+control database.
 
 ## Limits and not yet done
 

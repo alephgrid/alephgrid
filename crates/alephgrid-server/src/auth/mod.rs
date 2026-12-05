@@ -376,7 +376,9 @@ pub struct Auth {
     hashing: Gate,
     /// One-time code that creates the instance admin while no user exists.
     setup_code: Mutex<Option<String>>,
-    pub oidc: Option<oidc::Oidc>,
+    /// The identity provider people sign in through, if any: from the command line, or saved
+    /// by an instance admin (`/api/admin/sso`, EA.14.2), which replaces it at once.
+    oidc: std::sync::RwLock<Option<Arc<oidc::Oidc>>>,
     /// The local session (`--auth local`); set by the server at start.
     pub local: Option<local::LocalAuth>,
     /// The receipt ledger's signing key; set by the server at start.
@@ -552,8 +554,26 @@ pub fn now_ms() -> u64 {
 }
 
 impl Auth {
+    /// The identity provider people sign in through, if any.
+    pub fn oidc(&self) -> Option<Arc<oidc::Oidc>> {
+        self.oidc.read().unwrap().clone()
+    }
+
+    /// Replace the identity provider (or remove it with `None`).
+    pub fn set_oidc(&self, o: Option<oidc::Oidc>) {
+        *self.oidc.write().unwrap() = o.map(Arc::new);
+    }
+
     pub fn new(config: AuthConfig, store: Store) -> Result<Auth> {
-        let oidc = config.oidc.clone().map(oidc::Oidc::new).transpose()?;
+        // Command-line settings win; otherwise those an admin saved in this control database.
+        let oidc_config = match config.oidc.clone() {
+            Some(c) => Some(c),
+            None => oidc::stored_config(&store, config.public_url.as_deref()).unwrap_or_else(|e| {
+                tracing::warn!("the saved single sign-on settings could not be read: {e:#}");
+                None
+            }),
+        };
+        let oidc = std::sync::RwLock::new(oidc_config.map(oidc::Oidc::new).transpose()?.map(Arc::new));
         let store = Arc::new(store);
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = store.clone();

@@ -130,7 +130,7 @@ pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResul
     })
     .await?;
     let clear = state.auth.session_cookie(None);
-    if let (true, Some(oidc), Some(base)) = (via_sso, state.auth.oidc.as_ref(), state.auth.config.public_url.as_deref()) {
+    if let (true, Some(oidc), Some(base)) = (via_sso, state.auth.oidc(), state.auth.config.public_url.as_deref()) {
         if let Some(url) = oidc.logout_url(&format!("{base}/login")).await {
             return Ok(([(header::SET_COOKIE, clear)], Json(json!({ "logout_url": url }))).into_response());
         }
@@ -175,7 +175,7 @@ pub struct StartQuery {
 }
 
 pub async fn oidc_start(State(state): State<Shared>, Query(q): Query<StartQuery>) -> ApiResult<Response> {
-    let Some(oidc) = state.auth.oidc.as_ref() else { return Err(ApiError::new(StatusCode::NOT_FOUND, "single sign-on is not configured")) };
+    let Some(oidc) = state.auth.oidc() else { return Err(ApiError::new(StatusCode::NOT_FOUND, "single sign-on is not configured")) };
     let reauth = q.reauth.as_deref().is_some_and(|r| r == "1" || r == "true");
     let (url, flow) = oidc.begin(&state.auth.store, &q.next, reauth).await.map_err(ApiError::from)?;
     Ok(([(header::SET_COOKIE, oidc.flow_cookie(Some(&flow))), (header::CACHE_CONTROL, "no-store".to_string())], Redirect::to(&url)).into_response())
@@ -203,8 +203,8 @@ fn to_login(message: &str) -> Response {
 /// The identity provider sends the browser back here; sign in and go on. The sign-in's
 /// cookie is cleared whatever happens: a state is good for one attempt.
 pub async fn oidc_callback(State(state): State<Shared>, Query(q): Query<CallbackQuery>, headers: HeaderMap) -> Response {
-    let Some(oidc) = state.auth.oidc.as_ref() else { return to_login("single sign-on is not configured") };
-    let mut reply = oidc_finish(&state, oidc, q, &headers).await;
+    let Some(oidc) = state.auth.oidc() else { return to_login("single sign-on is not configured") };
+    let mut reply = oidc_finish(&state, &oidc, q, &headers).await;
     if let Ok(clear) = header::HeaderValue::from_str(&oidc.flow_cookie(None)) {
         reply.headers_mut().append(header::SET_COOKIE, clear);
     }
@@ -273,7 +273,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
 /// Groups are taken from every sign-in; invitations for the verified email are applied.
 fn oidc_user(state: &Shared, c: &super::oidc::Claims) -> anyhow::Result<super::User> {
     let auth = &state.auth;
-    let join = auth.oidc.as_ref().map(|o| o.config.join).unwrap_or(super::oidc::OidcJoin::Invite);
+    let join = auth.oidc().map(|o| o.config.join).unwrap_or(super::oidc::OidcJoin::Invite);
     let verified = c.email.clone().filter(|_| c.email_verified);
     let invites = match &verified {
         Some(e) => auth.store.open_invites_for(e)?,
@@ -363,7 +363,7 @@ pub async fn lookup_invite(State(state): State<Shared>, Json(b): Json<CodeBody>)
                 "space_role": inv.space_role,
                 "expires_at": inv.expires_at,
                 "existing_user": existing.is_some(),
-                "sso": state.auth.oidc.is_some(),
+                "sso": state.auth.oidc().is_some(),
             }))
         })
         .await?,

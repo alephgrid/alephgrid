@@ -18,7 +18,9 @@ function table(caption: string, head: string[], rows: (string | Node)[][]): HTML
     el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c))))));
 }
 
-const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Realms"] as const;
+const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Single sign-on", "Realms"] as const;
+
+interface SsoState { configured: boolean; source?: string; issuer?: string; client_id?: string; client_secret?: boolean; scopes?: string; groups_claim?: string; label?: string; join?: string; redirect_uri?: string | null }
 
 interface RealmRow { id: string; slug: string; name: string | null; created_at: number; disabled_at: number | null; issuer: string; open: boolean; needs_setup: boolean }
 type Section = (typeof SECTIONS)[number];
@@ -43,6 +45,49 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
             : r.disk_reserve_held ? `${bytes(r.disk_reserve_bytes)} kept for a full disk`
             : `released: the disk filled up. Free space; the ${bytes(r.disk_reserve_bytes)} reserve comes back by itself`),
         el("dt", {}, "Open workbooks"), el("dd", {}, String(r.allocations.length))));
+      break;
+    }
+    case "Single sign-on": {
+      // An identity provider saved here (EA.14.2), for this server or this realm.
+      const draw = async (): Promise<void> => {
+        const c = await http<SsoState>("GET", "/api/admin/sso");
+        const facts = c.configured
+          ? el("dl", { class: "admin-facts" },
+            el("dt", {}, "Issuer"), el("dd", { class: "mono" }, c.issuer ?? ""),
+            el("dt", {}, "Client id"), el("dd", { class: "mono" }, c.client_id ?? ""),
+            el("dt", {}, "Client secret"), el("dd", {}, c.client_secret ? "saved (sealed)" : "none (public client)"),
+            el("dt", {}, "Who may join"), el("dd", {}, c.join === "any" ? "anyone the provider signs in" : "people with an invitation"),
+            el("dt", {}, "Set by"), el("dd", {}, c.source ?? ""))
+          : el("p", { class: "muted" }, "Not set up: people sign in with a password or a passkey.");
+        const edit = el("button", { class: "btn btn-primary", type: "button" }, c.configured ? "Change…" : "Set up…");
+        edit.addEventListener("click", async () => {
+          const ok = await formDialog("Single sign-on (OpenID Connect)", [
+            { name: "issuer", label: "Issuer", value: c.issuer ?? "", hint: "https://login.example.com/… (its /.well-known/openid-configuration is read)" },
+            { name: "client_id", label: "Client id", value: c.client_id ?? "" },
+            { name: "client_secret", label: "Client secret", type: "password", hint: c.client_secret ? "leave empty to keep the saved one" : "empty for a public client" },
+            { name: "label", label: "Button text", value: c.label ?? "Sign in with SSO" },
+            { name: "join", label: "Who may join (invite or any)", value: c.join ?? "invite" },
+            { name: "groups_claim", label: "Groups claim", value: c.groups_claim ?? "groups" },
+          ], "Save", async (v) => {
+            try {
+              const body: Record<string, string> = { issuer: v.issuer.trim(), client_id: v.client_id.trim(), label: v.label.trim(), join: v.join.trim(), groups_claim: v.groups_claim.trim() };
+              if (v.client_secret.trim() || !c.client_secret) body.client_secret = v.client_secret.trim();
+              await http("PUT", "/api/admin/sso", body);
+              return null;
+            } catch (e) { return (e as Error).message; }
+          });
+          if (ok) { toast("Single sign-on saved", "success"); await draw(); }
+        });
+        const remove = el("button", { class: "btn", type: "button", hidden: !c.configured || c.source !== "saved" }, "Remove");
+        remove.addEventListener("click", async () => {
+          if (!(await confirmDialog("Remove single sign-on?", "People who signed in through it sign in with a password or passkey afterwards, if they have one.", "Remove"))) return;
+          try { await http("DELETE", "/api/admin/sso"); await draw(); } catch (e) { toastError(e); }
+        });
+        body.replaceChildren(
+          el("p", { class: "dialog-lede" }, `Register this callback address with the identity provider: ${c.redirect_uri ?? "(set --public-url first)"}`),
+          facts, el("div", { class: "dialog-actions" }, ...(c.source === "command line" ? [] : [edit, remove])));
+      };
+      await draw();
       break;
     }
     case "Realms": {
