@@ -437,7 +437,7 @@ fn set_members(c: &duckdb::Connection, group: &str, add: &[String], remove: &[St
         if exists == 0 {
             anyhow::bail!(super::Denied::BadRequest(format!("no user {u}")));
         }
-        c.execute("INSERT INTO scim_group_members VALUES (?, ?) ON CONFLICT DO NOTHING", params![group, u])?;
+        c.execute("INSERT INTO scim_group_members SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM scim_group_members WHERE group_id = ? AND user_id = ?)", params![group, u, group, u])?;
         touched.push(u.clone());
     }
     touched.sort();

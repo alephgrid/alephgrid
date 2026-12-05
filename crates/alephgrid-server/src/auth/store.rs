@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials(
     id VARCHAR PRIMARY KEY, realm_id VARCHAR NOT NULL DEFAULT 'default', user_id VARCHAR NOT NULL, public_key VARCHAR NOT NULL, alg INTEGER NOT NULL,
     sign_count BIGINT NOT NULL DEFAULT 0, label VARCHAR NOT NULL, registered_receipt BIGINT, created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT);
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
-INSERT INTO realms VALUES ('default', 'default', '', 0) ON CONFLICT DO NOTHING;
+INSERT INTO realms SELECT 'default', 'default', '', 0 WHERE NOT EXISTS (SELECT 1 FROM realms WHERE id = 'default');
 ALTER TABLE users ADD COLUMN IF NOT EXISTS idp_seen_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_external_id VARCHAR;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_managed BOOLEAN DEFAULT false;
@@ -124,6 +124,10 @@ ALTER TABLE invites ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS realm_id VARCHAR DEFAULT 'default';
 ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS jkt VARCHAR;
 ALTER TABLE oauth_clients ADD COLUMN IF NOT EXISTS dpop_required BOOLEAN DEFAULT false;
+ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_alg VARCHAR;
+ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_kid VARCHAR;
+ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_sig VARCHAR;
+CREATE TABLE IF NOT EXISTS workbook_placement(workbook_id VARCHAR PRIMARY KEY, node VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS used_once(scope VARCHAR NOT NULL, key VARCHAR NOT NULL, until_ms BIGINT NOT NULL, PRIMARY KEY (scope, key));
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
@@ -412,6 +416,12 @@ pub struct Store {
     pub(super) provider: Box<dyn alephgrid_auth::KeyProvider>,
 }
 
+/// Whether an error is a uniqueness conflict (DuckDB, or Postgres through it).
+pub fn is_conflict(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("duplicate key") || m.contains("constraint error") || m.contains("unique constraint") || m.contains("could not serialize") || m.contains("violates")
+}
+
 fn user_row(r: &duckdb::Row) -> duckdb::Result<User> {
     let groups: String = r.get(6)?;
     Ok(User {
@@ -576,6 +586,32 @@ impl Store {
         let conn = alephgrid_core::storage::connect_locked(path, &lock).with_context(|| format!("opening the control database {}", path.display()))?;
         conn.execute_batch("SET memory_limit = '128MB'; SET threads = 1;")?;
         conn.execute_batch(DDL)?;
+        Store::finish_open(conn, path, dir, key)
+    }
+
+    /// The control database shared by the nodes of a cluster (backlog E11.1.3, checklist
+    /// 11.02): a PostgreSQL database attached through DuckDB's `postgres` extension, so every
+    /// statement here runs against it unchanged. `url` is a libpq connection string or URI;
+    /// `control_dir` still holds this node's keys. Every node must use the same master key.
+    pub fn open_shared(url: &str, control_dir: &Path, extensions: Option<&Path>, key: &alephgrid_auth::KeySource) -> Result<Store> {
+        let conn = Connection::open_in_memory().context("starting the control database engine")?;
+        conn.execute_batch("SET memory_limit = '256MB'; SET threads = 2; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;")?;
+        if let Some(dir) = extensions {
+            conn.execute_batch(&format!("SET extension_directory = {};", lit(&dir.to_string_lossy())))?;
+        }
+        conn.execute_batch("LOAD postgres;").context("the postgres extension is not installed: run `alephgrid extensions install` (it installs postgres with the lake extensions)")?;
+        conn.execute_batch(&format!("ATTACH {} AS ctl (TYPE postgres);", lit(url))).context("connecting to the shared control database")?;
+        conn.execute_batch("USE ctl; SET pg_experimental_filter_pushdown = true;")?;
+        // DDL runs natively in Postgres (it understands IF NOT EXISTS on columns), then the
+        // engine forgets what it knew of the schema.
+        for stmt in DDL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            conn.execute(&format!("CALL postgres_execute('ctl', {})", lit(stmt)), []).with_context(|| format!("preparing the shared control database: {}", stmt.lines().next().unwrap_or("")))?;
+        }
+        conn.execute_batch("CALL pg_clear_cache();")?;
+        Store::finish_open(conn, &control_dir.join("control.duckdb"), control_dir, key)
+    }
+
+    fn finish_open(conn: Connection, path: &Path, dir: &Path, key: &alephgrid_auth::KeySource) -> Result<Store> {
         let get = |key: &str| -> Result<Option<String>> { Ok(conn.query_row("SELECT value FROM settings WHERE key = ?", params![key], |r| r.get(0)).optional()?) };
         let version = match get("schema")?.as_deref().map(str::parse::<u32>) {
             None => None,
@@ -675,6 +711,22 @@ impl Store {
         self.pepper.verify(secret, stored)
     }
 
+    /// [`Store::txn`], tried again (up to five times) when it fails on a uniqueness conflict:
+    /// with a shared control database, two nodes may take the same next sequence number of
+    /// the audit log or the receipt ledger at once.
+    pub fn txn_retry<T>(&self, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
+        let mut tries = 0;
+        loop {
+            match self.txn(&f) {
+                Err(e) if tries < 4 && is_conflict(&format!("{e:#}")) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5 << tries));
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Run `f` in one transaction.
     pub fn txn<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = self.conn.lock().unwrap();
@@ -701,8 +753,43 @@ impl Store {
         self.txn(|c| {
             let now = now_ms() as i64;
             c.execute("DELETE FROM used_once WHERE scope = ? AND until_ms < ?", params![scope, now])?;
-            let fresh = c.execute("INSERT INTO used_once (scope, key, until_ms) VALUES (?, ?, ?) ON CONFLICT DO NOTHING", params![scope, key, until_ms as i64])?;
-            Ok(fresh == 1)
+            let fresh = c.execute(
+                "INSERT INTO used_once (scope, key, until_ms) SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM used_once WHERE scope = ? AND key = ?)",
+                params![scope, key, until_ms as i64, scope, key],
+            );
+            match fresh {
+                Ok(n) => Ok(n == 1),
+                // Another node inserted it at the same moment (shared control database).
+                Err(e) if is_conflict(&e.to_string()) => Ok(false),
+                Err(e) => Err(e.into()),
+            }
+        })
+    }
+
+    // ------------------------------------------------------- workbook placement
+
+    /// Record that a workbook's files live on `node` (cluster mode with a shared control
+    /// database; checklist 11.03: one authoritative node per workbook).
+    pub fn place(&self, workbook: &str, node: &str) -> Result<()> {
+        self.txn_retry(|c| {
+            let now = now_ms() as i64;
+            if c.execute("UPDATE workbook_placement SET node = ?, updated_at = ? WHERE workbook_id = ?", params![node, now, workbook])? == 0 {
+                c.execute("INSERT INTO workbook_placement VALUES (?, ?, ?)", params![workbook, node, now])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The node a workbook lives on, if recorded.
+    pub fn placement(&self, workbook: &str) -> Result<Option<String>> {
+        self.read(|c| Ok(c.query_row("SELECT node FROM workbook_placement WHERE workbook_id = ?", params![workbook], |r| r.get(0)).optional()?))
+    }
+
+    /// Forget a workbook's placement, if it is still on `node`.
+    pub fn unplace(&self, workbook: &str, node: &str) -> Result<()> {
+        self.txn(|c| {
+            c.execute("DELETE FROM workbook_placement WHERE workbook_id = ? AND node = ?", params![workbook, node])?;
+            Ok(())
         })
     }
 
@@ -720,7 +807,10 @@ impl Store {
     }
 
     pub fn set_setting(c: &Connection, key: &str, value: &str) -> Result<()> {
-        c.execute("INSERT INTO settings VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", params![key, value])?;
+        // Portable upsert (DuckDB and a shared Postgres control database alike).
+        if c.execute("UPDATE settings SET value = ? WHERE key = ?", params![value, key])? == 0 {
+            c.execute("INSERT INTO settings VALUES (?, ?)", params![key, value])?;
+        }
         Ok(())
     }
 
@@ -878,10 +968,9 @@ impl Store {
     }
 
     pub fn set_org_role(c: &Connection, org: &str, user: &str, role: OrgRole) -> Result<()> {
-        c.execute(
-            "INSERT INTO org_members VALUES (?, ?, ?) ON CONFLICT (org_id, user_id) DO UPDATE SET role = excluded.role",
-            params![org, user, role.as_str()],
-        )?;
+        if c.execute("UPDATE org_members SET role = ? WHERE org_id = ? AND user_id = ?", params![role.as_str(), org, user])? == 0 {
+            c.execute("INSERT INTO org_members VALUES (?, ?, ?)", params![org, user, role.as_str()])?;
+        }
         Ok(())
     }
 
@@ -1056,10 +1145,16 @@ impl Store {
     pub fn set_space_quota(&self, space: &str, q: &crate::quota::QuotaLimits) -> Result<()> {
         let v = |x: Option<u64>| x.map(|v| v.min(i64::MAX as u64) as i64);
         self.txn(|c| {
-            c.execute(
-                "INSERT INTO space_quotas (space_id, storage_bytes, workbooks, jobs, open_workbooks, compute_memory_bytes) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (space_id) DO UPDATE SET storage_bytes = excluded.storage_bytes, workbooks = excluded.workbooks, jobs = excluded.jobs, open_workbooks = excluded.open_workbooks, compute_memory_bytes = excluded.compute_memory_bytes",
-                params![space, v(q.storage_bytes), v(q.workbooks), v(q.jobs), v(q.open_workbooks), v(q.compute_memory_bytes)],
+            let updated = c.execute(
+                "UPDATE space_quotas SET storage_bytes = ?, workbooks = ?, jobs = ?, open_workbooks = ?, compute_memory_bytes = ? WHERE space_id = ?",
+                params![v(q.storage_bytes), v(q.workbooks), v(q.jobs), v(q.open_workbooks), v(q.compute_memory_bytes), space],
             )?;
+            if updated == 0 {
+                c.execute(
+                    "INSERT INTO space_quotas (space_id, storage_bytes, workbooks, jobs, open_workbooks, compute_memory_bytes) VALUES (?, ?, ?, ?, ?, ?)",
+                    params![space, v(q.storage_bytes), v(q.workbooks), v(q.jobs), v(q.open_workbooks), v(q.compute_memory_bytes)],
+                )?;
+            }
             Ok(())
         })
     }
@@ -1086,10 +1181,9 @@ impl Store {
     // --------------------------------------------------------- space members
 
     pub fn set_space_member(c: &Connection, space: &str, kind: MemberKind, principal: &str, role: SpaceRole) -> Result<()> {
-        c.execute(
-            "INSERT INTO space_members VALUES (?, ?, ?, ?) ON CONFLICT (space_id, kind, principal) DO UPDATE SET role = excluded.role",
-            params![space, kind.as_str(), principal, role.as_str()],
-        )?;
+        if c.execute("UPDATE space_members SET role = ? WHERE space_id = ? AND kind = ? AND principal = ?", params![role.as_str(), space, kind.as_str(), principal])? == 0 {
+            c.execute("INSERT INTO space_members VALUES (?, ?, ?, ?)", params![space, kind.as_str(), principal, role.as_str()])?;
+        }
         Ok(())
     }
 
@@ -1268,10 +1362,9 @@ impl Store {
             }
             failures += 1;
             start = now;
-            c.execute(
-                "INSERT INTO signin_throttle VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET failures = excluded.failures, window_start = excluded.window_start",
-                params![key, failures as i64, start as i64],
-            )?;
+            if c.execute("UPDATE signin_throttle SET failures = ?, window_start = ? WHERE key = ?", params![failures as i64, start as i64, key])? == 0 {
+                c.execute("INSERT INTO signin_throttle VALUES (?, ?, ?)", params![key, failures as i64, start as i64])?;
+            }
             Ok(Ok(()))
         })
     }
@@ -1391,7 +1484,7 @@ impl Store {
     }
 
     pub fn audit(&self, a: &Audit) -> Result<()> {
-        self.txn(|c| Self::audit_in(c, a))
+        self.txn_retry(|c| Self::audit_in(c, a))
     }
 
     /// Append records in one transaction, keeping their order and times.
@@ -1399,7 +1492,7 @@ impl Store {
         if records.is_empty() {
             return Ok(());
         }
-        self.txn(|c| {
+        self.txn_retry(|c| {
             let base: i64 = c.query_row("SELECT coalesce(max(seq), 0) FROM audit", [], |r| r.get(0))?;
             let mut stmt = c.prepare("INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, 'ok', ?)")?;
             for (i, r) in records.iter().enumerate() {

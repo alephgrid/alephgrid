@@ -816,7 +816,8 @@ pub fn install_extensions(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch(&format!("SET extension_directory = {}; SET allow_unsigned_extensions = false;", sql_lit(&dir.to_string_lossy())))?;
-    for ext in ["httpfs", "aws", "avro", "iceberg"] {
+    // `postgres` serves a cluster's shared control database (`--control-db`).
+    for ext in ["httpfs", "aws", "avro", "iceberg", "postgres"] {
         conn.execute_batch(&format!("INSTALL {ext}; LOAD {ext};")).with_context(|| format!("installing {ext}"))?;
         println!("installed {ext}");
     }

@@ -251,6 +251,13 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_CLUSTER_TRUST", value_name = "FILE")]
     cluster_trust: Option<PathBuf>,
 
+    /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
+    /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
+    /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
+    /// master key on every node. Default: .control/control.duckdb on this node.
+    #[arg(long, env = "ALEPHGRID_CONTROL_DB", value_name = "URL", hide_env_values = true)]
+    control_db: Option<String>,
+
     /// Post an event (ids, counts and the review link; never rows) here when an agent
     /// proposes a change or a person decides on one. Each carries a signed ticket.
     #[arg(long, env = "ALEPHGRID_NOTIFY_WEBHOOK", value_name = "URL")]
@@ -609,6 +616,15 @@ fn build_config(cli: &Cli) -> Result<Config> {
             anyhow::bail!("--cluster-node needs --cluster-peers");
         }
         config.cluster = Some(alephgrid_server::cluster::ClusterConfig { node: node.trim_end_matches('/').to_string(), peers: cli.cluster_peers.clone(), trust_file: cli.cluster_trust.clone() });
+        if cli.control_db.is_none() {
+            eprintln!("warning: --cluster-node without --control-db: nodes share revocations only; people sign in to each node separately and see only its workbooks");
+        }
+    }
+    if let Some(url) = &cli.control_db {
+        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") && !url.contains("dbname=") {
+            anyhow::bail!("--control-db takes a PostgreSQL URL (postgres://…) or a libpq string with dbname=");
+        }
+        config.control_db = Some(url.clone());
     }
     for (flag, url) in [("--notify-webhook", &cli.notify_webhook), ("--anchor-url", &cli.anchor_url)] {
         if let Some(u) = url {

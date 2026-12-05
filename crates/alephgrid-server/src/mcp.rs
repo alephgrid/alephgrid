@@ -1144,6 +1144,10 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
             return (StatusCode::BAD_REQUEST, Json(rpc_error(&Value::Null, -32600, format!("unsupported protocol version {v}; this server speaks {}", PROTOCOL_VERSIONS.join(", "))))).into_response();
         }
     }
+    // Cluster mode: a call naming a workbook another node holds is answered there.
+    if let Some(r) = crate::cluster::forward_mcp(&state, &headers, &body).await {
+        return r;
+    }
     let s = state.clone();
     let h = headers.clone();
     let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h, peer)).await {

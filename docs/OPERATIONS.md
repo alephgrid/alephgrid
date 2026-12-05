@@ -445,15 +445,35 @@ Anchors sent to `--anchor-url` carry both signatures as well.
    and copy the workbook across (see "Restore from a backup", step 5). Restoring is per data
    directory, so do not restore over the live one.
 
-### Cluster mode (first part)
+### Cluster mode
 
-Several servers can tell each other when access changes, so a revoked agent or a disabled
-person is refused on every node at once rather than after the 30-second token cache limit.
-Start each node with `--cluster-node https://this-node`, `--cluster-peers https://a,https://b`
-and `--cluster-trust peers.json` (the peers' `/.well-known/alephgrid/keys.json` documents
-merged into one `{"keys": [...]}`). Nodes sign each message with their ticket key
-(`.control/keys/ticket.key`, PASETO v4.public, 5 minutes at most, used once). A lost message
-delays a revocation by at most 30 seconds. Nodes do not yet share one control database.
+Several servers can share one control database and send each workbook's requests to the
+server that holds it.
+
+1. **One control database.** Create a PostgreSQL database and start every node with
+   `--control-db postgres://alephgrid:…@db.internal/alephgrid` (or `ALEPHGRID_CONTROL_DB`).
+   Users, sessions, spaces, grants, OAuth tokens, receipts, the audit log and replay sets then
+   live there, so a person signed in on one node is signed in on all. Run
+   `alephgrid extensions install` on each node first (it installs DuckDB's `postgres`
+   extension). Every node needs **the same master key** (a shared `--master-key-file`, the
+   same keychain entry, or `--master-key-kms` with the same key and the same
+   `master.key.kms`) and the same `--public-url`.
+2. **Access changes.** Start each node with `--cluster-node https://this-node`,
+   `--cluster-peers https://a,https://b` and `--cluster-trust peers.json` (the peers'
+   `/.well-known/alephgrid/keys.json` documents merged into one `{"keys": [...]}`). Nodes sign
+   each message with their ticket key (`.control/keys/ticket.key`, PASETO v4.public,
+   5 minutes at most, used once), so a revoked agent or a disabled person is refused on every
+   node at once. A lost message delays a revocation by at most 30 seconds.
+3. **One node per workbook.** A workbook's files stay on the node that made it; the shared
+   database records which (`workbook_placement`). Any node passes requests for a workbook
+   another node holds to it: the REST routes under `/api/workbooks/{id}` and
+   `/api/trash/{id}`, the WebSocket `/ws/{id}`, and MCP calls that name the workbook. The
+   holding node authenticates and authorizes each request itself. Workbook lists merge every
+   node's. Put the nodes behind any load balancer; no stickiness is needed.
+
+Limits: a workbook does not move between nodes, and a node that is down makes its workbooks
+unavailable (requests get 502) until it returns. Back up each node's data directory and the
+PostgreSQL database. Without `--control-db`, nodes share revocations only.
 
 ### Notifications and receipt anchoring
 

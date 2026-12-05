@@ -43,9 +43,6 @@ CREATE TABLE IF NOT EXISTS receipts(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, kind VARCHAR NOT NULL, space_id VARCHAR, workbook VARCHAR,
     actor VARCHAR NOT NULL, body VARCHAR NOT NULL, prev VARCHAR NOT NULL, hash VARCHAR NOT NULL,
     alg VARCHAR NOT NULL, kid VARCHAR NOT NULL, sig VARCHAR NOT NULL);
-ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_alg VARCHAR;
-ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_kid VARCHAR;
-ALTER TABLE receipts ADD COLUMN IF NOT EXISTS pq_sig VARCHAR;
 ";
 
 /// One ledger entry, as stored and exported.
@@ -175,7 +172,8 @@ impl Ledger {
     pub fn append(&self, store: &Store, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, body: &Value) -> Result<Receipt> {
         // serde_json maps are ordered by key, so this is canonical.
         let body = serde_json::to_string(body)?;
-        store.txn(|c| {
+        // Retried when another node of a cluster took the same sequence number at once.
+        store.txn_retry(|c| {
             let head: Option<(i64, String)> = c.query_row("SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             let (seq, prev) = head.map(|(s, h)| (s as u64 + 1, h)).unwrap_or((1, "genesis".to_string()));
             let hash = entry_hash(&prev, &body);

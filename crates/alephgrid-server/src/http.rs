@@ -333,7 +333,9 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         ),
         None => app.fallback(static_asset),
     };
-    app.layer(middleware::from_fn_with_state(state.clone(), guard))
+    // Cluster mode: requests for a workbook another node holds go to that node (E11.1).
+    app.layer(middleware::from_fn_with_state(state.clone(), crate::cluster::route))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(middleware::from_fn(browser_headers))
         .with_state(state)
         .layer(tower_http::compression::CompressionLayer::new())
@@ -455,7 +457,9 @@ async fn allowed(state: &Shared, p: &Principal, id: &str, cap: Cap) -> ApiResult
 }
 
 /// Workbooks in spaces the principal can see, each with its role there.
-async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
+async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Principal>, headers: HeaderMap) -> ApiResult<impl IntoResponse> {
+    // Cluster mode: the other nodes' workbooks too (each node checks the principal itself).
+    let others = crate::cluster::peer_workbooks(&state, &headers).await;
     let list = blocking(move || {
         let spaces: HashMap<String, crate::auth::SpaceRole> = state.auth.visible_spaces(&p)?.into_iter().map(|(s, r)| (s.id, r)).collect();
         Ok(state
@@ -468,7 +472,18 @@ async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Pri
             .collect::<Vec<_>>())
     })
     .await?;
-    Ok(Json(list))
+    if others.is_empty() {
+        return Ok(Json(serde_json::to_value(list).map_err(anyhow::Error::from)?));
+    }
+    let mut all: Vec<serde_json::Value> = serde_json::from_value(serde_json::to_value(list).map_err(anyhow::Error::from)?).map_err(anyhow::Error::from)?;
+    let mut seen: std::collections::HashSet<String> = all.iter().filter_map(|w| w["meta"]["id"].as_str().map(str::to_string)).collect();
+    for w in others {
+        if w["meta"]["id"].as_str().is_some_and(|id| seen.insert(id.to_string())) {
+            all.push(w);
+        }
+    }
+    all.sort_by_key(|w| std::cmp::Reverse(w["meta"]["opened_at"].as_u64().unwrap_or(0).max(w["meta"]["created_at"].as_u64().unwrap_or(0))));
+    Ok(Json(serde_json::Value::Array(all)))
 }
 
 #[derive(Deserialize)]

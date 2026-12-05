@@ -929,6 +929,9 @@ pub struct Config {
     pub auth: crate::auth::AuthConfig,
     /// Cluster mode (`--cluster-node`): peers told about changes of access.
     pub cluster: Option<crate::cluster::ClusterConfig>,
+    /// A control database shared by the nodes of a cluster (`--control-db postgres://…`);
+    /// otherwise `.control/control.duckdb`.
+    pub control_db: Option<String>,
     /// Where proposal notifications go (`--notify-webhook`), if anywhere.
     pub notify_webhook: Option<String>,
     /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
@@ -996,6 +999,7 @@ impl Config {
             sheet_copy_rows: crate::ws::SHEET_COPY_ROWS,
             auth: crate::auth::AuthConfig::default(),
             cluster: None,
+            control_db: None,
             notify_webhook: None,
             anchor_url: None,
             quota: crate::quota::QuotaLimits::default(),
@@ -1298,7 +1302,10 @@ impl AppState {
         if !fixed.is_empty() {
             tracing::info!("marked {} allocation(s) from a previous run as lost", fixed.len());
         }
-        let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?;
+        let store = match &config.control_db {
+            Some(url) => crate::auth::Store::open_shared(url, &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
+            None => crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?,
+        };
         migrate_to_spaces(&config.data_dir, &store)?;
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
         let ledger = crate::governance::ledger::Ledger::open(&control)?;
@@ -1463,7 +1470,25 @@ impl AppState {
             profile: None,
         };
         write_meta(&dir, &meta)?;
+        self.place_local(&id);
         self.get(&id)
+    }
+
+    /// Record that a workbook lives on this node, so the other nodes of a cluster that share
+    /// the control database send its requests here (checklist 11.03).
+    pub fn place_local(&self, id: &str) {
+        if let (Some(c), Some(_)) = (&self.config.cluster, &self.config.control_db) {
+            if let Err(e) = self.auth.store.place(id, &c.node) {
+                tracing::warn!("cluster: could not record workbook {id} on this node: {e:#}");
+            }
+        }
+    }
+
+    /// Forget that a workbook lives here (it was purged).
+    pub fn unplace_local(&self, id: &str) {
+        if let (Some(c), Some(_)) = (&self.config.cluster, &self.config.control_db) {
+            let _ = self.auth.store.unplace(id, &c.node);
+        }
     }
 
     /// The live handle of a workbook, starting an allocation for it if needed.
@@ -1666,6 +1691,7 @@ impl AppState {
             ..src_meta
         };
         write_meta(&dir, &meta)?;
+        self.place_local(&new);
         Ok(meta)
     }
 
@@ -1738,6 +1764,7 @@ impl AppState {
         meta.deleted_at = None;
         write_meta(&from, &meta)?;
         std::fs::rename(&from, &to)?;
+        self.place_local(id);
         Ok(meta)
     }
 
@@ -1753,9 +1780,15 @@ impl AppState {
                     bail!("workbook {id} is not in the trash");
                 }
                 std::fs::remove_dir_all(dir)?;
+                self.unplace_local(id);
             }
             None => {
                 if self.trash_dir().exists() {
+                    if let Ok(entries) = std::fs::read_dir(self.trash_dir()) {
+                        for e in entries.flatten() {
+                            self.unplace_local(&e.file_name().to_string_lossy());
+                        }
+                    }
                     std::fs::remove_dir_all(self.trash_dir())?;
                 }
             }
