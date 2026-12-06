@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS webauthn_credentials(
     id VARCHAR PRIMARY KEY, realm_id VARCHAR NOT NULL DEFAULT 'default', user_id VARCHAR NOT NULL, public_key VARCHAR NOT NULL, alg INTEGER NOT NULL,
     sign_count BIGINT NOT NULL DEFAULT 0, label VARCHAR NOT NULL, registered_receipt BIGINT, created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT);
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
-INSERT INTO realms SELECT 'default', 'default', '', 0 WHERE NOT EXISTS (SELECT 1 FROM realms WHERE id = 'default');
+INSERT INTO realms (id, slug, issuer_path, created_at) SELECT 'default', 'default', '', 0 WHERE NOT EXISTS (SELECT 1 FROM realms WHERE id = 'default');
 ALTER TABLE users ADD COLUMN IF NOT EXISTS idp_seen_at BIGINT;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_external_id VARCHAR;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS scim_managed BOOLEAN DEFAULT false;

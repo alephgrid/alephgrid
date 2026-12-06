@@ -487,6 +487,8 @@ async fn browser_and_proxy_protections() {
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Sec-Fetch-Site", "same-origin").json(&body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "a same-origin fetch still needs the CSRF header");
+    let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Sec-Fetch-Site", "same-origin").header("X-Alephgrid-CSRF", "1").json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200, "a same-origin fetch without Origin");
     // A WebSocket opened from another site's page.
     let e = Ws::try_connect_with(t.server.addr, &t.wa, &[("Cookie".into(), cookie.clone()), ("Origin".into(), "http://evil.example".into())]).await.err().unwrap();
