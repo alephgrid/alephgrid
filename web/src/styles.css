@@ -1254,3 +1254,6 @@ dialog progress, .dialog progress { width: 100%; }
 .field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .agent-chip .agent-tile { width: 20px; height: 20px; border-radius: 2px; font-size: 9px; }
 .agents-empty { margin: 0; padding: 16px 0; }
+@media (max-width: 640px) { .agents-dialog .agent-actions { justify-content: flex-start; max-width: none; } }
+.agents-dialog .agent-form { grid-template-columns: minmax(0, 1fr); }
+.agents-dialog .agent-form .field > input, .agents-dialog .agent-form .field > select { width: 100%; min-width: 0; }
