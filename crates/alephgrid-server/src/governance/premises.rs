@@ -267,16 +267,16 @@ fn with_checks(premises: &[Premise], checks: Vec<PremiseCheck>) -> Vec<Premise> 
     }).collect()
 }
 
-/// One sentence naming the evidence that moved (no people's names: agents read it too).
+/// One sentence naming the evidence that moved. Agents read it too (as the stale reason), so
+/// it names no person and no other changeset: the review page shows those to people.
 pub fn moved_sentence(premises: &[Premise]) -> Option<String> {
     let moved: Vec<String> = premises
         .iter()
         .filter_map(|p| {
             let c = p.check.as_ref().filter(|c| !c.holds())?;
-            let by = c.changes.first().map(|ch| match (&ch.changeset, &ch.title) {
-                (Some(id), Some(t)) => format!("; changed by changeset {id} ({t:?}) at revision {}", ch.revision),
-                (Some(id), None) => format!("; changed by changeset {id} at revision {}", ch.revision),
-                _ => format!("; changed at revision {}", ch.revision),
+            let by = c.changes.first().map(|ch| match &ch.changeset {
+                Some(_) => format!("; {} changed at revision {} by an approved changeset", ch.table, ch.revision),
+                None => format!("; {} changed at revision {} ({})", ch.table, ch.revision, ch.op.replace('_', " ")),
             });
             let what: String = p.what.chars().take(120).collect();
             Some(format!("{} {what:?} read {} row{} at revision {}: {}{}", p.tool, p.rows, if p.rows == 1 { "" } else { "s" }, p.revision, c.reason, by.unwrap_or_default()))
@@ -342,7 +342,8 @@ pub fn view_for_people(premises: &[Premise]) -> Value {
 }
 
 /// Premises as agents read them: no request, nothing sealed, and who changed the data left
-/// out (agents see which changeset moved it, not people's names).
+/// out: no person, and no other changeset (an agent sees only its own changesets), just the
+/// table, the revision and whether a changeset did it.
 pub fn view_for_agent(premises: &Value) -> Value {
     let mut v = premises.clone();
     for p in v.as_array_mut().into_iter().flatten() {
@@ -352,7 +353,11 @@ pub fn view_for_agent(premises: &Value) -> Value {
         }
         for ch in p.pointer_mut("/check/changes").and_then(Value::as_array_mut).into_iter().flatten() {
             if let Some(o) = ch.as_object_mut() {
-                o.remove("actor");
+                let by_changeset = o.get("changeset").is_some_and(|c| !c.is_null());
+                for k in ["actor", "changeset", "title", "proposer"] {
+                    o.remove(k);
+                }
+                o.insert("by_changeset".into(), json!(by_changeset));
             }
         }
     }

@@ -49,7 +49,7 @@ only the workbooks it needs.
 | `describe_workbook` | Schema cards: columns, types, row counts and five sample values per column; sheets; saved queries; analyses |
 | `preview_table` | Up to 500 rows of a table from an offset, with chosen columns, filters and sort |
 | `read_sheet` | Shown values of a sheet range (at most 5,000 cells) and its formulas |
-| `run_query` | Read-only DuckDB SQL (up to 10,000 rows kept behind the handle) |
+| `run_query` | Read-only DuckDB SQL (up to 10,000 rows kept behind the handle); optional `tolerance` for a one-row numeric result (see Evidence below) |
 | `explain_query` | The engine's plan for a read-only query, without running it |
 | `run_saved_query`, `run_analysis` | A saved query or analysis, by name or id |
 | `fetch_result` | More rows of a result, by handle |
@@ -226,10 +226,29 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
 | `propose_table_from_lake` | A table from a `query_lake` handle |
 | `propose_publish` | Publishing a table to an Iceberg catalog (stage, then promote) |
 | `changeset_status`, `list_changesets`, `withdraw_changeset` | Follow and manage proposals |
-| `list_controls` (read scope) | The workbook's tie-out checks (and what they say now) and period locks |
+| `list_controls` (read scope) | The workbook's tie-out checks (and what they say now), period locks, key figures, and this connection's exposure budgets with what it used |
 
 - Approving reruns the stored change and commits only if its effect equals the reviewed one;
   otherwise the changeset is `stale` and nothing is written.
+- Evidence (premise pins): every read a run makes (`run_query`, `run_saved_query`,
+  `preview_table`, `read_sheet`, `run_analysis`) becomes a premise of what the run proposes
+  next; its reply names it (`premise`). The server keeps the request, the tables and their
+  revisions, the row count and a keyed digest of what came back, never the values. A changeset
+  carries its run's premises for that workbook (the newest 25) in `premises`. If a premise's
+  data moves before a person approves, the changeset goes `stale` and `reason` names the read,
+  the table and the revision that moved it; a proposal whose evidence already moved is refused. Read
+  again (a new read of the same request replaces the old one) and propose again with
+  `supersedes`. Give `run_query` or `run_saved_query` a `tolerance` (a fraction: 0.02 is 2%)
+  when a one-row numeric result may move a little without changing the proposal. Runs live in
+  memory on one node; in a cluster, give tool calls a `run` label so a run spans nodes.
+- Key figures: people pin the numbers that matter (a saved query or a sheet cell). Each
+  proposal returns `figures`, each figure before and after the change. With columns masked for
+  the connection, the values are left out.
+- Exposure budgets: a space owner may give the connection rolling limits on what its changes
+  move (a value over a table's changes, a move per key, or a key figure's move), counted across
+  all of its pending and applied changesets. A proposal past a budget is refused (nothing is
+  recorded) or recorded but blocked from approval; the reply's `exposure` says how much each
+  budget is used. Amounts are left out when columns are masked for the connection.
 - Tie-out checks: a workbook may keep named read-only queries that must hold after every change
   (for example, a ledger that balances). Each proposal runs them after its change and returns
   their results in `checks`; a changeset cannot be approved while one fails, and an apply that

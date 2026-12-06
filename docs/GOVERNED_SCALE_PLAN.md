@@ -250,6 +250,127 @@ by name. Not done yet: a pack signed by a key other than the receipt key, schedu
 realms other than `default`, and pushing backups off the host (copy them with any file tool;
 `backup verify` checks the copies).
 
+## Track F: evidence, key figures and exposure (December 2026)
+
+A second panel (ideas N02, N12, N13) asked for three things: a change must not be applied
+when the data its agent read has moved; every change must show the money it moves; and each
+agent needs a limit, in business terms, on what all its changes together may move.
+
+**F1. Premise pins (N02).** *Built.* Every pinned agent read (`run_query`,
+`run_saved_query`, `preview_table`, `read_sheet`, `run_analysis`; `fetch_result` pages a read
+already pinned) becomes a premise of the connection's run, kept in the control database
+(`agent_premises`, so a labelled run spans a cluster): the request (SQL normalized for
+people), the tables it read with their data revisions (formula lookups included), the
+workbook revision, the row count, and a keyed digest of the masked result (HMAC under the
+server's key, rows in any order, so a digest of a one-number result cannot be guessed back).
+Values are never kept, except the numbers of a one-row result the agent gave a `tolerance`
+(0.02 is 2%), sealed under the server's key. A read that kept fewer rows than it matched is
+pinned by its tables only (`coarse`). The latest read of the same request replaces the
+earlier one; a run keeps at most 200, for 7 days.
+
+- Proposal: the run's premises for the workbook (the newest 25, `MAX_PREMISES`) are checked
+  and attach to the changeset in its effect, outside the digest (`effect.premises`, no storage
+  format change). A premise that moved since it was read refuses the proposal and says which.
+  Receipts carry `premises_digest`.
+- Check (`governance/premises.rs`, `evaluate`): set-based first. A premise whose tables'
+  data revisions did not move holds without reading a row. Only the others run again, through
+  the same code as the tool, under the masks of the label recorded with the premise, each
+  stopped after 5 seconds, all of a changeset's after 20; a premise that cannot be checked in
+  time counts as moved (fail closed). Then the digest is compared, or the numbers against the
+  tolerance. `Reader::table_changes` names what moved the tables: the changeset (title,
+  proposer) and the person who approved it, or the edit and who made it.
+- Approval: inside the write job that applies the change, just before its transaction (no
+  other change can commit in between), every premise is checked again. One that moved makes
+  the changeset `stale` with the evidence named, and the checks are stored on it. Batch
+  approval goes through the same path.
+- People: the review page shows "Evidence this change relied on": each read, then and now,
+  and what moved it (with links to the changesets). Approve is off while evidence moved. The
+  inbox says when approving a change would move the evidence of other pending changes.
+- Agents: `changeset_status` carries `premises` with their checks. What moved the data shows
+  as the table, the revision and whether a changeset did it, never a person or another
+  agent's changeset. The stale `reason` names the read the same way.
+- Not done: the `premise_moved` fact for approval rules, ordering batch approvals by premise
+  links, a conformance scenario in the governed-changes spec, and attributing sheet edits that
+  moved a `read_sheet` premise (it is re-read, but the edit is not named).
+
+**F2. Key figures and the AI-off view (N12).** *Built.* People who decide pin key figures per
+workbook: a saved query without parameters (the first value of its first row) or a sheet cell
+(`_rf_key_figures` in the workbook, made by the first pin like labels; no storage format
+bump). Pinning checks the figure gives a number, is audited, written to the workbook history
+and leaves a receipt. At most 10 per workbook.
+
+- Preview (`Workbook::preview_change_measured`): each figure is computed before the change on
+  the writer's connection outside the transaction, stopped after 5 seconds (a figure that runs
+  out of time is shown as too expensive and not computed after), and after the change inside
+  the preview's transaction, after the tie-out checks (sheet figures after the table cells
+  follow the change). Stored in `effect.figures`, outside the digest. Applying does not
+  recompute them.
+- The review page shows the moves above the redline (`−$1.24M Q1 commit`, from and to), the
+  sign-off sheet lists them, and inbox rows show the largest one.
+- Explain the move (`GET /api/workbooks/{id}/figures/{figure}/explain?since=`): the period's
+  changes are grouped by writer (an agent connection for applied changesets, a person, or
+  imports and refreshes); each group is taken back through the undo rules in a scratch
+  transaction that always rolls back (`Workbook::figures_without`), and the figure computed
+  there. A writer's share is the figure now minus the figure without its changes; the start of
+  the period is the figure without all of them; what the shares do not add up to is "not
+  split" (changes that interact, and changes that cannot be taken back). The dialog draws a
+  waterfall; each bar lists its changes with receipt links and Revert for an agent's applied
+  change.
+- AI-off view (`GET /api/workbooks/{id}/figures/ai-off?since=`): every figure as reported,
+  without all changes agents' changesets applied in the period, without each agent's, and
+  without each of the newest 20 changesets.
+- Costs: one scratch transaction per group, each figure stopped after 5 seconds, a view after
+  30 seconds (groups left are marked not computed). Only the last 50 table changes keep the
+  undo copies needed to take them back; older or larger changes, sheet edits and schema changes
+  are named, not guessed. Scratch transactions run in the workbook's write job, so they hold
+  other writers for their duration.
+- Not done: attaching a backup read-only to reach further back than the undo store, splitting
+  by model family, and a stable baseline from period locks.
+
+**F3. Exposure budgets (N13).** *Built.* A space owner gives an agent connection budgets
+(`exposure_budgets` in the control database; `GET`/`PUT /api/agents/{id}/exposure`, people
+only, recent sign-in, receipt with each budget's digest), each for one workbook:
+
+- `total`: an aggregate over the diff of a table, for example
+  `sum((coalesce(new.qty, 0) - coalesce(old.qty, 0)) * coalesce(new.unit_cost, old.unit_cost))`.
+  `old` is a changed or deleted row before the change, `new` a changed or inserted row after
+  it, joined by row id (stored columns only).
+- `per_key`: a row expression summed per value of a key column (`new.price / old.price - 1`
+  by `sku`); each key has the limit, which catches ratcheting (five 4% cuts).
+- `figure`: a pinned key figure's move.
+
+Each has a direction (increases, decreases or both count), a limit, a rolling window in days,
+a unit, and an action: `refuse` the proposal, or `block_approval`. Expressions pass the SQL
+policy, must stay inside their parentheses (no `;`, comments or unbalanced parentheses) and
+run on the table before they are saved (`Reader::check_valuation`).
+
+- The preview runs each valuation inside its transaction on exactly the rows the effect
+  digest covers (`effect.valuations`, outside the digest), each stopped after 10 seconds; a
+  per-key valuation keeps the 1,000 largest keys. The applied effect equals the previewed
+  one, so its value does too.
+- Usage (`exposure_usage`, `exposure_keys`): what each pending or applied changeset of the
+  connection moved in the budget's direction, within the window. The check and the reservation
+  are one control-database transaction that first locks the budget rows, so splitting a change
+  does not help and two nodes cannot both spend the end of a budget. A change's usage follows
+  its state (`Store::decide_proposal`): rejected, withdrawn, stale, failed and reverted changes
+  give their share back. A later change in the other direction does not.
+- A value that cannot be computed counts as past the budget (fail closed). A proposal past a
+  `refuse` budget is refused with a plain reason and nothing is recorded; past a
+  `block_approval` budget it is recorded but approval is refused while it stays past (checked
+  again at each decision), and an automatic approval rule does not apply it.
+- People: Agent connections → Exposure lists budgets with a meter of what the connection used;
+  the review page says what the change uses of each budget ("uses $41k of $250k a week: $120k
+  used by the agent's other changes, $161k with this one").
+- Agents: proposals return `exposure`; `list_controls` lists the budgets and use. Amounts are
+  left out when the workbook has columns masked for the connection.
+- Not done: budgets per model family or per person acted for, approval rules that require
+  more approvers past a budget (today: refuse or block), and budget use in evidence packs
+  (changesets carry `effect.valuations`, so packs have the values but not the usage).
+
+Masking holds throughout: premises are rerun under the masks they were read with and store
+only keyed digests; figure values and exposure amounts are not shown to an agent with masked
+columns in the workbook.
+
 ## Track E: connect to where the data lives (F06, F08)
 
 This widens the server's network surface, so it starts after tracks A to D land.
