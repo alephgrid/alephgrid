@@ -8,9 +8,10 @@
 import { withStepUp } from "./agents";
 import { api } from "./api";
 import { readOnly } from "./roles";
-import { changesetApi, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
-import { shortDay, shortStamp as stamp } from "./format";
+import { personName, shortDay, shortStamp as stamp } from "./format";
+import type { ExposureLine, Premise, TableChange } from "./protocol";
 import { icon } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -168,6 +169,109 @@ function policySection(cs: ChangesetView): HTMLElement | null {
     rule ? el("p", { class: "muted mono check-detail", title: rule.digest }, `rule ${rule.digest.slice(0, 12)}…`) : null);
 }
 
+/** A fraction as a percent: 0.183 → "18%", 0.021 → "2.1%". */
+function pct(x: number): string {
+  const p = Math.abs(x) * 100;
+  return `${p >= 10 ? p.toFixed(0) : p.toFixed(1)}%`;
+}
+
+/** What moved a premise's tables: the changeset (a link to its review) or the edit. */
+function changeLine(ch: TableChange, workbook: string, navigate: Navigate): HTMLElement {
+  const who = ch.actor ? ` by ${ch.actor.startsWith("policy:") ? "an automatic rule" : personName(ch.actor)}` : "";
+  const what = ch.changeset
+    ? el("a", { href: `/review/${encodeURIComponent(workbook)}/${encodeURIComponent(ch.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/review/${encodeURIComponent(workbook)}/${encodeURIComponent(ch.changeset!)}`); } },
+      `changeset “${ch.title ?? ch.changeset}”`)
+    : el("span", {}, ch.op.replace(/_/g, " "));
+  return el("li", { class: "premise-change muted" }, "changed by ", what, ` to ${ch.table} at revision ${ch.revision}${who}${ch.at_ms ? `, ${stamp(ch.at_ms)}` : ""}`);
+}
+
+/** A premise's verdict: shape and words, not color alone. */
+function premiseMark(p: Premise): HTMLElement {
+  const c = p.check;
+  if (!c) return el("span", { class: "check-mark" }, "not checked yet");
+  if (c.status === "holds") return el("span", { class: "check-mark check-pass" }, "✓ holds");
+  if (c.status === "moved") return el("span", { class: "check-mark check-fail" }, "✗ moved");
+  return el("span", { class: "check-mark check-fail" }, "? not checked");
+}
+
+/** Premises that no longer hold (moved, or could not be checked). */
+function movedPremises(cs: ChangesetView): Premise[] {
+  return (cs.premises ?? []).filter((p) => p.check && p.check.status !== "holds");
+}
+
+/** "Evidence this change relied on": every read of the agent's run, then and now. */
+function evidenceSection(cs: ChangesetView, navigate: Navigate): HTMLElement | null {
+  const list = cs.premises ?? [];
+  if (!list.length) return null;
+  const moved = movedPremises(cs);
+  const rows = list.map((p) => {
+    const tables = p.tables.map((t) => t.table).join(", ");
+    const then = `${p.tool.replace(/_/g, " ")} read ${p.rows.toLocaleString()} row${p.rows === 1 ? "" : "s"}${tables ? ` of ${tables}` : ""} at revision ${p.revision}`
+      + (p.tolerance ? `; it holds within ${pct(p.tolerance)}` : "") + (p.coarse ? "; pinned by its tables only (more rows matched than were kept)" : "");
+    const c = p.check;
+    return el("li", { class: "check-line" }, premiseMark(p),
+      el("div", { class: "premise-body" },
+        el("code", { class: "premise-what mono", title: p.what }, p.what.length > 160 ? `${p.what.slice(0, 160)}…` : p.what),
+        el("p", { class: "muted check-detail" }, then),
+        c ? el("p", { class: "check-detail" }, `Now (revision ${c.revision}): ${c.reason}${c.change !== undefined && c.change !== null && Number.isFinite(c.change) ? ` (${c.change >= 0 ? "up" : "down"} ${pct(c.change)})` : ""}.`) : null,
+        c?.changes.length ? el("ul", { class: "premise-changes" }, ...c.changes.map((ch) => changeLine(ch, cs.workbook, navigate))) : null));
+  });
+  return el("section", { class: moved.length && cs.state === "pending" ? "rv-margin-note" : "", "aria-label": "Evidence this change relied on" },
+    el("p", { class: "eyebrow" }, `Evidence this change relied on · ${moved.length ? `${moved.length} of ${list.length} moved` : `${list.length} read${list.length === 1 ? "" : "s"}`}`),
+    el("ul", { class: "check-list" }, ...rows),
+    moved.length && cs.state === "pending" ? el("p", {}, "The data the agent read moved since it read it. Approving makes this change stale and writes nothing; request changes so the agent reads again.") : null,
+    cs.premises_digest ? el("p", { class: "muted mono check-detail", title: cs.premises_digest }, `evidence ${cs.premises_digest.slice(0, 12)}…`) : null);
+}
+
+/** The key figures this change moves, as a strip above the redline. */
+function movesStrip(cs: ChangesetView): HTMLElement | null {
+  const list = cs.figures ?? [];
+  if (!list.length) return null;
+  return el("div", { class: "fig-moves", role: "list", "aria-label": "Key figures this change moves" }, ...list.map((f) => {
+    const d = f.after !== undefined && f.before !== undefined ? f.after - f.before : null;
+    return el("div", { class: `fig-move${d === null ? " fig-none" : d > 0 ? " fig-up" : d < 0 ? " fig-down" : ""}`, role: "listitem" },
+      el("span", { class: "fig-delta mono" }, d === null ? "—" : d === 0 ? "no move" : showAmount(f.unit, d, true)),
+      el("span", { class: "fig-name" }, f.name),
+      el("span", { class: "muted mono fig-range" }, d === null ? (f.error ?? "not computed") : `${showAmount(f.unit, f.before!)} → ${showAmount(f.unit, f.after!)}`));
+  }));
+}
+
+/** A budget window in words. */
+function windowText(days: number): string {
+  return days === 1 ? "a day" : days === 7 ? "a week" : days === 30 ? "30 days" : `${days} days`;
+}
+
+/** One exposure budget line: what the change uses of it. */
+function exposureLine(l: ExposureLine, applied: boolean): HTMLElement {
+  const share = l.limit > 0 ? Math.min(1, l.used_after / l.limit) : 0;
+  const bar = el("span", { class: "usage-bar", "aria-hidden": "true" }, el("span", { class: `usage-fill${l.over ? " usage-full" : ""}`, style: { width: `${Math.round(share * 100)}%` } }));
+  const words = l.error ?? `${applied ? "Used" : "Uses"} ${showAmount(l.unit, l.amount ?? 0)}${l.key ? ` for ${l.key}` : ""} of ${showAmount(l.unit, l.limit)} per ${windowText(l.window_days)}: `
+    + `${showAmount(l.unit, l.used_before)} used by the agent's other changes, ${showAmount(l.unit, l.used_after)} with this one.`;
+  return el("li", { class: "check-line" },
+    el("span", { class: `check-mark ${l.over ? "check-fail" : "check-pass"}` }, l.over ? "✗ past budget" : "✓ within"),
+    el("div", {}, el("strong", {}, l.name), el("p", { class: "muted check-detail" }, words), el("span", { class: "usage-line" }, bar, `${Math.round(share * 100)}% of the budget`)));
+}
+
+/** The agent's exposure budgets this change counts against. */
+function exposureSection(cs: ChangesetView): HTMLElement | null {
+  const list = cs.exposure ?? [];
+  if (!list.length) return null;
+  const over = list.filter((l) => l.over);
+  const pending = cs.state === "pending";
+  return el("section", { class: over.length && pending ? "rv-margin-note" : "", "aria-label": "Exposure budgets" },
+    el("p", { class: "eyebrow" }, `Exposure · ${over.length ? `${over.length} past budget` : "within budget"}`),
+    el("ul", { class: "check-list" }, ...list.map((l) => exposureLine(l, cs.state === "applied"))),
+    over.length && pending ? el("p", {}, "It cannot be approved while it is past a budget: reject it, or ask a space owner to change the budget.") : null);
+}
+
+/** Why Approve is off, or null. */
+function approveBlocked(cs: ChangesetView): string | null {
+  if ((cs.checks ?? []).some((c) => !c.ok)) return "A tie-out check fails with this change";
+  if ((cs.exposure ?? []).some((l) => l.over)) return "This change is past one of its agent's exposure budgets";
+  if (movedPremises(cs).length) return "The evidence this change relied on moved";
+  return null;
+}
+
 /** The sign-off sheet: read the sentence, then sign (the passkey prompt follows when needed). */
 function signOff(cs: ChangesetView): Promise<boolean> {
   return new Promise((resolve) => {
@@ -180,6 +284,8 @@ function signOff(cs: ChangesetView): Promise<boolean> {
       el("dl", { class: "rv-facts mono" },
         ...cs.samples.flatMap((t) => [el("dt", {}, t.table), el("dd", {}, counts(t))]),
         checks.length ? el("dt", {}, "checks") : null, checks.length ? el("dd", {}, `${checks.filter((c) => c.ok).length} of ${checks.length} pass`) : null,
+        ...(cs.figures ?? []).filter((f) => f.before !== undefined && f.after !== undefined).flatMap((f) => [el("dt", {}, f.name), el("dd", {}, showAmount(f.unit, f.after! - f.before!, true))]),
+        cs.premises?.length ? el("dt", {}, "evidence") : null, cs.premises?.length ? el("dd", {}, `${cs.premises.length} read${cs.premises.length === 1 ? "" : "s"}, checked again as it applies`) : null,
         el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`)),
       el("p", { class: "muted" }, "Your decision is recorded in the receipt ledger with your name. If you have a passkey, your browser asks for it next."),
       el("div", { class: "dialog-actions" }, cancel, sign));
@@ -221,7 +327,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   const failing = () => (cs.checks ?? []).filter((c) => !c.ok);
   const approve = async () => {
     if (cs.state !== "pending") return;
-    if (failing().length) { toast("A tie-out check fails with this change; it cannot be approved. Request changes instead.", "info"); return; }
+    const blocked = approveBlocked(cs);
+    if (blocked) { toast(`${blocked}; it cannot be approved. Request changes instead.`, "info"); return; }
     if (cs.policy?.rule?.action === "block") { toast(`The rule “${cs.policy.rule.name}” refuses this change; reject it instead.`, "info"); return; }
     if (await signOff(cs)) await decide(() => changesetApi.decideSigned(workbook, id, true), "Applied and signed");
   };
@@ -246,6 +353,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("p", { class: "eyebrow" }, `Checks · ${cs.checks.length - failing().length} of ${cs.checks.length} pass`),
         el("ul", { class: "check-list" }, ...cs.checks.map(checkLine)),
         failing().length && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null,
+      exposureSection(cs),
+      evidenceSection(cs, navigate),
       pending ? policySection(cs) : null,
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
       cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
@@ -264,6 +373,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       // One table: its name and counts sit above the redline instead of in a column of their own.
       el("div", { class: `rv-body${cs.samples.length > 1 ? "" : " single"}` }, cs.samples.length > 1 ? tables : null,
         el("section", { class: "rv-diff", "aria-label": "The change" },
+          movesStrip(cs),
           t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), diffstat(t), el("span", { class: "mono muted" }, counts(t))) : null,
           t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows.")),
         side),
@@ -273,8 +383,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
           !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
-          !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
-            title: failing().length ? "A tie-out check fails with this change" : undefined }, approveLabel(cs)) : null)));
+          !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null,
+            title: approveBlocked(cs) ?? undefined }, approveLabel(cs)) : null)));
   };
   /** The keys that do something here: deciding only while it waits, tables only when there are several. */
   const keyHints = (): HTMLElement | null => {
@@ -294,6 +404,17 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   };
   document.addEventListener("keydown", keys);
   draw();
+}
+
+/** Under an inbox row's tables: the key figure it moves most, and the pending changes whose
+ *  evidence approving it would move. */
+function inboxNotes(i: InboxItem): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const top = [...(i.figures ?? [])].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
+  if (top && top.delta !== 0) out.push(el("span", { class: `inbox-move ${top.delta > 0 ? "fig-up" : "fig-down"}`, title: (i.figures ?? []).map(moveText).join("; ") }, moveText(top)));
+  const n = i.moves_premises_of?.length ?? 0;
+  if (n) out.push(el("span", { class: "inbox-link", title: "Approving this changes data that other pending changes relied on; they will go stale" }, `moves the evidence of ${n} pending change${n === 1 ? "" : "s"}`));
+  return out;
 }
 
 type Totals = { inserted: number; updated: number; deleted: number };
@@ -363,7 +484,7 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
     const link = el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); open(i); } },
       agentTile(i.agent),
       el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
-      el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", ")),
+      el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", "), ...inboxNotes(i)),
       diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
       i.taint?.length ? el("span", { class: "flag-taint inbox-flag", title: "The agent read text that could carry instructions" }, "Look closely")
         : i.approvals ? el("span", { class: "check-mark check-pass inbox-flag", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", { class: "inbox-flag" }),

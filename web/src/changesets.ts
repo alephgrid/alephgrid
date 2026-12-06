@@ -6,7 +6,7 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
-import type { Approval, Check, CheckResult, LockVerification, PeriodLock, RuleAction, SpaceRole } from "./protocol";
+import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertRefusal, RuleAction, SpaceRole } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
 export type ChangesetPolicy = {
@@ -33,6 +33,13 @@ export type ChangesetView = {
   checks?: CheckResult[];
   /** The approval rule that applies and the approvals so far. */
   policy?: ChangesetPolicy;
+  /** The agent reads it relied on (premise pins), checked against the data now while it waits. */
+  premises?: Premise[];
+  premises_digest?: string | null;
+  /** The workbook's key figures before and after this change. */
+  figures?: FigureImpact[];
+  /** What this change does to its agent's exposure budgets now. */
+  exposure?: ExposureLine[];
   /** A sentence for the person who just acted (an approval recorded, say). */
   note?: string;
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
@@ -46,6 +53,10 @@ export type InboxItem = {
   effect: { table: string; inserted: number; updated: number; deleted: number; created: boolean }[]; taint: string[]; review_link: string;
   /** People who approved it so far (a rule may ask for several). */
   approvals?: number;
+  /** Key figures it moves. */
+  figures?: { name: string; unit: string; delta: number; before?: number | null }[];
+  /** Other pending changesets whose evidence approving this one would move. */
+  moves_premises_of?: string[];
 };
 
 /** One changeset's outcome in a batch approval. `not_decided`: the batch stopped before it. */
@@ -105,3 +116,64 @@ export const locksApi = {
   remove: (wb: string, id: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/locks/${seg(id)}`),
   verify: (wb: string, id: string) => http<LockVerification>("GET", `/api/workbooks/${seg(wb)}/locks/${seg(id)}/verify`),
 };
+
+/** A key figure with its value now. */
+export type FigureNow = KeyFigure & { value?: number | null; error?: string | null };
+
+/** One writer's share of a key figure's move ("explain the move"). */
+export type MoveBucket = {
+  writer: string; kind: "agent" | "person" | "sync" | "others"; name: string; share: number | null;
+  changes: { revision: number; op: string; at_ms: number; table?: string | null; changeset?: string | null; title?: string | null; state?: string | null }[];
+  refused: RevertRefusal[]; skipped?: string | null;
+};
+
+export type MoveExplained = {
+  figure: KeyFigure; since_ms: number; now: number | null; start: number | null; move: number | null;
+  buckets: MoveBucket[]; not_split: number | null;
+  not_reversible: { revision: number; op: string; at_ms: number; writer: string; changeset?: string | null }[];
+  not_reversible_count: number; notes: string[];
+};
+
+export type AiOffView = {
+  since_ms: number;
+  figures: { figure: string; name: string; unit: string; reported: number | null; without_agents: number | null; difference: number | null; error?: string | null }[];
+  by_agent: { connection: string; name: string; changesets: number; values: { figure: string; difference: number | null }[]; refused: RevertRefusal[]; skipped?: string | null }[];
+  by_changeset: { changeset: string; title?: string | null; agent?: string | null; revision?: number | null; at_ms?: number | null; values: { figure: string; difference: number | null }[]; refused: RevertRefusal[]; skipped?: string | null }[];
+  not_taken_back: { changeset?: string | null; title?: string | null; revision: number; at_ms: number }[];
+  agent_changesets: number; refused: RevertRefusal[]; notes: string[];
+};
+
+type FigureBody = { name: string; source: FigureSource; query: string; cell: string; unit: string; note: string };
+
+/** Key figures of a workbook: the numbers every change shows its effect on. */
+export const figuresApi = {
+  list: async (wb: string) => (await http<{ figures: FigureNow[] }>("GET", `/api/workbooks/${seg(wb)}/figures`)).figures,
+  add: (wb: string, f: FigureBody) => http<KeyFigure & { receipt?: { seq: number; hash: string; kid: string } }>("POST", `/api/workbooks/${seg(wb)}/figures`, f),
+  update: (wb: string, id: string, f: FigureBody) => http<KeyFigure>("PUT", `/api/workbooks/${seg(wb)}/figures/${seg(id)}`, f),
+  remove: (wb: string, id: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/figures/${seg(id)}`),
+  explain: (wb: string, id: string, since: number) => http<MoveExplained>("GET", `/api/workbooks/${seg(wb)}/figures/${seg(id)}/explain?since=${since}`),
+  aiOff: (wb: string, since: number) => http<AiOffView>("GET", `/api/workbooks/${seg(wb)}/figures/ai-off?since=${since}`),
+};
+
+/** Exposure budgets of an agent connection, with what it used of each. */
+export const exposureApi = {
+  get: async (connection: string) => (await http<{ budgets: BudgetUsage[] }>("GET", `/api/agents/${seg(connection)}/exposure`)).budgets,
+  put: (connection: string, budgets: ExposureBudget[]) => http<{ budgets: BudgetUsage[]; receipt?: { seq: number } }>("PUT", `/api/agents/${seg(connection)}/exposure`, { budgets }),
+};
+
+/** An amount as people read it, with its unit: a symbol such as $ goes before it, a word after. */
+export function showAmount(unit: string, v: number, signed = false): string {
+  const a = Math.abs(v);
+  const n = a >= 1e6 ? `${(a / 1e6).toFixed(2)}M` : a >= 1e4 ? `${(a / 1e3).toFixed(1)}k` : a.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  const sign = v < 0 ? "−" : signed && v > 0 ? "+" : "";
+  const u = unit.trim();
+  if (!u) return `${sign}${n}`;
+  if (u === "%") return `${sign}${n}%`;
+  if ([...u].length === 1 && !/[\p{L}\p{N}]/u.test(u)) return `${sign}${u}${n}`;
+  return `${sign}${n} ${u}`;
+}
+
+/** A key figure's move as one line: "−$1.24M Q1 commit". */
+export function moveText(f: { name: string; unit: string; delta: number }): string {
+  return `${showAmount(f.unit, f.delta, true)} ${f.name}`;
+}

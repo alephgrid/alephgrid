@@ -1281,3 +1281,34 @@ dialog progress, .dialog progress { width: 100%; }
 .tour-actions { display: flex; align-items: center; gap: 4px; margin-top: 8px; }
 .tour-card .inline-error { margin: 0; }
 .home-start-tools { display: inline-flex; gap: 4px; }
+
+/* Premise pins, key figures and exposure budgets (docs/GOVERNED_SCALE_PLAN.md track F). */
+.fig-moves { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.fig-move { display: grid; gap: 4px; min-width: 160px; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--radius); background: var(--bg); }
+.fig-move.fig-up { border-left-color: var(--diff-add); }
+.fig-move.fig-down { border-left-color: var(--diff-del); }
+.fig-delta { font-size: 16px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.fig-up .fig-delta, .inbox-move.fig-up { color: var(--diff-add); }
+.fig-down .fig-delta, .inbox-move.fig-down { color: var(--diff-del); }
+.fig-name { font-size: 13px; }
+.fig-range { font-size: 12px; }
+.premise-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.premise-what { font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.premise-changes { list-style: none; margin: 0; padding: 0 0 0 8px; border-left: 1px solid var(--border); font-size: 12px; }
+.premise-change { padding: 4px 0; }
+.inbox-move, .inbox-link { display: block; margin-top: 4px; font: 12px var(--font-mono); font-variant-numeric: tabular-nums; }
+.inbox-link { color: var(--warn); }
+.waterfall { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.wf-row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) 96px; align-items: center; gap: 12px; font-size: 13px; }
+.wf-track { position: relative; height: 16px; background: var(--grid-line); }
+.wf-bar { position: absolute; top: 0; bottom: 0; background: var(--border-strong); }
+.wf-bar.wf-up { background: var(--diff-add); }
+.wf-bar.wf-down { background: var(--diff-del); }
+.wf-bar.wf-total { background: var(--text); }
+.wf-value { text-align: right; font: 12px var(--font-mono); font-variant-numeric: tabular-nums; }
+.wf-items { margin: 0 0 8px; padding: 0 0 0 12px; border-left: 1px solid var(--border); font-size: 12px; list-style: none; }
+.wf-items li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 0; }
+.period-pick { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0 0 16px; }
+.aioff-table td.num, .aioff-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+.budget-row .control-main { flex-direction: column; align-items: flex-start; }
+@media (max-width: 640px) { .wf-row { grid-template-columns: minmax(0, 1fr) 80px; } .wf-track { grid-column: 1 / -1; grid-row: 2; } }
