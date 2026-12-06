@@ -36,6 +36,13 @@
 //! checks a backup against its manifest without restoring it: every checksum, that every
 //! file is a plain file, and that each `workbook.json` names its workbook; `--deep` also opens
 //! a copy of each workbook and checks its revision.
+//!
+//! **Content addressing** (docs/SECURITY.md, "Content-addressed packs and backups"): the
+//! manifest lists every file with its SHA-256, its Merkle root over 64 KiB chunks and its proof
+//! up to the backup's content id (the root over every file's entry), so one file can be
+//! checked alone; an online backup's directory is `backup-<ms>-<content id prefix>`, and the
+//! evidence key signs the manifest (`manifest.sig.json`). Older backups still verify and
+//! restore.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -59,6 +66,48 @@ pub struct BackupManifest {
     #[ts(optional)]
     pub control_sha256: Option<String>,
     pub workbooks: Vec<BackupEntry>,
+    /// Every file with its SHA-256, its Merkle root (over 64 KiB chunks) and its proof up to
+    /// `content_id`, so any one file can be checked alone (content addressing). Empty in
+    /// backups made before.
+    #[serde(default)]
+    pub files: Vec<BackupFile>,
+    /// The Merkle root over the files' entries (`path\nbytes\nroot\n`, in path order): the
+    /// backup's content id. An online backup's directory is named after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_id: Option<String>,
+}
+
+/// One file of a content-addressed backup.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct BackupFile {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub root: String,
+    pub index: u64,
+    pub proof: Vec<String>,
+}
+
+/// SHA-256 (hex), Merkle root (hex) and length of a file, in one read.
+pub fn file_digests(path: &Path) -> Result<(String, String, u64)> {
+    let f = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let (root, sha, n) = alephgrid_auth::merkle::file_root(std::io::BufReader::with_capacity(1 << 20, f))?;
+    Ok((alephgrid_auth::hex(&sha), alephgrid_auth::hex(&root), n))
+}
+
+/// The files list and content id of `files` (`(path, bytes, sha256, root)`).
+fn address(mut files: Vec<(String, u64, String, String)>) -> (Vec<BackupFile>, String) {
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let entries: Vec<String> = files.iter().map(|(p, n, _, r)| alephgrid_auth::merkle::file_entry(p, *n, &alephgrid_auth::merkle::unhex_hash(r).unwrap_or_default())).collect();
+    let (root, proofs) = alephgrid_auth::merkle::content_id(&entries);
+    let out = files
+        .into_iter()
+        .zip(proofs)
+        .enumerate()
+        .map(|(i, ((path, bytes, sha256, root), p))| BackupFile { path, bytes, sha256, root, index: i as u64, proof: p.iter().map(|h| alephgrid_auth::merkle::b64(h)).collect() })
+        .collect();
+    (out, alephgrid_auth::hex(&root))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -93,39 +142,57 @@ fn open_db(path: &Path) -> Result<duckdb::Connection> {
     alephgrid_core::storage::connect_locked(path, &alephgrid_core::storage::Lockdown::default())
 }
 
-fn entry(meta: &WorkbookMeta, db: &Path, revision: u64) -> Result<BackupEntry> {
+/// Files of a backup as `(path in the backup, bytes, sha256, root)`.
+type FileList = Vec<(String, u64, String, String)>;
+
+fn entry(meta: &WorkbookMeta, db: &Path, revision: u64, files: &mut FileList) -> Result<BackupEntry> {
     let conn = open_db(db)?;
     let storage_format = alephgrid_core::storage::format_of(&conn)?;
     drop(conn);
-    Ok(BackupEntry {
-        id: meta.id.clone(),
-        name: meta.name.clone(),
-        revision,
-        storage_format,
-        bytes: std::fs::metadata(db)?.len(),
-        sha256: sha256_file(db)?,
-    })
+    let (sha256, root, bytes) = file_digests(db)?;
+    files.push((format!("{}/{DB_FILE}", meta.id), bytes, sha256.clone(), root));
+    let meta_path = db.with_file_name(META_FILE);
+    let (msha, mroot, mbytes) = file_digests(&meta_path)?;
+    files.push((format!("{}/{META_FILE}", meta.id), mbytes, msha, mroot));
+    Ok(BackupEntry { id: meta.id.clone(), name: meta.name.clone(), revision, storage_format, bytes, sha256 })
 }
 
 /// Copy the control database into the backup, from one transaction.
-fn control(store: &crate::auth::Store, dest: &Path) -> Result<String> {
+fn control(store: &crate::auth::Store, dest: &Path, files: &mut FileList) -> Result<String> {
     let path = dest.join("control.duckdb");
     store.backup_to(&path)?;
-    sha256_file(&path)
+    let (sha, root, bytes) = file_digests(&path)?;
+    files.push(("control.duckdb".into(), bytes, sha.clone(), root));
+    Ok(sha)
 }
 
-fn finish(dest: &Path, workbooks: Vec<BackupEntry>, control_sha256: String) -> Result<BackupManifest> {
+/// Write the manifest (last: a backup without one is incomplete), with the content id over
+/// every file, and, with `signer`, `manifest.sig.json`: the evidence key's signatures over
+/// `alephgrid-backup\n` + the manifest's SHA-256.
+fn finish(dest: &Path, workbooks: Vec<BackupEntry>, control_sha256: String, files: FileList, signer: Option<&crate::governance::ledger::Ledger>) -> Result<BackupManifest> {
+    let (files, content_id) = address(files);
     let manifest = BackupManifest {
         format: BACKUP_FORMAT,
         created_at_ms: alephgrid_core::storage::now_ms(),
         server_version: env!("CARGO_PKG_VERSION").into(),
         control_sha256: Some(control_sha256),
         workbooks,
+        files,
+        content_id: Some(content_id),
     };
-    // Written last: a backup without a manifest is incomplete and is never restored.
-    crate::runtime::write_durably(&dest.join("manifest.json"), &serde_json::to_vec_pretty(&manifest)?)?;
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    if let Some(l) = signer {
+        let statement = format!("{SIGNED_STATEMENT}{}", alephgrid_auth::hex(&Sha256::digest(&bytes)));
+        crate::runtime::write_durably(&dest.join(SIG_FILE), &serde_json::to_vec_pretty(&l.sign_evidence(&statement)?)?)?;
+    }
+    crate::runtime::write_durably(&dest.join("manifest.json"), &bytes)?;
     Ok(manifest)
 }
+
+/// What the evidence key signs over a backup's manifest (followed by its SHA-256).
+pub const SIGNED_STATEMENT: &str = "alephgrid-backup\n";
+/// The signature file of a backup.
+pub const SIG_FILE: &str = "manifest.sig.json";
 
 fn prepare(dest: &Path) -> Result<()> {
     if dest.exists() && std::fs::read_dir(dest)?.next().is_some() {
@@ -140,6 +207,7 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
     prepare(dest)?;
     let result = (|| {
         let mut entries = Vec::new();
+        let mut files = FileList::new();
         for listing in state.list()? {
             let id = listing.meta.id.clone();
             let handle = state.get(&id)?;
@@ -149,11 +217,11 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
             let revision = state.snapshot_to(&handle, &id, &db)?;
             let meta = handle.meta.lock().unwrap().clone();
             crate::state::write_meta(&dir, &meta)?;
-            entries.push(entry(&meta, &db, revision)?);
+            entries.push(entry(&meta, &db, revision, &mut files)?);
         }
         // After the workbooks: every space a copied workbook names is in this copy.
-        let sum = control(&state.auth.store, dest)?;
-        finish(dest, entries, sum)
+        let sum = control(&state.auth.store, dest, &mut files)?;
+        finish(dest, entries, sum, files, state.auth.ledger.as_ref())
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(dest);
@@ -178,6 +246,7 @@ pub fn backup_offline_keyed(data_dir: &Path, dest: &Path, key: &alephgrid_auth::
     prepare(dest)?;
     let result = (|| {
         let mut entries = Vec::new();
+        let mut files = FileList::new();
         for e in std::fs::read_dir(data_dir)? {
             let src = e?.path();
             if crate::state::is_hidden(&src) || !src.join(META_FILE).exists() {
@@ -196,13 +265,15 @@ pub fn backup_offline_keyed(data_dir: &Path, dest: &Path, key: &alephgrid_auth::
             };
             alephgrid_core::storage::copy_durably(&src.join(DB_FILE), &db)?;
             alephgrid_core::storage::copy_durably(&src.join(META_FILE), &dir.join(META_FILE))?;
-            entries.push(entry(&meta, &db, revision)?);
+            entries.push(entry(&meta, &db, revision, &mut files)?);
         }
         let store = crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[dest.to_path_buf()], key)?;
         crate::state::migrate_to_spaces(data_dir, &store)?;
-        let sum = self::control(&store, dest)?;
+        let sum = self::control(&store, dest, &mut files)?;
         drop(store);
-        finish(dest, entries, sum)
+        // Signed when the server's evidence key exists (made at its first start).
+        let signer = if control.join("keys").join("evidence.key").exists() { crate::governance::ledger::Ledger::open(&control).ok() } else { None };
+        finish(dest, entries, sum, files, signer.as_ref())
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(dest);
@@ -343,7 +414,8 @@ pub fn list(root: &Path) -> Result<Vec<BackupListing>> {
     for e in entries {
         let dir = e?.path();
         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let Some(ms) = name.strip_prefix("backup-").and_then(|m| m.parse::<u64>().ok()) else { continue };
+        // `backup-<ms>`, or `backup-<ms>-<content id prefix>` (named by its Merkle root).
+        let Some(ms) = name.strip_prefix("backup-").and_then(|m| m.split('-').next()).and_then(|m| m.parse::<u64>().ok()) else { continue };
         let Ok(bytes) = std::fs::read(dir.join("manifest.json")) else { continue };
         let Ok(manifest) = serde_json::from_slice::<BackupManifest>(&bytes) else { continue };
         let size = manifest.workbooks.iter().map(|w| w.bytes).sum();
@@ -464,11 +536,21 @@ pub fn run_online(state: &Shared, trigger: &'static str, by: Option<&crate::auth
                 )));
             }
         }
-        let name = format!("backup-{at_ms}");
-        let dest = root.join(&name);
-        let manifest = backup_online(state, &dest);
+        let staged = format!("backup-{at_ms}");
+        let made = root.join(&staged);
+        let manifest = backup_online(state, &made);
         *state.last_backup.lock().unwrap() = Some(std::time::Instant::now());
         let manifest = manifest?;
+        // Named by its content id (the first 32 hex digits; the whole id is in the manifest).
+        let name = match &manifest.content_id {
+            Some(id) => format!("backup-{at_ms}-{}", &id[..32.min(id.len())]),
+            None => staged,
+        };
+        let dest = root.join(&name);
+        if dest != made {
+            std::fs::rename(&made, &dest).with_context(|| format!("naming the backup {name}"))?;
+            alephgrid_core::storage::sync_dir(&root);
+        }
         let removed = prune(&root, state.config.backups_kept)?;
         Ok(Made { name, path: dest, manifest, removed })
     })();
@@ -621,6 +703,13 @@ pub struct Verified {
     pub keys: bool,
     /// Whether each workbook was also opened (`--deep`).
     pub deep: bool,
+    /// The content id its files add up to (backups made from version 0.2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub content_id: Option<String>,
+    /// The evidence key's signature over the manifest: `valid`, `invalid`, `not checked` (no
+    /// key given) or `none`.
+    pub signature: String,
     /// Empty when the backup is complete and unchanged.
     pub problems: Vec<String>,
 }
@@ -638,6 +727,12 @@ fn plain_file(path: &Path) -> bool {
 /// Check the backup in `src` against its manifest without restoring it. A backup that cannot
 /// be read at all is an error; everything else wrong is listed in `problems`.
 pub fn verify(src: &Path, deep: bool) -> Result<Verified> {
+    verify_with(src, deep, None)
+}
+
+/// [`verify`], also checking the manifest's signature with `evidence_key` (an
+/// `evidence.pub` document).
+pub fn verify_with(src: &Path, deep: bool, evidence_key: Option<&serde_json::Value>) -> Result<Verified> {
     let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let manifest_path = src.join("manifest.json");
     if !plain_file(&manifest_path) {
@@ -723,6 +818,52 @@ pub fn verify(src: &Path, deep: bool) -> Result<Verified> {
     if let Some(dir) = &scratch {
         let _ = std::fs::remove_dir_all(dir);
     }
+    // Content addressing: every file's root, the content id over them, the directory's name,
+    // and the evidence key's signature over the manifest.
+    let mut content_id = None;
+    if !manifest.files.is_empty() {
+        let mut entries = Vec::new();
+        for f in &manifest.files {
+            if f.path.split('/').any(|p| p.is_empty() || p == "." || p == "..") {
+                problems.push(format!("unsafe file name {:?} in the manifest", f.path));
+                continue;
+            }
+            let p = src.join(&f.path);
+            if !plain_file(&p) {
+                problems.push(format!("{} is missing or not a plain file", f.path));
+                continue;
+            }
+            match file_digests(&p) {
+                Ok((sha, root, n)) if sha == f.sha256 && root == f.root && n == f.bytes => entries.push(alephgrid_auth::merkle::file_entry(&f.path, n, &alephgrid_auth::merkle::unhex_hash(&root).unwrap_or_default())),
+                Ok(_) => problems.push(format!("{} does not match its checksum or Merkle root", f.path)),
+                Err(e) => problems.push(format!("{}: {e:#}", f.path)),
+            }
+        }
+        let id = alephgrid_auth::hex(&alephgrid_auth::merkle::content_id(&entries).0);
+        match &manifest.content_id {
+            Some(c) if *c == id => content_id = Some(id),
+            _ => problems.push("the files do not add up to the backup's content id".into()),
+        }
+        if let (Some(id), Some(suffix)) = (&content_id, name.strip_prefix("backup-").and_then(|n| n.split_once('-')).map(|(_, s)| s)) {
+            if !id.starts_with(suffix) {
+                problems.push("the backup's name is not its content id".into());
+            }
+        }
+    }
+    let signature = match (std::fs::read(src.join(SIG_FILE)), evidence_key) {
+        (Err(_), _) => "none",
+        (Ok(_), None) => "not checked",
+        (Ok(b), Some(key)) => {
+            let statement = format!("{SIGNED_STATEMENT}{}", alephgrid_auth::hex(&Sha256::digest(std::fs::read(&manifest_path).unwrap_or_default())));
+            let sig: serde_json::Value = serde_json::from_slice(&b).unwrap_or_default();
+            let ok = sig["statement"].as_str() == Some(statement.as_str())
+                && key["public_key"].as_str().is_some_and(|k| crate::governance::ledger::verify_statement(k, statement.as_bytes(), sig["sig"].as_str().unwrap_or("")).is_ok());
+            if !ok {
+                problems.push("the manifest's signature does not verify with the evidence key".into());
+            }
+            if ok { "valid" } else { "invalid" }
+        }
+    };
     let keys = src.join(KEYS_FILE).exists();
     if keys {
         match std::fs::read(src.join(KEYS_FILE)).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice::<SealedKeys>(&b)?)) {
@@ -739,6 +880,8 @@ pub fn verify(src: &Path, deep: bool) -> Result<Verified> {
         bytes: manifest.workbooks.iter().map(|w| w.bytes).sum(),
         keys,
         deep,
+        content_id,
+        signature: signature.to_string(),
         problems,
     })
 }
@@ -746,7 +889,7 @@ pub fn verify(src: &Path, deep: bool) -> Result<Verified> {
 /// `alephgrid backup verify PATH [--deep] [--json]`: PATH is one backup or a directory of
 /// them (such as `.backups` or `--backup-dir`). Exits non-zero when any is damaged.
 pub fn command(args: Vec<String>) -> Result<()> {
-    let usage = "usage: alephgrid backup verify PATH [--deep] [--json]\n  PATH: one backup (a directory with manifest.json) or a directory of backups\n  --deep: also open a copy of each workbook and check its revision";
+    let usage = "usage: alephgrid backup verify PATH [--deep] [--evidence-key FILE] [--json]\n  PATH: one backup (a directory with manifest.json) or a directory of backups\n  --deep: also open a copy of each workbook and check its revision\n  --evidence-key: the server's evidence.pub, to check each manifest's signature";
     let mut it = args.into_iter();
     if it.next().as_deref() != Some("verify") {
         bail!(usage);
@@ -754,7 +897,7 @@ pub fn command(args: Vec<String>) -> Result<()> {
     let rest: Vec<String> = it.collect();
     let deep = rest.iter().any(|a| a == "--deep");
     let as_json = rest.iter().any(|a| a == "--json");
-    let path = PathBuf::from(rest.iter().find(|a| !a.starts_with("--")).ok_or_else(|| anyhow::anyhow!(usage))?);
+    let path = PathBuf::from(rest.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || rest[i - 1] != "--evidence-key")).map(|(_, a)| a).ok_or_else(|| anyhow::anyhow!(usage))?);
     let dirs: Vec<PathBuf> = if path.join("manifest.json").exists() {
         vec![path.clone()]
     } else {
@@ -770,10 +913,15 @@ pub fn command(args: Vec<String>) -> Result<()> {
         }
         names
     };
+    // `--evidence-key FILE`: the server's evidence.pub document, to check manifest signatures.
+    let key: Option<serde_json::Value> = match rest.iter().position(|a| a == "--evidence-key").and_then(|i| rest.get(i + 1)) {
+        Some(f) => Some(serde_json::from_slice(&std::fs::read(f).with_context(|| format!("reading {f}"))?).context("the evidence key is a JSON document (evidence.pub)")?),
+        None => None,
+    };
     let results: Vec<Verified> = dirs
         .iter()
         .map(|d| {
-            verify(d, deep).unwrap_or_else(|e| Verified {
+            verify_with(d, deep, key.as_ref()).unwrap_or_else(|e| Verified {
                 name: d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
                 format: 0,
                 created_at_ms: 0,
@@ -781,6 +929,8 @@ pub fn command(args: Vec<String>) -> Result<()> {
                 bytes: 0,
                 keys: false,
                 deep,
+                content_id: None,
+                signature: "none".into(),
                 problems: vec![format!("{e:#}")],
             })
         })
@@ -791,7 +941,7 @@ pub fn command(args: Vec<String>) -> Result<()> {
     } else {
         for r in &results {
             if r.ok() {
-                println!("ok       {}: {} workbook(s), {} bytes{}{}", r.name, r.workbooks, r.bytes, if r.keys { ", keys sealed" } else { "" }, if r.deep { ", each opened" } else { "" });
+                println!("ok       {}: {} workbook(s), {} bytes{}{}{}{}", r.name, r.workbooks, r.bytes, if r.keys { ", keys sealed" } else { "" }, if r.deep { ", each opened" } else { "" }, r.content_id.as_deref().map(|c| format!(", content id {}", &c[..16])).unwrap_or_default(), if r.signature == "valid" { ", signed" } else { "" });
             } else {
                 println!("DAMAGED  {}:", r.name);
                 for p in &r.problems {
@@ -858,6 +1008,8 @@ mod schedule_tests {
             server_version: "test".into(),
             control_sha256: Some(sha256_file(&dir.join("control.duckdb")).unwrap()),
             workbooks: vec![BackupEntry { id: "abc123".into(), name: "w".into(), revision: 1, storage_format: 1, bytes: 4, sha256: "0".repeat(64) }],
+            files: Vec::new(),
+            content_id: None,
         };
         std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         let v = verify(&dir, false).unwrap();
@@ -894,7 +1046,13 @@ struct KeyBundle {
     /// The post-quantum receipt key's seed (`receipts.mldsa.key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipts_pq: Option<String>,
+    /// The other signing keys (checkpoints, evidence, root): file name to hex.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    signing: std::collections::BTreeMap<String, String>,
 }
+
+/// The signing key files kept beside the receipt keys (docs/SECURITY.md, "Signing keys").
+const SIGNING_FILES: [&str; 6] = ["log.key", "log.mldsa.key", "log.slhdsa.key", "evidence.key", "evidence.mldsa.key", "root.slhdsa.key"];
 
 fn passphrase_key(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<zeroize::Zeroizing<[u8; 32]>> {
     if passphrase.chars().count() < 12 {
@@ -921,7 +1079,13 @@ pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySour
     };
     let receipts = read("receipts.key")?;
     let receipts_pq = read("receipts.mldsa.key")?;
-    let bundle = zeroize::Zeroizing::new(serde_json::to_vec(&KeyBundle { master: alephgrid_auth::hex(&master[..]), receipts, receipts_pq })?);
+    let mut signing = std::collections::BTreeMap::new();
+    for f in SIGNING_FILES {
+        if let Some(hex) = read(f)? {
+            signing.insert(f.to_string(), hex);
+        }
+    }
+    let bundle = zeroize::Zeroizing::new(serde_json::to_vec(&KeyBundle { master: alephgrid_auth::hex(&master[..]), receipts, receipts_pq, signing })?);
     let (m_kib, t, p) = (64 * 1024, 3, 1);
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 12];
@@ -957,6 +1121,18 @@ pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySour
 pub type BackedUpKeys = (zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<Vec<u8>>>, Option<zeroize::Zeroizing<Vec<u8>>>);
 
 pub fn read_keys(src: &Path, passphrase: &str) -> Result<BackedUpKeys> {
+    let bundle = read_bundle(src, passphrase)?;
+    keys_of(&bundle)
+}
+
+fn keys_of(bundle: &KeyBundle) -> Result<BackedUpKeys> {
+    let receipts = bundle.receipts.as_ref().map(|r| alephgrid_auth::unhex(r).map(zeroize::Zeroizing::new).context("receipt key")).transpose()?;
+    let receipts_pq = bundle.receipts_pq.as_ref().map(|r| alephgrid_auth::unhex(r).map(zeroize::Zeroizing::new).context("post-quantum receipt key")).transpose()?;
+    Ok((zeroize::Zeroizing::new(bundle.master.clone()), receipts, receipts_pq))
+}
+
+/// The key bundle in a backup's `keys.sealed`, opened with `passphrase`.
+fn read_bundle(src: &Path, passphrase: &str) -> Result<KeyBundle> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
     let sealed: SealedKeys = serde_json::from_slice(&std::fs::read(src.join(KEYS_FILE)).with_context(|| format!("{} has no {KEYS_FILE}", src.display()))?)?;
     if sealed.format != 1 || sealed.kdf != "argon2id" {
@@ -974,19 +1150,19 @@ pub fn read_keys(src: &Path, passphrase: &str) -> Result<BackedUpKeys> {
         .open_in_place(Nonce::assume_unique_for_key(nonce_bytes), Aad::from(KEYS_FILE.as_bytes()), &mut data)
         .map_err(|_| anyhow::anyhow!("the passphrase does not open {KEYS_FILE}"))?;
     let bundle: KeyBundle = serde_json::from_slice(plain)?;
-    let receipts = bundle.receipts.map(|r| alephgrid_auth::unhex(&r).map(zeroize::Zeroizing::new).context("receipt key")).transpose()?;
-    let receipts_pq = bundle.receipts_pq.map(|r| alephgrid_auth::unhex(&r).map(zeroize::Zeroizing::new).context("post-quantum receipt key")).transpose()?;
-    Ok((zeroize::Zeroizing::new(bundle.master), receipts, receipts_pq))
+    data.iter_mut().for_each(|b| *b = 0);
+    Ok(bundle)
 }
 
 /// Restore a backup and, when it holds `keys.sealed` and a passphrase is given, its keys:
-/// the restored control database is opened under the backed-up master key, and both keys are
+/// the restored control database is opened under the backed-up master key, and the keys are
 /// written to `<data dir>/.control/keys/` (unless the server is told to use another key).
 pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySource, passphrase: Option<&str>) -> Result<BackupManifest> {
     let Some(passphrase) = passphrase.filter(|_| src.join(KEYS_FILE).exists()) else {
         return restore_keyed(src, data_dir, key);
     };
-    let (master, receipts, receipts_pq) = read_keys(src, passphrase)?;
+    let bundle = read_bundle(src, passphrase)?;
+    let (master, receipts, receipts_pq) = keys_of(&bundle)?;
     let manifest = restore_keyed(src, data_dir, &alephgrid_auth::KeySource::Value(master.clone()))?;
     let keys = data_dir.join(".control").join("keys");
     std::fs::create_dir_all(&keys)?;
@@ -1011,6 +1187,9 @@ pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeyS
     }
     if let Some(r) = receipts_pq {
         write("receipts.mldsa.key", &r)?;
+    }
+    for (f, hex) in bundle.signing.iter().filter(|(f, _)| SIGNING_FILES.contains(&f.as_str())) {
+        write(f, &zeroize::Zeroizing::new(alephgrid_auth::unhex(hex).with_context(|| format!("signing key {f}"))?))?;
     }
     Ok(manifest)
 }

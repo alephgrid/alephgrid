@@ -17,8 +17,15 @@
 //!   the pack is made. Check results at proposal and apply are in `effect.checks`.
 //! * `policy/approval_rules.json`: the space's approval rules in force now and when the period
 //!   began, and each change in it (from their receipts); other per-space policy tables too.
-//! * `manifest.json` (every file with its SHA-256) and `manifest.sig.json` (the receipt key's
-//!   signature over the manifest's SHA-256), `README.md` and `verify_receipts.py`.
+//! * `log/`: a checkpoint of the receipt log that covers the period, the range proof that the
+//!   period's receipts (stubs carry their leaf hashes) rebuild its root, and the sealed
+//!   checkpoints of the period with their public anchors (docs/SECURITY.md, "Tamper evidence").
+//! * `keys/`: the receipt, checkpoint and evidence keys and the root-signed list of keys.
+//! * `manifest.json` (every file with its SHA-256, its Merkle root and its proof up to the
+//!   pack's content id), `manifest.sig.json` (the evidence key's signatures over the manifest's
+//!   SHA-256), `manifest.cose`/`manifest.mldsa.cose` (the same as COSE_Sign1), `README.md` and
+//!   `verify_receipts.py`. The pack is named by its content id (format 2; format 1 packs,
+//!   signed by the receipt key, still verify).
 //!
 //! `alephgrid evidence verify PACK.zip` checks a pack offline. Exporting a pack is audited
 //! (`evidence_exported`) and leaves a receipt (`evidence`) naming the manifest's digest.
@@ -42,7 +49,7 @@ use crate::http::{blocking, ApiResult};
 use crate::state::{Shared, Work};
 
 /// The pack layout this version writes.
-pub const PACK_FORMAT: u32 = 1;
+pub const PACK_FORMAT: u32 = 2;
 /// Most receipts one pack's chain segment may hold; a longer period is refused.
 pub const MAX_SEGMENT: u64 = 500_000;
 /// Most items per list (changesets, history, audit events, rows of a record table).
@@ -153,7 +160,70 @@ async fn pack(state: Shared, p: Principal, scope: Scope, from: u64, to: u64) -> 
             h.insert("x-alephgrid-receipt", v);
         }
     }
+    if let Ok(v) = HeaderValue::from_str(&built.content_id) {
+        h.insert("x-alephgrid-content-id", v);
+    }
     Ok(res)
+}
+
+/// The receipt log in a pack (`log/`): a checkpoint covering receipts `first..=last`, the range
+/// proof of that run, the checkpoint as COSE, and the sealed checkpoints made in the period
+/// with their public anchors (each anchored checkpoint's text alone, the RFC 3161 response and
+/// the OpenTimestamps file, so `openssl ts -verify` and `ots verify` can check them).
+fn log_files(state: &Shared, l: &ledger::Ledger, w: &mut PackWriter, first: u64, last: u64, from: u64, to: u64) -> Result<Value> {
+    use crate::governance::{anchors, tlog};
+    let store = &state.auth.store;
+    let cp = match tlog::published(store, state.config.witness_quorum)?.filter(|c| c.size >= last) {
+        Some(c) => c,
+        None => match tlog::latest(store)?.filter(|c| c.size >= last) {
+            Some(c) => c,
+            None => {
+                tlog::checkpoint(store, l, false)?;
+                tlog::latest(store)?.filter(|c| c.size >= last).ok_or_else(|| anyhow!("no checkpoint covers receipt {last}"))?
+            }
+        },
+    };
+    let range = store.txn(|c| tlog::range(c, first - 1, last, cp.size))?;
+    let b64s = |v: &[alephgrid_auth::merkle::Hash]| v.iter().map(|h| alephgrid_auth::merkle::b64(h)).collect::<Vec<_>>();
+    w.add("log/checkpoint.txt", cp.with_cosignatures().as_bytes())?;
+    w.add_json("log/range.json", &json!({ "checkpoint_size": cp.size, "begin": range.begin, "end": range.end, "left": b64s(&range.left), "right": b64s(&range.right),
+        "how": "leaf hashes of receipts begin+1..end (computed from full entries, carried by stubs), between left and right, rebuild the checkpoint's root (RFC 9162)" }))?;
+    let text = alephgrid_auth::note::Note::parse(&cp.note)?.text;
+    w.add_json("log/checkpoint.cose.json", &tlog::checkpoint_cose(l, &text)?)?;
+    let mut sealed = Vec::new();
+    for s in tlog::between(store, from, to, 1000)?.into_iter().filter(|c| c.sealed) {
+        let stext = alephgrid_auth::note::Note::parse(&s.note)?.text;
+        w.add(&format!("log/sealed/{}.txt", s.size), s.with_cosignatures().as_bytes())?;
+        w.add(&format!("log/sealed/{}.checkpoint", s.size), stext.as_bytes())?;
+        let mut files = Vec::new();
+        for a in anchors::list(state, Some(s.size), 20)?.into_iter().filter(|a| a.state != "failed") {
+            let Some(proof) = a.proof.as_deref() else { continue };
+            use base64::Engine;
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(proof) else { continue };
+            let name = match a.kind.as_str() {
+                "rfc3161" => {
+                    let n = format!("log/sealed/{}.tsr", s.size);
+                    w.add(&n, &bytes)?;
+                    n
+                }
+                "ots" => {
+                    let digest: [u8; 32] = Sha256::digest(stext.as_bytes()).into();
+                    let t = anchors::ots::Timestamp::parse(&bytes, &digest)?;
+                    let n = format!("log/sealed/{}.checkpoint.{}.ots", s.size, a.id.rsplit('-').next().unwrap_or("0"));
+                    w.add(&n, &anchors::ots::file(&digest, &t))?;
+                    n
+                }
+                _ => continue,
+            };
+            files.push(json!({ "kind": a.kind, "service": a.service, "state": a.state, "file": name, "detail": a.detail }));
+        }
+        sealed.push(json!({ "size": s.size, "at_ms": s.at_ms, "note": format!("log/sealed/{}.txt", s.size), "checkpoint": format!("log/sealed/{}.checkpoint", s.size), "anchors": files }));
+    }
+    if !sealed.is_empty() {
+        w.add_json("log/sealed/index.json", &json!({ "sealed": sealed,
+            "verify": "openssl ts -verify -data <size>.checkpoint -in <size>.tsr -CAfile <the authority's CA>; ots verify -f <size>.checkpoint <size>.checkpoint.<n>.ots" }))?;
+    }
+    Ok(json!({ "origin": l.origin(), "checkpoint_size": cp.size, "range": [range.begin, range.end], "witnessed": cp.cosignatures.len(), "sealed_checkpoints": sealed.len() }))
 }
 
 /// A workbook's period locks, each with a verification run now (do the locked rows still
@@ -182,9 +252,11 @@ struct Built {
     file: std::fs::File,
     filename: String,
     receipt: Option<u64>,
+    content_id: String,
 }
 
-/// A zip archive being written, with the SHA-256 of every file for the manifest.
+/// A zip archive being written, with the SHA-256 and the Merkle root of every file for the
+/// manifest (content addressing: each file can be checked alone against the pack's id).
 struct PackWriter {
     zip: zip::ZipWriter<std::fs::File>,
     files: Vec<Value>,
@@ -193,15 +265,13 @@ struct PackWriter {
 /// Writes through to the archive while hashing (for files written in pieces).
 struct Hashed<'a> {
     w: &'a mut zip::ZipWriter<std::fs::File>,
-    h: Sha256,
-    n: u64,
+    h: alephgrid_auth::merkle::FileHasher,
 }
 
 impl Write for Hashed<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let n = self.w.write(buf)?;
         self.h.update(&buf[..n]);
-        self.n += n as u64;
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -217,11 +287,17 @@ fn sha_hex(bytes: &[u8]) -> String {
     alephgrid_auth::hex(&Sha256::digest(bytes))
 }
 
+fn file_record(path: &str, (root, sha, n): (alephgrid_auth::merkle::Hash, alephgrid_auth::merkle::Hash, u64)) -> Value {
+    json!({ "path": path, "sha256": alephgrid_auth::hex(&sha), "bytes": n, "root": alephgrid_auth::hex(&root) })
+}
+
 impl PackWriter {
     fn add(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
         self.zip.start_file(path, options(false))?;
         self.zip.write_all(bytes)?;
-        self.files.push(json!({ "path": path, "sha256": sha_hex(bytes), "bytes": bytes.len() }));
+        let mut h = alephgrid_auth::merkle::FileHasher::default();
+        h.update(bytes);
+        self.files.push(file_record(path, h.finish()));
         Ok(())
     }
 
@@ -231,14 +307,31 @@ impl PackWriter {
         self.add(path, &bytes)
     }
 
-    /// Write a file line by line: `f` gets a writer; the digest is recorded when it returns.
+    /// Write a file line by line: `f` gets a writer; the digests are recorded when it returns.
     fn add_streamed<T>(&mut self, path: &str, f: impl FnOnce(&mut Hashed) -> Result<T>) -> Result<T> {
         self.zip.start_file(path, options(true))?;
-        let mut w = Hashed { w: &mut self.zip, h: Sha256::new(), n: 0 };
+        let mut w = Hashed { w: &mut self.zip, h: Default::default() };
         let out = f(&mut w)?;
-        let (sum, n) = (alephgrid_auth::hex(&w.h.finalize()), w.n);
-        self.files.push(json!({ "path": path, "sha256": sum, "bytes": n }));
+        let h = std::mem::take(&mut w.h);
+        self.files.push(file_record(path, h.finish()));
         Ok(out)
+    }
+
+    /// Sort the files by path, and give each its inclusion proof in the pack's tree; returns
+    /// the content id (the tree's root, hex).
+    fn address(&mut self) -> String {
+        self.files.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        let entries: Vec<String> = self
+            .files
+            .iter()
+            .map(|f| alephgrid_auth::merkle::file_entry(f["path"].as_str().unwrap_or(""), f["bytes"].as_u64().unwrap_or(0), &alephgrid_auth::merkle::unhex_hash(f["root"].as_str().unwrap_or("")).unwrap_or_default()))
+            .collect();
+        let (root, proofs) = alephgrid_auth::merkle::content_id(&entries);
+        for (i, (f, p)) in self.files.iter_mut().zip(proofs).enumerate() {
+            f["index"] = json!(i);
+            f["proof"] = json!(p.iter().map(|h| alephgrid_auth::merkle::b64(h)).collect::<Vec<_>>());
+        }
+        alephgrid_auth::hex(&root)
     }
 }
 
@@ -406,10 +499,18 @@ fn write_pack(
     let result = (|| -> Result<Built> {
         let mut w = PackWriter { zip: zip::ZipWriter::new(std::fs::File::create(&path)?), files: Vec::new() };
 
-        // Keys.
+        // Keys: one set per use, and the list of them signed by the root key.
         let ledger_key = state.auth.ledger.as_ref();
         match ledger_key {
-            Some(l) => w.add_json("keys/receipts.pub.json", &l.public())?,
+            Some(l) => {
+                w.add_json("keys/receipts.pub.json", &l.public())?;
+                w.add_json("keys/log.pub.json", &l.log_public())?;
+                w.add_json("keys/evidence.pub.json", &l.evidence_public())?;
+                match l.manifest() {
+                    Ok(m) => w.add_json("keys/signing-keys.json", &m)?,
+                    Err(e) => notes.push(format!("the signed list of keys could not be made: {e:#}")),
+                }
+            }
             None => notes.push("this server has no receipt key: no receipts and no signature".into()),
         }
 
@@ -432,7 +533,9 @@ fn write_pack(
                         // The scope's workbooks, and the space's own receipts (approval rule
                         // changes, space-level reads), which govern every workbook in it.
                         let of_space = r.space_id.as_deref() == Some(scope.space.id.as_str());
-                        let mine = r.workbook.as_deref().is_some_and(|wb| ids.contains(wb)) || (of_space && (scope.whole_space || r.workbook.is_none()));
+                        // Key rotations are about the server's keys, not anyone's data: always
+                        // in full, so a change of key in the chain can be checked.
+                        let mine = r.workbook.as_deref().is_some_and(|wb| ids.contains(wb)) || (of_space && (scope.whole_space || r.workbook.is_none())) || r.kind == "key";
                         let entry = if mine {
                             full += 1;
                             names.note(&r.actor);
@@ -444,7 +547,7 @@ fn write_pack(
                             ChainEntry::full(r)
                         } else {
                             stubs += 1;
-                            ChainEntry::stub(r)
+                            ChainEntry::stub_with_leaf(r)
                         };
                         serde_json::to_writer(&mut *out, &entry)?;
                         out.write_all(b"\n")?;
@@ -457,6 +560,17 @@ fn write_pack(
                 "kid": ledger_key.map(|l| l.kid().to_string()), "pq_kid": ledger_key.map(|l| l.pq_kid().to_string()) });
         } else if segment.is_none() {
             notes.push("no receipts were written in this period".into());
+        }
+
+        // The receipt log: a checkpoint that covers the segment, the hashes left and right of
+        // it (the segment's leaves, stubs included, rebuild the checkpoint's root), and each
+        // sealed checkpoint of the period with its public anchors.
+        let mut log_summary = Value::Null;
+        if let (Some((first, last)), Some(l)) = (segment, ledger_key) {
+            match log_files(state, l, &mut w, first, last, from, to) {
+                Ok(v) => log_summary = v,
+                Err(e) => notes.push(format!("the receipt log could not be added: {e:#}")),
+            }
         }
 
         // Each workbook: changesets, history, checks and locks.
@@ -596,9 +710,13 @@ fn write_pack(
         w.add("README.md", readme(scope, from, to).as_bytes())?;
         w.add("verify_receipts.py", VERIFY_PY.as_bytes())?;
 
-        // The manifest, then the signature over its digest.
+        // The manifest, then the signature over its digest. The pack is named by its content
+        // id: the Merkle root over every file's entry (path, size, the file's own root).
+        let content_id = w.address();
         let generated = crate::auth::now_ms();
         let manifest = json!({
+            "content_id": content_id,
+            "log": log_summary,
             "pack": "alephgrid-evidence",
             "format": PACK_FORMAT,
             "scope": { "kind": if scope.whole_space { "space" } else { "workbook" }, "space": { "id": scope.space.id, "name": scope.space.name, "org_id": scope.space.org_id }, "workbooks": workbooks },
@@ -618,11 +736,24 @@ fn write_pack(
         w.zip.start_file("manifest.json", options(false))?;
         w.zip.write_all(&manifest_bytes)?;
         if let Some(l) = ledger_key {
+            // Signed by the evidence key (Ed25519 and ML-DSA-65), apart from the receipt key.
             let statement = format!("{STATEMENT}{digest}");
-            let sig = json!({ "statement": statement, "alg": ledger::ALG, "kid": l.kid(), "sig": l.sign_hex(statement.as_bytes()),
-                "pq_alg": ledger::PQ_ALG, "pq_kid": l.pq_kid(), "pq_sig": l.pq_sign_hex(b"alephgrid-evidence", statement.as_bytes()).ok() });
+            let sig = l.sign_evidence(&statement)?;
             w.zip.start_file("manifest.sig.json", options(false))?;
             w.zip.write_all(&serde_json::to_vec_pretty(&sig)?)?;
+            // The same as COSE_Sign1 messages over manifest.json (detached payload).
+            use alephgrid_auth::cbor::Value as C;
+            for (key, kid) in l.evidence_cose() {
+                let protected = vec![
+                    (C::int(alephgrid_auth::cose::H_CTY), C::text("application/json")),
+                    (C::int(alephgrid_auth::cose::H_KID), C::Bytes(kid.as_bytes().to_vec())),
+                    (C::int(alephgrid_auth::cose::H_CWT), C::Map(vec![(C::int(alephgrid_auth::cose::CWT_ISS), C::text(l.origin())), (C::int(alephgrid_auth::cose::CWT_SUB), C::text(&format!("evidence/{content_id}")))])),
+                ];
+                let m = alephgrid_auth::cose::Sign1::sign(&key, protected, vec![], &manifest_bytes, true)?;
+                let name = if key.alg() == alephgrid_auth::cose::ALG_ML_DSA_65 { "manifest.mldsa.cose" } else { "manifest.cose" };
+                w.zip.start_file(name, options(false))?;
+                w.zip.write_all(&m.encode())?;
+            }
         }
         w.zip.finish()?;
 
@@ -630,12 +761,12 @@ fn write_pack(
         let workbook = (!scope.whole_space).then(|| scope.workbooks[0].0.clone());
         let detail = json!({ "from_ms": from, "to_ms": to, "manifest_sha256": digest, "workbooks": ids.len(), "receipts": receipts });
         state.auth.audit(p, "evidence_exported", Some(&scope.space.org_id), Some(&scope.space.id), workbook.as_deref(), detail.clone());
-        let receipt = state.auth.receipt("evidence", Some(&scope.space.id), workbook.as_deref(), &p.actor(), json!({ "manifest_sha256": digest, "from_ms": from, "to_ms": to, "scope": if scope.whole_space { "space" } else { "workbook" } })).map(|r| r.seq);
+        let receipt = state.auth.receipt("evidence", Some(&scope.space.id), workbook.as_deref(), &p.actor(), json!({ "manifest_sha256": digest, "content_id": content_id, "from_ms": from, "to_ms": to, "scope": if scope.whole_space { "space" } else { "workbook" } })).map(|r| r.seq);
         let day = |ms: u64| ledger::chrono_like(ms)[..10].to_string();
         let label = if scope.whole_space { format!("space-{}", scope.space.id) } else { format!("workbook-{}", scope.workbooks[0].0) };
-        let filename = format!("alephgrid-evidence-{label}-{}-to-{}.zip", day(from), day(to));
+        let filename = format!("alephgrid-evidence-{label}-{}-to-{}-{content_id}.zip", day(from), day(to));
         let file = std::fs::File::open(&path)?;
-        Ok(Built { file, filename, receipt })
+        Ok(Built { file, filename, receipt, content_id })
     })();
     // The open file stays readable after its directory entry is gone.
     let _ = std::fs::remove_dir_all(&dir);
@@ -654,14 +785,18 @@ This archive is the evidence for {what}, from {} to {} (UTC).
 
 | File | What |
 | --- | --- |
-| `manifest.json` | What the pack covers, counts, notes, and every other file with its SHA-256 |
-| `manifest.sig.json` | The server's receipt key signs `alephgrid-evidence\n` + the SHA-256 of `manifest.json` |
-| `keys/receipts.pub.json` | The public receipt keys: Ed25519 (`public_key`) and ML-DSA-65 (`pq.public_key`) |
-| `receipts/chain.jsonl` | Every receipt written in the period, in order. Receipts of this scope are in full; others are stubs with only their number, `prev`, `hash` and Ed25519 signature |
-| `changesets/<workbook>.json` | Changesets created or decided in the period, as stored: the operation, the effect with redline samples (rows added, changed before and after, deleted), state, who decided and when, and any check results |
+| `manifest.json` | What the pack covers, counts, notes, its content id, and every other file with its SHA-256, its own Merkle root and its proof |
+| `manifest.sig.json` | The evidence key signs `alephgrid-evidence\n` + the SHA-256 of `manifest.json` (Ed25519 and ML-DSA-65) |
+| `manifest.cose`, `manifest.mldsa.cose` | The same signatures as COSE_Sign1 messages (RFC 9052) over `manifest.json` |
+| `keys/` | The public keys: receipts, checkpoints (`log.pub.json`, with the C2SP verifier key), evidence, and `signing-keys.json`: every key and its use, signed by the root key (SLH-DSA) |
+| `receipts/chain.jsonl` | Every receipt written in the period, in order. Receipts of this scope are in full; others are stubs with only their number, `prev`, `hash`, Ed25519 signature and leaf hash |
+| `log/checkpoint.txt` | A checkpoint of the receipt log that covers the period (C2SP signed note, with witness cosignatures) |
+| `log/range.json` | The hashes left and right of the period's receipts in the log's Merkle tree |
+| `log/sealed/` | Sealed checkpoints made in the period (also signed with ML-DSA-65 and SLH-DSA) and their public anchors: RFC 3161 time-stamp responses (`.tsr`) and OpenTimestamps proofs (`.ots`) |
+| `changesets/<workbook>.json` | Changesets created or decided in the period, as stored: the operation, the effect with redline samples, state, who decided and when, and any check results |
 | `decisions.json` | Agent proposals and their decisions, approvals given under approval rules (each bound to the effect digest approved), and the audit events of decisions |
 | `history/<workbook>.json` | Every committed change in the period: revision, who, what (the workbook keeps its newest 10,000) |
-| `checks_and_locks/<workbook>/…` | The workbook's checks (`_rf_checks`) and period locks with their proofs (`_rf_period_locks`), and `verified_now.json`: each lock verified when the pack was made (do the locked rows still match the proof?) and what each check says now. Check results at proposal and apply are in each changeset's `effect.checks` |
+| `checks_and_locks/<workbook>/…` | The workbook's checks and period locks with their proofs, and `verified_now.json`: each lock verified and each check run when the pack was made |
 | `policy/approval_rules.json` | The space's approval rules in force now and when the period began, and every change in the period, with digests |
 | `audit.jsonl` | The audit log of this scope in the period |
 | `members.json`, `people.json`, `agents.json` | Who had which role when the pack was made; the people and agents the pack names |
@@ -672,23 +807,36 @@ This archive is the evidence for {what}, from {} to {} (UTC).
 Each receipt holds `body` (canonical JSON of what happened), `prev` (the hash of the receipt before
 it) and `hash = SHA-256(prev + "\n" + body)`. `sig` is an Ed25519 signature over the text of
 `hash`; `pq_sig` is an ML-DSA-65 signature over it with the context `alephgrid-receipt`. Removing,
-reordering or editing any receipt breaks the chain. A stub cannot be recomputed from its body (it
-has none), but it is linked and signed, so nothing can be dropped from or slipped into the period.
+reordering or editing any receipt breaks the chain.
+
+Every receipt is also a leaf of the receipt log, an RFC 9162 Merkle tree: the leaf is the canonical
+JSON of `{{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}}`. A
+checkpoint names the tree's size and root and is signed by the checkpoint key; witnesses the
+customer runs cosign only checkpoints consistent with those they saw before. The period's leaves,
+with the hashes in `log/range.json`, rebuild the checkpoint's root: the receipts here are exactly
+those the log committed to, and anyone holding a later checkpoint can ask for a consistency proof.
+
+## Content addressing
+
+The pack's content id (`content_id` in the manifest, and in the file name) is the Merkle root over
+one entry per file, `path + "\n" + bytes + "\n" + root + "\n"`, in path order. A file's `root` is
+the Merkle root over its 64 KiB chunks. Any single file can be checked alone: hash it into its root,
+then follow its `proof` to the content id, which the evidence key signs through the manifest.
 
 ## How to verify
 
-1. **Trust the key first.** Compare `keys/receipts.pub.json` with the key the server publishes at
-   `/.well-known/alephgrid/receipts.pub`, or with a copy you kept earlier. Everything below only
-   proves the pack was signed by whoever holds that key.
-2. **With Alephgrid:** `alephgrid evidence verify <this zip> [--public-key receipts.pub.json]`.
-   It checks the manifest signature, every file's SHA-256, and the receipt chain (links, hashes,
-   Ed25519 and ML-DSA-65 signatures).
-3. **Without Alephgrid:** unzip, then `python3 verify_receipts.py`. It checks every file against
-   the manifest, the links and hashes of the chain, and, with `pip install cryptography`, the
-   Ed25519 signatures of the manifest and of every receipt.
-4. **By hand:** `sha256sum` each file and compare with `manifest.json`; for a receipt, compute
-   `sha256(prev + "\n" + body)` and compare with `hash`, and check that each `prev` equals the
-   `hash` of the line before.
+1. **Trust the keys first.** Compare `keys/` with the server's `/.well-known/alephgrid/` documents,
+   or with copies you kept earlier, and check `keys/signing-keys.json` against the root key.
+2. **With Alephgrid:** `alephgrid evidence verify <this zip> [--keys signing-keys.json]`. It checks
+   the manifest signatures (Ed25519, ML-DSA-65, COSE), every file and the content id, the receipt
+   chain, the range proof against the checkpoint, the checkpoint's signature and the anchors.
+   `--only <path>` checks one file alone.
+3. **Without Alephgrid:** unzip, then `python3 verify_receipts.py`. It checks every file against the
+   manifest and the content id, the chain, the range proof against the checkpoint, and, with
+   `pip install cryptography`, the Ed25519 signatures of the manifest, the receipts and the
+   checkpoint.
+4. **Public anchors:** `openssl ts -verify -data log/sealed/<size>.checkpoint -in log/sealed/<size>.tsr
+   -CAfile <the authority's CA>`; `ots verify -f log/sealed/<size>.checkpoint log/sealed/<size>.checkpoint.<n>.ots`.
 
 An applied changeset has a `change` receipt whose body names it (`changeset`), with its effect
 digest (`digest`), the revisions and who decided. Compare them with `changesets/`. Locking or
@@ -704,10 +852,13 @@ server answers the same check at `GET /api/workbooks/<workbook>/locks/<lock>/ver
 const VERIFY_PY: &str = r#"#!/usr/bin/env python3
 """Check an Alephgrid evidence pack with Python 3 alone: run it in the unzipped pack.
 
-Checks every file against manifest.json, and the receipt chain in receipts/chain.jsonl (numbers,
-links and hashes). With the `cryptography` package it also checks the Ed25519 signatures of the
-manifest and of every receipt. Exits 1 when anything is wrong.
+Checks every file against manifest.json and the pack's content id, the receipt chain in
+receipts/chain.jsonl (numbers, links and hashes), and that the period's receipts rebuild the root
+of the checkpoint in log/checkpoint.txt. With the `cryptography` package it also checks the
+Ed25519 signatures of the manifest, of every receipt and of the checkpoint. Exits 1 when anything
+is wrong.
 """
+import base64
 import hashlib
 import json
 import os
@@ -720,59 +871,153 @@ def path(p):
     return os.path.join(root, *p.split("/"))
 
 
-def sha256_file(p):
-    h = hashlib.sha256()
+def H(b):
+    return hashlib.sha256(b).digest()
+
+
+def leaf(b):
+    return H(b"\x00" + b)
+
+
+def node(l, r):
+    return H(b"\x01" + l + r)
+
+
+def file_digests(p):
+    whole, leaves = hashlib.sha256(), []
     with open(p, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            whole.update(chunk)
+            leaves.append(leaf(chunk))
+    return whole.hexdigest(), mth(leaves).hex()
+
+
+def mth(hashes):
+    """RFC 9162 root over leaf hashes."""
+    if not hashes:
+        return H(b"")
+    if len(hashes) == 1:
+        return hashes[0]
+    k = 1
+    while k * 2 < len(hashes):
+        k *= 2
+    return node(mth(hashes[:k]), mth(hashes[k:]))
+
+
+def compact_root(left, leaves, right_sizes, right):
+    """Rebuild a root from the subtree hashes left of a run, the run's leaves, and the aligned
+    subtrees right of it (largest first on the left)."""
+    stack = []  # (size, hash)
+    size = 0
+    for bit, h in left:
+        stack.append((bit, h))
+        size += bit
+    def push(count, h):
+        nonlocal size
+        cur = (count, h)
+        while stack and stack[-1][0] == cur[0]:
+            s, top = stack.pop()
+            cur = (s * 2, node(top, cur[1]))
+        stack.append(cur)
+        size += count
+    for h in leaves:
+        push(1, h)
+    for count, h in zip(right_sizes, right):
+        push(count, h)
+    h = stack[-1][1]
+    for _, l in reversed(stack[:-1]):
+        h = node(l, h)
+    return h
+
+
+def cover(begin, end):
+    out, at = [], begin
+    while at < end:
+        p = 1 << ((end - at).bit_length() - 1)
+        align = p if at == 0 else (at & -at)
+        p = min(align, p)
+        out.append(p)
+        at += p
+    return out
 
 
 problems = []
 with open(path("manifest.json"), "rb") as f:
     manifest_bytes = f.read()
 manifest = json.loads(manifest_bytes)
+entries = []
 for entry in manifest["files"]:
     p = path(entry["path"])
     if not os.path.isfile(p):
         problems.append("missing: " + entry["path"])
-    elif sha256_file(p) != entry["sha256"]:
+        continue
+    sha, froot = file_digests(p)
+    if sha != entry["sha256"]:
         problems.append("changed: " + entry["path"])
+    if "root" in entry:
+        if froot != entry["root"]:
+            problems.append("its Merkle root does not match: " + entry["path"])
+        entries.append(leaf(("%s\n%d\n%s\n" % (entry["path"], entry["bytes"], entry["root"])).encode()))
+if "content_id" in manifest:
+    if mth(entries).hex() != manifest["content_id"]:
+        problems.append("the files do not add up to the pack's content id")
 
-public = None
+Ed25519PublicKey = None
 try:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    with open(path("keys/receipts.pub.json")) as f:
-        public = Ed25519PublicKey.from_public_bytes(bytes.fromhex(json.load(f)["public_key"]))
 except ImportError:
     print("note: `cryptography` is not installed; signatures are not checked")
-except FileNotFoundError:
-    problems.append("missing: keys/receipts.pub.json")
 
 
-def signed(sig_hex, data):
+def key(hex_or_none):
+    if Ed25519PublicKey is None or not hex_or_none:
+        return None
+    return Ed25519PublicKey.from_public_bytes(bytes.fromhex(hex_or_none))
+
+
+def signed(public, sig, data):
     if public is None:
         return True
     try:
-        public.verify(bytes.fromhex(sig_hex), data)
+        public.verify(sig, data)
         return True
     except Exception:
         return False
 
 
+def load(name):
+    try:
+        with open(path(name)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+receipt_keys = load("keys/receipts.pub.json") or {}
+ring = {}
+for doc in [receipt_keys] + list(receipt_keys.get("previous", [])):
+    if doc.get("public_key"):
+        ring[doc.get("kid")] = key(doc["public_key"])
+
 if os.path.isfile(path("manifest.sig.json")):
     with open(path("manifest.sig.json")) as f:
         sig = json.load(f)
     statement = b"alephgrid-evidence\n" + hashlib.sha256(manifest_bytes).hexdigest().encode()
+    signer = (load("keys/evidence.pub.json") or {}) if sig.get("key") == "evidence" else receipt_keys
     if sig.get("statement", "").encode() != statement:
         problems.append("manifest.sig.json signs another manifest")
-    elif not signed(sig["sig"], statement):
+    elif not signed(key(signer.get("public_key")), bytes.fromhex(sig["sig"]), statement):
         problems.append("the manifest signature does not verify")
 else:
     problems.append("missing: manifest.sig.json")
 
 count = full = 0
 prev = expected = None
+first = None
+leaves = []
 chain = path("receipts/chain.jsonl")
 if os.path.isfile(chain):
     with open(chain, encoding="utf-8") as f:
@@ -782,7 +1027,7 @@ if os.path.isfile(chain):
             e = json.loads(line)
             n = e["seq"]
             if expected is None:
-                expected, prev = n, e["prev"]
+                expected, prev, first = n, e["prev"], n
                 if n == 1 and prev != "genesis":
                     problems.append("entry 1 does not start the chain")
             if n != expected:
@@ -794,11 +1039,55 @@ if os.path.isfile(chain):
                 full += 1
                 if hashlib.sha256((e["prev"] + "\n" + e["body"]).encode("utf-8")).hexdigest() != e["hash"]:
                     problems.append("entry %d: its contents do not match its hash" % n)
-            if not signed(e["sig"], e["hash"].encode()):
+                entry = {"actor": e.get("actor"), "at_ms": e.get("at_ms"), "hash": e["hash"], "kind": e.get("kind"), "seq": n,
+                         "space_id": e.get("space_id"), "type": "alephgrid-receipt/v1", "workbook": e.get("workbook")}
+                if leaves is not None: leaves.append(leaf(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")))
+            elif "leaf_hash" in e and leaves is not None:
+                leaves.append(bytes.fromhex(e["leaf_hash"]))
+            else:
+                leaves = None  # a stub from before the log: the run cannot be rebuilt
+            public = ring.get(e["kid"]) if ring else None
+            if Ed25519PublicKey is not None and ring and e["kid"] not in ring:
+                problems.append("entry %d: signed with an unknown key %s" % (n, e["kid"]))
+            elif not signed(public, bytes.fromhex(e["sig"]), e["hash"].encode()):
                 problems.append("entry %d: the signature does not verify" % n)
             prev, expected, count = e["hash"], n + 1, count + 1
 
-print("%d file(s) checked, %d receipt(s) in the chain (%d in full)" % (len(manifest["files"]), count, full))
+checked_log = False
+rng = load("log/range.json")
+if rng and os.path.isfile(path("log/checkpoint.txt")) and leaves is not None and count:
+    with open(path("log/checkpoint.txt"), encoding="utf-8") as f:
+        note = f.read()
+    text, _, sigs = note.rpartition("\n\n")
+    text += "\n"
+    origin, size, root_b64 = text.split("\n")[:3]
+    want = base64.b64decode(root_b64)
+    b = lambda xs: [base64.b64decode(x) for x in xs]
+    left_sizes = [1 << i for i in reversed(range(64)) if rng["begin"] & (1 << i)]
+    got = compact_root(list(zip(left_sizes, b(rng["left"]))), leaves, cover(rng["end"], int(size)), b(rng["right"]))
+    if int(size) != rng["checkpoint_size"] or rng["begin"] != first - 1 or rng["end"] != first - 1 + count:
+        problems.append("log/range.json is for another run of receipts or another checkpoint")
+    elif got != want:
+        problems.append("the period's receipts do not rebuild the checkpoint's root")
+    else:
+        checked_log = True
+    log_keys = load("keys/log.pub.json") or {}
+    pk = (log_keys.get("ed25519") or {}).get("public_key")
+    if pk and Ed25519PublicKey is not None:
+        kid = hashlib.sha256(origin.encode() + b"\n\x01" + bytes.fromhex(pk)).digest()[:4]
+        ok = False
+        for line in sigs.splitlines():
+            if not line.startswith("— "):
+                continue
+            name, _, s = line[2:].partition(" ")
+            raw = base64.b64decode(s)
+            if name == origin and raw[:4] == kid and signed(key(pk), raw[4:], text.encode()):
+                ok = True
+        if not ok:
+            problems.append("the checkpoint is not signed by the log key")
+
+print("%d file(s) checked, %d receipt(s) in the chain (%d in full)%s" % (len(manifest["files"]), count, full,
+      ", the log's checkpoint rebuilt from them" if checked_log else ""))
 for p in problems:
     print("PROBLEM: " + p)
 sys.exit(1 if problems else 0)
@@ -847,16 +1136,63 @@ impl Source {
 /// What checking a pack found.
 #[derive(Debug, Default, serde::Serialize)]
 pub struct PackReport {
+    pub format: u64,
     pub files: usize,
     pub receipts: usize,
     pub receipts_in_full: usize,
     pub pq_checked: usize,
+    /// The content id, when the pack has one and its files add up to it.
+    pub content_id: Option<String>,
+    /// The size of the log checkpoint the period's receipts rebuilt.
+    pub checkpoint: Option<u64>,
+    /// Signatures checked besides the receipts' (manifest, COSE, checkpoints, key list).
+    pub signatures: usize,
+    pub anchors: usize,
     pub problems: Vec<String>,
+    pub notes: Vec<String>,
 }
 
-/// Check a pack: the manifest's signature (with `public` when given, else the key in the
-/// pack), every file's SHA-256, and the receipt chain.
+fn key_hex(doc: &Value) -> Option<String> {
+    doc["public_key"].as_str().map(str::to_string)
+}
+
+/// Check one file alone against the manifest: its SHA-256, its Merkle root, and its proof up
+/// to the content id. The other files need not be present.
+fn check_one(src: &mut Source, manifest: &Value, name: &str, report: &mut PackReport) -> Result<()> {
+    let f = manifest["files"].as_array().into_iter().flatten().find(|f| f["path"] == name).ok_or_else(|| anyhow!("the manifest lists no file {name:?}"))?;
+    let bytes = src.read(name)?.ok_or_else(|| anyhow!("{name} is not in the pack"))?;
+    let (root, sha, n) = alephgrid_auth::merkle::file_root(&bytes[..])?;
+    if Some(alephgrid_auth::hex(&sha).as_str()) != f["sha256"].as_str() {
+        report.problems.push(format!("changed: {name}"));
+    }
+    if let (Some(id), Some(r)) = (manifest["content_id"].as_str(), f["root"].as_str()) {
+        if alephgrid_auth::hex(&root) != r {
+            report.problems.push(format!("{name}: its Merkle root does not match"));
+        }
+        let proof: Vec<_> = f["proof"].as_array().into_iter().flatten().map(|h| alephgrid_auth::merkle::unb64_hash(h.as_str().unwrap_or(""))).collect::<Result<_>>()?;
+        let entry = alephgrid_auth::merkle::file_entry(name, n, &root);
+        let total = manifest["files"].as_array().map(|a| a.len()).unwrap_or(0) as u64;
+        if !alephgrid_auth::merkle::verify_inclusion(&alephgrid_auth::merkle::leaf_hash(entry.as_bytes()), f["index"].as_u64().unwrap_or(u64::MAX), total, &proof, &alephgrid_auth::merkle::unhex_hash(id)?) {
+            report.problems.push(format!("{name}: its proof does not lead to the content id"));
+        } else {
+            report.content_id = Some(id.to_string());
+        }
+    }
+    report.files = 1;
+    Ok(())
+}
+
+/// Check a pack: the manifest's signatures (with the keys given, else the pack's own), every
+/// file's SHA-256 and Merkle root and the content id, the receipt chain, the period's receipts
+/// against the log's checkpoint, and the anchors. Packs of format 1 (signed with the receipt key,
+/// before the log existed) are checked as they were made. With `only`, one file alone.
 pub fn verify_pack(path: &Path, public: Option<&str>) -> Result<PackReport> {
+    verify_pack_with(path, public, None, None)
+}
+
+/// [`verify_pack`] with a trusted key list (`signing-keys.json`, checked against its root key
+/// when `root` is given) and, with `only`, one file alone.
+pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Value>, only: Option<&str>) -> Result<PackReport> {
     let mut src = Source::open(path)?;
     let mut report = PackReport::default();
     let manifest_bytes = src.read("manifest.json")?.ok_or_else(|| anyhow!("no manifest.json: not an evidence pack"))?;
@@ -864,70 +1200,208 @@ pub fn verify_pack(path: &Path, public: Option<&str>) -> Result<PackReport> {
     if manifest["pack"] != "alephgrid-evidence" {
         bail!("manifest.json is not an evidence pack's");
     }
-    if manifest["format"].as_u64().unwrap_or(0) > PACK_FORMAT as u64 {
+    report.format = manifest["format"].as_u64().unwrap_or(0);
+    if report.format > PACK_FORMAT as u64 {
         bail!("pack format {} needs a newer Alephgrid", manifest["format"]);
     }
-    // The key: given, or the pack's own.
-    let keys: Value = match src.read("keys/receipts.pub.json")? {
-        Some(b) => serde_json::from_slice(&b)?,
-        None => Value::Null,
+    let read_json = |src: &mut Source, name: &str| -> Result<Value> {
+        Ok(match src.read(name)? {
+            Some(b) => serde_json::from_slice(&b)?,
+            None => Value::Null,
+        })
     };
-    let (ed, pq) = match public {
-        Some(given) => {
-            let text = if Path::new(given).exists() { std::fs::read_to_string(given)? } else { given.to_string() };
-            match serde_json::from_str::<Value>(&text) {
-                Ok(v) => (v["public_key"].as_str().map(str::to_string), v["pq"]["public_key"].as_str().map(str::to_string)),
-                Err(_) => (Some(text.trim().to_string()), None),
-            }
+    // Keys: given (a receipts.pub document or hex, or a signed key list), else the pack's own.
+    let pack_receipts = read_json(&mut src, "keys/receipts.pub.json")?;
+    let pack_evidence = read_json(&mut src, "keys/evidence.pub.json")?;
+    let pack_log = read_json(&mut src, "keys/log.pub.json")?;
+    let given = public.map(ledger::key_doc).transpose()?;
+    let (receipts_doc, evidence_doc, log_doc) = match (keys_doc, &given) {
+        (Some(k), _) => (k["keys"]["receipts"].clone(), k["keys"]["evidence"].clone(), k["keys"]["checkpoints"].clone()),
+        (None, Some(g)) => (g.clone(), pack_evidence.clone(), pack_log.clone()),
+        (None, None) => {
+            report.notes.push("checked with the keys inside the pack; pass --keys (the server's signing-keys.json) or --public-key to trust them".into());
+            (pack_receipts.clone(), pack_evidence.clone(), pack_log.clone())
         }
-        None => (keys["public_key"].as_str().map(str::to_string), keys["pq"]["public_key"].as_str().map(str::to_string)),
     };
-    if public.is_some() && keys["public_key"].as_str().is_some() && keys["public_key"].as_str() != ed.as_deref() {
-        report.problems.push("the pack's keys/receipts.pub.json is not the key you gave".into());
+    if let (Some(g), Some(pk)) = (given.as_ref().and_then(|g| key_hex(g).or(g.as_str().map(str::to_string))), key_hex(&pack_receipts)) {
+        if g.trim() != pk {
+            report.problems.push("the pack's keys/receipts.pub.json is not the key you gave".into());
+        }
     }
+    if keys_doc.is_some() && key_hex(&pack_evidence).is_some() && key_hex(&pack_evidence) != key_hex(&evidence_doc) {
+        report.problems.push("the pack's evidence key is not the one in the key list".into());
+    }
+    // The manifest's signature: the evidence key from format 2, the receipt key before.
     let digest = sha_hex(&manifest_bytes);
-    match (src.read("manifest.sig.json")?, &ed) {
-        (Some(b), Some(key)) => {
+    match src.read("manifest.sig.json")? {
+        Some(b) => {
             let sig: Value = serde_json::from_slice(&b)?;
             let statement = format!("{STATEMENT}{digest}");
+            let signer = if sig["key"] == "evidence" { &evidence_doc } else { &receipts_doc };
             if sig["statement"].as_str() != Some(statement.as_str()) {
                 report.problems.push("manifest.sig.json signs another manifest".into());
-            } else if let Err(e) = ledger::verify_statement(key, statement.as_bytes(), sig["sig"].as_str().unwrap_or("")) {
-                report.problems.push(format!("the manifest signature: {e}"));
+            } else {
+                match key_hex(signer).or_else(|| signer.as_str().map(str::to_string)) {
+                    Some(k) => match ledger::verify_statement(&k, statement.as_bytes(), sig["sig"].as_str().unwrap_or("")) {
+                        Ok(()) => report.signatures += 1,
+                        Err(e) => report.problems.push(format!("the manifest signature: {e:#}")),
+                    },
+                    None => report.problems.push("no public key to check the manifest signature with".into()),
+                }
+                if let (Some(pk), Some(s)) = (signer["pq"]["public_key"].as_str().and_then(alephgrid_auth::unhex), sig["pq_sig"].as_str().and_then(alephgrid_auth::unhex)) {
+                    let ctx: &[u8] = if sig["key"] == "evidence" { ledger::EVIDENCE_CONTEXT } else { b"alephgrid-evidence" };
+                    if alephgrid_auth::pq::verify(&pk, ctx, statement.as_bytes(), &s) {
+                        report.signatures += 1;
+                    } else {
+                        report.problems.push("the manifest's ML-DSA-65 signature does not verify".into());
+                    }
+                }
             }
         }
-        (None, _) => report.problems.push("no manifest.sig.json: the manifest is not signed".into()),
-        (_, None) => report.problems.push("no public key to check signatures with".into()),
+        None => report.problems.push("no manifest.sig.json: the manifest is not signed".into()),
     }
+    for (name, field) in [("manifest.cose", "public_key"), ("manifest.mldsa.cose", "pq")] {
+        let Some(b) = src.read(name)? else { continue };
+        let pk = if field == "pq" { evidence_doc["pq"]["public_key"].as_str() } else { evidence_doc["public_key"].as_str() };
+        match (alephgrid_auth::cose::Sign1::decode(&b), pk.and_then(alephgrid_auth::unhex)) {
+            (Ok(m), Some(pk)) => match m.verify(&pk, Some(&manifest_bytes)) {
+                Ok(()) => report.signatures += 1,
+                Err(e) => report.problems.push(format!("{name}: {e:#}")),
+            },
+            (Err(e), _) => report.problems.push(format!("{name}: {e:#}")),
+            (_, None) => report.notes.push(format!("{name}: no evidence key to check it with")),
+        }
+    }
+    if let Some(k) = keys_doc {
+        match crate::governance::signing::verify_manifest(k, None) {
+            Ok(()) => report.signatures += 1,
+            Err(e) => report.problems.push(format!("the key list: {e:#}")),
+        }
+    }
+    if let Some(name) = only {
+        check_one(&mut src, &manifest, name, &mut report)?;
+        return Ok(report);
+    }
+    // Every file, and the content id over them.
+    let mut entries = Vec::new();
     for f in manifest["files"].as_array().cloned().unwrap_or_default() {
         let name = f["path"].as_str().unwrap_or("");
         report.files += 1;
         match src.read(name)? {
             None => report.problems.push(format!("missing: {name}")),
-            Some(b) if Some(sha_hex(&b).as_str()) != f["sha256"].as_str() => report.problems.push(format!("changed: {name}")),
-            Some(_) => {}
+            Some(b) => {
+                let (root, sha, n) = alephgrid_auth::merkle::file_root(&b[..])?;
+                if Some(alephgrid_auth::hex(&sha).as_str()) != f["sha256"].as_str() {
+                    report.problems.push(format!("changed: {name}"));
+                }
+                if let Some(r) = f["root"].as_str() {
+                    if alephgrid_auth::hex(&root) != r {
+                        report.problems.push(format!("{name}: its Merkle root does not match"));
+                    }
+                    entries.push(alephgrid_auth::merkle::file_entry(name, n, &root));
+                }
+            }
         }
     }
-    if let (Some(chain), Some(key)) = (src.read("receipts/chain.jsonl")?, &ed) {
+    if let Some(id) = manifest["content_id"].as_str() {
+        if alephgrid_auth::hex(&alephgrid_auth::merkle::content_id(&entries).0) == id {
+            report.content_id = Some(id.to_string());
+        } else {
+            report.problems.push("the files do not add up to the pack's content id".into());
+        }
+    }
+    // The chain, and the log's checkpoint rebuilt from the period's leaves.
+    let mut segment: Vec<ChainEntry> = Vec::new();
+    if let Some(chain) = src.read("receipts/chain.jsonl")? {
         let text = String::from_utf8(chain).context("receipts/chain.jsonl is not UTF-8")?;
-        let entries: Vec<ChainEntry> = text.lines().filter(|l| !l.trim().is_empty()).enumerate().map(|(i, l)| serde_json::from_str(l).with_context(|| format!("receipts/chain.jsonl line {}", i + 1))).collect::<Result<_>>()?;
-        if !entries.is_empty() {
-            match ledger::verify_segment(&entries, key, pq.as_deref()) {
+        segment = text.lines().filter(|l| !l.trim().is_empty()).enumerate().map(|(i, l)| serde_json::from_str(l).with_context(|| format!("receipts/chain.jsonl line {}", i + 1))).collect::<Result<_>>()?;
+        if !segment.is_empty() {
+            let ring = match ledger::Keyring::from_doc(&receipts_doc) {
+                Ok(r) => r,
+                Err(e) => {
+                    report.problems.push(format!("receipt keys: {e:#}"));
+                    return Ok(report);
+                }
+            };
+            match ledger::verify_segment_ring(&segment, &ring) {
                 Ok(r) => {
                     report.receipts = r.full + r.stubs;
                     report.receipts_in_full = r.full;
                     report.pq_checked = r.pq_checked;
                 }
-                Err(e) => report.problems.push(format!("receipts: {e}")),
+                Err(e) => report.problems.push(format!("receipts: {e:#}")),
             }
+        }
+    }
+    if let (Some(note_bytes), Value::Object(_)) = (src.read("log/checkpoint.txt")?, read_json(&mut src, "log/range.json")?) {
+        let range = read_json(&mut src, "log/range.json")?;
+        let checked = (|| -> Result<u64> {
+            let note = alephgrid_auth::note::Note::parse(std::str::from_utf8(&note_bytes)?)?;
+            let cp = alephgrid_auth::note::Checkpoint::parse(&note.text)?;
+            let hashes = |k: &str| -> Result<Vec<alephgrid_auth::merkle::Hash>> { range[k].as_array().into_iter().flatten().map(|h| alephgrid_auth::merkle::unb64_hash(h.as_str().unwrap_or(""))).collect() };
+            let r = alephgrid_auth::merkle::Range { begin: range["begin"].as_u64().unwrap_or(0), end: range["end"].as_u64().unwrap_or(0), size: cp.size, left: hashes("left")?, right: hashes("right")? };
+            let first = segment.first().map(|e| e.seq).ok_or_else(|| anyhow!("no receipts"))?;
+            if r.begin != first - 1 || r.end != first - 1 + segment.len() as u64 {
+                bail!("log/range.json is for another run of receipts");
+            }
+            let leaves = segment.iter().map(ChainEntry::leaf).collect::<Result<Vec<_>>>()?;
+            if r.root(leaves)? != cp.root {
+                bail!("the period's receipts do not rebuild the checkpoint's root");
+            }
+            report.signatures += crate::governance::selfcheck::verify_checkpoint(&note, &log_doc, false)? as usize;
+            Ok(cp.size)
+        })();
+        match checked {
+            Ok(size) => report.checkpoint = Some(size),
+            Err(e) => report.problems.push(format!("the receipt log: {e:#}")),
+        }
+    } else if report.format >= 2 && !segment.is_empty() {
+        report.problems.push("a format 2 pack with receipts has no log checkpoint".into());
+    }
+    // Sealed checkpoints and their anchors.
+    let index = read_json(&mut src, "log/sealed/index.json")?;
+    for s in index["sealed"].as_array().into_iter().flatten() {
+        let (Some(note_bytes), Some(text)) = (src.read(s["note"].as_str().unwrap_or(""))?, src.read(s["checkpoint"].as_str().unwrap_or(""))?) else {
+            report.problems.push(format!("sealed checkpoint {}: files missing", s["size"]));
+            continue;
+        };
+        let res = (|| -> Result<usize> {
+            let note = alephgrid_auth::note::Note::parse(std::str::from_utf8(&note_bytes)?)?;
+            if note.text.as_bytes() != text.as_slice() {
+                bail!("its .checkpoint file is not its text");
+            }
+            let mut n = crate::governance::selfcheck::verify_checkpoint(&note, &log_doc, true)? as usize;
+            for a in s["anchors"].as_array().into_iter().flatten() {
+                let bytes = src.read(a["file"].as_str().unwrap_or(""))?.ok_or_else(|| anyhow!("anchor file missing"))?;
+                let digest: [u8; 32] = Sha256::digest(&text).into();
+                match a["kind"].as_str() {
+                    Some("rfc3161") => {
+                        crate::governance::anchors::check_token(&bytes, &digest, None)?;
+                    }
+                    Some("ots") => {
+                        let (d, _) = crate::governance::anchors::ots::parse_file(&bytes)?;
+                        if d != digest {
+                            bail!("an OpenTimestamps file is for another checkpoint");
+                        }
+                    }
+                    _ => continue,
+                }
+                n += 1;
+                report.anchors += 1;
+            }
+            Ok(n)
+        })();
+        match res {
+            Ok(n) => report.signatures += n,
+            Err(e) => report.problems.push(format!("sealed checkpoint {}: {e:#}", s["size"])),
         }
     }
     Ok(report)
 }
 
-/// `alephgrid evidence verify PACK [--public-key HEX_OR_FILE] [--json]`.
+/// `alephgrid evidence verify PACK [--public-key HEX_OR_FILE] [--keys signing-keys.json] [--only PATH] [--json]`.
 pub fn command(args: Vec<String>) -> Result<()> {
-    let usage = "usage: alephgrid evidence verify PACK [--public-key HEX_OR_FILE] [--json]\n  PACK: the zip archive, or the directory it was unzipped into\n  --public-key: the receipt key you trust (the hex, or the receipts.pub document); default: the pack's own";
+    let usage = "usage: alephgrid evidence verify PACK [--keys FILE] [--public-key HEX_OR_FILE] [--only PATH] [--json]\n  PACK: the zip archive, or the directory it was unzipped into\n  --keys: the server's signing-keys.json (/.well-known/alephgrid/signing-keys.json) you trust\n  --public-key: the receipt key you trust (the hex, or the receipts.pub document)\n  --only: check one file alone against the manifest and the content id\n  default keys: the pack's own";
     let mut it = args.into_iter();
     if it.next().as_deref() != Some("verify") {
         bail!(usage);
@@ -935,15 +1409,30 @@ pub fn command(args: Vec<String>) -> Result<()> {
     let rest: Vec<String> = it.collect();
     let flag = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
     let key = flag("--public-key");
-    let pack = rest.iter().find(|a| !a.starts_with("--") && Some(a.as_str()) != key.as_deref()).ok_or_else(|| anyhow!(usage))?;
-    let report = verify_pack(Path::new(pack), key.as_deref())?;
+    let keys = flag("--keys").map(|f| -> Result<Value> { Ok(serde_json::from_str(&std::fs::read_to_string(&f).with_context(|| format!("reading {f}"))?)?) }).transpose()?;
+    let only = flag("--only");
+    let values: Vec<String> = ["--public-key", "--keys", "--only"].iter().filter_map(|f| flag(f)).collect();
+    let pack = rest.iter().find(|a| !a.starts_with("--") && !values.contains(a)).ok_or_else(|| anyhow!(usage))?;
+    let report = verify_pack_with(Path::new(pack), key.as_deref(), keys.as_ref(), only.as_deref())?;
     if rest.iter().any(|a| a == "--json") {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("{} file(s) checked against the manifest", report.files);
-        println!("{} receipt(s) in the chain, {} in full, {} with the post-quantum signature checked", report.receipts, report.receipts_in_full, report.pq_checked);
-        if key.is_none() {
-            println!("note: checked with the key inside the pack; pass --public-key with the key the server publishes to trust it");
+        match &only {
+            Some(name) => println!("{name}: checked alone against the manifest{}", report.content_id.as_deref().map(|c| format!(" and the content id {c}")).unwrap_or_default()),
+            None => {
+                println!("{} file(s) checked against the manifest{}", report.files, report.content_id.as_deref().map(|c| format!("; they add up to the content id {c}")).unwrap_or_default());
+                println!("{} receipt(s) in the chain, {} in full, {} with the post-quantum signature checked", report.receipts, report.receipts_in_full, report.pq_checked);
+                if let Some(c) = report.checkpoint {
+                    println!("the period's receipts rebuild the root of log checkpoint {c}");
+                }
+                if report.anchors > 0 {
+                    println!("{} public anchor(s) checked", report.anchors);
+                }
+            }
+        }
+        println!("{} other signature(s) checked (manifest, COSE, checkpoints, key list)", report.signatures);
+        for n in &report.notes {
+            println!("note: {n}");
         }
         for p in &report.problems {
             println!("PROBLEM: {p}");

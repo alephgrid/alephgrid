@@ -27,6 +27,7 @@ function dayBound(day: string, end: boolean): number | null {
 
 const CONTENTS: [string, string][] = [
   ["Receipts", "every receipt of the period, chained and signed, with the public keys"],
+  ["Receipt log", "a signed, witnessed checkpoint the period's receipts rebuild, and public time stamps"],
   ["Changesets", "what agents proposed, the redline of each, and who decided"],
   ["Decisions", "approvals, rejections and reverts, from the audit log"],
   ["History", "every committed change, with who made it"],
@@ -74,10 +75,12 @@ export function evidenceDialog(scope: EvidenceScope): void {
     try {
       const headers = await downloadFile(`${path}?from=${start}&to=${end}`, `alephgrid-evidence-${scope.id}.zip`);
       const receipt = headers.get("x-alephgrid-receipt");
+      const contentId = headers.get("x-alephgrid-content-id");
       result.hidden = false;
       result.replaceChildren(el("div", { class: "receipt-stub", role: "status" },
         el("span", { class: "seal-mark", "aria-hidden": "true" }),
         el("span", {}, receipt ? `Exported and recorded as receipt #${receipt}.` : "Exported."),
+        contentId ? el("span", { class: "mono", title: contentId }, ` Content id ${contentId.slice(0, 16)}…`) : null,
         el("span", { class: "muted" }, " Check it with alephgrid evidence verify, or verify_receipts.py inside.")));
       toast("Evidence pack downloaded", "success");
     } catch (e) {
