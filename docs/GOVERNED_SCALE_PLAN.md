@@ -33,6 +33,18 @@ table before running the change, then diffs the copy against the table. Cost is 
   example) falls back to today's full snapshot, with a size limit and a clear refusal above it.
 - Result: proposal and apply cost O(rows matched + rows changed).
 
+*Built.* Each target of a capture has a scope (`changeset.rs`, `Scope`). An `UPDATE` or
+`DELETE` copies only the rows it targets: the statement's own condition is evaluated once,
+into its staging table, and the change copies those rows just before it writes
+(`Workbook::scope_rows`). An `INSERT` or appended rows copy nothing: rows at or above the
+table's id counter (`_rf_tables.next_id`, never reused) are the new ones. A new table copies
+nothing. Descriptions, and anything else that cannot be scoped, copy the whole table, up to
+2,000,000 rows (`FULL_SNAPSHOT_MAX_ROWS`); above that the change is refused and the message
+says why. After the change, a row count check (rows now = rows before + inserted − deleted)
+catches a change that reached beyond its scope; the capture then runs again with whole-table
+copies. Counts, samples and the digest are the same as with whole-table copies, so a scoped
+preview and an apply agree. Test: `crates/alephgrid-core/src/tests/changesets.rs`.
+
 **A2. Batch approval (F01, part).** Approve several pending changesets in one sign-off. They
 apply in creation order per workbook under one lease; each gets its own receipt; the batch
 stops at the first one that is stale or fails, and says which.

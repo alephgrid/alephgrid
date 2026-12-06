@@ -13,6 +13,15 @@
 //!
 //! Digest rules: updated and deleted rows are identified by `_rf_id` (stable); inserted rows
 //! by their values only (their ids are assigned at run time). `_rf_ord` is never part of it.
+//!
+//! Capture cost follows the size of the change, not of the table (docs/GOVERNED_SCALE_PLAN.md
+//! A1). Each target gets a [`Scope`]: an `UPDATE` or `DELETE` copies only the rows it targets
+//! (the change copies them itself, after its condition was evaluated and before it writes);
+//! an `INSERT` or appended rows copy nothing, the new rows being those at or above the table's
+//! id counter; a new table copies nothing. Only what cannot be scoped copies the whole table,
+//! up to [`FULL_SNAPSHOT_MAX_ROWS`] rows. A row-count check after the change catches a change
+//! that reached beyond its scope; the capture then runs again with whole-table copies. Both
+//! methods compute the same counts, samples and digest.
 
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::{params, OptionalExt};
@@ -45,6 +54,60 @@ pub enum ChangeOp {
 
 /// Most rows [`ChangeOp::AppendRows`] may carry.
 pub const MAX_APPEND_ROWS: usize = 5_000;
+
+/// Most rows of a table that a whole-table preview copies. Only changes that cannot be
+/// limited to the rows they touch need one; on a larger table they are refused.
+pub const FULL_SNAPSHOT_MAX_ROWS: u64 = 2_000_000;
+
+/// How a capture finds what a change did to one target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// The change creates the table: every row after it is inserted. Nothing is copied.
+    New,
+    /// The change only appends (`INSERT`, appended rows): rows whose `_rf_id` is at or above
+    /// the table's id counter before the change are the inserted ones. Nothing is copied.
+    Append,
+    /// `UPDATE` or `DELETE`: the rows the change targets are copied by the change itself,
+    /// after its condition was evaluated and before it writes ([`Workbook::scope_rows`]).
+    Rows,
+    /// A copy of the whole table, for what cannot be scoped (at most
+    /// [`FULL_SNAPSHOT_MAX_ROWS`] rows).
+    Full,
+}
+
+/// One target of a capture, as it was before the change.
+struct Snap {
+    table: String,
+    scope: Scope,
+    /// The copy of the rows before the change: the whole table (`Full`) or the rows the
+    /// change targets (`Rows`).
+    before: Option<String>,
+    /// The table's id counter before the change (`Append`, `Rows`).
+    next_id: i64,
+    /// Rows in the table before the change (`Append`, `Rows`).
+    rows: u64,
+}
+
+/// Where [`Workbook::scope_rows`] copies the rows an `UPDATE` or `DELETE` targets, while a
+/// capture runs.
+pub(crate) struct ScopeHook {
+    table: String,
+    copy: String,
+    taken: bool,
+}
+
+/// Raised inside a capture when the change reached beyond its scope (rows appeared or went
+/// that the scoped copy cannot explain); the capture runs again with whole-table copies.
+#[derive(Debug)]
+struct ScopeEscaped(String);
+
+impl std::fmt::Display for ScopeEscaped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the change reached beyond the rows it targets in {}", self.0)
+    }
+}
+
+impl std::error::Error for ScopeEscaped {}
 
 /// What a change did to one table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -253,32 +316,61 @@ impl Workbook {
         keep: impl FnOnce(&Effect) -> bool,
         on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
     ) -> Result<(Effect, Option<Committed>)> {
+        self.capture(m, op, sample, true, keep, on_keep)
+    }
+
+    /// [`Self::capture_change`]; `allow_scoped` false copies whole tables from the start.
+    fn capture(
+        &mut self,
+        m: Mutation,
+        op: &ChangeOp,
+        sample: usize,
+        allow_scoped: bool,
+        keep: impl FnOnce(&Effect) -> bool,
+        on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
+    ) -> Result<(Effect, Option<Committed>)> {
         let targets = self.change_targets(op)?;
         let base_revision = storage::revision(&self.conn)?;
-        let mut captured: Option<Effect> = None;
-        let slot = &mut captured;
-        let ran = self.mutate(m, None, move |wb| {
-            let snaps = wb.snapshot(&targets)?;
-            let out = wb.run_change(op);
-            let effect = out.and_then(|_| wb.effect_of(&targets, &snaps, sample, base_revision));
-            wb.drop_snapshots(&snaps)?;
-            let effect = effect?;
-            let kept = keep(&effect);
-            if kept {
-                let rev = wb.txn_revision;
-                on_keep(wb, &effect, rev)?;
+        let mut keep = Some(keep);
+        let mut on_keep = Some(on_keep);
+        // First scoped; again with whole-table copies if the change reached beyond its scope.
+        let modes: &[bool] = if allow_scoped { &[true, false] } else { &[false] };
+        for &scoped in modes {
+            let mut captured: Option<Effect> = None;
+            let slot = &mut captured;
+            let (keep, on_keep, targets) = (&mut keep, &mut on_keep, &targets);
+            let ran = self.mutate(m.clone(), None, move |wb| {
+                let snaps = wb.snapshot(targets, op, scoped)?;
+                let out = wb.run_change(op);
+                let hook = wb.scope_hook.take();
+                let out = out.and_then(|v| match hook {
+                    Some(h) if !h.taken => Err(anyhow::Error::new(ScopeEscaped(h.table))),
+                    _ => Ok(v),
+                });
+                // On an error the transaction is taken back, copies included, and the error
+                // stays the change's own.
+                let effect = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
+                wb.drop_snapshots(&snaps)?;
+                let kept = (keep.take().ok_or_else(|| anyhow!("the capture ran twice"))?)(&effect);
+                if kept {
+                    let rev = wb.txn_revision;
+                    (on_keep.take().ok_or_else(|| anyhow!("the capture ran twice"))?)(wb, &effect, rev)?;
+                }
+                *slot = Some(effect);
+                if !kept {
+                    return Err(anyhow::Error::new(Held));
+                }
+                Ok(Value::Null)
+            });
+            self.scope_hook = None;
+            match ran {
+                Ok(c) => return Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, Some(c))),
+                Err(e) if e.downcast_ref::<Held>().is_some() => return Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, None)),
+                Err(e) if scoped && e.downcast_ref::<ScopeEscaped>().is_some() => continue,
+                Err(e) => return Err(e),
             }
-            *slot = Some(effect);
-            if !kept {
-                return Err(anyhow::Error::new(Held));
-            }
-            Ok(Value::Null)
-        });
-        match ran {
-            Ok(c) => Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, Some(c))),
-            Err(e) if e.downcast_ref::<Held>().is_some() => Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, None)),
-            Err(e) => Err(e),
         }
+        bail!("the change could not be captured")
     }
 
     /// Preview `op`: its effect, with nothing written.
@@ -287,8 +379,13 @@ impl Workbook {
         Ok(self.capture_change(m, op, sample, |_| false, |_, _, _| Ok(()))?.0)
     }
 
-    /// Copies of the target tables that exist, inside the change's transaction (main database:
-    /// a transaction writes one database). Returns `(table, copy or None if it did not exist)`.
+    /// [`Self::preview_change`] with whole-table copies (the method scoped captures must equal).
+    #[cfg(test)]
+    pub(crate) fn preview_change_full(&mut self, actor: &str, op: &ChangeOp, sample: usize) -> Result<Effect> {
+        let m = Mutation { id: None, op: "preview_change", actor: Some(actor), summary: "preview".into() };
+        Ok(self.capture(m, op, sample, false, |_| false, |_, _, _| Ok(()))?.0)
+    }
+
     /// User tables, plus the internal tables a changeset may change.
     fn changeable_tables(&self) -> Result<Vec<String>> {
         let mut t = storage::user_tables(&self.conn)?;
@@ -296,36 +393,93 @@ impl Workbook {
         Ok(t)
     }
 
-    fn snapshot(&mut self, tables: &[String]) -> Result<Vec<(String, Option<String>)>> {
+    /// Record each target as it is before the change. `scoped`: copy only what the change can
+    /// touch (see [`Scope`]); otherwise copy whole tables. Copies are main-database tables
+    /// inside the change's transaction (a transaction writes one database).
+    fn snapshot(&mut self, targets: &[String], op: &ChangeOp, scoped: bool) -> Result<Vec<Snap>> {
         let existing = self.changeable_tables()?;
         let mut out = Vec::new();
-        for (i, t) in tables.iter().enumerate() {
-            match existing.iter().find(|e| e.eq_ignore_ascii_case(t)) {
-                Some(real) => {
-                    let copy = format!("_rf_preview_{i}_{}", self.new_id()?);
-                    self.conn.execute_batch(&format!("CREATE TABLE {} AS SELECT * FROM main.{}", ident(&copy), ident(real)))?;
-                    out.push((real.clone(), Some(copy)));
+        for (i, t) in targets.iter().enumerate() {
+            let Some(real) = existing.iter().find(|e| e.eq_ignore_ascii_case(t)).cloned() else {
+                out.push(Snap { table: t.clone(), scope: Scope::New, before: None, next_id: 0, rows: 0 });
+                continue;
+            };
+            let scope = if !scoped || real.starts_with("_rf_") {
+                Scope::Full
+            } else {
+                match op {
+                    ChangeOp::SqlChange { sql, .. } => match self.sql_change_kind(sql) {
+                        Ok("insert") => Scope::Append,
+                        Ok(_) => Scope::Rows,
+                        Err(_) => Scope::Full,
+                    },
+                    ChangeOp::AppendRows { .. } => Scope::Append,
+                    // The table exists, so the change makes its table under another name and
+                    // leaves this one as it is.
+                    ChangeOp::CreateTableFromQuery { .. } | ChangeOp::ImportFile { .. } => Scope::Append,
+                    ChangeOp::SetDescriptions { .. } => Scope::Full,
                 }
-                None => out.push((t.clone(), None)),
+            };
+            let copy = format!("_rf_preview_{i}_{}", self.new_id()?);
+            let rows = self.conn.query_row(&format!("SELECT count(*) FROM main.{}", ident(&real)), [], |r| r.get::<_, i64>(0))? as u64;
+            match scope {
+                Scope::Full => {
+                    if rows > FULL_SNAPSHOT_MAX_ROWS {
+                        bail!(crate::limits::TooLarge(format!(
+                            "this change cannot be limited to the rows it touches, and {real:?} has {rows} rows; a preview copies a whole table only up to {FULL_SNAPSHOT_MAX_ROWS} rows. Change it with a plain UPDATE, DELETE or INSERT, or split the table."
+                        )));
+                    }
+                    self.conn.execute_batch(&format!("CREATE TABLE {} AS SELECT * FROM main.{}", ident(&copy), ident(&real)))?;
+                    out.push(Snap { table: real, scope, before: Some(copy), next_id: 0, rows });
+                }
+                Scope::Append | Scope::Rows => {
+                    let next_id = storage::table_meta(&self.conn, &real)?.next_id;
+                    let before = if scope == Scope::Rows {
+                        self.scope_hook = Some(ScopeHook { table: real.clone(), copy: copy.clone(), taken: false });
+                        Some(copy)
+                    } else {
+                        None
+                    };
+                    out.push(Snap { table: real, scope, before, next_id, rows });
+                }
+                Scope::New => unreachable!("an existing table is never new"),
             }
         }
         Ok(out)
     }
 
-    fn drop_snapshots(&mut self, snaps: &[(String, Option<String>)]) -> Result<()> {
-        for (_, copy) in snaps {
-            if let Some(c) = copy {
-                self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {}", ident(c)))?;
+    /// Called by an `UPDATE` or `DELETE` after its condition was evaluated and before it
+    /// writes: while a capture scoped to `table` runs, copy the rows matching `targets` (the
+    /// rows the change will touch). Elsewhere it does nothing.
+    pub(crate) fn scope_rows(&mut self, table: &str, targets: &str) -> Result<()> {
+        let Some(hook) = self.scope_hook.as_mut() else { return Ok(()) };
+        if !hook.table.eq_ignore_ascii_case(table) {
+            return Ok(());
+        }
+        if hook.taken {
+            bail!("a changeset changes {table:?} once");
+        }
+        hook.taken = true;
+        let copy = hook.copy.clone();
+        self.conn.execute_batch(&format!("CREATE TABLE {} AS SELECT * FROM main.{} WHERE {targets}", ident(&copy), ident(table)))?;
+        Ok(())
+    }
+
+    fn drop_snapshots(&mut self, snaps: &[Snap]) -> Result<()> {
+        for s in snaps {
+            if let Some(c) = &s.before {
+                self.conn.execute_batch(&format!("DROP TABLE IF EXISTS {}; DROP TABLE IF EXISTS {};", ident(c), ident(&format!("{c}_after"))))?;
             }
         }
         Ok(())
     }
 
-    fn effect_of(&mut self, tables: &[String], snaps: &[(String, Option<String>)], sample: usize, base_revision: u64) -> Result<Effect> {
+    fn effect_of(&mut self, snaps: &[Snap], sample: usize, base_revision: u64) -> Result<Effect> {
         let existing = self.changeable_tables()?;
         let mut effects = Vec::new();
         let mut parts = Vec::new();
-        for (t, copy) in snaps {
+        for snap in snaps {
+            let t = &snap.table;
             let Some(real) = existing.iter().find(|e| e.eq_ignore_ascii_case(t)).cloned() else {
                 // Dropped by the change: only destructive changes do that, and they cannot be proposed.
                 bail!("the change removed table {t:?}");
@@ -334,8 +488,9 @@ impl Workbook {
             let columns = self.columns_of(&real)?;
             // Who and when differ between preview and apply by design; they are not the effect.
             let x = if real == "_rf_descriptions" { ", updated_at, author" } else { "" };
-            let (ins, del, upd_a, upd_b) = match copy {
-                Some(p) => {
+            let none = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false");
+            let (ins, del, upd_a, upd_b) = match (snap.scope, &snap.before) {
+                (Scope::Full, Some(p)) => {
                     let p = ident(p);
                     (
                         format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
@@ -345,12 +500,28 @@ impl Workbook {
                         format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p})) ORDER BY {ID}"),
                     )
                 }
-                None => (
-                    format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur}"),
-                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
-                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
-                    format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false"),
-                ),
+                (Scope::New, _) => (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur}"), none.clone(), none.clone(), none.clone()),
+                // Ids are never reused and every new row takes one at or above the counter, so
+                // these are exactly the rows not in the table before.
+                (Scope::Append, _) => (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id), none.clone(), none.clone(), none.clone()),
+                (Scope::Rows, Some(b)) => {
+                    // The targeted rows as they are now: the same queries as a whole-table copy,
+                    // restricted to the only rows the change can have touched.
+                    let a = format!("{b}_after");
+                    self.conn.execute_batch(&format!(
+                        "CREATE TABLE {} AS SELECT * FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {})",
+                        ident(&a),
+                        ident(b)
+                    ))?;
+                    let (b, a) = (ident(b), ident(&a));
+                    (
+                        format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {b} WHERE {ID} NOT IN (SELECT {ID} FROM {a})"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {a} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {a} EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {b})) ORDER BY {ID}"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {b} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {a} EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {b})) ORDER BY {ID}"),
+                    )
+                }
+                (scope, _) => bail!("internal: a {scope:?} capture of {real:?} has no copy"),
             };
             let count = |q: &str| -> Result<u64> { Ok(self.conn.query_row(&format!("SELECT count(*) FROM ({q})"), [], |r| r.get::<_, i64>(0))? as u64) };
             let digest = |q: &str| -> Result<String> {
@@ -365,12 +536,21 @@ impl Workbook {
                 let r = s.query_map([], |r| r.get::<_, String>(0))?;
                 r.map(|j| Ok(serde_json::from_str(&j?)?)).collect()
             };
+            let (inserted, updated, deleted) = (count(&ins)?, count(&upd_a)?, count(&del)?);
+            if matches!(snap.scope, Scope::Append | Scope::Rows) {
+                // Rows only come and go as counted: otherwise the change reached beyond its
+                // scope, and the capture runs again with a whole-table copy.
+                let now = self.conn.query_row(&format!("SELECT count(*) FROM {cur}"), [], |r| r.get::<_, i64>(0))? as u64;
+                if now + deleted != snap.rows + inserted {
+                    return Err(anyhow::Error::new(ScopeEscaped(real)));
+                }
+            }
             let e = TableEffect {
                 table: real.clone(),
-                created: copy.is_none(),
-                inserted: count(&ins)?,
-                updated: count(&upd_a)?,
-                deleted: count(&del)?,
+                created: snap.scope == Scope::New,
+                inserted,
+                updated,
+                deleted,
                 columns: columns.clone(),
                 sample_inserted: rows(&ins)?,
                 sample_updated_before: rows(&upd_b)?,
@@ -380,7 +560,6 @@ impl Workbook {
             parts.push(format!("{real}|{}|{}|{}|{}|{}", columns.join(";"), digest(&ins)?, digest(&del)?, digest(&upd_a)?, digest(&upd_b)?));
             effects.push(e);
         }
-        let _ = tables;
         let joined = parts.join("\n");
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
         Ok(Effect { tables: effects, digest, base_revision })

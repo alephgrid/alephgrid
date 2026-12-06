@@ -20,6 +20,7 @@ mod fuzz;
 mod sheets;
 mod sql;
 mod sqlwork;
+mod changesets;
 mod cleanup;
 mod comments;
 mod sheetformat;

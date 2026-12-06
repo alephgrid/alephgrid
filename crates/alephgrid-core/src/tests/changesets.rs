@@ -1,0 +1,72 @@
+//! Changesets: a capture limited to the rows a change can touch (docs/GOVERNED_SCALE_PLAN.md
+//! A1) computes exactly the effect a whole-table copy does, so a scoped preview and an apply
+//! agree on the digest.
+
+use super::*;
+use crate::changeset::{ChangeOp, NewChangeset};
+use serde_json::json;
+
+fn setup() -> TempWb {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query(
+        "t",
+        "SELECT i AS id, CASE i % 3 WHEN 0 THEN 'north' WHEN 1 THEN 'south' ELSE NULL END AS region, (i * 1.25)::DECIMAL(12,2) AS amount,
+                DATE '2026-01-01' + CAST(i AS INTEGER) AS day, CASE WHEN i % 5 = 0 THEN NULL ELSE 'note ' || i END AS note
+         FROM range(200) r(i)",
+    )
+    .unwrap();
+    // Ids are no longer dense after a delete; scoped captures must not rely on that.
+    t.wb.sql_change("DELETE FROM t WHERE id IN (3, 50, 51)", &[]).unwrap();
+    t
+}
+
+fn sql(s: &str) -> ChangeOp {
+    ChangeOp::SqlChange { sql: s.into(), params: vec![] }
+}
+
+#[track_caller]
+fn same(t: &mut TempWb, op: &ChangeOp) {
+    let scoped = t.wb.preview_change("agent:test", op, 50).unwrap();
+    let full = t.wb.preview_change_full("agent:test", op, 50).unwrap();
+    assert_eq!(scoped, full, "{op:?}");
+}
+
+#[test]
+fn scoped_capture_equals_whole_table_capture() {
+    let mut t = setup();
+    for s in [
+        "UPDATE t SET amount = amount + 1 WHERE region = 'north'",
+        "UPDATE t SET amount = amount WHERE id < 10",
+        "UPDATE t AS x SET region = 'east', note = NULL WHERE x.id IN (SELECT id FROM t WHERE amount > 100)",
+        "UPDATE t SET note = 'all'",
+        "UPDATE t SET day = day + 1 WHERE false",
+        "DELETE FROM t WHERE id % 7 = 0",
+        "DELETE FROM t AS x WHERE x.region IS NULL AND x.amount < 50",
+        "DELETE FROM t",
+        "INSERT INTO t (id, region, amount) VALUES (1000, 'x', 1.5), (1001, NULL, NULL)",
+        "INSERT INTO t (id, region, amount, day, note) SELECT id + 500, region, amount, day, note FROM t WHERE id < 5",
+    ] {
+        same(&mut t, &sql(s));
+    }
+    same(&mut t, &ChangeOp::AppendRows { table: "t".into(), columns: vec!["id".into(), "note".into()], rows: vec![vec![json!(7000), json!("a")], vec![json!(7001), json!(null)]] });
+    same(&mut t, &ChangeOp::CreateTableFromQuery { name: "fresh".into(), sql: "SELECT id, amount FROM t WHERE id < 20".into() });
+    // An existing name: the new table gets another name and this one does not change.
+    same(&mut t, &ChangeOp::CreateTableFromQuery { name: "t".into(), sql: "SELECT 1 AS a".into() });
+    let d = crate::Description { table: "t".into(), column: Some("amount".into()), text: "Amount in euros".into(), source: "agent".into(), author: String::new(), updated_at: 0 };
+    same(&mut t, &ChangeOp::SetDescriptions { items: vec![d] });
+}
+
+#[test]
+fn a_scoped_preview_applies_with_the_same_digest() {
+    let mut t = setup();
+    for s in ["UPDATE t SET amount = amount * 2 WHERE region = 'south'", "DELETE FROM t WHERE id > 190", "INSERT INTO t (id) VALUES (9000)"] {
+        let op = sql(s);
+        let effect = t.wb.preview_change("agent:test", &op, 50).unwrap();
+        let n = NewChangeset { op: &op, title: s, rationale: "", proposer: "agent:test", run: None, taint: &[], supersedes: None, operation_id: None };
+        let cs = t.wb.create_changeset(n, &effect).unwrap();
+        match t.wb.apply_changeset(&cs.id, "user:approver").unwrap() {
+            Ok((applied, _)) => assert_eq!(applied.state, "applied", "{s}"),
+            Err(reason) => panic!("{s}: went stale: {reason}"),
+        }
+    }
+}

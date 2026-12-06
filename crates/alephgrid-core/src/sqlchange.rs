@@ -202,6 +202,16 @@ fn parse_change(sql: &str) -> Result<Change> {
 }
 
 impl Workbook {
+    /// Whether a statement is an `insert`, `update` or `delete` (changesets scope their
+    /// capture by it, crate::changeset).
+    pub(crate) fn sql_change_kind(&self, sql: &str) -> Result<&'static str> {
+        Ok(match parse_change(sqllex::trim_statement(sql))? {
+            Change::Insert { .. } => "insert",
+            Change::Update { .. } => "update",
+            Change::Delete { .. } => "delete",
+        })
+    }
+
     /// The table an `INSERT`, `UPDATE` or `DELETE` would change (changesets, crate::changeset).
     pub fn sql_change_target(&self, sql: &str) -> Result<String> {
         let sql = sqllex::trim_statement(sql).to_string();
@@ -282,6 +292,7 @@ impl Workbook {
                     let assignments: Vec<String> =
                         pairs.iter().map(|(c, v)| format!("{} = CAST(s.{v} AS {})", ident(&c.name), c.sql_type)).collect();
                     let targets = format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})");
+                    wb.scope_rows(&table, &targets)?;
                     let capture = wb.undo_begin(&table, &targets)?;
                     let n = wb.conn.execute(
                         &format!(
@@ -310,6 +321,7 @@ impl Workbook {
                 self.mutating("sql_change", None, |wb| {
                     let q = wb.db().expand_query(&checked)?;
                     wb.stage(&q.sql, q.lines_before, params)?;
+                    wb.scope_rows(&table, &format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})"))?;
                     let capture = wb.undo_begin(&table, &format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})"))?;
                     let n = wb.conn.execute(
                         &format!("DELETE FROM main.{} WHERE {ID} IN (SELECT _rf_target FROM temp.{STAGE})", ident(&table)),
