@@ -54,6 +54,14 @@ pub fn agent_event(state: &Shared, kind: &str, space: &str, connection: &str, de
     send(state, &url, &format!("connection:{connection}"), event);
 }
 
+/// Send an event about the receipts themselves (self-verification failed) to the notification
+/// webhook, if one is set. Entry numbers and what is wrong, never what a receipt says.
+pub fn ledger_event(state: &Shared, kind: &str, detail: Value) {
+    let Some(url) = state.config.notify_webhook.clone() else { return };
+    let event = json!({ "type": kind, "detail": detail, "at_ms": crate::auth::now_ms() });
+    send(state, &url, "ledger", event);
+}
+
 /// Post `event` with a `notify` ticket for `subject` (fire and forget).
 fn send(state: &Shared, url: &str, subject: &str, event: Value) {
     let Some(tickets) = state.auth.tickets.as_ref() else { return };
@@ -74,28 +82,57 @@ fn send(state: &Shared, url: &str, subject: &str, event: Value) {
 }
 
 /// Post the receipt chain's head to the anchor every `every`, when it moved.
+///
+/// The post also carries the receipt log's newest checkpoint (`checkpoint`, a C2SP signed
+/// note) with a consistency proof (`consistency`) from the checkpoint size the anchor last
+/// accepted (`old_size`), so the anchor can be a witness (`alephgrid witness serve` takes it at
+/// `/anchor`): it checks the proof and answers `{"cosignature": line}`, which the server keeps
+/// when the witness is one of its `--witness` keys. A 409 with `{"size": n}` says which size
+/// the witness last saw; the next post proves from there.
 pub fn start_anchoring(state: &Shared, every: Duration) -> Option<tokio::task::JoinHandle<()>> {
     let url = state.config.anchor_url.clone()?;
     let s = state.clone();
     Some(tokio::spawn(async move {
         let Some(http) = client() else { return };
         let mut last = 0u64;
+        let mut anchored_size = 0u64;
         loop {
-            let st = s.clone();
-            let head = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Value>> {
+            let (st, old) = (s.clone(), anchored_size);
+            let head = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(Value, Option<crate::governance::tlog::CheckpointRow>)>> {
                 let Some(ledger) = st.auth.ledger.as_ref() else { return Ok(None) };
                 let Some((seq, hash)) = crate::governance::ledger::head(&st.auth.store)? else { return Ok(None) };
                 let server = st.auth.config.public_url.clone().unwrap_or_default();
                 let statement = format!("alephgrid-anchor\n{server}\n{seq}\n{hash}");
-                Ok(Some(json!({ "server": server, "seq": seq, "head": hash, "at_ms": crate::auth::now_ms(), "kid": ledger.kid(), "public": ledger.public(), "sig": ledger.sign_hex(statement.as_bytes()),
-                    "pq_kid": ledger.pq_kid(), "pq_sig": ledger.pq_sign_hex(b"alephgrid-anchor", statement.as_bytes()).ok() })))
+                let mut v = json!({ "server": server, "seq": seq, "head": hash, "at_ms": crate::auth::now_ms(), "kid": ledger.kid(), "public": ledger.public(), "sig": ledger.sign_hex(statement.as_bytes()),
+                    "pq_kid": ledger.pq_kid(), "pq_sig": ledger.pq_sign_hex(b"alephgrid-anchor", statement.as_bytes()).ok() });
+                let cp = crate::governance::tlog::latest(&st.auth.store)?;
+                if let Some(c) = &cp {
+                    let from = if old <= c.size { old } else { 0 };
+                    let proof = st.auth.store.txn(|conn| crate::governance::tlog::consistency(conn, from, c.size))?;
+                    v["checkpoint"] = json!(c.note);
+                    v["old_size"] = json!(from);
+                    v["consistency"] = json!(proof.iter().map(|h| alephgrid_auth::merkle::b64(h)).collect::<Vec<_>>());
+                }
+                Ok(Some((v, cp)))
             })
             .await;
-            if let Ok(Ok(Some(h))) = head {
+            if let Ok(Ok(Some((h, cp)))) = head {
                 let seq = h["seq"].as_u64().unwrap_or(0);
                 if seq != last {
                     match http.post(&url).json(&h).send().await {
-                        Ok(r) if r.status().is_success() => last = seq,
+                        Ok(r) if r.status().is_success() => {
+                            last = seq;
+                            let answer: Value = r.json().await.unwrap_or(Value::Null);
+                            if let (Some(line), Some(cp)) = (answer["cosignature"].as_str().map(str::to_string), cp) {
+                                anchored_size = cp.size;
+                                let st = s.clone();
+                                let _ = tokio::task::spawn_blocking(move || crate::governance::witness::accept_cosignature(&st, &cp, &line)).await;
+                            }
+                        }
+                        Ok(r) if r.status().as_u16() == 409 => {
+                            let answer: Value = r.json().await.unwrap_or(Value::Null);
+                            anchored_size = answer["size"].as_u64().unwrap_or(0);
+                        }
                         Ok(r) => tracing::warn!("receipt anchor answered {}", r.status()),
                         Err(e) => tracing::warn!("receipt anchor unreachable: {e}"),
                     }
