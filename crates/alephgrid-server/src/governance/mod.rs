@@ -2,6 +2,8 @@
 //! budgets, runs, changesets and the receipt ledger.
 
 pub mod broker;
+pub mod budgets;
+pub mod labels;
 pub mod changesets;
 pub mod controls;
 pub mod grant;

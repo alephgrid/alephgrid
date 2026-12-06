@@ -138,6 +138,12 @@ CREATE TABLE IF NOT EXISTS policy_rules(
 CREATE TABLE IF NOT EXISTS changeset_approvals(
     workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, approver VARCHAR NOT NULL, role VARCHAR NOT NULL,
     digest VARCHAR NOT NULL, rule_id VARCHAR, at_ms BIGINT NOT NULL);
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS max_label VARCHAR DEFAULT 'internal';
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS read_rows_per_day BIGINT;
+ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS read_bytes_per_day BIGINT;
+CREATE TABLE IF NOT EXISTS agent_read_usage(
+    connection_id VARCHAR NOT NULL, day BIGINT NOT NULL, rows_read BIGINT NOT NULL, bytes_read BIGINT NOT NULL, reads BIGINT NOT NULL,
+    alerted_at BIGINT, PRIMARY KEY (connection_id, day));
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);
@@ -1608,6 +1614,37 @@ pub struct AgentConnection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended_reason: Option<String>,
+    /// The highest column label it may read (docs/GOVERNED_SCALE_PLAN.md, C1); columns above
+    /// it reach the agent masked.
+    pub max_label: alephgrid_core::Label,
+    /// Rows its reads may return per day (UTC); absent: the server's default; 0: no limit.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_rows_per_day: Option<u64>,
+    /// Bytes its reads may return per day (UTC); absent: the server's default; 0: no limit.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_bytes_per_day: Option<u64>,
+}
+
+/// What an agent connection read today (UTC) against its daily budget (C2). Budgets of 0
+/// mean no limit.
+#[derive(Debug, Clone, Default, Serialize, TS)]
+pub struct AgentReadUsage {
+    /// Start of the day counted, in milliseconds since the epoch (UTC midnight).
+    pub day_start_ms: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    /// Read calls counted.
+    pub reads: u64,
+    pub rows_budget: u64,
+    pub bytes_budget: u64,
+    /// The budget is used up: further reads are refused until the day ends.
+    pub exhausted: bool,
+    /// When the alert for today was sent, if it was.
+    #[ts(optional)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alerted_at: Option<u64>,
 }
 
 impl AgentConnection {
@@ -1630,7 +1667,7 @@ pub struct AgentActivity {
     pub detail: serde_json::Value,
 }
 
-const AGENT_COLS: &str = "id, name, space_id, workbooks, created_by, created_at, expires_at, revoked_at, last_used, kind, scopes, on_behalf_of, suspended_reason";
+const AGENT_COLS: &str = "id, name, space_id, workbooks, created_by, created_at, expires_at, revoked_at, last_used, kind, scopes, on_behalf_of, suspended_reason, max_label, read_rows_per_day, read_bytes_per_day";
 
 fn agent_row(r: &duckdb::Row) -> duckdb::Result<AgentConnection> {
     let workbooks: Option<String> = r.get(3)?;
@@ -1648,6 +1685,10 @@ fn agent_row(r: &duckdb::Row) -> duckdb::Result<AgentConnection> {
         scopes: r.get::<_, Option<String>>(10)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| vec!["read".into()]),
         on_behalf_of: r.get(11)?,
         suspended_reason: r.get(12)?,
+        // An unknown stored label reads as the lowest (fail closed).
+        max_label: r.get::<_, Option<String>>(13)?.map(|l| alephgrid_core::Label::parse(&l).unwrap_or(alephgrid_core::Label::Public)).unwrap_or_default(),
+        read_rows_per_day: r.get::<_, Option<i64>>(14)?.map(|v| v.max(0) as u64),
+        read_bytes_per_day: r.get::<_, Option<i64>>(15)?.map(|v| v.max(0) as u64),
     })
 }
 
@@ -1678,7 +1719,7 @@ impl Store {
 
     pub fn agent(&self, id: &str) -> Result<Option<(AgentConnection, String)>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(13)?)))
+            Ok(c.query_row(&format!("SELECT {AGENT_COLS}, hash FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], |r| Ok((agent_row(r)?, r.get::<_, String>(16)?)))
                 .optional()?)
         })
     }
@@ -1705,6 +1746,60 @@ impl Store {
             let at = reason.map(|_| now_ms() as i64);
             c.execute("UPDATE agent_connections SET suspended_at = ?, suspended_reason = ? WHERE realm_id = 'default' AND id = ?", params![at, reason, id])?;
             Ok(())
+        })
+    }
+
+    /// Set what a connection may read: its highest label and its daily read budget (`None`:
+    /// the server's default).
+    pub fn set_agent_limits(&self, id: &str, max_label: alephgrid_core::Label, rows: Option<u64>, bytes: Option<u64>) -> Result<()> {
+        self.txn(|c| {
+            c.execute(
+                "UPDATE agent_connections SET max_label = ?, read_rows_per_day = ?, read_bytes_per_day = ? WHERE realm_id = 'default' AND id = ?",
+                params![max_label.as_str(), rows.map(|v| v.min(i64::MAX as u64) as i64), bytes.map(|v| v.min(i64::MAX as u64) as i64), id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Count one read of a connection on `day` (days since the epoch, UTC); returns the day's
+    /// totals (rows, bytes, reads). Atomic across the nodes sharing this database.
+    pub fn add_read_usage(&self, id: &str, day: u64, rows: u64, bytes: u64) -> Result<(u64, u64, u64)> {
+        let (day, rows, bytes) = (day as i64, rows.min(i64::MAX as u64) as i64, bytes.min(i64::MAX as u64) as i64);
+        self.txn_retry(|c| {
+            let n = c.execute(
+                "UPDATE agent_read_usage SET rows_read = rows_read + ?, bytes_read = bytes_read + ?, reads = reads + 1 WHERE connection_id = ? AND day = ?",
+                params![rows, bytes, id, day],
+            )?;
+            if n == 0 {
+                c.execute("INSERT INTO agent_read_usage (connection_id, day, rows_read, bytes_read, reads) VALUES (?, ?, ?, ?, 1)", params![id, day, rows, bytes])?;
+            }
+            let (r, b, k): (i64, i64, i64) = c.query_row("SELECT rows_read, bytes_read, reads FROM agent_read_usage WHERE connection_id = ? AND day = ?", params![id, day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok((r.max(0) as u64, b.max(0) as u64, k.max(0) as u64))
+        })
+    }
+
+    /// A connection's usage on `day`: (rows, bytes, reads, when the day's alert was sent).
+    pub fn read_usage(&self, id: &str, day: u64) -> Result<(u64, u64, u64, Option<u64>)> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT rows_read, bytes_read, reads, alerted_at FROM agent_read_usage WHERE connection_id = ? AND day = ?",
+                params![id, day as i64],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64, r.get::<_, i64>(2)?.max(0) as u64, r.get::<_, Option<i64>>(3)?.map(|v| v as u64))),
+            )
+            .optional()?
+            .unwrap_or((0, 0, 0, None)))
+        })
+    }
+
+    /// Claim the one budget alert of `day` for a connection: true for exactly one caller,
+    /// across every node.
+    pub fn claim_read_alert(&self, id: &str, day: u64) -> Result<bool> {
+        self.txn(|c| {
+            let n = c.execute(
+                "UPDATE agent_read_usage SET alerted_at = ? WHERE connection_id = ? AND day = ? AND alerted_at IS NULL",
+                params![now_ms() as i64, id, day as i64],
+            )?;
+            Ok(n == 1)
         })
     }
 

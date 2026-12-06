@@ -210,7 +210,7 @@ impl Workbook {
         if !in_txn {
             self.shared.sweep(&self.conn);
         }
-        Db { conn: &self.conn, shared: &self.shared, in_txn, keep: Default::default(), built: Default::default(), in_snapshot: Default::default() }
+        Db { conn: &self.conn, shared: &self.shared, in_txn, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None }
     }
 
     /// Apply DuckDB settings such as `memory_limit` or `threads`.
@@ -703,6 +703,7 @@ impl Workbook {
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table(f, table, &new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             storage::rename_table(&wb.conn, table, &new_name)?;
+            crate::labels::rename_table(&wb.conn, table, &new_name)?;
             wb.rewrite_saved_views(table, |spec, _| {
                 spec.table = new_name.clone();
                 Ok(())
@@ -992,6 +993,7 @@ impl Workbook {
                 wb.conn.execute("UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?", duckdb::params![updated, t, fname])?;
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table_column(f, table, name, new_name).map_err(|e| anyhow!("formula error: {e}")))?;
+            crate::labels::rename_column(&wb.conn, table, name, new_name)?;
             wb.rewrite_saved_views(table, |spec, widths| {
                 for k in &mut spec.sort {
                     if k.column == name {
@@ -1957,7 +1959,7 @@ impl Reader {
 
     pub(crate) fn db(&self) -> Db<'_> {
         self.shared.sweep(&self.conn);
-        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default() }
+        Db { conn: &self.conn, shared: &self.shared, in_txn: false, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: None }
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableInfo>> {

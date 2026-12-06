@@ -691,6 +691,23 @@ user?: PublicUser, };
 
 export type Token = { id: string, name: string, space_id: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, };
 
+export type Label = "public" | "internal" | "confidential" | "restricted";
+
+export type Mask = "null" | "hash" | "last4";
+
+export type ColumnLabel = { table: string, column: string, label: Label, mask: Mask, author: string, updated_at: number, };
+
+export type MaskedColumn = { table: string, column: string, 
+/**
+ * Its label, or the highest label among the columns its formula reads.
+ */
+label: Label, mask: Mask, 
+/**
+ * Masked because its formula reads a masked column (its own label is readable); such a
+ * column is always masked as NULL.
+ */
+inherited: boolean, };
+
 export type AgentConnection = { id: string, name: string, space_id: string, 
 /**
  * Workbooks it may read; absent: every workbook of the space.
@@ -713,7 +730,38 @@ on_behalf_of?: string,
  * Why it is suspended (the person lost access or was disabled); a suspended connection is
  * refused until it is revoked or its person regains access.
  */
-suspended_reason?: string, };
+suspended_reason?: string, 
+/**
+ * The highest column label it may read (docs/GOVERNED_SCALE_PLAN.md, C1); columns above
+ * it reach the agent masked.
+ */
+max_label: Label, 
+/**
+ * Rows its reads may return per day (UTC); absent: the server's default; 0: no limit.
+ */
+read_rows_per_day?: number, 
+/**
+ * Bytes its reads may return per day (UTC); absent: the server's default; 0: no limit.
+ */
+read_bytes_per_day?: number, };
+
+export type AgentReadUsage = { 
+/**
+ * Start of the day counted, in milliseconds since the epoch (UTC midnight).
+ */
+day_start_ms: number, rows: number, bytes: number, 
+/**
+ * Read calls counted.
+ */
+reads: number, rows_budget: number, bytes_budget: number, 
+/**
+ * The budget is used up: further reads are refused until the day ends.
+ */
+exhausted: boolean, 
+/**
+ * When the alert for today was sent, if it was.
+ */
+alerted_at?: number, };
 
 export type SessionListing = { id: string, created_at: number, expires_at: number, auth_time: number, last_seen: number, amr: string, ua_label?: string, 
 /**

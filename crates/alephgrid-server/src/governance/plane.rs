@@ -6,6 +6,10 @@
 //!   counts and the review link. It carries a ticket (`Alephgrid-Ticket`, PASETO v4.public,
 //!   audience = the webhook URL, scope `notify`, claim `body_sha256`), which the receiver checks
 //!   with `/.well-known/alephgrid/keys.json`.
+//! * **Read budget alerts** (docs/GOVERNED_SCALE_PLAN.md, C2): when an agent connection uses up
+//!   its daily read budget, one event a day (`agent.read_budget_exhausted`: the connection,
+//!   counts and budgets) goes to the same webhook, with a ticket whose subject is
+//!   `connection:<id>`.
 //! * **Receipt anchoring** (E11.2.2, `--anchor-url URL`): every few minutes the head of the
 //!   receipt chain (sequence number and hash, signed with the receipt key) is posted. An
 //!   anchor that saw a head can later prove the server did not rewrite history before it,
@@ -26,7 +30,6 @@ fn client() -> Option<reqwest::Client> {
 /// Send a changeset event to the notification webhook, if one is set (fire and forget).
 pub fn changeset_event(state: &Shared, workbook: &str, changeset: &str, cs_state: &str, title: Option<&str>, effect: Option<&Value>) {
     let Some(url) = state.config.notify_webhook.clone() else { return };
-    let Some(tickets) = state.auth.tickets.as_ref() else { return };
     let base = state.auth.config.public_url.clone().unwrap_or_default();
     let event = json!({
         "type": if cs_state == "pending" { "changeset.proposed" } else { "changeset.decided" },
@@ -38,9 +41,25 @@ pub fn changeset_event(state: &Shared, workbook: &str, changeset: &str, cs_state
         "review_url": format!("{base}/w/{workbook}?review={changeset}"),
         "at_ms": crate::auth::now_ms(),
     });
+    send(state, &url, &format!("workbook:{workbook}"), event);
+}
+
+/// Send an event about an agent connection (its read budget ran out) to the notification
+/// webhook, if one is set (fire and forget). Ids and counts only, never rows.
+pub fn agent_event(state: &Shared, kind: &str, space: &str, connection: &str, detail: Value) {
+    let Some(url) = state.config.notify_webhook.clone() else { return };
+    let event = json!({ "type": kind, "space": space, "connection": connection, "detail": detail, "at_ms": crate::auth::now_ms() });
+    send(state, &url, &format!("connection:{connection}"), event);
+}
+
+/// Post `event` with a `notify` ticket for `subject` (fire and forget).
+fn send(state: &Shared, url: &str, subject: &str, event: Value) {
+    let Some(tickets) = state.auth.tickets.as_ref() else { return };
+    let base = state.auth.config.public_url.clone().unwrap_or_default();
     let body = event.to_string();
     let digest = alephgrid_auth::hex(&Sha256::digest(body.as_bytes()));
-    let ticket = tickets.issue(&base, &url, &format!("workbook:{workbook}"), "notify", 300, json!({ "body_sha256": digest }));
+    let ticket = tickets.issue(&base, url, subject, "notify", 300, json!({ "body_sha256": digest }));
+    let url = url.to_string();
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
     rt.spawn(async move {
         let Some(http) = client() else { return };

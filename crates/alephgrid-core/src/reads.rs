@@ -221,6 +221,9 @@ pub(crate) struct Db<'a> {
     pub built: std::cell::RefCell<Vec<PendingLookup>>,
     /// Inside [`Db::snapshot`].
     pub in_snapshot: std::cell::Cell<bool>,
+    /// Reading for an agent connection with this highest label: user queries are bound to
+    /// masked views of the tables (see `labels.rs`). `None`: a person's read, unchanged.
+    pub agent: Option<crate::labels::Label>,
 }
 
 /// A lookup table built in a snapshot that has not committed yet.
@@ -340,6 +343,15 @@ impl Db<'_> {
     /// formula column adds its value and a hidden `_rf_e_<name>` error column.
     pub fn base_select(&self, table: &str) -> Result<String> {
         self.base_select_in(table, &Build::new())
+    }
+
+    /// The relation generated queries (analyses, reports) read `table` through: its full
+    /// select, or for an agent its plain name, so the query is bound to the masked view.
+    pub fn relation(&self, table: &str) -> Result<String> {
+        if self.agent.is_some() {
+            return Ok(format!("SELECT * FROM {}", ident(table)));
+        }
+        self.base_select(table)
     }
 
     /// The columns of `table` in relation order (stored, then formula columns), and its
@@ -1245,6 +1257,12 @@ impl Db<'_> {
     /// user CTE with the same name as a table takes precedence. The user's text is kept
     /// verbatim on lines of its own.
     pub fn expand_query(&self, q: &CheckedSelect) -> Result<Expanded> {
+        // An agent's read: every table is bound to its masked view when anything is masked.
+        if let Some(max) = self.agent {
+            if let Some(m) = crate::labels::masking(self, max)? {
+                return crate::labels::expand_masked(self, q, &m);
+            }
+        }
         let sql = q.sql.as_str();
         let mut ctes = Vec::new();
         // Tables that formula columns read (lookups) are sources too: the result depends on them.

@@ -938,6 +938,11 @@ pub struct Config {
     pub notify_webhook: Option<String>,
     /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
     pub anchor_url: Option<String>,
+    /// Rows an agent connection's reads may return per day, unless an owner set its own
+    /// (`--agent-read-rows-per-day`); 0: no limit.
+    pub agent_read_rows_per_day: u64,
+    /// Bytes an agent connection's reads may return per day (`--agent-read-bytes-per-day`); 0: no limit.
+    pub agent_read_bytes_per_day: u64,
     /// Default limits of every space (7.07); a space's own override wins.
     pub quota: crate::quota::QuotaLimits,
     pub allow_sql: bool,
@@ -994,6 +999,11 @@ pub struct Config {
     pub metrics_token: Option<String>,
 }
 
+/// Default daily read budget of an agent connection: rows (docs/GOVERNED_SCALE_PLAN.md, C2).
+pub const DEFAULT_AGENT_READ_ROWS: u64 = 1_000_000;
+/// Default daily read budget of an agent connection: bytes (1 GB).
+pub const DEFAULT_AGENT_READ_BYTES: u64 = 1_000_000_000;
+
 impl Config {
     /// The configuration of realm `slug` served under `public_url` from `data_dir` (EA.8): the
     /// same limits and runtime as this server, its own data, keys and issuer, no webhooks, and
@@ -1020,6 +1030,8 @@ impl Config {
             control_schema: self.control_db.as_ref().map(|_| format!("realm_{}", slug.replace('-', "_"))),
             notify_webhook: None,
             anchor_url: None,
+            agent_read_rows_per_day: self.agent_read_rows_per_day,
+            agent_read_bytes_per_day: self.agent_read_bytes_per_day,
             quota: self.quota,
             allow_sql: self.allow_sql,
             memory_budget: self.memory_budget,
@@ -1059,6 +1071,8 @@ impl Config {
             control_schema: None,
             notify_webhook: None,
             anchor_url: None,
+            agent_read_rows_per_day: DEFAULT_AGENT_READ_ROWS,
+            agent_read_bytes_per_day: DEFAULT_AGENT_READ_BYTES,
             quota: crate::quota::QuotaLimits::default(),
             allow_sql: true,
             memory_budget: None,

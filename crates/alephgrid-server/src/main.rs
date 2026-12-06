@@ -277,6 +277,16 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_ANCHOR_MINUTES", default_value_t = 10)]
     anchor_minutes: u64,
 
+    /// Rows an agent connection's reads may return per day (UTC), unless a space owner set the
+    /// connection's own budget. 0: no limit. Past it, reads are refused until the day ends.
+    #[arg(long, env = "ALEPHGRID_AGENT_READ_ROWS_PER_DAY", default_value_t = alephgrid_server::state::DEFAULT_AGENT_READ_ROWS)]
+    agent_read_rows_per_day: u64,
+
+    /// Bytes an agent connection's reads may return per day (UTC), unless a space owner set the
+    /// connection's own budget. 0: no limit.
+    #[arg(long, env = "ALEPHGRID_AGENT_READ_BYTES_PER_DAY", default_value_t = alephgrid_server::state::DEFAULT_AGENT_READ_BYTES)]
+    agent_read_bytes_per_day: u64,
+
     /// File holding the 32-byte master key that every stored secret (sessions, tokens, agent
     /// connections, invitations) is hashed under. Default: `.control/keys/master.key` in the
     /// data directory, made at first start. Back it up apart from the data. The key can
@@ -648,6 +658,8 @@ fn build_config(cli: &Cli) -> Result<Config> {
     }
     config.notify_webhook = cli.notify_webhook.clone();
     config.anchor_url = cli.anchor_url.clone();
+    config.agent_read_rows_per_day = cli.agent_read_rows_per_day;
+    config.agent_read_bytes_per_day = cli.agent_read_bytes_per_day;
     config.memory_budget = cli.memory_budget;
     config.threads = cli.threads;
     config.temp_budget = Some(cli.temp_budget);

@@ -201,6 +201,42 @@ fn parse_change(sql: &str) -> Result<Change> {
     bail!(refuse("only INSERT INTO, UPDATE and DELETE FROM can change data from SQL"))
 }
 
+/// What a change statement writes and reads, for checks made before it runs (columns masked
+/// for an agent, `labels.rs`).
+pub(crate) struct ChangeShape {
+    /// The target table, as written.
+    pub table: String,
+    /// The columns it writes; `None`: every column (an INSERT without a column list).
+    pub written: Option<Vec<String>>,
+    /// Queries holding every expression it evaluates, over the target and its alias.
+    pub selects: Vec<String>,
+}
+
+/// The [`ChangeShape`] of an `INSERT`, `UPDATE` or `DELETE`.
+pub(crate) fn change_shape(sql: &str) -> Result<ChangeShape> {
+    let sql = sqllex::trim_statement(sql).to_string();
+    Ok(match parse_change(&sql)? {
+        Change::Insert { table, columns, query } => ChangeShape { table, written: columns, selects: vec![query] },
+        Change::Update { table, alias, sets, cond } => {
+            let alias = alias.unwrap_or_else(|| table.clone());
+            let mut select = format!("SELECT {}", sets.iter().map(|(_, e)| format!("(\n{e}\n)")).collect::<Vec<_>>().join(", "));
+            select.push_str(&format!("\nFROM {} AS {}", ident(&table), ident(&alias)));
+            if let Some(c) = &cond {
+                select.push_str(&format!("\nWHERE (\n{c}\n)"));
+            }
+            ChangeShape { table, written: Some(sets.into_iter().map(|(c, _)| c).collect()), selects: vec![select] }
+        }
+        Change::Delete { table, alias, cond } => {
+            let alias = alias.unwrap_or_else(|| table.clone());
+            let mut select = format!("SELECT 1\nFROM {} AS {}", ident(&table), ident(&alias));
+            if let Some(c) = &cond {
+                select.push_str(&format!("\nWHERE (\n{c}\n)"));
+            }
+            ChangeShape { table, written: Some(Vec::new()), selects: vec![select] }
+        }
+    })
+}
+
 impl Workbook {
     /// Whether a statement is an `insert`, `update` or `delete` (changesets scope their
     /// capture by it, crate::changeset).
