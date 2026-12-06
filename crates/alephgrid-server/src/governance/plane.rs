@@ -29,6 +29,8 @@ fn client() -> Option<reqwest::Client> {
 
 /// Send a changeset event to the notification webhook, if one is set (fire and forget).
 pub fn changeset_event(state: &Shared, workbook: &str, changeset: &str, cs_state: &str, title: Option<&str>, effect: Option<&Value>) {
+    // The space's own approval channels (Slack, Teams, email), when it has any.
+    crate::integrations::approvals::changeset_event(state, workbook, changeset, cs_state, title, effect);
     let Some(url) = state.config.notify_webhook.clone() else { return };
     let base = state.auth.config.public_url.clone().unwrap_or_default();
     let event = json!({

@@ -234,6 +234,7 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
 | `propose_publish` | Publishing a table to an Iceberg catalog (stage, then promote) |
 | `changeset_status`, `list_changesets`, `withdraw_changeset` | Follow and manage proposals |
 | `list_controls` (read scope) | The workbook's tie-out checks (and what they say now), period locks, key figures, and this connection's exposure budgets with what it used |
+| `request_approval` | Ask a named person (by email) to look at one of this connection's pending changesets now; they decide on the review page. Needs push approval on in the space ([INTEGRATIONS.md](INTEGRATIONS.md#push-approval-openid-ciba-poll-mode)) |
 
 - Approving reruns the stored change and commits only if its effect equals the reviewed one;
   otherwise the changeset is `stale` and nothing is written.

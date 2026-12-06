@@ -4,7 +4,7 @@
 import { api, http, seg, type SpaceListing } from "./api";
 import type { AgentConnection } from "./types";
 import { withStepUp } from "./agents";
-import type { GatewayHook, HookAuth, HookRules, ReceiptFeed, TrustedIssuer } from "./protocol";
+import type { ApprovalChannels, ApprovalRequest, GatewayHook, HookAuth, HookRules, ReceiptFeed, TrustedIssuer } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
 import { shortStamp } from "./format";
 
@@ -26,6 +26,12 @@ export const integrationsApi = {
   addMapping: (space: string, id: string, body: { claims: Record<string, string>; connection?: string; new?: { name: string; scopes?: string[]; workbooks?: string[]; days?: number } }) =>
     http<TrustedIssuer>("POST", `/api/spaces/${seg(space)}/issuers/${seg(id)}/mappings`, body),
   removeMapping: (space: string, id: string, mapping: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/issuers/${seg(id)}/mappings/${seg(mapping)}`),
+  approvals: (space: string) => http<ApprovalChannels>("GET", `/api/spaces/${seg(space)}/approvals`),
+  setApprovals: (space: string, body: { slack_url?: string; teams_url?: string; email: boolean; push: boolean; on_decided: boolean }) =>
+    http<ApprovalChannels>("PUT", `/api/spaces/${seg(space)}/approvals`, body),
+  requests: () => http<ApprovalRequest[]>("GET", "/api/approval-requests"),
+  request: (id: string) => http<ApprovalRequest>("GET", `/api/approval-requests/${seg(id)}`),
+  declineRequest: (id: string) => http<void>("POST", `/api/approval-requests/${seg(id)}/decline`),
 };
 
 /** Gateways a hook speaks for, with how each one authenticates. */
@@ -287,14 +293,76 @@ async function issuersSection(space: SpaceListing, workbooks: { id: string; name
   await draw();
 }
 
+// ---------------------------------------------------------------- approval channels (item 19)
+
+async function approvalsSection(space: SpaceListing, into: HTMLElement): Promise<void> {
+  const draw = async () => {
+    const c = await integrationsApi.approvals(space.id);
+    const change = el("button", { class: "btn btn-primary", type: "button" }, "Change…");
+    change.addEventListener("click", async () => {
+      const v = await formDialog("Approval channels", [
+        { name: "slack", label: "Slack incoming webhook URL", mono: true, placeholder: c.slack ? `set (${c.slack.host}); blank keeps it, “remove” removes it` : "https://hooks.slack.com/services/…" },
+        { name: "teams", label: "Microsoft Teams webhook URL", mono: true, placeholder: c.teams ? `set (${c.teams.host}); blank keeps it, “remove” removes it` : "https://…" },
+        { name: "email", label: "Email the people who decide", type: "select", value: c.email ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: c.mail_relay ? "Yes" : "Yes (needs the server's mail relay)" }] },
+        { name: "on_decided", label: "Also when a change is decided", type: "select", value: c.on_decided ? "yes" : "no", options: [{ value: "no", label: "No, only new proposals" }, { value: "yes", label: "Yes" }] },
+        { name: "push", label: "Agents may ask a named person to approve now", type: "select", value: c.push ? "yes" : "no", options: [{ value: "no", label: "No" }, { value: "yes", label: "Yes (push approval)" }],
+          hint: "The person gets an email and a request in the app; approving still happens on the review page, signed in." },
+      ], "Save", async (vals) => {
+        const url = (x: string) => (x.trim() === "" ? undefined : x.trim() === "remove" ? "" : x.trim());
+        try {
+          await withStepUp(() => integrationsApi.setApprovals(space.id, { slack_url: url(vals.slack), teams_url: url(vals.teams), email: vals.email === "yes", push: vals.push === "yes", on_decided: vals.on_decided === "yes" }));
+          toast("Approval channels saved", "success");
+          return null;
+        } catch (e) { return (e as Error).message; }
+      });
+      if (v) draw().catch((e) => toastError(e, into));
+    });
+    const line = (label: string, on: boolean | string) => el("li", { class: "check-line" }, el("span", { class: `check-mark ${on ? "check-pass" : ""}` }, on ? "on" : "off"), el("span", {}, typeof on === "string" ? `${label}: ${on}` : label));
+    into.replaceChildren(
+      el("h3", {}, "Approvals where people are"),
+      el("p", { class: "muted" }, "Notices carry the change's title, its workbook, row counts and a link to the review page; never rows. A link never approves: people sign in and decide on the review page."),
+      el("ul", { class: "check-list" },
+        line("Slack", c.slack ? c.slack.host : false), line("Microsoft Teams", c.teams ? c.teams.host : false),
+        line("Email to the people who decide", c.email), line("Notices when decided too", c.on_decided), line("Push approval (an agent asks a named person)", c.push)),
+      ...(space.role === "owner" ? [el("div", { class: "dialog-actions share-actions" }, change)] : []));
+  };
+  await draw();
+}
+
+/** `/approve/{id}`: a push approval request, as its person sees it. */
+export async function approvalRequestPage(app: HTMLElement, id: string, navigate: (path: string) => void): Promise<void> {
+  document.title = "Approval request · Alephgrid";
+  const r = await integrationsApi.request(id);
+  const open = el("button", { class: "btn btn-primary", type: "button", onclick: () => navigate(r.review_path) }, "Open the review");
+  const decline = el("button", { class: "btn", type: "button" }, "Decline the request");
+  decline.addEventListener("click", async () => {
+    if (await confirmDialog("Decline this request?", "The agent is told you declined. The change stays pending for others to decide.", "Decline", () => integrationsApi.declineRequest(id))) {
+      toast("Declined", "success");
+      navigate("/");
+    }
+  });
+  const waiting = r.status === "pending";
+  app.replaceChildren(el("main", { class: "consent-page" },
+    el("div", { class: "dialog" },
+      el("h1", {}, "Approval request"),
+      el("p", {}, `${r.agent} asks you to look at a change it proposed in “${r.workbook_name}”.`),
+      r.binding_message ? el("p", {}, "It shows this code on its side: ", el("strong", { class: "mono" }, r.binding_message), ". Check it is the same before you go on.") : null,
+      el("p", { class: "muted" }, waiting
+        ? "Nothing has changed yet. Open the review to see the exact rows and approve or reject; deciding needs a recent sign-in or your passkey."
+        : `This request is ${r.status}.`),
+      el("div", { class: "dialog-actions" }, waiting ? decline : null, open))));
+}
+
 /** "Integrations…" in a space's menu (owners). */
 export function integrationsDialog(space: SpaceListing, workbooks: { id: string; name: string }[]): void {
   panelDialog("Integrations", async (body) => {
     const hooks = el("section", { "aria-label": "Gateway hooks" });
     const feeds = el("section", { "aria-label": "Receipt feeds" });
     const issuers = el("section", { "aria-label": "Agent identities from other issuers" });
-    body.replaceChildren(hooks, issuers, feeds);
+    const approvals = el("section", { "aria-label": "Approvals where people are" });
+    body.replaceChildren(approvals, hooks, issuers, feeds);
     await Promise.all([
+      approvalsSection(space, approvals).catch((e) => toastError(e, approvals)),
       hooksSection(space, workbooks, hooks).catch((e) => toastError(e, hooks)),
       issuersSection(space, workbooks, issuers).catch((e) => toastError(e, issuers)),
       feedsSection(space, feeds).catch((e) => toastError(e, feeds)),

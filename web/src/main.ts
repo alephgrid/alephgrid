@@ -14,7 +14,7 @@ import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
 import { lakeDialog } from "./lake";
-import { integrationsDialog } from "./integrations";
+import { approvalRequestPage, integrationsDialog } from "./integrations";
 import { changesetApi } from "./changesets";
 import { inboxPage, reviewPage } from "./review";
 import { consentPage } from "./consent";
@@ -118,6 +118,9 @@ async function show(): Promise<void> {
     if (appPath() === "/review") return await inboxPage(app, navigate);
     const rv = appPath().match(/^\/review\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
     if (rv) return await reviewPage(app, rv[1], rv[2], navigate);
+    // A push approval request for the signed-in person (it links to the review page).
+    const ap = appPath().match(/^\/approve\/([A-Za-z0-9_-]+)$/);
+    if (ap) return await approvalRequestPage(app, ap[1], navigate);
     if (m) await showWorkbook(m[1]);
     else await showHome();
   } catch (e) {

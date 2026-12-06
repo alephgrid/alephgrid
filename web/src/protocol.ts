@@ -1981,6 +1981,44 @@ export type TrustedIssuer = { id: string, space_id: string, name: string, issuer
  */
 audience: string, jwks_uri: string, mappings: Array<IssuerMapping>, created_by: string, created_at: number, };
 
+export type ChannelState = { host: string, };
+
+export type ApprovalChannels = { slack?: ChannelState, teams?: ChannelState, 
+/**
+ * Email the people who decide in the space (needs the server's mail relay).
+ */
+email: boolean, 
+/**
+ * Agents may ask a named person to approve now (push approval).
+ */
+push: boolean, 
+/**
+ * Notices also when a change is decided, not only when it is proposed.
+ */
+on_decided: boolean, 
+/**
+ * Whether the server has a mail relay (`--smtp-host`).
+ */
+mail_relay: boolean, };
+
+export type ApprovalRequest = { id: string, workbook: string, workbook_name: string, changeset: string, 
+/**
+ * The agent connection that asks.
+ */
+agent: string, 
+/**
+ * The short text the agent shows on its side too, so the person knows it is the same request.
+ */
+binding_message?: string, 
+/**
+ * `pending`, `declined`, or what became of the changeset.
+ */
+status: string, created_at: number, expires_at: number, 
+/**
+ * The review page.
+ */
+review_path: string, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

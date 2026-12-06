@@ -224,6 +224,7 @@ pub fn bindings() -> String {
         ControlSpace, ControlMember, ControlAgent, ControlToken, ControlBackups, ControlsReport,
         crate::integrations::hooks::HookRuleKind, crate::integrations::hooks::HookRule, crate::integrations::hooks::HookRules, crate::integrations::hooks::HookAuth, crate::integrations::hooks::GatewayHook,
         crate::integrations::feed::ReceiptFeed, crate::integrations::issuers::IssuerMapping, crate::integrations::issuers::TrustedIssuer,
+        crate::integrations::approvals::ChannelState, crate::integrations::approvals::ApprovalChannels, crate::integrations::approvals::ApprovalRequest,
     );
     out.push_str("\n/** Result type of each operation. */\nexport interface Results {\n");
     for (op, ty) in RESULTS {

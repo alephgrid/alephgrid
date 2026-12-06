@@ -117,6 +117,12 @@ pub fn direct_loopback(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) 
     !forwarded && peer.is_some_and(|p| p.ip().is_loopback())
 }
 
+/// The agent connection of a request to another agent endpoint (`path`), checked as `/mcp`
+/// checks it.
+pub(crate) fn agent_connection_at(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>, method: &str, path: &str, body: &[u8]) -> Result<AgentConnection> {
+    agent_at(state, headers, peer, method, path, body).map(|a| a.conn)
+}
+
 fn agent_at(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>, method: &str, path: &str, body: &[u8]) -> Result<Agent> {
     let (dpop_scheme, token) = crate::auth::bearer_or_dpop(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
     let oauth = token.starts_with(crate::auth::oauth::ACCESS_PREFIX);
@@ -994,6 +1000,10 @@ fn tools() -> Vec<Value> {
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
+        json!({ "name": "request_approval", "title": "Ask a person to approve now",
+            "description": "Ask a named person (by email) to look at one of this connection's pending changesets now. They are told by email and the space's channels, and decide on the review page, signed in; nothing is approved by asking. Follow the decision with changeset_status. Push approval must be on in the space.",
+            "inputSchema": obj(json!({ "workbook": wb, "changeset": { "type": "string" }, "approver": { "type": "string", "description": "The person's email" }, "message": { "type": "string", "maxLength": 64, "description": "A short line or code the person also sees, to match the request" } }), &["workbook", "changeset", "approver"]),
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true, "title": "Ask a person to approve now" } }),
         tool("proposal_status", "Proposal status", "Whether a proposal is pending, approved (with the saved query) or rejected.", obj(json!({ "proposal": { "type": "string" } }), &["proposal"])),
         tool("cancel_job", "Cancel a job", "Stop waiting for a request; its result is discarded.", obj(json!({ "job": { "type": "string" } }), &["job"])),
     ]
@@ -1595,6 +1605,21 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
             let v = crate::governance::changesets::withdraw(state, &a.conn, &wb, arg(args, "changeset")?).await.map_err(|e| tool_err(format!("{e:#}"), "changeset_status shows its state"))?;
             Ok(changesets_for_agent(state, &a, &wb, "withdraw_changeset", v).await)
+        }
+        "request_approval" => {
+            let wb = arg(args, "workbook")?.to_string();
+            a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
+            let ask = crate::integrations::approvals::Ask {
+                workbook: wb,
+                changeset: arg(args, "changeset")?.to_string(),
+                login_hint: arg(args, "approver")?.to_string(),
+                binding_message: args.get("message").and_then(Value::as_str).map(str::to_string),
+                expiry: None,
+            };
+            let (id, expires_in) = crate::integrations::approvals::ask(state, &a.conn, ask).await.map_err(|e| tool_err(format!("{e:#}"), "check the email, the changeset's state, and that push approval is on in the space"))?;
+            // The agent follows the changeset, not the request: its secret id stays here.
+            let request = id.strip_prefix(crate::integrations::approvals::REQUEST_PREFIX).and_then(|r| r.split('_').next()).unwrap_or("").to_string();
+            Ok(json!({ "request": request, "expires_in": expires_in, "note": "The person was asked. Nothing has changed; follow the decision with changeset_status." }))
         }
         "proposal_status" => {
             let id = arg(args, "proposal")?.to_string();

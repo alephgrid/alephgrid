@@ -117,6 +117,10 @@ Rules:
 
 ### Deciding on what agents propose
 
+People can be told where they work: a space's approval channels post notices to Slack, Teams or
+email, and an agent may ask a named person to look now (push approval). Every link opens the
+review page; approving happens there, under the rules below ([INTEGRATIONS.md](INTEGRATIONS.md#approvals-where-people-are)).
+
 Agents propose changes; people decide (docs/MCP.md). By default one person with the space's
 deciding role (owner, or editor when the owner allows it) approves each change, and never the
 person the agent acts for unless an owner allows self-approval.
@@ -348,6 +352,12 @@ the audit log.
   connections. A new connection made for a mapping is of kind `external` and acts for the owner
   who made it. Audit: `issuer_trusted`, `issuer_untrusted`, `issuer_mapping_added`,
   `issuer_mapping_removed`, `agent_token_exchanged`.
+- **Approval channels** (`/api/spaces/{id}/approvals`): notices of proposed (and, if chosen,
+  decided) changes to a Slack or Teams webhook and by email to the people who decide, and
+  whether agents may ask a named person to approve now (push approval). Notices carry a link to
+  the review page; deciding still needs signing in there. Push approval requests show at
+  `/approve/<id>` for the person asked, who opens the review or declines. Audit:
+  `approval_channels_changed`, `approval_requested`, `approval_request_declined`.
 - **Receipt feeds** (`/api/receipt-feeds`): a space's receipts, pulled with a token or pushed
   to a URL, for backup and recovery tools. Space owners make feeds of their space (the same
   receipts its evidence packs hold); instance admins can make one of every receipt. Audit:

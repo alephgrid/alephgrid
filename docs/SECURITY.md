@@ -254,6 +254,14 @@ providers, observability and recovery tools. What holds:
   mapping must name a claim that identifies the agent; claims are compared exactly. The token
   issued never outlives the subject token and is receipted with the outside identity. An
   identity that maps into two spaces is refused rather than guessed.
+* **Links never approve.** Approval notices and push requests carry a link to the review page,
+  where the person signs in and decides with a recent sign-in or a passkey. Agent-written text in
+  notices is shown as quoted text with mentions, links and markup neutralized. Slack and Teams
+  webhook URLs are sealed and shown only as their host. Email goes only to people who decide in
+  the space, or the person an agent asked, through the operator's relay with TLS required off
+  the machine. A push request's id is a keyed hash in the database; polling it yields only the
+  decision and its receipt, never a token with new authority. A person the agent may not ask
+  gets the same answer as a person who does not exist.
 
 ## Evidence packs
 

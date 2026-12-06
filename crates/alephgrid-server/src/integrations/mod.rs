@@ -6,6 +6,7 @@
 //! from an agent; owner addresses are checked like lake endpoints ([`net`]).
 
 pub mod adapters;
+pub mod approvals;
 pub mod authz;
 pub mod feed;
 pub mod hooks;
@@ -13,6 +14,7 @@ pub mod httpsig;
 pub mod issuers;
 pub mod net;
 pub mod otel;
+pub mod smtp;
 
 use std::sync::OnceLock;
 
@@ -35,6 +37,14 @@ CREATE TABLE IF NOT EXISTS issuer_mappings(
     id VARCHAR PRIMARY KEY, issuer_id VARCHAR NOT NULL, position BIGINT NOT NULL, claims VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
     created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT);
 ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS subject VARCHAR;
+CREATE TABLE IF NOT EXISTS approval_channels(
+    space_id VARCHAR PRIMARY KEY, slack_sealed VARCHAR, slack_host VARCHAR, teams_sealed VARCHAR, teams_host VARCHAR,
+    email BOOLEAN NOT NULL DEFAULT false, push BOOLEAN NOT NULL DEFAULT false, on_decided BOOLEAN NOT NULL DEFAULT false,
+    updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS approval_requests(
+    id VARCHAR PRIMARY KEY, secret_hash VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL,
+    changeset VARCHAR NOT NULL, approver VARCHAR NOT NULL, binding_message VARCHAR, status VARCHAR NOT NULL, created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL, last_poll BIGINT, decided_at BIGINT);
 ";
 
 /// What the operator configured for integrations (server flags).
@@ -47,6 +57,8 @@ pub struct Settings {
     pub client_cert_header: Option<String>,
     /// Where spans go (`--otlp-endpoint`); none: no spans.
     pub otlp: Option<otel::OtlpConfig>,
+    /// The mail relay for approval notices (`--smtp-host` and friends); none: no email.
+    pub smtp: Option<smtp::SmtpConfig>,
 }
 
 /// The settings of the server this process runs (set once at start; tests may leave it unset).

@@ -71,7 +71,11 @@ pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> 
         "token_endpoint": format!("{b}/oauth/token"),
         "revocation_endpoint": format!("{b}/oauth/revoke"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::integrations::issuers::GRANT],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::integrations::issuers::GRANT, crate::integrations::approvals::CIBA_GRANT],
+        // Push approval (OpenID CIBA, poll mode): an agent asks a named person to decide.
+        "backchannel_authentication_endpoint": format!("{b}/oauth/bc-authorize"),
+        "backchannel_token_delivery_modes_supported": ["poll"],
+        "backchannel_user_code_parameter_supported": false,
         "code_challenge_methods_supported": ["S256"],
         // `private_key_jwt` for headless key clients only (EA.15).
         "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
@@ -350,6 +354,8 @@ pub struct TokenForm {
     actor_token_type: Option<String>,
     requested_token_type: Option<String>,
     audience: Option<String>,
+    /// Push approval (OpenID CIBA): the request being polled.
+    auth_req_id: Option<String>,
 }
 
 fn token_error(err: &str, desc: &str) -> Response {
@@ -389,6 +395,13 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
     // An agent identity from another issuer, exchanged for an agent token (RFC 8693).
     if f.grant_type == crate::integrations::issuers::GRANT {
         return exchange(state, headers, f).await;
+    }
+    // Push approval: the agent polls for the person's decision.
+    if f.grant_type == crate::integrations::approvals::CIBA_GRANT {
+        return match crate::integrations::approvals::ciba_token(&state, f.auth_req_id.as_deref().unwrap_or("")).await {
+            Ok(v) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+            Err((e, d)) => token_error(e, &d),
+        };
     }
     let s = state.clone();
     let out = crate::http::blocking(move || -> Result<std::result::Result<Value, (&'static str, String)>> {

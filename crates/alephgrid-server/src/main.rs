@@ -299,6 +299,29 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_OTLP_SERVICE_NAME", default_value = "alephgrid")]
     otlp_service_name: String,
 
+    /// A mail relay for approval notices (spaces choose whether to email the people who
+    /// decide; push approval emails the person asked). TLS is required off this machine.
+    #[arg(long, env = "ALEPHGRID_SMTP_HOST", value_name = "HOST")]
+    smtp_host: Option<String>,
+
+    #[arg(long, env = "ALEPHGRID_SMTP_PORT", default_value_t = 587)]
+    smtp_port: u16,
+
+    /// starttls (port 587), tls (port 465), or none (a relay on this machine only).
+    #[arg(long, env = "ALEPHGRID_SMTP_TLS", default_value = "starttls")]
+    smtp_tls: String,
+
+    #[arg(long, env = "ALEPHGRID_SMTP_USER")]
+    smtp_user: Option<String>,
+
+    /// The relay password (prefer the environment variable to the flag).
+    #[arg(long, env = "ALEPHGRID_SMTP_PASSWORD", hide_env_values = true)]
+    smtp_password: Option<String>,
+
+    /// The sender address of notices.
+    #[arg(long, env = "ALEPHGRID_SMTP_FROM", value_name = "ADDRESS")]
+    smtp_from: Option<String>,
+
     /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
     /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
     /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
@@ -434,7 +457,22 @@ fn integration_settings(cli: &Cli) -> Result<alephgrid_server::integrations::Set
         }
         None => None,
     };
-    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header, otlp })
+    let smtp = match &cli.smtp_host {
+        Some(host) => {
+            let cfg = alephgrid_server::integrations::smtp::SmtpConfig {
+                host: host.trim().to_string(),
+                port: cli.smtp_port,
+                tls: alephgrid_server::integrations::smtp::SmtpTls::parse(&cli.smtp_tls).ok_or_else(|| anyhow::anyhow!("--smtp-tls is starttls, tls or none"))?,
+                user: cli.smtp_user.clone(),
+                password: cli.smtp_password.clone(),
+                from: cli.smtp_from.clone().ok_or_else(|| anyhow::anyhow!("--smtp-host needs --smtp-from"))?,
+            };
+            cfg.check()?;
+            Some(cfg)
+        }
+        None => None,
+    };
+    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header, otlp, smtp })
 }
 
 /// `alephgrid diagnose [server flags] [--out FILE]`.

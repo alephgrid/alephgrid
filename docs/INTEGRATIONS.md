@@ -263,6 +263,82 @@ identity access to it, and map its object id (`oid`) or its `sub`. For a workfor
 provider's authorization server, use that server's issuer and audience and map `sub` or `cid`.
 For an agent identity service, use its issuer and map the agent's `sub`.
 
+## Approvals where people are
+
+A person still decides on the review page, signed in. These only bring them there sooner.
+
+### Notices: Slack, Microsoft Teams and email
+
+Under **Integrations… → Approvals where people are**, a space owner can:
+
+- post a notice to a **Slack** incoming webhook (create one in a Slack app with incoming
+  webhooks, for the channel your reviewers watch, and paste its URL);
+- post a notice to a **Microsoft Teams** channel: create a workflow "Post to a channel when a
+  webhook request is received" (or a classic incoming webhook) and paste its URL. The notice
+  is an Adaptive Card;
+- **email the people who decide** in the space (those whose role may decide on changesets), when
+  the operator configured a mail relay;
+- also send notices when a change is decided, not only when one is proposed.
+
+A notice says which workbook, the title the agent wrote (shown as quoted text, with no
+mentions, links or formatting of its own), how many rows it adds, changes or removes per table,
+and a link to the review page. It never carries rows or values. **The link never approves
+anything**: it opens the review page, where the person signs in and decides as always (a recent
+sign-in or their passkey, the space's rules, separation of duties).
+
+The webhook URLs are secrets: they are sealed in the control database and shown afterwards only
+as their host. They are checked like every owner-given address.
+
+The mail relay is the operator's:
+
+```sh
+export ALEPHGRID_SMTP_PASSWORD=…
+alephgrid serve … --smtp-host smtp.example.com --smtp-port 587 --smtp-tls starttls \
+  --smtp-user alephgrid@example.com --smtp-from alephgrid@example.com
+```
+
+TLS is required (STARTTLS on 587, or `--smtp-tls tls` on 465) unless the relay is on this
+machine (`--smtp-tls none`); the relay's certificate is checked against the system's roots, and
+credentials are sent only inside TLS.
+
+### Push approval (OpenID CIBA, poll mode)
+
+With **push approval** on in the space, an agent can ask a named person to look at one of its
+pending changesets now. The person gets an email (when there is a relay), the space's channels
+show the request, and the app shows it at `/approve/<id>`. From there the person opens the
+review and decides, or declines the request.
+
+From MCP, the agent calls `request_approval` (workbook, changeset, the person's email, an
+optional short message) and follows the decision with `changeset_status`.
+
+Other clients use the CIBA endpoints, authenticated with the agent's own token
+(`Authorization: Bearer` or `DPoP`, as at `/mcp`):
+
+```sh
+curl -s https://grid.example.com/oauth/bc-authorize -H "Authorization: Bearer ago_…" \
+  -d login_hint=ana@example.com -d binding_message="INV-2291" \
+  --data-urlencode 'authorization_details=[{"type":"alephgrid_changeset","workbook":"WORKBOOK_ID","changeset":"CHANGESET_ID"}]'
+# {"auth_req_id": "abr_…", "expires_in": 600, "interval": 5}
+
+curl -s https://grid.example.com/oauth/token \
+  -d grant_type=urn:openid:params:grant-type:ciba -d auth_req_id=abr_…
+```
+
+- While the person has not decided: `400 {"error": "authorization_pending"}`; polling faster
+  than `interval` answers `slow_down`.
+- Applied: `200` with `token_type: "N_A"`, the decision receipt's hash as `access_token` (no new
+  authority is issued) and `authorization_details` naming the changeset, its state and its
+  receipt.
+- Rejected, withdrawn or stale, or the person declined the request: `access_denied`. Past
+  `expires_in` (default 10 minutes, `requested_expiry` up to a day): `expired_token`.
+- A person who is unknown, cannot decide on the workbook, or is the one the agent acts for
+  (unless the space allows self-approval) gets the same `unknown_user_id`. At most ten requests
+  per connection wait at once. `binding_message` is one line of at most 64 characters; the person
+  sees it next to the request, to check it is the agent's.
+
+The `auth_req_id` is a secret: it is stored as a keyed hash, and only the decision can be read
+with it.
+
 ## Standards for agent authority
 
 - **A changeset as `authorization_details`** (RFC 9396): changesets carry one
