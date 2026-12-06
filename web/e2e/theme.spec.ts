@@ -10,8 +10,8 @@ test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
 const LIGHT_BG = "rgb(255, 255, 255)"; // --bg light, #FFFFFF
-const DARK_BG = "rgb(24, 24, 27)"; // --bg dark, #18181B
-const DARK_GRID = [17, 17, 19]; // --grid-bg dark, #111113
+const DARK_BG = "rgb(26, 26, 24)"; // --bg dark, #1A1A18
+const DARK_GRID = [18, 18, 17]; // --grid-bg dark, #121211
 const LIGHT_GRID = [255, 255, 255]; // --grid-bg light, #FFFFFF
 
 async function workbook(): Promise<string> {

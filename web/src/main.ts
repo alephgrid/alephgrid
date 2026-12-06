@@ -14,7 +14,8 @@ import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
 import { lakeDialog } from "./lake";
-import { inboxButton, reviewDialog } from "./changesets";
+import { changesetApi } from "./changesets";
+import { inboxPage, reviewPage } from "./review";
 import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
@@ -88,6 +89,10 @@ async function route(): Promise<void> {
       if (appPath() === "/invite") return await invitePage(app, config, navigate);
     }
     if (appPath() === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
+    // Review (E4): the inbox and one page per changeset.
+    if (appPath() === "/review") return await inboxPage(app, navigate);
+    const rv = appPath().match(/^\/review\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
+    if (rv) return await reviewPage(app, rv[1], rv[2], navigate);
     if (m) await showWorkbook(m[1]);
     else await showHome();
   } catch (e) {
@@ -131,7 +136,7 @@ async function showWorkbook(id: string): Promise<void> {
   await screen.start();
   // A review link (`/w/{id}?changeset={cs}`) opens the change over the workbook (E4.2).
   const cs = new URLSearchParams(location.search).get("changeset");
-  if (cs) reviewDialog(id, cs, () => history.replaceState(null, "", location.pathname));
+  if (cs) { navigate(`/review/${encodeURIComponent(id)}/${encodeURIComponent(cs)}`); return; }
 }
 
 // ------------------------------------------------------------------ home
@@ -462,7 +467,7 @@ function renderHome(): void {
     el("div", { class: "home-top" },
       el("label", { class: "search-box" }, icon("search", 15), search),
       el("div", { class: "spacer" }),
-      home.me && (home.me.kind === "user" || home.me.kind === "local") ? inboxButton() : null,
+      home.me && (home.me.kind === "user" || home.me.kind === "local") ? reviewButton() : null,
       home.me ? accountButton(home.me, navigate) : null,
     ),
     // U.03a: an empty account gets one short line and a sample, not a marketing banner.
@@ -662,3 +667,12 @@ async function createDemo(rows: number): Promise<void> {
 }
 
 route();
+
+/** The hub's way into review: always there, with the count of changes waiting. */
+function reviewButton(): HTMLElement {
+  const btn = el("a", { class: "btn review-btn", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "Review");
+  changesetApi.inbox().then((items) => {
+    if (items.length) btn.replaceChildren("Review ", el("span", { class: "count-pill" }, String(items.length)));
+  }).catch(() => {});
+  return btn;
+}

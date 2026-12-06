@@ -29,24 +29,33 @@ and the canvas grid reads the same tokens and repaints when the theme changes.
 
 | Token | Light | Dark |
 |---|---|---|
-| `--canvas` (hub background) | `#F8FAF8` paper | `#111113` |
-| `--bg` (surfaces, dialogs) | `#FFFFFF` | `#18181B` |
-| `--panel` (bars, sidebar) | `#F6F8F7` | `#18181B` |
-| `--control` (hover, pressed) | `#EEF3F0` | `#27272A` |
-| `--border` / `--border-strong` | `#E1E8E4` / `#CBD8D1` | `#2E2E33` / `#3F3F46` |
-| `--text` / `--muted` | `#102D25` / `#5A6B64` | `#FAFAFA` / `#A1A1AA` |
-| `--accent` (actions, selection, focus) | `#047857` emerald | `#34D399` mint |
-| `--danger` | `#B42318` | `#FDA29B` |
+| `--canvas` (hub background) | `#F6F5F1` paper | `#121211` graphite |
+| `--bg` (surfaces, dialogs) | `#FFFFFF` | `#1A1A18` |
+| `--panel` (bars, sidebar) | `#F3F2EE` | `#1A1A18` |
+| `--control` (hover, pressed) | `#ECEAE4` | `#262522` |
+| `--border` / `--border-strong` | `#E4E2DC` / `#CFCCC4` | `#2B2A27` / `#3A3935` |
+| `--text` / `--muted` | `#15171A` / `#5B5F66` | `#ECEAE4` / `#A3A098` |
+| `--accent` (primary actions: ink) | `#15171A` | `#ECEAE4` |
+| `--focus` (selection, focus rings) | `#2B59D9` cobalt | `#7C9BFF` |
+| `--diff-add` / `--diff-add-bg` | `#1F7A4D` / `#E6F2EA` | `#7CC79D` / `#1C2B22` |
+| `--diff-del` / `--diff-del-bg` | `#B3261E` / `#FBEAE8` | `#F2A49D` / `#33201E` |
+| `--diff-mod-bg` (changed cells) | `#FFF0B3` | `#3A3216` |
+| `--seal` (signed and applied) | `#0F5F45` | `#6FBF97` |
+| `--danger` | `#B3261E` | `#F2A49D` |
 
-Dark surfaces are neutral charcoal: no green wash on bars, panels or tables. Green is for the
-brand mark, selection outlines, active tab indicators, primary actions and small status
-accents. Formula reference colors (blue, purple, orange, cyan) stay distinct from the accent and
-also carry labels, so hue is never the only signal. Charts use a small palette in which green
-is not the only series color.
+The direction is "Redline and Ledger": the product is about inspection and evidence, so it
+borrows from proofreading marks, legal redlines, accounting ledgers and code review, not from
+AI products. Primary buttons are ink on paper (paper on graphite). One cobalt marks selection
+and focus. Green, red and amber mean added, deleted and changed rows or cells and are never
+decorative; seal green means signed and applied. No gradients, glass or sparkles; agents get
+monogram tiles, never robot icons. Formula reference colors stay distinct and carry labels, so
+hue is never the only signal.
 
-The type is Manrope (OFL, `web/public/fonts`), with a monospace face for formulas, SQL and the
-name box and tabular numerals for data. Body text is 13–14 px and never below 12 px; controls
-are compact (about 32 px) with 6–8 px radii and a 4/8/12/16/24/32 px spacing scale.
+The type is IBM Plex Sans for the interface and IBM Plex Mono for data, ids, hashes and SQL,
+both with tabular numerals, plus Source Serif 4 only for documents of record: changeset titles
+in review, the sign-off sentence and receipts (all SIL OFL 1.1, `web/public/fonts`). Body text
+is 13–14 px and never below 12 px; controls are compact with 4 px radii (6 px on popovers),
+hairline rules instead of shadows, and a 4/8/12/16/24/32 px spacing scale.
 
 ## Workbook layout
 
@@ -233,7 +242,7 @@ control holding one carries the accessible name.
 |---|---|---|
 | Mark | `web/src/icons.ts` `brandMark`, `web/public/favicon.svg`, `assets/brand/` | Supplied by the project owner and refined in the Alephgrid brand kit (October 2026). The app draws it without its tile, colored by `--brand-ink` and `--accent` so it reads on both themes |
 | Wordmark ("alephgrid") | `assets/brand/*.svg`, text in the app | Brand kit; logo lettering outlined from Manrope. In the app the wordmark is live text |
-| Typeface | `web/public/fonts/Manrope-variable.woff2` with `OFL-Manrope.txt` | Manrope, SIL Open Font License 1.1, from google/fonts (retrieved 30 October 2026). Keep the OFL notice with the font |
+| Typefaces | `web/public/fonts`: IBM Plex Sans and Mono (`IBM-Plex-OFL.txt`), Source Serif 4 (`Source-Serif-4-OFL.txt`); Manrope (`OFL-Manrope.txt`) for the brand kit | Manrope, SIL Open Font License 1.1, from google/fonts (retrieved 30 October 2026). Keep the OFL notice with the font |
 | Colors | `web/src/styles.css`, this page | Brand kit tokens (forest, emerald, mint, paper, ink) and a neutral dark palette |
 | Screenshots | `assets/screenshots/` | Taken from the running product by `web/scripts/readme-screenshots.mjs` |
 

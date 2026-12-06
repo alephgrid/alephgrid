@@ -340,8 +340,9 @@ impl Workbook {
                     (
                         format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
                         format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
-                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p}))"),
-                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p}))"),
+                        // Both sides ordered by row id, so sample i before and after is the same row.
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p})) ORDER BY {ID}"),
+                        format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p})) ORDER BY {ID}"),
                     )
                 }
                 None => (

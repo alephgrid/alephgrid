@@ -371,7 +371,31 @@ pub mod routes {
             Ok(super::view(&w, &c))
         })
         .await?;
-        Ok(Json(v))
+        Ok(Json(with_names(&state, v).await))
+    }
+
+    /// Add the names reviewers read: the agent behind `proposer` and the person in
+    /// `decided_by` (ids stay as they are, for receipts and links).
+    async fn with_names(state: &Shared, mut v: Value) -> Value {
+        let s = state.clone();
+        let (proposer, decided) = (v["proposer"].as_str().unwrap_or("").to_string(), v["decided_by"].as_str().unwrap_or("").to_string());
+        let names = crate::http::blocking(move || -> anyhow::Result<(Option<String>, Option<String>)> {
+            let agent = match proposer.strip_prefix("agent:") {
+                Some(c) => s.auth.store.agent(c)?.map(|(c, _)| c.name),
+                None => None,
+            };
+            let person = match decided.strip_prefix("user:") {
+                Some(u) => s.auth.store.user(u)?.map(|u| u.name),
+                None => None,
+            };
+            Ok((agent, person))
+        })
+        .await;
+        if let Ok((agent, person)) = names {
+            v["proposer_name"] = json!(agent);
+            v["decided_by_name"] = json!(person);
+        }
+        v
     }
 
     #[derive(Deserialize)]
@@ -389,12 +413,14 @@ pub mod routes {
         if b.comment.as_ref().is_some_and(|c| c.chars().count() > 4000) {
             return Err(crate::auth::bad_request("keep the comment under 4,000 characters").into());
         }
-        Ok(Json(super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion).await?))
+        let v = super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion).await?;
+        Ok(Json(with_names(&state, v).await))
     }
 
     /// `POST /api/workbooks/{id}/changesets/{changeset}/revert`
     pub async fn revert(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-        Ok(Json(super::revert(&state, &p, &id, &cs).await?))
+        let v = super::revert(&state, &p, &id, &cs).await?;
+        Ok(Json(with_names(&state, v).await))
     }
 
     /// `GET /api/changesets`: pending changesets across the workbooks this person may decide

@@ -93,7 +93,7 @@ function palette(): Palette {
   return {
     references: [0, 1, 2, 3].map(i => v(`--reference-${i}`)),
     bg: v("--grid-bg"), grid: v("--grid-line"), headerBg: v("--grid-header-bg"), headerText: v("--text"),
-    text: v("--text"), muted: v("--muted"), selFill: v("--sel-fill"), selBorder: v("--accent"),
+    text: v("--text"), muted: v("--muted"), selFill: v("--sel-fill"), selBorder: v("--focus"),
     activeHeader: v("--grid-header-active"), placeholder: v("--grid-placeholder"), formulaBg: v("--grid-formula-bg"),
     ui: v("--font-ui") || "system-ui, sans-serif", danger: v("--danger"), mono: v("--font-mono") || "ui-monospace, monospace",
   };
