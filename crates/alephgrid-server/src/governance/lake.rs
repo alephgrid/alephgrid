@@ -188,6 +188,59 @@ fn url_ok(u: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether lake connections may name hosts on private networks or this machine (MinIO, an
+/// internal catalog): off unless the operator starts the server with
+/// `--allow-private-lake-endpoints`.
+pub static ALLOW_PRIVATE_ENDPOINTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The URLs of a connection the reader will connect to.
+fn endpoints(config: &LakeConfig) -> Vec<(&'static str, &str)> {
+    match config {
+        LakeConfig::S3 { endpoint, .. } => endpoint.iter().map(|e| ("endpoint", e.as_str())).collect(),
+        LakeConfig::IcebergRest { uri, oauth2_server_uri, .. } => std::iter::once(("uri", uri.as_str())).chain(oauth2_server_uri.iter().map(|o| ("oauth2_server_uri", o.as_str()))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Refuse a connection whose endpoints reach this machine, a private network, link-local
+/// addresses (cloud metadata services) or plain http, unless the operator allowed private
+/// endpoints. Every address a host name resolves to is checked, at creation and before each
+/// reader job. The reader resolves names again itself, so this does not stop DNS rebinding;
+/// run the server with egress rules when space managers are not trusted with the network.
+pub fn check_network(config: &LakeConfig) -> Result<()> {
+    if ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return Ok(());
+    }
+    for (what, url) in endpoints(config) {
+        let rest = url.strip_prefix("https://").ok_or_else(|| crate::auth::bad_request(format!("{what} must use https; http endpoints need --allow-private-lake-endpoints")))?;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') || authority.is_empty() {
+            bail!(crate::auth::bad_request(format!("{what} has no plain host")));
+        }
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(v6) => {
+                let (h, after) = v6.split_once(']').ok_or_else(|| crate::auth::bad_request(format!("{what} has a malformed host")))?;
+                (h.to_string(), after.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(443u16))
+            }
+            None => match authority.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), p.parse().map_err(|_| crate::auth::bad_request(format!("{what} has a malformed port")))?),
+                None => (authority.to_string(), 443),
+            },
+        };
+        let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![ip],
+            Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)).map_err(|e| crate::auth::bad_request(format!("{what} host {host} does not resolve: {e}")))?.map(|a| a.ip()).collect(),
+        };
+        if addrs.is_empty() {
+            bail!(crate::auth::bad_request(format!("{what} host {host} does not resolve")));
+        }
+        if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(**ip)) {
+            bail!(crate::auth::bad_request(format!("{what} host {host} is a private, loopback or link-local address ({bad}); an operator allows these with --allow-private-lake-endpoints")));
+        }
+    }
+    Ok(())
+}
+
 impl LakeConfig {
     /// Refuse anything outside the allow-listed shapes.
     pub fn validate(&self) -> Result<()> {
@@ -271,6 +324,7 @@ impl LakeConfig {
 
 pub fn create(store: &Store, space: &str, name: &str, config: &LakeConfig, secret: Option<&LakeSecret>, by: &str) -> Result<LakeConnection> {
     config.validate()?;
+    check_network(config)?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         bail!(crate::auth::bad_request("name the connection (1 to 100 characters)"));
@@ -644,6 +698,9 @@ pub fn reader_main() -> Result<()> {
 /// Run a job in a fresh reader process with a cleared environment (plus what the AWS
 /// credential chain needs when the connection uses it) and a time limit.
 pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
+    // Again before each job: a name may resolve elsewhere now than when it was added.
+    let config = job.config.clone();
+    tokio::task::spawn_blocking(move || check_network(&config)).await??;
     if job.config.is_warehouse() {
         return super::warehouse::run(job).await.map_err(|e| match e.downcast_ref::<crate::auth::Denied>() {
             Some(_) => e,
@@ -903,5 +960,22 @@ pub mod routes {
         let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
         let r = super::run_job(&job).await?;
         Ok(Json(json!({ "ok": true, "listing": r.listing })))
+    }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    fn iceberg(uri: &str) -> LakeConfig {
+        serde_json::from_value(serde_json::json!({ "kind": "iceberg_rest", "uri": uri, "warehouse": "w", "auth": "token" })).unwrap()
+    }
+
+    #[test]
+    fn endpoints_on_private_networks_are_refused() {
+        for uri in ["https://169.254.169.254/latest", "https://10.0.0.5/catalog", "https://127.0.0.1:8181", "https://[::1]/x", "https://[fd00::1]/x", "http://localhost:8181", "https://user@example.com/x"] {
+            assert!(check_network(&iceberg(uri)).is_err(), "{uri}");
+        }
+        assert!(check_network(&iceberg("https://8.8.8.8/catalog")).is_ok(), "a public address");
     }
 }

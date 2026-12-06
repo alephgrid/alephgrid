@@ -251,6 +251,12 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_CLUSTER_TRUST", value_name = "FILE")]
     cluster_trust: Option<PathBuf>,
 
+    /// Let lake connections name hosts on private networks or this machine (an internal
+    /// MinIO or catalog). Off by default: a space manager could otherwise point the reader at
+    /// internal services or the cloud metadata address.
+    #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_LAKE_ENDPOINTS")]
+    allow_private_lake_endpoints: bool,
+
     /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
     /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
     /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
@@ -626,6 +632,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
             eprintln!("warning: --cluster-node without --control-db: nodes share revocations only; people sign in to each node separately and see only its workbooks");
         }
     }
+    alephgrid_server::governance::lake::ALLOW_PRIVATE_ENDPOINTS.store(cli.allow_private_lake_endpoints, std::sync::atomic::Ordering::Relaxed);
     if let Some(url) = &cli.control_db {
         if !url.starts_with("postgres://") && !url.starts_with("postgresql://") && !url.contains("dbname=") {
             anyhow::bail!("--control-db takes a PostgreSQL URL (postgres://…) or a libpq string with dbname=");

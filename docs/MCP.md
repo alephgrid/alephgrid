@@ -179,6 +179,11 @@ Space owners add connections under `/api/spaces/{id}/lake`; credentials are encr
 shown. Connections with `auth: on_behalf_of` read as the person the agent acts for (AWS STS with
 this server's workload identity, `/.well-known/jwks.json`).
 
+A connection's catalog, OAuth and S3 endpoints must be public https hosts: names that resolve
+to this machine, a private network or a link-local address (such as a cloud metadata service)
+are refused when the connection is added and again before each read. An operator whose MinIO or
+catalog sits on an internal network starts the server with `--allow-private-lake-endpoints`.
+
 ### Warehouses
 
 A lake connection can also be a warehouse: **Athena** or **Databricks SQL**. Then `query_lake`
