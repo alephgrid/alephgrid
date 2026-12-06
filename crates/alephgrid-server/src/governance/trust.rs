@@ -26,6 +26,17 @@
 //! overwrites values whose writer has an established record on the column, better than the
 //! proposer's (or the proposer has none), is contested. `refuse` turns it away at proposal;
 //! `flag` records it and the review page shows the contested values.
+//!
+//! Decay (owners set a half-life per space, off by default): an outcome counts with weight
+//! `0.5^(age / half-life)`, so a record follows what a writer does now. Whether a record is
+//! established still counts outcomes whole. The weighted rate is computed from the labels
+//! (`trust_labels`, each with its time) for the records a decision reads, so the counters stay
+//! plain sums.
+//!
+//! Approver scorecards: every decision of a person on a changeset is kept
+//! (`approver_decisions`) with what happened to an approved change later (reverted, or
+//! overwritten by a person within the window), so owners and auditors can see whether a
+//! sign-off is a control or a rubber stamp.
 
 use anyhow::{bail, Result};
 use duckdb::{params, OptionalExt};
@@ -64,6 +75,11 @@ pub struct TrustPolicy {
     /// Outcomes before a record counts (1 to 1,000).
     #[ts(type = "number")]
     pub min_outcomes: u64,
+    /// Older outcomes count less: an outcome this many days old counts half (0: no decay; at
+    /// most 3,650).
+    #[ts(type = "number")]
+    #[serde(default)]
+    pub half_life_days: u64,
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
@@ -74,7 +90,7 @@ pub struct TrustPolicy {
 
 impl Default for TrustPolicy {
     fn default() -> Self {
-        TrustPolicy { guard: Guard::Off, window_days: DEFAULT_WINDOW_DAYS, min_outcomes: DEFAULT_MIN_OUTCOMES, updated_by: None, updated_at: None }
+        TrustPolicy { guard: Guard::Off, window_days: DEFAULT_WINDOW_DAYS, min_outcomes: DEFAULT_MIN_OUTCOMES, half_life_days: 0, updated_by: None, updated_at: None }
     }
 }
 
@@ -110,6 +126,14 @@ pub struct Trust {
     pub rate: Option<f64>,
     /// At least the space's minimum of outcomes.
     pub established: bool,
+    /// The rate with older outcomes weighted down by the space's half-life (when it has one).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_rate: Option<f64>,
+    /// The half-life the weighted rate used, in days.
+    #[ts(optional, type = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_life_days: Option<u64>,
 }
 
 impl Trust {
@@ -121,25 +145,49 @@ impl Trust {
         self
     }
 
+    /// The rate decisions use: weighted by age when the space has a half-life.
+    pub fn effective_rate(&self) -> Option<f64> {
+        self.weighted_rate.or(self.rate)
+    }
+
     /// Whether `other` (the writer of a value) has a better record than `self` (the writer
     /// that would overwrite it).
     pub fn below(&self, other: &Trust) -> bool {
-        other.established && (!self.established || self.rate.unwrap_or(0.0) < other.rate.unwrap_or(0.0))
+        other.established && (!self.established || self.effective_rate().unwrap_or(0.0) < other.effective_rate().unwrap_or(0.0))
     }
+}
+
+/// The weighted rate from per-outcome weights (`(outcome, weight)` sums): kept = writes −
+/// reverted − overwritten, out of writes + rejected, every term weighted.
+pub fn weighted(sums: &[(String, f64)]) -> Option<f64> {
+    let w = |o: &str| sums.iter().filter(|(x, _)| x == o).map(|(_, v)| *v).sum::<f64>();
+    let writes = w("approved") + w("written");
+    let decided = writes + w("rejected");
+    let kept = (writes - w("reverted") - w("overwritten")).max(0.0);
+    (decided > 1e-12).then(|| kept / decided)
+}
+
+/// The weight of an outcome `age_ms` old under a half-life of `days` days.
+pub fn decay_weight(age_ms: u64, days: u64) -> f64 {
+    if days == 0 {
+        return 1.0;
+    }
+    0.5f64.powf(age_ms as f64 / (days as f64 * 86_400_000.0))
 }
 
 // ------------------------------------------------------------------ control database
 
 pub fn policy(store: &Store, space: &str) -> Result<TrustPolicy> {
-    let found: Option<(String, i64, i64, String, i64)> = store.txn(|c| {
-        Ok(c.query_row("SELECT guard, window_days, min_outcomes, updated_by, updated_at FROM trust_policy WHERE space_id = ?", params![space], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+    let found: Option<(String, i64, i64, String, i64, Option<i64>)> = store.txn(|c| {
+        Ok(c.query_row("SELECT guard, window_days, min_outcomes, updated_by, updated_at, half_life_days FROM trust_policy WHERE space_id = ?", params![space], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
             .optional()?)
     })?;
     Ok(match found {
-        Some((guard, w, m, by, at)) => TrustPolicy {
+        Some((guard, w, m, by, at, hl)) => TrustPolicy {
             guard: serde_json::from_value(json!(guard)).unwrap_or(Guard::Off),
             window_days: w.max(1) as u64,
             min_outcomes: m.max(1) as u64,
+            half_life_days: hl.unwrap_or(0).max(0) as u64,
             updated_by: Some(by),
             updated_at: Some(at as u64),
         },
@@ -152,8 +200,8 @@ fn set_policy(store: &Store, space: &str, p: &TrustPolicy, by: &str) -> Result<(
     store.txn(|c| {
         c.execute("DELETE FROM trust_policy WHERE space_id = ?", params![space])?;
         c.execute(
-            "INSERT INTO trust_policy (space_id, guard, window_days, min_outcomes, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            params![space, guard, p.window_days as i64, p.min_outcomes as i64, by, crate::auth::now_ms() as i64],
+            "INSERT INTO trust_policy (space_id, guard, window_days, min_outcomes, updated_by, updated_at, half_life_days) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![space, guard, p.window_days as i64, p.min_outcomes as i64, by, crate::auth::now_ms() as i64, p.half_life_days as i64],
         )?;
         Ok(())
     })
@@ -273,22 +321,71 @@ pub fn trust_of(store: &Store, workbook: &str, table: &str, column: &str, writer
         .finish(min))
 }
 
+/// Fill in the weighted rate of `t` from its labels, when the space decays outcomes.
+fn with_decay(store: &Store, mut t: Trust, half_life_days: u64) -> Result<Trust> {
+    if half_life_days == 0 || t.decided == 0 {
+        return Ok(t);
+    }
+    let now = crate::auth::now_ms() as i64;
+    let sums: Vec<(String, f64)> = store.txn(|c| {
+        let mut s = c.prepare(
+            "SELECT outcome, sum(pow(0.5, greatest(0, ? - at_ms) / (? * 86400000.0))) FROM trust_labels
+             WHERE workbook = ? AND lower(table_name) = lower(?) AND lower(column_name) = lower(?) AND writer = ? GROUP BY outcome",
+        )?;
+        let rows = s.query_map(params![now, half_life_days as f64, t.workbook, t.table, t.column, t.writer], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?;
+        Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+    })?;
+    t.weighted_rate = weighted(&sums);
+    t.half_life_days = Some(half_life_days);
+    Ok(t)
+}
+
+/// `writer`'s record on `table.column` of `workbook`, as the space's settings count it (the
+/// least outcomes, and decay).
+pub fn record(store: &Store, workbook: &str, table: &str, column: &str, writer: &str, pol: &TrustPolicy) -> Result<Trust> {
+    with_decay(store, trust_of(store, workbook, table, column, writer, pol.min_outcomes)?, pol.half_life_days)
+}
+
 /// A writer's record on a column, or on the rows it added when the column has none yet.
-fn record_on(store: &Store, workbook: &str, table: &str, column: &str, writer: &str, min: u64) -> Result<Trust> {
-    let t = trust_of(store, workbook, table, column, writer, min)?;
+fn record_on(store: &Store, workbook: &str, table: &str, column: &str, writer: &str, pol: &TrustPolicy) -> Result<Trust> {
+    let t = record(store, workbook, table, column, writer, pol)?;
     if t.decided > 0 || column == "*" {
         return Ok(t);
     }
-    trust_of(store, workbook, table, "*", writer, min)
+    record(store, workbook, table, "*", writer, pol)
 }
 
-/// Every record of `writer`, busiest first.
-pub fn records_of(store: &Store, writer: &str, min: u64) -> Result<Vec<Trust>> {
-    store.txn(|c| {
+/// Every record of `writer`, busiest first; with `half_life_days`, each with its weighted rate
+/// (one grouped read of the writer's labels).
+pub fn records_of(store: &Store, writer: &str, min: u64, half_life_days: u64) -> Result<Vec<Trust>> {
+    let mut out: Vec<Trust> = store.txn(|c| {
         let mut s = c.prepare(&format!("SELECT {TRUST_COLS} FROM trust_counters WHERE writer = ? ORDER BY writes + rejected DESC, workbook, table_name, column_name LIMIT 500"))?;
         let rows = s.query_map(params![writer], trust_row)?;
         Ok(rows.map(|r| r.map(|t| t.finish(min))).collect::<duckdb::Result<Vec<_>>>()?)
-    })
+    })?;
+    if half_life_days == 0 || out.is_empty() {
+        return Ok(out);
+    }
+    let now = crate::auth::now_ms() as i64;
+    type Sums = Vec<(String, String, String, String, f64)>;
+    let sums: Sums = store.txn(|c| {
+        let mut s = c.prepare(
+            "SELECT workbook, lower(table_name), lower(column_name), outcome, sum(pow(0.5, greatest(0, ? - at_ms) / (? * 86400000.0)))
+             FROM trust_labels WHERE writer = ? GROUP BY ALL",
+        )?;
+        let rows = s.query_map(params![now, half_life_days as f64, writer], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+    })?;
+    for t in out.iter_mut() {
+        let mine: Vec<(String, f64)> = sums
+            .iter()
+            .filter(|(w, tb, col, _, _)| *w == t.workbook && *tb == t.table.to_lowercase() && *col == t.column.to_lowercase())
+            .map(|(_, _, _, o, v)| (o.clone(), *v))
+            .collect();
+        t.weighted_rate = weighted(&mine);
+        t.half_life_days = Some(half_life_days);
+    }
+    Ok(out)
 }
 
 // ------------------------------------------------------------------ outcomes
@@ -389,6 +486,17 @@ async fn drain_inner(state: &Shared, space: &str, workbook: &str) -> Result<()> 
     })
     .await??;
     let overwrites: Vec<&Label> = fresh.iter().filter(|l| l.outcome == "overwritten").collect();
+    // Approver scorecards: an approved change a person overwrote soon after.
+    let refs: Vec<String> = overwrites.iter().filter(|l| !l.reference.starts_with("rev:")).map(|l| l.reference.clone()).collect();
+    if !refs.is_empty() {
+        let (s, w) = (state.clone(), workbook.to_string());
+        let _ = tokio::task::spawn_blocking(move || {
+            for r in refs {
+                later(&s.auth.store, &w, &r, "overwritten");
+            }
+        })
+        .await;
+    }
     if !overwrites.is_empty() {
         state.auth.receipt(
             "outcome",
@@ -417,11 +525,11 @@ pub struct Contested {
 }
 
 /// What `proposer`'s change overwrites, compared record by record.
-pub fn compare(store: &Store, workbook: &str, proposer: &str, overwrites: &[Overwritten], min: u64) -> Result<Vec<(Overwritten, Trust, Trust, bool)>> {
+pub fn compare(store: &Store, workbook: &str, proposer: &str, overwrites: &[Overwritten], pol: &TrustPolicy) -> Result<Vec<(Overwritten, Trust, Trust, bool)>> {
     let mut out = Vec::new();
     for o in overwrites.iter().filter(|o| o.writer != proposer).take(200) {
-        let theirs = record_on(store, workbook, &o.table, &o.column, &o.writer, min)?;
-        let mine = record_on(store, workbook, &o.table, &o.column, proposer, min)?;
+        let theirs = record_on(store, workbook, &o.table, &o.column, &o.writer, pol)?;
+        let mine = record_on(store, workbook, &o.table, &o.column, proposer, pol)?;
         let contested = mine.below(&theirs);
         out.push((o.clone(), theirs, mine, contested));
     }
@@ -429,8 +537,8 @@ pub fn compare(store: &Store, workbook: &str, proposer: &str, overwrites: &[Over
 }
 
 /// The contested overwrites of a proposal.
-pub fn contested(store: &Store, workbook: &str, proposer: &str, overwrites: &[Overwritten], min: u64) -> Result<Vec<Contested>> {
-    Ok(compare(store, workbook, proposer, overwrites, min)?
+pub fn contested(store: &Store, workbook: &str, proposer: &str, overwrites: &[Overwritten], pol: &TrustPolicy) -> Result<Vec<Contested>> {
+    Ok(compare(store, workbook, proposer, overwrites, pol)?
         .into_iter()
         .filter(|x| x.3)
         .map(|(o, theirs, mine, _)| Contested { table: o.table, column: o.column, writer: o.writer, cells: o.cells, writer_trust: theirs, proposer_trust: mine })
@@ -443,7 +551,7 @@ pub fn guard(store: &Store, pol: &TrustPolicy, workbook: &str, proposer: &str, o
     if pol.guard == Guard::Off || overwrites.is_empty() {
         return Ok(None);
     }
-    let found = contested(store, workbook, proposer, overwrites, pol.min_outcomes)?;
+    let found = contested(store, workbook, proposer, overwrites, pol)?;
     if found.is_empty() {
         return Ok(None);
     }
@@ -473,9 +581,9 @@ pub fn review_view(store: &Store, space: &str, workbook: &str, cs: &Changeset) -
     let pol = policy(store, space)?;
     let mut mine = Vec::new();
     for (table, column) in columns_of(cs) {
-        mine.push(trust_of(store, workbook, &table, &column, &cs.proposer, pol.min_outcomes)?);
+        mine.push(record(store, workbook, &table, &column, &cs.proposer, &pol)?);
     }
-    let overwrites: Vec<Value> = compare(store, workbook, &cs.proposer, &cs.effect.overwrites, pol.min_outcomes)?
+    let overwrites: Vec<Value> = compare(store, workbook, &cs.proposer, &cs.effect.overwrites, &pol)?
         .into_iter()
         .map(|(o, theirs, me, contested)| {
             json!({ "table": o.table, "column": o.column, "writer": o.writer, "writer_name": name_of(store, &o.writer), "cells": o.cells,
@@ -485,10 +593,139 @@ pub fn review_view(store: &Store, space: &str, workbook: &str, cs: &Changeset) -
     Ok(json!({ "proposer": mine, "overwrites": overwrites, "policy": pol }))
 }
 
+// ------------------------------------------------------------------ approver scorecards
+
+/// A person's decision on a changeset, as a scorecard counts it.
+pub struct Decision<'a> {
+    pub space: &'a str,
+    pub workbook: &'a str,
+    pub changeset: &'a str,
+    /// `user:<id>` or `local`.
+    pub approver: &'a str,
+    /// `approved` (also one approval of several) or `rejected`.
+    pub decision: &'a str,
+    pub proposer: &'a str,
+    pub rows: u64,
+    pub created_at: u64,
+    /// The person checked a sample before deciding.
+    pub sampled: bool,
+}
+
+/// Keep a decision for the approver's scorecard (best effort).
+pub fn record_decision(store: &Store, d: &Decision) {
+    let now = crate::auth::now_ms() as i64;
+    let r = store.txn_retry(|c| {
+        c.execute("DELETE FROM approver_decisions WHERE workbook = ? AND changeset = ? AND approver = ?", params![d.workbook, d.changeset, d.approver])?;
+        c.execute(
+            "INSERT INTO approver_decisions (space_id, workbook, changeset, approver, decision, proposer, rows, created_at, decided_at, sampled, later)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            params![d.space, d.workbook, d.changeset, d.approver, d.decision, d.proposer, d.rows as i64, d.created_at as i64, now, d.sampled],
+        )?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        tracing::warn!("keeping the decision on changeset {} for its approver's scorecard: {e:#}", d.changeset);
+    }
+}
+
+/// What happened later to a changeset people approved: `reverted`, or `overwritten` by a
+/// person within the window (the first one counts). Best effort.
+pub fn later(store: &Store, workbook: &str, changeset: &str, what: &str) {
+    let r = store.txn_retry(|c| {
+        c.execute("UPDATE approver_decisions SET later = ? WHERE workbook = ? AND changeset = ? AND decision = 'approved' AND later IS NULL", params![what, workbook, changeset])?;
+        Ok(())
+    });
+    if let Err(e) = r {
+        tracing::warn!("marking changeset {changeset} {what} on its approvers' scorecards: {e:#}");
+    }
+}
+
+/// One approver's scorecard in a space.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct Scorecard {
+    pub approver: String,
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[ts(type = "number")]
+    pub decided: u64,
+    #[ts(type = "number")]
+    pub approved: u64,
+    #[ts(type = "number")]
+    pub rejected: u64,
+    /// Approved, then reverted.
+    #[ts(type = "number")]
+    pub reverted_after: u64,
+    /// Approved, then overwritten by a person within the window.
+    #[ts(type = "number")]
+    pub overwritten_after: u64,
+    /// Approved with a sampled check done first.
+    #[ts(type = "number")]
+    pub sampled: u64,
+    /// Approved within a minute of being proposed.
+    #[ts(type = "number")]
+    pub quick: u64,
+    /// Rows the approved changes touched.
+    #[ts(type = "number")]
+    pub rows_approved: u64,
+    /// Median seconds from proposal to decision.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_seconds: Option<f64>,
+    /// (approved − reverted − overwritten) / approved, when anything was approved.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_rate: Option<f64>,
+    #[ts(type = "number")]
+    pub last_at: u64,
+}
+
+/// Every approver's scorecard in `space` since `since_ms`, busiest first.
+pub fn scorecards(store: &Store, space: &str, since_ms: u64) -> Result<Vec<Scorecard>> {
+    let mut out: Vec<Scorecard> = store.txn(|c| {
+        let mut s = c.prepare(
+            "SELECT approver, count(*),
+                    count(*) FILTER (WHERE decision = 'approved'),
+                    count(*) FILTER (WHERE decision = 'rejected'),
+                    count(*) FILTER (WHERE decision = 'approved' AND later = 'reverted'),
+                    count(*) FILTER (WHERE decision = 'approved' AND later = 'overwritten'),
+                    count(*) FILTER (WHERE decision = 'approved' AND sampled),
+                    count(*) FILTER (WHERE decision = 'approved' AND decided_at - created_at < 60000),
+                    coalesce(sum(rows) FILTER (WHERE decision = 'approved'), 0),
+                    median((decided_at - created_at) / 1000.0),
+                    max(decided_at)
+             FROM approver_decisions WHERE space_id = ? AND decided_at >= ? GROUP BY approver ORDER BY count(*) DESC LIMIT 200",
+        )?;
+        let rows = s.query_map(params![space, since_ms as i64], |r| {
+            let n = |i: usize| -> duckdb::Result<u64> { Ok(r.get::<_, i64>(i)?.max(0) as u64) };
+            Ok(Scorecard {
+                approver: r.get(0)?,
+                decided: n(1)?,
+                approved: n(2)?,
+                rejected: n(3)?,
+                reverted_after: n(4)?,
+                overwritten_after: n(5)?,
+                sampled: n(6)?,
+                quick: n(7)?,
+                rows_approved: n(8)?,
+                median_seconds: r.get::<_, Option<f64>>(9)?,
+                last_at: n(10)?,
+                ..Default::default()
+            })
+        })?;
+        Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+    })?;
+    for s in out.iter_mut() {
+        s.held_rate = (s.approved > 0).then(|| s.approved.saturating_sub(s.reverted_after + s.overwritten_after) as f64 / s.approved as f64);
+        s.name = name_of(store, &s.approver);
+    }
+    Ok(out)
+}
+
 // ------------------------------------------------------------------ HTTP (people)
 
 pub mod routes {
-    use axum::extract::{Path, State};
+    use axum::extract::{Path, Query, State};
     use axum::{Extension, Json};
     use serde::Deserialize;
     use serde_json::{json, Value};
@@ -517,6 +754,31 @@ pub mod routes {
         window_days: Option<u64>,
         #[serde(default)]
         min_outcomes: Option<u64>,
+        #[serde(default)]
+        half_life_days: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    pub struct ScoreQuery {
+        /// Only decisions from this many days back (default 90, at most 3,650).
+        #[serde(default)]
+        days: Option<u64>,
+    }
+
+    /// `GET /api/spaces/{id}/approvers[?days=90]`: each approver's scorecard (owners and
+    /// auditors): decisions, approvals later reverted or overwritten, sampled checks, quick
+    /// approvals and the median time to decide.
+    pub async fn approvers(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<ScoreQuery>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            crate::http::blocking(move || {
+                state.auth.require_space(&p, &id, Cap::Audit)?;
+                let days = q.days.unwrap_or(90).clamp(1, 3650);
+                let since = crate::auth::now_ms().saturating_sub(days * 86_400_000);
+                let cards = super::scorecards(&state.auth.store, &id, since)?;
+                Ok(json!({ "days": days, "approvers": cards }))
+            })
+            .await?,
+        ))
     }
 
     /// `PUT /api/spaces/{id}/trust {guard, window_days?, min_outcomes?}` (owners, people only,
@@ -539,10 +801,14 @@ pub mod routes {
                     anyhow::bail!(crate::auth::bad_request("a record counts from 1 to 1,000 outcomes"));
                 }
                 let before = super::policy(&state.auth.store, &id)?;
-                let next = TrustPolicy { guard: b.guard, window_days, min_outcomes, updated_by: None, updated_at: None };
+                let half_life_days = b.half_life_days.unwrap_or(before.half_life_days);
+                if half_life_days > 3650 {
+                    anyhow::bail!(crate::auth::bad_request("a half-life is at most 3,650 days (0: no decay)"));
+                }
+                let next = TrustPolicy { guard: b.guard, window_days, min_outcomes, half_life_days, updated_by: None, updated_at: None };
                 super::set_policy(&state.auth.store, &id, &next, &p.actor())?;
                 let after = super::policy(&state.auth.store, &id)?;
-                state.auth.audit(&p, "trust_policy_changed", Some(&space.org_id), Some(&id), None, json!({ "guard": after.guard, "window_days": after.window_days, "min_outcomes": after.min_outcomes, "previous": before.guard }));
+                state.auth.audit(&p, "trust_policy_changed", Some(&space.org_id), Some(&id), None, json!({ "guard": after.guard, "window_days": after.window_days, "min_outcomes": after.min_outcomes, "half_life_days": after.half_life_days, "previous": before.guard }));
                 let mut v = json!(after);
                 if let Some(r) = state.auth.receipt("decision", Some(&id), None, &p.actor(), json!({ "action": "trust_policy_changed", "space": id, "policy": after, "previous": before })) {
                     v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
@@ -572,5 +838,19 @@ mod tests {
         let worse = Trust { writes: 10, overwritten: 4, ..Default::default() }.finish(5);
         assert!(worse.below(&t));
         assert!(!t.below(&worse));
+    }
+
+    #[test]
+    fn decay_weighs_old_outcomes_down() {
+        assert_eq!(decay_weight(0, 0), 1.0);
+        assert!((decay_weight(30 * 86_400_000, 30) - 0.5).abs() < 1e-9);
+        // Ten old reverts and ten recent kept writes: the recent ones count more.
+        let old = decay_weight(365 * 86_400_000, 90);
+        let sums = vec![("approved".to_string(), 10.0 * old + 10.0), ("reverted".to_string(), 10.0 * old)];
+        let r = weighted(&sums).unwrap();
+        assert!(r > 0.9 && r < 1.0, "{r}");
+        assert_eq!(weighted(&[]), None);
+        let t = Trust { weighted_rate: Some(0.4), rate: Some(0.9), ..Default::default() };
+        assert_eq!(t.effective_rate(), Some(0.4));
     }
 }

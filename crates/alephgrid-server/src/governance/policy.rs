@@ -3,11 +3,15 @@
 //! already carries. Evaluating them costs O(rules) on metadata, never a read of rows.
 //!
 //! Each rule has one action:
-//! * `auto_approve`: the change applies at proposal, decided by the rule. Bounded: never a
-//!   change that deletes rows, a tainted run, a failing check, or more rows than the rule's
-//!   ceiling (default [`AUTO_ROWS`], at most [`AUTO_ROWS_MAX`]). Period locks refuse such a
-//!   change before any rule is asked. The receipt names the rule and its digest; people revert
-//!   it as usual. When a bound fails, the rule does not apply and the next rule is asked.
+//! * `auto_approve`: the owner approves in advance, within limits, for agents that earned it.
+//!   The change applies at proposal, decided by the rule. Bounded: never a change that deletes
+//!   rows, a tainted run, a failing check, or more rows than the rule's ceiling (default
+//!   [`AUTO_ROWS`], at most [`AUTO_ROWS_MAX`]); and only from an agent whose earned record
+//!   ([`super::trust`]) on every column the change writes meets the rule's bar ([`TrustBar`]:
+//!   a kept rate from a least number of outcomes). A rule without a bar approves nothing. Period
+//!   locks refuse such a change before any rule is asked. The receipt names the rule, its digest
+//!   and the records it relied on; people revert it as usual. When a bound fails, the rule does
+//!   not apply and the next rule is asked.
 //! * `require`: N distinct people with at least a role approve; none may be the person the
 //!   agent acts for (whatever the space's self-approval setting). Approvals are stored here,
 //!   bound to the effect digest, and the change applies on the Nth.
@@ -78,6 +82,29 @@ pub struct RuleMatch {
     /// Proposed by one of these agent connections (ids).
     #[serde(default)]
     pub agents: Vec<String>,
+    /// Only changes whose evidence moved since the agent read it (`true`: a premise no longer
+    /// holds, or the tables under it changed even where its rows or numbers still hold), or
+    /// only changes whose evidence did not move (`false`). Checked against the data at the time
+    /// of the decision (docs/GOVERNED_SCALE_PLAN.md F1).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise_moved: Option<bool>,
+    /// Only changes that touch rows the agent never read in its run (`true`), or only changes
+    /// to rows it read (`false`), by its read proof (`readproof.rs`). Rows it adds do not count.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unread_rows: Option<bool>,
+}
+
+/// The track record an `auto_approve` rule asks of the proposing agent, on every column the
+/// change writes (rows added or deleted count as the column `*`), computed from earned trust.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TrustBar {
+    /// The least kept rate, as a fraction (0.95 is 95%; 0.5 to 1).
+    pub min_rate: f64,
+    /// The least number of decided outcomes on the column (1 to 1,000).
+    #[ts(type = "number")]
+    pub min_outcomes: u64,
 }
 
 /// One rule of a space's approval policy.
@@ -109,6 +136,16 @@ pub struct PolicyRule {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample: Option<SampleRule>,
+    /// `auto_approve`: the record an agent must have earned on each column the change writes
+    /// (required: without it the rule approves nothing).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustBar>,
+    /// `require`: refuse approval of a change that touches rows the agent never read in its
+    /// run (read proof, `readproof.rs`). Rows it adds do not count.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_read: Option<bool>,
 }
 
 /// How a `require` rule samples large changes (docs/GOVERNED_SCALE_PLAN.md G1).
@@ -132,6 +169,30 @@ pub struct SampleRule {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bands: Option<u32>,
+    /// `rows` (default): every changed row is as likely to be drawn. `amount`: monetary-unit
+    /// sampling, a row is drawn in proportion to the size of an amount column
+    /// (`amount_column`), and the tolerable rate is a share of the total amount.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<SampleMethod>,
+    /// The amount column of monetary-unit sampling (its absolute value after the change;
+    /// before it for deletes).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_column: Option<String>,
+    /// Sequential sampling: when the rows marked wrong leave the result open, a person may
+    /// draw more rows, in at most this many stages in all (1 to 4; default 1, no expansion).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stages: Option<u32>,
+}
+
+/// How a sampled check draws rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleMethod {
+    Rows,
+    Amount,
 }
 
 /// Default row count above which a sampling rule samples.
@@ -146,9 +207,22 @@ impl SampleRule {
         self.bands.unwrap_or(4).clamp(2, 10)
     }
 
-    /// Rows the plan asks for (see `alephgrid_core::sampling::sample_size`).
+    pub fn stages(&self) -> u32 {
+        self.stages.unwrap_or(1).clamp(1, 4)
+    }
+
+    pub fn by_amount(&self) -> bool {
+        self.method == Some(SampleMethod::Amount)
+    }
+
+    /// Rows the plan asks for in its first stage (see `alephgrid_core::sampling::sample_size`,
+    /// and `mus_sample_size` for monetary-unit sampling).
     pub fn planned(&self) -> u64 {
-        alephgrid_core::sampling::sample_size(self.tolerable_rate, self.confidence)
+        if self.by_amount() {
+            alephgrid_core::sampling::mus_sample_size(self.tolerable_rate, self.confidence)
+        } else {
+            alephgrid_core::sampling::sample_size(self.tolerable_rate, self.confidence)
+        }
     }
 }
 
@@ -203,6 +277,13 @@ pub struct Facts {
     /// The agent connection that proposed it.
     pub agent: String,
     pub checks_ok: bool,
+    /// The evidence it relied on moved (see [`RuleMatch::premise_moved`]).
+    pub premise_moved: bool,
+    /// It touches rows the agent never read in its run (read proof); None: not known.
+    pub unread_rows: Option<bool>,
+    /// The proposer's record on each column the change writes, as `auto_approve` rules read
+    /// it; None until [`load_records`] read them.
+    pub records: Option<Vec<super::trust::Trust>>,
 }
 
 impl Facts {
@@ -242,12 +323,55 @@ impl Facts {
             tainted: !cs.taint.is_empty(),
             agent: cs.proposer.strip_prefix("agent:").unwrap_or(&cs.proposer).to_string(),
             checks_ok: cs.effect.failed_checks().next().is_none(),
+            premise_moved: premise_moved(&cs.effect.premises),
+            unread_rows: cs.effect.reads.as_ref().and_then(|r| r.unread_rows()),
+            records: None,
         }
+    }
+
+    /// The facts with the evidence checked again now (`checks`, one per premise).
+    pub fn with_premise_checks(mut self, checks: &[alephgrid_core::PremiseCheck]) -> Facts {
+        self.premise_moved = self.premise_moved || checks.iter().any(check_moved);
+        self
     }
 
     pub fn deletes(&self) -> bool {
         self.kinds.contains("delete")
     }
+}
+
+/// Whether a check says the evidence moved: it no longer holds, or its tables changed or its
+/// numbers moved even where it still holds.
+fn check_moved(c: &alephgrid_core::PremiseCheck) -> bool {
+    !c.holds() || !c.changes.is_empty() || c.change.is_some_and(|x| x != 0.0)
+}
+
+/// Whether any premise's latest check says its evidence moved.
+pub fn premise_moved(premises: &[alephgrid_core::Premise]) -> bool {
+    premises.iter().filter_map(|p| p.check.as_ref()).any(check_moved)
+}
+
+/// Read the proposer's record on every column `cs` writes into `f`, with the space's trust
+/// settings (decay included), when some `auto_approve` rule needs it. One counter lookup per
+/// column.
+pub fn load_records(store: &Store, space: &str, workbook: &str, cs: &Changeset, rules: &[PolicyRule], f: &mut Facts) -> Result<()> {
+    if !rules.iter().any(|r| r.action == RuleAction::AutoApprove && r.trust.is_some()) {
+        return Ok(());
+    }
+    let pol = super::trust::policy(store, space)?;
+    let mut out = Vec::new();
+    for (table, column) in super::trust::columns_of(cs) {
+        out.push(super::trust::record(store, workbook, &table, &column, &cs.proposer, &pol)?);
+    }
+    f.records = Some(out);
+    Ok(())
+}
+
+/// The facts of `cs` as rules read them: [`Facts::of`] with the proposer's records loaded.
+pub fn facts_for(store: &Store, space: &str, workbook: &str, cs: &Changeset, rules: &[PolicyRule]) -> Result<Facts> {
+    let mut f = Facts::of(cs);
+    load_records(store, space, workbook, cs, rules, &mut f)?;
+    Ok(f)
 }
 
 /// An empty list matches anything; otherwise one of `have` is on it (letter case ignored).
@@ -263,6 +387,38 @@ fn matches(m: &RuleMatch, f: &Facts) -> bool {
         && any_of(&m.columns, f.columns.iter().map(String::as_str))
         && m.tainted.is_none_or(|t| t == f.tainted)
         && (m.agents.is_empty() || m.agents.iter().any(|a| a == &f.agent))
+        && m.premise_moved.is_none_or(|p| p == f.premise_moved)
+        // Unknown (no read proof) matches neither: a rule about read rows cannot hold.
+        && m.unread_rows.is_none_or(|u| f.unread_rows == Some(u))
+}
+
+fn pct(x: f64) -> String {
+    let p = x * 100.0;
+    if (p - p.round()).abs() < 0.05 { format!("{p:.0}%") } else { format!("{p:.1}%") }
+}
+
+/// Why the proposer's records do not meet a rule's bar (None: they do).
+fn below_bar(bar: Option<&TrustBar>, f: &Facts) -> Option<String> {
+    let Some(bar) = bar else {
+        return Some("the rule names no track record an agent must have earned (an owner sets one)".into());
+    };
+    let Some(records) = &f.records else {
+        return Some("the agent's track record could not be read".into());
+    };
+    if records.is_empty() && !f.kinds.iter().all(|k| *k == "descriptions") {
+        return Some("the change writes no column a record is kept for".into());
+    }
+    for r in records {
+        let col = if r.column == "*" { format!("rows added to or deleted from {}", r.table) } else { format!("{}.{}", r.table, r.column) };
+        if r.decided < bar.min_outcomes {
+            return Some(format!("the agent has {} decided outcome{} on {col}, fewer than the rule's {}", r.decided, if r.decided == 1 { "" } else { "s" }, bar.min_outcomes));
+        }
+        let rate = r.effective_rate().unwrap_or(0.0);
+        if rate < bar.min_rate {
+            return Some(format!("the agent's changes to {col} were kept {} of the time, below the rule's {}", pct(rate), pct(bar.min_rate)));
+        }
+    }
+    None
 }
 
 /// Why an `auto_approve` rule cannot approve a changeset with these facts.
@@ -276,7 +432,7 @@ pub fn auto_bound(rule: &PolicyRule, f: &Facts) -> Option<String> {
     } else if f.rows > rule.auto_ceiling() {
         Some(format!("it touches {} rows, more than the rule's {}", f.rows, rule.auto_ceiling()))
     } else {
-        None
+        below_bar(rule.trust.as_ref(), f)
     }
 }
 
@@ -305,7 +461,7 @@ impl Route {
     /// As the review page and agents read it.
     pub fn view(&self, approvals: &[Approval]) -> Value {
         json!({
-            "rule": self.rule.as_ref().map(|r| json!({ "id": r.id, "name": r.name, "action": r.action, "approvals": r.approvals, "role": r.role, "max_rows": r.max_rows, "sample": r.sample, "digest": r.digest() })),
+            "rule": self.rule.as_ref().map(|r| json!({ "id": r.id, "name": r.name, "action": r.action, "approvals": r.approvals, "role": r.role, "max_rows": r.max_rows, "sample": r.sample, "trust": r.trust, "require_read": r.require_read, "digest": r.digest() })),
             "needed": self.needed(),
             "approvals": approvals,
             "skipped": self.skipped,
@@ -377,6 +533,16 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
                     if sm.strata_column.as_ref().is_some_and(|c| c.chars().count() > 100) {
                         bail!(crate::auth::bad_request(format!("rule {n}: name a strata column of at most 100 characters")));
                     }
+                    sm.amount_column = sm.amount_column.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                    if sm.by_amount() && sm.amount_column.is_none() {
+                        bail!(crate::auth::bad_request(format!("rule {n}: sampling by amount needs the amount column")));
+                    }
+                    if sm.amount_column.as_ref().is_some_and(|c| c.chars().count() > 100) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: name an amount column of at most 100 characters")));
+                    }
+                    if sm.stages.is_some_and(|s| !(1..=4).contains(&s)) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: a sample is drawn in 1 to 4 stages")));
+                    }
                 }
                 let k = r.approvals.unwrap_or(1);
                 if !(1..=MAX_APPROVALS).contains(&k) {
@@ -386,6 +552,7 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
                     bail!(crate::auth::bad_request(format!("rule {n}: approvers are at least editors")));
                 }
                 r.max_rows = None;
+                r.trust = None;
             }
             RuleAction::AutoApprove => {
                 if r.max_rows.is_some_and(|m| m == 0 || m > AUTO_ROWS_MAX) {
@@ -394,15 +561,27 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
                 if r.when.kinds.iter().any(|k| k == "delete") {
                     bail!(crate::auth::bad_request(format!("rule {n}: deletes are never approved automatically")));
                 }
+                // Approval in advance only for agents that earned it (the owner's decision).
+                match &r.trust {
+                    None => bail!(crate::auth::bad_request(format!(
+                        "rule {n}: an automatic approval names the track record an agent must have earned on each column it changes (a kept rate and a least number of outcomes)"
+                    ))),
+                    Some(b) if !(0.5..=1.0).contains(&b.min_rate) => bail!(crate::auth::bad_request(format!("rule {n}: the least kept rate is between 50% and 100%"))),
+                    Some(b) if !(1..=1000).contains(&b.min_outcomes) => bail!(crate::auth::bad_request(format!("rule {n}: the least number of outcomes is 1 to 1,000"))),
+                    Some(_) => {}
+                }
                 r.approvals = None;
                 r.role = None;
                 r.sample = None;
+                r.require_read = None;
             }
             RuleAction::Block => {
                 r.approvals = None;
                 r.role = None;
                 r.max_rows = None;
                 r.sample = None;
+                r.trust = None;
+                r.require_read = None;
             }
         }
         if r.id.is_empty() || !r.id.bytes().all(|b| b.is_ascii_alphanumeric()) || r.id.len() > 32 {
@@ -566,12 +745,49 @@ pub mod routes {
 mod tests {
     use super::*;
 
+    fn record(column: &str, kept: u64, decided: u64) -> super::super::trust::Trust {
+        super::super::trust::Trust { table: "Ledger".into(), column: column.into(), writes: decided, kept, decided, rate: Some(kept as f64 / decided.max(1) as f64), established: true, ..Default::default() }
+    }
+
     fn facts(kinds: &[&'static str], rows: u64, tainted: bool) -> Facts {
-        Facts { tables: vec!["Ledger".into()], kinds: kinds.iter().copied().collect(), rows, columns: ["amount".to_string()].into(), tainted, agent: "c1".into(), checks_ok: true }
+        Facts {
+            tables: vec!["Ledger".into()], kinds: kinds.iter().copied().collect(), rows, columns: ["amount".to_string()].into(), tainted, agent: "c1".into(), checks_ok: true,
+            premise_moved: false, unread_rows: None, records: Some(vec![record("amount", 49, 50)]),
+        }
     }
 
     fn rule(name: &str, action: RuleAction, when: RuleMatch) -> PolicyRule {
-        PolicyRule { id: name.into(), name: name.into(), when, action, approvals: None, role: None, max_rows: None, sample: None }
+        let trust = (action == RuleAction::AutoApprove).then_some(TrustBar { min_rate: 0.95, min_outcomes: 20 });
+        PolicyRule { id: name.into(), name: name.into(), when, action, approvals: None, role: None, max_rows: None, sample: None, trust, require_read: None }
+    }
+
+    #[test]
+    fn automatic_approval_needs_an_earned_record_on_every_column() {
+        let auto = rule("trusted", RuleAction::AutoApprove, RuleMatch::default());
+        let people = rule("people", RuleAction::Require, RuleMatch::default());
+        let rules = vec![auto.clone(), people];
+        assert_eq!(route(&rules, &facts(&["update"], 10, false)).rule.map(|r| r.name), Some("trusted".into()));
+        // Too few outcomes, a rate below the bar, no record read: the next rule decides.
+        for recs in [Some(vec![record("amount", 10, 10)]), Some(vec![record("amount", 40, 50)]), None] {
+            let f = Facts { records: recs, ..facts(&["update"], 10, false) };
+            let r = route(&rules, &f);
+            assert_eq!(r.rule.map(|r| r.name), Some("people".into()));
+            assert_eq!(r.skipped.len(), 1, "{:?}", r.skipped);
+        }
+        // A stored rule without a bar approves nothing.
+        let bare = PolicyRule { trust: None, ..auto };
+        assert!(route(&[bare], &facts(&["update"], 10, false)).rule.is_none());
+        // And a rule cannot be saved without one.
+        let mut bad = vec![PolicyRule { trust: None, ..rule("x", RuleAction::AutoApprove, RuleMatch::default()) }];
+        assert!(validate(&mut bad).is_err());
+    }
+
+    #[test]
+    fn rules_can_match_evidence_that_moved() {
+        let moved = rule("moved", RuleAction::Require, RuleMatch { premise_moved: Some(true), ..Default::default() });
+        assert!(route(std::slice::from_ref(&moved), &facts(&["update"], 1, false)).rule.is_none());
+        let f = Facts { premise_moved: true, ..facts(&["update"], 1, false) };
+        assert_eq!(route(&[moved], &f).rule.map(|r| r.name), Some("moved".into()));
     }
 
     #[test]
