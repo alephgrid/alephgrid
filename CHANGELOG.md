@@ -185,6 +185,8 @@ feature included.
 
 ### Fixed
 
+- `alephgrid file.csv` opens the file again. The server copies it into the workbook's upload
+  directory first, as for an upload, so the engine imports it with file access still off.
 - Choosing another table tab before the first finished opening could leave the first table's
   rows under the second one's tab.
 - Going back while a workbook loads no longer draws the workbook over the page you went to.

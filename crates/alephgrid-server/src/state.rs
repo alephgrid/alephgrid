@@ -1278,6 +1278,24 @@ pub fn allowed_dirs(data_dir: &Path, workbook: &str, temp: &Path) -> Result<Vec<
     Ok(dirs)
 }
 
+/// Put `file` into the empty directory `dir` under its own name: a hard link when both are on
+/// one file system (nothing is copied), else a copy. The name keeps its extension, so the
+/// import picks the right reader and table name. Returns `(staged file, dir)`.
+pub fn stage_file(dir: &Path, file: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = file.file_name().ok_or_else(|| anyhow!("{} is not a file", file.display()))?;
+    if !file.is_file() {
+        bail!("{} is not a file", file.display());
+    }
+    let staged = dir.join(name);
+    if std::fs::hard_link(file, &staged).is_err() {
+        if let Err(e) = std::fs::copy(file, &staged) {
+            let _ = std::fs::remove_dir_all(dir);
+            bail!("reading {}: {e}", file.display());
+        }
+    }
+    Ok((staged, dir.to_path_buf()))
+}
+
 /// A new id for a workbook, upload, export or download: 64 random bits from the operating
 /// system's source, as 16 hex digits (SEC.14). Ids name directories and one-time downloads,
 /// so they must not be guessable.
@@ -1542,6 +1560,15 @@ impl AppState {
 
     pub fn workbook_scratch(&self, kind: &str, workbook: &str) -> PathBuf {
         self.config.data_dir.join(kind).join(workbook)
+    }
+
+    /// Stage a file named on the command line (`alephgrid file.csv`) the way an upload is
+    /// staged: the server, not the engine, reads it, into a fresh directory under the
+    /// workbook's upload directory, the only place its engine may read files. The engine then
+    /// imports it from there; external access stays off. Returns the staged file and its
+    /// directory (remove the directory once the import is done).
+    pub fn stage_local_file(&self, workbook: &str, file: &Path) -> Result<(PathBuf, PathBuf)> {
+        stage_file(&self.scratch_dir(UPLOADS, workbook)?, file)
     }
 
 
@@ -2192,4 +2219,23 @@ pub fn read_meta(dir: &Path) -> Result<WorkbookMeta> {
 
 pub fn write_meta(dir: &Path, meta: &WorkbookMeta) -> Result<()> {
     crate::runtime::write_durably(&dir.join(META_FILE), &serde_json::to_vec_pretty(meta)?)
+}
+
+#[cfg(test)]
+mod staging_tests {
+    #[test]
+    fn a_file_from_the_command_line_is_staged_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orders.csv");
+        std::fs::write(&src, "a,b\n1,2\n").unwrap();
+        let scratch = dir.path().join(".uploads").join("wb").join("x");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (staged, d) = super::stage_file(&scratch, &src).unwrap();
+        assert_eq!(staged, scratch.join("orders.csv"));
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "a,b\n1,2\n");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(src.exists(), "removing the staged copy leaves the original");
+        std::fs::create_dir_all(&scratch).unwrap();
+        assert!(super::stage_file(&scratch, dir.path()).is_err(), "a directory is not a file");
+    }
 }

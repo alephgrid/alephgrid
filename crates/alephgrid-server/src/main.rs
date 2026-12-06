@@ -646,10 +646,16 @@ async fn main() -> Result<()> {
     if !cli.files.is_empty() {
         let first = cli.files[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let h = state.create(&first, &default_space)?;
+        let workbook = h.meta.lock().unwrap().id.clone();
         for file in &cli.files {
             let path = file.canonicalize().with_context(|| format!("cannot open {}", file.display()))?;
             let started = std::time::Instant::now();
-            let imported = h.with_engine(|wb| wb.import_any(&path, None))?;
+            // The engine reads files only in the workbook's own upload directory (external
+            // access is off), so the server stages the file there first, as for an upload.
+            let (staged, scratch) = state.stage_local_file(&workbook, &path).with_context(|| format!("cannot open {}", file.display()))?;
+            let imported = h.with_engine(|wb| wb.import_any(&staged, None));
+            let _ = std::fs::remove_dir_all(&scratch);
+            let imported = imported.with_context(|| format!("importing {}", file.display()))?;
             tracing::info!("imported {} in {:.1?}: {}", file.display(), started.elapsed(), serde_json::to_string(&imported)?);
         }
         h.refresh_summary()?;
