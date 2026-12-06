@@ -1,0 +1,132 @@
+# Governed changes at scale: plan
+
+What people who would buy the product asked for (a persona panel, December 2026), and how each
+piece is built so that it still works on billion-row tables and on a cluster. Feature ids
+(F01...) refer to the panel's list.
+
+## Rules every track keeps
+
+- Work is set-based: a check, a lock or a mask is a SQL predicate or view that DuckDB runs. No
+  per-row loops in Rust, no full-table copies on the change path.
+- Cost follows the size of the change, not the size of the table.
+- Policy and governance state that must agree across nodes lives in the control database
+  (`store.rs`; shared in a cluster). Workbook-local facts (locks, checks, labels) live in the
+  workbook, so they travel with backups and history.
+- Agents still never commit. Every new path that applies a change goes through
+  `capture_change` and leaves a receipt.
+- Defaults keep today's behavior: no policy rules means one person decides, with separation of
+  duties.
+
+## Track A: the change path at scale (foundation)
+
+**A1. Capture only the rows a change can touch.** Today `capture_change` copies every target
+table before running the change, then diffs the copy against the table. Cost is O(table).
+
+- `UPDATE ... WHERE p` and `DELETE ... WHERE p`: snapshot `SELECT * FROM t WHERE p` only. The
+  rows a change can modify are a subset of the rows matching `p`. The diff runs against that
+  snapshot.
+- `INSERT` and `AppendRows`: no snapshot; inserted rows are those whose `_rf_id` is not in the
+  table before the change. Record the id high-water mark (or the row count and id set bound)
+  before running.
+- `CreateTableFromQuery` and `ImportFile`: the table is new; no snapshot.
+- Anything the planner cannot scope (a WHERE with a subquery that reads the target, for
+  example) falls back to today's full snapshot, with a size limit and a clear refusal above it.
+- Result: proposal and apply cost O(rows matched + rows changed).
+
+**A2. Batch approval (F01, part).** Approve several pending changesets in one sign-off. They
+apply in creation order per workbook under one lease; each gets its own receipt; the batch
+stops at the first one that is stale or fails, and says which.
+
+## Track B: approval policy (F01, F02, F13, F22)
+
+**B1. Tie-out checks as gates (F13).** A workbook keeps named checks: a read-only query that
+returns one row with a boolean `ok` and an optional `message` (for example: the sum of
+`amount` equals the control total). Checks run inside the change's transaction, after the
+change, before commit:
+
+- at proposal: results are stored on the changeset and shown in review;
+- at apply: every check must pass, or nothing commits (the `keep` predicate).
+
+Checks go through the same SQL policy as people's queries and have a time limit. Their cost is
+whatever aggregate the owner wrote; DuckDB runs it.
+
+**B2. Period locks (F22).** A lock is `(table, date column, through date)`. Inside the change's
+transaction, the engine counts rows in the snapshot (before) and in the changed rows (after)
+whose date is on or before the lock. Any count above zero refuses the change. Counting runs
+over the scoped snapshot from A1, so it is cheap. Locking records a proof: a digest over the
+locked rows, in a receipt. "Verify lock" recomputes the digest later and shows whether the
+locked rows changed.
+
+**B3. Policy rules and routing (F01, F02).** A space keeps an ordered list of rules. Each rule
+matches on changeset facts that are already computed (tables, kinds of change, row counts,
+changed columns, taint, proposer) and has one action:
+
+- `auto_approve`: bounded. It never applies to deletes, tainted runs, locked periods or failed
+  checks, and has a row ceiling (default 1,000). The receipt names the rule and its digest.
+  Revert works as usual.
+- `require`: needs N distinct approvers with a role. None of them may be the person the agent
+  acts for. The changeset applies when the Nth approval arrives.
+- `block`: refuse at proposal.
+
+First match wins; no match falls back to one approver. Rule changes need an owner, step-up
+re-authentication, and leave a receipt. Rules live in the control database; evaluating them
+is O(rules) on metadata, never on rows.
+
+## Track C: what agents may read (F15, F16)
+
+**C1. Column labels and masking (F15).** Columns carry a label: `public`, `internal`,
+`confidential` or `restricted`. An agent connection has a highest label it may read (default
+`internal`). For agent reads, the engine binds each table name to a view that replaces columns
+above the label with a mask (NULL, a hash, or the last 4 characters). Views are lazy: no copy,
+filters still push down. The same rewrite covers `run_query`, `read_sheet`, descriptions and
+samples returned to agents. An agent's proposal may not use a masked column in its SQL.
+
+**C2. Read budgets and read audit (F16).** Each connection has a daily budget of rows and
+bytes returned. Counters live in the control database (one budget across the cluster). Every
+agent read is audited with tables, columns, rows and bytes. Passing the budget refuses further
+reads and sends an alert through the notify webhook.
+
+## Track D: running it and proving it (F29, F21, F30)
+
+**D1. Low-ops install (F29).** A container image and compose file, a one-command install script
+(download, checksum, service unit), and scheduled backups using `backup.rs`
+(`--backup-dir`, `--backup-every`, `--backup-keep`) with a `backup verify` command.
+
+**D2. Auditor evidence pack (F21).** An export for a period: receipts with the public keys to
+verify them, changesets with their redlines and approvals, policy versions in force, lock
+proofs and check results, as one archive with a README on how to verify it. A read-only
+`auditor` role can see workbooks, history and receipts but cannot change or decide anything.
+
+**D3. Controls evidence (F30).** An admin report: members, roles, agent connections and tokens
+with last use, configuration changes and backup history, as CSV and JSON.
+
+## Track E: connect to where the data lives (F06, F08)
+
+This widens the server's network surface, so it starts after tracks A to D land.
+
+**E1. Live reads from Postgres.** Structured connection fields only (host, port, database, user,
+secret reference), never raw URIs. Private addresses are refused unless
+`--allow-private-lake-endpoints`. The Postgres scanner is bundled at build time; nothing is
+downloaded at run time. Tables appear as external tables, filters push down, and results are
+cached by (query hash, source snapshot) with their freshness shown. Scheduled refresh (F07)
+materializes a table on a timer.
+
+**E2. Governed write-back (F08).** A changeset may target an external table that has a primary
+key. Apply runs in one source transaction with optimistic concurrency:
+`UPDATE ... WHERE pk = $1 AND col IS NOT DISTINCT FROM $before`. If any row count differs from
+the review, the source transaction rolls back and the changeset goes stale. Large changes
+load keys and values into a source temp table and apply with one `UPDATE ... FROM`. The write
+credential is held by the server and used only by the apply path. The receipt records the
+source transaction id.
+
+## Later
+
+Excel round trip with live formulas (F09), approval notifications by email or chat (F24),
+untrusted-input marking in review (F19), credential lifecycle policy (F17), lineage (F05).
+
+## Order
+
+1. Tracks A+B (one stream: they share the change path), C and D in parallel.
+2. Merge, then track E.
+3. Test phase: unit, integration and browser tests for every track, then a load test of the
+   change path on a 100-million-row table.
