@@ -30,9 +30,9 @@ use serde_json::{json, Value};
 use alephgrid_core::sources::{RowChange, RowKind, SourceCommitted, SourceMoved, WritebackRows};
 use alephgrid_core::{Changeset, Committed, SourceLink, Workbook};
 
-use super::lake::{self, LakeConfig};
-use super::postgres::PostgresTarget;
-use super::sources::{self, Writeback, WRITEBACK_MAX_ROWS};
+use super::connectors::AnyTarget;
+use super::lake;
+use super::sources::{self, Writeback};
 use super::targets::{inverse, rows_digest, target_images, ChangeTarget, CommitStatus, InDoubt, Intent};
 use crate::sched::Class;
 use crate::state::Shared;
@@ -190,7 +190,7 @@ fn marker_key(changeset: &str, kind: &str) -> String {
 
 /// Whether the source already holds this write (an attempt that committed before a crash):
 /// its marker, or an open attempt whose transaction committed.
-async fn already(state: &Shared, target: &mut PostgresTarget, workbook: &str, changeset: &str, kind: &str, current: &str) -> Result<Option<Value>> {
+async fn already(state: &Shared, target: &mut AnyTarget, workbook: &str, changeset: &str, kind: &str, current: &str) -> Result<Option<Value>> {
     if let Some(txid) = target.applied(workbook, &marker_key(changeset, kind)).await? {
         return Ok(Some(json!({ "transaction": txid, "method": "already_applied", "evidence": "marker row", "recovered": true })));
     }
@@ -203,16 +203,10 @@ async fn already(state: &Shared, target: &mut PostgresTarget, workbook: &str, ch
     Ok(None)
 }
 
-/// The write target of a link, with the write credential (opened here, for this write only).
-fn write_target(state: &Shared, wb: &Workbook, w: &Writeback) -> Result<PostgresTarget> {
-    let user = match &w.connection.config {
-        LakeConfig::Postgres { write_user: Some(u), .. } => u.clone(),
-        _ => bail!(crate::auth::conflict("the connection has no write user")),
-    };
-    let secret = lake::write_secret(&state.auth.store, &w.connection.id)?.ok_or_else(|| crate::auth::conflict("the connection has no write credential"))?;
-    let cols = wb.columns(&w.link.table)?;
-    let local_types: Vec<String> = w.link.columns.iter().map(|c| cols.iter().find(|x| x.name == c.name).map(|x| x.sql_type.clone()).unwrap_or_else(|| "VARCHAR".into())).collect();
-    Ok(PostgresTarget::new(w.connection.config.clone(), user, secret.secret.clone(), w.link.clone(), local_types, false))
+/// The write target of a link, with the write credential (opened here, for this write only):
+/// Postgres, or a kind of `connectors.rs`.
+fn write_target(state: &Shared, wb: &Workbook, w: &Writeback) -> Result<AnyTarget> {
+    super::connectors::write_target(state, wb, w)
 }
 
 /// The loud record of a source that committed while the workbook did not.
@@ -248,7 +242,7 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
         return Ok(wb.apply_changeset(id, actor)?.map(|(c, k)| (c, k, None)));
     };
     let mut target = write_target(state, wb, &w)?;
-    let spec = w.link.writeback_spec(WRITEBACK_MAX_ROWS);
+    let spec = w.link.writeback_spec(w.max_rows());
     // The digest of the rows the proposal's preview collected: what the person reviewed.
     let reviewed: Option<String> =
         state.auth.store.proposal(id).ok().flatten().filter(|p| p.workbook == workbook).and_then(|p| p.payload["source_digest"].as_str().filter(|d| !d.is_empty()).map(str::to_string));
@@ -375,13 +369,15 @@ pub fn review_view(state: &Shared, workbook: &str, link: Option<&SourceLink>, cs
     let space = state.workbook_space(workbook)?;
     let conn = lake::get(&state.auth.store, &link.connection)?.filter(|c| c.space_id == space);
     let source = format!("{}: {}", conn.as_ref().map(|c| c.name.as_str()).unwrap_or("a revoked connection"), link.qualified());
-    let mut v = json!({ "source": source, "table": link.table, "writes": ctl.writeback, "link": link.id });
+    // What the target promises, stated before approval (connectors::guarantee).
+    let guarantee = super::connectors::guarantee(&link.kind);
+    let mut v = json!({ "source": source, "table": link.table, "writes": ctl.writeback, "link": link.id, "kind": link.kind, "guarantee": guarantee });
     let txid = |r: &Value| r["transaction"].as_str().unwrap_or("?").to_string();
     v["note"] = json!(match (cs.state.as_str(), ctl.writeback, &written, &reverted) {
         (_, _, Some(w), Some(r)) => format!("Written to {source} in source transaction {}, then taken back there in transaction {}.", txid(w), txid(r)),
         (_, _, Some(w), None) if w["status"] == "applied" => format!("Written to {source} in source transaction {}.", txid(w)),
         (_, _, Some(w), None) => format!("Written to {source} in source transaction {}, but the workbook could not record it; the next refresh brings it in.", txid(w)),
-        ("pending", true, _, _) => format!("This writes to {source} on approval."),
+        ("pending", true, _, _) => format!("This writes to {source} on approval; guarantee: {guarantee}."),
         ("pending", false, _, _) => format!("This changes the workbook's copy of {source} only; the next refresh replaces it with the source's rows."),
         _ => String::new(),
     });
@@ -444,20 +440,11 @@ fn bare_link(it: &OpenIntent) -> SourceLink {
     }
 }
 
-/// Did the open intent's write commit at the source? Asked with the read credential.
+/// Did the open intent's write commit at the source? Asked with the read credential (Postgres)
+/// or the write credential, whose own job and query history it is (the kinds of
+/// `connectors.rs`).
 async fn ask(state: &Shared, it: &OpenIntent) -> Result<CommitStatus> {
-    let (s, sp, c) = (state.clone(), it.space.clone(), it.connection.clone());
-    let (conn, secret) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let conn = sources::connection_of(&s, &sp, &c)?;
-        let secret = lake::secret(&s.auth.store, &conn.id)?;
-        Ok((conn, secret))
-    })
-    .await??;
-    let user = match &conn.config {
-        LakeConfig::Postgres { user, .. } => user.clone(),
-        _ => bail!("not a Postgres connection"),
-    };
-    let mut t = PostgresTarget::new(conn.config.clone(), user, secret.and_then(|s| s.secret), bare_link(it), vec![], true);
+    let mut t = super::connectors::reconcile_target(state, &it.space, &it.connection, bare_link(it)).await?;
     if t.applied(&it.workbook, &marker_key(&it.changeset, &it.kind)).await?.is_some() {
         return Ok(CommitStatus::Committed);
     }

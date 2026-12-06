@@ -99,15 +99,27 @@ pub struct TargetCommit {
     /// own text (for a delete: the row as it was deleted). `None` when not returned.
     #[serde(skip)]
     pub images: Vec<Option<Vec<Option<String>>>>,
+    /// The target's own evidence beyond the commit id (a Snowflake query id per statement and
+    /// a Time Travel check of the before-state, a BigQuery job's statistics, Salesforce record
+    /// ids); `evidence` in it names what the ledger holds. Null when there is none.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub details: Value,
 }
 
 impl TargetCommit {
     /// As receipts and the review page show it.
     pub fn to_value(&self, table: &str) -> Value {
-        serde_json::json!({ "transaction": self.id, "committed_at": self.at, "inserted": self.inserted, "updated": self.updated, "deleted": self.deleted,
+        let mut v = serde_json::json!({ "transaction": self.id, "committed_at": self.at, "inserted": self.inserted, "updated": self.updated, "deleted": self.deleted,
                             "method": self.method, "rows_digest": self.digest, "returned_digest": self.returned_digest, "marker": self.marker,
                             "log_position": self.log_position, "table": table,
-                            "evidence": if self.marker { "marker row and transaction id" } else { "transaction id" } })
+                            "evidence": if self.marker { "marker row and transaction id" } else { "transaction id" } });
+        if !self.details.is_null() {
+            if let Some(e) = self.details.get("evidence") {
+                v["evidence"] = e.clone();
+            }
+            v["details"] = self.details.clone();
+        }
+        v
     }
 }
 
@@ -295,6 +307,7 @@ mod tests {
             log_position: None,
             // The insert's NULL was the source's default; the delete returned its row.
             images: vec![Some(vec![s("1"), s("b")]), Some(vec![s("2"), s("dflt")]), Some(vec![s("3"), s("c ")])],
+            details: Value::Null,
         };
         let held = target_images(&r, &commit);
         assert_eq!(held.rows[1].after, vec![s("2"), s("dflt")]);

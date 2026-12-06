@@ -1231,7 +1231,7 @@ pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &Writeb
     }
     // Evidence after the commit (best effort, outside the transaction).
     let log_position: Option<String> = client.query_one("SELECT pg_current_wal_lsn()::text", &[]).await.ok().and_then(|r| r.get(0));
-    let mut commit = TargetCommit { id: txid, at: Some(at), inserted, updated, deleted, method: method.to_string(), digest, returned_digest: None, marker, log_position, images };
+    let mut commit = TargetCommit { id: txid, at: Some(at), inserted, updated, deleted, method: method.to_string(), digest, returned_digest: None, marker, log_position, images, details: Value::Null };
     commit.returned_digest = Some(rows_digest(&target_images(rows, &commit)));
     Ok(commit)
 }

@@ -1464,7 +1464,12 @@ connection_name?: string,
 /**
  * The connection has a write credential, so write-back can be turned on.
  */
-can_write: boolean, };
+can_write: boolean, 
+/**
+ * What write-back to this kind of source promises, in a sentence (all or nothing, per
+ * record, …), as the review page states it.
+ */
+guarantee: string, };
 
 export type SourceEntry = { schema: string, table: string, 
 /**

@@ -257,6 +257,23 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_LAKE_ENDPOINTS")]
     allow_private_lake_endpoints: bool,
 
+    /// The server's Google OAuth client, for connecting Google accounts to Google Sheets
+    /// connections (a web client whose redirect URI is <public URL>/api/lake/oauth/callback).
+    #[arg(long, env = "ALEPHGRID_GOOGLE_OAUTH_CLIENT_ID")]
+    google_oauth_client_id: Option<String>,
+    #[arg(long, env = "ALEPHGRID_GOOGLE_OAUTH_CLIENT_SECRET", hide_env_values = true)]
+    google_oauth_client_secret: Option<String>,
+
+    /// The server's Microsoft (Entra) app, for connecting Microsoft accounts to Excel online
+    /// connections (redirect URI <public URL>/api/lake/oauth/callback).
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_CLIENT_ID")]
+    microsoft_oauth_client_id: Option<String>,
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_CLIENT_SECRET", hide_env_values = true)]
+    microsoft_oauth_client_secret: Option<String>,
+    /// The tenant people sign in to: `organizations` (the default), a tenant id or a domain.
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_TENANT", default_value = "organizations")]
+    microsoft_oauth_tenant: String,
+
     /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
     /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
     /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
@@ -672,6 +689,21 @@ fn build_config(cli: &Cli) -> Result<Config> {
         }
     }
     alephgrid_server::governance::lake::ALLOW_PRIVATE_ENDPOINTS.store(cli.allow_private_lake_endpoints, std::sync::atomic::Ordering::Relaxed);
+    {
+        use alephgrid_server::governance::outbound::{OAuthClient, SaasOAuth};
+        let client = |id: &Option<String>, secret: &Option<String>| match (id, secret) {
+            (Some(i), Some(s)) if !i.trim().is_empty() && !s.is_empty() => Some(OAuthClient { id: i.trim().to_string(), secret: zeroize::Zeroizing::new(s.clone()) }),
+            _ => None,
+        };
+        if !alephgrid_server::governance::outbound::tenant_ok(&cli.microsoft_oauth_tenant) {
+            anyhow::bail!("--microsoft-oauth-tenant is organizations, common, a tenant id or a domain");
+        }
+        alephgrid_server::governance::outbound::configure(SaasOAuth {
+            google: client(&cli.google_oauth_client_id, &cli.google_oauth_client_secret),
+            microsoft: client(&cli.microsoft_oauth_client_id, &cli.microsoft_oauth_client_secret),
+            microsoft_tenant: cli.microsoft_oauth_tenant.clone(),
+        });
+    }
     if let Some(url) = &cli.control_db {
         if !url.starts_with("postgres://") && !url.starts_with("postgresql://") && !url.contains("dbname=") {
             anyhow::bail!("--control-db takes a PostgreSQL URL (postgres://…) or a libpq string with dbname=");

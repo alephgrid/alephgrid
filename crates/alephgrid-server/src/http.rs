@@ -240,6 +240,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
         .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
+        .route("/api/spaces/{id}/lake/{conn}/oauth/start", post(crate::governance::connectors::routes::oauth_start))
+        .route("/api/lake/oauth/callback", get(crate::governance::connectors::routes::oauth_callback))
         .route("/api/workbooks/{id}/sources", get(crate::governance::sources::routes::list).post(crate::governance::sources::routes::link))
         .route("/api/workbooks/{id}/sources/connections", get(crate::governance::sources::routes::connections))
         .route("/api/workbooks/{id}/sources/browse", get(crate::governance::sources::routes::browse))

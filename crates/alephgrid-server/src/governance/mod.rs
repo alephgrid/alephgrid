@@ -1,8 +1,14 @@
 //! The governance plane (docs/TARGET_ARCHITECTURE.md §5): who may do what as an agent,
 //! budgets, runs, changesets and the receipt ledger.
 
+pub mod bigquery;
 pub mod broker;
 pub mod budgets;
+pub mod connectors;
+pub mod outbound;
+pub mod salesforce;
+pub mod sheets;
+pub mod snowflake;
 pub mod labels;
 pub mod changesets;
 pub mod controls;

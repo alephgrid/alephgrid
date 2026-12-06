@@ -135,6 +135,108 @@ pub enum LakeConfig {
         #[ts(optional)]
         write_user: Option<String>,
     },
+    /// A Snowflake account whose tables are linked into workbooks, read and written through
+    /// the SQL API (`governance/snowflake.rs`). The read credential is sealed in `secret`; a
+    /// write credential (`write_user`, sealed apart) is used only to write approved changesets.
+    Snowflake {
+        /// The account identifier: `orgname-account` or a locator (`xy12345.us-east-2.aws`).
+        /// The host is always `<account>.snowflakecomputing.com`.
+        account: String,
+        warehouse: String,
+        database: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        role: Option<String>,
+        /// The read user (with `key_pair` or `pat`).
+        #[serde(default)]
+        user: String,
+        /// `key_pair` (a sealed PKCS#8 private key), `pat` (a sealed programmatic access
+        /// token) or `on_behalf_of` (the person's own identity, through an External OAuth
+        /// integration that trusts this server's workload identity tokens).
+        auth: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        write_user: Option<String>,
+        /// `key_pair` (default) or `pat`, for the write credential.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        write_auth: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        write_role: Option<String>,
+    },
+    /// A BigQuery project whose tables are linked into workbooks (`governance/bigquery.rs`).
+    #[serde(rename = "bigquery")]
+    BigQuery {
+        project: String,
+        /// Where jobs run: `US`, `EU` or a region.
+        #[serde(default = "default_bq_location")]
+        location: String,
+        /// `service_account` (a sealed JSON key) or `on_behalf_of` (the person's own identity
+        /// through workload identity federation).
+        auth: String,
+        /// With `on_behalf_of`: the provider,
+        /// `//iam.googleapis.com/projects/N/locations/global/workloadIdentityPools/P/providers/Q`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workload_identity_provider: Option<String>,
+        /// With `on_behalf_of`, optional: a service account the federated identity acts as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        impersonate: Option<String>,
+    },
+    /// A Salesforce org whose objects are linked into workbooks (`governance/salesforce.rs`).
+    Salesforce {
+        /// The org's My Domain host (`acme.my.salesforce.com`); every request goes there.
+        instance: String,
+        #[serde(default = "default_sf_version")]
+        api_version: String,
+        /// `jwt_bearer` (a connected app's consumer key and private key, as `user`) or
+        /// `client_credentials` (its consumer key and secret).
+        auth: String,
+        /// Where tokens come from: `login.salesforce.com`, `test.salesforce.com` or the
+        /// instance (the default).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        login_host: Option<String>,
+        /// The read user's username (with `jwt_bearer`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        user: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        write_user: Option<String>,
+    },
+    /// One Google Sheets spreadsheet whose cell ranges are linked as tables
+    /// (`governance/sheets.rs`).
+    GoogleSheets {
+        spreadsheet_id: String,
+        /// `oauth` (a Google account, through the server's OAuth client; the refresh token is
+        /// sealed) or `service_account` (a sealed JSON key; share the spreadsheet with it).
+        auth: String,
+    },
+    /// One Excel workbook in OneDrive or SharePoint, through Microsoft Graph
+    /// (`governance/sheets.rs`).
+    ExcelOnline {
+        /// `me` (the signed-in account's OneDrive) or a drive id.
+        #[serde(default = "default_drive")]
+        drive: String,
+        item_id: String,
+        /// `oauth` (a Microsoft account through the server's app; the refresh token is sealed).
+        auth: String,
+    },
+}
+
+fn default_bq_location() -> String {
+    "US".into()
+}
+
+fn default_sf_version() -> String {
+    "62.0".into()
+}
+
+fn default_drive() -> String {
+    "me".into()
 }
 
 fn default_pg_port() -> u16 {
@@ -159,9 +261,37 @@ impl LakeConfig {
         matches!(self, LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. })
     }
 
-    /// Whether tables of this connection are linked into workbooks (read by the server).
+    /// A Postgres connection (track E's first kind).
     pub fn is_postgres(&self) -> bool {
         matches!(self, LakeConfig::Postgres { .. })
+    }
+
+    /// Whether tables of this connection are linked into workbooks (read by the server and
+    /// written back through a change target): Postgres, Snowflake, BigQuery, Salesforce,
+    /// Google Sheets, Excel online.
+    pub fn is_linked(&self) -> bool {
+        matches!(self, LakeConfig::Postgres { .. } | LakeConfig::Snowflake { .. } | LakeConfig::BigQuery { .. } | LakeConfig::Salesforce { .. } | LakeConfig::GoogleSheets { .. } | LakeConfig::ExcelOnline { .. })
+    }
+
+    /// The kind's name (`postgres`, `snowflake`, …).
+    pub fn kind(&self) -> String {
+        serde_json::to_value(self).ok().and_then(|v| v["kind"].as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    /// Whether the write credential has a user name of its own in the settings.
+    pub fn has_write_user(&self) -> bool {
+        matches!(self, LakeConfig::Postgres { .. } | LakeConfig::Snowflake { .. }) || matches!(self, LakeConfig::Salesforce { auth, .. } if auth == "jwt_bearer")
+    }
+
+    /// The same settings with another write user (for kinds that have one).
+    pub fn with_write_user(&self, user: Option<&str>) -> Result<LakeConfig> {
+        let mut c = self.clone();
+        match &mut c {
+            LakeConfig::Postgres { write_user, .. } | LakeConfig::Snowflake { write_user, .. } | LakeConfig::Salesforce { write_user, .. } => *write_user = user.map(str::to_string),
+            _ if user.is_some() => bail!(crate::auth::bad_request("this kind of connection has no write user; give only the write credential")),
+            _ => {}
+        }
+        Ok(c)
     }
 }
 
@@ -280,6 +410,10 @@ pub fn check_network(config: &LakeConfig) -> Result<()> {
         }
         check_host("host", host, *port)?;
     }
+    // Linked sources over HTTPS: hosts derived from the settings and fixed suffixes only.
+    for host in super::connectors::hosts(config) {
+        check_host("host", &host, 443)?;
+    }
     Ok(())
 }
 
@@ -394,6 +528,8 @@ impl LakeConfig {
                 }
                 Ok(())
             }
+            // Snowflake, BigQuery, Salesforce, Google Sheets, Excel online.
+            other => super::connectors::validate(other),
         }
     }
 }
@@ -434,8 +570,11 @@ pub fn create_with(store: &Store, space: &str, name: &str, config: &LakeConfig, 
     if name.is_empty() || name.chars().count() > 100 {
         bail!(crate::auth::bad_request("name the connection (1 to 100 characters)"));
     }
-    if write.is_some() && !matches!(config, LakeConfig::Postgres { write_user: Some(_), .. }) {
-        bail!(crate::auth::bad_request("a write credential needs a Postgres connection with write_user"));
+    if write.is_some() && !config.is_linked() {
+        bail!(crate::auth::bad_request("only connections whose tables are linked into workbooks take a write credential"));
+    }
+    if write.is_some() && config.has_write_user() && !matches!(config, LakeConfig::Postgres { write_user: Some(_), .. } | LakeConfig::Snowflake { write_user: Some(_), .. } | LakeConfig::Salesforce { write_user: Some(_), .. }) {
+        bail!(crate::auth::bad_request("a write credential needs write_user"));
     }
     let id = crate::auth::random_id();
     let sealed = secret.map(|s| store.seal(SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())).transpose()?;
@@ -451,18 +590,25 @@ pub fn create_with(store: &Store, space: &str, name: &str, config: &LakeConfig, 
     get(store, &id)?.ok_or_else(|| anyhow!("connection vanished"))
 }
 
-/// Set, replace (`Some`) or remove (`None`) a Postgres connection's write credential.
+/// Set, replace (`Some`) or remove (`None`) a linked connection's write credential. Kinds
+/// with a write user (Postgres, Snowflake, Salesforce with the JWT bearer flow) take the user
+/// and its secret together; the others take the secret alone (a service account key, or a
+/// refresh token from a consent).
 pub fn set_write_credential(store: &Store, id: &str, user: Option<&str>, write: Option<&LakeSecret>) -> Result<LakeConnection> {
     let conn = get(store, id)?.ok_or_else(|| crate::auth::not_found("connection not found"))?;
-    let LakeConfig::Postgres { host, port, database, user: read_user, sslmode, ca_cert, .. } = conn.config.clone() else {
-        bail!(crate::auth::bad_request("only Postgres connections have a write credential"));
-    };
-    let config = LakeConfig::Postgres { host, port, database, user: read_user, sslmode, ca_cert, write_user: user.map(str::to_string) };
+    if !conn.config.is_linked() {
+        bail!(crate::auth::bad_request("only connections whose tables are linked into workbooks have a write credential"));
+    }
+    let config = if conn.config.has_write_user() { conn.config.with_write_user(user)? } else { conn.config.with_write_user(None)? };
+    if !conn.config.has_write_user() && user.is_some() {
+        bail!(crate::auth::bad_request("this kind of connection has no write user; give only the write credential"));
+    }
     config.validate()?;
-    let sealed = match (user, write) {
-        (Some(_), Some(s)) => Some(store.seal(WRITE_SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())?),
-        (None, _) => None,
-        (Some(_), None) => bail!(crate::auth::bad_request("give the write user's password")),
+    let sealed = match (conn.config.has_write_user(), user, write) {
+        (true, Some(_), Some(s)) | (false, None, Some(s)) => Some(store.seal(WRITE_SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())?),
+        (true, None, _) | (false, None, None) => None,
+        (true, Some(_), None) => bail!(crate::auth::bad_request("give the write user's credential")),
+        (false, Some(_), _) => unreachable!("refused above"),
     };
     store.txn(|c| {
         c.execute("UPDATE lake_connections SET config = ?, write_secret = ? WHERE id = ? AND revoked_at IS NULL", params![serde_json::to_string(&config)?, sealed, id])?;
@@ -471,8 +617,22 @@ pub fn set_write_credential(store: &Store, id: &str, user: Option<&str>, write: 
     get(store, id)?.ok_or_else(|| anyhow!("connection vanished"))
 }
 
-/// The sealed write credential of a Postgres connection, opened for one write-back. Only the
-/// apply path calls this.
+/// Seal `secret` as a connection's read credential (`write` false) or write credential: what a
+/// finished OAuth consent, or a rotated refresh token, leaves.
+pub fn set_sealed(store: &Store, id: &str, write: bool, secret: &LakeSecret) -> Result<()> {
+    let (purpose, column) = if write { (WRITE_SEAL_PURPOSE, "write_secret") } else { (SEAL_PURPOSE, "secret") };
+    let sealed = store.seal(purpose, serde_json::to_string(secret)?.as_bytes())?;
+    store.txn(|c| {
+        let n = c.execute(&format!("UPDATE lake_connections SET {column} = ? WHERE id = ? AND revoked_at IS NULL"), params![sealed, id])?;
+        if n != 1 {
+            bail!(crate::auth::not_found("connection not found"));
+        }
+        Ok(())
+    })
+}
+
+/// The sealed write credential of a linked connection, opened for one write-back. Only the
+/// apply path (and its reconciler) calls this.
 pub fn write_secret(store: &Store, id: &str) -> Result<Option<LakeSecret>> {
     let sealed: Option<String> = store.txn(|c| Ok(c.query_row("SELECT write_secret FROM lake_connections WHERE id = ? AND revoked_at IS NULL", params![id], |r| r.get(0)).optional()?.flatten()))?;
     match sealed {
@@ -611,7 +771,6 @@ fn secret_sql(config: &LakeConfig, secret: Option<&LakeSecret>) -> Vec<String> {
     match config {
         LakeConfig::S3 { region, auth, endpoint, .. } => out.push(s3(region, auth, endpoint.as_ref())),
         LakeConfig::Lance { region, auth, .. } => out.push(s3(region, auth, None)),
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => {}
         LakeConfig::IcebergRest { region, auth, oauth2_server_uri, endpoint_type, .. } => {
             if auth == "credential_chain" || endpoint_type != "rest" {
                 out.push(s3(region, "credential_chain", None));
@@ -638,6 +797,7 @@ fn secret_sql(config: &LakeConfig, secret: Option<&LakeSecret>) -> Vec<String> {
                 _ => {}
             }
         }
+        _ => {}
     }
     out
 }
@@ -660,7 +820,7 @@ fn allowed_prefixes(config: &LakeConfig, out_dir: Option<&Path>) -> Vec<String> 
             v.push("s3://".into());
         }
         LakeConfig::Lance { uri, .. } => v.push(uri.clone()),
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => {}
+        _ => {}
     }
     v
 }
@@ -684,7 +844,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
         LakeConfig::IcebergRest { .. } => &["httpfs", "aws", "avro", "iceberg"],
         LakeConfig::Lance { .. } => &["httpfs", "aws", "lance"],
         LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => bail!("warehouse connections run in the warehouse, not the reader"),
-        LakeConfig::Postgres { .. } => bail!("Postgres connections are read by the server, not the reader"),
+        _ => bail!("linked connections (Postgres, Snowflake, BigQuery, Salesforce, Google Sheets, Excel online) are read by the server, not the reader"),
     };
     for ext in needs {
         conn.execute_batch(&format!("LOAD {ext};")).with_context(|| format!("the {ext} extension is not installed: run `alephgrid extensions install`"))?;
@@ -750,7 +910,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 json!(r.collect::<duckdb::Result<Vec<_>>>()?)
             }
             LakeConfig::Lance { uri, .. } => json!([uri]),
-            LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => unreachable!("refused above"),
+            _ => unreachable!("refused above"),
         };
         reply.listing = Some(listing);
         return Ok(reply);
@@ -809,7 +969,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 None => format!("SELECT * FROM lance_scan({})", sql_lit(uri)),
             }
         }
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => unreachable!("refused above"),
+        _ => unreachable!("refused above"),
     };
     conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
     if job.action == "pin" {
@@ -852,6 +1012,15 @@ pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
         }
         let client = super::postgres::connect_read(&job.config, job.secret.as_ref()).await.map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
         let tables = super::postgres::list_tables(&client).await.map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+        return Ok(ReaderReply { ok: true, error: None, snapshot: None, files: None, rows: 0, columns: vec![], listing: Some(json!(tables)) });
+    }
+    if job.config.is_linked() {
+        // Snowflake, BigQuery, Salesforce, Google Sheets, Excel online: listed by the server
+        // with the read credential; read only through linked tables.
+        if job.action != "list" {
+            bail!(crate::auth::bad_request("this source is read through linked tables: a person links a table into a workbook, then it is read like any table"));
+        }
+        let tables = super::connectors::list_with(&job.config, job.secret.as_ref()).await.map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
         return Ok(ReaderReply { ok: true, error: None, snapshot: None, files: None, rows: 0, columns: vec![], listing: Some(json!(tables)) });
     }
     if job.config.is_warehouse() {
@@ -921,9 +1090,9 @@ pub struct Handle {
 
 /// Read a lake source pinned to its current (or a given) version into a new handle.
 pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>) -> Result<(Handle, Vec<Value>)> {
-    if conn.config.is_postgres() {
+    if conn.config.is_linked() {
         bail!(crate::auth::bad_request(
-            "a Postgres source is read through linked tables: a person links the table into a workbook, then it is read like any table"
+            "this source is read through linked tables: a person links the table into a workbook, then it is read like any table"
         ));
     }
     if let Some(q) = &sql {
@@ -1110,11 +1279,16 @@ pub mod routes {
         user: Option<String>,
         #[serde(default)]
         password: Option<String>,
+        /// The write credential of other kinds: a private key (`secret`), a programmatic access
+        /// token (`token`), a service account key (`secret`), a consumer key (`client_id`).
+        #[serde(default)]
+        secret: Option<super::LakeSecret>,
     }
 
-    /// `PUT /api/spaces/{id}/lake/{conn}/write-credential {user, password}`: set, replace or
-    /// (with no user) remove a Postgres connection's write credential (owners, people only,
-    /// recent sign-in; audited). It is sealed and never shown again.
+    /// `PUT /api/spaces/{id}/lake/{conn}/write-credential {user?, password? | secret?}`: set,
+    /// replace or (with neither) remove a linked connection's write credential (owners, people
+    /// only, recent sign-in; audited). It is sealed and never shown again. Google and Microsoft
+    /// accounts give theirs through a consent instead (`…/oauth/start` with `purpose: write`).
     pub async fn set_write_credential(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, conn)): Path<(String, String)>, Json(b): Json<WriteCredentialBody>) -> ApiResult<Json<Value>> {
         Ok(Json(
             blocking(move || {
@@ -1125,7 +1299,7 @@ pub mod routes {
                 state.auth.require_recent_auth(&p, "change a connection's write credential")?;
                 super::get(&state.auth.store, &conn)?.filter(|c| c.space_id == id).ok_or_else(|| crate::auth::not_found("connection not found"))?;
                 let user = b.user.as_deref().map(str::trim).filter(|u| !u.is_empty());
-                let secret = b.password.map(|pw| super::LakeSecret { secret: Some(pw), ..Default::default() });
+                let secret = b.secret.or(b.password.map(|pw| super::LakeSecret { secret: Some(pw), ..Default::default() }));
                 let c = super::set_write_credential(&state.auth.store, &conn, user, secret.as_ref())?;
                 state.auth.audit(&p, "lake_write_credential_changed", Some(&space.org_id), Some(&id), None, json!({ "connection": conn, "write_credential": c.has_write_credential }));
                 Ok(json!(c))
@@ -1157,6 +1331,12 @@ pub mod routes {
             Ok((c, secret))
         })
         .await?;
+        if c.config.is_linked() && !c.config.is_postgres() {
+            // Snowflake, BigQuery, Salesforce, Google Sheets, Excel online: listed with the
+            // read credential (or the owner's own identity), the write credential signs in.
+            let subject = crate::governance::broker::subject_of(&p, None);
+            return Ok(Json(crate::governance::connectors::test(&state, &c, subject.as_deref()).await?));
+        }
         let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
         let r = super::run_job(&job).await?;
         let mut v = json!({ "ok": true, "listing": r.listing });

@@ -177,7 +177,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         // change would write to the source, so the source's rules refuse it here, not later.
         let writeback = super::sources::writeback_for(&st, &wb_id, wb, &op)?;
         if let Some(w) = &writeback {
-            wb.set_writeback_capture(Some(w.link.writeback_spec(super::sources::WRITEBACK_MAX_ROWS)));
+            wb.set_writeback_capture(Some(w.link.writeback_spec(w.max_rows())));
         }
         let previewed = wb.preview_change_measured(&who, &op, SAMPLE, &valuations);
         // The digest of exactly the rows it would write there (targets.rs): the apply writes
