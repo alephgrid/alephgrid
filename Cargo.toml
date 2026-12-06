@@ -25,6 +25,13 @@ strip = true
 opt-level = 1
 debug = false
 
+# SLH-DSA makes millions of SHA-256 calls per signature; keep it quick in debug builds and tests.
+[profile.dev.package.slh-dsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 # Temporary, reviewable compatibility fixes; see vendor/ironcalc_base/ALEPHGRID_PATCHES.md.
 [patch.crates-io]
 ironcalc_base = { path = "vendor/ironcalc_base" }
