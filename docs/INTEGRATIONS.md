@@ -207,3 +207,37 @@ The answer is `{"decision": "allow"}`, `{"decision": "deny", "message": "…"}`,
 
 Gateways that can only allow or deny (no callout with a message) can still send agents here:
 deny direct writes in the gateway's policy, and give agents Alephgrid's MCP server for changes.
+
+## OpenTelemetry: traces that link to receipts
+
+The server can send a span for each thing agents do here, so a trace store shows, under the
+agent's own step, what the change was and the receipt that proves it. It is off by default.
+The operator turns it on:
+
+```sh
+alephgrid serve … --otlp-endpoint https://otel-collector.example.com:4318 \
+  --otlp-header "Authorization=Bearer …" --otlp-service-name alephgrid
+```
+
+- `--otlp-endpoint` is a collector's OTLP/HTTP address; spans go to `<endpoint>/v1/traces` as
+  OTLP JSON. https, or plain http on this machine (or with
+  `--allow-private-integration-endpoints`).
+- `--otlp-header NAME=VALUE` (repeatable; `ALEPHGRID_OTLP_HEADERS` takes a comma-separated
+  list) adds headers such as an API key.
+- Spans are batched every two seconds. If the collector is down they are dropped, and a
+  warning is logged once; no agent or person ever waits for them.
+
+What is sent:
+
+| Span | When | Attributes |
+| --- | --- | --- |
+| `tools/call <tool>` (SERVER) | every MCP tool call | `mcp.method.name`, `gen_ai.operation.name` = `execute_tool`, `gen_ai.tool.name`, `gen_ai.tool.call.id`, `gen_ai.agent.id` (the connection), `gen_ai.agent.name`, `alephgrid.workbook.id`; for a read `alephgrid.result.handle`, `alephgrid.result.sha256`, `alephgrid.result.rows`, `alephgrid.receipt.seq`, `alephgrid.receipt.hash`; for a proposal `alephgrid.changeset.id`, `alephgrid.changeset.state`, `alephgrid.effect.digest` |
+| `hook <tool>` (SERVER) | every gateway hook call | the same `gen_ai.*` names, `alephgrid.hook.id`, `alephgrid.hook.decision`, and the changeset's attributes when it became one |
+| `alephgrid.changeset.apply`, `alephgrid.changeset.<state>` (INTERNAL) | every receipt of an applied change or a decision | `alephgrid.receipt.seq`, `alephgrid.receipt.hash`, `alephgrid.receipt.kid`, `alephgrid.changeset.id`, `alephgrid.changeset.state`, `alephgrid.effect.digest`, `alephgrid.actor` |
+
+A call that carries a W3C `traceparent` header continues the caller's trace. The decision on a
+changeset, made later by a person, is a span in the trace that proposed it while the server
+remembers the link (in memory, the latest 10,000 changesets); after a restart it starts its own
+trace and still carries `alephgrid.changeset.id`, so a trace store can join them. Names follow
+the OpenTelemetry semantic conventions for MCP and generative AI, which are still marked
+"development". No rows, values, SQL text or arguments are put on spans.

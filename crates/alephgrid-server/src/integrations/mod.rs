@@ -8,6 +8,7 @@
 pub mod adapters;
 pub mod hooks;
 pub mod net;
+pub mod otel;
 
 use std::sync::OnceLock;
 
@@ -27,6 +28,8 @@ pub struct Settings {
     /// The header a TLS-terminating proxy puts a verified client certificate in (RFC 9440
     /// `Client-Cert`), for hooks that authenticate with mutual TLS (`--hook-client-cert-header`).
     pub client_cert_header: Option<String>,
+    /// Where spans go (`--otlp-endpoint`); none: no spans.
+    pub otlp: Option<otel::OtlpConfig>,
 }
 
 /// The settings of the server this process runs (set once at start; tests may leave it unset).
@@ -43,7 +46,20 @@ pub fn settings() -> Settings {
 }
 
 /// Called after every receipt is appended to the ledger. Cheap: never blocks on the network.
-pub fn receipt_appended(_r: &crate::governance::ledger::Receipt) {}
+pub fn receipt_appended(r: &crate::governance::ledger::Receipt) {
+    otel::receipt_span(r);
+}
+
+/// Start what runs in the background for integrations (call once, inside the runtime).
+pub fn start(_state: &crate::state::Shared) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    if let Some(cfg) = settings().otlp {
+        if let Some(t) = otel::start(cfg) {
+            tasks.push(t);
+        }
+    }
+    tasks
+}
 
 /// HMAC-SHA256 of `data` under `key`, hex.
 pub fn hmac_hex(key: &[u8], data: &[u8]) -> String {

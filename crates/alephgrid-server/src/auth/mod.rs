@@ -1007,7 +1007,11 @@ impl Auth {
     pub fn receipt(&self, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, body: serde_json::Value) -> Option<crate::governance::ledger::Receipt> {
         let ledger = self.ledger.as_ref()?;
         match ledger.append(&self.store, kind, space, workbook, actor, &body) {
-            Ok(r) => Some(r),
+            Ok(r) => {
+                // Spans and receipt feeds learn of it (never blocks).
+                crate::integrations::receipt_appended(&r);
+                Some(r)
+            }
             Err(e) => {
                 tracing::error!("writing a {kind} receipt: {e:#}");
                 None

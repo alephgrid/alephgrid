@@ -228,6 +228,10 @@ providers, observability and recovery tools. What holds:
   through approved changesets (write-back).
 * **What a hook tells the gateway**: the decision, the changeset id, its review link and
   state, and the change as authorization details; never rows or values.
+* **Spans carry ids and digests only.** OpenTelemetry export is off unless the operator sets
+  `--otlp-endpoint`. Spans name tools, connections, workbooks, changesets, digests and receipt
+  hashes, never rows, values, SQL text or tool arguments. Export never blocks work: a full queue
+  or a collector that is down drops spans.
 
 ## Evidence packs
 

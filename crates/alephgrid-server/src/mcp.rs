@@ -723,13 +723,16 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
     );
     // The durable record (E3.9): kept after the result bytes expire.
     let space = state.workbook_space(req.workbook()).ok();
-    state.auth.receipt(
+    if let Some(r) = state.auth.receipt(
         "read",
         space.as_deref(),
         Some(req.workbook()),
         &format!("agent:{}", agent.conn.id),
         json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": crate::governance::runs::touch(&agent.conn.id, None), "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources, "replay": "recomputable while the revision is current; proof of what was returned afterwards" }),
-    );
+    ) {
+        // The tool call's span names the receipt (OpenTelemetry, when export is on).
+        crate::integrations::otel::note_read_receipt(&handle, r.seq, &r.hash);
+    }
     Ok((receipt, c))
 }
 
@@ -1720,7 +1723,12 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
             } else if !tools().iter().any(|t| t["name"] == name.as_str()) {
                 rpc_error(&id, -32602, format!("unknown tool {name:?}"))
             } else {
+                // An OpenTelemetry span of the call (when export is on), in the caller's trace.
+                let span = crate::integrations::otel::tool_span(&headers, &name, &id, &agent.conn.id, &agent.conn.name);
                 let out = call(&state, &agent, &name, &args).await;
+                if let Some(sp) = span {
+                    crate::integrations::otel::finish_tool_span(sp, args.get("workbook").and_then(Value::as_str), out.as_ref().map_err(|e| e.message.as_str()));
+                }
                 state.metrics.inc("alephgrid_mcp_tool_calls_total", &[("tool", crate::metrics::tool_label(&name)), ("outcome", if out.is_ok() { "ok" } else { "refused" })]);
                 if let Some(w) = args.get("workbook").and_then(Value::as_str) {
                     if let Ok(h) = state.get(w) {

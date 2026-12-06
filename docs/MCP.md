@@ -290,6 +290,10 @@ the space's rules map to a workbook becomes a changeset. The agent reads `Pendin
 Each hook has its own agent connection, so everything above applies to it: scopes, labels,
 budgets, checks, approval rules, receipts. Setup per gateway: [INTEGRATIONS.md](INTEGRATIONS.md).
 
+With `--otlp-endpoint`, every tool call is also an OpenTelemetry span (`tools/call <tool>`) with
+the changeset id and receipt hash of what it did; send a W3C `traceparent` header to make it
+part of the agent's trace ([INTEGRATIONS.md](INTEGRATIONS.md#opentelemetry-traces-that-link-to-receipts)).
+
 ## Lake data
 
 `list_lake_connections`, `browse_lake` and `query_lake` read Iceberg catalogs, S3 Parquet and

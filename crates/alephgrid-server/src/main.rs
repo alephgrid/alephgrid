@@ -286,6 +286,19 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_HOOK_CLIENT_CERT_HEADER", value_name = "NAME")]
     hook_client_cert_header: Option<String>,
 
+    /// Send OpenTelemetry spans of agent reads, proposals and decisions to this OTLP/HTTP
+    /// collector (https://collector:4318; spans go to <URL>/v1/traces as JSON). Off by default.
+    #[arg(long, env = "ALEPHGRID_OTLP_ENDPOINT", value_name = "URL")]
+    otlp_endpoint: Option<String>,
+
+    /// A header for the collector, NAME=VALUE (repeatable), such as an API key.
+    #[arg(long = "otlp-header", env = "ALEPHGRID_OTLP_HEADERS", value_name = "NAME=VALUE", value_delimiter = ',', hide_env_values = true)]
+    otlp_headers: Vec<String>,
+
+    /// The service.name of the spans.
+    #[arg(long, env = "ALEPHGRID_OTLP_SERVICE_NAME", default_value = "alephgrid")]
+    otlp_service_name: String,
+
     /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
     /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
     /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
@@ -408,7 +421,20 @@ fn integration_settings(cli: &Cli) -> Result<alephgrid_server::integrations::Set
         Some(h) => Some(h.to_ascii_lowercase()),
         None => None,
     };
-    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header })
+    alephgrid_server::integrations::net::ALLOW_PRIVATE.store(cli.allow_private_integration_endpoints, std::sync::atomic::Ordering::Relaxed);
+    let otlp = match &cli.otlp_endpoint {
+        Some(e) => {
+            alephgrid_server::integrations::net::check_operator_url("--otlp-endpoint", e)?;
+            let mut headers = Vec::new();
+            for h in &cli.otlp_headers {
+                let (k, v) = h.split_once('=').ok_or_else(|| anyhow::anyhow!("--otlp-header takes NAME=VALUE"))?;
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            Some(alephgrid_server::integrations::otel::OtlpConfig { endpoint: alephgrid_server::integrations::otel::OtlpConfig::traces_url(e), headers, service: cli.otlp_service_name.clone() })
+        }
+        None => None,
+    };
+    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header, otlp })
 }
 
 /// `alephgrid diagnose [server flags] [--out FILE]`.
@@ -524,6 +550,7 @@ async fn main() -> Result<()> {
     let janitor = alephgrid_server::state::start_janitor(&state);
     let _cluster = alephgrid_server::cluster::start(&state)?;
     let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
+    let _integrations = alephgrid_server::integrations::start(&state);
     let backups = alephgrid_server::backup::start_schedule(&state);
     // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
     let _sources = alephgrid_server::governance::sources::start_schedule(&state);

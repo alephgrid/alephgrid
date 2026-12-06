@@ -824,7 +824,33 @@ async fn handle(state: Shared, id: String, phase: Option<String>, query: Option<
         Err(why) => return adapters::answer(&hook.adapter, &parsed, None, &Decision::Deny(why)),
     };
     let started = std::time::Instant::now();
+    // An OpenTelemetry span of the decision (when export is on), in the gateway's trace.
+    let span = super::otel::enabled().then(|| {
+        let parent = headers.get("traceparent").and_then(|v| v.to_str().ok()).or(call.trace.as_deref()).and_then(super::otel::parse_traceparent);
+        let mut s = super::otel::Span::start(format!("hook {}", call.tool), super::otel::Kind::Server, parent);
+        s.str("gen_ai.operation.name", "execute_tool").str("gen_ai.tool.name", call.tool.clone()).str("gen_ai.agent.id", conn.id.clone()).str("gen_ai.agent.name", conn.name.clone()).str("alephgrid.hook.id", hook.id.clone()).str("alephgrid.hook.adapter", hook.adapter.clone());
+        if let Some(c) = &call.call_id {
+            s.str("gen_ai.tool.call.id", c.clone());
+        }
+        s
+    });
     let decision = decide(&state, &hook, &conn, &call).await;
+    if let Some(mut s) = span {
+        s.str("alephgrid.hook.decision", decision.kind());
+        match &decision {
+            Decision::Pending { view, .. } => {
+                super::otel::annotate(&mut s, view);
+                if let Some(cs) = view["changeset"].as_str() {
+                    super::otel::remember(&format!("changeset:{cs}"), s.ctx);
+                }
+            }
+            Decision::Deny(r) => {
+                s.fail(super::one_line(r, 300));
+            }
+            Decision::Allow => {}
+        }
+        s.end();
+    }
     state.metrics.inc("alephgrid_hook_decisions_total", &[("decision", decision.kind())]);
     // The connection's activity and the audit log: what the gateway asked and the answer.
     {
