@@ -8,7 +8,7 @@ import { api, HttpError, type InviteInfo, type Me, type SpaceListing } from "./a
 import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, SpaceRole, Token } from "./types";
 import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, toastError } from "./ui";
 import { brandMark } from "./icons";
-import { bytes } from "./format";
+import { bytes, shortDay, shortStamp } from "./format";
 import { readOnly } from "./roles";
 
 type Navigate = (path: string) => void;
@@ -196,8 +196,8 @@ function devicesDialog(): void {
     const sessions = await api.mySessions();
     const rows = sessions.map((s) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, s.ua_label ?? "Browser", s.current ? el("span", { class: "badge" }, "this device") : null),
-      el("span", { role: "cell", class: "muted" }, `signed in ${new Date(s.auth_time).toLocaleString()} (${s.amr})`),
-      el("span", { role: "cell", class: "muted" }, `last used ${new Date(s.last_seen).toLocaleString()}`),
+      el("span", { role: "cell", class: "muted" }, `signed in ${shortStamp(s.auth_time)} (${s.amr})`),
+      el("span", { role: "cell", class: "muted" }, `last used ${shortStamp(s.last_seen)}`),
       el("span", { role: "cell" }, s.current ? null : el("button", { class: "btn small", onclick: async () => {
         try { await api.endSession(s.id); await render(body); } catch (e) { toastError(e, body); }
       } }, "Sign out"))));
@@ -308,7 +308,7 @@ export function tokensDialog(space: SpaceListing): void {
     const rows = tokens.map((t) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, t.name),
       el("span", { role: "cell" }, ROLE_LABEL[t.role]),
-      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : `expires ${new Date(t.expires_at).toLocaleDateString()}`),
+      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : `expires ${shortDay(t.expires_at)}`),
       el("span", { role: "cell" }, t.revoked_at ? null : el("button", { class: "btn small", onclick: async () => {
         if (!(await confirmDialog(`Revoke “${t.name}”?`, "Anything using it stops working at once.", "Revoke", () => api.revokeToken(space.id, t.id)))) return;
         await render(body);
@@ -364,7 +364,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
       el("h3", {}, "Invite someone"), form, error,
       open.length ? el("h3", {}, "Open invitations") : null,
       ...open.map((i) => el("div", { class: "member-row", role: "row" },
-        el("span", { role: "cell" }, i.email), el("span", { role: "cell", class: "muted" }, `expires ${new Date(i.expires_at).toLocaleDateString()}`),
+        el("span", { role: "cell" }, i.email), el("span", { role: "cell", class: "muted" }, `expires ${shortDay(i.expires_at)}`),
         el("span", { role: "cell" }, el("button", { class: "btn small", onclick: () => act(() => api.revokeInvite(org, i.id)) }, "Revoke")))));
   });
 }
@@ -381,7 +381,7 @@ function auditDialog(org: string): void {
     const events = await api.audit(org);
     body.replaceChildren(events.length
       ? el("div", { class: "member-table", role: "table", "aria-label": "Activity" }, ...events.map((e) => el("div", { class: "member-row", role: "row" },
-        el("span", { role: "cell", class: "muted" }, new Date(e.at).toLocaleString()),
+        el("span", { role: "cell", class: "muted" }, shortStamp(e.at)),
         el("span", { role: "cell" }, e.actor),
         el("span", { role: "cell" }, describeEvent(e), e.outcome === "denied" ? el("span", { class: "badge" }, "denied") : null))))
       : el("p", {}, "Nothing recorded yet."));

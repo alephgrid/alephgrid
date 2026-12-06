@@ -10,7 +10,7 @@ import { api } from "./api";
 import { readOnly } from "./roles";
 import { changesetApi, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
-import { shortStamp as stamp } from "./format";
+import { shortDay, shortStamp as stamp } from "./format";
 import { icon } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -56,7 +56,7 @@ function ago(ms: number): string {
   if (s < 60) return "just now";
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return new Date(ms).toLocaleDateString();
+  return shortDay(ms);
 }
 
 /** The redline of one table: every sampled row, marked by what happens to it. */

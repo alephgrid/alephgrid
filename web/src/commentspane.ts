@@ -4,7 +4,7 @@
 import type { Rpc } from "./api";
 import { clearError, el, toastError } from "./ui";
 import { icon } from "./icons";
-import { columnLetter } from "./format";
+import { columnLetter, shortStamp } from "./format";
 import type { CellComment } from "./protocol";
 
 export interface CommentsHost {
@@ -14,7 +14,7 @@ export interface CommentsHost {
   changed(list: CellComment[]): void;
 }
 
-const when = (ms: number) => new Date(ms).toLocaleString();
+const when = (ms: number) => shortStamp(ms);
 
 export class CommentsPane {
   private list = el("div", { class: "comments-list" });

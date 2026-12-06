@@ -5,7 +5,7 @@ import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
 import { api, isRuntimeFailure, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
 import { importFile } from "./importer";
-import { bytes, formatCompact, formatCount } from "./format";
+import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
 import type { WorkbookListing } from "./types";
 import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
 import { WorkbookScreen } from "./workbook";
@@ -171,7 +171,7 @@ function relativeTime(secs?: number): string {
   if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
   if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} d ago`;
-  return new Date(secs * 1000).toLocaleDateString();
+  return shortDay(secs * 1000);
 }
 
 const COMPUTE_LABEL: Record<string, string> = {
@@ -417,7 +417,7 @@ function renderHome(): void {
             readOnly(w.role) ? el("span", { class: "badge" }, "view only") : null),
           el("span", { role: "cell", class: "muted hide-sm" }, describeContents(w)),
           el("span", { role: "cell", class: "muted hide-sm num" }, bytes(w.size_bytes)),
-          el("span", { role: "cell", class: "muted hide-xs", title: w.opened_at ? new Date(w.opened_at * 1000).toLocaleString() : "" }, relativeTime(w.opened_at)),
+          el("span", { role: "cell", class: "muted hide-xs", title: w.opened_at ? shortStamp(w.opened_at * 1000) : "" }, relativeTime(w.opened_at)),
           computeCell(w),
           el("span", { role: "cell", class: "cell-center" },
             el("button", { class: "icon-btn", title: "More", "aria-label": `${w.name} options`,

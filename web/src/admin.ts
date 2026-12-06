@@ -3,7 +3,7 @@
 // space, and the audit log. Standalone use stays simple: one dialog, opened from the hub.
 
 import { downloadFile, http } from "./api";
-import { bytes } from "./format";
+import { bytes, shortDay, shortStamp } from "./format";
 import type { AuditEvent, BackupListing, BackupStatus, ControlsReport, ResourceUsage, SpaceUsage, Verified } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -22,7 +22,7 @@ const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Us
 
 /** A time for people, or a dash. */
 function when(ms: number | null | undefined): string {
-  return ms ? new Date(ms).toLocaleString() : "—";
+  return ms ? shortStamp(ms) : "—";
 }
 
 /** A duration in words: "6 h", "30 min", "1 d". */
@@ -228,7 +228,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
             () => http("DELETE", `/api/admin/backups/${encodeURIComponent(b.name)}`)))) return;
           await render(section, body);
         });
-        return [new Date(b.created_at_ms).toLocaleString(), String(b.workbooks), bytes(b.bytes), state, el("span", { class: "admin-row-actions" }, check, del)];
+        return [shortStamp(b.created_at_ms), String(b.workbooks), bytes(b.bytes), state, el("span", { class: "admin-row-actions" }, check, del)];
       });
       body.replaceChildren(
         el("p", { class: "dialog-lede" }, "Backups are consistent copies of every workbook and the server's settings (the newest few are kept). Restore with alephgrid --restore-from while the server is stopped; check one with alephgrid backup verify; copy them to another machine for safety."),
@@ -247,14 +247,14 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
         el("dt", {}, "People with a role"), el("dd", {}, String(people)),
         el("dt", {}, "Agent connections"), el("dd", {}, `${r.agent_connections.filter((a) => active(a.status)).length} active of ${r.agent_connections.length}`),
         el("dt", {}, "Service tokens"), el("dd", {}, `${r.service_tokens.filter((t) => active(t.status)).length} active of ${r.service_tokens.length}`),
-        el("dt", {}, "Configuration changes"), el("dd", {}, `${r.configuration_changes.length} since ${new Date(r.from_ms).toLocaleDateString()}`),
+        el("dt", {}, "Configuration changes"), el("dd", {}, `${r.configuration_changes.length} since ${shortDay(r.from_ms)}`),
         el("dt", {}, "Backups on disk"), el("dd", {}, String(r.backups.on_disk.length)));
       const downloads = el("div", { class: "dialog-actions admin-actions controls-downloads" },
         controlsDownload("Whole report (JSON)", "format=json"),
         ...["members", "agents", "tokens", "changes", "backups", "spaces"].map((s) => controlsDownload(`${s[0].toUpperCase()}${s.slice(1)} (CSV)`, `format=csv&section=${s}`)));
       const credential = (status: string) => el("span", { class: `state-chip ${active(status) ? "state-applied" : status === "revoked" ? "state-rejected" : "state-stale"}` }, status);
       body.replaceChildren(
-        el("p", { class: "eyebrow" }, `Controls report · ${new Date(r.generated_at_ms).toLocaleString()}`),
+        el("p", { class: "eyebrow" }, `Controls report · ${shortStamp(r.generated_at_ms)}`),
         el("p", { class: "dialog-lede" }, "Members and roles per space, agent connections and service tokens with their last use, configuration changes from the audit log and backup history. Reading it is recorded in the audit log."),
         summary, downloads,
         el("h3", { class: "controls-h" }, "Spaces"),
@@ -288,7 +288,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
     }
     case "Audit log": {
       const events = await http<AuditEvent[]>("GET", "/api/admin/audit?limit=200");
-      body.replaceChildren(table("Audit log", ["When", "Who", "What", "Where"], events.map((e) => [new Date(e.at).toLocaleString(), e.actor, e.action, e.workbook ?? e.space_id ?? ""])));
+      body.replaceChildren(table("Audit log", ["When", "Who", "What", "Where"], events.map((e) => [shortStamp(e.at), e.actor, e.action, e.workbook ?? e.space_id ?? ""])));
       break;
     }
   }

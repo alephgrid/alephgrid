@@ -129,7 +129,7 @@ function activityDialog(c: AgentConnection): void {
       const what = (d.sql ?? d.table ?? d.sheet ?? d.query ?? d.analysis ?? d.handle ?? "") as string;
       const outcome = a.ok ? [d.rows_in_result !== undefined ? `${d.rows_in_result} rows` : "", d.truncated ? "truncated" : "", d.revision !== undefined ? `revision ${d.revision}` : ""].filter(Boolean).join(" · ") : String(d.error ?? "failed");
       return el("tr", {},
-        el("td", {}, new Date(a.at_ms).toLocaleString()),
+        el("td", {}, shortStamp(a.at_ms)),
         el("td", {}, a.tool),
         el("td", { class: "mono agent-what" }, what),
         el("td", { class: a.ok ? "" : "agent-failed" }, outcome));
@@ -162,7 +162,7 @@ function proposalsDialog(c: AgentConnection, workbooks: { id: string; name: stri
       };
       return el("section", { class: "proposal", "aria-label": `Proposal ${p.name}` },
         el("div", { class: "proposal-head" }, el("strong", {}, p.name),
-          el("span", { class: "muted" }, ` · ${workbooks.find((w) => w.id === p.workbook)?.name ?? p.workbook} · ${new Date(p.created_at).toLocaleString()} · ${p.status}`)),
+          el("span", { class: "muted" }, ` · ${workbooks.find((w) => w.id === p.workbook)?.name ?? p.workbook} · ${shortStamp(p.created_at)} · ${p.status}`)),
         el("pre", { class: "mono proposal-sql" }, payload.sql ?? ""),
         p.status === "pending" ? el("div", { class: "dialog-actions share-actions" },
           el("button", { class: "btn btn-primary btn-small", type: "button", "aria-label": `Approve ${p.name}`, onclick: decide(true) }, "Approve and save"),

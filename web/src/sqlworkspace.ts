@@ -8,7 +8,7 @@
 
 import { api, Rpc, RpcError, type CallOptions } from "./api";
 import type { DockHandle } from "./dock";
-import { formatCount, formatValue, isNumericKind } from "./format";
+import { formatCount, formatValue, isNumericKind, shortStamp } from "./format";
 import type {
   ParamType, QueryKind, QueryParam, QueryResult, SavedQuery, SheetCopy, TableSchema, ViewSpec,
 } from "./protocol";
@@ -1118,7 +1118,7 @@ export class SqlWorkspace {
     const rows = [...versions].reverse().map((v) =>
       el("tr", {},
         el("th", { scope: "row" }, `v${v.version}`),
-        el("td", {}, new Date(v.created_at).toLocaleString()),
+        el("td", {}, shortStamp(v.created_at)),
         el("td", { class: "muted" }, `revision ${v.revision}`),
         el("td", { class: "mono sql-version-sql", title: v.sql }, v.sql.length > 80 ? `${v.sql.slice(0, 80)}…` : v.sql),
         el("td", {}, el("button", { class: "btn", "aria-label": `Open version ${v.version}`, onclick: () => {

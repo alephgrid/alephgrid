@@ -1,3 +1,4 @@
+import { shortStamp } from "./format";
 import type { Rpc } from "./api";
 import type { HistoryEntry } from "./protocol";
 import { el, panelDialog, toast, toastError } from "./ui";
@@ -42,7 +43,7 @@ export function historyDialog(rpc: Rpc, onUndone: () => void): void {
         }, "Undo"));
       return el("div", { class: "member-row", role: "row" },
         el("span", { role: "cell", class: "muted" }, `#${h.revision}`),
-        el("span", { role: "cell", class: "muted" }, new Date(h.at_ms).toLocaleString()),
+        el("span", { role: "cell", class: "muted" }, shortStamp(h.at_ms)),
         el("span", { role: "cell" }, h.actor ?? ""),
         el("span", { role: "cell" }, describe(h)),
         action);
