@@ -1411,7 +1411,12 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             crate::integrations::authz::check_before(details.as_deref(), &wb, &op).map_err(|e| tool_err(e, "ask for a token whose authorization_details cover this change"))?;
             // Limits on tables or rows of a SQL change are checked on a preview first (rolled
             // back), so nothing past them is recorded or applied by an automatic rule.
+            let written_sql = matches!(op, alephgrid_core::ChangeOp::SqlChange { .. } | alephgrid_core::ChangeOp::CreateTableFromQuery { .. });
             if let Some(d) = details.as_deref().filter(|d| crate::integrations::authz::needs_preview(d, &op)) {
+                // The preview runs the agent's SQL: not while --disable-sql is on (SEC.10).
+                if written_sql && !state.config.allow_sql {
+                    return Err(tool_err("SQL is disabled on this server", "propose rows with propose_append_rows instead"));
+                }
                 let (o, who) = (op.clone(), format!("agent:{}", a.conn.id));
                 let effect = crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Bulk, move |book| book.preview_change(&who, &o, 1))
                     .await

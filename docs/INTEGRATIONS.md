@@ -71,6 +71,9 @@ beginning. A tool no rule names is refused, unless `allow_unmatched` is true.
 | `update` | The rows matching the key object (at `key_arg`) get the values object (at `values_arg`). The change is an `UPDATE` with every value passed as a parameter. |
 | `delete` | The rows matching the key object are removed. |
 
+On a server started with `--disable-sql`, `sql`, `update` and `delete` rules refuse every write
+(each becomes a SQL change); `append` still works.
+
 Argument paths are dotted (`params.sql`, `rows.0`). The workbook's tables must have the names
 the tool uses: link the source tables into the workbook under those names. SQL is previewed in
 the workbook's engine, so a statement that uses features the engine lacks is refused with the
