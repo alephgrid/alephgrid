@@ -32,6 +32,10 @@ const sqlResult = () => $(".sql-results .result-table") ?? $(".sql-results .sql-
 const agentsButton = () => $('[data-tour="agents"]');
 const agentsDialog = () => $(".agents-dialog");
 const signOff = () => $(".dialog.signoff");
+/** A sampled check that still keeps Approve off (a space's rule asks for one, docs/GOVERNED_SCALE_PLAN.md G1). */
+const sampling = () => !!$(".rv .sample") && !!$(".rv-bar-actions .btn-primary[disabled]");
+/** The sign-off asks the approver to confirm they checked every row. */
+const attest = () => $(".dialog.signoff input[type=checkbox]");
 const state = (s: string) => !!$(`.rv-head .state-chip.state-${s}`);
 
 const workbookLoading = () => {
@@ -223,8 +227,8 @@ export const TOUR_STEPS: TourStep[] = [
     waiting: () => (atChange() && !$(".rv .rv-bar") ? "Loading the change…" : null),
     target: () => $(".rv-bar-actions .btn-primary"),
     also: () => [$(".rv-diff"), $(".rv-rationale")],
-    text: () => "This is the redline: each changed cell shows the new value, with the old one struck through above it. The agent's reason is beside it, and nothing has been written yet.",
-    ask: () => "When you have read it, click Approve.",
+    text: () => `This is the redline: each changed cell shows the new value, with the old one struck through above it. The agent's reason is beside it, and nothing has been written yet.${sampling() ? " A rule of this space asks for a sampled check first: below the redline, mark each sampled row correct or wrong." : ""}`,
+    ask: () => (sampling() ? "Mark each sampled row, then click Approve." : "When you have read it, click Approve."),
     done: () => atChange() && (!!signOff() || state("applied") || state("reverted")),
   },
   {
@@ -239,7 +243,7 @@ export const TOUR_STEPS: TourStep[] = [
     text: () => (signOff()
       ? `The sign-off says in one sentence what will be applied. Your decision goes into the receipt ledger with your name.${tour.note("self") ? " You may approve it because the sample is in a space of your own." : ""}`
       : "The sign-off is closed."),
-    ask: () => (signOff() ? `Click Sign and apply.${tour.note("self") ? " If you are asked to confirm it is you, do so." : ""}` : "Click Approve to open it again."),
+    ask: () => (signOff() ? `${attest() ? "Confirm that you checked every row, then click" : "Click"} Sign and apply.${tour.note("self") ? " If you are asked to confirm it is you, do so." : ""}` : "Click Approve to open it again."),
     done: () => atChange() && (state("applied") || state("reverted")),
   },
   {
