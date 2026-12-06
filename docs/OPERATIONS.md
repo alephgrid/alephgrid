@@ -12,7 +12,7 @@ and roles in [TEAMS.md](TEAMS.md).
 | `<workbook id>/` | One workbook: `workbook.json` and its `data.duckdb` |
 | `.trash/` | Workbooks moved to the trash |
 | `.control/control.duckdb` | Users, organizations, spaces, roles, sessions, service tokens, agent connections, audit log |
-| `.backups/` | Online backups made from Administration or `POST /api/admin/backups` |
+| `.backups/` | Online backups (scheduled or made from Administration), unless `--backup-dir` puts them elsewhere |
 | `.uploads/`, `.exports/` | Staged uploads and finished exports (temporary) |
 | `.python/` | Scratch space of Python functions (when a Python runtime is configured) |
 | `.agent-results/` | Pinned agent results and their receipts (expire after 24 h) |
@@ -38,6 +38,9 @@ Both need no sign-in and say only which check failed (no paths, sizes or error t
 - `disk_reserve`: `held`, `off` (`--disk-reserve 0`) or `released`. Released means the disk
   filled up (or had no room for the reserve at start). The answer is then `degraded` but still
   `200`, so administrators can reach the server to free space; alert on it.
+- `backups`: `off` (no `--backup-every`), `ok`, `failed` (the last attempt failed) or `stale`
+  (no backup in two intervals). `failed` and `stale` make the answer `degraded`, still `200`:
+  the server works, but its backups need attention ([Backups](#backups)).
 
 The image has no curl: `alephgrid health` requests `/readyz` on `127.0.0.1:$ALEPHGRID_PORT`
 and exits 0 when ready, 1 otherwise (`--live` for `/healthz`, `--url` for another address).
@@ -115,7 +118,12 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_disk_reserve_state` | gauge | `state`: held, released, off | one of them is 1 |
 | `alephgrid_disk_reserve_releases_total` | counter | | times the reserve was given back because the disk filled up (the reserve comes back by itself once there is room, so the state alone can miss a short episode) |
 | `alephgrid_disk_reserve_bytes`, `alephgrid_disk_free_bytes` | gauge | | reserve size, free disk at the data directory |
-| `alephgrid_last_backup_timestamp_seconds` | gauge | | newest online backup in `.backups/` (Unix time; 0 when none). Offline backups made elsewhere are not seen |
+| `alephgrid_last_backup_timestamp_seconds` | gauge | | newest online backup in the backup directory (`--backup-dir`, else `.backups/`; Unix time; 0 when none). Offline backups made elsewhere are not seen |
+| `alephgrid_backups_total` | counter | `trigger`: schedule, manual; `result`: ok, failed | online backups attempted |
+| `alephgrid_backup_seconds` | histogram | | time an online backup took |
+| `alephgrid_backup_state` | gauge | `state`: off, ok, failed, stale | scheduled backups, as `/readyz` reports them (one of them is 1) |
+| `alephgrid_backup_last_failed` | gauge | | 1 when the last online backup attempt failed |
+| `alephgrid_backup_interval_seconds` | gauge | | `--backup-every` (0: no schedule) |
 
 Histogram buckets (seconds): 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60,
 300, 900, 3600.
@@ -136,7 +144,8 @@ Suggested Prometheus rules; tune thresholds to your workload.
 | JobWaitP95 | `histogram_quantile(0.95, sum by (le, class) (rate(alephgrid_job_wait_seconds_bucket[10m]))) > 5` | 10m | jobs wait over 5 s for their workbook's queue (interactive ones should wait well under 1 s) |
 | JobsRejectedOrTimedOut | `sum(increase(alephgrid_jobs_total{outcome=~"rejected\|deadline_exceeded"}[15m])) > 5` | 0m | overloaded workbooks or too-short timeouts |
 | MemoryBudgetNearLimit | `alephgrid_memory_reserved_bytes / alephgrid_memory_budget_bytes > 0.9` | 15m | open workbooks hold over 90% of the budget; new starts will close idle ones or wait |
-| BackupStale | `time() - alephgrid_last_backup_timestamp_seconds > 26 * 3600` | 0m | no online backup in 26 h (only if you back up daily with `POST /api/admin/backups`) |
+| BackupFailed | `alephgrid_backup_last_failed == 1` | 0m | the last online backup failed: Administration → Backups says why (often disk space or permissions of `--backup-dir`) |
+| BackupStale | `alephgrid_backup_state{state="stale"} == 1 or (alephgrid_backup_interval_seconds > 0 and time() - alephgrid_last_backup_timestamp_seconds > 2 * alephgrid_backup_interval_seconds + 600)` | 0m | no backup in two intervals of `--backup-every` |
 
 ## Support diagnostics
 
@@ -162,13 +171,69 @@ workbook ids, which match your own log; a line can name a file given to `alephgr
 command line, and an engine error quoted in a warning can name a value (see [Logs](#logs)).
 Read the bundle before you send it.
 
+## Install
+
+Two ways for a server you run yourself: the install script (a service on the host), or Docker
+(next section). Both start with scheduled backups on.
+
+**The install script.** `tools/install.sh` downloads the release archive for this OS and CPU,
+checks its SHA-256, installs the binary and runs it as a service:
+
+```bash
+sh tools/install.sh --version 0.1.0                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.1.0 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.1.0 --dry-run            # print every step, change nothing
+```
+
+- **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
+  `/var/lib/alephgrid-backups`, settings in `/etc/alephgrid/alephgrid.env` (any
+  `ALEPHGRID_*` variable), the unit `/etc/systemd/system/alephgrid.service` with the file
+  system read-only except those two folders. `sudo journalctl -u alephgrid | grep -i 'setup
+  code'` shows the one-time setup code for `/setup`. Put a TLS proxy in front, or use Docker
+  with deploy/team.
+- **macOS** (launchd): an agent for your user (`~/Library/LaunchAgents/dev.alephgrid.server.plist`),
+  data and backups in `~/Library/Application Support/Alephgrid`, logs in
+  `~/Library/Logs/Alephgrid`. It defaults to `--auth local` (one person, no sign-in);
+  `alephgrid open --data-dir …` opens a window that can make changes.
+
+Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-dir`,
+`--backup-every` (`off` for none), `--backup-keep`, `--prefix`, `--user`, `--no-service`.
+Run it again with a newer `--version` to upgrade: it replaces the binary and restarts the
+service.
+
+The script refuses a download whose SHA-256 does not match, or a binary that reports another
+version; nothing from the archive runs before the check. It expects these release artifacts
+under `--base-url` (default `https://github.com/alephgrid/alephgrid/releases/download/vVERSION`),
+as [tools/release/package.sh](../tools/release/package.sh) writes them:
+
+| File | What |
+| --- | --- |
+| `alephgrid-VERSION-TARGET.tar.gz` | a folder `alephgrid-VERSION-TARGET/` holding the `alephgrid` binary and the notices |
+| `alephgrid-VERSION-TARGET.tar.gz.sha256` | `<sha256>  alephgrid-VERSION-TARGET.tar.gz` |
+| `SHA256SUMS` | the same lines for every archive (used when the `.sha256` file is missing) |
+
+`TARGET` is `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin` or
+`x86_64-apple-darwin`. Before a release exists, package a local build and install it:
+
+```bash
+cargo build --release -p alephgrid-server
+tools/release/package.sh 0.1.0 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.1.0 --archive dist/alephgrid-0.1.0-aarch64-apple-darwin.tar.gz
+```
+
+To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
+and the binary; macOS `launchctl bootout gui/$(id -u)/dev.alephgrid.server` and delete the
+plist and the binary. The data and backups stay until you delete them.
+
 ## Docker
 
 The image (`ghcr.io/alephgrid/alephgrid`) is published with the first release; until then,
 build it from a checkout with `docker build -t ghcr.io/alephgrid/alephgrid .` (the Compose
-files below then use it). It runs as the user `alephgrid`, uid and gid 10001,
-never as root. Data lives in `/data` (`ALEPHGRID_DATA_DIR`); `/backups` is there for offline
-backups. Both are owned by that user in the image.
+files below then use it). The [Dockerfile](../Dockerfile) has three stages: the web UI, the
+server binary with the UI embedded, and a small Debian image that runs it. It runs as the user
+`alephgrid`, uid and gid 10001, never as root. Data lives in `/data` (`ALEPHGRID_DATA_DIR`);
+`/backups` is for backups (`ALEPHGRID_BACKUP_DIR=/backups` for scheduled ones, `--backup-to
+/backups/...` for offline ones). Both are owned by that user in the image.
 
 - **Named volume** (`-v alephgrid-data:/data`): nothing to set up. Docker creates the volume
   from the image's `/data`, owned by 10001.
@@ -186,9 +251,9 @@ Ready-made Compose files:
 
 | File | For |
 | --- | --- |
-| [deploy/localhost/compose.yaml](../deploy/localhost/compose.yaml) | one person: no sign-in, published on `127.0.0.1:7878` only, other host names refused |
-| [deploy/team/compose.yaml](../deploy/team/compose.yaml) | a team: accounts, HTTPS through Caddy with `ALEPHGRID_PUBLIC_URL`, health checks on `/readyz`, memory and CPU limits, settings from `.env` ([.env.example](../deploy/team/.env.example)), a backups volume |
-| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout |
+| [deploy/localhost/compose.yaml](../deploy/localhost/compose.yaml) | one person: no sign-in, published on `127.0.0.1:7878` only, other host names refused, a daily backup into a volume |
+| [deploy/team/compose.yaml](../deploy/team/compose.yaml) | a team: accounts, HTTPS through Caddy with `ALEPHGRID_PUBLIC_URL`, health checks on `/readyz`, memory and CPU limits, settings from `.env` ([.env.example](../deploy/team/.env.example)), backups every 6 hours into a backups volume |
+| [docker-compose.yml](../docker-compose.yml) | building the image from a checkout, with backups every 6 hours |
 
 Both images set `HEALTHCHECK` to `alephgrid health`. In the team setup Caddy starts once
 Alephgrid is healthy; JSON logs go to `docker compose logs alephgrid`. The server's DuckDB
@@ -205,12 +270,42 @@ docker compose cp alephgrid:/backups ./alephgrid-backups   # then move it to ano
 
 ## Backups
 
-- **Online**: Administration → Backups → **Back up now** (instance admins), or
-  `POST /api/admin/backups`. This is a consistent copy of every workbook and of the control
-  database. Only one backup runs at a time, and only if there is room on the disk. The newest
-  few are kept under `<data dir>/.backups/` (`GET /api/admin/backups` lists them).
+- **Scheduled**: `--backup-every 6h` (`ALEPHGRID_BACKUP_EVERY`; `30m`, `1d`, at least a minute)
+  makes an online backup on that interval while the server runs. The first one runs a minute
+  after start when the newest backup is older than the interval (or there is none). After a
+  failure it tries again within 30 minutes.
+- **Online, now**: Administration → Backups → **Back up now** (instance admins), or
+  `POST /api/admin/backups`.
 - **Offline**: with the server stopped, run
   `alephgrid --data-dir DATA --backup-to /other/disk/backup-YYYYMMDD` (a new directory).
+
+Online backups (scheduled or not) are consistent copies of every workbook and of the control
+database, made while work continues. Only one runs at a time, and only if there is room on the
+disk. They go to `--backup-dir` (`ALEPHGRID_BACKUP_DIR`; default `<data dir>/.backups/`) as
+`backup-<time>`, and the newest `--backup-keep` (default 5) are kept; older ones are removed
+after each new one. `GET /api/admin/backups` lists them. Put `--backup-dir` on another disk
+or volume: a backup on the data's disk does not survive the disk.
+
+Every attempt is recorded: Administration → Backups shows the schedule, the last attempt and
+why it failed (also `GET /api/admin/backups/status`); `/readyz` reports `backups` (`failed` or
+`stale` make it `degraded`); the metrics have `alephgrid_backups_total`,
+`alephgrid_backup_state` and `alephgrid_backup_last_failed` ([Alerts](#alerts)); the audit log
+has `backup_created` and `backup_failed` (actor `system` for scheduled ones), which the controls
+report lists as backup history ([SECURITY.md](SECURITY.md#controls-report)).
+
+**Check a backup** without restoring it:
+
+```bash
+alephgrid backup verify /srv/alephgrid-backups              # every backup-* in a folder
+alephgrid backup verify /srv/alephgrid-backups/backup-1796546266000 --deep
+```
+
+It checks the manifest, every checksum (the control database and each workbook), that every
+file is a plain file and that each `workbook.json` names its workbook; `--deep` also opens a
+copy of each workbook and checks its revision. It exits non-zero when a backup is damaged, so a
+cron job or a monitoring check can run it on the copies you keep elsewhere. Administration →
+Backups → **Verify** (`GET /api/admin/backups/{name}/verify`) runs the same checks, without
+`--deep`.
 
 A backup is a plain directory: `manifest.json` (version, revisions and SHA-256 checksums),
 `control.duckdb` (accounts, roles, sessions, tokens, audit log) and one folder per workbook.
@@ -227,8 +322,9 @@ manager or a secrets store.
 the disk. Any file copy works, because restore checks every checksum and refuses a damaged copy:
 
 ```bash
-rsync -a /srv/alephgrid/.backups/ backup-host:/backups/alephgrid/      # online backups
+rsync -a /srv/alephgrid-backups/ backup-host:/backups/alephgrid/       # online backups
 rsync -a /other/disk/backup-YYYYMMDD backup-host:/backups/alephgrid/   # an offline one
+ssh backup-host alephgrid backup verify /backups/alephgrid             # check the copies
 ```
 
 ## Restore
@@ -237,7 +333,7 @@ On the same host or a clean one:
 
 1. Install the same version of Alephgrid that made the backup, or a newer one (a newer one
    migrates older workbooks when they open; an older one refuses newer files).
-2. Copy the backup directory to the host.
+2. Copy the backup directory to the host, and check it: `alephgrid backup verify DIR`.
 3. Restore into an empty or missing directory, with no server using it:
    `alephgrid --data-dir /srv/alephgrid --restore-from /backups/backup-YYYYMMDD`.
    Every checksum is verified and each workbook is opened and checked before anything is put

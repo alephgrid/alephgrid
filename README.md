@@ -80,7 +80,7 @@ docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid:0.1.
 | **Functions** | Define reusable functions as sheet formulas, SQL expressions or sandboxed [Python](docs/PYTHON_FUNCTIONS.md); test them, publish versions, pin and roll back. See [functions](docs/FUNCTIONS.md) |
 | **Export** | CSV, Parquet or JSON lines for any table or filtered view; XLSX for sheets, with a report of anything XLSX cannot hold |
 | **Collaboration** | Several people on one workbook see each other's edits live; a change history in which table changes can be taken back |
-| **Teams** | Organizations, spaces, owner/editor/viewer roles (also from identity-provider groups), invitations, service tokens, password or OpenID Connect sign-in, quotas, audit log, backups and an administration screen. See [teams](docs/TEAMS.md) |
+| **Teams** | Organizations, spaces, owner/editor/auditor/viewer roles (also from identity-provider groups), invitations, service tokens, password or OpenID Connect sign-in, quotas, audit log, backups and an administration screen. See [teams](docs/TEAMS.md) |
 | **Compute** | Each open workbook gets its own share of memory and threads, sleeps when idle and wakes when opened; larger sizes (`--profile`) for heavy workbooks. See [compute](docs/COMPUTE.md) |
 | **Agents (MCP)** | Read-only agent connections per space or workbook over Streamable HTTP (`/mcp`) or stdio (`alephgrid mcp`): schema cards, catalog search, reads, read-only SQL, saved queries and analyses, content-hashed receipts, activity per connection. Tested with MCP Inspector and Claude Code ([tested clients](docs/MCP.md#tested-clients)) |
 

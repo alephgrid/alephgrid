@@ -126,6 +126,68 @@ depend on the agent's cooperation:
   formula columns are folded to NULL before they are computed, which keeps this out of reach in
   practice.
 
+## Evidence packs
+
+An evidence pack is what an auditor needs to check, outside Alephgrid, what changed in a
+workbook or a space over a period and who decided it. Owners and auditors
+([TEAMS.md](TEAMS.md#roles)) export it from the space menu, the workbook menu or Tools →
+Evidence pack, or with `GET /api/workbooks/{id}/evidence?from=MS&to=MS` and
+`GET /api/spaces/{id}/evidence?from=MS&to=MS` (default: the last 90 days). It is one zip:
+
+| File | What |
+| --- | --- |
+| `receipts/chain.jsonl` | every receipt written in the period, in order |
+| `keys/receipts.pub.json` | the public receipt keys (Ed25519 and ML-DSA-65) |
+| `changesets/<workbook>.json` | changesets created or decided in the period, as stored: the operation, the effect with redline samples, taint, state, who decided and when, and check results recorded on them |
+| `decisions.json` | agent proposals and their decisions, and the audit events of decisions |
+| `history/<workbook>.json` | committed changes in the period with their actors (the workbook keeps the newest 10,000) |
+| `checks_and_locks/<workbook>/<table>.json` | the workbook's own check and lock tables (`_rf_*check*`, `_rf_*lock*`), when it has them |
+| `policy/<table>.json` | per-space policy, check or lock tables of the control database, when they exist (columns that could hold a secret are left out) |
+| `audit.jsonl`, `members.json`, `people.json`, `agents.json` | the scope's audit log in the period; roles when the pack was made; the people and agents it names |
+| `manifest.json`, `manifest.sig.json` | every file with its SHA-256; the receipt key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256 |
+| `README.md`, `verify_receipts.py` | how to verify it, and a checker that needs only Python 3 |
+
+What it shows and withholds:
+
+- Receipts of the scope (its workbooks, and for a space its space-level receipts) are in full.
+  Every other receipt of the period is a stub: its number, `prev`, `hash` and Ed25519
+  signature, nothing else. Stubs keep the chain checkable (no receipt can be dropped from or
+  added to the period unnoticed) without showing other workbooks' activity.
+- A period whose chain holds more than 500,000 receipts is refused; lists stop at 100,000 items
+  and the manifest's `notes` say so.
+- A workbook of a space that cannot be opened is left out and named in the notes.
+
+How to check one: `alephgrid evidence verify PACK.zip --public-key receipts.pub.json` (the
+key the server publishes at `/.well-known/alephgrid/receipts.pub`, or a copy kept earlier)
+checks the manifest signature, every file's SHA-256 and the chain: consecutive numbers, links,
+each full receipt's hash recomputed from its body, every Ed25519 signature and every ML-DSA-65
+signature of a full receipt. Without Alephgrid, `python3 verify_receipts.py` in the unzipped
+pack checks the files and the chain, and the signatures when the `cryptography` package is
+installed. A pack proves only what the key's holder signed: trust the key first.
+
+Exporting a pack is audited (`evidence_exported`, with the manifest's digest) and appends an
+`evidence` receipt naming that digest, so the ledger records which packs were given out. The
+response carries the receipt's number in `X-Alephgrid-Receipt`.
+
+## Controls report
+
+For an access review: `GET /api/admin/controls` (instance admins; Administration → Controls)
+and `GET /api/orgs/{id}/controls` (organization admins, their organization, without the
+server's backups). JSON by default; `format=csv&section=…` gives one CSV per section; `from`
+and `to` set the period of the changes (default 90 days).
+
+| Section | What |
+| --- | --- |
+| `spaces` | each space, its organization, who decides on agent proposals and who publishes, whether self-approval is allowed, its workbooks |
+| `members` | every role in every space and how it is held: a direct grant, a group grant, organization admin or instance admin; with email, disabled and last sign-in |
+| `agents` | agent connections: scopes, workbooks, the person each acts for, created, last used, expiry, state (active, expired, revoked, suspended) |
+| `tokens` | service tokens: role, who made them, created, last used, expiry, state |
+| `changes` | configuration changes from the audit log: roles, spaces, invitations, tokens, agent connections, keys, single sign-on, provisioning, lake connections, users, backups |
+| `backups` | the schedule and the last attempt, the backups on disk, and backup events of the period |
+
+CSV cells that a spreadsheet would run as a formula start with `'`. Reading the report is
+audited (`controls_report_read`).
+
 ## Ids
 
 Workbook, upload, export and download ids are 64 random bits from the operating system's

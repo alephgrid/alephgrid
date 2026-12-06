@@ -216,6 +216,35 @@ proofs and check results, as one archive with a README on how to verify it. A re
 **D3. Controls evidence (F30).** An admin report: members, roles, agent connections and tokens
 with last use, configuration changes and backup history, as CSV and JSON.
 
+**Track D as built (December 2026).**
+
+- D1: `tools/install.sh` (download for the OS and CPU, SHA-256 and version check, systemd unit
+  or launchd agent, `--dry-run`, `--archive` for a local build); the Dockerfile and three
+  Compose files back up on a schedule into their own volume. `--backup-dir`, `--backup-every`
+  and `--backup-keep` run online backups from a server task through `backup::run_online`, the
+  same path as Administration's button. Each attempt shows in Administration, `/readyz`
+  (`backups`), the metrics, the diagnostics bundle and the audit log. `alephgrid backup verify`
+  and `GET /api/admin/backups/{name}/verify` check a backup against its manifest.
+  Operations: [OPERATIONS.md](OPERATIONS.md#install), [Backups](OPERATIONS.md#backups).
+- D2: the space role `auditor` (between viewer and editor) and the capability `audit` (owners
+  and auditors only). Evidence packs per workbook or space and period: the receipt chain of the
+  period with out-of-scope receipts as signed stubs, the keys, changesets with redlines,
+  decisions, history, audit events, members, and check, lock and policy tables when they exist,
+  with a signed manifest, a README and a Python checker. `alephgrid evidence verify` checks a
+  pack. Roles: [TEAMS.md](TEAMS.md#roles); packs: [SECURITY.md](SECURITY.md#evidence-packs).
+- D3: `GET /api/admin/controls` and `/api/orgs/{id}/controls`, JSON or CSV per section;
+  Administration → Controls. [SECURITY.md](SECURITY.md#controls-report).
+
+Scale: the pack reads one workbook at a time on a reader connection; its chain segment is
+bounded (500,000 receipts) and lists stop at 100,000 items, so the cost follows the period, not
+the size of the tables. Check and lock tables from tracks A and B are picked up by name
+(`_rf_*check*`, `_rf_*lock*` in a workbook; per-space `*polic*`, `*check*`, `*lock*` tables
+with a `space_id` in the control database) and changesets are exported as stored, so columns
+those tracks add (check results) travel without changes here. Lock proofs written as receipts
+are in the chain. Not done yet: a pack signed by a key other than the receipt key, scheduled
+backups of realms other than `default`, and pushing backups off the host (copy them with any
+file tool; `backup verify` checks the copies).
+
 ## Track E: connect to where the data lives (F06, F08)
 
 This widens the server's network surface, so it starts after tracks A to D land.

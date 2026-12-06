@@ -74,19 +74,32 @@ A principal's role in a space is the highest of:
 Only members of the space's organization receive the last two. A service token is a viewer in
 its own space and has nothing elsewhere (see Sign-in for `--legacy-writing-tokens`).
 
-| Capability | viewer | editor | owner |
-|---|---|---|---|
-| view: see the space, open and read its workbooks | ✓ | ✓ | ✓ |
-| query: run read-only SQL (still `--disable-sql`, the SQL policy) | ✓ | ✓ | ✓ |
-| export: table, query and XLSX downloads | ✓ | ✓ | ✓ |
-| edit: cells, tables, sheets, saved queries/views/analyses, imports, recalculation, stop a workbook | | ✓ | ✓ |
-| publish: function versions and pins | | ✓ | ✓ |
-| choose compute: resize a workbook to a profile granted to the space | | | ✓ |
-| create workbooks here, duplicate, rename, star, move in | | ✓ | ✓ |
-| delete workbooks (to the trash) and restore them | | ✓ | ✓ |
-| purge trashed workbooks | | | ✓ |
-| manage members and service tokens | | | ✓ |
-| rename or delete the space | | | ✓ |
+| Capability | viewer | auditor | editor | owner |
+|---|---|---|---|---|
+| view: see the space, open and read its workbooks, their history and changesets | ✓ | ✓ | ✓ | ✓ |
+| query: run read-only SQL (still `--disable-sql`, the SQL policy) | ✓ | ✓ | ✓ | ✓ |
+| export: table, query and XLSX downloads | ✓ | ✓ | ✓ | ✓ |
+| audit: evidence packs of a workbook or the space: receipts, changesets, decisions ([SECURITY.md](SECURITY.md#evidence-packs)) | | ✓ | | ✓ |
+| edit: cells, tables, sheets, saved queries/views/analyses, imports, recalculation, stop a workbook | | | ✓ | ✓ |
+| publish: function versions and pins | | | ✓ | ✓ |
+| choose compute: resize a workbook to a profile granted to the space | | | | ✓ |
+| create workbooks here, duplicate, rename, star, move in | | | ✓ | ✓ |
+| delete workbooks (to the trash) and restore them | | | ✓ | ✓ |
+| purge trashed workbooks | | | | ✓ |
+| decide on what agents propose (the space's deciding role, owner by default) | | | (✓) | ✓ |
+| manage members, service tokens and agent connections | | | | ✓ |
+| rename or delete the space | | | | ✓ |
+
+**Auditor.** A read-only role for someone who checks the work rather than does it: an internal
+or external auditor, or a reviewer for a compliance team. An auditor opens workbooks, their
+history and changesets, sees who has access, and exports evidence packs. An auditor never
+changes data, decides on a changeset, creates agent connections or tokens, or changes a
+setting: each of those needs editor or owner, and every HTTP route and WebSocket operation
+checks it. Workbooks of spaces where they have no role stay "not found". Roles rank viewer,
+auditor, editor, owner, and a person's highest grant wins, so someone who is both an auditor
+(directly) and an editor (through a group) is an editor and does not export evidence; keep
+auditors out of the groups that edit. The deciding and publishing roles cannot be auditor or
+viewer, and a service token cannot be an auditor.
 
 Rules:
 
@@ -276,9 +289,10 @@ The control database's `audit` table, newest first through `GET /api/orgs/{id}/a
 | Workbook changes | `workbook_changed` (operation, revision, summary) for every committed change of every connection | batched within 250 ms |
 | Data in and out | `data_imported` (file, bytes, revision), `data_exported` (table/query/xlsx, bytes, rows), `export_downloaded` | batched |
 | Functions | `function_published` (name, version), `functions_pinned` | batched |
-| Other | `backup_deleted`, `agent_connection_created/revoked/changed`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
 | Agent reads | `agent_read` (connection, workbook, tables, columns, masked columns, rows and bytes; never values), `agent_read_budget_exhausted` (once a day per connection) | — |
 | Column labels | `column_labels_set` (table, column, label, mask) | — |
+| Other | `backup_deleted`, `backup_failed` (actor `system` for scheduled backups), `agent_connection_created/revoked/changed`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
+| Evidence | `evidence_exported` (period, manifest digest; also a receipt), `controls_report_read` | before the reply |
 
 Batched records do not delay the change they describe. Shutdown writes what is queued; a crash can
 lose the records of the last quarter second, but the workbook's own history (written in the same

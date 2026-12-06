@@ -6,6 +6,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Added
+
+- **Scheduled backups.** `--backup-every 6h` makes an online backup on an interval into
+  `--backup-dir` (default `.backups` in the data directory) and keeps the newest
+  `--backup-keep` (default 5). Administration, `/readyz`, the metrics and the audit log show
+  each attempt. `alephgrid backup verify DIR` checks backups against their manifests.
+- **Install script.** `tools/install.sh --version X.Y.Z` installs a release as a systemd or
+  launchd service after checking its SHA-256. The Compose files back up on a schedule.
+- **Auditor role.** A read-only space role that may also export evidence packs.
+- **Evidence packs.** Owners and auditors download a workbook's or a space's receipts,
+  changesets with redlines, decisions and history for a period, with the keys and a README to
+  verify them (`alephgrid evidence verify`).
+- **Controls report.** Instance and organization admins get roles, agent connections, service
+  tokens with last use, configuration changes and backup history as JSON or CSV.
+
 ### Changed
 
 - **Service tokens only read.** Changes to data are made by people, and only a signed-in
