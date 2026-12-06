@@ -10,6 +10,8 @@ import { api } from "./api";
 import { readOnly } from "./roles";
 import { changesetApi, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
+import { shortStamp as stamp } from "./format";
+import { icon } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
 type Navigate = (path: string) => void;
@@ -91,6 +93,46 @@ function who(cs: ChangesetView): string {
   return cs.proposer_name ?? cs.proposer.replace(/^agent:/, "agent ");
 }
 
+/** The person who decided, as people read it (the local user of a server without sign-in is "you"). */
+function signer(cs: ChangesetView): string | null {
+  if (!cs.decided_by) return null;
+  if (cs.decided_by === "local") return "you";
+  return cs.decided_by_name ?? cs.decided_by.replace(/^user:/, "");
+}
+
+/** What happened to a decided change, in one sentence (the decision bar says it after the fact). */
+function outcome(cs: ChangesetView): string {
+  const total = cs.samples.reduce((n, t) => n + t.inserted + t.updated + t.deleted, 0);
+  const tables = cs.samples.map((t) => t.table).join(", ") || "this workbook";
+  const what = total ? `${total.toLocaleString()} row change${total === 1 ? "" : "s"}` : "This change";
+  switch (cs.state) {
+    case "applied": return `${total ? "Applied " + what : "Applied this change"} to ${tables} in revision ${cs.applied_revision ?? "?"}, proposed by ${who(cs)}.`;
+    case "reverted": return `Applied to ${tables}, then reverted as a new change. Proposed by ${who(cs)}.`;
+    case "rejected": return `Sent back to ${who(cs)} with a request for changes. Nothing was written.`;
+    case "withdrawn": return `Withdrawn by ${who(cs)}, usually for a newer proposal. Nothing was written.`;
+    case "stale": return "The data moved since the preview, so nothing was written. Request changes so the agent proposes it again.";
+    case "failed": return "It could not be applied. Nothing was written.";
+    default: return sentence(cs);
+  }
+}
+
+/** The receipt of an applied (or reverted) change: the moment it became a record. */
+function receiptCard(cs: ChangesetView): HTMLElement | null {
+  if (cs.state !== "applied" && cs.state !== "reverted") return null;
+  const by = signer(cs);
+  const at = cs.decided_at ? stamp(cs.decided_at) : null;
+  const signed = by ? `signed by ${by}${at ? ` on ${at}` : ""}` : at ? `signed on ${at}` : "signed";
+  return el("section", { class: `receipt${cs.state === "reverted" ? " reverted" : ""}`, "aria-label": "Receipt" },
+    el("div", { class: "receipt-head" }, el("span", { class: "seal-mark", "aria-hidden": "true" }),
+      el("p", { class: "receipt-title" }, cs.state === "reverted" ? "Applied, then reverted" : "Signed and applied")),
+    el("p", { class: "receipt-sentence" }, `Applied in revision ${cs.applied_revision ?? "?"}, ${signed}.`),
+    el("dl", { class: "rv-facts mono" },
+      cs.receipt ? el("dt", {}, "receipt") : null, cs.receipt ? el("dd", { title: cs.receipt.hash }, `#${cs.receipt.seq} · ${cs.receipt.hash.slice(0, 12)}…`) : null,
+      el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
+      el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`)),
+    cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
+}
+
 /** Approvals still missing before a `require` rule applies the change (0: this one applies it). */
 function missing(p: ChangesetPolicy | undefined): number {
   if (!p?.rule || p.rule.action !== "require") return 0;
@@ -131,9 +173,14 @@ function signOff(cs: ChangesetView): Promise<boolean> {
   return new Promise((resolve) => {
     const sign = el("button", { class: "btn btn-primary", type: "button" }, "Sign and apply");
     const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
+    const checks = cs.checks ?? [];
     const dialog = el("div", { class: "dialog signoff", "aria-label": "Sign off this change" },
       el("p", { class: "eyebrow" }, "Sign-off"),
       el("p", { class: "signoff-sentence" }, sentence(cs)),
+      el("dl", { class: "rv-facts mono" },
+        ...cs.samples.flatMap((t) => [el("dt", {}, t.table), el("dd", {}, counts(t))]),
+        checks.length ? el("dt", {}, "checks") : null, checks.length ? el("dd", {}, `${checks.filter((c) => c.ok).length} of ${checks.length} pass`) : null,
+        el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`)),
       el("p", { class: "muted" }, "Your decision is recorded in the receipt ledger with your name. If you have a passkey, your browser asks for it next."),
       el("div", { class: "dialog-actions" }, cancel, sign));
     const modal = openModal(dialog, () => { modal.close(); resolve(false); });
@@ -191,6 +238,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       ...cs.samples.map((s, i) => el("button", { class: `rv-table${i === current ? " active" : ""}`, type: "button", "aria-current": i === current ? "true" : "false",
         onclick: () => { current = i; draw(); } }, el("span", { class: "mono rv-table-name" }, s.table), diffstat(s), el("span", { class: "rv-counts mono" }, counts(s)))));
     const side = el("aside", { class: "rv-side", "aria-label": "About this change" },
+      receiptCard(cs),
       cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
       cs.taint.length ? el("section", { class: "rv-margin-note", role: "note" }, el("p", { class: "eyebrow" }, "Look closely"),
         el("p", {}, "While preparing this, the agent read text that could carry instructions to it: ", cs.taint.join("; "), ".")) : null,
@@ -201,37 +249,47 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       pending ? policySection(cs) : null,
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
       cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
-      el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),
+      cs.state === "applied" || cs.state === "reverted" ? null : el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),
         el("dl", { class: "rv-facts mono" },
           el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
-          el("dt", {}, "base"), el("dd", {}, `revision ${cs.base_revision}`),
-          cs.applied_revision ? el("dt", {}, "applied") : null, cs.applied_revision ? el("dd", {}, `revision ${cs.applied_revision}`) : null)),
-      cs.receipt ? el("section", { class: "receipt-stub", "aria-label": "Receipt" }, el("span", { class: "seal-mark", "aria-hidden": "true" }),
-        el("span", { class: "mono" }, `#${cs.receipt.seq} · ${cs.receipt.hash.slice(0, 10)}…`), el("span", {}, cs.decided_by ? ` signed by ${cs.decided_by_name ?? cs.decided_by.replace(/^user:/, "")}` : " signed")) : null,
-      el("p", { class: "rv-keys muted" }, ...(viewOnly ? [] : [el("kbd", {}, "a"), " approve  ", el("kbd", {}, "r"), " request changes  "]), el("kbd", {}, "j"), el("kbd", {}, "k"), " tables"));
+          el("dt", {}, "base"), el("dd", {}, `revision ${cs.base_revision}`))),
+      keyHints());
     page.replaceChildren(
       el("header", { class: "rv-head" },
-        el("a", { class: "rv-back", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "← Review"),
-        el("p", { class: "eyebrow" }, `Changeset ${cs.changeset} · ${new Date(cs.created_at).toLocaleString()}`),
+        el("a", { class: "rv-back", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, icon("arrowLeft", 14), "Review"),
+        el("p", { class: "eyebrow" }, "Changeset ", el("span", { class: "mono" }, cs.changeset), ` · proposed ${stamp(cs.created_at)}`),
         el("h1", { class: "rv-title" }, cs.title),
         el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`),
           el("span", { class: `state-chip state-${cs.state}` }, cs.state))),
-      el("div", { class: "rv-body" }, tables,
-        el("section", { class: "rv-diff", "aria-label": "The change" }, t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows.")),
+      // One table: its name and counts sit above the redline instead of in a column of their own.
+      el("div", { class: `rv-body${cs.samples.length > 1 ? "" : " single"}` }, cs.samples.length > 1 ? tables : null,
+        el("section", { class: "rv-diff", "aria-label": "The change" },
+          t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), diffstat(t), el("span", { class: "mono muted" }, counts(t))) : null,
+          t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows.")),
         side),
-      el("footer", { class: "rv-bar" },
-        el("span", { class: "rv-sentence" }, sentence(cs)),
-        viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
-        !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
-        !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
-        !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
-          title: failing().length ? "A tie-out check fails with this change" : undefined }, approveLabel(cs)) : null));
+      el("footer", { class: `rv-bar${pending ? "" : " decided"}` },
+        el("span", { class: "rv-sentence" }, outcome(cs)),
+        el("span", { class: "rv-bar-actions" },
+          viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
+          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
+          !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
+          !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
+            title: failing().length ? "A tie-out check fails with this change" : undefined }, approveLabel(cs)) : null)));
+  };
+  /** The keys that do something here: deciding only while it waits, tables only when there are several. */
+  const keyHints = (): HTMLElement | null => {
+    const decide = !viewOnly && cs.state === "pending";
+    const tables = cs.samples.length > 1;
+    if (!decide && !tables) return null;
+    const hint = (keys: string[], what: string) => el("span", {}, ...keys.map((k) => el("kbd", {}, k)), what);
+    return el("p", { class: "rv-keys muted" },
+      decide ? hint(["a"], "approve") : null, decide ? hint(["r"], "request changes") : null, tables ? hint(["j", "k"], "next or previous table") : null);
   };
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }
     if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest("input, textarea, select, [role=dialog]")) return;
-    if (e.key === "a" && !viewOnly) { e.preventDefault(); void approve(); }
-    else if (e.key === "r" && !viewOnly) { e.preventDefault(); void requestChanges(); }
+    if (e.key === "a" && !viewOnly && cs.state === "pending") { e.preventDefault(); void approve(); }
+    else if (e.key === "r" && !viewOnly && (cs.state === "pending" || cs.state === "stale")) { e.preventDefault(); void requestChanges(); }
     else if ((e.key === "j" || e.key === "k") && cs.samples.length > 1) { current = (current + (e.key === "j" ? 1 : cs.samples.length - 1)) % cs.samples.length; draw(); }
   };
   document.addEventListener("keydown", keys);
@@ -307,8 +365,8 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
       el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
       el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", ")),
       diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
-      i.taint?.length ? el("span", { class: "flag-taint", title: "The agent read text that could carry instructions" }, "look closely")
-        : i.approvals ? el("span", { class: "check-mark check-pass", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", {}),
+      i.taint?.length ? el("span", { class: "flag-taint inbox-flag", title: "The agent read text that could carry instructions" }, "Look closely")
+        : i.approvals ? el("span", { class: "check-mark check-pass inbox-flag", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", { class: "inbox-flag" }),
       el("span", { class: "muted inbox-age" }, ago(i.created_at)));
     return { item: el("div", { class: "inbox-item", role: "listitem" }, box, link), link };
   });
@@ -328,7 +386,7 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
   });
   const page = el("main", { class: "inbox", "aria-label": "Review" },
     el("header", { class: "inbox-head" },
-      el("a", { class: "rv-back", href: "/", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/"); } }, "← Workbooks"),
+      el("a", { class: "rv-back", href: "/", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/"); } }, icon("arrowLeft", 14), "Workbooks"),
       el("h1", {}, "Review"),
       el("p", { class: "muted" }, "Agents propose; nothing changes until a person signs off here.")),
     el("section", { "aria-label": "Needs your review" },
@@ -336,7 +394,10 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
         rows.length ? el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, `Needs your review · ${items.length}`)) : el("h2", { class: "eyebrow" }, `Needs your review · ${items.length}`),
         rows.length ? approveSelected : null),
       rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => r.item))
-        : el("div", { class: "inbox-empty" }, el("p", {}, "Nothing waiting."), el("p", { class: "muted" }, "When an agent proposes a change with a propose_* tool, it lands here for a person to review."))));
+        : el("div", { class: "inbox-empty" },
+          el("p", {}, el("strong", {}, "Nothing is waiting for your review")),
+          el("p", { class: "muted" }, "When a connected agent proposes a change, it appears here as a redline. To connect one, open a space's menu on the workbooks page and choose Agent connections."),
+          el("button", { class: "btn", type: "button", onclick: () => navigate("/") }, "Go to workbooks"))));
   app.replaceChildren(page);
   let at = -1;
   const keys = (e: KeyboardEvent) => {
