@@ -8,8 +8,9 @@ This page says how far each part of that sentence holds, for each place a change
 written, and where it stops. If a promise here and the code disagree, the code is the bug
 report: please open an issue.
 
-Status: written for 0.2.0. The local workbook and Postgres are built; the other targets are
-planned and nothing about them is available yet.
+Status: written for 0.2.0. The local workbook and Postgres are built. Snowflake, BigQuery,
+Salesforce, Google Sheets and Excel online are built but have not yet run against the real
+services (see "Built, not yet tested" below). HubSpot is planned.
 
 ## Words used on this page
 
@@ -94,20 +95,27 @@ Postgres path is new in 0.2.0; its end-to-end test against a real Postgres is a 
 ([RELEASE_0.2_CHECKLIST.md](RELEASE_0.2_CHECKLIST.md)). How to set it up:
 [OPERATIONS.md](OPERATIONS.md#linked-postgres-tables).
 
-### Planned
+### Built, not yet tested
 
-Each target will implement the same interface (`ChangeTarget` in
+These implement the same interface (`ChangeTarget` in
 `crates/alephgrid-server/src/governance/targets.rs`): describe, preview, apply only if
-unchanged, revert, and the two questions the reconciler asks. The guarantees differ because
-the systems differ. Where a target cannot write all or nothing, or cannot keep a marker, it
-will say so, and the review page will warn before approval. None of these is built.
+unchanged, revert, and the two questions the reconciler asks. Their unit tests pass and their
+end-to-end tests compile; none has run against the real service yet. The guarantees differ
+because the systems differ; each review page, sign-off sentence and write-back dialog states
+the target's own. Setup, details and test variables: [CHANGE_TARGETS.md](CHANGE_TARGETS.md).
+
+| Target | Apply only if unchanged | At most once | All or nothing | Evidence | Revert | What we promise |
+|---|---|---|---|---|---|---|
+| Snowflake | One Snowflake Scripting block: the session aborts the transaction on any error; the staging table is made before the transaction starts, because DDL commits an open transaction; `UPDATE` and `DELETE` match the key and the whole before-image, new rows only where the key is absent, each row count checked | Marker row in `ALEPHGRID.APPLIED`, in the same transaction | Yes, per transaction; DML takes table-level locks | Query ids; after the commit, Time Travel (`BEFORE(STATEMENT => …)`) checks the before-image of the first rows | Conditional inverse through the same block | Atomic, compare and set, at read committed. Snowflake does not enforce keys: a row someone adds at the same moment can duplicate a new row's key |
+| BigQuery | One script job with a multi-statement transaction; a no-op `DELETE` takes the table's lock first; each statement's row count checked. A concurrent update aborts it; it runs again as a new transaction after 60 seconds, then 120 | Marker row in `alephgrid.applied` | Yes, under snapshot isolation, with table locks | Job id, chosen by the server and recorded before the job exists | Conditional inverse | Atomic, compare and set |
+| Salesforce | Each record read again just before the write and compared with its before-image; up to 24 records also carry `If-Unmodified-Since`. A short window remains for larger requests | A `Ledger_Apply__c` record with a unique external id, in the same request | Per composite request of up to 200 records. A larger change is several requests; a failed one makes the server take back the ones before where it can, else the change is recorded as committed at the source | Record ids | A compensating request with the same conditions | Atomic up to 200 records; larger changes are not atomic |
+| Google Sheets | The range read again just before the write; each row found by its key and compared; formulas never written | A row in an `_alephgrid` sheet, in the same batch | Yes, one batch update | A digest of the values read; the request | Conditional, through the same path | Atomic per request; an edit made between the check and the write is overwritten (no conditional write exists) |
+| Excel online | As Google Sheets, plus the file's change tag read again right before the write | A row in an `_alephgrid` sheet, written after the data | Yes, one rectangle of cells in one request | The file's change tag; the request | Conditional, through the same path | Atomic per request; an edit in the last moment is overwritten (no conditional write exists) |
+
+### Planned
 
 | Target | Apply only if unchanged | At most once | All or nothing | Evidence | Revert | What we expect to promise |
 |---|---|---|---|---|---|---|
-| Snowflake | One transaction that aborts on any error. The staging table is made before the transaction starts, because DDL commits an open transaction. One `MERGE` matches the key and the whole before-image; the affected-row count is checked. | Marker row in the same transaction | Yes, per transaction; DML takes table-level locks | Query id; Time Travel can show the before-image within its retention | Conditional inverse `MERGE` | Atomic, compare and set, at read committed |
-| BigQuery | Multi-statement transaction with `MERGE`; each key must match exactly one row. A concurrent update aborts it; the retry waits at least 60 seconds. | Marker row | Yes, under snapshot isolation, with table locks | Job id; change history must be turned on before the changes it should show | Conditional inverse | Atomic, compare and set |
-| Salesforce | An all-or-none request of up to 200 records. Each record conditioned on its last-modified stamp where the API honours conditional requests; otherwise the stamp and fields are compared just before the write, which leaves a short window. | A ledger record with the changeset as its unique external id, in the same request | Per request of up to 200 records. A larger change becomes steps, with a "partly applied" state | Record ids and modification stamps | A compensating request with the same conditions | Atomic per request; larger changes are not atomic |
-| Google Sheets, Excel online | Before-values compared just before the write. The design is not written yet. | In the ledger only | Per batch, where the API applies a batch as one | Revision or version ids where the API gives them | Conditional, best effort | Not atomic against people editing at the same moment; the review page will say so |
 | HubSpot | Read, compare and write record by record. There is no optimistic concurrency to rely on. | In the ledger only | No. A batch can partly succeed | Per-record responses; a reconcile after every apply | Best-effort compensation | Not atomic: an outcome per record, warned before approval |
 
 Multi-target changes (Postgres and a CRM in one changeset, say) will be steps with

@@ -17,7 +17,8 @@ These pages are the detailed reference and the contributor documentation.
 | [ANALYSIS.md](ANALYSIS.md) | Summaries, pivots, joins, charts, dashboards and clean-up without SQL |
 | [COLLABORATION.md](COLLABORATION.md) | Editing together: conflicts, reconnects, undo and history |
 | [MCP.md](MCP.md) | Connecting AI agents over the Model Context Protocol: reads, proposals, review and receipts |
-| [GUARANTEES.md](GUARANTEES.md) | What each change target promises (workbook, Postgres, planned ones), what is not promised, and how far tamper evidence goes |
+| [GUARANTEES.md](GUARANTEES.md) | What each change target promises (workbook, Postgres, Snowflake, BigQuery, Salesforce, spreadsheets, planned ones), what is not promised, and how far tamper evidence goes |
+| [CHANGE_TARGETS.md](CHANGE_TARGETS.md) | Linking and writing back to Snowflake, BigQuery, Salesforce, Google Sheets and Excel online: connections, marker tables, how each writes, tests |
 
 ## Running a server
 

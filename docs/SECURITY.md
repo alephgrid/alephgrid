@@ -182,6 +182,27 @@ server's network surface. What holds:
   labels are not carried from the source; a write role with more rights than the linked tables
   can be used by nobody but the server, yet still holds those rights.
 
+The same holds for Snowflake, BigQuery, Salesforce, Google Sheets and Excel online
+([CHANGE_TARGETS.md](CHANGE_TARGETS.md)), which the server reaches over HTTPS:
+
+* **Hosts from settings only.** Each host is a structured field joined to a fixed suffix
+  (`<account>.snowflakecomputing.com`, `<name>.my.salesforce.com`) or a fixed host
+  (`bigquery.googleapis.com`, `sheets.googleapis.com`, `graph.microsoft.com`, the providers'
+  token hosts). No URL is read from a person, an agent or a reply: a Salesforce token reply that
+  names another instance is refused, and its next-page links are accepted only as paths on the
+  configured host. Each client resolves its host, refuses it when any address is private,
+  loopback or link-local (unless `--allow-private-lake-endpoints`), connects only to the checked
+  address, uses https only and follows no redirect.
+* **Only the server's statements.** Snowflake values are literals with quotes and backslashes
+  doubled; BigQuery values travel as query parameters; SOQL values are escaped; spreadsheet cells
+  are written as typed values, never parsed, and Excel online text starting with `=` is refused,
+  so no write becomes a formula.
+* **Credentials.** Private keys, service account keys, tokens and refresh tokens are sealed like
+  passwords, read and write apart. Google and Microsoft accounts are connected through the
+  operator's OAuth clients with PKCE; the state is sealed by the server, names the owner who
+  started it and expires in ten minutes. A person's own identity (`on_behalf_of`) is used only
+  for reads, as a token this server signs for that person.
+
 ## Evidence packs
 
 An evidence pack is what an auditor needs to check, outside Alephgrid, what changed in a

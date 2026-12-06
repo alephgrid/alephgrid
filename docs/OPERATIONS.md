@@ -674,6 +674,23 @@ alephgrid --allow-private-lake-endpoints   # 127.0.0.1 is a loopback address
 Then add a Postgres connection with host `127.0.0.1`, user `postgres`, password `secret`,
 `sslmode` `disable` (the container has no certificate), and the same user as the write user.
 
+## Linked Snowflake, BigQuery, Salesforce and spreadsheet tables
+
+The same linking, refresh and write-back work for Snowflake, BigQuery, Salesforce, Google
+Sheets and Excel online. Each needs its own credentials and, for exactly-once writes, a marker
+table, object or sheet; [CHANGE_TARGETS.md](CHANGE_TARGETS.md) lists them with what each
+target promises. For Google and Microsoft accounts, register one OAuth client per provider with
+the redirect address `<public URL>/api/lake/oauth/callback` and start the server with:
+
+| Flag (environment variable) | What it is |
+|---|---|
+| `--google-oauth-client-id` (`ALEPHGRID_GOOGLE_OAUTH_CLIENT_ID`), `--google-oauth-client-secret` (`ALEPHGRID_GOOGLE_OAUTH_CLIENT_SECRET`) | The Google web client that Google Sheets connections consent through |
+| `--microsoft-oauth-client-id` (`ALEPHGRID_MICROSOFT_OAUTH_CLIENT_ID`), `--microsoft-oauth-client-secret` (`ALEPHGRID_MICROSOFT_OAUTH_CLIENT_SECRET`) | The Entra app that Excel online connections consent through |
+| `--microsoft-oauth-tenant` (`ALEPHGRID_MICROSOFT_OAUTH_TENANT`) | `organizations` (default), a tenant id or a domain |
+
+Connecting an account needs `--public-url`. Reading as each person (`on_behalf_of`, Snowflake
+and BigQuery) needs it too: it is the issuer the source trusts.
+
 ## Limits
 
 - One process and one machine. Workbooks are distributed only in a cluster deployment (not part
