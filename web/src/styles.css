@@ -257,7 +257,8 @@ a { color: var(--text); text-underline-offset: 2px; }
 
 /* ---------- menus, dialogs, toasts ---------- */
 .menu { position: fixed; z-index: 50; min-width: 220px; max-height: calc(100vh - 16px); overflow: auto; padding: 4px; background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); box-shadow: var(--shadow); animation: pop-in var(--dur-enter) var(--ease); }
-@keyframes pop-in { from { opacity: 0; transform: translateY(-4px); } }
+/* Entrances move a few pixels and never fade, so text keeps its contrast from the first frame. */
+@keyframes pop-in { from { transform: translateY(-4px); } }
 .menu-item { display: flex; justify-content: space-between; align-items: center; gap: 24px; width: 100%; min-height: 32px; border: 0; background: none; text-align: left; padding: 4px 8px; border-radius: var(--radius); cursor: pointer; font-size: 13px; }
 .menu-item:hover:not(:disabled, [aria-disabled="true"]), .menu-item:focus-visible { background: var(--control); outline: none; }
 .menu-item:disabled, .menu-item[aria-disabled="true"] { color: var(--muted); opacity: .6; cursor: default; }
@@ -269,7 +270,7 @@ a { color: var(--text); text-underline-offset: 2px; }
 
 .backdrop { position: fixed; inset: 0; z-index: 40; background: var(--scrim); display: flex; align-items: flex-start; justify-content: center; padding: 9vh 16px 16px; overflow: auto; }
 .dialog { width: min(480px, 100%); background: var(--bg); border: 1px solid var(--border-strong); border-radius: var(--radius-lg); padding: 24px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 16px; animation: rise-in var(--dur-enter) var(--ease); }
-@keyframes rise-in { from { opacity: 0; transform: translateY(8px); } }
+@keyframes rise-in { from { transform: translateY(6px); } }
 .dialog-wide { width: min(1000px, 100%); }
 .dialog h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0; line-height: 1.35; }
 .dialog h3 { margin: 8px 0 0; font-size: 13px; font-weight: 600; }

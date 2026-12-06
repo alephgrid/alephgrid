@@ -49,8 +49,9 @@ and the canvas grid reads the same tokens and repaints when the theme changes.
 Shape and motion are tokens too: `--radius` 4 px for controls and rows, `--radius-lg` 8 px for
 floating surfaces (menus, popovers, dialogs, toasts, cards), which is a 4 px row inside 4 px of
 padding; `--ease` `cubic-bezier(0.22, 1, 0.36, 1)` with `--dur-fast` 140 ms for hover and press and
-`--dur-enter` 200 ms for a menu or dialog that fades and rises a few pixels. Nothing loops,
-lifts or scales on hover; a pressed button scales to 0.98. Reduced motion turns all of it off.
+`--dur-enter` 200 ms for a menu, dialog or toast that rises a few pixels (no fade, so text keeps
+its contrast from the first frame). Nothing loops, lifts or scales on hover; a pressed button
+scales to 0.98. Reduced motion turns all of it off.
 
 The direction is "Redline and Ledger": the product is about inspection and evidence, so it
 borrows from proofreading marks, legal redlines, accounting ledgers and code review, not from
