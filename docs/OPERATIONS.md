@@ -579,7 +579,31 @@ PostgreSQL database. Without `--control-db`, nodes share revocations only.
   check it with the server's `/.well-known/alephgrid/keys.json`.
 - `--anchor-url URL` posts the receipt chain's head (sequence number and hash, signed with the
   receipt key) every `--anchor-minutes` (10) when it moved. Whoever keeps those heads can
-  later show that history before them was not rewritten.
+  later show that history before them was not rewritten. The post also carries the receipt
+  log's newest checkpoint and a consistency proof, so the anchor can be a witness
+  (`<witness>/anchor`).
+
+### Receipt log, witnesses and public anchors
+
+The receipts also form a Merkle log with signed checkpoints
+([SECURITY.md](SECURITY.md#tamper-evidence)).
+
+| Flag | Default | What |
+|---|---|---|
+| `--log-origin NAME` | `<public host>/receipts` at first start | the log's name in its checkpoints |
+| `--checkpoint-seconds N` | 60 | a checkpoint this often while receipts arrive (and at every sign-off); 0: only at sign-off |
+| `--seal-minutes N` | 60 | a sealed checkpoint (ML-DSA-65 and SLH-DSA too) this often; sealed ones go to the anchors |
+| `--witness "KEY URL"` | none | a witness (repeat); `alephgrid witness init` prints its key |
+| `--witness-quorum N` | 1 with witnesses | cosignatures before a checkpoint is published |
+| `--tsa-url URL` | off | RFC 3161 time-stamps of sealed checkpoints (hash only) |
+| `--ots-calendar URL` | off | OpenTimestamps calendars (repeat; hash only) |
+| `--verify-every INTERVAL` | 1h | scheduled self-verification; `off` to stop |
+
+Run a witness on another machine: `alephgrid witness init --dir w --name audit.example.com`,
+`alephgrid witness watch --dir w --log "$(curl -s https://grid.example.com/.well-known/alephgrid/log.pub | jq -r .verifier_key)"`,
+`alephgrid witness serve --dir w --listen 0.0.0.0:7880` behind TLS, then start the server with
+`--witness "<printed key> https://audit.example.com/"`. Rotate a signing key with the server
+stopped: `alephgrid keys rotate-signing receipts` (or `checkpoints`, `evidence`, `root`).
 
 ## Linked Postgres tables
 

@@ -282,7 +282,11 @@ Evidence pack, or with `GET /api/workbooks/{id}/evidence?from=MS&to=MS` and
 | `policy/approval_rules.json` | the space's approval rules in force now and when the period began, and each change in the period with its digests (from the changes' receipts) |
 | `policy/<table>.json` | other per-space policy, check or lock tables of the control database, when they exist (columns that could hold a secret are left out) |
 | `audit.jsonl`, `members.json`, `people.json`, `agents.json` | the scope's audit log in the period; roles when the pack was made; the people and agents it names |
-| `manifest.json`, `manifest.sig.json` | every file with its SHA-256; the receipt key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256 |
+| `keys/log.pub.json`, `keys/evidence.pub.json`, `keys/signing-keys.json` | the checkpoint and evidence keys, and every signing key with its use, signed by the root key ([Signing keys](#signing-keys)) |
+| `log/checkpoint.txt`, `log/range.json`, `log/checkpoint.cose.json` | a checkpoint of the receipt log that covers the period, the hashes left and right of the period's receipts (they rebuild its root), and the checkpoint as COSE_Sign1 |
+| `log/sealed/` | sealed checkpoints made in the period and their public anchors (`.tsr`, `.ots`), with each checkpoint's text alone for `openssl ts -verify` and `ots verify` |
+| `manifest.json`, `manifest.sig.json` | every file with its SHA-256, its Merkle root and its proof, and the pack's content id; the evidence key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256 |
+| `manifest.cose`, `manifest.mldsa.cose` | the same signatures as COSE_Sign1 messages over `manifest.json` (detached payload) |
 | `README.md`, `verify_receipts.py` | how to verify it, and a checker that needs only Python 3 |
 
 What it shows and withholds:
@@ -297,17 +301,194 @@ What it shows and withholds:
   and the manifest's `notes` say so.
 - A workbook of a space that cannot be opened is left out and named in the notes.
 
-How to check one: `alephgrid evidence verify PACK.zip --public-key receipts.pub.json` (the
-key the server publishes at `/.well-known/alephgrid/receipts.pub`, or a copy kept earlier)
-checks the manifest signature, every file's SHA-256 and the chain: consecutive numbers, links,
-each full receipt's hash recomputed from its body, every Ed25519 signature and every ML-DSA-65
-signature of a full receipt. Without Alephgrid, `python3 verify_receipts.py` in the unzipped
-pack checks the files and the chain, and the signatures when the `cryptography` package is
-installed. A pack proves only what the key's holder signed: trust the key first.
+How to check one: `alephgrid evidence verify PACK.zip --keys signing-keys.json` (the list the
+server publishes at `/.well-known/alephgrid/signing-keys.json`, or a copy kept earlier; or
+`--public-key receipts.pub.json` for the receipt key alone) checks the manifest signatures
+(Ed25519, ML-DSA-65, COSE), every file's SHA-256 and Merkle root and the content id, the chain
+(consecutive numbers, links, each full receipt's hash recomputed from its body, every Ed25519
+signature, every ML-DSA-65 signature of a full receipt, key changes only at rotation receipts),
+that the period's receipts rebuild the root of the log checkpoint and that the checkpoint is
+signed, and each sealed checkpoint with its anchors. `--only PATH` checks one file alone.
+Without Alephgrid, `python3 verify_receipts.py` in the unzipped pack checks the files, the
+content id, the chain and the rebuilt checkpoint root, and the Ed25519 signatures when the
+`cryptography` package is installed. A pack proves only what the keys' holder signed: trust the
+keys first, and compare the checkpoint with one a witness cosigned.
+
+Packs made before the receipt log (format 1: signed with the receipt key, no `log/`, no content
+id) still verify as they were made.
 
 Exporting a pack is audited (`evidence_exported`, with the manifest's digest) and appends an
 `evidence` receipt naming that digest, so the ledger records which packs were given out. The
 response carries the receipt's number in `X-Alephgrid-Receipt`.
+
+## Tamper evidence
+
+A hash chain signed by the server proves only that the server's story is consistent with
+itself: whoever holds the key can rewrite and re-sign history, or show different histories to
+different people. The receipts therefore also go into a log that others can hold the server to.
+
+| Threat | What defeats it | Here |
+| --- | --- | --- |
+| Accidental corruption | The hash chain | Every receipt links to the one before |
+| Someone edits the control database without the keys | Signatures | Ed25519 and ML-DSA-65 on every receipt; the self-verification notices within an hour |
+| The operator rewrites old history | Checkpoints held by others, checked | Witnesses cosign only consistent checkpoints; approvers keep inclusion proofs; sealed checkpoints are time-stamped in public |
+| The operator shows different histories to different people | Witness cosignatures with a quorum | `--witness-quorum N`: only cosigned checkpoints are published; browsers check that the log only grows |
+| A later break of Ed25519 | Hash-based and lattice signatures | Sealed checkpoints carry SLH-DSA and ML-DSA-65; the root key is SLH-DSA |
+
+What no log can show: a write that never reached the ledger leaves no receipt. Receipts come
+from the component that commits the change, and linked sources carry their own commit evidence
+(track E) so an auditor can check the source too.
+
+### Receipt log
+
+Every receipt is a leaf of an RFC 9162 Merkle tree: the leaf is the canonical JSON of its
+envelope `{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}`
+(the chain `hash` covers the body and the link), and leaf `i` is receipt `i + 1`. The tree is
+written in the receipt's own transaction, as complete subtrees (`log_nodes`), so the server
+answers inclusion and consistency proofs in a few dozen lookups whatever the size. Receipts
+from before the log are added at the next start. The hash chain stays as it was.
+
+A **checkpoint** (C2SP `tlog-checkpoint`: origin, size, root) is signed with the checkpoint key
+as a C2SP signed note. One is made at every sign-off and every `--checkpoint-seconds` (60)
+while receipts arrive. Every `--seal-minutes` (60) one is **sealed**: it also carries ML-DSA-65
+and SLH-DSA signature lines (key ids over type `0xff` and the algorithm's name; verifiers that
+do not know them ignore them). A sealed checkpoint covers every earlier one through consistency,
+so the long-term signatures need not be on all of them.
+
+Read without signing in (hashes, sizes and signatures only, never what a receipt says):
+
+| Address | What |
+| --- | --- |
+| `/log/checkpoint` | the published checkpoint: the newest with `--witness-quorum` cosignatures (the newest of all when the quorum is 0), with its cosignature lines |
+| `/log/tile/<L>/<N>[.p/<W>]` | C2SP hash tiles (height 8, from the stored subtrees); `/log/tile/entries/…` (the leaf entries) only for instance admins |
+| `/log/proof/inclusion?index=&size=`, `/log/proof/consistency?old=&new=` | proofs, base64 hashes |
+| `/.well-known/alephgrid/log.pub` | the checkpoint keys: the C2SP verifier key witnesses use, the ML-DSA-65 and SLH-DSA keys, the witnesses and the quorum |
+
+The origin is `--log-origin`, else `<public host>/receipts` at first start, then kept (witnesses
+know the log by it).
+
+### Inclusion proofs for the approver
+
+The review page's receipt card has **Download proof**: `GET
+/api/workbooks/{id}/changesets/{changeset}/receipt[?which=revert]` (whoever may see the change;
+instance admins: `GET /api/admin/receipts/{seq}/proof`). The bundle holds the receipt, its leaf,
+a checkpoint that includes it (a witnessed one when there is one), the inclusion proof, the
+keys, the COSE forms, and, once a sealed checkpoint covers it, the inclusion proof into that one
+with its public anchors. `alephgrid receipts verify-proof FILE --log-key KEY` checks it offline:
+the receipt's hash and signatures, its leaf, the proof to the checkpoint's root, the checkpoint's
+signature, each witness's cosignature (`--witness-key`), the COSE signatures, and the sealed
+checkpoint's three signatures and anchors.
+
+The page also checks the log from the browser: it keeps the last checkpoint it saw (origin, size,
+root) and asks for a consistency proof to the published one, which it verifies itself (SHA-256 in
+the browser). A log that shrank, or another root for a size it saw, is shown as a warning.
+
+`alephgrid receipts verify FILE --public-key receipts.pub --checkpoint checkpoint.txt --log-key
+KEY` checks an exported ledger against a checkpoint: its first `size` receipts must rebuild the
+checkpoint's root.
+
+### Witnesses
+
+A witness is a small service the customer runs: `alephgrid witness init --dir DIR --name NAME`
+(prints its verifier key), `alephgrid witness watch --dir DIR --log <log key>`, then `alephgrid
+witness serve --dir DIR` (C2SP `tlog-witness`: `POST /add-checkpoint` with the old size, a
+consistency proof and the signed checkpoint). It cosigns (`cosignature/v1`, Ed25519) only when
+the proof shows the size it last cosigned is a prefix of the new checkpoint, and it writes the
+new checkpoint to disk before answering. It answers 409 with its own size when the old size is
+not it, 422 for a failing proof, 403 when the log's signature does not verify and 404 for a log
+it does not watch. A witness behind a firewall polls instead (`alephgrid witness poll --server
+URL --every 300`) and posts its cosignature to `/log/cosign`.
+
+The server sends every new checkpoint to each `--witness "<verifier key> <url>"` and keeps the
+cosignatures that verify. With `--witness-quorum N` (default 1 when a witness is set) it
+publishes only checkpoints N witnesses cosigned, and a receipt's proof counts as witnessed once
+its checkpoint has them. The anchor setting can point at a witness too: `--anchor-url
+<witness>/anchor` sends the checkpoint and a consistency proof with the chain head, and the
+witness answers with its cosignature. Not done: post-quantum witness keys (C2SP's ML-DSA-44
+cosignatures), and witness networks other than ones the customer runs.
+
+### Public anchors
+
+Hash only, opt-in, URLs from the server's configuration only:
+
+- `--tsa-url URL`: each sealed checkpoint's SHA-256 (of its text) is time-stamped by an RFC 3161
+  authority. The token's imprint, nonce and signature (with the certificate in the token: RSA
+  PKCS#1 v1.5 or ECDSA P-256/P-384) are checked when it arrives and at every self-verification;
+  the authority's certificate chain is checked with `openssl ts -verify -CAfile …`.
+- `--ots-calendar URL` (repeat): the same hash goes to OpenTimestamps calendars. The pending
+  proof is kept and asked for again hourly until it names a Bitcoin block; only calendars from
+  the configuration are asked. The server evaluates the proof's operations and records the
+  block height and the Merkle root the block must have; `ots verify` checks that against a
+  Bitcoin node. The blockchain is a notary here, never the database.
+
+### COSE and SCITT shapes
+
+Receipts and checkpoints also exist as COSE_Sign1 messages (RFC 9052), with Ed25519 (algorithm
+-19, RFC 9864) and ML-DSA-65 (-49, RFC 9964, empty context):
+
+- a **signed statement** (RFC 9943): the receipt without its signatures as the payload
+  (`application/vnd.alephgrid.receipt+json`), the receipt key's id, and CWT claims with the log's
+  origin as issuer and `receipt/<seq>` as subject;
+- a **receipt** (COSE Receipts, RFC 9162 SHA-256 tree, `vds` 1): the inclusion proof in the
+  unprotected header (`vdp`, key -1) and the tree root as the detached payload, signed with the
+  checkpoint key;
+- the **checkpoint** text as a payload (`text/x.tlog.checkpoint`), and the evidence pack's
+  manifest as a detached payload signed with the evidence key.
+
+The proof bundle and the evidence pack carry them; `alephgrid receipts verify-proof` and
+`alephgrid evidence verify` check them. Registration with an outside SCITT transparency service
+is not done.
+
+### Signing keys
+
+One key set per use, in `.control/keys/` (0600, made at first start):
+
+| Use | Algorithms | Files | Signs |
+| --- | --- | --- | --- |
+| receipts | Ed25519, ML-DSA-65 | `receipts.key`, `receipts.mldsa.key` | every receipt; COSE signed statements |
+| checkpoints | Ed25519; ML-DSA-65 and SLH-DSA-SHA2-128s on sealed ones | `log.key`, `log.mldsa.key`, `log.slhdsa.key` | every checkpoint; COSE receipts |
+| evidence | Ed25519, ML-DSA-65 | `evidence.key`, `evidence.mldsa.key` | evidence pack and backup manifests |
+| root | SLH-DSA-SHA2-128s (FIPS 205, hash-based) | `root.slhdsa.key` | the list of keys and every rotation |
+
+`/.well-known/alephgrid/signing-keys.json` lists every key with its use, the retired ones, and
+the root key's signature over the list; `receipts.pub`, `log.pub` and `evidence.pub` serve each
+set. SLH-DSA comes from the pinned `slh-dsa` crate (RustCrypto).
+
+`alephgrid keys rotate-signing receipts|checkpoints|evidence|root` (server stopped) makes new keys
+and records the rotation as a `key` receipt, signed with the old receipt key, holding the old and
+new public keys and the root key's SLH-DSA signature over both (a root rotation is signed by the
+old and the new root). The old public keys stay published under `previous`; a chain verifier
+accepts a change of receipt key only right after a rotation receipt naming the new key. A
+rotation that stops half way is finished or undone at the next start. Backups with keys
+(`--include-keys`) carry every key set. Not done: keeping the root key offline or in a KMS or
+HSM (it is a file like the others).
+
+### Self-verification
+
+Every `--verify-every` (1h; `off` to stop) the server checks its own record: the chain (numbers,
+links, hashes, every signature), that the receipts rebuild the root of every checkpoint, that
+the stored tree gives the same root and a valid consistency proof, the signatures of new
+checkpoints (all three on sealed ones) and of witness cosignatures, and every anchor. A run
+continues from where the last one stopped; once a day, and on **Verify now** (Administration →
+Receipt log, `POST /api/admin/log/verify`), it starts from the first receipt. The outcome shows
+in Administration, in `/readyz` (`ledger`: `ok`, `pending`, `failed`, `stale`; `failed` or
+`stale` make the status `degraded`, never unready) and in the metrics
+(`alephgrid_ledger_verification_state`, `alephgrid_ledger_verification_ok`,
+`alephgrid_ledger_verifications_total`, `alephgrid_ledger_last_verification_timestamp_seconds`).
+A failure sends `ledger.verification_failed` to `--notify-webhook` (entry numbers and what is
+wrong, never what a receipt says), then at most once a day while it lasts.
+
+### Content-addressed packs and backups
+
+An evidence pack and an online backup are each named by their content id: the RFC 9162 root
+over one entry per file, `path + "\n" + bytes + "\n" + root + "\n"` in path order, where a file's
+root is the Merkle root over its 64 KiB chunks. The manifest lists every file with its SHA-256,
+root, index and inclusion proof, so any single file (or chunk) can be checked alone against the
+content id, which the evidence key signs through the manifest. Packs: `alephgrid evidence verify
+PACK --only PATH`. Backups: the directory is `backup-<ms>-<first 32 hex digits of the content
+id>`, the manifest is signed (`manifest.sig.json`, evidence key), and `alephgrid backup verify DIR
+--evidence-key evidence.pub` checks the files, the content id, the name and the signature. Older
+backups and packs, without content ids, still verify and restore.
 
 ## Controls report
 

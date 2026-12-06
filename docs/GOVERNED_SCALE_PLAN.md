@@ -246,9 +246,9 @@ Scale: the pack reads one workbook at a time on a reader connection (verifying l
 of the tables. Changesets are exported as stored, so columns later tracks add travel without
 changes here; other workbook tables named `_rf_*check*` or `_rf_*lock*`, and per-space
 `*polic*`, `*check*` or `*lock*` tables with a `space_id` in the control database, are picked up
-by name. Not done yet: a pack signed by a key other than the receipt key, scheduled backups of
-realms other than `default`, and pushing backups off the host (copy them with any file tool;
-`backup verify` checks the copies).
+by name. Since track H, packs are signed by the evidence key, apart from the receipt key. Not
+done yet: scheduled backups of realms other than `default`, and pushing backups off the host
+(copy them with any file tool; `backup verify` checks the copies).
 
 ## Track F: evidence, key figures and exposure (December 2026)
 
@@ -732,6 +732,57 @@ Changes from the sketch above, and why:
   says an edit made between the last check and the write is overwritten.
 - Every review page, sign-off sentence and write-back dialog states the target's guarantee
   (`connectors::guarantee`). The whole ladder, setup and test variables: docs/CHANGE_TARGETS.md.
+
+## Track H: tamper evidence anyone can check (December 2026)
+
+A signed hash chain proves only that the server's story is consistent with itself. Track H adds
+what lets others hold the server to it, without breaking a receipt or pack made before.
+
+**H1. Receipt log.** An RFC 9162 Merkle tree over every receipt, written in the receipt's own
+transaction as complete subtrees (`log_nodes`), with C2SP checkpoints signed by a checkpoint
+key of their own: at every sign-off and every minute while receipts arrive; sealed hourly with
+ML-DSA-65 and SLH-DSA too. C2SP tiles, inclusion and consistency proofs are public (hashes
+only). The hash chain stays as a compatibility view; older receipts join the tree at start.
+
+**H2. Inclusion proofs for the approver.** A proof bundle per receipt (Download proof on the
+receipt card), checked offline by `alephgrid receipts verify-proof`; the browser keeps the last
+checkpoint it saw and verifies a consistency proof to the published one.
+
+**H3. Witnesses.** `alephgrid witness` (init, watch, serve, poll) cosigns only consistent
+checkpoints (C2SP tlog-witness, `cosignature/v1`); `--witness` and `--witness-quorum` make the
+server publish only cosigned checkpoints; `--anchor-url` can point at a witness's `/anchor`.
+
+**H4. Public anchors, hash only.** RFC 3161 time-stamps (`--tsa-url`) and OpenTimestamps
+calendars (`--ots-calendar`) for sealed checkpoints; tokens checked on arrival and on every
+self-verification; pending OpenTimestamps proofs upgraded hourly.
+
+**H5. COSE and SCITT.** Receipts as COSE_Sign1 signed statements (Ed25519 and ML-DSA-65),
+inclusion proofs as COSE receipts, checkpoints and pack manifests as COSE_Sign1; checked by the
+offline verifiers.
+
+**H6. Separate keys.** Receipts, checkpoints, evidence and a root key (SLH-DSA, hash-based) that
+signs the key list at `/.well-known/alephgrid/signing-keys.json` and every rotation; rotation
+(`alephgrid keys rotate-signing`) is a receipt, and verifiers follow it.
+
+**H7. Self-verification.** Every hour: chain, log, signatures and anchors; a full pass daily;
+`/readyz` (`ledger`), metrics, Administration → Receipt log and a webhook alert on failure.
+
+**H8. Content addressing.** Evidence packs (format 2) and online backups named by the Merkle root
+over their files, with per-file roots and proofs in a signed manifest, so one file can be
+checked alone.
+
+**Track H as built (December 2026).** All eight parts are in: `alephgrid-auth` holds the pure
+parts (`merkle`, `note`, `cbor`, `cose`, `slh`) with published test vectors (RFC 6962/9162
+trees, the Go signed-note example, RFC 8949 CBOR, a COSE_Sign1 cross-checked with OpenSSL); the
+server holds `governance/{tlog,witness,anchors,signing,selfcheck}.rs`. Details:
+[SECURITY.md](SECURITY.md#tamper-evidence). Scale: an append adds about two rows to `log_nodes`
+and `log2(n)` lookups; a proof costs `log2(n)^2` lookups at worst; a checkpoint is one Ed25519
+signature, a sealed one an SLH-DSA signature too (a background task, hourly). Evidence packs
+carry one range proof for the whole period (`log2(n)` hashes), not one proof per receipt.
+Not done yet: post-quantum witness keys, registration with an outside SCITT service, keeping
+the root key in a KMS or offline, checking the TSA certificate chain inside Alephgrid (OpenSSL
+does it), comparing an OpenTimestamps commitment with a Bitcoin block inside Alephgrid (`ots
+verify` does it), drift detection for writes that skip the ledger.
 
 ## Later
 
