@@ -224,3 +224,61 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     assert_eq!(old.get("/api/me").await.0, 200);
     restored.stop().await;
 }
+
+/// Track D1: scheduled backups go to --backup-dir, keep the newest --backup-keep, are recorded
+/// (status, readiness, metrics, audit), and `backup verify` finds a damaged one.
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_backups_rotate_are_recorded_and_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let backups = elsewhere.path().join("backups");
+    let b2 = backups.clone();
+    let server = TestServer::start_with(dir.path(), move |c| {
+        c.backup_dir = Some(b2);
+        c.backup_every = Some(std::time::Duration::from_secs(1));
+        c.backups_kept = 2;
+    })
+    .await;
+    let wb = server.create_workbook("ledger").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 42 AS n" })).await;
+    ws.close().await;
+    let schedule = alephgrid_server::backup::start_schedule(&server.state).expect("a schedule");
+    let listed = || alephgrid_server::backup::list(&backups).unwrap_or_default();
+    eventually("three scheduled backups", || server.state.metrics.counter("alephgrid_backups_total", &[("trigger", "schedule"), ("result", "ok")]) >= 3).await;
+    schedule.abort();
+    assert_eq!(listed().len(), 2, "only the newest two are kept");
+    assert!(!dir.path().join(".backups").exists(), "nothing went to the data directory");
+    let (s, status) = server.get("/api/admin/backups/status").await;
+    assert_eq!(s, 200, "{status}");
+    assert_eq!(status["last_trigger"], "schedule");
+    assert_eq!(status["consecutive_failures"], 0);
+    assert_eq!(status["every_seconds"], 1);
+    let (_, ready) = server.get("/readyz").await;
+    assert_eq!(ready["checks"]["backups"], "ok", "{ready}");
+    let (_, list) = server.get("/api/admin/backups").await;
+    let name = list[0]["name"].as_str().unwrap().to_string();
+    let (s, v) = server.get(&format!("/api/admin/backups/{name}/verify")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["problems"], json!([]), "{v}");
+    let (_, audit) = server.get("/api/admin/audit?limit=50").await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "backup_created" && e["actor"] == "system" && e["detail"]["trigger"] == "schedule"), "{audit}");
+    let metrics = server.request(Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("alephgrid_backup_state{state=\"ok\"} 1"), "{metrics}");
+
+    // Every backup in the folder checks out, deep too; a changed file is found.
+    let verified = alephgrid_server::backup::verify(&backups.join(&name), true).unwrap();
+    assert!(verified.ok(), "{:?}", verified.problems);
+    assert_eq!(verified.workbooks, 1);
+    let db = backups.join(&name).join(&wb).join("data.duckdb");
+    let mut bytes = std::fs::read(&db).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&db, bytes).unwrap();
+    let damaged = alephgrid_server::backup::verify(&backups.join(&name), false).unwrap();
+    assert!(damaged.problems.iter().any(|p| p.contains("damaged")), "{:?}", damaged.problems);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_alephgrid")).args(["backup", "verify", backups.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success(), "backup verify must fail on a damaged backup: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("DAMAGED"));
+    server.stop().await;
+}

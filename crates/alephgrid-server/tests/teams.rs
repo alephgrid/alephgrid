@@ -1472,3 +1472,98 @@ async fn local_mode_changes_need_the_local_session() {
     assert_eq!(reader.post("/api/auth/local/redeem", json!({ "ticket": "1.2.3" })).await.0, 403);
     server.stop().await;
 }
+
+/// Track D2: an auditor reads a space's workbooks, history, changesets, checks, locks and rules,
+/// and exports an evidence pack that verifies offline; it changes, decides and configures
+/// nothing, and other spaces stay not found. Viewers and editors do not export evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn auditors_read_and_export_evidence_but_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (wa, wb, alpha, beta, org) = (t.wa.clone(), t.wb.clone(), t.alpha.clone(), t.beta.clone(), t.org.clone());
+    let code = t.admin.invite(&org, "auditor@example.com", Some(&alpha), Some("auditor")).await;
+    let auditor = t.server.accept(&code, "auditor", PASSWORD).await;
+    let (_, list) = auditor.get("/api/workbooks").await;
+    assert_eq!(list.as_array().unwrap().iter().map(|w| w["role"].clone()).collect::<Vec<_>>(), vec![json!("auditor")]);
+    for path in [
+        format!("/api/workbooks/{wa}"),
+        format!("/api/workbooks/{wa}/changesets"),
+        format!("/api/workbooks/{wa}/checks"),
+        format!("/api/workbooks/{wa}/locks"),
+        format!("/api/spaces/{alpha}/members"),
+        format!("/api/spaces/{alpha}/policy"),
+    ] {
+        let (s, v) = auditor.get(&path).await;
+        assert_eq!(s, 200, "an auditor reads {path}: {v}");
+    }
+    let refused: Vec<(Method, String, Option<Value>)> = vec![
+        (Method::PATCH, format!("/api/workbooks/{wa}"), Some(json!({ "name": "renamed" }))),
+        (Method::DELETE, format!("/api/workbooks/{wa}"), None),
+        (Method::POST, format!("/api/workbooks/{wa}/duplicate"), None),
+        (Method::POST, "/api/workbooks".into(), Some(json!({ "name": "new", "space": alpha }))),
+        (Method::PUT, format!("/api/workbooks/{wa}/descriptions"), Some(json!([]))),
+        (Method::POST, format!("/api/workbooks/{wa}/checks"), Some(json!({ "name": "c", "sql": "SELECT true AS ok" }))),
+        (Method::POST, format!("/api/workbooks/{wa}/locks"), Some(json!({ "table": "t", "date_column": "n", "through": "2024-01-31" }))),
+        (Method::PUT, format!("/api/spaces/{alpha}/policy"), Some(json!({ "rules": [] }))),
+        (Method::POST, format!("/api/workbooks/{wa}/changesets/none/decide"), Some(json!({ "approve": true }))),
+        (Method::POST, format!("/api/workbooks/{wa}/changesets/none/revert"), None),
+        (Method::POST, "/api/agents".into(), Some(json!({ "name": "agent", "days": 1, "space": alpha }))),
+        (Method::POST, format!("/api/spaces/{alpha}/tokens"), Some(json!({ "name": "t", "role": "viewer", "days": 1 }))),
+        (Method::PUT, format!("/api/spaces/{alpha}/members"), Some(json!({ "kind": "group", "principal": "analysts", "role": "viewer" }))),
+        (Method::PATCH, format!("/api/spaces/{alpha}"), Some(json!({ "name": "Renamed" }))),
+        (Method::GET, "/api/admin/controls".into(), None),
+        (Method::GET, format!("/api/orgs/{org}/controls"), None),
+    ];
+    for (method, path, body) in refused {
+        let (s, v) = auditor.send(method.clone(), &path, body).await;
+        assert_eq!(s, 403, "an auditor may not {method} {path}: {v}");
+    }
+    for path in [format!("/api/workbooks/{wb}"), format!("/api/workbooks/{wb}/evidence"), format!("/api/spaces/{beta}/evidence")] {
+        let (s, v) = auditor.get(&path).await;
+        assert_eq!(s, 404, "another space's {path} is not found: {v}");
+    }
+    for (who, s) in [("viewer", &t.viewer), ("editor", &t.editor)] {
+        assert_eq!(s.get(&format!("/api/workbooks/{wa}/evidence")).await.0, 403, "a {who} does not export evidence");
+    }
+    // The owner cannot make the auditor a deciding role, an approval rule's role or a token role.
+    assert_eq!(t.owner.send(Method::PATCH, &format!("/api/spaces/{alpha}"), Some(json!({ "decide_role": "auditor" }))).await.0, 400);
+    assert_eq!(t.owner.send(Method::POST, &format!("/api/spaces/{alpha}/tokens"), Some(json!({ "name": "t", "role": "auditor", "days": 1 }))).await.0, 400);
+    // Over the WebSocket, reads work and changes are refused.
+    let mut ws = auditor.ws(&wa).await.unwrap();
+    assert!(ws.call("tables", json!({})).await.is_ok());
+    let e = ws.call("sheet_create", json!({ "name": "Nope" })).await.unwrap_err();
+    assert!(e.contains("permission"), "{e}");
+    ws.close().await;
+
+    // The space's pack downloads and verifies offline; a changed file is caught.
+    let res = auditor
+        .http
+        .get(auditor.url(&format!("/api/spaces/{alpha}/evidence")))
+        .header("Cookie", format!("alephgrid_session={}", auditor.cookie.clone().unwrap()))
+        .header("Origin", format!("http://{}", auditor.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers()["content-type"], "application/zip");
+    assert!(res.headers().contains_key("x-alephgrid-receipt"), "exporting leaves a receipt");
+    let pack = dir.path().join("pack.zip");
+    std::fs::write(&pack, res.bytes().await.unwrap()).unwrap();
+    let report = alephgrid_server::governance::evidence::verify_pack(&pack, None).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report.files >= 8, "{report:?}");
+    let unzipped = dir.path().join("pack");
+    zip::ZipArchive::new(std::fs::File::open(&pack).unwrap()).unwrap().extract(&unzipped).unwrap();
+    for f in ["README.md", "manifest.json", "manifest.sig.json", "keys/receipts.pub.json", "decisions.json", "policy/approval_rules.json", "verify_receipts.py"] {
+        assert!(unzipped.join(f).is_file(), "the pack holds {f}");
+    }
+    assert!(unzipped.join("changesets").join(format!("{wa}.json")).is_file());
+    assert!(!unzipped.join("changesets").join(format!("{wb}.json")).exists(), "nothing of another space");
+    std::fs::write(unzipped.join("decisions.json"), b"{}").unwrap();
+    let tampered = alephgrid_server::governance::evidence::verify_pack(&unzipped, None).unwrap();
+    assert!(tampered.problems.iter().any(|p| p.contains("decisions.json")), "{:?}", tampered.problems);
+    // Exporting is audited for the organization's admins.
+    let (_, audit) = t.admin.get(&format!("/api/orgs/{org}/audit?limit=20")).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "evidence_exported"), "{audit}");
+    t.server.stop().await;
+}
