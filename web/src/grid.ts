@@ -937,6 +937,9 @@ export class Grid {
     const last = Math.min(this.model.rowCount() - 1, this.rowAtContent(this.scrollY + this.bodyHeight()));
     this.ctx.font = `600 13px ${this.colors.ui}`;
     let w = this.ctx.measureText(cols[col].name).width + 48;
+    // Room for the column's label tag too, so a fitted header shows both (C1).
+    const tag = this.isSheet() ? "" : this.model.columnTag?.(cols[col].name) ?? "";
+    if (tag) { this.ctx.font = `500 9px ${this.colors.mono}`; w += this.ctx.measureText(tag).width + 14; }
     this.ctx.font = `13px ${this.colors.ui}`;
     for (let r = first; r <= last; r++) {
       let text: string | undefined;
@@ -1358,9 +1361,24 @@ export class Grid {
         ctx.fillText(col.name, x + w / 2, HEADER_H / 2 + 1);
         continue;
       }
+      let label = col.name;
+      const s = sortBy.get(col.name);
+      if (s) label += s.desc ? "  ↓" : "  ↑";
+      if (filtered.has(col.name)) label += "  ⧩";
+      // The column's label (C1), quietly: a small mono tag left of the menu arrow. Name and
+      // tag share the header: the name ends (with an ellipsis) before the tag, and when the
+      // column is too narrow for both, the tag gives way (the column menu still shows it).
+      let tag = this.model.columnTag?.(col.name) ?? "";
+      ctx.font = `500 9px ${colors.mono}`;
+      const tw = tag ? ctx.measureText(tag).width + 8 : 0;
+      ctx.font = `600 13px ${colors.ui}`;
+      const nameRoom = x + w - 22 - (x + 28);
+      if (tag && nameRoom - tw - 6 < Math.min(ctx.measureText(label).width, 40)) tag = "";
+      const nameEnd = tag ? x + w - 24 - tw - 6 : x + w - 22;
+      const clipLeft = Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth());
       ctx.save();
       ctx.beginPath();
-      ctx.rect(Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth()), 0, Math.max(0, x + w - 22 - Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth())), HEADER_H);
+      ctx.rect(clipLeft, 0, Math.max(0, nameEnd - clipLeft), HEADER_H);
       ctx.clip();
       ctx.textAlign = "left";
       ctx.fillStyle = colors.muted;
@@ -1369,22 +1387,12 @@ export class Grid {
       ctx.fillText(glyph, x + 8, HEADER_H / 2 + 1);
       ctx.fillStyle = colors.headerText;
       ctx.font = `600 13px ${colors.ui}`;
-      let label = col.name;
-      const s = sortBy.get(col.name);
-      if (s) label += s.desc ? "  ↓" : "  ↑";
-      if (filtered.has(col.name)) label += "  ⧩";
-      ctx.fillText(label, x + 28, HEADER_H / 2 + 1);
+      ctx.fillText(fitText(ctx, label, nameEnd - (x + 28)), x + 28, HEADER_H / 2 + 1);
       ctx.restore();
-      // The column's label (C1), quietly: a small mono tag left of the menu arrow, drawn
-      // over the name's end when the column is narrow. Restricted is inverted.
-      const tag = this.model.columnTag?.(col.name) ?? "";
-      if (tag && w >= 90) {
+      if (tag) {
         ctx.font = `500 9px ${colors.mono}`;
-        const tw = ctx.measureText(tag).width + 8;
         const tx = x + w - 24 - tw;
         const ty = HEADER_H / 2 - 7;
-        ctx.fillStyle = colors.headerBg;
-        ctx.fillRect(tx - 4, 1, tw + 6, HEADER_H - 2);
         ctx.strokeStyle = colors.muted;
         ctx.lineWidth = 1;
         if (tag === "RESTR") {
@@ -1417,6 +1425,17 @@ export class Grid {
     ctx.fillStyle = colors.headerBg;
     ctx.fillRect(0, 0, rhw - 1, HEADER_H - 1);
   }
+}
+
+/** `text` as drawn in `max` pixels with the context's font: whole, or cut with an ellipsis. */
+function fitText(ctx: CanvasRenderingContext2D, text: string, max: number): string {
+  if (ctx.measureText(text).width <= max) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(text.slice(0, mid).trimEnd() + "…").width <= max) lo = mid; else hi = mid - 1;
+  }
+  return lo > 0 ? text.slice(0, lo).trimEnd() + "…" : "";
 }
 
 export function sameRange(a: Range, b: Range): boolean {

@@ -1290,8 +1290,19 @@ export class WorkbookScreen {
   private async loadLabels(): Promise<void> {
     try {
       this.labels = await labelApi.list(this.meta.id);
+      // Columns not sized by hand widen for their label tag, so name and tag both show.
+      const widths = this.view && this.active?.kind === "table" ? this.tableWidths(this.view) : null;
+      if (widths && widths.join() !== this.grid.columnWidths().join()) this.grid.setColumns(widths);
       this.grid.invalidate();
     } catch { /* the labels are chrome; the table works without them */ }
+  }
+
+  /** Widths of the open table's columns: as sized by hand, else a default with room for the
+   *  column's label tag (C1) beside its name. */
+  private tableWidths(info: ViewInfo): number[] {
+    const saved = this.loadWidths();
+    const tagRoom = (name: string) => { const t = labelTag(labelOf(this.labels, info.spec.table, name)?.label); return t ? t.length * 6 + 14 : 0; };
+    return info.columns.map((c) => saved[c.name] ?? defaultWidth(c) + tagRoom(c.name));
   }
 
   private async reloadPresentation(table: string): Promise<void> {
@@ -1374,8 +1385,7 @@ export class WorkbookScreen {
       this.cache.columns = info.columns.length;
       this.cache.refresh();
     }
-    const saved = this.loadWidths();
-    this.grid.setColumns(info.columns.map((c) => saved[c.name] ?? defaultWidth(c)));
+    this.grid.setColumns(this.tableWidths(info));
     this.rowsEl.textContent = `${formatCount(info.row_count)} rows`;
     this.renderStale(info);
     void this.rpc.call("validations", { table: info.spec.table }).then(r => { this.rules = r; }).catch(() => { this.rules = []; });
