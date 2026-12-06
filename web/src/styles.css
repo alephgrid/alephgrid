@@ -523,7 +523,8 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible, select:
   .wb-cards { display: none; }
   .search { width: 100%; }
   .home-main { padding-top: 16px; }
-  .home-top { margin-bottom: 24px; }
+  .home-top { margin-bottom: 24px; flex-wrap: wrap; }
+  .home-top .search-box { order: 3; flex-basis: 100%; }
   .home-head h2 { font-size: 20px; }
   .menubar { max-width: calc(100vw - 80px); overflow-x: auto; scrollbar-width: none; }
   .appbar .tool, .appbar .theme-btn { display: none; }
