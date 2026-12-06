@@ -118,6 +118,33 @@ First match wins; no match falls back to one approver. Rule changes need an owne
 re-authentication, and leave a receipt. Rules live in the control database; evaluating them
 is O(rules) on metadata, never on rows.
 
+*Built.* `crates/alephgrid-server/src/governance/policy.rs`; tables `policy_rules` and
+`changeset_approvals` in the control database. A rule matches on `tables`, `kinds` (`insert`,
+`update`, `delete`, `create`, `descriptions`), `min_rows`/`max_rows`, `columns` (columns whose
+values an update sets: `changed_columns`, computed with the effect, not part of the digest),
+`tainted` and `agents` (connection ids). An `auto_approve` rule whose bounds fail (deletes,
+taint, a failing check, more rows than its ceiling, at most 100,000) does not apply; the next
+rule is asked, and the review page says why it was skipped. Period locks refuse such a change
+before any rule is asked.
+
+- Proposal: `block` refuses it and records nothing. `auto_approve` records the changeset, then
+  applies it through the same `apply_changeset` as a person (actor `policy:<rule id>`); the
+  `change` receipt carries `decided_by.policy` with the rule id, name and digest, and
+  `auto_approved: true`. People revert it as usual.
+- Decision: rules are asked again with the current list, so a stricter rule also covers
+  changesets already pending. `require`: each approval is checked (role, separation of duties
+  whatever the self-approval setting, the reviewed digest) and stored with the digest; before
+  the Nth, nothing applies, the person gets a `decision` receipt ("approval k of N"), and the
+  changeset stays `pending`. The Nth applies it; the `change` receipt lists every approver.
+  `block`: approval is refused. Rejection needs one person, as before.
+- People: `GET/PUT /api/spaces/{id}/policy` (the whole ordered list; PUT is owners only, people
+  only, recent sign-in; a `decision` receipt with each rule's digest and the list's digest). UI:
+  space *Settings → Approval rules…*; the review page shows the rule that applies and the
+  approvals so far, and the button says "Approve (k of N)".
+- Agents: `changeset_status` of a pending changeset carries `policy` (rule, approvals needed,
+  approvals so far). Local mode has one person, so rules that need two approvals never complete
+  there.
+
 ## Track C: what agents may read (F15, F16)
 
 **C1. Column labels and masking (F15).** Columns carry a label: `public`, `internal`,

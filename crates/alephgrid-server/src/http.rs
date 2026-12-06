@@ -217,6 +217,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/tokens", get(crate::auth::routes::list_tokens).post(crate::auth::routes::create_token))
         .route("/api/spaces/{id}/tokens/{token}", axum::routing::delete(crate::auth::routes::revoke_token))
         .route("/api/spaces/{id}/lake", get(crate::governance::lake::routes::list).post(crate::governance::lake::routes::create))
+        .route("/api/spaces/{id}/policy", get(crate::governance::policy::routes::get).put(crate::governance::policy::routes::put))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
         .route("/api/orgs", get(crate::auth::routes::list_orgs).post(crate::auth::routes::create_org))

@@ -1182,6 +1182,74 @@ export type LockVerification = { lock: PeriodLock,
  */
 intact: boolean, rows_now: number, digest_now: string, };
 
+export type RuleAction = "auto_approve" | "require" | "block";
+
+export type RuleMatch = { 
+/**
+ * The change touches one of these tables (letter case ignored).
+ */
+tables: Array<string>, 
+/**
+ * The change does one of these: `insert`, `update`, `delete`, `create` (a new table),
+ * `descriptions`.
+ */
+kinds: Array<string>, 
+/**
+ * It touches at least this many rows (inserted + updated + deleted).
+ */
+min_rows?: number, 
+/**
+ * It touches at most this many rows.
+ */
+max_rows?: number, 
+/**
+ * It changes the values of one of these columns (letter case ignored).
+ */
+columns: Array<string>, 
+/**
+ * Only changes from a tainted run (`true`), or only from an untainted one (`false`).
+ */
+tainted?: boolean, 
+/**
+ * Proposed by one of these agent connections (ids).
+ */
+agents: Array<string>, };
+
+export type PolicyRule = { 
+/**
+ * Given by the server when the rule is first saved.
+ */
+id: string, name: string, match: RuleMatch, action: RuleAction, 
+/**
+ * `require`: how many different people approve (1 to 5).
+ */
+approvals?: number, 
+/**
+ * `require`: the least role of each approver (`editor` or `owner`); default the space's
+ * deciding role.
+ */
+role?: SpaceRole, 
+/**
+ * `auto_approve`: most rows the change may touch (default 1,000, at most 100,000).
+ */
+max_rows?: number, };
+
+export type SpacePolicy = { rules: Array<PolicyRule>, 
+/**
+ * SHA-256 over the rules' digests in order: the policy in force.
+ */
+digest: string, updated_by?: string, updated_at?: number, };
+
+export type Approval = { 
+/**
+ * `user:<id>` or `local`.
+ */
+approver: string, role: SpaceRole, 
+/**
+ * The effect digest the person approved.
+ */
+digest: string, rule?: string, at_ms: number, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

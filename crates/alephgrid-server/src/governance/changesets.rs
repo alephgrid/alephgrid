@@ -10,15 +10,22 @@
 //!
 //! Write policy (§6.1): at most [`MAX_PENDING`] pending changesets per connection and
 //! [`MAX_ROWS`] rows touched per changeset; destructive operations cannot be proposed.
+//!
+//! Approval policy (docs/GOVERNED_SCALE_PLAN.md B3, [`super::policy`]): the space's rules
+//! route each changeset. `block` refuses it at proposal; `auto_approve` applies it at
+//! proposal, decided by the rule (bounded); `require` asks for N different people and applies
+//! on the Nth approval. No rule: one person decides.
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use crate::auth::store::AgentConnection;
-use crate::auth::{Cap, Principal};
+use crate::auth::{Cap, Principal, SpaceRole};
 use crate::sched::Class;
 use crate::state::{Shared, Work};
 use alephgrid_core::{ChangeOp, Changeset, NewChangeset};
+
+use super::policy::{self, Approval, Facts, Route, RuleAction};
 
 /// Rows shown per kind in a preview.
 pub const SAMPLE: usize = 50;
@@ -105,7 +112,12 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     let op = p.op.clone();
     let (title, rationale, op_id, supersedes, run, taint) = (p.title.trim().to_string(), p.rationale.clone(), p.operation_id.clone(), p.supersedes.clone(), p.run.clone(), p.taint.clone());
     let who = proposer.clone();
-    let cs = on_workbook(state, workbook, Class::Bulk, move |wb| {
+    // The space's approval rules (control database), asked once the effect is known.
+    let rules = {
+        let (s, sp) = (state.clone(), conn.space_id.clone());
+        tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
+    };
+    let (cs, auto) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Changeset, Option<(policy::PolicyRule, u64)>)> {
         let effect = wb.preview_change(&who, &op, SAMPLE)?;
         let touched: u64 = effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
         if touched > MAX_ROWS {
@@ -114,10 +126,29 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if touched == 0 && effect.tables.iter().all(|t| !t.created) {
             bail!(crate::auth::bad_request("this change would change nothing; check its conditions"));
         }
-        wb.create_changeset(
+        let draft = Changeset {
+            id: String::new(), op: op.clone(), title: title.clone(), rationale: rationale.clone(), proposer: who.clone(), run: run.clone(), effect: effect.clone(),
+            taint: taint.clone(), state: "pending".into(), reason: None, decided_by: None, decided_at: None, applied_revision: None, supersedes: None, operation_id: None, created_at: 0,
+        };
+        let route = policy::route(&rules, &Facts::of(&draft));
+        if let (Some(RuleAction::Block), Some(r)) = (route.action(), &route.rule) {
+            bail!(crate::auth::bad_request(format!("the space's approval rule {:?} refuses this change; nothing was recorded", r.name)));
+        }
+        let cs = wb.create_changeset(
             NewChangeset { op: &op, title: &title, rationale: &rationale, proposer: &who, run: run.as_deref(), taint: &taint, supersedes: supersedes.as_deref(), operation_id: op_id.as_deref() },
             &effect,
-        )
+        )?;
+        // Automatic approval (bounded by the rule, see policy.rs): the same apply a person's
+        // approval runs, decided by the rule. A retry with the same operation id finds the
+        // changeset already decided and leaves it.
+        if let (Some(RuleAction::AutoApprove), Some(r), "pending") = (route.action(), route.rule, cs.state.as_str()) {
+            let decider = format!("policy:{}", r.id);
+            return match wb.apply_changeset(&cs.id, &decider) {
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)))),
+                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None)),
+            };
+        }
+        Ok((cs, None))
     })
     .await?;
     // The inbox index (control database).
@@ -130,9 +161,39 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         })
         .await??;
     }
+    if cs.state != "pending" {
+        // Decided at proposal by an automatic rule (applied, or stale or failed on the way).
+        let (s, i, by, st, r) = (state.clone(), cs.id.clone(), cs.decided_by.clone().unwrap_or_default(), cs.state.clone(), json!({ "reason": cs.reason }));
+        let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, &st, &by, Some(&r))).await;
+    }
+    let mut auto_receipt = None;
+    if let Some((rule, revision)) = &auto {
+        if let Ok(h) = state.get(workbook) {
+            let _ = h.events.send(crate::ws::Event::TablesChanged { origin: 0, revision: *revision });
+        }
+        auto_receipt = state.auth.receipt(
+            "change",
+            Some(&conn.space_id),
+            Some(workbook),
+            &format!("policy:{}", rule.id),
+            json!({ "changeset": cs.id, "state": cs.state, "proposer": proposer, "auto_approved": true,
+                    "decided_by": { "policy": { "rule": rule.id, "name": rule.name, "digest": rule.digest(), "space": conn.space_id } },
+                    "base_revision": cs.effect.base_revision, "applied_revision": revision, "digest": cs.effect.digest,
+                    "tables": alephgrid_core::changeset::effect_summary(&cs.effect), "op": cs.op,
+                    "replay": "the effect digest and the stored op; revert within retention" }),
+        );
+    }
     notify(state, workbook, &cs.id, &cs.state);
     super::plane::changeset_event(state, workbook, &cs.id, &cs.state, Some(&cs.title), Some(&alephgrid_core::changeset::effect_summary(&cs.effect)));
     let mut v = view(workbook, &cs);
+    if let Some((rule, _)) = &auto {
+        v["policy"] = json!({ "rule": { "id": rule.id, "name": rule.name, "action": rule.action, "digest": rule.digest() }, "auto_approved": true });
+        if let Some(r) = &auto_receipt {
+            v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
+        }
+        v["note"] = json!(format!("Applied at once: the space's rule {:?} approves changes like this one automatically. A person can still revert it.", rule.name));
+        return Ok(v);
+    }
     let failed: Vec<&str> = cs.effect.failed_checks().map(|c| c.name.as_str()).collect();
     v["note"] = if failed.is_empty() {
         json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.")
@@ -149,11 +210,19 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
 pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: &str) -> Result<Value> {
     let (who, id2) = (proposer_of(conn), id.to_string());
     let w = workbook.to_string();
-    on_workbook(state, workbook, Class::Interactive, move |wb| {
+    let (mut v, cs) = on_workbook(state, workbook, Class::Interactive, move |wb| {
         let cs = wb.changeset(&id2)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-        Ok(view(&w, &cs))
+        Ok((view(&w, &cs), cs))
     })
-    .await
+    .await?;
+    // How it is approved: the rule that applies and the approvals so far (B3).
+    if cs.state == "pending" {
+        let (s, sp, w) = (state.clone(), conn.space_id.clone(), workbook.to_string());
+        if let Ok(Ok(pv)) = tokio::task::spawn_blocking(move || routes::policy_view(&s, &sp, &w, &cs)).await {
+            v["policy"] = pv;
+        }
+    }
+    Ok(v)
 }
 
 /// Changesets in a workbook: all of them for people, the agent's own for agents.
@@ -226,23 +295,21 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
     }
     let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
-    let space = tokio::task::spawn_blocking(move || -> Result<crate::auth::Space> {
-        let (space, _) = s.require_workbook(&pp, &w, Cap::Decide)?;
+    let (space, role) = tokio::task::spawn_blocking(move || -> Result<(crate::auth::Space, SpaceRole)> {
+        let decided = s.require_workbook(&pp, &w, Cap::Decide)?;
         if !passkey {
             s.auth.require_recent_auth(&pp, "decide on changesets")?;
         }
-        Ok(space)
+        Ok(decided)
     })
     .await??;
     let actor = p.actor();
     let w = workbook.to_string();
     let (id2, a2) = (id.to_string(), actor.clone());
-    // Who proposed it (for separation of duties) and the effect the person is deciding on.
-    let (proposer, reviewed) = on_workbook(state, workbook, Class::Interactive, move |wb| {
-        let cs = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-        Ok((cs.proposer, cs.effect.digest))
-    })
-    .await?;
+    // The changeset as the person decides on it: who proposed it (separation of duties), the
+    // effect, and the facts the space's rules match on.
+    let current = on_workbook(state, workbook, Class::Interactive, move |wb| wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))).await?;
+    let (proposer, reviewed) = (current.proposer.clone(), current.effect.digest.clone());
     // The decision as the owner receives it (EA.9.1): what a passkey signed, else what the
     // person was shown now.
     let grant = {
@@ -262,8 +329,71 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         })
         .await??
     };
-    if approve && separation == "self" && !space.allow_self_approval {
-        bail!(crate::auth::forbidden("approve a changeset of an agent acting for you: another person decides, unless an owner allows self-approval in this space"));
+    // The space's approval rules (B3), on the facts the changeset carries.
+    let route = if approve {
+        let (s, sp) = (state.clone(), space.id.clone());
+        let rules = tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules;
+        policy::route(&rules, &Facts::of(&current))
+    } else {
+        Route { rule: None, skipped: vec![] }
+    };
+    let mut approvals: Vec<Approval> = Vec::new();
+    match (approve, route.action(), &route.rule) {
+        (true, Some(RuleAction::Block), Some(r)) => {
+            bail!(crate::auth::conflict(format!("the space's approval rule {:?} refuses this change; reject it, or ask an owner to change the rule", r.name)));
+        }
+        (true, Some(RuleAction::Require), Some(r)) => {
+            if separation == "self" {
+                bail!(crate::auth::forbidden(format!("approve this change: the space's rule {:?} needs people other than the one the agent acts for", r.name)));
+            }
+            let least = r.role.unwrap_or(space.decide_role).max(SpaceRole::Editor);
+            if role < least {
+                bail!(crate::auth::forbidden(format!("approve this change: the space's rule {:?} needs approvers who are at least {}", r.name, least.as_str())));
+            }
+            grant.check(&current.id, &current.effect.digest)?;
+            if current.state != "pending" {
+                bail!(crate::auth::conflict(format!("this changeset is already {}; only a pending one can be approved", current.state)));
+            }
+            let mine = Approval { approver: actor.clone(), role, digest: current.effect.digest.clone(), rule: Some(r.id.clone()), at_ms: crate::auth::now_ms() };
+            let (s, w2, c2) = (state.clone(), workbook.to_string(), id.to_string());
+            let fresh = tokio::task::spawn_blocking(move || -> Result<(bool, Vec<Approval>)> {
+                let fresh = policy::approve(&s.auth.store, &w2, &c2, &mine)?;
+                Ok((fresh, policy::approvals(&s.auth.store, &w2, &c2, &mine.digest)?))
+            })
+            .await??;
+            approvals = fresh.1;
+            let needed = route.needed() as usize;
+            if !fresh.0 && approvals.len() < needed {
+                bail!(crate::auth::conflict(format!("you already approved this change; it needs {needed} approvals from different people")));
+            }
+            if approvals.len() < needed {
+                // Recorded; nothing applies until the Nth approval.
+                let mut v = view(workbook, &current);
+                v["policy"] = route.view(&approvals);
+                state.auth.record(p, "changeset_approval_recorded", &space, workbook, json!({ "changeset": id, "rule": r.id, "approvals": approvals.len(), "needed": needed, "digest": current.effect.digest }));
+                if let Some(rc) = state.auth.receipt(
+                    "decision",
+                    Some(&space.id),
+                    Some(workbook),
+                    &actor,
+                    json!({ "changeset": id, "state": "pending", "approval": approvals.len(), "needed": needed, "proposer": proposer, "decided_by": decided_by, "separation": separation,
+                            "rule": { "id": r.id, "name": r.name, "digest": r.digest() }, "digest": current.effect.digest,
+                            "replay": "an approval of this effect digest; the change applies on the last one" }),
+                ) {
+                    v["receipt"] = json!({ "seq": rc.seq, "hash": rc.hash, "kid": rc.kid });
+                }
+                if let Ok(h) = state.get(workbook) {
+                    let _ = h.events.send(crate::ws::Event::ChangesetChanged { origin: 0, changeset: id.to_string(), state: "pending".into() });
+                }
+                v["note"] = json!(format!("Your approval is recorded ({} of {needed}). The change applies when {needed} different people have approved it.", approvals.len()));
+                return Ok(v);
+            }
+        }
+        _ => {
+            if approve && separation == "self" && !space.allow_self_approval {
+                bail!(crate::auth::forbidden("approve a changeset of an agent acting for you: another person decides, unless an owner allows self-approval in this space"));
+            }
+        }
     }
     let id2 = id.to_string();
     let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
@@ -285,7 +415,10 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         }
     })
     .await?;
-    let (v, revision) = outcome;
+    let (mut v, revision) = outcome;
+    if route.rule.is_some() {
+        v["policy"] = route.view(&approvals);
+    }
     let cs_state = v["state"].as_str().unwrap_or("").to_string();
     if let Some(created) = v["created_at"].as_u64() {
         state.metrics.observe("alephgrid_changeset_decision_seconds", &[], std::time::Duration::from_millis(crate::auth::now_ms().saturating_sub(created)));
@@ -316,6 +449,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         &p.actor(),
         json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
+                "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
+                "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
                 "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
     ) {
         let mut v = v;
@@ -370,17 +505,38 @@ pub mod routes {
         Ok(Json(super::list(&state, &id, None, q.state).await?))
     }
 
-    /// `GET /api/workbooks/{id}/changesets/{changeset}`
+    /// `GET /api/workbooks/{id}/changesets/{changeset}`, with the approval rule that applies
+    /// now and the approvals so far.
     pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
         let (s, pp, w) = (state.clone(), p.clone(), id.clone());
-        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View).map(|_| ())).await?;
+        let (space, _) = crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View)).await?;
         let w = id.clone();
-        let v = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
+        let (mut v, c) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
             let c = wb.changeset(&cs)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-            Ok(super::view(&w, &c))
+            Ok((super::view(&w, &c), c))
         })
         .await?;
+        let (s, w) = (state.clone(), id.clone());
+        let policy = crate::http::blocking(move || policy_view(&s, &space.id, &w, &c)).await;
+        if let Ok(pv) = policy {
+            v["policy"] = pv;
+        }
         Ok(Json(with_names(&state, v).await))
+    }
+
+    /// The rule that applies to `c` now, the approvals so far, with approvers' names.
+    pub(crate) fn policy_view(state: &Shared, space: &str, workbook: &str, c: &alephgrid_core::Changeset) -> anyhow::Result<Value> {
+        let rules = super::policy::rules(&state.auth.store, space)?.rules;
+        let route = super::policy::route(&rules, &super::Facts::of(c));
+        let approvals = super::policy::approvals(&state.auth.store, workbook, &c.id, &c.effect.digest)?;
+        let mut v = route.view(&approvals);
+        if let Some(list) = v["approvals"].as_array_mut() {
+            for a in list.iter_mut() {
+                let name = a["approver"].as_str().and_then(|x| x.strip_prefix("user:")).and_then(|u| state.auth.store.user(u).ok().flatten()).map(|u| u.name);
+                a["name"] = json!(name);
+            }
+        }
+        Ok(v)
     }
 
     /// Add the names reviewers read: the agent behind `proposer` and the person in

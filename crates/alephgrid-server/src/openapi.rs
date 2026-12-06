@@ -39,6 +39,8 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/spaces/{id}/tokens", "spaces", "Create token", "session", "write"),
     ("DELETE", "/api/spaces/{id}/tokens/{token}", "spaces", "Revoke token", "session", "write"),
     ("GET", "/api/spaces/{id}/lake", "spaces", "List", "session", "read"),
+    ("GET", "/api/spaces/{id}/policy", "spaces", "Approval rules", "session", "read"),
+    ("PUT", "/api/spaces/{id}/policy", "spaces", "Replace approval rules (owners; receipt)", "session", "write"),
     ("POST", "/api/spaces/{id}/lake", "spaces", "Create", "session", "write"),
     ("DELETE", "/api/spaces/{id}/lake/{conn}", "spaces", "Revoke", "session", "write"),
     ("POST", "/api/spaces/{id}/lake/{conn}/test", "spaces", "Test", "session", "write"),

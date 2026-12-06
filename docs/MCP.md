@@ -169,6 +169,10 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   (for example, a ledger that balances). Each proposal runs them after its change and returns
   their results in `checks`; a changeset cannot be approved while one fails, and an apply that
   finds a failing check writes nothing. Revise the change and propose it again with `supersedes`.
+- Approval rules: a space may route changes. Some need several people (`changeset_status`
+  shows `policy`: the rule, approvals needed and so far), some are refused at proposal, and
+  small, safe ones may apply at once (`auto_approve`; never deletes, tainted runs or failing
+  checks). A proposal applied by a rule returns state `applied` with `policy.auto_approved`.
 - Period locks: rows of a table dated on or before a day may be locked. A proposal that touches
   them, before or after the change, is refused with a plain reason; so are people's edits.
 - The person an agent acts for cannot approve its proposals unless a space owner allows it.

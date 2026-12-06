@@ -6,7 +6,18 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signDecision, type PasskeyAssertion } from "./passkeys";
-import type { Check, CheckResult, LockVerification, PeriodLock } from "./protocol";
+import type { Approval, Check, CheckResult, LockVerification, PeriodLock, RuleAction, SpaceRole } from "./protocol";
+
+/** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
+export type ChangesetPolicy = {
+  /** The rule that applies now; null: one person decides. */
+  rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; digest: string } | null;
+  needed: number;
+  approvals: (Approval & { name?: string | null })[];
+  /** Rules that matched but did not apply, and why. */
+  skipped: string[];
+  auto_approved?: boolean;
+};
 
 type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
@@ -20,6 +31,10 @@ export type ChangesetView = {
   samples: TableEffect[]; digest: string; base_revision: number; taint: string[]; reason?: string | null;
   /** The workbook's tie-out checks after this change (it cannot be approved while one fails). */
   checks?: CheckResult[];
+  /** The approval rule that applies and the approvals so far. */
+  policy?: ChangesetPolicy;
+  /** A sentence for the person who just acted (an approval recorded, say). */
+  note?: string;
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */

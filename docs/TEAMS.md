@@ -100,6 +100,25 @@ Rules:
 * Any organization member may create a space and becomes its owner.
 * Starring is shared by everyone who can change the workbook; it is not per user yet.
 
+### Deciding on what agents propose
+
+Agents propose changes; people decide (docs/MCP.md). By default one person with the space's
+deciding role (owner, or editor when the owner allows it) approves each change, and never the
+person the agent acts for unless an owner allows self-approval.
+
+* **Approval rules** (owners, *Settings → Approval rules*, `GET/PUT /api/spaces/{id}/policy`): an
+  ordered list kept in the control database, so every node of a cluster applies the same one. The
+  first rule that matches a change (its tables, kinds of change, row count, changed columns,
+  taint, proposing agent) decides: `require` N approvals from different people of at least a role
+  (never the person the agent acts for; the change applies on the Nth, and the review page shows
+  the approvals so far), `auto_approve` (applies at proposal; never deletes, tainted runs, failing
+  checks, or more than its row ceiling, 1,000 by default), or `block` (refused). No match: one
+  person decides. Saving rules needs a recent sign-in and leaves a receipt with each rule's
+  digest; an automatic approval's receipt names the rule and its digest.
+* **Tie-out checks** (editors) and **period locks** (people who decide, recent sign-in), per
+  workbook under *Checks and locks…*: checks must pass for a change to apply; locked periods
+  cannot be changed by anyone until the lock is removed. Locks leave receipts with a proof.
+
 ## Enforcement
 
 * Every HTTP route names the capability it needs (`http.rs`, `auth/routes.rs`), checked before any

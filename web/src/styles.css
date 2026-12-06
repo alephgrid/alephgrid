@@ -1107,5 +1107,7 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .control-main .rv-sql { flex-basis: 100%; }
 .control-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .lock-glyph { color: var(--muted); font-size: 11px; }
+.rule-auto_approve { color: var(--seal); border-color: var(--seal); }
+.rule-block { color: var(--diff-del); border-color: var(--diff-del); }
 @media (max-width: 900px) { .rv-body { grid-template-columns: 1fr; } .rv-tables, .rv-side { border: 0; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

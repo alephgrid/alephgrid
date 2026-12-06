@@ -8,6 +8,7 @@ pub mod grant;
 pub mod lake;
 pub mod publish;
 pub mod ledger;
+pub mod policy;
 pub mod runs;
 pub mod scopes;
 pub mod warehouse;

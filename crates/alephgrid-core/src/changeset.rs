@@ -123,6 +123,10 @@ pub struct TableEffect {
     pub deleted: u64,
     /// The table's columns after the change (`name: type`).
     pub columns: Vec<String>,
+    /// Columns whose values the change sets in updated rows (facts policy rules match on;
+    /// not part of the digest).
+    #[serde(default)]
+    pub changed_columns: Vec<String>,
     /// Up to the sample size of each kind, as JSON rows.
     pub sample_inserted: Vec<Value>,
     pub sample_updated_before: Vec<Value>,
@@ -560,6 +564,7 @@ impl Workbook {
                     return Err(anyhow::Error::new(ScopeEscaped(real)));
                 }
             }
+            let changed_columns = if updated > 0 { self.changed_columns(&real, x, &upd_a, &upd_b)? } else { vec![] };
             let e = TableEffect {
                 table: real.clone(),
                 created: snap.scope == Scope::New,
@@ -567,6 +572,7 @@ impl Workbook {
                 updated,
                 deleted,
                 columns: columns.clone(),
+                changed_columns,
                 sample_inserted: rows(&ins)?,
                 sample_updated_before: rows(&upd_b)?,
                 sample_updated_after: rows(&upd_a)?,
@@ -578,6 +584,24 @@ impl Workbook {
         let joined = parts.join("\n");
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
         Ok(Effect { tables: effects, digest, base_revision, checks: vec![] })
+    }
+
+    /// Columns whose values differ between the updated rows after (`after`) and before
+    /// (`before`), both keyed by row id: one set-based query over the changed rows.
+    fn changed_columns(&self, table: &str, x: &str, after: &str, before: &str) -> Result<Vec<String>> {
+        let skip: Vec<&str> = x.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let mut s = self.conn.prepare(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = ? AND column_name NOT IN ('_rf_id', '_rf_ord') ORDER BY column_index",
+        )?;
+        let names: Vec<String> = s.query_map(params![table], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<Vec<_>>>()?;
+        let names: Vec<String> = names.into_iter().filter(|n| !skip.contains(&n.as_str())).collect();
+        if names.is_empty() {
+            return Ok(vec![]);
+        }
+        let flags: Vec<String> = names.iter().map(|n| format!("coalesce(bool_or(a.{c} IS DISTINCT FROM b.{c}), false)", c = ident(n))).collect();
+        let sql = format!("SELECT {} FROM ({after}) a JOIN ({before}) b USING ({ID})", flags.join(", "));
+        let changed = self.conn.query_row(&sql, [], |r| (0..names.len()).map(|i| r.get::<_, bool>(i)).collect::<duckdb::Result<Vec<bool>>>())?;
+        Ok(names.into_iter().zip(changed).filter(|(_, c)| *c).map(|(n, _)| n).collect())
     }
 
     fn columns_of(&self, table: &str) -> Result<Vec<String>> {

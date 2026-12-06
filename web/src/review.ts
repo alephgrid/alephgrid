@@ -6,7 +6,7 @@
 // when the person has one. An applied change shows its receipt stub.
 
 import { withStepUp } from "./agents";
-import { changesetApi, type ChangesetView, type InboxItem } from "./changesets";
+import { changesetApi, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -89,12 +89,39 @@ function who(cs: ChangesetView): string {
   return cs.proposer_name ?? cs.proposer.replace(/^agent:/, "agent ");
 }
 
+/** Approvals still missing before a `require` rule applies the change (0: this one applies it). */
+function missing(p: ChangesetPolicy | undefined): number {
+  if (!p?.rule || p.rule.action !== "require") return 0;
+  return Math.max(0, p.needed - p.approvals.length - 1);
+}
+
 /** What applying means, in one sentence (the sign-off sheet and the receipt say the same). */
 function sentence(cs: ChangesetView): string {
   const total = cs.samples.reduce((n, t) => n + t.inserted + t.updated + t.deleted, 0);
   const tables = cs.samples.map((t) => t.table).join(", ") || "this workbook";
   const what = total ? `${total.toLocaleString()} row change${total === 1 ? "" : "s"}` : "this change";
+  const left = cs.state === "pending" ? missing(cs.policy) : 0;
+  if (left > 0) return `Approve ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}. It applies after ${left} more approval${left === 1 ? "" : "s"}.`;
   return `Apply ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}.`;
+}
+
+/** The approval rule that applies, and who has approved so far. */
+function policySection(cs: ChangesetView): HTMLElement | null {
+  const p = cs.policy;
+  if (!p) return null;
+  const rule = p.rule;
+  const what = !rule ? "No approval rule matches: one person who decides approves it."
+    : rule.action === "require" ? `Rule “${rule.name}”: ${p.needed} approval${p.needed === 1 ? "" : "s"} from different ${rule.role ? `${rule.role}s` : "people who decide"}, never the person the agent acts for.`
+    : rule.action === "block" ? `Rule “${rule.name}” refuses this change: it cannot be approved.`
+    : `Rule “${rule.name}” approved it automatically.`;
+  return el("section", { "aria-label": "Approval", class: rule?.action === "block" ? "rv-margin-note" : "" },
+    el("p", { class: "eyebrow" }, rule?.action === "require" ? `Approval · ${p.approvals.length} of ${p.needed}` : "Approval"),
+    el("p", {}, what),
+    p.approvals.length ? el("ul", { class: "check-list" }, ...p.approvals.map((a) => el("li", { class: "check-line" },
+      el("span", { class: "check-mark check-pass" }, "✓ approved"),
+      el("span", {}, `${a.name ?? a.approver.replace(/^user:/, "")} (${a.role}) · ${ago(a.at_ms)}`)))) : null,
+    ...p.skipped.map((s) => el("p", { class: "muted check-detail" }, s)),
+    rule ? el("p", { class: "muted mono check-detail", title: rule.digest }, `rule ${rule.digest.slice(0, 12)}…`) : null);
 }
 
 /** The sign-off sheet: read the sentence, then sign (the passkey prompt follows when needed). */
@@ -114,6 +141,13 @@ function signOff(cs: ChangesetView): Promise<boolean> {
   });
 }
 
+/** The approve button's words: the Nth approval applies, the ones before it are recorded. */
+function approveLabel(cs: ChangesetView): string {
+  const p = cs.policy;
+  if (p?.rule?.action === "require" && p.needed > 1) return `Approve (${Math.min(p.approvals.length + 1, p.needed)} of ${p.needed})…`;
+  return "Approve…";
+}
+
 /** `/review/{workbook}/{changeset}` */
 export async function reviewPage(app: HTMLElement, workbook: string, id: string, navigate: Navigate): Promise<void> {
   let cs: ChangesetView = await changesetApi.get(workbook, id);
@@ -123,7 +157,9 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   const decide = async (f: () => Promise<ChangesetView>, done: string) => {
     try {
       cs = await withStepUp(f);
-      toast(cs.state === "stale" ? "The data moved since the preview; nothing was written" : done, cs.state === "stale" ? "info" : "success");
+      toast(cs.state === "stale" ? "The data moved since the preview; nothing was written" : cs.state === "pending" && cs.note ? cs.note : done, cs.state === "stale" ? "info" : "success");
+      // The approval rule and approvals so far come with the full view.
+      if (cs.state === "pending") cs = await changesetApi.get(workbook, id);
       draw();
     } catch (e) { toastError(e, page); }
   };
@@ -131,6 +167,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   const approve = async () => {
     if (cs.state !== "pending") return;
     if (failing().length) { toast("A tie-out check fails with this change; it cannot be approved. Request changes instead.", "info"); return; }
+    if (cs.policy?.rule?.action === "block") { toast(`The rule “${cs.policy.rule.name}” refuses this change; reject it instead.`, "info"); return; }
     if (await signOff(cs)) await decide(() => changesetApi.decideSigned(workbook, id, true), "Applied and signed");
   };
   const requestChanges = async () => {
@@ -153,6 +190,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("p", { class: "eyebrow" }, `Checks · ${cs.checks.length - failing().length} of ${cs.checks.length} pass`),
         el("ul", { class: "check-list" }, ...cs.checks.map(checkLine)),
         failing().length && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null,
+      pending ? policySection(cs) : null,
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
       cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
       el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),
@@ -178,7 +216,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
         pending || cs.state === "stale" ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
         pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
-          title: failing().length ? "A tie-out check fails with this change" : undefined }, "Approve…") : null));
+          title: failing().length ? "A tie-out check fails with this change" : undefined }, approveLabel(cs)) : null));
   };
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }

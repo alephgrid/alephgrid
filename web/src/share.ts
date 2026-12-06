@@ -6,6 +6,7 @@
 import { agentsDialog } from "./agents";
 import { api, type Me, type SpaceListing } from "./api";
 import { membersDialog } from "./account";
+import { rulesDialog } from "./policy";
 import { el, openModal, toast, toastError } from "./ui";
 
 const ROLE: Record<string, string> = { viewer: "can view", editor: "can edit", owner: "owns the space" };
@@ -77,6 +78,8 @@ export function spaceSettingsDialog(space: SpaceListing, me: Me | null, workbook
       local ? null : el("button", { class: "btn", type: "button", onclick: () => { modal.close(); open.members(); } }, owner ? "Manage members…" : "Who has access…")),
     section("Agents", "Read-only MCP connections for AI agents to the workbooks here.",
       owner ? el("button", { class: "btn", type: "button", onclick: () => { modal.close(); agentsDialog(space, workbooks); } }, "Agent connections…") : null),
+    section("Approval rules", "How changes agents propose here are approved: automatically within bounds, by several people, or not at all. With no rule, one person decides.",
+      el("button", { class: "btn", type: "button", onclick: () => { modal.close(); rulesDialog(space); } }, owner ? "Approval rules…" : "See approval rules…")),
     section("Storage and limits", `${workbooks.length} workbook${workbooks.length === 1 ? "" : "s"}, ${fmt(storage)} on disk. Organization admins set storage, workbook, job and compute limits.`,
       open.usage ? el("button", { class: "btn", type: "button", onclick: () => { modal.close(); open.usage!(); } }, "Usage and limits…") : null),
     section("Compute", "Each workbook runs only while someone has it open and sleeps after its idle time; opening it resumes it. Owners choose a workbook's size from its Compute panel; resizing finishes running work and keeps every saved change, and anything not yet acknowledged as saved is resent after the restart.", null),

@@ -210,6 +210,7 @@ pub fn bindings() -> String {
         Reservation, Transition, RuntimeAllocation, OwnershipAssignment, RuntimeStatus, RuntimeAction, RuntimeRequest,
         HostBudget, AllocationUsage, ResourceUsage, BackupEntry, BackupManifest,
         alephgrid_core::Check, alephgrid_core::CheckResult, alephgrid_core::PeriodLock, alephgrid_core::LockVerification,
+        crate::governance::policy::RuleAction, crate::governance::policy::RuleMatch, crate::governance::policy::PolicyRule, crate::governance::policy::SpacePolicy, crate::governance::policy::Approval,
     );
     out.push_str("\n/** Result type of each operation. */\nexport interface Results {\n");
     for (op, ty) in RESULTS {
