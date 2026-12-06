@@ -710,6 +710,29 @@ How the next targets map to it:
   nothing, or keep a marker, the target says so in `describe` and the review page warns before
   approval.
 
+**Built (December 2026): Snowflake, BigQuery, Salesforce, Google Sheets and Excel online**
+(`connectors.rs`, `snowflake.rs`, `bigquery.rs`, `salesforce.rs`, `sheets.rs`, with
+`outbound.rs` for checked HTTPS). Their tests compile; none has run against the services yet.
+Changes from the sketch above, and why:
+
+- One `MERGE` became `UPDATE … FROM`, `DELETE …` and an insert where the key is absent, each
+  with its own row count checked inside the transaction (a `MERGE` gives one count for all
+  three).
+- Snowflake's transaction is one Snowflake Scripting block (sessions do not survive between
+  SQL API requests); the staging table is made before `BEGIN`, since DDL commits silently. The
+  commit id the ledger records first is the attempt's query tag, asked of the marker table and
+  the query history; Time Travel only proves the before-state after the commit.
+- BigQuery's job id is chosen by the server, so the ledger records it before the job exists. A
+  lock conflict runs again as a new transaction after 60 and then 120 seconds.
+- Salesforce is all or nothing only up to 200 records (one composite request); larger changes
+  are several requests, taken back where possible when one fails, and recorded as committed at
+  the source when not. Up to 24 records also carry `If-Unmodified-Since`.
+- Spreadsheets (Google Sheets, Excel online) were added: a cell range with a header row and a
+  chosen key column is a linked table. Neither API has a conditional write; the review page
+  says an edit made between the last check and the write is overwritten.
+- Every review page, sign-off sentence and write-back dialog states the target's guarantee
+  (`connectors::guarantee`). The whole ladder, setup and test variables: docs/CHANGE_TARGETS.md.
+
 ## Later
 
 Excel round trip with live formulas (F09), approval notifications by email or chat (F24),
