@@ -1,11 +1,14 @@
 import { RevisionTracker } from "./revisions";
 import type { ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
 import type {
-  AgentActivity, AgentConnection, AgentProposal,
+  AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
   AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
   PublicUser, Results, ServerEvent, SheetInfo, Space, SpaceMember, SpaceRole, TableInfo, Token, UploadCreated, UploadPreview,
   WorkbookListing, WorkbookMeta, WorkbookPatch, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
 } from "./types";
+
+/** What an agent connection may read: its highest column label and its daily read budget (0: no limit; null: the server's default). */
+export type AgentLimits = { max_label?: Label; read_rows_per_day?: number | null; read_bytes_per_day?: number | null };
 
 /** A space as listed for the signed-in principal. */
 export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole };
@@ -159,8 +162,11 @@ export const api = {
     http<{ token: Token; secret: string }>("POST", `/api/spaces/${seg(space)}/tokens`, { name, role, days }),
   revokeToken: (space: string, token: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/tokens/${seg(token)}`),
   agents: () => http<AgentConnection[]>("GET", "/api/agents"),
-  createAgent: (name: string, space: string, workbooks: string[] | null, days: number) =>
-    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}) }),
+  createAgent: (name: string, space: string, workbooks: string[] | null, days: number, limits: AgentLimits = {}) =>
+    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}), ...limits }),
+  /** Change what a connection may read (its label, its daily read budget; `null` budget: the server's default). */
+  updateAgent: (id: string, limits: AgentLimits) => http<AgentConnection>("PATCH", `/api/agents/${seg(id)}`, limits),
+  agentUsage: (id: string) => http<AgentReadUsage>("GET", `/api/agents/${seg(id)}/usage`),
   /** A headless agent: bind a client's public key (JWK) to a grant; it signs assertions for 1-hour tokens. */
   createKeyClient: (b: { name: string; space: string; workbooks?: string[]; scopes: string[]; days: number; jwk: unknown; dpop?: boolean }) =>
     http<{ client_id: string; alg: string; connection: AgentConnection; token_endpoint: string; dpop: boolean }>("POST", "/api/agents/key-clients", b),

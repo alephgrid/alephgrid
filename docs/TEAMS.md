@@ -276,12 +276,28 @@ The control database's `audit` table, newest first through `GET /api/orgs/{id}/a
 | Workbook changes | `workbook_changed` (operation, revision, summary) for every committed change of every connection | batched within 250 ms |
 | Data in and out | `data_imported` (file, bytes, revision), `data_exported` (table/query/xlsx, bytes, rows), `export_downloaded` | batched |
 | Functions | `function_published` (name, version), `functions_pinned` | batched |
-| Other | `backup_deleted`, `agent_connection_created/revoked`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
+| Other | `backup_deleted`, `agent_connection_created/revoked/changed`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
+| Agent reads | `agent_read` (connection, workbook, tables, columns, masked columns, rows and bytes; never values), `agent_read_budget_exhausted` (once a day per connection) | — |
+| Column labels | `column_labels_set` (table, column, label, mask) | — |
 
 Batched records do not delay the change they describe. Shutdown writes what is queued; a crash can
 lose the records of the last quarter second, but the workbook's own history (written in the same
 transaction as each change, last 10,000 revisions) names every change's actor too. Refused requests
 change nothing and are not `workbook_changed`. The log is not pruned yet.
+
+## Column labels and agent connections
+
+Editors label table columns `public`, `internal`, `confidential` or `restricted` (a column with
+no label is `internal`). The label shows quietly in the column's header: a dashed `PUBLIC`
+tag, a framed `CONF` tag, an inverted `RESTR` tag; internal draws nothing. Labels are part of
+the workbook and its history; viewers see them and cannot change them; tokens cannot set them.
+
+Space owners decide what each agent connection may read: the highest label (default
+`internal`) and a daily read budget in rows and megabytes (default: the server's). Columns above
+the label reach the agent masked, and its proposals may not use them. Raising a connection's
+label asks the owner to confirm it is them. The Agent connections dialog shows each
+connection's label and today's reads against its budget. Details: MCP.md, "Column labels and
+masked reads" and "Read budgets and the read audit".
 
 ## Realms
 

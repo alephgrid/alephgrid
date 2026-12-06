@@ -1120,3 +1120,25 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .rule-block { color: var(--diff-del); border-color: var(--diff-del); }
 @media (max-width: 900px) { .rv-body { grid-template-columns: 1fr; } .rv-tables, .rv-side { border: 0; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+
+/* ---------------------------------------------------------------- column labels and read budgets (track C, Redline and Ledger) */
+/* Labels are not changes, so they stay out of green, red and amber: ink, with the border
+   saying how close to the edge a column sits. Internal is the default and draws nothing. */
+.label-chip { display: inline-block; font: 500 10.5px/1 var(--font-mono); text-transform: uppercase; letter-spacing: 0.05em; padding: 3px 5px; border: 1px solid var(--border-strong); border-radius: 3px; color: var(--muted); vertical-align: middle; }
+.label-public { border-style: dashed; }
+.label-internal { border-color: var(--border); }
+.label-confidential { border-color: var(--text); color: var(--text); }
+.label-restricted { background: var(--text); border-color: var(--text); color: var(--bg); }
+.labels-dialog .rl-table { width: 100%; }
+.labels-table select { font: 12px var(--font-ui); max-width: 200px; }
+.labels-who { font: 11px var(--font-ui); }
+.agent-label { display: block; margin-top: 4px; font-size: 12px; color: var(--muted); }
+.agent-usage-cell { display: block; margin-top: 6px; }
+.agent-usage { display: grid; gap: 3px; max-width: 360px; }
+.agent-usage .eyebrow { margin: 0; }
+.usage-line { display: flex; align-items: center; gap: 8px; font: 11.5px var(--font-mono); color: var(--muted); }
+.usage-bar { flex: none; width: 96px; height: 4px; background: var(--grid-line); border: 1px solid var(--border); }
+.usage-fill { display: block; height: 100%; background: var(--text); }
+.usage-full { background: repeating-linear-gradient(135deg, var(--text) 0 3px, transparent 3px 5px); }
+.field-hint { margin: -2px 0 0; font-size: 12px; }
+.field-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }

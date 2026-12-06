@@ -1357,7 +1357,8 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
         "withdraw_changeset" => {
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
-            crate::governance::changesets::withdraw(state, &a.conn, &wb, arg(args, "changeset")?).await.map_err(|e| tool_err(format!("{e:#}"), "changeset_status shows its state"))
+            let v = crate::governance::changesets::withdraw(state, &a.conn, &wb, arg(args, "changeset")?).await.map_err(|e| tool_err(format!("{e:#}"), "changeset_status shows its state"))?;
+            Ok(changesets_for_agent(state, &a, &wb, "withdraw_changeset", v).await)
         }
         "proposal_status" => {
             let id = arg(args, "proposal")?.to_string();

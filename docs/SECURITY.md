@@ -83,6 +83,47 @@ Faithful CSV by default, neutralized CSV on request, is the project's current st
   tokens, cookies and emails out of the log lines they include
   ([OPERATIONS.md](OPERATIONS.md#support-diagnostics)).
 
+## What agents may read
+
+Column labels and the connection's highest label decide which columns an agent sees masked
+(MCP.md). The masking must hold against a hostile agent that writes its own SQL, so it does not
+depend on the agent's cooperation:
+
+* **One binding, checked twice.** Every agent query first passes the SQL policy above. Then
+  its parse tree (DuckDB's own parser) is rewritten: each reference to a user table is renamed
+  to a view `_rf_agent_view_<n>` and loses any schema or catalog. The engine turns the tree back
+  into SQL, which is parsed again and checked from scratch: one statement; every table reference
+  is a view or one of the query's own CTEs, unqualified; nothing else names a table. Then the
+  views are defined in front of it. Any reference the engine fails to bind to a view fails; there
+  is no table called `_rf_agent_view_<n>` to fall back to, and no CTE may take that name.
+* **Other schemas and catalogs** (`main.t`, `db.main.t`): bound to a view of the stored columns,
+  masked the same way. `information_schema`, `pg_catalog`, `system`, `temp` and attached
+  databases are refused by the policy.
+* **Table functions and `duckdb_*` functions**: only `range`, `generate_series` and `unnest` are
+  allowed; `query()`, `query_table()`, file readers and every `duckdb_*` function are refused.
+  Settings, variables, secrets and dynamic SQL functions are refused.
+* **CTE tricks**: a CTE may not be named like a table (in an agent's query), like a system
+  relation, or with an `_rf_` prefix. So a name the query uses for its own CTE can never resolve
+  to a table, and `WITH people AS (SELECT * FROM people)` cannot reach the stored table.
+* **Whole rows, `*`, `COLUMNS(...)`, positions, PIVOT, SUMMARIZE**: in reads they all see the
+  view, so they see masked values. In proposals they are refused for tables with masked
+  columns, because a change runs on the stored table.
+* **Formula columns**: a column whose formula reads a masked column, directly or through other
+  formulas, is masked as NULL. Generated queries (analyses, reports) read tables by name, so they
+  are bound to the views too.
+* **Oracles**: filters, joins and sorts in reads compare masked values only. Proposals may not
+  name masked columns, so their row counts cannot probe them. `preview_table` on a table with
+  masked columns reads through the view with SQL, so its filters and sorting see masked values.
+* **The hash key** is read inside the query from the workbook's internal metadata, never written
+  into SQL text, so plans and error messages do not show it. Agents cannot read internal tables.
+* **Old results**: a result handle records a hash of the masks it was read under; it stops
+  working when they change.
+* **What is not covered**: values people copy or paste into sheets carry no label; lake data
+  read with `query_lake` is not labelled; service tokens and people read unmasked. An error
+  raised while computing a formula column from stored values could quote a stored value; masked
+  formula columns are folded to NULL before they are computed, which keeps this out of reach in
+  practice.
+
 ## Ids
 
 Workbook, upload, export and download ids are 64 random bits from the operating system's

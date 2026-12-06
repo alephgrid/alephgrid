@@ -103,6 +103,67 @@ the result was issued.
 - Catalog search matches words in names and SQL. It does not use DuckDB's full-text search
   extension, because extension installs are refused (see SECURITY.md).
 
+## Column labels and masked reads
+
+Every table column has a label: `public`, `internal`, `confidential` or `restricted`. A column
+nobody labelled is `internal`. Editors set labels from a column's menu in the grid (Label…, or
+Labels of this table…), or with `PUT /api/workbooks/{id}/labels`. The labels live in the
+workbook, so they travel with its file, backups and history.
+
+Each agent connection reads up to a highest label, `internal` unless a space owner chose
+another when making it or later (Limits under Agent connections, or `PATCH /api/agents/{id}`).
+Raising it asks the owner to confirm it is them.
+
+- **Reads.** Columns above the connection's label reach the agent masked, in every tool that
+  returns data: `run_query`, `run_saved_query`, `run_analysis`, `preview_table`, `explain_query`
+  (the plan of the masked query), `describe_workbook` and `search_catalog` (masked columns show
+  no samples, and say why), and the samples of its changesets. The mask is chosen per column:
+  empty (NULL, the default), a hash, or the last four characters. A hash is keyed with a secret
+  of the workbook, so equal values still match (joins, counts, grouping) but a value cannot be
+  guessed by hashing candidates.
+- **Formula columns.** A formula column is as sensitive as the most sensitive column it reads,
+  through any chain of formulas. If that is above the label, it is masked as NULL.
+- **Sheets.** When a sheet formula in the workbook reads a masked column, `read_sheet` shows no
+  values for formula cells (their formulas still show): a sheet formula can pass a value on to
+  any other cell. Values typed or pasted into sheets carry no label.
+- **Proposals.** A proposal may not use a masked column at all, because its counts and samples
+  would tell the agent what the column holds. That means: no masked column by name, no `*`, no
+  whole-row reference (`SELECT p FROM people p`), no column numbers, no `NATURAL JOIN` or
+  `USING` on a masked column, no PIVOT, DESCRIBE or SUMMARIZE of a table with masked columns,
+  no INSERT without a column list into such a table, no rows appended to a masked column. A
+  table with masked columns cannot be proposed for publishing. The refusal says which column.
+- **How the views work.** For an agent's read, the engine binds every table the query names to
+  a view that replaces the masked columns. The views are inlined CTEs: nothing is copied, and
+  filters on readable columns still reach the scan. The query's parse tree is rewritten to name
+  the views, turned back into SQL and checked again from scratch; anything that does not fit is
+  refused rather than run. See SECURITY.md, "What agents may read".
+- Results read under weaker masks are not served again: a result handle stops working when the
+  connection's label or the workbook's labels change.
+
+People's own reads never change.
+
+## Read budgets and the read audit
+
+Each connection may read a number of rows and bytes per day (UTC). The defaults are set with
+`--agent-read-rows-per-day` (1,000,000) and `--agent-read-bytes-per-day` (1 GB); a space owner
+can set a connection's own (Limits under Agent connections, or `PATCH /api/agents/{id}`). 0
+means no limit.
+
+- A result counts all its rows and bytes when it is made, so paging through it with
+  `fetch_result` does not count again. Schema cards and lake previews count their bytes;
+  changeset samples count their rows.
+- Once the budget is used up, tools that return data are refused with a plain message until
+  00:00 UTC. The read that used it up is still answered. Changeset replies then leave their
+  samples out.
+- The first read past the budget each day sends one alert: an `agent_read_budget_exhausted`
+  audit entry, and an `agent.read_budget_exhausted` event to `--notify-webhook` when one is set
+  (connection id and counts, never rows).
+- Every agent read leaves an `agent_read` audit entry: connection, workbook, tables, columns,
+  masked columns, rows and bytes. Never values.
+- Counters live in the control database, so with a shared control database one budget holds
+  across the cluster. `GET /api/agents/{id}/usage` and the Agent connections dialog show today's
+  use against the budget.
+
 ## Protocol
 
 `POST /mcp` takes one JSON-RPC message per request (no batches) and replies with JSON.

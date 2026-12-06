@@ -27,8 +27,9 @@ import { ruleFill, rulesDialog } from "./sheetrules";
 import { areaContains, areaOf, rangeOf } from "./sheetarea";
 import { Grid, sameRange, type Cell, type GridEdit, type Range } from "./grid";
 import type {
-  CellValue, Column, Filter, FilterOp, Imported, SavedView, ServerEvent, SheetCopy, SheetInfo, TableInfo, ViewInfo, ViewSpec, WorkbookMeta,
+  CellValue, Column, ColumnLabel, Filter, FilterOp, Imported, SavedView, ServerEvent, SheetCopy, SheetInfo, TableInfo, ViewInfo, ViewSpec, WorkbookMeta,
 } from "./types";
+import { columnLabelDialog, labelApi, labelName, labelOf, labelTag, tableLabelsDialog } from "./labels";
 import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
 import { closeMenu, confirmDialog, disabledFor, el, formDialog, openModal, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
@@ -126,6 +127,8 @@ export class WorkbookScreen {
   private grid: Grid;
   private meta: WorkbookMeta;
   private tables: TableInfo[] = [];
+  /** Column labels of every table (C1): drawn in table headers, set from the column menu. */
+  private labels: ColumnLabel[] = [];
   private sheets: SheetInfo[] = [];
   private active: Active | null = null;
   private view: ViewInfo | null = null;
@@ -308,6 +311,7 @@ export class WorkbookScreen {
         color: (value, column) => cellColor(value, column.name, this.presentation.rules),
         rowCount: () => (this.isSheet() ? Math.max(this.sheetDims.rows, this.regionLayer.extentRows() + 20) : this.view?.row_count ?? 0),
         columns: () => (this.isSheet() ? this.sheetCols : this.view?.columns ?? []),
+        columnTag: (name: string) => (this.active?.kind === "table" ? labelTag(labelOf(this.labels, this.active.name, name)?.label) : ""),
         canAppend: () => !this.isSheet() && (this.view?.can_append ?? false),
         choices: (column: string) => this.isSheet() ? this.sheetChoices() : this.rules.filter(r => r.column === column && r.rule.kind === "one_of").flatMap(r => r.rule.kind === "one_of" ? r.rule.values : []),
         sort: () => (this.isSheet() ? [] : this.spec.sort),
@@ -1267,6 +1271,7 @@ export class WorkbookScreen {
       this.applyView(info, true);
       this.grid.scrollToTop();
       this.grid.select({ r: 0, c: 0 });
+      void this.loadLabels();
     } catch (e) {
       if (!superseded()) toastError(e);
     } finally {
@@ -1274,6 +1279,14 @@ export class WorkbookScreen {
       if (this.opening === opening) { this.opening = null; this.busy(null); }
     }
     this.renderTabs();
+  }
+
+  /** Column labels, for the table headers; a failure leaves the headers without them. */
+  private async loadLabels(): Promise<void> {
+    try {
+      this.labels = await labelApi.list(this.meta.id);
+      this.grid.invalidate();
+    } catch { /* the labels are chrome; the table works without them */ }
   }
 
   private async reloadPresentation(table: string): Promise<void> {
@@ -2995,9 +3008,19 @@ export class WorkbookScreen {
     if (this.spec.filters.some((f) => f.column === col.name)) {
       items.push({ label: "Clear filters on this column", action: () => this.setSpec({ ...this.spec, filters: this.spec.filters.filter((f) => f.column !== col.name) }) });
     }
+    const table = this.active?.kind === "table" ? this.active.name : "";
+    const current = labelOf(this.labels, table, col.name);
+    const editor = this.role !== "viewer";
     items.push(
       "sep",
       { label: "Column summary", action: () => this.columnSummary(col) },
+      { label: "Label…", hint: labelName(current?.label ?? "internal"), disabled: !editor && "Only editors set column labels",
+        action: async () => {
+          const all = await columnLabelDialog(this.meta.id, table, col.name, current);
+          if (all) { this.labels = all; this.grid.invalidate(); }
+        } },
+      { label: "Labels of this table…", action: () => tableLabelsDialog(this.meta.id, table, (this.view?.columns ?? []).map((c) => c.name), this.labels, editor,
+        (all) => { this.labels = all; this.grid.invalidate(); }) },
       { label: "Add formula column…", action: () => this.addColumnDialog("formula") },
     );
     if (col.formula) items.push({ label: "Edit formula…", action: () => this.editFormulaDialog(col) });

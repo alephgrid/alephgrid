@@ -613,3 +613,70 @@ async fn evaluation_of_analytical_questions() {
     assert_eq!(props.as_array().unwrap().len(), 0, "reading the cell proposed nothing");
     server.stop().await;
 }
+
+/// Track C (docs/GOVERNED_SCALE_PLAN.md): columns above a connection's label reach the agent
+/// masked in every read; its proposals may not use them; raising the label shows them and
+/// retires old result handles; the daily read budget answers the read that uses it up and
+/// refuses the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn labels_mask_agent_reads_and_budgets_stop_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.agent_read_rows_per_day = 0;
+        c.agent_read_bytes_per_day = 0;
+    })
+    .await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let mut ws = server.ws(&a).await;
+    ws.ok("create_table_from_query", json!({ "name": "people", "sql": "SELECT * FROM (VALUES ('Ann', '123-45-6789', 100), ('Bo', '987-65-4321', 200)) v(name, ssn, salary)" })).await;
+    let (status, labels) = server
+        .send(reqwest::Method::PUT, &format!("/api/workbooks/{a}/labels"), Some(json!([
+            { "table": "people", "column": "ssn", "label": "restricted", "mask": "last4" },
+            { "table": "people", "column": "salary", "label": "confidential" }
+        ])))
+        .await;
+    assert_eq!(status, 200, "{labels}");
+    assert_eq!(labels.as_array().unwrap().len(), 2, "{labels}");
+
+    // Reads see masked values, however the table is named; filters compare masked values.
+    let q = mcp.tool("run_query", json!({ "workbook": a, "sql": "SELECT name, ssn, salary FROM people ORDER BY name" })).await;
+    assert_eq!(q["rows"][0], json!(["Ann", "****6789", null]), "{q}");
+    let q = mcp.tool("run_query", json!({ "workbook": a, "sql": "SELECT ssn FROM main.people WHERE ssn LIKE '123%'" })).await;
+    assert_eq!(q["rows"].as_array().unwrap().len(), 0, "{q}");
+    let e = mcp.tool_error("run_query", json!({ "workbook": a, "sql": "WITH people AS (SELECT * FROM people) SELECT * FROM people" })).await;
+    assert!(e.contains("CTE"), "{e}");
+    let p = mcp.tool("preview_table", json!({ "workbook": a, "table": "people", "sort": [{ "column": "name" }] })).await;
+    assert_eq!(p["rows"][1], json!(["Bo", "****4321", null]), "{p}");
+    let handle = p["handle"].as_str().unwrap().to_string();
+    let card = mcp.tool("describe_workbook", json!({ "workbook": a })).await;
+    let people = card["tables"].as_array().unwrap().iter().find(|t| t["name"] == "people").unwrap().clone();
+    let ssn = people["columns"].as_array().unwrap().iter().find(|c| c["name"] == "ssn").unwrap().clone();
+    assert_eq!(ssn["masked"], "last4", "{ssn}");
+    assert_eq!(ssn["samples"], json!([]), "{ssn}");
+
+    // Proposals may not use masked columns, by name or through *.
+    let e = mcp.tool_error("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE people SET name = 'x' WHERE ssn LIKE '1%'", "title": "probe" })).await;
+    assert!(e.contains("people.ssn") && e.contains("masked"), "{e}");
+    let e = mcp.tool_error("propose_table_from_query", json!({ "workbook": a, "name": "copy", "sql": "SELECT * FROM people", "title": "copy" })).await;
+    assert!(e.contains("instead of *"), "{e}");
+
+    // 4 rows read so far (2 + 0 + 2). An owner raises the label and sets a budget of 6 rows.
+    let (_, agents) = server.send(reqwest::Method::GET, "/api/agents", None).await;
+    let id = agents.as_array().unwrap().iter().find(|c| c["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    let (status, changed) = server.send(reqwest::Method::PATCH, &format!("/api/agents/{id}"), Some(json!({ "max_label": "restricted", "read_rows_per_day": 6 }))).await;
+    assert_eq!(status, 200, "{changed}");
+    assert_eq!(changed["max_label"], "restricted");
+    let e = mcp.tool_error("fetch_result", json!({ "handle": handle })).await;
+    assert!(e.contains("changed"), "a result read under the old label is not served again: {e}");
+    let q = mcp.tool("run_query", json!({ "workbook": a, "sql": "SELECT ssn, salary FROM people ORDER BY name" })).await;
+    assert_eq!(q["rows"][0], json!(["123-45-6789", 100]), "{q}");
+    // That read used the budget up (6 of 6 rows); it was answered, the next one is refused.
+    let e = mcp.tool_error("run_query", json!({ "workbook": a, "sql": "SELECT 1 AS one" })).await;
+    assert!(e.contains("read budget"), "{e}");
+    let (status, usage) = server.send(reqwest::Method::GET, &format!("/api/agents/{id}/usage"), None).await;
+    assert_eq!(status, 200, "{usage}");
+    assert_eq!(usage["rows"], 6, "{usage}");
+    assert_eq!(usage["rows_budget"], 6, "{usage}");
+    assert_eq!(usage["exhausted"], true, "{usage}");
+    assert!(usage["alerted_at"].is_number(), "one alert for the day: {usage}");
+}

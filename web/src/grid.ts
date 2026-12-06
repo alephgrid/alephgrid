@@ -18,6 +18,8 @@ export interface GridModel {
   format?(value: CellValue, column: Column): string;
   color?(value: CellValue, column: Column): string | undefined;
   columns(): Column[];
+  /** A short tag drawn at the right of a table column's header (its label, C1), or "". */
+  columnTag?(name: string): string;
   canAppend(): boolean;
   /** Values a list rule allows in a column (shown as a dropdown while editing). */
   choices?(column: string): string[];
@@ -1373,6 +1375,30 @@ export class Grid {
       if (filtered.has(col.name)) label += "  ⧩";
       ctx.fillText(label, x + 28, HEADER_H / 2 + 1);
       ctx.restore();
+      // The column's label (C1), quietly: a small mono tag left of the menu arrow, drawn
+      // over the name's end when the column is narrow. Restricted is inverted.
+      const tag = this.model.columnTag?.(col.name) ?? "";
+      if (tag && w >= 90) {
+        ctx.font = `500 9px ${colors.mono}`;
+        const tw = ctx.measureText(tag).width + 8;
+        const tx = x + w - 24 - tw;
+        const ty = HEADER_H / 2 - 7;
+        ctx.fillStyle = colors.headerBg;
+        ctx.fillRect(tx - 4, 1, tw + 6, HEADER_H - 2);
+        ctx.strokeStyle = colors.muted;
+        ctx.lineWidth = 1;
+        if (tag === "RESTR") {
+          ctx.fillStyle = colors.headerText;
+          ctx.fillRect(tx, ty, tw, 14);
+        } else {
+          if (tag === "PUBLIC") ctx.setLineDash([2, 2]);
+          ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, 13);
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = tag === "RESTR" ? colors.headerBg : colors.muted;
+        ctx.textAlign = "center";
+        ctx.fillText(tag, tx + tw / 2, HEADER_H / 2 + 1);
+      }
       ctx.fillStyle = colors.muted;
       ctx.font = `11px ${colors.ui}`;
       ctx.textAlign = "center";

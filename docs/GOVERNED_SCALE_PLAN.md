@@ -175,6 +175,33 @@ bytes returned. Counters live in the control database (one budget across the clu
 agent read is audited with tables, columns, rows and bytes. Passing the budget refuses further
 reads and sends an alert through the notify webhook.
 
+**Track C as built.** Both parts are in (tests written, not yet run: see the test phase).
+
+- Labels: `_rf_labels` in the workbook, made by the first label set (no storage format bump),
+  with the mask per column (`null`, `hash`, `last4`); they follow renamed tables and columns.
+  The hash key is random, made by the server at the first label set, kept in `_rf_meta`.
+  `GET`/`PUT /api/workbooks/{id}/labels` (editors set; tokens never). The grid shows a quiet
+  tag in the header; the column menu has Label… and Labels of this table….
+- Connections: `max_label` (default `internal`), `read_rows_per_day`, `read_bytes_per_day` on
+  `agent_connections`; set at creation or with `PATCH /api/agents/{id}` (raising the label needs
+  a recent sign-in). Result handles hash the masks they were read under.
+- Engine: `alephgrid_core::labels`. A read for an agent (`Reader::run_query_as`,
+  `explain_query_as`, `analyze_as`) computes the masked columns in its snapshot (formula columns
+  inherit the labels they read), rewrites the parse tree so every table reference names a view,
+  verifies the rewritten SQL from scratch and runs it under `NOT MATERIALIZED` CTEs. With nothing
+  masked, the read is exactly a person's. `Reader::check_proposal` refuses proposals that name
+  masked columns, by name or implicitly (`*`, whole rows, positions, natural joins, PIVOT).
+- Budgets: `agent_read_usage` in the control database (atomic add per connection and UTC day;
+  one alert per day claimed with a conditional update). Server defaults:
+  `--agent-read-rows-per-day` (1,000,000) and `--agent-read-bytes-per-day` (1 GB). Results are
+  counted once when pinned; schema cards, lake previews and changeset samples are counted as
+  they are returned. Audit actions: `agent_read`, `agent_read_budget_exhausted`,
+  `column_labels_set`, `agent_connection_changed`. Webhook event:
+  `agent.read_budget_exhausted`.
+- Left for later: labels on lake sources and on sheet cells; masking for service tokens; a
+  per-space default label for new connections; a broadcast so other open grids redraw label tags
+  at once (they do on the next table open).
+
 ## Track D: running it and proving it (F29, F21, F30)
 
 **D1. Low-ops install (F29).** A container image and compose file, a one-command install script

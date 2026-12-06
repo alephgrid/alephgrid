@@ -882,8 +882,8 @@ mod tests {
         let label = ColumnLabel { table: "people".into(), column: "name".into(), label: Label::Confidential, mask: Mask::Hash, author: String::new(), updated_at: 0 };
         wb.set_labels(&[label], "user:test", SALT).unwrap();
         let r = wb.reader().unwrap();
-        let a = r.run_query_as(Label::Internal, "SELECT name FROM people ORDER BY salary", &[], 100).unwrap();
-        let b = r.run_query_as(Label::Internal, "SELECT p.name FROM people p JOIN people q ON p.name = q.name ORDER BY p.salary", &[], 100).unwrap();
+        let a = r.run_query_as(Label::Internal, "SELECT name FROM people ORDER BY dept", &[], 100).unwrap();
+        let b = r.run_query_as(Label::Internal, "SELECT p.name FROM people p JOIN people q ON p.name = q.name ORDER BY p.dept", &[], 100).unwrap();
         assert_eq!(values(&a, "name"), values(&b, "name"));
         let h = values(&a, "name")[0].as_str().unwrap().to_string();
         assert_eq!(h.len(), 16);

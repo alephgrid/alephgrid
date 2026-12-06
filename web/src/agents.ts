@@ -1,10 +1,13 @@
 // M.07: Agent connections. An owner gives an MCP client read-only access to a space's
 // workbooks (all of them, or some), for a number of days; the token is shown once with
 // setup instructions; connections can be revoked, and each one's tool calls are listed.
+// Track C: each connection reads up to a column label (columns above it reach the agent
+// masked) and has a daily read budget; its usage today is shown against that budget.
 
 import { appPath, withBase } from "./base";
-import { api, needsStepUp, type SpaceListing } from "./api";
-import type { AgentActivity, AgentConnection, AgentProposal } from "./types";
+import { api, needsStepUp, type AgentLimits, type SpaceListing } from "./api";
+import type { AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label } from "./types";
+import { LABELS, labelChip, labelName } from "./labels";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
 /** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
@@ -33,6 +36,57 @@ export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
 
 function when(ms?: number | null): string {
   return ms ? new Date(ms).toLocaleString() : "never";
+}
+
+/** Bytes as people read them (1.5 MB). */
+export function humanBytes(n: number): string {
+  const units = ["bytes", "KB", "MB", "GB", "TB"];
+  let v = n, i = 0;
+  while (v >= 1000 && i < units.length - 1) { v /= 1000; i++; }
+  return i === 0 ? `${n} bytes` : `${v.toFixed(1)} ${units[i]}`;
+}
+
+/** A budget field's text as a limit: blank is the server's default (null), else a whole number. */
+function limitOf(text: string, scale = 1): number | null | undefined {
+  const t = text.trim();
+  if (!t) return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? Math.round(n * scale) : undefined;
+}
+
+/** One budget line: used of budget, with a thin ledger bar. */
+function meter(used: number, budget: number, fmt: (n: number) => string, what: string): HTMLElement {
+  const share = budget > 0 ? Math.min(1, used / budget) : 0;
+  const bar = el("span", { class: "usage-bar", "aria-hidden": "true" }, el("span", { class: `usage-fill${share >= 1 ? " usage-full" : ""}`, style: { width: `${Math.round(share * 100)}%` } }));
+  return el("span", { class: "usage-line" }, bar, budget > 0 ? `${fmt(used)} of ${fmt(budget)} ${what}` : `${fmt(used)} ${what}, no limit`);
+}
+
+/** Today's reads of a connection against its budget. */
+function usageView(u: AgentReadUsage): HTMLElement {
+  return el("span", { class: "agent-usage", "aria-label": "Reads today" },
+    el("span", { class: "eyebrow" }, u.exhausted ? "Read budget used up today" : "Read today (UTC)"),
+    meter(u.rows, u.rows_budget, (n) => n.toLocaleString(), "rows"),
+    meter(u.bytes, u.bytes_budget, humanBytes, ""));
+}
+
+/** Change what a connection may read: its label and its daily read budget. */
+async function limitsDialog(c: AgentConnection, done: () => void): Promise<void> {
+  await formDialog(`What “${c.name}” may read`, [
+    { name: "label", label: "Highest column label it reads", type: "select", value: c.max_label, options: LABELS.map((l) => ({ value: l.value, label: `${l.name}: ${l.about}` })),
+      hint: "Columns above it reach the agent masked, and its proposals may not use them. Raising it asks you to confirm it is you." },
+    { name: "rows", label: "Rows per day", type: "number", value: c.read_rows_per_day === undefined ? "" : String(c.read_rows_per_day), hint: "Blank: the server's default. 0: no limit." },
+    { name: "mb", label: "Megabytes per day", type: "number", value: c.read_bytes_per_day === undefined ? "" : String(c.read_bytes_per_day / 1e6), hint: "Blank: the server's default. 0: no limit." },
+  ], "Save", async (v) => {
+    const rows = limitOf(v.rows), bytes = limitOf(v.mb, 1e6);
+    if (rows === undefined || bytes === undefined) return "Budgets are whole numbers of 0 or more, or blank.";
+    const limits: AgentLimits = { max_label: v.label as Label, read_rows_per_day: rows, read_bytes_per_day: bytes };
+    try {
+      await withStepUp(() => api.updateAgent(c.id, limits));
+      toast(`“${c.name}” now reads up to ${labelName(v.label as Label).toLowerCase()} columns`, "success");
+      done();
+      return null;
+    } catch (e) { return (e as Error).message; }
+  });
 }
 
 function setup(token: string): HTMLElement {
@@ -124,6 +178,10 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
   const fresh = el("div", {});
   const name = el("input", { placeholder: "e.g. Claude on my laptop", "aria-label": "Connection name", required: true }) as HTMLInputElement;
   const days = el("input", { type: "number", min: 1, max: 366, value: "30", "aria-label": "Days valid" }) as HTMLInputElement;
+  const maxLabel = el("select", { "aria-label": "Highest column label it reads" }, ...LABELS.map((l) => el("option", { value: l.value }, l.name))) as HTMLSelectElement;
+  maxLabel.value = "internal";
+  const rowsBudget = el("input", { type: "number", min: 0, placeholder: "server default", "aria-label": "Rows per day" }) as HTMLInputElement;
+  const mbBudget = el("input", { type: "number", min: 0, placeholder: "server default", "aria-label": "Megabytes per day" }) as HTMLInputElement;
   const scope = el("select", { "aria-label": "Workbooks it may read" },
     el("option", { value: "all" }, "Every workbook in this space"), el("option", { value: "some" }, "Only these workbooks…")) as HTMLSelectElement;
   const boxes = workbooks.map((w) => ({ w, box: el("input", { type: "checkbox", "aria-label": w.name }) as HTMLInputElement }));
@@ -136,36 +194,54 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
     el("label", { class: "field" }, el("span", {}, "Name"), name),
     el("label", { class: "field" }, el("span", {}, "Can read"), scope), picks,
     el("label", { class: "field" }, el("span", {}, "Days valid"), days),
+    el("label", { class: "field" }, el("span", {}, "Reads columns up to"), maxLabel),
+    el("p", { class: "muted field-hint" }, "Columns labelled above this reach the agent masked: empty, a hash or their last 4 characters. Editors label columns from a table's column menu."),
+    el("div", { class: "field-row" },
+      el("label", { class: "field" }, el("span", {}, "Rows per day"), rowsBudget),
+      el("label", { class: "field" }, el("span", {}, "Megabytes per day"), mbBudget)),
     el("div", { class: "dialog-actions" }, create)) as HTMLFormElement;
 
   const render = async () => {
     let all: AgentConnection[] = [];
     try { all = (await api.agents()).filter((c) => c.space_id === space.id); } catch (e) { error.textContent = (e as Error).message; }
     const label = (c: AgentConnection) => c.workbooks ? c.workbooks.map((id) => workbooks.find((w) => w.id === id)?.name ?? id).join(", ") : "every workbook";
+    const usageCells = new Map<string, HTMLElement>();
     list.replaceChildren(...(all.length ? all.map((c) => el("div", { class: "member-row agent-row", role: "row" },
       el("span", { role: "cell" }, el("strong", {}, c.name),
         el("span", { class: "muted agent-scope" }, ` ${c.scopes.includes("propose") ? "reads and proposes changes to" : "reads"} ${label(c)}`),
-        el("span", { class: "muted agent-scope" }, c.on_behalf_of ? " · acts for its creator" : " · not tied to a person")),
+        el("span", { class: "muted agent-scope" }, c.on_behalf_of ? " · acts for its creator" : " · not tied to a person"),
+        el("span", { class: "agent-label" }, "columns up to ", labelChip(c.max_label)),
+        (() => { const cell = el("span", { class: "agent-usage-cell" }); usageCells.set(c.id, cell); return cell; })()),
       el("span", { role: "cell", class: "muted" }, c.revoked_at ? "revoked" : c.suspended_reason ? `suspended (${c.suspended_reason.replace(/_/g, " ")})` : c.expires_at < Date.now() ? "expired" : `until ${new Date(c.expires_at).toLocaleDateString()}`),
       el("span", { role: "cell", class: "muted" }, `last used ${when(c.last_used)}`),
       el("span", { role: "cell", class: "agent-actions" },
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
+        c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Revoke ${c.name}`, onclick: async () => {
           if (!(await confirmDialog(`Revoke “${c.name}”?`, "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
           await render();
         } }, "Revoke"))))
       : [el("p", { class: "muted" }, "No agent connections yet.")]));
+    // Today's reads against each live connection's budget.
+    for (const c of all.filter((x) => !x.revoked_at)) {
+      api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.replaceChildren(usageView(u))).catch(() => {});
+    }
   };
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
     error.textContent = "";
     const chosen = scope.value === "some" ? boxes.filter((b) => b.box.checked).map((b) => b.w.id) : null;
     if (chosen && !chosen.length) { error.textContent = "Choose at least one workbook."; return; }
+    const rows = limitOf(rowsBudget.value), bytes = limitOf(mbBudget.value, 1e6);
+    if (rows === undefined || bytes === undefined) { error.textContent = "Budgets are whole numbers of 0 or more, or blank."; return; }
+    const limits: AgentLimits = { max_label: maxLabel.value as Label, ...(rows === null ? {} : { read_rows_per_day: rows }), ...(bytes === null ? {} : { read_bytes_per_day: bytes }) };
     try {
-      const out = await api.createAgent(name.value.trim(), space.id, chosen, Number(days.value));
+      const out = await api.createAgent(name.value.trim(), space.id, chosen, Number(days.value), limits);
       fresh.replaceChildren(setup(out.secret));
       name.value = "";
+      rowsBudget.value = "";
+      mbBudget.value = "";
       await render();
     } catch (err) { error.textContent = (err as Error).message; }
   });
@@ -173,7 +249,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
   const close = el("button", { class: "btn", type: "button" }, "Close");
   const dialog = el("div", { class: "dialog wide agents-dialog" },
     el("h2", {}, `Agent connections · ${space.name}`),
-    el("p", { class: "dialog-lede" }, "Let an AI agent (an MCP client such as Claude) read workbooks here: discover tables, run read-only queries and analyses, with every result pinned to a receipt. Connections cannot change anything themselves: an agent may propose a saved query, which is saved only when you approve it. What the agent reads goes to its model provider, under that provider's terms."),
+    el("p", { class: "dialog-lede" }, "Let an AI agent (an MCP client such as Claude) read workbooks here: discover tables, run read-only queries and analyses, with every result pinned to a receipt. Connections cannot change anything themselves: an agent may propose a saved query, which is saved only when you approve it. Columns labelled above a connection's label reach it masked, and each connection has a daily read budget. What the agent reads goes to its model provider, under that provider's terms."),
     fresh, list, el("h3", {}, "New connection"), form, error,
     el("div", { class: "dialog-actions" }, headless, close));
   const modal = openModal(dialog, () => modal.close());
