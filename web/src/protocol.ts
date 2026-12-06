@@ -1162,6 +1162,26 @@ message?: string,
  */
 error?: string, };
 
+export type PeriodLock = { id: string, table: string, date_column: string, 
+/**
+ * The last locked day (`YYYY-MM-DD`): rows dated on or before it are locked.
+ */
+through: string, 
+/**
+ * Locked rows when the lock was set.
+ */
+rows: number, 
+/**
+ * SHA-256 over the locked rows when the lock was set (the proof).
+ */
+digest: string, note: string, author: string, created_at: number, };
+
+export type LockVerification = { lock: PeriodLock, 
+/**
+ * The locked rows are exactly as they were when the lock was set.
+ */
+intact: boolean, rows_now: number, digest_now: string, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

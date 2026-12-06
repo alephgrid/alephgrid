@@ -252,7 +252,7 @@ interface Field {
   label: string;
   value?: string;
   placeholder?: string;
-  type?: "text" | "textarea" | "select" | "number" | "password";
+  type?: "text" | "textarea" | "select" | "number" | "password" | "date";
   options?: { value: string; label: string }[];
   hint?: string;
   mono?: boolean;

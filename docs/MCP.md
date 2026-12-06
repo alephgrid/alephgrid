@@ -161,7 +161,7 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
 | `propose_table_from_lake` | A table from a `query_lake` handle |
 | `propose_publish` | Publishing a table to an Iceberg catalog (stage, then promote) |
 | `changeset_status`, `list_changesets`, `withdraw_changeset` | Follow and manage proposals |
-| `list_checks` (read scope) | The workbook's tie-out checks and what they say now |
+| `list_controls` (read scope) | The workbook's tie-out checks (and what they say now) and period locks |
 
 - Approving reruns the stored change and commits only if its effect equals the reviewed one;
   otherwise the changeset is `stale` and nothing is written.
@@ -169,6 +169,8 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   (for example, a ledger that balances). Each proposal runs them after its change and returns
   their results in `checks`; a changeset cannot be approved while one fails, and an apply that
   finds a failing check writes nothing. Revise the change and propose it again with `supersedes`.
+- Period locks: rows of a table dated on or before a day may be locked. A proposal that touches
+  them, before or after the change, is refused with a plain reason; so are people's edits.
 - The person an agent acts for cannot approve its proposals unless a space owner allows it.
 - People with a passkey sign every decision with it; the receipt carries the signature.
 - Rejections carry the reviewer's comment back to the agent; a revision can `supersede` it.

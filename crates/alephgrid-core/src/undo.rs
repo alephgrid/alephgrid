@@ -201,6 +201,8 @@ impl Workbook {
     /// when they are too many to keep (the change is then not undoable).
     pub(crate) fn undo_begin(&mut self, table: &str, condition: &str) -> Result<Option<Capture>> {
         let t = ident(table);
+        // Period locks (locks.rs): the rows the change targets, before it runs.
+        self.refuse_locked(table, &format!("SELECT * FROM main.{t} WHERE {condition}"))?;
         if count(&self.conn, &format!("SELECT count(*) FROM main.{t} WHERE {condition}"))? > MAX_UNDO_ROWS {
             return Ok(None);
         }
@@ -214,7 +216,9 @@ impl Workbook {
 
     /// Finish a change begun with [`Self::undo_begin`]: copy the rows matching `condition`
     /// after it and record how to take it back. `cells` are the columns whose values it set.
-    pub(crate) fn undo_finish(&mut self, capture: Option<Capture>, condition: &str, cells: Cells) -> Result<()> {
+    pub(crate) fn undo_finish(&mut self, table: &str, capture: Option<Capture>, condition: &str, cells: Cells) -> Result<()> {
+        // Period locks (locks.rs): the rows the change changed or added, after it ran.
+        self.refuse_locked(table, &format!("SELECT * FROM main.{} WHERE {condition}", ident(table)))?;
         let Some(Capture { table, before }) = capture else { return Ok(()) };
         let revision = self.txn_revision;
         // Two undoable changes in one transaction cannot be taken back separately: neither is.
@@ -303,6 +307,9 @@ impl Workbook {
             bail!(Conflict::moved(format!("{what} cannot be undone: the columns of {:?} changed since", e.table)));
         }
         let (t, b, a) = (ident(&e.table), ident(&e.before), ident(&e.after));
+        // Period locks (locks.rs): undoing may neither bring back nor take away locked rows.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{b}"))?;
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{a}"))?;
         let data: Vec<&String> = now.keys().filter(|c| c.as_str() != ID && c.as_str() != ORD).collect();
         let differs = |x: &str, y: &str| {
             if data.is_empty() {

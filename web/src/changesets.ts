@@ -6,7 +6,7 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signDecision, type PasskeyAssertion } from "./passkeys";
-import type { Check, CheckResult } from "./protocol";
+import type { Check, CheckResult, LockVerification, PeriodLock } from "./protocol";
 
 type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
@@ -56,4 +56,13 @@ export const checksApi = {
   update: (wb: string, id: string, c: { name: string; sql: string; description: string }) => http<Check>("PUT", `/api/workbooks/${seg(wb)}/checks/${seg(id)}`, c),
   remove: (wb: string, id: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/checks/${seg(id)}`),
   run: (wb: string) => http<CheckResult[]>("POST", `/api/workbooks/${seg(wb)}/checks/run`),
+};
+
+/** Period locks of a workbook: rows of a table dated on or before a day, which no change may touch. */
+export const locksApi = {
+  list: (wb: string) => http<PeriodLock[]>("GET", `/api/workbooks/${seg(wb)}/locks`),
+  add: (wb: string, l: { table: string; date_column: string; through: string; note: string }) =>
+    http<PeriodLock & { receipt?: { seq: number; hash: string; kid: string } }>("POST", `/api/workbooks/${seg(wb)}/locks`, l),
+  remove: (wb: string, id: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/locks/${seg(id)}`),
+  verify: (wb: string, id: string) => http<LockVerification>("GET", `/api/workbooks/${seg(wb)}/locks/${seg(id)}/verify`),
 };

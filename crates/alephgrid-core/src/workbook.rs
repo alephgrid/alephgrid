@@ -1435,7 +1435,7 @@ impl Workbook {
             0 => in_ids(&touched),
             n => format!("({}) OR ({ID} >= {} AND {ID} < {})", in_ids(&touched), meta.next_id, meta.next_id + n as i64),
         };
-        self.undo_finish(capture, &after, undo_cells)?;
+        self.undo_finish(&table, capture, &after, undo_cells)?;
         Ok(EditOutcome { table, cells_changed, rows_appended: appended, first_appended: (appended > 0).then_some(meta.next_id) })
     }
 
@@ -1465,7 +1465,7 @@ impl Workbook {
         let next_id = storage::table_meta(&self.conn, &table)?.next_id;
         let capture = if count > 0 { self.undo_begin(&table, "false")? } else { None };
         let out = self.insert_rows_raw(id, at, count)?;
-        self.undo_finish(capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + count as i64), Default::default())?;
+        self.undo_finish(&table, capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + count as i64), Default::default())?;
         Ok(out)
     }
 
@@ -1573,7 +1573,7 @@ impl Workbook {
             let cond = wb.db().range_condition(&m, start, end)?;
             let capture = wb.undo_begin(&table, &cond)?;
             let n = wb.conn.execute(&format!("DELETE FROM main.{} WHERE {cond}", ident(&table)), [])?;
-            wb.undo_finish(capture, "false", Default::default())?;
+            wb.undo_finish(&table, capture, "false", Default::default())?;
             if n as u64 != end - start {
                 bail!("expected to delete {} rows, found {n}; nothing was changed", end - start);
             }

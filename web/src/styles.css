@@ -1106,5 +1106,6 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .control-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
 .control-main .rv-sql { flex-basis: 100%; }
 .control-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.lock-glyph { color: var(--muted); font-size: 11px; }
 @media (max-width: 900px) { .rv-body { grid-template-columns: 1fr; } .rv-tables, .rv-side { border: 0; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

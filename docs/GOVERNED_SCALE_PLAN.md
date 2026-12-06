@@ -76,7 +76,7 @@ and every check passes; otherwise the changeset goes `stale`, and the reason nam
   (what the checks say now). In the workbook: *Checks and locks…* in the command palette. The
   review page lists the results; Approve is disabled while one fails.
 - Agents: the changeset (`propose_*`, `changeset_status`) carries `checks`, and the proposal's
-  note says when one fails. `list_checks` (read scope) shows the checks and what they say now.
+  note says when one fails. `list_controls` (read scope) shows the checks and what they say now.
 
 **B2. Period locks (F22).** A lock is `(table, date column, through date)`. Inside the change's
 transaction, the engine counts rows in the snapshot (before) and in the changed rows (after)
@@ -84,6 +84,24 @@ whose date is on or before the lock. Any count above zero refuses the change. Co
 over the scoped snapshot from A1, so it is cheap. Locking records a proof: a digest over the
 locked rows, in a receipt. "Verify lock" recomputes the digest later and shows whether the
 locked rows changed.
+
+*Built.* Locks live in `_rf_period_locks` (storage format 11; `crates/alephgrid-core/src/locks.rs`).
+The count runs where every table change already records its undo copies (`undo_begin` with the
+rows a change targets, `undo_finish` with the rows it changed or added), so one check covers
+agents' changesets and people's cell edits, added and deleted rows and SQL changes; undo and
+revert check both copies. The cost is a count over the rows the change touches. A refusal is a
+policy refusal (`not_allowed`) that names the table, the day and how many rows: a proposal is
+refused, an apply fails and writes nothing. The date column is a date, a timestamp without time
+zone, or text written `YYYY-MM-DD`; rows without a date are not locked. If the column is
+removed, changes to the table are refused until the lock is replaced. Not covered (they do not
+record undo copies): find and replace, data transforms, refreshing a materialized table, table
+cells that follow sheet values, and schema changes. Verify shows a change made through them.
+
+- People: `GET/POST /api/workbooks/{id}/locks`, `DELETE /api/workbooks/{id}/locks/{lock}` (people
+  who decide, recent sign-in; each writes a `decision` receipt with the table, day, row count and
+  digest), `GET /api/workbooks/{id}/locks/{lock}/verify` (recomputes the proof: `intact`,
+  `rows_now`, `digest_now`). In the workbook: *Checks and locks…*.
+- Agents: `list_controls` lists the locks with the checks.
 
 **B3. Policy rules and routing (F01, F02).** A space keeps an ordered list of rules. Each rule
 matches on changeset facts that are already computed (tables, kinds of change, row counts,

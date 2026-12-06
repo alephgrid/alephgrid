@@ -102,3 +102,31 @@ fn checks_run_after_the_change_and_gate_the_apply() {
     assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "stale");
     assert_eq!(t.wb.run_query("SELECT count(*) AS n FROM t WHERE note = 'checked'", &[], 10).unwrap().rows[0][0], json!(0));
 }
+
+#[test]
+fn period_locks_refuse_changes_that_touch_locked_rows() {
+    let mut t = setup();
+    // Days run from 2026-01-01 (id 0); id 3 was deleted, so January holds 30 rows.
+    let lock = t.wb.lock_period("t", "day", "2026-01-31", "January is closed", "user:owner").unwrap();
+    assert_eq!((lock.rows, lock.through.as_str()), (30, "2026-01-31"));
+    assert!(t.wb.lock_period("t", "note", "2026-01-31", "", "user:owner").is_ok(), "text dates in YYYY-MM-DD are allowed");
+    assert!(t.wb.lock_period("t", "amount", "2026-01-31", "", "user:owner").is_err(), "a number is not a date");
+    assert!(t.wb.lock_period("t", "day", "soon", "", "user:owner").is_err());
+
+    let locked = |e: anyhow::Error| e.chain().any(|c| c.downcast_ref::<NotAllowed>().is_some()) && format!("{e:#}").contains("locked");
+    // People's SQL changes: rows before the change, rows after it, and new rows.
+    assert!(locked(t.wb.sql_change("UPDATE t SET note = 'x' WHERE id = 5", &[]).unwrap_err()));
+    assert!(locked(t.wb.sql_change("UPDATE t SET day = DATE '2026-01-15' WHERE id = 41", &[]).unwrap_err()));
+    assert!(locked(t.wb.sql_change("INSERT INTO t (id, day) VALUES (999, DATE '2025-12-31')", &[]).unwrap_err()));
+    assert!(locked(t.wb.sql_change("DELETE FROM t WHERE id < 40", &[]).unwrap_err()));
+    t.wb.sql_change("UPDATE t SET note = 'fine' WHERE id = 40", &[]).unwrap();
+    // Changesets are refused at proposal.
+    assert!(locked(t.wb.preview_change("agent:test", &sql("UPDATE t SET amount = 0 WHERE id < 10"), 50).unwrap_err()));
+    t.wb.preview_change("agent:test", &sql("UPDATE t SET amount = 0 WHERE id > 100"), 50).unwrap();
+
+    // The proof still holds; it would not if a locked row had changed.
+    let v = t.wb.verify_period_lock(&lock.id).unwrap().unwrap();
+    assert!(v.intact && v.rows_now == 30 && v.digest_now == lock.digest);
+    t.wb.unlock_period(&lock.id).unwrap().unwrap();
+    assert!(t.wb.period_locks().unwrap().iter().all(|l| l.id != lock.id));
+}

@@ -265,7 +265,7 @@ impl Workbook {
                     let next_id = storage::table_meta(&wb.conn, &table)?.next_id;
                     let capture = wb.undo_begin(&table, "false")?;
                     let n = wb.append_staged(&table, &pairs)?;
-                    wb.undo_finish(capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + n as i64), Default::default())?;
+                    wb.undo_finish(&table, capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + n as i64), Default::default())?;
                     Ok(SqlChangeOutcome { table: table.clone(), kind: "insert".into(), rows: n })
                 })
             }
@@ -304,7 +304,7 @@ impl Workbook {
                     )?;
                     crate::faults::check("sql_change")?;
                     storage::update_table(&wb.conn, &table, None, None)?;
-                    wb.undo_finish(capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
+                    wb.undo_finish(&table, capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
                     wb.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;
                     Ok(SqlChangeOutcome { table: table.clone(), kind: "update".into(), rows: n as u64 })
                 })
@@ -327,7 +327,7 @@ impl Workbook {
                         &format!("DELETE FROM main.{} WHERE {ID} IN (SELECT _rf_target FROM temp.{STAGE})", ident(&table)),
                         [],
                     )?;
-                    wb.undo_finish(capture, "false", Default::default())?;
+                    wb.undo_finish(&table, capture, "false", Default::default())?;
                     crate::faults::check("sql_change")?;
                     storage::update_table(&wb.conn, &table, None, Some(false))?;
                     wb.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;

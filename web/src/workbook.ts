@@ -280,7 +280,7 @@ export class WorkbookScreen {
     shortcuts: () => { shortcutHelp(this.commands); },
     history: () => historyDialog(this.rpc, () => void this.resync()),
     compute: () => computeDialog(this.meta.id),
-    controls: () => controlsDialog(this.meta.id, this.role !== "viewer"),
+    controls: () => controlsDialog(this.meta.id, this.role !== "viewer", async () => (await this.rpc.call("tables", {})).map((t) => t.name)),
   };
 
   /** The caller's role in the workbook's space: a viewer is offered no changes (U.04a). */
