@@ -143,6 +143,9 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/receipt-feeds", "integrations", "Receipt feeds the caller manages", "session", "read"),
     ("POST", "/api/receipt-feeds", "integrations", "Make a receipt feed of a space (owners) or of every receipt (instance admins); token and signing secret shown once", "session", "write"),
     ("DELETE", "/api/receipt-feeds/{id}", "integrations", "Revoke a receipt feed", "session", "write"),
+    ("GET", "/api/admin/receipts/{seq}/proof", "admin", "Proof bundle of any receipt: inclusion proof, checkpoint, keys (instance admins)", "session", "read"),
+    ("GET", "/api/admin/log", "admin", "Receipt log: checkpoints, witnesses, anchors, keys, self-verification (instance admins)", "session", "read"),
+    ("POST", "/api/admin/log/verify", "admin", "Verify the receipts, log, signatures and anchors now, from the first receipt (instance admins)", "session", "write"),
     ("POST", "/api/admin/keys/rotate", "admin", "Rotate key", "session", "write"),
     ("GET", "/api/workbooks/{id}/changesets", "workbooks", "List", "session", "read"),
     ("GET", "/api/workbooks/{id}/checks", "workbooks", "List tie-out checks", "session", "read"),
@@ -172,6 +175,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/workbooks/{id}/changesets/{changeset}", "workbooks", "Get", "session", "read"),
     ("POST", "/api/workbooks/{id}/changesets/{changeset}/decide", "workbooks", "Decide", "session", "decide"),
     ("POST", "/api/workbooks/{id}/changesets/{changeset}/revert", "workbooks", "Revert", "session", "write"),
+    ("GET", "/api/workbooks/{id}/changesets/{changeset}/receipt", "workbooks", "Proof bundle of a change's receipt (which=change|revert): inclusion proof, checkpoint, keys", "session", "read"),
     ("POST", "/api/workbooks/{id}/changesets/{changeset}/sample", "workbooks", "Draw the sample of a sampled sign-off (seed committed first)", "session", "decide"),
     ("PUT", "/api/workbooks/{id}/changesets/{changeset}/sample", "workbooks", "Mark sampled rows correct or wrong", "session", "decide"),
     ("GET", "/ws/{id}", "ws", "Websocket", "session", "read"),
@@ -184,6 +188,14 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/auth/local/redeem", "auth", "Redeem local", "none", "write"),
     ("GET", "/.well-known/alephgrid/receipts.pub", "well-known", "Receipts pub", "none", "read"),
     ("GET", "/feeds/receipts", "integrations", "Pull receipts after a sequence number, with the cursor to ask from next (feed token)", "feed", "read"),
+    ("GET", "/.well-known/alephgrid/log.pub", "well-known", "Checkpoint keys of the receipt log (C2SP verifier key, ML-DSA-65, SLH-DSA) and witnesses", "none", "read"),
+    ("GET", "/.well-known/alephgrid/evidence.pub", "well-known", "The key that signs evidence pack and backup manifests", "none", "read"),
+    ("GET", "/.well-known/alephgrid/signing-keys.json", "well-known", "Every signing key and its use, signed by the root key (SLH-DSA), with retired keys", "none", "read"),
+    ("GET", "/log/checkpoint", "log", "The published checkpoint of the receipt log (C2SP signed note with witness cosignatures)", "none", "read"),
+    ("GET", "/log/tile/{*path}", "log", "A hash tile of the receipt log (C2SP tlog-tiles); entry bundles for instance admins", "none", "read"),
+    ("GET", "/log/proof/inclusion", "log", "Inclusion proof of leaf index in the tree of size", "none", "read"),
+    ("GET", "/log/proof/consistency", "log", "Consistency proof from the tree of old to the tree of new", "none", "read"),
+    ("POST", "/log/cosign", "log", "A polling witness's cosignature of a checkpoint (a signed note); only configured witness keys count", "none", "write"),
     ("GET", "/.well-known/jwks.json", "well-known", "Jwks", "none", "read"),
     ("GET", "/.well-known/oauth-authorization-server", "well-known", "As metadata", "none", "read"),
     ("GET", "/.well-known/oauth-protected-resource", "well-known", "Resource metadata", "none", "read"),
@@ -257,6 +269,12 @@ fn query_parameters(path: &str) -> Vec<Value> {
         period()
     } else if path == "/feeds/receipts" {
         vec![q("after", "integer", "Receipts after this sequence number (default: where the feed starts)."), q("limit", "integer", "At most this many (1 to 500, default 100).")]
+    } else if path == "/log/proof/inclusion" {
+        vec![q("index", "integer", "The leaf (receipt number minus one)."), q("size", "integer", "The tree size (a checkpoint's).")]
+    } else if path == "/log/proof/consistency" {
+        vec![q("old", "integer", "The smaller tree size."), q("new", "integer", "The larger tree size.")]
+    } else if path.ends_with("/receipt") {
+        vec![q("which", "string", "`change` (default) or `revert`.")]
     } else if path.ends_with("/controls") {
         let mut v = vec![q("format", "string", "`json` (default) or `csv`."), q("section", "string", "With csv: spaces, members, agents, tokens, changes or backups.")];
         v.extend(period());
@@ -286,7 +304,7 @@ pub fn document(base: &str) -> Value {
         let mut op = json!({
             "tags": [tag],
             "summary": summary,
-            "operationId": format!("{}_{}", method.to_lowercase(), path.trim_matches('/').replace(['/', '{', '}', '.', '-'], "_")),
+            "operationId": format!("{}_{}", method.to_lowercase(), path.trim_matches('/').replace(['/', '{', '}', '.', '-', '*'], "_")),
             "security": security,
             "x-risk": risk,
             "responses": {

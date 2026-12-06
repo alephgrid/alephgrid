@@ -1188,7 +1188,18 @@ export type BackupManifest = { format: number, created_at_ms: number, server_ver
 /**
  * SHA-256 of `control.duckdb` (format 2).
  */
-control_sha256?: string, workbooks: Array<BackupEntry>, };
+control_sha256?: string, workbooks: Array<BackupEntry>, 
+/**
+ * Every file with its SHA-256, its Merkle root (over 64 KiB chunks) and its proof up to
+ * `content_id`, so any one file can be checked alone (content addressing). Empty in
+ * backups made before.
+ */
+files: Array<BackupFile>, 
+/**
+ * The Merkle root over the files' entries (`path\nbytes\nroot\n`, in path order): the
+ * backup's content id. An online backup's directory is named after it.
+ */
+content_id?: string, };
 
 export type Check = { id: string, name: string, 
 /**
@@ -1808,9 +1819,66 @@ keys: boolean,
  */
 deep: boolean, 
 /**
+ * The content id its files add up to (backups made from version 0.2).
+ */
+content_id?: string, 
+/**
+ * The evidence key's signature over the manifest: `valid`, `invalid`, `not checked` (no
+ * key given) or `none`.
+ */
+signature: string, 
+/**
  * Empty when the backup is complete and unchanged.
  */
 problems: Array<string>, };
+
+export type BackupFile = { path: string, bytes: number, sha256: string, root: string, index: number, proof: Array<string>, };
+
+export type CheckpointRow = { size: number, 
+/**
+ * The root hash (hex).
+ */
+root: string, at_ms: number, 
+/**
+ * Whether it carries the long-term signatures (ML-DSA-65 and SLH-DSA).
+ */
+sealed: boolean, 
+/**
+ * The signed note: checkpoint text, a blank line, the log's signature lines.
+ */
+note: string, 
+/**
+ * Witness cosignatures collected for it.
+ */
+cosignatures: Array<Cosignature>, };
+
+export type Cosignature = { witness: string, 
+/**
+ * The note signature line.
+ */
+line: string, at_ms: number, };
+
+export type Outcome = { ok: boolean, 
+/**
+ * From the first receipt (else from where the last run stopped).
+ */
+full: boolean, at_ms: number, duration_ms: number, 
+/**
+ * Receipts checked in this run, and the newest one checked.
+ */
+receipts: number, head: number, checkpoints: number, signatures: number, cosignatures: number, anchors: number, 
+/**
+ * What is wrong (the record does not check out).
+ */
+problems: Array<string>, 
+/**
+ * What needs attention but is not tampering (an anchor that could not be had).
+ */
+warnings: Array<string>, 
+/**
+ * When the last run that found nothing wrong ended.
+ */
+last_ok_ms?: number, };
 
 export type ControlSpace = { id: string, name: string, org_id: string, org_name: string, decide_role: SpaceRole, publish_role: SpaceRole, allow_self_approval: boolean, workbooks: number, 
 /**

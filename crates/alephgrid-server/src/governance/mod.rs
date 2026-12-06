@@ -1,6 +1,7 @@
 //! The governance plane (docs/TARGET_ARCHITECTURE.md §5): who may do what as an agent,
 //! budgets, runs, changesets and the receipt ledger.
 
+pub mod anchors;
 pub mod bigquery;
 pub mod broker;
 pub mod budgets;
@@ -25,8 +26,12 @@ pub mod premises;
 pub mod runs;
 pub mod sampling;
 pub mod scopes;
+pub mod selfcheck;
+pub mod signing;
 pub mod sources;
 pub mod targets;
+pub mod tlog;
+pub mod witness;
 pub mod writeback;
 pub mod trust;
 pub mod warehouse;

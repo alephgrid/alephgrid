@@ -342,6 +342,46 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_ANCHOR_MINUTES", default_value_t = 10)]
     anchor_minutes: u64,
 
+    /// The receipt log's name in its checkpoints (C2SP origin), e.g. grid.example.com/receipts.
+    /// Default: from --public-url at first start, then kept. Witnesses know the log by it.
+    #[arg(long, env = "ALEPHGRID_LOG_ORIGIN", value_name = "NAME")]
+    log_origin: Option<String>,
+
+    /// Make a checkpoint of the receipt log this often while receipts arrive (one is also made
+    /// at every sign-off); 0: only at sign-off.
+    #[arg(long, env = "ALEPHGRID_CHECKPOINT_SECONDS", default_value_t = 60)]
+    checkpoint_seconds: u64,
+
+    /// Seal a checkpoint this often: it also gets ML-DSA-65 and SLH-DSA signatures and goes to
+    /// the public anchors.
+    #[arg(long, env = "ALEPHGRID_SEAL_MINUTES", default_value_t = 60)]
+    seal_minutes: u64,
+
+    /// A witness that checks and cosigns checkpoints (C2SP tlog-witness), as
+    /// "<verifier key> <url>"; repeat for more (`alephgrid witness init` prints the key).
+    #[arg(long = "witness", env = "ALEPHGRID_WITNESSES", value_delimiter = ';', value_name = "KEY URL")]
+    witnesses: Vec<String>,
+
+    /// Cosignatures a checkpoint needs before it is published at /log/checkpoint and counts as
+    /// witnessed. Default: 1 when a witness is set, else 0.
+    #[arg(long, env = "ALEPHGRID_WITNESS_QUORUM", value_name = "N")]
+    witness_quorum: Option<usize>,
+
+    /// Time-stamp each sealed checkpoint's hash at this RFC 3161 time-stamping authority (only
+    /// the hash is sent). Off by default.
+    #[arg(long, env = "ALEPHGRID_TSA_URL", value_name = "URL")]
+    tsa_url: Option<String>,
+
+    /// Submit each sealed checkpoint's hash to this OpenTimestamps calendar (it is anchored in
+    /// Bitcoin within hours; only the hash is sent); repeat for more. Off by default.
+    #[arg(long = "ots-calendar", env = "ALEPHGRID_OTS_CALENDARS", value_delimiter = ';', value_name = "URL")]
+    ots_calendars: Vec<String>,
+
+    /// Check the receipt chain, the log, every signature and the anchors this often, and alert
+    /// through --notify-webhook when something is wrong ("1h", "6h"; "off" to stop).
+    #[arg(long, env = "ALEPHGRID_VERIFY_EVERY", default_value = "1h", value_name = "INTERVAL")]
+    verify_every: String,
+
     /// Rows an agent connection's reads may return per day (UTC), unless a space owner set the
     /// connection's own budget. 0: no limit. Past it, reads are refused until the day ends.
     #[arg(long, env = "ALEPHGRID_AGENT_READ_ROWS_PER_DAY", default_value_t = alephgrid_server::state::DEFAULT_AGENT_READ_ROWS)]
@@ -524,6 +564,10 @@ async fn main() -> Result<()> {
             init_logging(LogFormat::Text);
             return alephgrid_server::governance::evidence::command(std::env::args().skip(2).collect());
         }
+        Some("witness") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::witness::command(std::env::args().skip(2).collect()).await;
+        }
         Some("python-runtime") => {
             init_logging(LogFormat::Text);
             return python_runtime_command();
@@ -589,6 +633,10 @@ async fn main() -> Result<()> {
     let _cluster = alephgrid_server::cluster::start(&state)?;
     let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
     let _integrations = alephgrid_server::integrations::start(&state);
+    // Checkpoints of the receipt log, witnesses and public anchors.
+    let _log = alephgrid_server::governance::tlog::start(&state);
+    // Scheduled self-verification of the receipts, the log, signatures and anchors.
+    let _selfcheck = alephgrid_server::governance::selfcheck::start(&state);
     let backups = alephgrid_server::backup::start_schedule(&state);
     // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
     let _sources = alephgrid_server::governance::sources::start_schedule(&state);
@@ -807,6 +855,27 @@ fn build_config(cli: &Cli) -> Result<Config> {
     }
     config.notify_webhook = cli.notify_webhook.clone();
     config.anchor_url = cli.anchor_url.clone();
+    config.log_origin = cli.log_origin.clone().filter(|o| !o.trim().is_empty());
+    config.checkpoint_every = Duration::from_secs(cli.checkpoint_seconds);
+    config.seal_every = Duration::from_secs(cli.seal_minutes.max(1) * 60);
+    config.witnesses = cli.witnesses.iter().filter(|w| !w.trim().is_empty()).map(|w| alephgrid_server::governance::witness::WitnessConfig::parse(w)).collect::<Result<_>>()?;
+    config.witness_quorum = cli.witness_quorum.unwrap_or(if config.witnesses.is_empty() { 0 } else { 1 });
+    if config.witness_quorum > config.witnesses.len() {
+        anyhow::bail!("--witness-quorum {} needs at least that many --witness entries ({} given)", config.witness_quorum, config.witnesses.len());
+    }
+    for (flag, url) in std::iter::once(("--tsa-url", cli.tsa_url.as_ref())).chain(cli.ots_calendars.iter().map(|u| ("--ots-calendar", Some(u)))) {
+        if let Some(u) = url {
+            if !u.starts_with("https://") && !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+                anyhow::bail!("{flag} must be an https URL (http only on this machine)");
+            }
+        }
+    }
+    config.tsa_url = cli.tsa_url.clone();
+    config.ots_calendars = cli.ots_calendars.iter().map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).collect();
+    config.verify_every = match cli.verify_every.trim() {
+        "off" | "0" | "" => None,
+        v => Some(alephgrid_server::backup::parse_every(v).map_err(|e| anyhow::anyhow!("--verify-every: {e}"))?),
+    };
     config.agent_read_rows_per_day = cli.agent_read_rows_per_day;
     config.agent_read_bytes_per_day = cli.agent_read_bytes_per_day;
     config.memory_budget = cli.memory_budget;
@@ -1114,6 +1183,13 @@ fn keys_command() -> anyhow::Result<()> {
         /// After a suspected key leak: rotate-master, and also a new workload identity key.
         /// The receipt key is kept, so old receipts still verify.
         Compromise,
+        /// New signing keys for one use: receipts, checkpoints, evidence or root. The rotation
+        /// is a receipt signed by the old receipt key and the root key; the old public keys stay
+        /// published, so what they signed still verifies.
+        RotateSigning {
+            /// receipts, checkpoints, evidence or root.
+            role: String,
+        },
     }
     let args = std::iter::once("alephgrid keys".to_string()).chain(std::env::args().skip(2));
     let cli = KeysCli::parse_from(args);
@@ -1126,6 +1202,22 @@ fn keys_command() -> anyhow::Result<()> {
         cli.master_key_kms.as_deref(),
         cli.master_key_kms_region.as_deref(),
     )?;
+    if let KeysCommand::RotateSigning { role } = &cli.command {
+        if !cli.yes {
+            eprint!("This makes new {role} signing keys and records the rotation as a receipt. The server must be stopped. Continue? [y/N] ");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                anyhow::bail!("nothing changed");
+            }
+        }
+        let control = cli.data_dir.join(".control");
+        let store = alephgrid_server::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &key).context("open the control database (stop the server first)")?;
+        let r = alephgrid_server::governance::signing::rotate(&control, &store, role)?;
+        println!("rotated the {role} keys: receipt {} records it; the old public keys stay at /.well-known/alephgrid/signing-keys.json", r.seq);
+        println!("back up the new key files in {} (alephgrid --backup-to … --include-keys)", control.join("keys").display());
+        return Ok(());
+    }
     if !cli.yes {
         eprint!("This ends every sign-in session, service token, agent connection and invitation. The server must be stopped. Continue? [y/N] ");
         let mut answer = String::new();

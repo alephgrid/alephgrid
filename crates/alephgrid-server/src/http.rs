@@ -327,6 +327,9 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/receipts", get(admin_receipts))
         .route("/api/receipt-feeds", get(crate::integrations::feed::list).post(crate::integrations::feed::create))
         .route("/api/receipt-feeds/{id}", axum::routing::delete(crate::integrations::feed::revoke))
+        .route("/api/admin/receipts/{seq}/proof", get(crate::governance::tlog::routes::admin_receipt))
+        .route("/api/admin/log", get(crate::governance::tlog::routes::status))
+        .route("/api/admin/log/verify", post(crate::governance::selfcheck::verify_now))
         .route("/api/admin/keys/rotate", post(rotate_key))
         .route("/api/admin/scim/token", post(crate::auth::scim::new_token))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
@@ -350,6 +353,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
         .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
+        .route("/api/workbooks/{id}/changesets/{changeset}/receipt", get(crate::governance::tlog::routes::changeset_receipt))
         .route("/api/workbooks/{id}/changesets/{changeset}/sample", post(crate::governance::sampling::routes::draw).put(crate::governance::sampling::routes::marks))
         .route("/ws/{id}", get(websocket));
     // Single sign-on saved by an instance admin (EA.14.2), per server or per realm.
@@ -376,6 +380,16 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
         // Backup and recovery tools pull receipts with their feed token.
         .route("/feeds/receipts", get(crate::integrations::feed::pull))
+        .route("/.well-known/alephgrid/log.pub", get(crate::governance::tlog::routes::log_pub))
+        .route("/.well-known/alephgrid/evidence.pub", get(evidence_pub))
+        .route("/.well-known/alephgrid/signing-keys.json", get(signing_keys))
+        // The receipt log (C2SP checkpoint and tiles); hashes and signatures only.
+        .route("/log/checkpoint", get(crate::governance::tlog::routes::checkpoint))
+        .route("/log/tile/{*path}", get(crate::governance::tlog::routes::tile))
+        .route("/log/proof/inclusion", get(crate::governance::tlog::routes::inclusion))
+        .route("/log/proof/consistency", get(crate::governance::tlog::routes::consistency))
+        // A polling witness posts its cosignature; only configured witness keys count.
+        .route("/log/cosign", post(crate::governance::witness::cosign_route))
         .route("/.well-known/alephgrid/keys.json", get(ticket_keys))
         .route("/internal/cluster/epoch", post(crate::cluster::epoch))
         .route("/.well-known/jwks.json", get(jwks))
@@ -801,7 +815,8 @@ async fn verify_backup(State(state): State<Shared>, Extension(p): Extension<Prin
             if !dir.join("manifest.json").exists() {
                 bail!(crate::auth::not_found("backup not found"));
             }
-            crate::backup::verify(&dir, false)
+            let key = state.auth.ledger.as_ref().map(|l| l.evidence_public());
+            crate::backup::verify_with(&dir, false, key.as_ref())
         })
         .await?,
     ))
@@ -1422,7 +1437,7 @@ async fn websocket(
 
 async fn static_asset(uri: axum::http::Uri) -> Response {
     // An unknown API address is "not found", never the web app's page with 200.
-    if ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/"].iter().any(|p| uri.path().starts_with(p)) {
+    if ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/", "/log/"].iter().any(|p| uri.path().starts_with(p)) {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
     }
     let path = uri.path().trim_start_matches('/');
@@ -1490,6 +1505,23 @@ async fn ticket_keys(State(state): State<Shared>) -> ApiResult<Json<serde_json::
 async fn receipts_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
     let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
     Ok(Json(l.public()))
+}
+
+/// `/.well-known/alephgrid/evidence.pub`: the key that signs evidence pack and backup manifests.
+async fn evidence_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
+    Ok(Json(l.evidence_public()))
+}
+
+/// `/.well-known/alephgrid/signing-keys.json`: every signing key and its use, signed by the
+/// root key (SLH-DSA), with retired keys.
+async fn signing_keys(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let doc = blocking(move || {
+        let l = state.auth.ledger.as_ref().ok_or_else(|| crate::auth::not_found("no receipt ledger"))?;
+        l.manifest()
+    })
+    .await?;
+    Ok(Json(doc))
 }
 
 #[derive(Deserialize)]
