@@ -4,66 +4,198 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
-## Unreleased
+## 0.2.0 - not yet released
 
-### Added
+Agents can now change data, and every change goes through a person. An agent connected over
+MCP proposes a change. Alephgrid runs it inside a transaction and rolls it back, so a person
+reviews the real effect as a redline. On sign-off the change runs again and commits only if it
+does exactly what was reviewed and the data it relied on has not moved. Each change gets a
+hash-chained, signed receipt and can be reverted without overwriting later work. Postgres
+tables can be linked into a workbook, and approved changes written back to them under the same
+rules. What each target guarantees, and what it does not: docs/GUARANTEES.md.
+
+Everything you run yourself stays free, single sign-on, the audit log and every governance
+feature included.
+
+### Read before upgrading
+
+- **Storage format 12.** Workbooks migrate from format 9 when they first open (10: changesets,
+  descriptions and regions; 11: tie-out checks and period locks; 12: who wrote each cell). The
+  old file is kept as `data.duckdb.v<N>.bak`. There is no downgrade: back up first.
+- **Control database schema 2 and a master key.** Sessions, service tokens, agent connections
+  and invitations are now stored as `HMAC-SHA256(pepper, SHA-256(secret))`, with the pepper
+  derived from a master key: `.control/keys/master.key`, made at first start, or
+  `--master-key-file`, `ALEPHGRID_MASTER_KEY`, `--master-key-keychain`, `--master-key-command`
+  or `--master-key-kms`. The control database migrates in place on first start and keeps
+  `control.duckdb.schema1.bak`; nobody is signed out. Backups do not include the master key:
+  keep a copy elsewhere and put it back after a restore, or everyone signs in again and tokens
+  are made again.
+- **Service tokens only read.** Tokens made as `editor` now act as viewers; the server says at
+  start how many there are. `--legacy-writing-tokens` keeps them writing for this release only,
+  and records each change they make in the audit log as unreviewed automation.
+- **Local mode is stricter.** With `--auth local`, only the browser window the server opened (or
+  one opened with `alephgrid open`) can make changes; other programs on the machine read.
+  `--no-browser` skips opening one. `--unsafe-trust-loopback` keeps the old behaviour.
+- **Scripts that use a session cookie** must send the `X-Alephgrid-CSRF` header and this
+  server's `Origin` with every change. Bearer tokens are unaffected. The `Bearer` scheme is
+  matched in any case, and an `Authorization` header with another scheme is refused instead of
+  falling back to the cookie.
+- **Static agent tokens (`agc_…`) work at `/mcp` only from the server's own machine.** Remote
+  MCP clients sign in through the server's OAuth flow; `--allow-static-agent-tokens-remote`
+  accepts static tokens from anywhere.
+- **Sessions** end after 120 idle minutes (`--session-idle-minutes`). On https the cookie is
+  `__Host-alephgrid_session`. Deciding on an agent's change needs a sign-in at most 60 minutes
+  old (`--step-up-minutes`).
+- Unknown `/api`, `/oauth`, `/scim` and `/.well-known` addresses answer 404 instead of the web
+  app's page. Error messages the server sends with a refusal start with a capital letter.
+
+### Agents propose, people decide
+
+- **Changesets.** MCP tools `propose_sql_change` (an `INSERT`, `UPDATE` or `DELETE` on one
+  table), `propose_table_from_query`, `propose_append_rows`, `propose_descriptions`,
+  `propose_table_from_lake` and `propose_publish`, with `changeset_status`, `list_changesets` and
+  `withdraw_changeset`. A proposal is previewed by running it and rolling back, and recorded
+  with its effect: rows inserted, updated and deleted, samples, and a SHA-256 effect digest.
+  `operation_id` makes retries safe; a revision can supersede a rejected changeset.
+- **Apply only if unchanged.** Approval reruns the change and commits only if its effect digest
+  equals the reviewed one; otherwise the changeset goes stale and nothing is written. Revert
+  takes an applied change back through the undo rules, refused when later work touched the
+  same cells.
+- **Review.** A review page with the change as a redline (added, deleted and changed cells),
+  the agent's reasoning, the operation and the evidence; an inbox across workbooks with batch
+  approval of up to 50 changes; a sign-off sheet that says in one sentence what applies; a
+  receipt card once decided. Review links open the change over the workbook.
+- **Who decides.** A space's deciding role (owners by default). The person an agent acts for
+  cannot approve its proposals unless the space allows self-approval. People with a passkey
+  sign each decision with it, and the receipt carries the signature over the effect digest.
+- **Agent connections** have scopes (`read`, `propose`) and act for a person; a connection is
+  suspended when that person loses access. Runs that read free text are marked, and their
+  changesets carry a banner in review.
+- **`alephgrid mcp --serve DIR`** serves a data directory to one local agent over stdio and
+  prints (or, with `--open`, opens) the page to review its proposals.
+- **MCP protocol.** 2025-11-25 first, with output schemas on every tool; stateless transport
+  (no `Mcp-Session-Id`); 2026-07-28 accepted. A call that needs a missing scope gets
+  `insufficient_scope`. The server announces the draft `dev.alephgrid/changesets` extension
+  (docs/spec/governed-changes.md).
+- **Descriptions** for tables and columns in schema cards, set by people, proposed by agents,
+  or imported from a dbt `manifest.json`.
+- **A guided tour** of fourteen steps on the real screens, from sample data to a change by a
+  built-in Sample agent that you review, sign, check the receipt of and revert. The hub's Get
+  started panel lists the three steps from data to a signed change.
+
+### Controls
+
+- **Approval rules per space**, first match wins: `require` several people with a role,
+  `block`, or `auto_approve` within limits (off until an owner adds a rule; never deletes,
+  runs that read free text, failing checks, write-back, or more rows than its ceiling). Rule
+  changes need an owner with a recent sign-in and leave a receipt.
+- **Sampled sign-off.** A rule can ask that a large change be approved after a person checks a
+  random sample of its rows. The seed is committed in the receipt ledger after the change is
+  proposed; the decision receipt reveals it with the rows, the marks and the math.
+- **Tie-out checks**: named read-only queries that must hold after every change; a failing
+  check blocks approval and an apply that meets one writes nothing.
+- **Period locks** with proofs: rows dated on or before a day refuse changes from agents and
+  people alike.
+- **Premise pins**: every agent read becomes evidence of what its run proposes next. If that
+  data moves before approval, the change goes stale and the reason names the read.
+- **Key figures and the AI-off view**: pinned numbers each change shows the move of; "Explain
+  the move" splits a figure's change by writer; the AI-off view shows each figure without
+  agents' changes.
+- **Exposure budgets**: rolling limits on what all of an agent's changes together may move,
+  over a table's changes, per key, or on a key figure.
+- **Earned trust and the overwrite guard**: each writer earns a record per column from what
+  happened to what it wrote; owners can flag or refuse agent changes that overwrite values a
+  better-kept writer set.
+- **Column labels and masked reads**: `public` to `restricted`; agents read columns above their
+  connection's label masked (empty, a keyed hash or the last four characters), and may not
+  use them in proposals.
+- **Read budgets and the read audit**: rows and bytes per connection per day
+  (`--agent-read-rows-per-day`, `--agent-read-bytes-per-day`); every agent read is audited
+  with tables, columns, rows and bytes, never values.
+
+### Receipts and evidence
+
+- **Receipt ledger.** Every agent read, applied change and decision is appended to a ledger in
+  the control database: canonical JSON, chained by SHA-256, signed with Ed25519 and ML-DSA-65.
+  The public keys are at `/.well-known/alephgrid/receipts.pub`. `alephgrid receipts verify`
+  checks an export offline; `alephgrid receipts export` writes JSONL or OpenLineage events.
+- **Anchoring.** `--anchor-url` posts the chain's signed head every `--anchor-minutes` (10).
+- **Evidence packs.** Owners and auditors export a workbook's or a space's receipts,
+  changesets with redlines, decisions, approvals, rules, checks, locks, history and audit
+  events for a period, with a signed manifest, a README and a Python checker
+  (`alephgrid evidence verify`).
+- **Auditor role**: reads like a viewer and may export evidence packs.
+- **Controls report** for access reviews: roles, agent connections, service tokens with last
+  use, configuration changes and backup history, as JSON or CSV.
+
+### Data where it lives
 
 - **Linked Postgres tables.** Space owners add Postgres connections (structured fields, TLS
-  checked by default, private addresses only with `--allow-private-lake-endpoints`). Editors
-  link a table or view into a workbook; the server reads it by primary key, refreshes it (only
-  changed rows when it can) on request or on a schedule, and shows when it was read.
-- **Write-back of approved changes.** With write-back on for a linked table (owners), an
-  approved changeset is written to Postgres first, in one transaction, each row only if it is
-  still as the review saw it; then the workbook commits. The receipt names the source
-  transaction. A separate write credential is used only for this. Each write-back has an
-  intent recorded before the source is touched; with an optional marker table it is applied at
-  most once, a reconciler settles writes a crash interrupted, and Revert takes a change back at
-  the source first.
-- **Scheduled backups.** `--backup-every 6h` makes an online backup on an interval into
-  `--backup-dir` (default `.backups` in the data directory) and keeps the newest
-  `--backup-keep` (default 5). Administration, `/readyz`, the metrics and the audit log show
-  each attempt. `alephgrid backup verify DIR` checks backups against their manifests.
-- **Install script.** `tools/install.sh --version X.Y.Z` installs a release as a systemd or
+  verified by default, private addresses only with `--allow-private-lake-endpoints`). Editors
+  link a table or view into a workbook; the server reads it by primary key and refreshes it,
+  only changed rows when it can, on request or on a schedule.
+- **Write-back.** With write-back on for a linked table, an approved change is written to
+  Postgres first, in one transaction, each row locked and written only if it still holds the
+  reviewed before-image; then the workbook commits. An intent is recorded before Postgres is
+  touched, an optional marker table makes it apply at most once, a reconciler settles writes a
+  crash interrupted, and the receipt names the source transaction and WAL position. Revert
+  takes the change back at the source first. A separate write credential is used only for this.
+- **Lake and warehouse reads** (experimental): Iceberg catalogs, S3 Parquet and Lance through a
+  sandboxed reader process with every read pinned to a snapshot, Athena and Databricks SQL, and
+  reads on behalf of a person through this server's workload identity. Lake endpoints on
+  private networks are refused unless `--allow-private-lake-endpoints` is set.
+- **Regions**: a table, a result or a pinned lake source drawn inside a sheet.
+
+### Identity and security
+
+- An OAuth 2.1 authorization server for remote MCP clients (client ID metadata documents,
+  PKCE, a consent page, rotating refresh tokens); headless agents that sign in with a key
+  (`private_key_jwt`); optional DPoP-bound tokens.
+- Single sign-on set up by an instance admin in Administration as well as by flags; SCIM 2.0
+  provisioning; a device list with sign-out per session.
+- Master key providers: a file, the OS keychain, a command, or AWS KMS.
+  `alephgrid keys rotate-master` and `alephgrid keys compromise` with the server stopped;
+  `POST /api/admin/keys/rotate` for single purposes on a running server. Offline backups can
+  carry the keys, encrypted under a passphrase (`--include-keys`).
+- Every operation is authorized through one command layer with risk classes; failed sign-ins
+  are throttled across restarts.
+- Cluster mode: a shared PostgreSQL control database (`--control-db`), each workbook served by
+  the node that holds it, and signed messages between nodes for access changes. Realms, separate
+  tenants on one server, in builds made with the `realms` feature.
+- `--notify-webhook` posts signed events when an agent proposes or a person decides.
+
+### Operations
+
+- **Scheduled backups**: `--backup-every`, `--backup-dir`, `--backup-keep`; each attempt shows
+  in Administration, `/readyz`, the metrics and the audit log. `alephgrid backup verify` checks
+  backups against their manifests.
+- **Install script**: `tools/install.sh --version X.Y.Z` installs a release as a systemd or
   launchd service after checking its SHA-256. The Compose files back up on a schedule.
-- **Auditor role.** A read-only space role that may also export evidence packs.
-- **Evidence packs.** Owners and auditors download a workbook's or a space's receipts,
-  changesets with redlines, decisions and history for a period, with the keys and a README to
-  verify them (`alephgrid evidence verify`).
-- **Controls report.** Instance and organization admins get roles, agent connections, service
-  tokens with last use, configuration changes and backup history as JSON or CSV.
-- **Sampled sign-off.** An approval rule can ask that a large change be approved after a person
-  checks a random sample of its rows. The seed is committed in the receipt ledger after the
-  change is proposed; the decision receipt holds the seed, the rows, the marks and the math.
-- **Earned trust and the overwrite guard.** Each writer earns a record per column from what
-  happened to what it wrote. Owners can flag or refuse agent changes that would overwrite values
-  a better-kept writer set. Storage format 12 records who wrote each cell.
+- **Scripts**: `alephgrid list|schema|query|result|tools|call` with `--json`, and an OpenAPI
+  document at `/api/openapi.json` with each route's access and risk class.
+- **Metrics** for agent tool calls, the changeset funnel, decision latency and backups.
+- **Docs**: GUARANTEES.md (what each target promises), HOSTED.md (running it for others),
+  deploy/hosted (Compose with Caddy, an nginx example) and deploy/fly.
 
-### Changed
+### Interface
 
-- **Service tokens only read.** Changes to data are made by people, and only a signed-in
-  person decides on what an agent proposes. Tokens made as `editor` now act as viewers; the
-  server says at start how many there are. To keep them writing while you move automation
-  over, start with `--legacy-writing-tokens`, which is available for this release only and
-  records each such change in the audit log as unreviewed automation. New tokens are
-  read-only.
-- **Secrets are stored as keyed hashes.** Sessions, service tokens, agent connections and
-  invitations are stored as `HMAC-SHA256(pepper, SHA-256(secret))`, where the pepper is derived
-  from a master key: `.control/keys/master.key`, made at first start, or `--master-key-file`, or
-  `ALEPHGRID_MASTER_KEY`. The control database (schema 2) migrates in place on first start,
-  keeping a copy as `control.duckdb.schema1.bak`; nobody is signed out. Backups do not include
-  the master key: keep a copy of it elsewhere, and put it back after a restore to keep sessions
-  and tokens (docs/OPERATIONS.md).
-- `Authorization` headers: the `Bearer` scheme is matched in any case, and a header with
-  another scheme is refused instead of being ignored in favour of the session cookie.
-- Error messages the server sends with an HTTP refusal start with a capital letter.
+- A new visual system for review and records: warm paper and graphite, one accent for focus,
+  colours kept for added, deleted, changed and signed; bundled fonts, never fetched; one
+  spacing scale; one date format on every screen; layouts that work on a phone.
 
 ### Fixed
 
-- The review page shows the receipt number of an applied or reverted change after a reload.
-- The review inbox no longer lists a changeset next to the revision that superseded it; a
-  revision can supersede only a changeset of the same agent connection.
-- The review page shows the change in short (rows, columns it sets, checks, approval) under a
-  small redline instead of an empty band.
+- Choosing another table tab before the first finished opening could leave the first table's
+  rows under the second one's tab.
+- Going back while a workbook loads no longer draws the workbook over the page you went to.
+
+### Not done in this release
+
+See docs/GUARANTEES.md for the full list. In short: no local reconciler yet for the control
+side of a workbook apply; Postgres write-back does not yet re-check rows a change only read
+inside the source transaction, does not require the marker table, and keeps the rows needed
+for a revert outside backups; scheduled backups cover only the default realm; tamper evidence
+has no Merkle log or witnesses yet.
 
 ## 0.1.0 - 2026-11-08
 

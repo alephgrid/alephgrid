@@ -1,8 +1,11 @@
 # Agents and MCP
 
-Alephgrid lets an AI agent read workbooks through the [Model Context Protocol](https://modelcontextprotocol.io).
-Agents use the same services as people, under the same authorization; there is no separate
-execution path. In this release agents only read; the one change they can ask for, saving a query, waits for a person to approve it.
+Alephgrid lets an AI agent read workbooks and propose changes to them through the
+[Model Context Protocol](https://modelcontextprotocol.io). Agents use the same services as
+people, under the same authorization; there is no separate execution path. An agent never
+commits a change: each proposal waits until a person signs it off, and is applied only if the
+data is still as the person reviewed it (see "Agents propose, people decide" below, and
+[GUARANTEES.md](GUARANTEES.md)).
 
 ## Connect an agent
 
@@ -83,8 +86,10 @@ the result was issued.
 
 ## Limits and safety
 
-- Connections read as a viewer. The only change an agent can ask for is a saved query, written when a person with edit rights approves it. Changing statements, file access and network access in SQL
-  are refused by the server's SQL policy. `--disable-sql` turns `run_query` off.
+- Connections read as a viewer. Changes are only proposed (changesets and saved queries) and
+  applied when a person approves them. Changing statements, file access and network access in
+  the SQL an agent reads with are refused by the server's SQL policy. `--disable-sql` turns
+  `run_query` off.
 - Agent tokens work only at `/mcp`. Session cookies and service tokens are refused there. Pages
   from other sites cannot post to it.
 - Cell contents and query results are data. The server's instructions tell agents so, and

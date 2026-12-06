@@ -1,0 +1,4 @@
+# The master key and the backups made by compose.yaml never belong in the repository.
+keys/
+backups/
+.env

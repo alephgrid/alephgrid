@@ -1,0 +1,59 @@
+# Alephgrid on Fly.io: one machine with one volume, TLS at Fly's edge (docs/HOSTED.md, "Fly.io").
+#
+#   fly launch --no-deploy --copy-config --name grid-example     # or edit `app` below
+#   fly volumes create alephgrid_data --size 20 --region iad
+#   fly secrets set ALEPHGRID_MASTER_KEY=$(openssl rand -hex 32)  # keep a copy elsewhere too
+#   fly deploy
+#   fly logs | grep -i "setup code"                               # then open <public url>/setup
+#
+# Run exactly one machine. A Fly volume belongs to one machine, and Alephgrid keeps all state on
+# it, so a second machine would be a second, empty server. Do not scale out; scale up instead.
+#
+# Never change or unset ALEPHGRID_MASTER_KEY once set: every stored secret is hashed or sealed
+# under it, so a different key ends every session and token and makes stored database
+# credentials unreadable. Optional settings (single sign-on secret, metrics token, anchor URL)
+# go in with `fly secrets set` too; see deploy/hosted/.env.example for the list.
+
+app = "grid-example"
+primary_region = "iad"
+
+[build]
+  image = "ghcr.io/alephgrid/alephgrid:0.2.0"
+
+[env]
+  ALEPHGRID_AUTH = "accounts"
+  # The address people use: https://<app>.fly.dev, or your own domain once its certificate is
+  # set up with `fly certs add`. Requests for any other host name are refused.
+  ALEPHGRID_PUBLIC_URL = "https://grid-example.fly.dev"
+  ALEPHGRID_LOG_FORMAT = "json"
+  ALEPHGRID_NO_BROWSER = "true"
+  # Online backups go to /data/.backups, on the same volume (a machine has one volume). Copy
+  # them off Fly yourself; see docs/HOSTED.md.
+  ALEPHGRID_BACKUP_EVERY = "6h"
+  ALEPHGRID_BACKUP_KEEP = "5"
+
+[mounts]
+  source = "alephgrid_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 7878
+  force_https = true
+  # Keep the one machine running: stopping it would end live connections and sleep the server.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "60s"
+    interval = "30s"
+    method = "GET"
+    path = "/readyz"
+    timeout = "10s"
+    # Alephgrid answers only to its public host name and to loopback names.
+    [http_service.checks.headers]
+      Host = "localhost"
+
+[[vm]]
+  memory = "4gb"
+  cpus = 2

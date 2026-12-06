@@ -16,13 +16,15 @@ These pages are the detailed reference and the contributor documentation.
 | [PYTHON_FUNCTIONS.md](PYTHON_FUNCTIONS.md) | Python functions and their sandbox |
 | [ANALYSIS.md](ANALYSIS.md) | Summaries, pivots, joins, charts, dashboards and clean-up without SQL |
 | [COLLABORATION.md](COLLABORATION.md) | Editing together: conflicts, reconnects, undo and history |
-| [MCP.md](MCP.md) | Connecting AI agents to workbooks over the Model Context Protocol |
+| [MCP.md](MCP.md) | Connecting AI agents over the Model Context Protocol: reads, proposals, review and receipts |
+| [GUARANTEES.md](GUARANTEES.md) | What each change target promises (workbook, Postgres, planned ones), what is not promised, and how far tamper evidence goes |
 
 ## Running a server
 
 | Page | What it covers |
 |---|---|
-| [OPERATIONS.md](OPERATIONS.md) | Installing, backups, restore, upgrades, runbooks, limits |
+| [OPERATIONS.md](OPERATIONS.md) | Installing, backups, restore, upgrades, runbooks, linked Postgres tables, limits |
+| [HOSTED.md](HOSTED.md) | Running it for others: TLS, single sign-on, keys, backups, tenants, and what is not ready for many tenants |
 | [TEAMS.md](TEAMS.md) | Organizations, spaces, roles, sign-in, single sign-on, libraries, quotas, audit |
 | [COMPUTE.md](COMPUTE.md) | How workbooks get compute: profiles, queueing, resizing, idle shutdown |
 | [SECURITY.md](SECURITY.md) | The security model: untrusted files, browser protections, bounded work |
@@ -51,3 +53,5 @@ These pages are the detailed reference and the contributor documentation.
 | [ROADMAP.md](ROADMAP.md) | What comes after v0.1.0 |
 | [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) | Every task, its tests and its status |
 | [LAUNCH.md](LAUNCH.md) | Status of the v0.1.0 launch: what is left, owner actions, release day |
+| [RELEASE_0.2_CHECKLIST.md](RELEASE_0.2_CHECKLIST.md) | What must pass before v0.2.0 is tagged |
+| [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md) | Governed changes at scale: each track as planned and as built |

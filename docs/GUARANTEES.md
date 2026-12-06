@@ -1,0 +1,207 @@
+# What Alephgrid guarantees, and what it does not
+
+Alephgrid is a ledger for the changes AI agents make to business data. An agent proposes a
+change. A person signs off on the exact rows. The change commits only if that data is
+unchanged, and it carries a signed receipt and an undo.
+
+This page says how far each part of that sentence holds, for each place a change can be
+written, and where it stops. If a promise here and the code disagree, the code is the bug
+report: please open an issue.
+
+Status: written for 0.2.0. The local workbook and Postgres are built; the other targets are
+planned and nothing about them is available yet.
+
+## Words used on this page
+
+- **Changeset**: what an agent proposes. The server runs it once inside a transaction that it
+  then rolls back, so the person sees the real effect without anything being written.
+- **Effect digest**: a SHA-256 over the effect: every row the change inserts, updates or
+  deletes, with its values. The person approves this digest.
+- **Apply only if unchanged**: on approval the change runs again and is kept only if three
+  guards pass:
+  1. the effect digest equals the reviewed one (the change still does exactly what was
+     shown);
+  2. at an external target, each written row still holds the before-image the review saw
+     (compare and set, under a row lock);
+  3. the evidence the agent read but did not change has not moved (premise pins), and every
+     tie-out check and period lock still holds.
+- **Marker**: a row committed in the target in the same transaction as the change, keyed by
+  the changeset. A second attempt fails on it, so a change applies at most once.
+- **Receipt**: an entry in the receipt ledger: canonical JSON, chained by SHA-256 to the entry
+  before it, signed with Ed25519 and ML-DSA-65.
+- **Revert**: a new change that takes the old one back, cell by cell, only where each cell
+  still holds what the change left. It never overwrites later work. If something changed
+  since, Revert refuses and says what.
+
+## Who decides
+
+- By default a person decides every change. An agent never commits: MCP tools read or
+  propose, and service tokens only read.
+- The person an agent acts for cannot approve its proposals, unless a space owner allows
+  self-approval. Local mode has one person, so there it is that person.
+- Deciding needs a recent sign-in (`--step-up-minutes`, 60 by default). A person with a
+  passkey signs each decision with it; the receipt holds the signature over the workbook, the
+  changeset, the effect digest and the decision.
+- An owner can approve in advance, within limits, for agents that have earned it. An
+  `auto_approve` approval rule is off until an owner adds one. It never applies to deletes,
+  to runs that read free text, to changes that fail a check, to changes above its row ceiling
+  (1,000 by default, at most 100,000), or to changes written back to an external source. Its
+  receipt names the rule and the rule's digest, and a person can revert what it applied.
+  Today the owner names the agents a rule covers; tying the rule to an agent's track record on
+  the columns it changes is being built.
+- Approval rules can also ask for several people, or for a person to check a random sample of
+  a large change before approving it. See [MCP.md](MCP.md) and
+  [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), tracks B and G.
+
+## The claim for an external target
+
+There is no two-phase commit between the ledger and a target. Most targets have no prepare
+phase, and Postgres advises applications against using it. Every write follows one order
+instead: an intent written first, the change and a marker in one target transaction, the
+receipt, and a reconciler for anything a crash interrupted. What that supports, and no more:
+
+> Every source change has a durable intent written first, is applied at most once, is applied
+> only if the reviewed rows are unchanged, and is either receipted or settled by the
+> reconciler.
+
+It does not mean the ledger and the target commit as one transaction. If the target commits
+and the workbook then fails, the two disagree for a short time. The server records that
+loudly (an error in the log, an audit event, a receipt with the source transaction) and
+reads the table again from the source.
+
+## Per target
+
+### Built
+
+| | Local workbook | Postgres (linked table with write-back) |
+|---|---|---|
+| **Apply only if unchanged** | The change runs again in the workbook's single write lane and is kept only if its effect digest equals the reviewed one, every check passes, no period lock is touched and the agent's evidence has not moved. One writer per workbook, so applies are serial. | One Postgres transaction at READ COMMITTED. Rows are locked in primary-key order, and each write is conditioned on the row's whole before-image, so a change to any cell of the row counts as moved. Any row that moved rolls the transaction back and the changeset goes stale. A serialization failure or deadlock reruns it, at most three times. |
+| **Data the change only read** | Premise pins are checked again inside the write job, just before the transaction; nothing else can commit in between. | Premise pins are checked against the workbook's linked copy, not inside the Postgres transaction. A premise can hold in the copy while the source has moved since the last refresh. **Not yet closed.** |
+| **At most once** | The changeset's state commits with the data in the same transaction, so a second apply finds it applied. | With the marker table `alephgrid.applied`, a second attempt fails on the marker's key. Without it, updates and deletes still cannot apply twice (the second attempt finds the after-image), and inserts collide on their primary key. The marker table is recommended, not yet required. |
+| **All or nothing** | One DuckDB transaction for the data, its history entry and the changeset's state. | One Postgres transaction for the source. The workbook commits after it; see "The claim for an external target" above. |
+| **After a crash** | The workbook says by itself whether the change landed. The control side (the inbox entry's state and the receipt) commits separately and can be lost in a crash between the two commits. A local reconciler that settles this is **not built yet**. | An intent row is committed before Postgres is touched, and the Postgres transaction id is recorded on it before `COMMIT`. A reconciler runs every 30 seconds and settles intents open for more than ten minutes by asking Postgres: the marker row, or the transaction's status. Without the marker table, Postgres forgets transaction status after a while; the table is then read whole and the case is logged. |
+| **Evidence in the receipt** | Revisions before and after, effect digest, operation, proposer, approvers and how they signed in, the rule that applied, the digest of the evidence read, key figures moved. | The same, plus the source transaction id and commit time, the WAL position after the commit, the rows written, the method, the digest of the reviewed rows and of the rows Postgres returned, and whether a marker was written. An auditor can check the change in Postgres without trusting the ledger. |
+| **Revert** | A compensating change through the table undo rules. Refused, with the reason, when later work changed the same cells or rows, when the change is not a row change the undo store keeps (a change that made a new table, for example), when it touched more than 1,000,000 rows, or when it is older than the workbook's last 50 undoable changes. | A compensating change at the source first, each row only where every cell still holds what the change wrote, then in the workbook. If any row moved, nothing is reverted, there or here. It needs the rows Postgres returned, kept in the workbook's directory (`writebacks/<changeset>.json`). **Not yet in backups**: after a restore, a written-back change cannot be reverted. |
+| **Limits** | A change may touch up to 1,000,000 rows. | Up to 100,000 rows per change. Tables only, with a primary key. A change may not alter a key column or add a row without a key. Automatic approval rules never apply such a change. |
+
+Also built, and experimental: an agent can propose publishing a workbook table to an Iceberg
+catalog. On approval the table is created in a staging namespace, then promoted to its target
+name at that exact snapshot, each step with a receipt. It creates new tables only; it never
+changes existing rows, and Revert does not apply to it.
+
+The local workbook path has run in the test suites since the changeset work began. The
+Postgres path is new in 0.2.0; its end-to-end test against a real Postgres is a release gate
+([RELEASE_0.2_CHECKLIST.md](RELEASE_0.2_CHECKLIST.md)). How to set it up:
+[OPERATIONS.md](OPERATIONS.md#linked-postgres-tables).
+
+### Planned
+
+Each target will implement the same interface (`ChangeTarget` in
+`crates/alephgrid-server/src/governance/targets.rs`): describe, preview, apply only if
+unchanged, revert, and the two questions the reconciler asks. The guarantees differ because
+the systems differ. Where a target cannot write all or nothing, or cannot keep a marker, it
+will say so, and the review page will warn before approval. None of these is built.
+
+| Target | Apply only if unchanged | At most once | All or nothing | Evidence | Revert | What we expect to promise |
+|---|---|---|---|---|---|---|
+| Snowflake | One transaction that aborts on any error. The staging table is made before the transaction starts, because DDL commits an open transaction. One `MERGE` matches the key and the whole before-image; the affected-row count is checked. | Marker row in the same transaction | Yes, per transaction; DML takes table-level locks | Query id; Time Travel can show the before-image within its retention | Conditional inverse `MERGE` | Atomic, compare and set, at read committed |
+| BigQuery | Multi-statement transaction with `MERGE`; each key must match exactly one row. A concurrent update aborts it; the retry waits at least 60 seconds. | Marker row | Yes, under snapshot isolation, with table locks | Job id; change history must be turned on before the changes it should show | Conditional inverse | Atomic, compare and set |
+| Salesforce | An all-or-none request of up to 200 records. Each record conditioned on its last-modified stamp where the API honours conditional requests; otherwise the stamp and fields are compared just before the write, which leaves a short window. | A ledger record with the changeset as its unique external id, in the same request | Per request of up to 200 records. A larger change becomes steps, with a "partly applied" state | Record ids and modification stamps | A compensating request with the same conditions | Atomic per request; larger changes are not atomic |
+| Google Sheets, Excel online | Before-values compared just before the write. The design is not written yet. | In the ledger only | Per batch, where the API applies a batch as one | Revision or version ids where the API gives them | Conditional, best effort | Not atomic against people editing at the same moment; the review page will say so |
+| HubSpot | Read, compare and write record by record. There is no optimistic concurrency to rely on. | In the ledger only | No. A batch can partly succeed | Per-record responses; a reconcile after every apply | Best-effort compensation | Not atomic: an outcome per record, warned before approval |
+
+Multi-target changes (Postgres and a CRM in one changeset, say) will be steps with
+compensations in reverse order. A compensation can itself be refused by its condition, so the
+ledger will need a "partly applied, compensation refused" state before such changes exist.
+
+## What is not promised
+
+- **Irreversible actions.** Alephgrid does not send email, move money, call webhooks for
+  agents or deploy anything on approval. Such actions could be approved on their exact payload
+  and run at most once, but never undone: the only remedy is a new action, such as a refund.
+  If they are ever added, they will be labelled as irreversible before approval.
+- **Writes that skip the ledger.** A receipt exists only for changes that went through
+  Alephgrid. Other applications writing to Postgres, a person's own cell edits, imports and
+  refreshes leave no changeset (people's edits are in the workbook history and the audit log).
+  People's edits to a linked table change the workbook's copy only; the next refresh replaces
+  them. Detecting writes that skipped the ledger (drift detection) is planned, not built.
+- **Semantic conflicts.** The guards catch changed values, not changed meaning. If someone
+  raised a price by 5% and an agent's reviewed change raises it by 10% on the same row, the
+  agent's change goes stale. If the two touch different rows or columns, both apply. Tie-out
+  checks, premise pins and key figures narrow this, but business rules that no check states
+  are not enforced.
+- **Schema changes.** Changesets change rows. They do not add, drop, rename or retype columns
+  in Postgres or any other target. An agent can propose a new table in a workbook, not an
+  altered one. When a linked table's columns change at the source, link it again. Use your
+  migration tool for schema changes.
+- **Values, not rows untouched.** "Unchanged" means the values still match. A value that went
+  from A to B and back to A passes the check. What gets overwritten is still exactly what was
+  reviewed, so this is safe, but the receipt says "values unchanged", not "rows untouched".
+- **Power loss.** Acknowledged changes are expected to survive a host crash if the storage
+  honours flushes. That has not been tested. See [DURABILITY.md](DURABILITY.md).
+- **Scale.** The change path's cost follows the size of the change, not of the table. A load
+  test on a 100-million-row table is a release gate and has not been published yet.
+
+## Tamper evidence: how it works
+
+- **The receipt ledger.** Every agent read, applied change and decision, and each rule, lock
+  and evidence pack, appends an entry to the `receipts` table in the control database. Each
+  entry holds canonical JSON of what happened, the hash of the entry before it, and its own
+  hash, `SHA-256(prev "\n" body)`. Editing or reordering any entry, or removing one from the
+  middle, breaks the chain. Removing the newest entries does not; see the limits below.
+- **Two signatures.** Each entry is signed over its hash with Ed25519 and with ML-DSA-65
+  (FIPS 204). The receipt keys are separate from the master key, so rotating the master key
+  keeps old receipts verifiable. The public keys are served at
+  `/.well-known/alephgrid/receipts.pub`.
+- **Offline verification.** An instance admin exports the ledger; anyone checks it without
+  the server:
+
+  ```sh
+  curl -s https://grid.example.com/.well-known/alephgrid/receipts.pub > receipts.pub
+  alephgrid receipts verify ledger.jsonl --public-key receipts.pub
+  ```
+
+- **Evidence packs.** Owners and auditors export a workbook's or a space's receipts,
+  changesets with redlines, decisions, history and audit events for a period, with a signed
+  manifest and a checker that needs only Python 3. Receipts outside the pack's scope appear as
+  signed stubs, so the chain can be checked without showing other workbooks' activity
+  ([SECURITY.md](SECURITY.md#evidence-packs)).
+- **Signed decisions.** A passkey signature in a decision receipt lets anyone holding the
+  passkey's registration receipt check, offline, that this person approved exactly this
+  effect digest.
+- **Anchors.** With `--anchor-url`, the server posts the chain's signed head every
+  `--anchor-minutes` (10) when it moved. Whoever keeps those heads can later show that history
+  before them was not rewritten. It is off by default.
+- **Evidence from the target.** A Postgres write-back receipt names the source transaction and
+  WAL position, so an auditor can check the target directly. Tamper evidence then rests on two
+  systems, not one.
+
+## Tamper evidence: its limits
+
+A hash chain signed by the operator proves that the operator's story is consistent. It does
+not prove the story is true to someone who does not trust the operator.
+
+| Threat | Caught today? |
+|---|---|
+| Accidental corruption of the ledger | Yes: the chain breaks |
+| Someone edits the database without the receipt key | Yes: signatures fail |
+| The operator, who holds the receipt key, rewrites old history | Only if signed heads were sent with `--anchor-url` to someone who keeps them and checks them. Otherwise no |
+| History cut short after the last kept head | No |
+| The operator shows different histories to different people | No. This needs a Merkle log with consistency proofs and independent witnesses (planned) |
+| A write that never went through the ledger | No receipt exists. Only drift detection could find it (planned) |
+| A forged receipt time | No: entries carry the server's clock. Trusted timestamps are planned |
+
+Other limits:
+
+- The receipt keys are files in the data directory (`.control/keys/receipts.key` and
+  `receipts.mldsa.key`). Anyone who can read them can sign entries. The master key can live in
+  a KMS or a keychain; the receipt keys cannot yet.
+- Evidence packs are signed with the receipt key, not a key of their own.
+- A pack or a ledger proves only what the key's holder signed. Get the public key from a
+  source you trust, and keep a copy from before any dispute.
+- Verification runs when someone runs it. Nothing checks the chain on a schedule yet.
+
+Planned, in this order: a Merkle log with signed checkpoints, an inclusion proof handed to the
+approver with every receipt, a small witness the customer runs that cosigns checkpoints,
+public timestamps that publish only a hash, separate keys for receipts, checkpoints and packs,
+and scheduled self-verification with an alert.

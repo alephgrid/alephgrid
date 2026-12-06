@@ -1,0 +1,11 @@
+# HTTPS in front of Alephgrid (deploy/hosted/compose.yaml). Caddy obtains and renews the
+# certificate for ALEPHGRID_DOMAIN, keeps the Host header (Alephgrid checks it against
+# ALEPHGRID_PUBLIC_URL), adds X-Forwarded-For (so static agent tokens are refused from
+# outside, as they should be), and passes WebSockets and large uploads through as they are.
+{$ALEPHGRID_DOMAIN} {
+	# Browsers use HTTPS only for this host from now on. Alephgrid sets its other security
+	# headers itself.
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy alephgrid:7878
+	log
+}

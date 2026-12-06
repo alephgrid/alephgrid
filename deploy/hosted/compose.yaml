@@ -1,0 +1,99 @@
+# Alephgrid as a hosted instance (docs/HOSTED.md): accounts and single sign-on, HTTPS through
+# Caddy, the master key outside the data volume, scheduled backups into a folder the host can
+# copy elsewhere, and optional receipt anchoring and metrics. Settings come from .env (see
+# .env.example); no secret belongs in this file.
+#
+# One compose project serves one customer or one company. For several unrelated customers,
+# run one project each (docs/HOSTED.md, "Tenants").
+#
+#   cd deploy/hosted
+#   cp .env.example .env                                   # then fill it in
+#   mkdir -p keys backups
+#   head -c 32 /dev/urandom > keys/master.key              # exactly 32 bytes
+#   sudo chown -R 10001:10001 keys backups && sudo chmod 700 keys && sudo chmod 600 keys/master.key
+#   docker compose up -d
+#   docker compose logs alephgrid | grep -i "setup code"   # unless an admin was set in .env
+#
+# Keep a copy of keys/master.key somewhere other than this host and other than the backups.
+# The domain's DNS must point at this host and ports 80 and 443 must be reachable: Caddy gets
+# and renews the certificate itself. Only Caddy is published.
+name: alephgrid-hosted
+
+services:
+  alephgrid:
+    image: ghcr.io/alephgrid/alephgrid:${ALEPHGRID_VERSION:?pin ALEPHGRID_VERSION in .env}
+    restart: unless-stopped
+    # Every ALEPHGRID_* setting in .env reaches the server (alephgrid --help lists them all).
+    # The lines under `environment` are fixed for this setup and win over .env.
+    env_file: .env
+    environment:
+      ALEPHGRID_AUTH: accounts
+      ALEPHGRID_PUBLIC_URL: https://${ALEPHGRID_DOMAIN:?set ALEPHGRID_DOMAIN in .env}
+      # The master key every stored secret is hashed under, kept apart from the data volume.
+      # Backups never contain it. Rotate it with the server stopped:
+      #   docker compose stop alephgrid && docker compose run --rm alephgrid keys rotate-master
+      ALEPHGRID_MASTER_KEY_FILE: /keys/master.key
+      ALEPHGRID_LOG_FORMAT: json
+      ALEPHGRID_NO_BROWSER: "true"
+      # Online backups on a schedule, the newest few kept. Each attempt shows in
+      # Administration → Backups, /readyz and the metrics.
+      ALEPHGRID_BACKUP_DIR: /backups
+      ALEPHGRID_BACKUP_EVERY: ${ALEPHGRID_BACKUP_EVERY:-6h}
+      ALEPHGRID_BACKUP_KEEP: ${ALEPHGRID_BACKUP_KEEP:-7}
+    volumes:
+      # A named volume, created owned by the server's user (uid 10001). Use a local disk:
+      # the workbook locks are not reliable on network file systems (docs/DURABILITY.md).
+      - alephgrid-data:/data
+      # Host folders, owned by 10001 (see the commands above). The host copies backups/ to
+      # another machine or bucket on its own schedule: a backup on this disk does not survive
+      # the disk. `alephgrid backup verify` checks a copy against its manifest.
+      - ./keys:/keys
+      - ./backups:/backups
+    networks:
+      - internal
+    deploy:
+      resources:
+        limits:
+          # DuckDB uses 80% of this limit unless ALEPHGRID_MEMORY_BUDGET is set in .env.
+          memory: ${ALEPHGRID_MEMORY:-8g}
+          cpus: "${ALEPHGRID_CPUS:-4}"
+    healthcheck:
+      test: ["CMD", "alephgrid", "health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    # Running work gets ALEPHGRID_SHUTDOWN_GRACE (30 s) to finish on stop.
+    stop_grace_period: 60s
+
+  caddy:
+    image: caddy:2.10
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      ALEPHGRID_DOMAIN: ${ALEPHGRID_DOMAIN:?set ALEPHGRID_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks:
+      - internal
+    depends_on:
+      alephgrid:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 256m
+          cpus: "1"
+
+networks:
+  internal: {}
+
+volumes:
+  alephgrid-data: {}
+  caddy-data: {}
+  caddy-config: {}
