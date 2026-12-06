@@ -146,7 +146,7 @@ fn a_seed_draws_the_same_stratified_sample_again() {
     let mut t = setup();
     let cs = record(&mut t, "UPDATE t SET amount = amount + 1 WHERE id >= 20");
     let before = t.wb.run_query("SELECT sum(amount) AS s FROM t", &[], 10).unwrap().rows[0][0].clone();
-    let plan = |seed: &str| SamplePlan { size: 30, seed: seed.into(), strata_column: Some("AMOUNT".into()), bands: 3 };
+    let plan = |seed: &str| SamplePlan { size: 30, seed: seed.into(), strata_column: Some("AMOUNT".into()), bands: 3, amount_column: None, certain_above: None };
     let a = t.wb.draw_sample(&cs.id, &plan("one")).unwrap();
     let again = t.wb.draw_sample(&cs.id, &plan("one")).unwrap();
     let other = t.wb.draw_sample(&cs.id, &plan("two")).unwrap();

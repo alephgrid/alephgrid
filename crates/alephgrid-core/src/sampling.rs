@@ -24,6 +24,22 @@
 //! the result is the exact one-sided Clopper-Pearson bound on the error rate for k wrong rows
 //! in n. Because every stratum is sampled at least at the plan's rate, the bound for a simple
 //! random sample of n rows holds for the whole change (it is slightly conservative).
+//!
+//! Monetary-unit sampling (`amount_column`): a row is drawn in proportion to the size of its
+//! amount (absolute value; after the change, before it for deletes), so large amounts are
+//! checked more often and the tolerable rate is a share of the total amount. Rows whose amount
+//! is at least the sampling interval (total / n) are always checked (`certain`); among the
+//! rest, row i gets the key `-ln(u_i) / amount_i` with `u_i` from `sha256(seed:kind:id)`, and
+//! the smallest keys are drawn (weighted sampling without replacement). Rows without an amount
+//! are never drawn and are counted apart. A wrong row counts its whole amount (100% taint).
+//! The upper bound on the misstated share is the exact amount of wrong certain rows plus the
+//! Poisson upper limit `λ_u(k, c) / n` times the rest's share, where `λ_u` is the mean whose
+//! P(X ≤ k) is 1 − c; the plan size is the smallest n with `-ln(1 − c) / n ≤ p`.
+//!
+//! Sequential sampling: when the marks leave the result open, a person may draw more rows (up
+//! to the rule's stages). The same seed and keys extend the sample, so every earlier row stays
+//! in it. Each look spends part of the risk: stage s is evaluated at confidence
+//! `1 − (1 − c) / s` (Bonferroni), which keeps the overall risk at most `1 − c`.
 
 use anyhow::{anyhow, bail, Result};
 use duckdb::params;
@@ -51,6 +67,11 @@ pub struct SamplePlan {
     pub strata_column: Option<String>,
     /// Bands of a numeric column (2 to 10).
     pub bands: u32,
+    /// Monetary-unit sampling: draw rows in proportion to this column's absolute value.
+    pub amount_column: Option<String>,
+    /// Monetary-unit sampling: rows with at least this amount are always checked (an expanded
+    /// sample keeps the first stage's threshold, so its rows stay in it). None: total / size.
+    pub certain_above: Option<f64>,
 }
 
 /// One stratum of the population and how many of its rows were drawn.
@@ -88,6 +109,13 @@ pub struct SampledRow {
     #[ts(optional, type = "Record<string, unknown>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Value>,
+    /// Monetary-unit sampling: the row's amount (absolute value).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<f64>,
+    /// Monetary-unit sampling: drawn for certain (its amount is at least the interval).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub certain: bool,
 }
 
 /// A drawn sample.
@@ -108,6 +136,36 @@ pub struct SampleDraw {
     pub strata_column: Option<String>,
     /// The effect digest of the change the sample was drawn from.
     pub effect_digest: String,
+    /// `rows` (attribute sampling) or `amount` (monetary-unit sampling).
+    #[serde(default = "rows_method")]
+    pub method: String,
+    /// Monetary-unit sampling: the total amount of the changed rows.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount_total: Option<f64>,
+    /// Monetary-unit sampling: the amount of the rows drawn for certain.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certain_total: Option<f64>,
+    /// Monetary-unit sampling: the threshold for certain rows.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certain_above: Option<f64>,
+    /// Monetary-unit sampling: changed rows without an amount (never drawn).
+    #[serde(default)]
+    #[ts(type = "number")]
+    pub zero_amount_rows: u64,
+    /// Which look this is (1 for the first draw; more after expansions).
+    #[serde(default = "first_stage")]
+    pub stage: u32,
+}
+
+fn rows_method() -> String {
+    "rows".into()
+}
+
+fn first_stage() -> u32 {
+    1
 }
 
 /// While a capture draws a sample: what to draw and, after it ran, the draw.
@@ -124,6 +182,119 @@ pub fn sample_size(tolerable: f64, confidence: f64) -> u64 {
     }
     let n = ((1.0 - confidence).ln() / (1.0 - tolerable).ln()).ceil();
     (n.max(1.0) as u64).min(MAX_SAMPLE)
+}
+
+/// The sample size of a zero-error monetary-unit plan: the smallest n with
+/// `-ln(1 − confidence) / n ≤ tolerable` (150 for 2% at 95%).
+pub fn mus_sample_size(tolerable: f64, confidence: f64) -> u64 {
+    if !(tolerable > 0.0 && tolerable < 1.0 && confidence > 0.0 && confidence < 1.0) {
+        return MAX_SAMPLE;
+    }
+    let n = (-(1.0 - confidence).ln() / tolerable).ceil();
+    (n.max(1.0) as u64).min(MAX_SAMPLE)
+}
+
+/// P(X ≤ k) for X ~ Poisson(λ).
+fn poisson_cdf(k: u64, lambda: f64) -> f64 {
+    if lambda <= 0.0 {
+        return 1.0;
+    }
+    let mut term = (-lambda).exp();
+    let mut acc = term;
+    for i in 1..=k {
+        term *= lambda / i as f64;
+        acc += term;
+    }
+    acc.min(1.0)
+}
+
+/// The mean λ where the decreasing `f` crosses `target`, on [0, hi] (bisection).
+fn solve_mean(f: impl Fn(f64) -> f64, target: f64, hi: f64) -> f64 {
+    let (mut lo, mut hi) = (0.0_f64, hi);
+    for _ in 0..200 {
+        let mid = (lo + hi) / 2.0;
+        if f(mid) > target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo + hi) / 2.0
+}
+
+/// The Poisson upper limit: λ with P(X ≤ k | λ) = 1 − confidence (2.996 for k = 0 at 95%).
+pub fn poisson_upper(k: u64, confidence: f64) -> f64 {
+    solve_mean(|l| poisson_cdf(k, l), 1.0 - confidence, 10.0 * (k as f64 + 10.0))
+}
+
+/// The Poisson lower limit: λ with P(X ≥ k | λ) = 1 − confidence (0 for k = 0).
+pub fn poisson_lower(k: u64, confidence: f64) -> f64 {
+    if k == 0 {
+        return 0.0;
+    }
+    solve_mean(|l| poisson_cdf(k - 1, l), confidence, 10.0 * (k as f64 + 10.0))
+}
+
+/// The confidence one look of a sequential sample is evaluated at: `1 − (1 − c) / stage`.
+pub fn stage_confidence(confidence: f64, stage: u32) -> f64 {
+    1.0 - (1.0 - confidence) / stage.max(1) as f64
+}
+
+/// The size a sample would need, with `wrong` rows marked wrong so far, for its bound to come
+/// within the tolerable rate at the next look (`stage`): the smallest n whose upper bound with
+/// that many wrong rows is at most `tolerable`. None: no sample of at most [`MAX_SAMPLE`] can.
+pub fn next_size(wrong: u64, tolerable: f64, confidence: f64, stage: u32, by_amount: bool) -> Option<u64> {
+    let c = stage_confidence(confidence, stage);
+    if by_amount {
+        let n = (poisson_upper(wrong, c) / tolerable).ceil() as u64;
+        return (n <= MAX_SAMPLE).then_some(n.max(1));
+    }
+    (wrong.max(1)..=MAX_SAMPLE).find(|&n| upper_bound(wrong, n, c) <= tolerable)
+}
+
+/// Evaluate a monetary-unit sample: `total` is the changed rows' total amount, of which
+/// `certain_total` was drawn for certain; `sampled_rest` rows were drawn from the rest by
+/// weight, `wrong_rest` of them wrong; `wrong_certain` is the amount of wrong certain rows.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_amount(population: u64, planned: u64, sampled: u64, marked: u64, total: f64, certain_total: f64, sampled_rest: u64, wrong_rest: u64, wrong_certain: f64, tolerable: f64, confidence: f64) -> SampleEvaluation {
+    let rest = (total - certain_total).max(0.0);
+    let census = sampled >= population;
+    let share = |x: f64| if total > 0.0 { x / total } else { 0.0 };
+    let known = share(wrong_certain);
+    let (upper, lower) = if census || rest <= 0.0 {
+        (known, known)
+    } else {
+        let n = sampled_rest.max(1) as f64;
+        (known + share(rest) * (poisson_upper(wrong_rest, confidence) / n).min(1.0), known + share(rest) * (poisson_lower(wrong_rest, confidence) / n).min(1.0))
+    };
+    let wrong = wrong_rest + u64::from(wrong_certain > 0.0);
+    let decision = if marked < sampled {
+        SampleDecision::Incomplete
+    } else if census {
+        if known == 0.0 { SampleDecision::Accept } else { SampleDecision::Reject }
+    } else if upper <= tolerable {
+        SampleDecision::Accept
+    } else if lower > tolerable {
+        SampleDecision::Reject
+    } else {
+        SampleDecision::FullReview
+    };
+    let c = pct(confidence);
+    let method = format!(
+        "Monetary-unit sampling: rows were drawn in proportion to their amount, by the committed seed. Rows with an amount of at least the interval were all checked ({} of the total); the misstated share is their wrong amount plus the Poisson upper limit for {wrong_rest} wrong row(s) in {sampled_rest}, divided by {sampled_rest}, times the rest's share, at {c} confidence (100% taint for a wrong row). Plan: n = {planned}, the smallest n with -ln(1 - {confidence}) / n <= {tolerable}.",
+        pct(share(certain_total))
+    );
+    let statement = match decision {
+        SampleDecision::Incomplete => format!("{marked} of {sampled} sampled rows are checked. Check every one to get a result."),
+        SampleDecision::Accept => format!("With {c} confidence at most {} of the changed amount is misstated, within the tolerable {}. The sample supports approval.", pct(upper), pct(tolerable)),
+        SampleDecision::Reject => format!("With {c} confidence at least {} of the changed amount is misstated, more than the tolerable {}. Reject it.", pct(lower), pct(tolerable)),
+        SampleDecision::FullReview => format!(
+            "With {c} confidence at most {} of the changed amount is misstated, above the tolerable {}, but the sample cannot show it is above it either. Draw more rows if the rule allows, approve only after checking every row, or reject it.",
+            pct(upper),
+            pct(tolerable)
+        ),
+    };
+    SampleEvaluation { decision, population, planned, sampled, marked, wrong, tolerable, confidence, upper, lower, census, method, statement }
 }
 
 /// P(X ≤ k) for X ~ Binomial(n, p), summed in log space.
@@ -308,8 +479,11 @@ impl Workbook {
             bail!("a sample has 1 to {MAX_SAMPLE} rows");
         }
         self.sample_hook = Some(SampleHook { plan: plan.clone(), out: None });
+        // The proposal's digest covers its read proof's root (readproof.rs).
+        self.read_scope = cs.effect.reads.as_ref().map(|r| crate::readproof::ReadScope { root: r.root.clone(), coverage: None });
         let m = Mutation { id: None, op: "preview_change", actor: Some(&cs.proposer), summary: "sample".into() };
         let ran = self.capture_change(m, &cs.op, 0, |_| false, |_, _, _| Ok(()));
+        self.read_scope = None;
         let hook = self.sample_hook.take();
         let (effect, _) = ran?;
         if effect.digest != cs.effect.digest {
@@ -333,7 +507,128 @@ pub(crate) fn sample_in_capture(conn: &duckdb::Connection, slot: &mut Option<Sam
     Ok(())
 }
 
+/// A uniform number in (0, 1) from `sha256(seed:kind:id)`: its first 8 bytes over 2^64.
+pub fn unit_key(seed: &str, kind: &str, id: i64) -> f64 {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("{seed}:{kind}:{id}").as_bytes());
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&h[..8]);
+    ((u64::from_be_bytes(b) as f64) + 0.5) / 18_446_744_073_709_551_616.0
+}
+
+/// Monetary-unit sampling over one table's changed rows (see the module docs).
+#[allow(clippy::too_many_arguments)]
+fn draw_by_amount(conn: &duckdb::Connection, table: &str, plan: &SamplePlan, column: &str, ins: &str, upd_a: &str, upd_b: &str, del: &str) -> Result<SampleDraw> {
+    let c = ident(column);
+    let amount = |alias: &str| format!("abs(TRY_CAST({alias}.{c} AS DOUBLE))");
+    let pop = format!(
+        "SELECT 'update' AS kind, a.{ID} AS id, {} AS amt FROM ({upd_a}) a
+         UNION ALL SELECT 'insert', i.{ID}, {} FROM ({ins}) i
+         UNION ALL SELECT 'delete', d.{ID}, {} FROM ({del}) d",
+        amount("a"),
+        amount("i"),
+        amount("d")
+    );
+    let mut rows: Vec<(String, i64, f64)> = Vec::new();
+    let mut zero = 0u64;
+    {
+        let mut s = conn.prepare(&format!("SELECT kind, id, amt FROM ({pop}) ORDER BY kind, id"))?;
+        let it = s.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<f64>>(2)?)))?;
+        for r in it {
+            let (kind, id, amt) = r?;
+            match amt.filter(|a| a.is_finite() && *a > 0.0) {
+                Some(a) => rows.push((kind, id, a)),
+                None => zero += 1,
+            }
+        }
+    }
+    let population = rows.len() as u64 + zero;
+    if rows.is_empty() {
+        bail!("no changed row has an amount in {column:?} to sample by");
+    }
+    let total: f64 = rows.iter().map(|r| r.2).sum();
+    let n = plan.size.max(1);
+    let interval = plan.certain_above.unwrap_or(total / n as f64);
+    let (certain, rest): (Vec<&(String, i64, f64)>, Vec<&(String, i64, f64)>) = rows.iter().partition(|r| r.2 >= interval);
+    let certain_total: f64 = certain.iter().map(|r| r.2).sum();
+    let quota = (n as usize).saturating_sub(certain.len());
+    let mut keyed: Vec<(f64, &(String, i64, f64))> = rest.iter().map(|r| (-unit_key(&plan.seed, &r.0, r.1).ln() / r.2, *r)).collect();
+    keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1 .1.cmp(&b.1 .1)));
+    let mut picked: Vec<(String, String, i64, f64, bool)> = certain.iter().map(|r| (r.0.clone(), "certain".to_string(), r.1, r.2, true)).collect();
+    picked.extend(keyed.into_iter().take(quota).map(|(_, r)| (r.0.clone(), "weighted".to_string(), r.1, r.2, false)));
+    picked.sort_by(|a, b| (&a.0, a.1 != "certain", a.2).cmp(&(&b.0, b.1 != "certain", b.2)));
+    let population_digest: String = {
+        use sha2::{Digest, Sha256};
+        let mut all: Vec<String> = rows.iter().map(|r| format!("{}:{}:{}", r.0, r.1, r.2)).collect();
+        all.sort();
+        crate::readproof::hex(&Sha256::digest(all.join(",").as_bytes()))
+    };
+    let mut strata = Vec::new();
+    for kind in ["delete", "insert", "update"] {
+        for (band, is_certain) in [("certain", true), ("weighted", false)] {
+            let here = rows.iter().filter(|r| r.0 == kind && (r.2 >= interval) == is_certain).count() as u64;
+            let take = picked.iter().filter(|p| p.0 == kind && p.4 == is_certain).count() as u64;
+            if here > 0 {
+                strata.push(Stratum { kind: kind.into(), band: band.into(), rows: here, take, low: None, high: None });
+            }
+        }
+    }
+    let fetch = |q: &str, ids: &[i64]| -> Result<std::collections::HashMap<i64, Value>> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let list = crate::sql::id_list(ids);
+        let mut s = conn.prepare(&format!("SELECT x.{ID}, CAST(to_json(x) AS VARCHAR) FROM ({q}) x WHERE x.{ID} IN ({list})"))?;
+        let it = s.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        for r in it {
+            let (id, j) = r?;
+            out.insert(id, serde_json::from_str(&j)?);
+        }
+        Ok(out)
+    };
+    let ids_of = |k: &str| picked.iter().filter(|p| p.0 == k).map(|p| p.2).collect::<Vec<_>>();
+    let (upd_ids, ins_ids, del_ids) = (ids_of("update"), ids_of("insert"), ids_of("delete"));
+    let (before_u, after_u, after_i, before_d) = (fetch(upd_b, &upd_ids)?, fetch(upd_a, &upd_ids)?, fetch(ins, &ins_ids)?, fetch(del, &del_ids)?);
+    let out = picked
+        .into_iter()
+        .map(|(kind, band, id, amt, certain)| {
+            let (before, after) = match kind.as_str() {
+                "update" => (before_u.get(&id).cloned(), after_u.get(&id).cloned()),
+                "insert" => (None, after_i.get(&id).cloned()),
+                _ => (before_d.get(&id).cloned(), None),
+            };
+            SampledRow { kind, band, id, before, after, amount: Some(amt), certain }
+        })
+        .collect();
+    Ok(SampleDraw {
+        table: table.to_string(),
+        population,
+        strata,
+        rows: out,
+        population_digest,
+        strata_column: None,
+        effect_digest: String::new(),
+        method: "amount".into(),
+        amount_total: Some(total),
+        certain_total: Some(certain_total),
+        certain_above: Some(interval),
+        zero_amount_rows: zero,
+        stage: 1,
+    })
+}
+
 fn draw_from(conn: &duckdb::Connection, table: &str, plan: &SamplePlan, ins: &str, upd_a: &str, upd_b: &str, del: &str) -> Result<SampleDraw> {
+    // Monetary-unit sampling when the plan names an amount column the table has.
+    if let Some(c) = plan.amount_column.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let found: Option<String> = conn
+            .prepare("SELECT column_name FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = ? AND lower(column_name) = lower(?)")?
+            .query_map(params![table, c], |r| r.get(0))?
+            .next()
+            .transpose()?;
+        let column = found.ok_or_else(|| anyhow!("{table:?} has no column {c:?} to sample by amount"))?;
+        return draw_by_amount(conn, table, plan, &column, ins, upd_a, upd_b, del);
+    }
     // The strata column, if the table has it: numeric or text.
     let column: Option<(String, bool)> = match &plan.strata_column {
         Some(c) if !c.trim().is_empty() => {
@@ -460,10 +755,24 @@ fn draw_in(conn: &duckdb::Connection, work: &str, table: &str, plan: &SamplePlan
                 "insert" => (None, after_i.get(&id).cloned()),
                 _ => (before_d.get(&id).cloned(), None),
             };
-            SampledRow { kind, band, id, before, after }
+            SampledRow { kind, band, id, before, after, amount: None, certain: false }
         })
         .collect();
-    Ok(SampleDraw { table: table.to_string(), population, strata, rows, population_digest, strata_column: column, effect_digest: String::new() })
+    Ok(SampleDraw {
+        table: table.to_string(),
+        population,
+        strata,
+        rows,
+        population_digest,
+        strata_column: column,
+        effect_digest: String::new(),
+        method: "rows".into(),
+        amount_total: None,
+        certain_total: None,
+        certain_above: None,
+        zero_amount_rows: 0,
+        stage: 1,
+    })
 }
 
 
@@ -492,6 +801,33 @@ mod tests {
         assert!((l - 0.000344).abs() < 0.00005, "{l}");
         assert!(lower_bound(0, 100, 0.95) == 0.0);
         assert!(upper_bound(10, 10, 0.95) == 1.0);
+    }
+
+    #[test]
+    fn monetary_unit_plans_and_limits_follow_the_poisson_tables() {
+        // -ln(0.05) = 2.996: 150 rows for 2% at 95%.
+        assert_eq!(mus_sample_size(0.02, 0.95), 150);
+        assert!((poisson_upper(0, 0.95) - 2.9957).abs() < 0.001);
+        assert!((poisson_upper(1, 0.95) - 4.7439).abs() < 0.001);
+        assert_eq!(poisson_lower(0, 0.95), 0.0);
+        // No wrong row in 150 drawn by amount: within 2%.
+        let e = evaluate_amount(5_000, 150, 150, 150, 1_000_000.0, 0.0, 150, 0, 0.0, 0.02, 0.95);
+        assert_eq!(e.decision, SampleDecision::Accept);
+        // A wrong certain row of 3% of the total: rejected outright.
+        let e = evaluate_amount(5_000, 150, 151, 151, 1_000_000.0, 50_000.0, 150, 0, 30_000.0, 0.02, 0.95);
+        assert_eq!(e.decision, SampleDecision::Reject);
+        let k = unit_key("s", "update", 7);
+        assert!(k > 0.0 && k < 1.0 && k == unit_key("s", "update", 7));
+    }
+
+    #[test]
+    fn a_sequential_sample_grows_and_spends_its_risk_per_look() {
+        assert!((stage_confidence(0.95, 2) - 0.975).abs() < 1e-12);
+        // One wrong row in 149 leaves 2% at 95% open; the next look needs more rows.
+        let n = next_size(1, 0.02, 0.95, 2, false).unwrap();
+        assert!(n > 149 && upper_bound(1, n, 0.975) <= 0.02, "{n}");
+        assert!(next_size(1, 0.02, 0.95, 2, true).unwrap() > 150);
+        assert!(next_size(500, 0.02, 0.95, 2, false).is_none());
     }
 
     #[test]

@@ -20,6 +20,11 @@
 //! The record lives in the control database (`changeset_samples`), next to the approvals it
 //! gates. It costs one extra preview of the change when it is drawn, and nothing per row
 //! afterwards.
+//!
+//! Monetary-unit sampling (`method: amount`) draws rows in proportion to an amount column and
+//! bounds the misstated share of the amount. Sequential sampling (`stages` above 1): when the
+//! marks leave the result open, a person draws more rows ([`expand`]) with the same seed, so
+//! the earlier rows and their marks stay; each look is evaluated at a stricter confidence.
 
 use std::collections::BTreeMap;
 
@@ -170,10 +175,18 @@ pub async fn ensure(state: &Shared, space: &str, workbook: &str, cs: &Changeset,
         "server",
         json!({ "action": "sample_committed", "changeset": cs.id, "digest": cs.effect.digest, "commitment": commitment, "rule": rule_ref,
                 "plan": { "tolerable_rate": terms.tolerable_rate, "confidence": terms.confidence, "planned": planned, "min_rows": terms.min_rows(),
-                          "strata_column": terms.strata_column, "bands": terms.bands() },
+                          "strata_column": terms.strata_column, "bands": terms.bands(), "method": if terms.by_amount() { "amount" } else { "rows" },
+                          "amount_column": terms.amount_column, "stages": terms.stages() },
                 "replay": "the decision receipt reveals the seed; sha256(seed) equals commitment, and the seed draws the same rows" }),
     );
-    let plan = SamplePlan { size: planned, seed: seed.clone(), strata_column: terms.strata_column.clone(), bands: terms.bands() };
+    let plan = SamplePlan {
+        size: planned,
+        seed: seed.clone(),
+        strata_column: terms.strata_column.clone(),
+        bands: terms.bands(),
+        amount_column: if terms.by_amount() { terms.amount_column.clone() } else { None },
+        certain_above: None,
+    };
     let id = cs.id.clone();
     let draw = super::changesets::on_workbook(state, workbook, crate::sched::Class::Bulk, move |wb| wb.draw_sample(&id, &plan)).await?;
     let rec = Record {
@@ -194,11 +207,93 @@ pub async fn ensure(state: &Shared, space: &str, workbook: &str, cs: &Changeset,
     tokio::task::spawn_blocking(move || save(&s.auth.store, &rec)).await?
 }
 
-/// What the marks say now.
+/// What the marks say now (at the confidence of the sample's current look).
 pub fn evaluation(r: &Record) -> SampleEvaluation {
+    let is_wrong = |x: &alephgrid_core::sampling::SampledRow| r.marks.get(&key(&x.kind, x.id)).is_some_and(|m| m.verdict == "wrong");
     let marked = r.draw.rows.iter().filter(|x| r.marks.contains_key(&key(&x.kind, x.id))).count() as u64;
-    let wrong = r.draw.rows.iter().filter(|x| r.marks.get(&key(&x.kind, x.id)).is_some_and(|m| m.verdict == "wrong")).count() as u64;
-    alephgrid_core::sampling::evaluate(r.draw.population, r.planned, r.draw.rows.len() as u64, marked, wrong, r.terms.tolerable_rate, r.terms.confidence)
+    let confidence = alephgrid_core::sampling::stage_confidence(r.terms.confidence, r.draw.stage);
+    if r.draw.method == "amount" {
+        let rest: Vec<_> = r.draw.rows.iter().filter(|x| !x.certain).collect();
+        let wrong_rest = rest.iter().filter(|x| is_wrong(x)).count() as u64;
+        let wrong_certain: f64 = r.draw.rows.iter().filter(|x| x.certain && is_wrong(x)).filter_map(|x| x.amount).sum();
+        return alephgrid_core::sampling::evaluate_amount(
+            r.draw.population,
+            r.planned,
+            r.draw.rows.len() as u64,
+            marked,
+            r.draw.amount_total.unwrap_or(0.0),
+            r.draw.certain_total.unwrap_or(0.0),
+            rest.len() as u64,
+            wrong_rest,
+            wrong_certain,
+            r.terms.tolerable_rate,
+            confidence,
+        );
+    }
+    let wrong = r.draw.rows.iter().filter(|x| is_wrong(x)).count() as u64;
+    alephgrid_core::sampling::evaluate(r.draw.population, r.planned, r.draw.rows.len() as u64, marked, wrong, r.terms.tolerable_rate, confidence)
+}
+
+/// How many rows the next look would draw, when the result is open and the rule allows
+/// another stage (None otherwise).
+pub fn expandable(r: &Record) -> Option<u64> {
+    let ev = evaluation(r);
+    if ev.decision != SampleDecision::FullReview || r.draw.stage >= r.terms.stages() || ev.census {
+        return None;
+    }
+    let next = alephgrid_core::sampling::next_size(ev.wrong, r.terms.tolerable_rate, r.terms.confidence, r.draw.stage + 1, r.draw.method == "amount")?;
+    (next > r.planned).then_some(next)
+}
+
+/// Draw the next look of a sequential sample: the same seed, more rows (every earlier row
+/// stays, with its mark). A `sample` receipt records it.
+pub async fn expand(state: &Shared, space: &str, workbook: &str, cs: &Changeset, by: &str) -> Result<Record> {
+    let (s, w, c) = (state.clone(), workbook.to_string(), cs.id.clone());
+    let r = tokio::task::spawn_blocking(move || load(&s.auth.store, &w, &c)).await??.filter(|r| r.digest == cs.effect.digest).ok_or_else(|| crate::auth::conflict("this change has no sample to expand; draw it first"))?;
+    let Some(next) = expandable(&r) else {
+        bail!(crate::auth::conflict("this sample cannot grow: its result is not open, or its rule allows no more stages"));
+    };
+    let plan = SamplePlan {
+        size: next,
+        seed: r.seed.clone(),
+        strata_column: r.terms.strata_column.clone(),
+        bands: r.terms.bands(),
+        amount_column: if r.terms.by_amount() { r.terms.amount_column.clone() } else { None },
+        certain_above: r.draw.certain_above,
+    };
+    let id = cs.id.clone();
+    let mut draw = super::changesets::on_workbook(state, workbook, crate::sched::Class::Bulk, move |wb| wb.draw_sample(&id, &plan)).await?;
+    // The same keys extend the sample: every earlier row must still be in it.
+    let lost = r.draw.rows.iter().filter(|x| !draw.rows.iter().any(|y| y.kind == x.kind && y.id == x.id)).count();
+    if lost > 0 {
+        bail!("the expanded sample left out {lost} earlier row(s); nothing was changed");
+    }
+    draw.stage = r.draw.stage + 1;
+    let stage = draw.stage;
+    let mut next_rec = r.clone();
+    next_rec.planned = next;
+    next_rec.draw = draw;
+    let (s, rec) = (state.clone(), next_rec.clone());
+    tokio::task::spawn_blocking(move || {
+        s.auth.store.txn(|c| {
+            c.execute(
+                "UPDATE changeset_samples SET draw = ?, planned = ? WHERE workbook = ? AND changeset = ? AND digest = ?",
+                params![serde_json::to_string(&rec.draw)?, rec.planned as i64, rec.workbook, rec.changeset, rec.digest],
+            )?;
+            Ok(())
+        })
+    })
+    .await??;
+    state.auth.receipt(
+        "sample",
+        Some(space),
+        Some(workbook),
+        by,
+        json!({ "action": "sample_expanded", "changeset": cs.id, "digest": cs.effect.digest, "commitment": r.commitment, "stage": stage, "planned": next,
+                "wrong_so_far": evaluation(&r).wrong, "confidence_this_look": alephgrid_core::sampling::stage_confidence(r.terms.confidence, stage),
+                "replay": "the same seed and keys: the earlier rows are a part of this sample" }),
+    );
+    Ok(next_rec)
 }
 
 /// The sample as the review page reads it. `rows`: with the sampled rows and their marks
@@ -209,6 +304,8 @@ pub fn view(r: &Record, rows: bool, seed: bool) -> Value {
         "required": true, "drawn": true, "table": r.draw.table, "planned": r.planned, "terms": r.terms, "population": r.draw.population,
         "sampled": r.draw.rows.len(), "strata": r.draw.strata, "strata_column": r.draw.strata_column, "commitment": r.commitment, "commit_receipt": r.commit_seq,
         "population_digest": r.draw.population_digest, "digest": r.digest, "rule": r.rule, "evaluation": ev,
+        "method": r.draw.method, "amount_total": r.draw.amount_total, "certain_above": r.draw.certain_above, "zero_amount_rows": r.draw.zero_amount_rows,
+        "stage": r.draw.stage, "stages": r.terms.stages(), "expand_to": expandable(r),
     });
     if rows {
         v["rows"] = json!(r
@@ -217,7 +314,7 @@ pub fn view(r: &Record, rows: bool, seed: bool) -> Value {
             .iter()
             .map(|x| {
                 let m = r.marks.get(&key(&x.kind, x.id));
-                json!({ "kind": x.kind, "band": x.band, "id": x.id, "before": x.before, "after": x.after,
+                json!({ "kind": x.kind, "band": x.band, "id": x.id, "before": x.before, "after": x.after, "amount": x.amount, "certain": x.certain,
                         "verdict": m.map(|m| m.verdict.clone()), "reason": m.and_then(|m| m.reason.clone()), "by": m.map(|m| m.by.clone()) })
             })
             .collect::<Vec<_>>());
@@ -244,8 +341,16 @@ pub fn receipt_block(r: &Record, full_review: bool) -> Value {
     let ev = evaluation(r);
     json!({
         "seed": r.seed, "commitment": r.commitment, "commit_receipt": r.commit_seq, "rule": r.rule,
-        "plan": { "tolerable_rate": r.terms.tolerable_rate, "confidence": r.terms.confidence, "planned": r.planned, "strata_column": r.draw.strata_column, "bands": r.terms.bands(),
-                  "key": "sha256(seed ':' kind ':' _rf_id); smallest keys per stratum", "allocation": "min(N_h, ceil(n * N_h / N))" },
+        "plan": if r.draw.method == "amount" {
+            json!({ "method": "amount", "tolerable_rate": r.terms.tolerable_rate, "confidence": r.terms.confidence, "planned": r.planned, "amount_column": r.terms.amount_column,
+                    "certain_above": r.draw.certain_above, "amount_total": r.draw.amount_total, "certain_total": r.draw.certain_total, "zero_amount_rows": r.draw.zero_amount_rows,
+                    "key": "-ln(u) / amount with u = (first 8 bytes of sha256(seed ':' kind ':' _rf_id) + 0.5) / 2^64; smallest keys after the certain rows",
+                    "stage": r.draw.stage, "confidence_this_look": alephgrid_core::sampling::stage_confidence(r.terms.confidence, r.draw.stage) })
+        } else {
+            json!({ "method": "rows", "tolerable_rate": r.terms.tolerable_rate, "confidence": r.terms.confidence, "planned": r.planned, "strata_column": r.draw.strata_column, "bands": r.terms.bands(),
+                    "key": "sha256(seed ':' kind ':' _rf_id); smallest keys per stratum", "allocation": "min(N_h, ceil(n * N_h / N))",
+                    "stage": r.draw.stage, "confidence_this_look": alephgrid_core::sampling::stage_confidence(r.terms.confidence, r.draw.stage) })
+        },
         "table": r.draw.table, "population": r.draw.population, "population_digest": r.draw.population_digest, "strata": r.draw.strata,
         "rows": r.draw.rows.iter().map(|x| {
             let m = r.marks.get(&key(&x.kind, x.id));
@@ -341,9 +446,12 @@ pub mod routes {
         if cs.state != "pending" {
             anyhow::bail!(crate::auth::conflict(format!("this changeset is already {}", cs.state)));
         }
-        let (s, sp) = (state.clone(), space.id.clone());
-        let rules = tokio::task::spawn_blocking(move || super::super::policy::rules(&s.auth.store, &sp)).await??.rules;
-        let route = super::super::policy::route(&rules, &super::super::policy::Facts::of(&cs));
+        let (s, sp, w2, c2) = (state.clone(), space.id.clone(), workbook.to_string(), cs.clone());
+        let route = tokio::task::spawn_blocking(move || -> anyhow::Result<super::super::policy::Route> {
+            let rules = super::super::policy::rules(&s.auth.store, &sp)?.rules;
+            Ok(super::super::policy::route(&rules, &super::super::policy::facts_for(&s.auth.store, &sp, &w2, &c2, &rules)?))
+        })
+        .await??;
         // The person the agent acts for does not check its work.
         let (s, pr, pp) = (state.clone(), cs.proposer.clone(), p.clone());
         let own = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
@@ -370,6 +478,15 @@ pub mod routes {
         Ok(Json(super::view(&rec, true, false)))
     }
 
+    /// `POST /api/workbooks/{id}/changesets/{changeset}/sample/expand`: draw the next look of a
+    /// sequential sample (people who decide), when its result is open and the rule allows it.
+    pub async fn expand(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (space, c, _) = deciding(&state, &p, &id, &cs).await?;
+        let rec = super::expand(&state, &space.id, &id, &c, &p.actor()).await?;
+        state.auth.record(&p, "changeset_sample_expanded", &space, &id, json!({ "changeset": cs, "rows": rec.draw.rows.len(), "stage": rec.draw.stage }));
+        Ok(Json(super::view(&rec, true, false)))
+    }
+
     #[derive(Deserialize)]
     pub struct MarksBody {
         marks: Vec<super::MarkInput>,
@@ -393,7 +510,7 @@ mod tests {
     use super::*;
 
     fn record(n: usize) -> Record {
-        let rows = (0..n as i64).map(|i| alephgrid_core::sampling::SampledRow { kind: "update".into(), band: "all".into(), id: i, before: None, after: None }).collect();
+        let rows = (0..n as i64).map(|i| alephgrid_core::sampling::SampledRow { kind: "update".into(), band: "all".into(), id: i, before: None, after: None, amount: None, certain: false }).collect();
         Record {
             workbook: "w".into(),
             changeset: "c".into(),
@@ -402,9 +519,12 @@ mod tests {
             commitment: sha256_hex("s"),
             commit_seq: Some(1),
             rule: json!({}),
-            terms: SampleRule { tolerable_rate: 0.05, confidence: 0.95, min_rows: None, strata_column: None, bands: None },
+            terms: SampleRule { tolerable_rate: 0.05, confidence: 0.95, min_rows: None, strata_column: None, bands: None, method: None, amount_column: None, stages: Some(2) },
             planned: 59,
-            draw: SampleDraw { table: "t".into(), population: 10_000, strata: vec![], rows, population_digest: String::new(), strata_column: None, effect_digest: "d".into() },
+            draw: SampleDraw {
+                table: "t".into(), population: 10_000, strata: vec![], rows, population_digest: String::new(), strata_column: None, effect_digest: "d".into(),
+                method: "rows".into(), amount_total: None, certain_total: None, certain_above: None, zero_amount_rows: 0, stage: 1,
+            },
             marks: BTreeMap::new(),
             created_at: 0,
         }
@@ -423,6 +543,7 @@ mod tests {
         assert_eq!(block["seed"], "s");
         r.marks.insert(key("update", 0), Mark { verdict: "wrong".into(), reason: Some("bad".into()), by: "user:a".into(), at_ms: 0 });
         assert!(gate(Some(&r), "d", false).is_err(), "one wrong row needs a full review");
+        assert!(expandable(&r).is_some_and(|n| n > 59), "an open result may draw more rows");
         assert!(gate(Some(&r), "d", true).is_ok());
         for i in 1..12 {
             r.marks.insert(key("update", i), Mark { verdict: "wrong".into(), reason: None, by: "user:a".into(), at_ms: 0 });
