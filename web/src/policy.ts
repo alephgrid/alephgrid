@@ -6,6 +6,7 @@
 import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
 import type { PolicyRule, SpacePolicy } from "./protocol";
+import { icon } from "./icons";
 import { el, formDialog, panelDialog, refusal, toast, toastError } from "./ui";
 
 export const policyApi = {
@@ -88,8 +89,8 @@ export function rulesDialog(space: SpaceListing): void {
           el("span", { class: `state-chip rule-${r.action}` }, r.action.replace("_", " ")),
           el("p", { class: "check-detail" }, describeRule(r))),
         owner ? el("div", { class: "control-actions" },
-          el("button", { class: "btn btn-small", type: "button", "aria-label": `Move ${r.name} up`, disabled: i === 0, onclick: () => move(i, -1) }, "↑"),
-          el("button", { class: "btn btn-small", type: "button", "aria-label": `Move ${r.name} down`, disabled: i === rules.length - 1, onclick: () => move(i, 1) }, "↓"),
+          el("button", { class: "btn btn-small", type: "button", "aria-label": `Move ${r.name} up`, disabled: i === 0, onclick: () => move(i, -1) }, icon("arrowUp", 14)),
+          el("button", { class: "btn btn-small", type: "button", "aria-label": `Move ${r.name} down`, disabled: i === rules.length - 1, onclick: () => move(i, 1) }, icon("arrowDown", 14)),
           el("button", { class: "btn btn-small", type: "button", onclick: async () => { const n = await editRule(r); if (n) { rules[i] = n; dirty = true; draw(); } } }, "Change…"),
           el("button", { class: "btn btn-small", type: "button", onclick: () => { rules.splice(i, 1); dirty = true; draw(); } }, "Remove")) : null));
       const save = el("button", { class: "btn btn-primary", type: "button", disabled: !dirty }, "Save rules");
@@ -105,7 +106,7 @@ export function rulesDialog(space: SpaceListing): void {
       });
       body.replaceChildren(
         el("p", { class: "dialog-lede" }, "The first rule that matches a change an agent proposes decides how it is approved. With no match, one person who decides approves it, and never the person the agent acts for unless the space allows it."),
-        rows.length ? el("ol", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, "No rules: one person decides every change."),
+        rows.length ? el("ol", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, owner ? "No rules yet, so one person decides every change. Add a rule to ask for two people, approve small changes automatically, or refuse some." : "No rules: one person decides every change."),
         el("p", { class: "muted mono check-detail" }, `policy ${saved.digest.slice(0, 12)}…`),
         ...(owner ? [el("div", { class: "dialog-actions share-actions" },
           el("button", { class: "btn", type: "button", onclick: async () => { const n = await editRule(null); if (n) { rules.push(n); dirty = true; draw(); } } }, "Add a rule…"),

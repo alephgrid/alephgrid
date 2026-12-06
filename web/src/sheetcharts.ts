@@ -11,6 +11,7 @@ import type { SheetChart } from "./protocol";
 import { columnLetter } from "./format";
 import { referenceRanges } from "./references";
 import { areaOf } from "./sheetarea";
+import { icon } from "./icons";
 import { el, formDialog, pointerDrag, toast, toastError } from "./ui";
 
 export interface ChartsHost {
@@ -149,7 +150,7 @@ export class SheetChartsLayer {
   private build(c: SheetChart): void {
     const title = el("span", { class: "sheet-chart-title" });
     const kind = el("select", { "aria-label": "Chart type" }, ...KINDS.map((k) => el("option", { value: k }, k))) as HTMLSelectElement;
-    const edit = el("button", { class: "icon-btn", type: "button", title: "Edit chart", "aria-label": "Edit chart" }, "✎");
+    const edit = el("button", { class: "icon-btn", type: "button", title: "Edit chart", "aria-label": "Edit chart" }, icon("brush", 14));
     const del = el("button", { class: "icon-btn", type: "button", title: "Delete chart", "aria-label": "Delete chart" }, "×");
     const bar = el("div", { class: "sheet-chart-bar", title: "Drag to move. Changes to this chart are saved at once." }, title, kind, edit, del);
     const body = el("div", { class: "sheet-chart-body" });

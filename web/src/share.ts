@@ -76,7 +76,7 @@ export function spaceSettingsDialog(space: SpaceListing, me: Me | null, workbook
     el("h2", {}, `Settings of “${space.name}”`),
     section("Members", local ? "This server runs without sign-in: only this computer opens its workbooks. Run with --auth accounts to add people." : `People and groups with a role here; you ${ROLE[space.role] ?? space.role}.`,
       local ? null : el("button", { class: "btn", type: "button", onclick: () => { modal.close(); open.members(); } }, owner ? "Manage members…" : "Who has access…")),
-    section("Agents", "Read-only MCP connections for AI agents to the workbooks here.",
+    section("Agents", "MCP connections that let AI agents read the workbooks here and propose changes for a person to sign off.",
       owner ? el("button", { class: "btn", type: "button", onclick: () => { modal.close(); agentsDialog(space, workbooks); } }, "Agent connections…") : null),
     section("Approval rules", "How changes agents propose here are approved: automatically within bounds, by several people, or not at all. With no rule, one person decides.",
       el("button", { class: "btn", type: "button", onclick: () => { modal.close(); rulesDialog(space); } }, owner ? "Approval rules…" : "See approval rules…")),

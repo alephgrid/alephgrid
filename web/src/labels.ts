@@ -5,6 +5,7 @@
 
 import { http, seg } from "./api";
 import type { ColumnLabel, Label, Mask } from "./types";
+import { personName, shortDay } from "./format";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
 export const LABELS: { value: Label; name: string; tag: string; about: string }[] = [
@@ -72,7 +73,7 @@ export function tableLabelsDialog(wb: string, table: string, columns: string[], 
     label.value = cur?.label ?? "internal";
     const mask = el("select", { "aria-label": `Mask of ${column}`, disabled: !canEdit }, ...MASKS.map((m) => el("option", { value: m.value }, m.name.split(":")[0]))) as HTMLSelectElement;
     mask.value = cur?.mask ?? "null";
-    const who = cur ? `${cur.author.replace(/^user:/, "")} · ${new Date(cur.updated_at).toLocaleDateString()}` : "";
+    const who = cur ? `${personName(cur.author)} · ${shortDay(cur.updated_at)}` : "";
     return { column, cur, label, mask, tr: el("tr", {}, el("td", { class: "mono" }, column), el("td", {}, label), el("td", {}, mask), el("td", { class: "muted labels-who" }, who)) };
   });
   const error = el("div", { class: "dialog-error", role: "alert" });

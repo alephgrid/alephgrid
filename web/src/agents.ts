@@ -7,6 +7,7 @@
 import { appPath, withBase } from "./base";
 import { api, needsStepUp, type AgentLimits, type SpaceListing } from "./api";
 import type { AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label } from "./types";
+import { shortDay, shortStamp } from "./format";
 import { LABELS, labelChip, labelName } from "./labels";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -35,7 +36,7 @@ export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
 }
 
 function when(ms?: number | null): string {
-  return ms ? new Date(ms).toLocaleString() : "never";
+  return ms ? shortStamp(ms) : "never";
 }
 
 /** Bytes as people read them (1.5 MB). */
@@ -104,7 +105,7 @@ function setup(token: string): HTMLElement {
     return el("div", { class: "agent-setup-item" }, el("span", { class: "agent-setup-label" }, label), el("div", { class: "agent-setup-row" }, box, copy));
   };
   return el("div", { class: "token-secret agent-setup", role: "status" },
-    el("p", {}, el("strong", {}, "Copy the token now; it is not shown again. "), "Use it with any MCP client:"),
+    el("p", {}, el("strong", {}, "Copy the token now. It is not shown again. "), "Use it with any MCP client:"),
     copyable("Token", token),
     copyable("Streamable HTTP endpoint", http),
     copyable("Claude Code", claudeCode),
@@ -207,13 +208,14 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
     const label = (c: AgentConnection) => c.workbooks ? c.workbooks.map((id) => workbooks.find((w) => w.id === id)?.name ?? id).join(", ") : "every workbook";
     const usageCells = new Map<string, HTMLElement>();
     list.replaceChildren(...(all.length ? all.map((c) => el("div", { class: "member-row agent-row", role: "row" },
-      el("span", { role: "cell" }, el("strong", {}, c.name),
-        el("span", { class: "muted agent-scope" }, ` ${c.scopes.includes("propose") ? "reads and proposes changes to" : "reads"} ${label(c)}`),
-        el("span", { class: "muted agent-scope" }, c.on_behalf_of ? " · acts for its creator" : " · not tied to a person"),
-        el("span", { class: "agent-label" }, "columns up to ", labelChip(c.max_label)),
+      el("span", { role: "cell", class: "agent-main" }, el("strong", { class: "agent-name" }, c.name),
+        el("span", { class: "muted agent-scope" }, c.on_behalf_of ? "Acts for its creator" : "Not tied to a person",
+          ` · ${c.scopes.includes("propose") ? "reads and proposes changes to" : "reads"} ${label(c)}`),
+        el("span", { class: "agent-label" }, "Columns up to ", labelChip(c.max_label)),
         (() => { const cell = el("span", { class: "agent-usage-cell" }); usageCells.set(c.id, cell); return cell; })()),
-      el("span", { role: "cell", class: "muted" }, c.revoked_at ? "revoked" : c.suspended_reason ? `suspended (${c.suspended_reason.replace(/_/g, " ")})` : c.expires_at < Date.now() ? "expired" : `until ${new Date(c.expires_at).toLocaleDateString()}`),
-      el("span", { role: "cell", class: "muted" }, `last used ${when(c.last_used)}`),
+      el("span", { role: "cell", class: "muted agent-when" },
+        c.revoked_at ? "Access revoked" : c.suspended_reason ? `Suspended (${c.suspended_reason.replace(/_/g, " ")})` : c.expires_at < Date.now() ? "Expired" : `Valid until ${shortDay(c.expires_at)}`,
+        ` · last used ${when(c.last_used)}`),
       el("span", { role: "cell", class: "agent-actions" },
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
@@ -222,7 +224,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
           if (!(await confirmDialog(`Revoke “${c.name}”?`, "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
           await render();
         } }, "Revoke"))))
-      : [el("p", { class: "muted" }, "No agent connections yet.")]));
+      : [el("p", { class: "muted agents-empty" }, "No agent connections yet.", " Create one below; its token is shown once, with setup lines for Claude Code and other MCP clients.")]));
     // Today's reads against each live connection's budget.
     for (const c of all.filter((x) => !x.revoked_at)) {
       api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.replaceChildren(usageView(u))).catch(() => {});
@@ -249,8 +251,9 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
   const close = el("button", { class: "btn", type: "button" }, "Close");
   const dialog = el("div", { class: "dialog wide agents-dialog" },
     el("h2", {}, `Agent connections · ${space.name}`),
-    el("p", { class: "dialog-lede" }, "Let an AI agent (an MCP client such as Claude) read workbooks here: discover tables, run read-only queries and analyses, with every result pinned to a receipt. Connections cannot change anything themselves: an agent may propose a saved query, which is saved only when you approve it. Columns labelled above a connection's label reach it masked, and each connection has a daily read budget. What the agent reads goes to its model provider, under that provider's terms."),
-    fresh, list, el("h3", {}, "New connection"), form, error,
+    el("p", { class: "dialog-lede" }, "An agent, an MCP client such as Claude, reads the workbooks here and proposes changes. It never writes: each proposal waits in Review until a person signs it off. Columns labelled above a connection's label reach it masked, and each connection has a daily read budget. What the agent reads goes to its model provider, under that provider's terms."),
+    fresh, list,
+    el("section", { class: "agents-new", "aria-label": "New connection" }, el("h3", {}, "New connection"), form, error),
     el("div", { class: "dialog-actions" }, headless, close));
   const modal = openModal(dialog, () => modal.close());
   close.addEventListener("click", () => modal.close());

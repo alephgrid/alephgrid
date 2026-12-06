@@ -7,6 +7,8 @@
 import { withStepUp } from "./agents";
 import { checksApi, locksApi } from "./changesets";
 import type { Check, CheckResult, PeriodLock } from "./protocol";
+import { personName, shortDay } from "./format";
+import { icon } from "./icons";
 import { confirmDialog, el, formDialog, panelDialog, refusal, toast, toastError } from "./ui";
 
 /** A pass or fail mark with its words (shape and text, not color alone). */
@@ -51,12 +53,12 @@ function lockRow(workbook: string, l: PeriodLock, decider: boolean, redraw: () =
   const verdict = el("span", { class: "check-mark" }, "");
   return el("li", { class: "control-row" },
     el("div", { class: "control-main" },
-      el("span", { class: "lock-glyph", "aria-hidden": "true" }, "▣"),
+      el("span", { class: "lock-glyph", "aria-hidden": "true" }, icon("lock", 14)),
       el("strong", { class: "mono" }, l.table),
       el("span", {}, `rows with ${l.date_column} on or before ${l.through}`),
-      l.note ? el("span", { class: "muted" }, ` · ${l.note}`) : null,
       verdict,
-      el("p", { class: "muted check-detail mono", title: l.digest }, `${l.rows.toLocaleString()} rows locked ${new Date(l.created_at).toLocaleDateString()} by ${l.author.replace(/^user:/, "")} · proof ${l.digest.slice(0, 12)}…`)),
+      l.note ? el("p", { class: "muted check-detail" }, l.note) : null,
+      el("p", { class: "muted check-detail mono", title: l.digest }, `${l.rows.toLocaleString()} rows · locked ${shortDay(l.created_at)} by ${personName(l.author)} · proof ${l.digest.slice(0, 12)}…`)),
     el("div", { class: "control-actions" },
       el("button", { class: "btn btn-small", type: "button", onclick: async () => {
         try {
@@ -84,8 +86,8 @@ export function controlsDialog(workbook: string, editor: boolean, tables: () => 
           el("div", { class: "control-main" },
             r ? checkMark(r) : el("span", { class: "check-mark" }, "not run"),
             el("strong", {}, c.name),
-            c.description ? el("span", { class: "muted" }, ` · ${c.description}`) : null,
-            r && (r.message || r.error) ? el("p", { class: "muted check-detail" }, r.error ?? r.message ?? "") : null,
+            c.description ? el("p", { class: "muted check-detail" }, c.description) : null,
+            r && (r.message || r.error) ? el("p", { class: "muted check-detail mono" }, r.error ?? r.message ?? "") : null,
             el("details", { class: "rv-sql" }, el("summary", {}, "Query"), el("pre", { class: "mono" }, c.sql))),
           editor ? el("div", { class: "control-actions" },
             el("button", { class: "btn btn-small", type: "button", onclick: async () => { if (await editCheck(workbook, c)) await draw(); } }, "Change…"),
@@ -95,15 +97,15 @@ export function controlsDialog(workbook: string, editor: boolean, tables: () => 
       });
       body.replaceChildren(
         el("section", { class: "settings-section", "aria-label": "Tie-out checks" },
-          el("p", { class: "eyebrow" }, `Tie-out checks · ${checks.length}`),
+          el("h3", { class: "controls-section-title" }, "Tie-out checks ", el("span", { class: "muted" }, String(checks.length))),
           el("p", { class: "dialog-lede" }, "Queries that must hold after every change an agent proposes. A changeset runs them after its change, before anything is written: the reviewer sees the results, and it cannot be approved while one fails."),
-          rows.length ? el("ul", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, "No checks yet."),
+          rows.length ? el("ul", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, editor ? "No checks yet. Add one for a total that must tie, such as a ledger that balances." : "No checks yet."),
           editor ? el("div", { class: "dialog-actions share-actions" },
             el("button", { class: "btn", type: "button", onclick: async () => { if (await editCheck(workbook, null)) await draw(); } }, "Add a check…")) : null),
         el("section", { class: "settings-section", "aria-label": "Period locks" },
-          el("p", { class: "eyebrow" }, `Period locks · ${locks.length}`),
+          el("h3", { class: "controls-section-title" }, "Period locks ", el("span", { class: "muted" }, String(locks.length))),
           el("p", { class: "dialog-lede" }, "Rows dated on or before a day that no change may touch: not agents' changesets, not people's edits or SQL changes, not undo. Locking records a proof of the locked rows in a receipt; Verify recomputes it."),
-          locks.length ? el("ul", { class: "control-list" }, ...locks.map((l) => lockRow(workbook, l, editor, draw))) : el("p", { class: "muted" }, "No locked periods."),
+          locks.length ? el("ul", { class: "control-list" }, ...locks.map((l) => lockRow(workbook, l, editor, draw))) : el("p", { class: "muted" }, editor ? "No locked periods. Lock one when a month or quarter closes." : "No locked periods."),
           editor ? el("div", { class: "dialog-actions share-actions" },
             el("button", { class: "btn", type: "button", onclick: async () => { if (await addLock(workbook, await tables().catch(() => []))) await draw(); } }, "Lock a period…")) : null));
     };
