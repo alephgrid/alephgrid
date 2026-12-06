@@ -24,7 +24,7 @@
 //!   [`Workbook::apply_changeset_writeback`]).
 
 use anyhow::{anyhow, bail, Context, Result};
-use duckdb::{params, Connection};
+use duckdb::{params, Connection, OptionalExt};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -229,6 +229,56 @@ impl WritebackRows {
         let n = |k: RowKind| self.rows.iter().filter(|r| r.kind == k).count() as u64;
         (n(RowKind::Insert), n(RowKind::Update), n(RowKind::Delete))
     }
+
+    /// As stored (`_rf_writebacks.rows`): table, columns, key and every row's kind and images.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "table": self.table, "columns": self.columns, "key": self.key,
+            "rows": self.rows.iter().map(|r| serde_json::json!({ "kind": r.kind, "before": r.before, "after": r.after })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The rows [`Self::to_json`] stored, or `None` when `v` is not such a document.
+    pub fn from_json(v: &serde_json::Value) -> Option<WritebackRows> {
+        let image = |x: &serde_json::Value| -> Vec<Option<String>> { x.as_array().map(|a| a.iter().map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+        let rows = v["rows"]
+            .as_array()?
+            .iter()
+            .map(|r| {
+                let kind: RowKind = serde_json::from_value(r["kind"].clone()).ok()?;
+                Some(RowChange { kind, before: image(&r["before"]), after: image(&r["after"]) })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(WritebackRows {
+            table: v["table"].as_str().unwrap_or("").to_string(),
+            columns: v["columns"].as_array()?.iter().filter_map(|c| c.as_str().map(str::to_string)).collect(),
+            key: v["key"].as_array()?.iter().filter_map(|k| k.as_u64().map(|k| k as usize)).collect(),
+            rows,
+        })
+    }
+}
+
+/// What a commit at the source hands back to the workbook's transaction: the record that
+/// receipts and the review page show (the source's transaction id, counts, evidence), and the
+/// rows as the source holds them after the change. Both are kept in the workbook
+/// (`_rf_writebacks`) in the same transaction as the change, so they go wherever the workbook
+/// goes (backups, a move to another realm) and a revert can find them.
+#[derive(Debug, Clone, Default)]
+pub struct SourceWrite {
+    pub record: serde_json::Value,
+    pub images: Option<WritebackRows>,
+}
+
+/// Made by the first write-back, like `_rf_sources` (no storage format change).
+const WRITEBACKS_DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_writebacks (
+    changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL, at BIGINT NOT NULL, record VARCHAR NOT NULL, rows VARCHAR)";
+
+fn writebacks_exist(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_rf_writebacks'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0)
 }
 
 /// While a capture runs for a write-back: what to collect, and what was collected.
@@ -627,6 +677,54 @@ impl Workbook {
             h.rows = Some(out);
         }
         Ok(())
+    }
+
+    /// Every row of a linked table, each of the link's columns as text (`CAST … AS VARCHAR`,
+    /// the form write-back before-images take), in the link's column order and key order.
+    /// `None` when the table has more than `max` rows.
+    pub fn source_rows_text(&self, link: &SourceLink, max: u64) -> Result<Option<Vec<Vec<Option<String>>>>> {
+        let t = format!("main.{}", ident(&link.table));
+        let n: u64 = self.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))? as u64;
+        if n > max {
+            return Ok(None);
+        }
+        let names: Vec<String> = link.columns.iter().map(|c| c.name.clone()).collect();
+        let order: Vec<String> = link.columns.iter().filter(|c| c.key).map(|c| ident(&c.name)).collect();
+        let order = if order.is_empty() { ID.to_string() } else { order.join(", ") };
+        let width = names.len();
+        let mut s = self.conn.prepare(&format!("SELECT {} FROM {t} x ORDER BY {order}", as_text("x", &names).join(", ")))?;
+        let r = s.query_map([], |r| (0..width).map(|i| r.get::<_, Option<String>>(i)).collect::<duckdb::Result<Vec<_>>>())?;
+        Ok(Some(r.collect::<duckdb::Result<Vec<_>>>()?))
+    }
+
+    /// Keep what a source commit returned (inside the transaction of the change it belongs to):
+    /// `kind` `apply` or `revert`.
+    pub(crate) fn keep_writeback(&self, changeset: &str, kind: &str, write: &SourceWrite) -> Result<()> {
+        self.conn.execute_batch(WRITEBACKS_DDL)?;
+        self.conn.execute("DELETE FROM _rf_writebacks WHERE changeset = ? AND kind = ?", params![changeset, kind])?;
+        let rows = write.images.as_ref().map(|r| r.to_json().to_string());
+        self.conn.execute(
+            "INSERT INTO _rf_writebacks (changeset, kind, at, record, rows) VALUES (?, ?, ?, ?, ?)",
+            params![changeset, kind, storage::now_ms() as i64, write.record.to_string(), rows],
+        )?;
+        Ok(())
+    }
+
+    /// What the source returned for a changeset's write (`kind` `apply` or `revert`): the
+    /// record and the rows as the source held them after it, if they were kept.
+    pub fn writeback_kept(&self, changeset: &str, kind: &str) -> Result<Option<(serde_json::Value, Option<WritebackRows>)>> {
+        if !writebacks_exist(&self.conn)? {
+            return Ok(None);
+        }
+        let found: Option<(String, Option<String>)> = self
+            .conn
+            .query_row("SELECT record, rows FROM _rf_writebacks WHERE changeset = ? AND kind = ? ORDER BY at DESC LIMIT 1", params![changeset, kind], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(found.map(|(record, rows)| {
+            let record = serde_json::from_str(&record).unwrap_or(serde_json::Value::Null);
+            let rows = rows.and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok()).and_then(|v| WritebackRows::from_json(&v));
+            (record, rows)
+        }))
     }
 
     /// Collect write-back rows during the next captures (a proposal's preview); `None` stops.

@@ -767,14 +767,16 @@ impl Workbook {
     ///   [`crate::sources::SourceCommitted`], so the server can record it loudly. The next
     ///   refresh brings the source's rows in.
     ///
-    /// On success, the value `commit` returned comes back with the changeset.
+    /// On success, the record `commit` returned comes back with the changeset; it and the rows
+    /// the source returned are kept in the workbook, in the same transaction
+    /// ([`Self::writeback_kept`]).
     #[allow(clippy::type_complexity)]
     pub fn apply_changeset_writeback(
         &mut self,
         id: &str,
         approver: &str,
         spec: crate::sources::WritebackSpec,
-        commit: Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<Value> + '_>,
+        commit: Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<crate::sources::SourceWrite> + '_>,
     ) -> Result<std::result::Result<(Changeset, Committed, Value), String>> {
         self.apply_inner(id, approver, Some((spec, commit)))
     }
@@ -784,7 +786,7 @@ impl Workbook {
         &mut self,
         id: &str,
         approver: &str,
-        writeback: Option<(crate::sources::WritebackSpec, Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<Value> + '_>)>,
+        writeback: Option<(crate::sources::WritebackSpec, Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<crate::sources::SourceWrite> + '_>)>,
     ) -> Result<std::result::Result<(Changeset, Committed, Value), String>> {
         let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
         if cs.state != "pending" {
@@ -814,10 +816,12 @@ impl Workbook {
                 bail!("someone else decided this changeset");
             }
             if let Some(commit) = commit {
-                // Last, so all that is left to fail once the source commits is the workbook's
-                // own commit.
+                // Last, so all that is left to fail once the source commits is keeping its
+                // record here and the workbook's own commit.
                 let rows = wb.take_writeback_rows().ok_or_else(|| anyhow!("internal: the rows this change writes to its source were not collected"))?;
-                *slot = Some(commit(&rows)?);
+                let written = commit(&rows)?;
+                *slot = Some(written.record.clone());
+                wb.keep_writeback(&cid, "apply", &written)?;
             }
             Ok(())
         });
@@ -861,7 +865,7 @@ impl Workbook {
     /// commits there, then the workbook commits. An error from `commit` takes everything back
     /// (the changeset stays applied); a workbook commit that fails after the source committed
     /// is [`crate::sources::SourceCommitted`].
-    pub fn revert_changeset_writeback(&mut self, id: &str, by: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<(Changeset, Value)> {
+    pub fn revert_changeset_writeback(&mut self, id: &str, by: &str, commit: Box<dyn FnOnce() -> Result<crate::sources::SourceWrite> + '_>) -> Result<(Changeset, Value)> {
         let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
         let rev = match (cs.state.as_str(), cs.applied_revision) {
             ("applied", Some(r)) => r,
@@ -880,8 +884,11 @@ impl Workbook {
             if n == 0 {
                 bail!("someone else changed this changeset");
             }
-            // Last: once the source commits, all that is left is the workbook's own commit.
-            *slot = Some(commit()?);
+            // Last: once the source commits, all that is left is keeping its record here and
+            // the workbook's own commit.
+            let written = commit()?;
+            *slot = Some(written.record.clone());
+            wb.keep_writeback(&cid, "revert", &written)?;
             Ok(Value::Null)
         });
         match ran {

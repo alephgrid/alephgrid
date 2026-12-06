@@ -1465,7 +1465,13 @@ last_error?: string,
 /**
  * The source took a change the workbook could not record: the next refresh catches up.
  */
-reconcile: boolean, };
+reconcile: boolean, 
+/**
+ * How write-backs to this table guard the rows a change only read: `read_committed`
+ * (the default: locked `FOR SHARE` and compared with the copy) or `serializable` (the
+ * source's serializable isolation, which also catches rows that appeared).
+ */
+isolation?: string, };
 
 export type LinkedTable = { link: SourceLink, control: LinkControl, 
 /**

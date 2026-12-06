@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS source_links(
     writeback BOOLEAN NOT NULL DEFAULT false, writeback_by VARCHAR, writeback_at BIGINT,
     refresh_minutes BIGINT, next_refresh_at BIGINT, last_refresh_at BIGINT, last_full_at BIGINT, last_error VARCHAR,
     reconcile BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (workbook, link_id));
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS isolation VARCHAR;
 CREATE TABLE IF NOT EXISTS source_writebacks(
     attempt VARCHAR PRIMARY KEY, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL,
     link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, source_table VARCHAR NOT NULL, actor VARCHAR NOT NULL,

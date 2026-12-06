@@ -137,9 +137,17 @@ feature included.
 - **Write-back.** With write-back on for a linked table, an approved change is written to
   Postgres first, in one transaction, each row locked and written only if it still holds the
   reviewed before-image; then the workbook commits. An intent is recorded before Postgres is
-  touched, an optional marker table makes it apply at most once, a reconciler settles writes a
-  crash interrupted, and the receipt names the source transaction and WAL position. Revert
-  takes the change back at the source first. A separate write credential is used only for this.
+  touched, the marker table `alephgrid.applied` (required before write-back can be turned on)
+  makes it apply at most once, a reconciler settles writes a crash interrupted, and the receipt
+  names the source transaction and WAL position. Transaction ids use `pg_current_xact_id()` and
+  `pg_xact_status()` on Postgres 13 and later, and write transactions set
+  `transaction_timeout` on Postgres 17 and later. Revert takes the change back at the source
+  first, from the rows Postgres returned, which are kept inside the workbook so backups and
+  realm moves carry them. A separate write credential is used only for this.
+- **Write-back checks what a change read.** The rows a change was computed from (its evidence
+  and the tables its SQL names, on the same Postgres connection) are checked again inside the
+  write transaction, locked `FOR SHARE` or, if the owner chooses, at `SERIALIZABLE`; a source
+  that moved since the last refresh refuses the write. The receipt says which guards ran.
 - **Lake and warehouse reads** (experimental): Iceberg catalogs, S3 Parquet and Lance through a
   sandboxed reader process with every read pinned to a snapshot, Athena and Databricks SQL, and
   reads on behalf of a person through this server's workload identity. Lake endpoints on

@@ -700,6 +700,26 @@ impl ChangeTarget for AnyTarget {
     }
 }
 
+impl AnyTarget {
+    /// Rows the change only read, checked again inside the write transaction (locked
+    /// `FOR SHARE`, or at SERIALIZABLE): Postgres only; the other targets leave them to the
+    /// premise pins on the workbook's copy, and the receipt's guards say so.
+    pub fn with_reads(self, reads: Vec<super::postgres::ReadRequest>, serializable: bool) -> AnyTarget {
+        match self {
+            AnyTarget::Postgres(t) => AnyTarget::Postgres(t.with_reads(reads, serializable)),
+            other => other,
+        }
+    }
+
+    /// What the last apply checked of the rows the change read (Postgres; empty otherwise).
+    pub fn checked_reads(&self) -> &[serde_json::Value] {
+        match self {
+            AnyTarget::Postgres(t) => t.checked_reads(),
+            _ => &[],
+        }
+    }
+}
+
 /// The workbook's column types, in the link's order (how values are compared at the target).
 pub fn local_types(wb: &Workbook, link: &SourceLink) -> Result<Vec<String>> {
     let cols = wb.columns(&link.table)?;

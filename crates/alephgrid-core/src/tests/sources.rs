@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::changeset::{ChangeOp, NewChangeset};
-use crate::sources::{NeedsFullRefresh, NewLink, RefreshFacts, RowKind, SourceCommitted, SourceMoved, SourceUnavailable, WritebackRefused, WritebackRows};
+use crate::sources::{NeedsFullRefresh, NewLink, RefreshFacts, RowKind, SourceCommitted, SourceMoved, SourceUnavailable, SourceWrite, WritebackRefused, WritebackRows};
 use serde_json::json;
 
 /// A Parquet file of `select` (columns `id`, `status`, `amount` as the server writes them).
@@ -142,13 +142,34 @@ fn a_written_back_change_commits_the_source_first_and_reports_what_it_returned()
         .wb
         .apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|rows| {
             *seen.borrow_mut() = Some(rows.clone());
-            Ok(json!({ "transaction": "4711", "updated": 1 }))
+            Ok(SourceWrite { record: json!({ "transaction": "4711", "updated": 1 }), images: Some(rows.clone()) })
         }))
         .unwrap();
     let (applied, _, source) = out.expect("applied");
     assert_eq!((applied.state.as_str(), source["transaction"].as_str()), ("applied", Some("4711")));
     assert_eq!(seen.borrow().as_ref().map(|r| r.counts()), Some((0, 1, 0)));
     assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("held"));
+    // The record and the rows the source returned are kept in the workbook itself, so they go
+    // with its backups.
+    let (record, rows) = t.wb.writeback_kept(&cs.id, "apply").unwrap().expect("kept");
+    assert_eq!(record["transaction"], json!("4711"));
+    assert_eq!(rows.as_ref(), seen.borrow().as_ref());
+    assert!(t.wb.writeback_kept(&cs.id, "revert").unwrap().is_none());
+}
+
+#[test]
+fn kept_rows_read_back_as_written() {
+    let rows = WritebackRows {
+        table: "orders".into(),
+        columns: vec!["id".into(), "note".into()],
+        key: vec![0],
+        rows: vec![
+            crate::sources::RowChange { kind: RowKind::Update, before: vec![Some("1".into()), None], after: vec![Some("1".into()), Some("tab\there".into())] },
+            crate::sources::RowChange { kind: RowKind::Delete, before: vec![Some("2".into()), Some("x".into())], after: vec![] },
+        ],
+    };
+    assert_eq!(WritebackRows::from_json(&rows.to_json()), Some(rows));
+    assert_eq!(WritebackRows::from_json(&json!({ "rows": 3 })), None);
 }
 
 #[test]
@@ -174,15 +195,16 @@ fn an_unreachable_source_leaves_the_change_pending() {
 fn a_written_back_change_is_reverted_at_the_source_first_or_not_at_all() {
     let (mut t, id) = linked();
     let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
-    t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| Ok(json!({ "transaction": "10" })))).unwrap().expect("applied");
+    t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| Ok(SourceWrite { record: json!({ "transaction": "10" }), images: None }))).unwrap().expect("applied");
     // The source moved since: nothing is taken back, here or there.
     let err = t.wb.revert_changeset_writeback(&cs.id, "user:approver", Box::new(|| Err(anyhow::Error::new(SourceMoved("row id=2 changed at the source".into()))))).unwrap_err();
     assert!(err.downcast_ref::<SourceMoved>().is_some());
     assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "applied");
     assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("held"));
     // The compensating change commits at the source, then the workbook takes it back too.
-    let (reverted, source) = t.wb.revert_changeset_writeback(&cs.id, "user:approver", Box::new(|| Ok(json!({ "transaction": "11" })))).unwrap();
+    let (reverted, source) = t.wb.revert_changeset_writeback(&cs.id, "user:approver", Box::new(|| Ok(SourceWrite { record: json!({ "transaction": "11" }), images: None }))).unwrap();
     assert_eq!((reverted.state.as_str(), source["transaction"].as_str()), ("reverted", Some("11")));
+    assert_eq!(t.wb.writeback_kept(&cs.id, "revert").unwrap().map(|k| k.0["transaction"].clone()), Some(json!("11")));
     assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("open"));
 }
 
@@ -194,7 +216,7 @@ fn a_workbook_commit_that_fails_after_the_source_committed_is_reported_loudly() 
         .wb
         .apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| {
             crate::faults::fail_next("commit");
-            Ok(json!({ "transaction": "99" }))
+            Ok(SourceWrite { record: json!({ "transaction": "99" }), images: None })
         }))
         .unwrap_err();
     crate::faults::reset();

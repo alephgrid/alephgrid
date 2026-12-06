@@ -627,10 +627,13 @@ keeps it fresh, and can write approved changes back
    Write-back needs a primary key on the table. Large changes use a temporary table, so the
    write role needs `TEMPORARY` on the database (granted to `PUBLIC` by default).
 
-   Recommended: a marker table. Each write-back adds one row to it in the same transaction as
-   the change, so a second attempt for the same change is refused (applied at most once), and
-   after a crash the server can always tell whether a write committed. Without it the server
-   asks Postgres for the transaction's status, which Postgres forgets after a while.
+   Required for write-back: a marker table. Each write-back adds one row to it in the same
+   transaction as the change, so a second attempt for the same change is refused (applied at
+   most once, new rows without a natural key included), and after a crash the server can always
+   tell whether a write committed, even after Postgres has forgotten the transaction's status.
+   Write-back cannot be turned on until the table exists and both roles have the rights below;
+   if it goes missing later, approvals of written-back changes are refused and the changes stay
+   pending.
 
    ```sql
    CREATE SCHEMA alephgrid;
@@ -654,7 +657,19 @@ keeps it fresh, and can write approved changes back
 4. **Keep it fresh**: *Linked tables…* → *Schedule…* (every 5 minutes to every 7 days), or
    *Refresh* by hand. Failures show in the dialog and in the footer badge.
 5. **Write-back** (space owners): *Linked tables…* → *Turn on write-back…*. From then on an
-   approved change to the table is written to Postgres first.
+   approved change to the table is written to Postgres first. The dialog asks how the rows a
+   change only read are guarded: by default they are locked `FOR SHARE` in the write
+   transaction and compared with the workbook's copy; *Serializable* runs the write at
+   `SERIALIZABLE` instead, which also catches rows that appeared (and may retry on
+   serialization failures). The rows read are those of linked tables of the same connection
+   that the agent's evidence read or the change's SQL names, up to 100,000 rows per table;
+   larger tables, and tables of other connections, are checked only in the copy, and the
+   receipt says which.
+
+   The write session sets `lock_timeout` 10 s and `statement_timeout` 300 s, and on Postgres 17
+   and later `transaction_timeout` 540 s, shorter than the ten minutes the reconciler waits.
+   Transaction ids come from `pg_current_xact_id()` (Postgres 13 and later; `txid_current()`
+   before), and the reconciler asks `pg_xact_status()` (`txid_status()` before).
 
 Network: private, loopback and link-local addresses are refused unless the server runs with
 `--allow-private-lake-endpoints` (needed for a database on the same host or a private
@@ -665,6 +680,13 @@ When something goes wrong:
 
 - **"The source moved since this change was reviewed"**: rows changed in Postgres after the
   last refresh. Nothing was written. Refresh the table; the agent proposes again.
+- **"The data this change relied on moved at the source"**: rows the change was computed from
+  (not the ones it writes) differ between Postgres and the workbook's copy. Nothing was
+  written. Refresh the named table; the agent proposes again. Rows a source trigger or default
+  changed during an earlier write-back differ in the copy until the next refresh.
+- **"The source's marker table alephgrid.applied is gone"**: someone dropped the marker table
+  or revoked the write role's rights. Nothing was written; create it again (above) and approve
+  again.
 - **A refresh fails with "the columns … changed"**: the table's shape changed in Postgres. Link
   it again (as a new table), then drop the old one.
 - **"written to the source … but the workbook could not record it"**: Postgres has the change,
@@ -680,13 +702,17 @@ When something goes wrong:
   Postgres transaction id recorded before `COMMIT`. Within about ten minutes of a start, the
   reconciler settles open intents: if the marker row or the transaction status says it
   committed, the change is recorded in the workbook (once); if not, the intent is closed and the
-  change stays pending. Each settlement is a receipt from `reconciler`. If Postgres no longer
-  knows the status and there is no marker table, the table is read whole from Postgres and the
-  server logs an error naming the transaction; check it in Postgres by hand.
+  change stays pending. Each settlement is a receipt from `reconciler`. The marker row answers
+  for as long as it is kept; if someone deleted it and Postgres no longer knows the status, the
+  table is read whole from Postgres and the server logs an error naming the transaction; check
+  it in Postgres by hand.
 - **Revert of a written-back change** takes it back in Postgres first, only where each row still
   holds what the change wrote; if any row changed since, nothing is reverted and the reason says
-  which. The rows a write-back left are kept in the workbook's directory
-  (`writebacks/<changeset>.json`); without that file a revert is refused.
+  which. The rows a write-back left at the source, and its record (transaction id, evidence),
+  are kept inside the workbook (`_rf_writebacks`), written in the same transaction as the
+  change, so backups and moves to another realm carry them. Changes applied by an earlier
+  version kept them in the workbook's directory (`writebacks/<changeset>.json`), which is still
+  read.
 
 To try it locally:
 

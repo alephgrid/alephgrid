@@ -9,7 +9,7 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
@@ -137,6 +137,7 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`),
       cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `${cs.writeback.kind && cs.writeback.kind !== "postgres" ? "commit" : "transaction"} ${cs.writeback.written.transaction ?? "?"}`) : null),
     cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${(cs.writeback.written.method ?? "").replace("_", " ")}): +${cs.writeback.written.inserted ?? 0} ~${cs.writeback.written.updated ?? 0} −${cs.writeback.written.deleted ?? 0}${cs.writeback.written.evidence ? `; evidence: ${cs.writeback.written.evidence}` : ""}.`) : null,
+    guardsNote(cs.writeback?.written?.guards),
     cs.writeback?.reverted ? el("p", { class: "receipt-note" }, `Taken back at the source in transaction ${cs.writeback.reverted.transaction ?? "?"}.`) : null,
     cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."),
     cs.receipt ? proofActions(cs) : null);
@@ -166,6 +167,17 @@ function proofActions(cs: ChangesetView): HTMLElement {
       cs.receipt ? download("change", cs.receipt.seq) : null,
       cs.revert_receipt ? download("revert", cs.revert_receipt.seq) : null),
     status);
+}
+
+/** What a write-back checked of the rows the change only read, in a sentence. */
+function guardsNote(g: SourceWrite["guards"]): HTMLElement | null {
+  if (!g) return null;
+  const held = (g.reads_at_source ?? []).map((r) => `${r.rows.toLocaleString()} row${r.rows === 1 ? "" : "s"} of ${r.table}`);
+  const copyOnly = (g.reads_in_copy_only ?? []).map((r) => `${r.table} (${r.why})`);
+  const how = g.isolation === "serializable" ? "under serializable isolation" : "locked FOR SHARE";
+  const parts = [held.length ? `The rows it was computed from were checked at the source, ${how}: ${held.join(", ")}.` : "It read no other rows of this source."];
+  if (copyOnly.length) parts.push(`Checked only in this workbook's copy: ${copyOnly.join("; ")}.`);
+  return el("p", { class: "receipt-note" }, parts.join(" "));
 }
 
 /** The change in short, under the redline: rows, the columns it sets, the checks and how it is

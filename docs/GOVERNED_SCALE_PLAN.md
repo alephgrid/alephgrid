@@ -583,9 +583,11 @@ E2, governed write-back:
      touched.
   2. **Workbook transaction.** The change runs again; its effect must equal the reviewed one,
      every check must pass, and the changeset is marked applied. Nothing is committed yet.
-  3. **Source transaction** (READ COMMITTED; `lock_timeout` 10 s, `statement_timeout` 300 s):
-     the idempotency marker first, when the owner made `alephgrid.applied` (a second attempt
-     for the same changeset fails on its key: exactly once); then the rows that change are
+  3. **Source transaction** (READ COMMITTED, or SERIALIZABLE when the owner chose it for the
+     table; `lock_timeout` 10 s, `statement_timeout` 300 s, and `transaction_timeout` 540 s on
+     Postgres 17 and later): the idempotency marker first, in `alephgrid.applied` (a second
+     attempt for the same changeset fails on its key: exactly once; the table is required, see
+     below); then the rows the change only read (below); then the rows that change are
      locked in primary-key order (`FOR NO KEY UPDATE` for updates, which does not block
      foreign-key checks, `FOR UPDATE` for deletes), so two writers never wait on each other in a
      circle; then the conditional writes, each with its whole before-image
@@ -597,18 +599,40 @@ E2, governed write-back:
      `RETURNING`, so the receipt and a later revert have the rows exactly as the source holds
      them (defaults and triggers included). At READ COMMITTED a conditional write re-checks its
      WHERE against the newest committed row after waiting for a concurrent writer, so the rows
-     it writes are sound; rows the change only read are guarded by premise pins (F1), so the
-     apply does not run at SERIALIZABLE. A serialization failure or deadlock runs the whole
+     it writes are sound. **Rows the change only read** are checked in the same transaction:
+     premise pins (F1) re-run reads against the workbook's copy, which can lag the source by a
+     refresh interval, so the source transaction also re-reads, by key, every row of the linked
+     tables of the same connection that the change's premises read or its SQL names (the
+     written table included, its written rows left out), up to 100,000 rows per table, loaded
+     with `COPY` into a temporary table, locked `FOR SHARE` in key order and compared with the
+     copy column by column; a table read whole must also have as many rows. At SERIALIZABLE the
+     locks are left out and the source's serializable snapshot isolation tracks the reads (and
+     catches rows that appeared); a serialization failure runs the transaction again. A row
+     that differs makes the changeset stale ("the data this change relied on moved at the
+     source"). Tables of other connections, views and larger tables are checked only in the
+     copy. A serialization failure or deadlock runs the whole
      transaction again, at most three times. Any row that moved (a count that differs from the
      review, a key already taken, a unique violation) rolls the source back; the changeset goes
      stale with the keys that moved, and nothing is written there or here. The rows must also
-     have the reviewed digest. Before `COMMIT`, the source transaction id (`txid_current()`) is
-     recorded on the intent; if that fails, the source rolls back. Then `COMMIT`.
+     have the reviewed digest. Before `COMMIT`, the source transaction id is recorded on the
+     intent (`pg_current_xact_id()`, a 64-bit `xid8`, from Postgres 13; `txid_current()`
+     before); if that fails, the source rolls back. Then `COMMIT`.
   4. **Workbook commit, then settle.** The workbook commits and the intent is settled
      `applied`. The `change` receipt carries `source`: the transaction id, its commit time, the
      rows written, the method, the reviewed rows' digest, the digest of the rows the source
-     returned, whether a marker was written, the WAL position right after the commit, and which
-     evidence the ledger holds (`marker row and transaction id`, or `transaction id`).
+     returned, whether a marker was written, the WAL position right after the commit, which
+     evidence the ledger holds (`marker row and transaction id`), and which guards ran
+     (`guards`: the effect digest, the whole-row compare-and-set, the isolation, the rows read
+     checked at the source and those checked only in the copy, the marker). The record and the
+     rows the source returned are kept in the workbook (`_rf_writebacks`, made by the first
+     write-back, no storage format change) in the same transaction as the change.
+  - **The marker is required.** Turning write-back on checks that `alephgrid.applied` exists
+    with its columns and a unique key on (workbook, changeset), that the write user may insert
+    into and read it and that the read user may read it (the reconciler asks with the read
+    credential); otherwise write-back stays off and the refusal gives the DDL. An apply that
+    finds it gone writes nothing and leaves the changeset pending. With the marker the
+    reconciler's answer never expires, and a new row without a natural key is applied at most
+    once.
 - If the source commits and the workbook's commit then fails, the changeset is marked `failed`
   with a reason that says the source has the change, the intent is settled `unreconciled`, the
   server logs it at error level, writes an audit event (`writeback_unreconciled`) and a `change`
@@ -618,18 +642,20 @@ E2, governed write-back:
   again. A connection lost while `COMMIT` was in flight leaves the intent open (in doubt).
 - The reconciler (`writeback.rs` `settle`, run with the refresh schedule every 30 seconds, so
   also right after a start) settles every intent open for more than ten minutes, asking the
-  source with the read credential: the marker is there, or `txid_status` says the transaction
-  committed → the change is recorded in the workbook now, exactly once (the apply finds the
+  source with the read credential: the marker is there, or `pg_xact_status` (`txid_status`
+  before Postgres 13) says the transaction committed → the change is recorded in the workbook
+  now, exactly once (the apply finds the
   committed attempt and does not write the source again; if the workbook's copy moved
   meanwhile, the table is read whole from the source instead); it aborted, or no transaction id
   was ever recorded (it is recorded before `COMMIT`) → the intent is closed and the changeset
   stays pending; still in progress → wait; the source no longer knows (its status was
   discarded) → the table is read whole and the case is logged as an error. Every settlement is
-  a `decision` receipt from `reconciler`. With the marker table the answer never expires; with
-  the transaction id alone, reconcile within the source's status horizon (minutes to days).
+  a `decision` receipt from `reconciler`. The marker table is required, so the answer does not
+  expire with the source's transaction status.
 - Revert of a written-back change is a compensating change through the same pipeline: an intent
   (kind `revert`, its own marker key `<changeset>:revert`), the inverse rows built from what the
-  source returned at apply (kept in the workbook's directory, `writebacks/<changeset>.json`),
+  source returned at apply (kept in the workbook, `_rf_writebacks`; an earlier version kept them
+  in `writebacks/<changeset>.json` in the workbook's directory, still read),
   each row taken back only where every cell still holds what the change left, at the source
   first, then the workbook's own undo in the same workbook transaction
   (`Workbook::revert_changeset_writeback`). If a row moved at the source, nothing is reverted,
@@ -653,7 +679,8 @@ E2, governed write-back:
   resolution beyond "stale, propose again", sheets reading linked tables live, Postgres
   connections on behalf of a person, `RETURNING old.*` on Postgres 18 (the conditional WHERE
   already proves the before-image), and moving `source_links` and `source_writebacks` with a
-  space to another realm (write-back is then off and the schedule gone until set again).
+  space to another realm (write-back is then off and the schedule gone until set again; the
+  rows needed to revert travel inside the workbook).
 
 ### Change targets
 

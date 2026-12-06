@@ -354,6 +354,69 @@ fn pg_error(e: tokio_postgres::Error, doing: &str) -> anyhow::Error {
     anyhow::Error::new(SourceUnavailable(format!("{doing}: {e}")))
 }
 
+/// The server's version number (`server_version_num`: 160004 is 16.4).
+pub async fn server_version(client: &Client) -> Result<i32> {
+    let v: String = client.query_one("SELECT current_setting('server_version_num')", &[]).await.map_err(|e| pg_error(e, "reading the server version"))?.get(0);
+    Ok(v.trim().parse().unwrap_or(0))
+}
+
+/// The current transaction's id as text: `pg_current_xact_id()` (a 64-bit `xid8` that does
+/// not wrap) from Postgres 13, `txid_current()` (the same number) before. Function names are
+/// resolved when a statement is parsed, so the choice is made here, not in SQL.
+pub fn xact_id_sql(version: i32) -> &'static str {
+    if version >= 130_000 { "pg_current_xact_id()::text" } else { "txid_current()::text" }
+}
+
+/// Whether a transaction id committed: `pg_xact_status` from Postgres 13, `txid_status` before.
+pub fn xact_status_sql(version: i32) -> &'static str {
+    if version >= 130_000 { "SELECT pg_xact_status($1::text::xid8)" } else { "SELECT txid_status($1::text::int8)" }
+}
+
+/// How long one write transaction may last in all (Postgres 17 and later): shorter than the
+/// reconciler waits before it settles an open intent ([`super::writeback::SETTLE_AFTER_MS`]).
+pub const TRANSACTION_TIMEOUT: &str = "540s";
+
+/// The idempotency marker table a write-back needs (docs/OPERATIONS.md, "Write-back").
+pub const MARKER_DDL: &str = "CREATE SCHEMA IF NOT EXISTS alephgrid; CREATE TABLE alephgrid.applied (workbook text NOT NULL, changeset text NOT NULL, attempt text NOT NULL, digest text NOT NULL, xid text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (workbook, changeset));";
+
+/// Why the source cannot keep write-back markers for the session's user, as a sentence, or
+/// `None` when it can: `alephgrid.applied` exists with its columns and a unique key on
+/// (workbook, changeset), and the user holds each of `rights` (`INSERT`, `SELECT`) on it.
+pub async fn marker_problem(client: &Client, who: &str, rights: &[&str]) -> Result<Option<String>> {
+    let fix = format!("A database owner creates it once ({MARKER_DDL}) and grants SELECT to the read user and SELECT, INSERT to the write user; see docs/OPERATIONS.md, Write-back.");
+    let exists: bool = client.query_one("SELECT to_regclass('alephgrid.applied') IS NOT NULL", &[]).await.map_err(|e| pg_error(e, "looking for the marker table"))?.get(0);
+    if !exists {
+        return Ok(Some(format!("The source has no table alephgrid.applied, which makes every write-back happen at most once. {fix}")));
+    }
+    let columns: i64 = client
+        .query_one(
+            "SELECT count(*) FROM pg_attribute WHERE attrelid = 'alephgrid.applied'::regclass AND NOT attisdropped AND attname IN ('workbook', 'changeset', 'attempt', 'digest', 'xid')",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_error(e, "reading the marker table"))?
+        .get(0);
+    let unique: bool = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = 'alephgrid.applied'::regclass AND i.indisunique AND i.indnatts = 2
+               AND (SELECT array_agg(a.attname::text ORDER BY a.attname::text) FROM pg_attribute a WHERE a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey::int2[])) = ARRAY['changeset', 'workbook'])",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_error(e, "reading the marker table"))?
+        .get(0);
+    if columns != 5 || !unique {
+        return Ok(Some(format!("The table alephgrid.applied does not have the columns workbook, changeset, attempt, digest, xid with a unique key on (workbook, changeset). {fix}")));
+    }
+    for right in rights {
+        let ok: bool = client.query_one("SELECT has_table_privilege('alephgrid.applied', $1)", &[right]).await.map_err(|e| pg_error(e, "checking rights on the marker table"))?.get(0);
+        if !ok {
+            return Ok(Some(format!("The {who} may not {} alephgrid.applied. {fix}", right.to_lowercase())));
+        }
+    }
+    Ok(None)
+}
+
 /// The read connection of `config` with its sealed password.
 pub async fn connect_read(config: &LakeConfig, secret: Option<&LakeSecret>) -> Result<Client> {
     let user = match config {
@@ -911,9 +974,127 @@ impl WriteTarget {
 
     /// The idempotency marker of one changeset, written in the same source transaction as the
     /// change: a second attempt for the same changeset fails on its key.
-    pub fn marker_sql() -> &'static str {
-        "INSERT INTO alephgrid.applied (workbook, changeset, attempt, digest, xid) VALUES ($1, $2, $3, $4, txid_current()::text)"
+    pub fn marker_sql(version: i32) -> String {
+        format!("INSERT INTO alephgrid.applied (workbook, changeset, attempt, digest, xid) VALUES ($1, $2, $3, $4, {})", xact_id_sql(version))
     }
+
+    /// The temporary table the rows a change only read are loaded into: `ord`, then each
+    /// column's value in the workbook's copy (`b0…`), as text.
+    pub fn readset_ddl(&self, name: &str) -> String {
+        let b: Vec<String> = (0..self.columns.len()).map(|i| format!("b{i} text")).collect();
+        format!("CREATE TEMPORARY TABLE {name} (ord int4 NOT NULL, {}) ON COMMIT DROP", b.join(", "))
+    }
+
+    /// Lock the rows a change read, in key order, so no other writer changes them before this
+    /// transaction ends (`FOR SHARE`: other readers and other `FOR SHARE` lockers go on).
+    pub fn readset_lock_sql(&self, name: &str) -> String {
+        let order: Vec<String> = self.key().iter().map(|&k| format!("t.{}", qi(&self.columns[k].name))).collect();
+        format!("SELECT 1 FROM {} t JOIN pg_temp.{name} w ON {} ORDER BY {} FOR SHARE OF t", self.q(), self.temp_key('b'), order.join(", "))
+    }
+
+    /// The rows a change read that are not at the source as the copy has them (gone, or
+    /// another value in any column).
+    pub fn readset_moved_sql(&self, name: &str) -> String {
+        let first_key = self.key().first().map(|&k| qi(&self.columns[k].name)).unwrap_or_default();
+        let same: Vec<String> = (0..self.columns.len()).map(|i| self.same("t.", i, &format!("w.b{i}"))).collect();
+        format!(
+            "SELECT w.ord FROM pg_temp.{name} w LEFT JOIN {} t ON {} WHERE t.{first_key} IS NULL OR NOT ({}) ORDER BY w.ord LIMIT {}",
+            self.q(),
+            self.temp_key('b'),
+            same.join(" AND "),
+            MOVED_SHOWN + 1
+        )
+    }
+
+    /// Rows in the table (a read of the whole table must find as many as the copy has).
+    pub fn count_sql(&self) -> String {
+        format!("SELECT count(*) FROM {}", self.q())
+    }
+
+    /// `(qualified name)` as people read it.
+    pub fn name(&self) -> String {
+        format!("{}.{}", self.schema, self.table)
+    }
+
+    /// One row's key, from a full image, as text (to match rows across reads and writes).
+    pub fn key_of(&self, image: &[Option<String>]) -> Vec<Option<String>> {
+        self.key().iter().map(|&k| image.get(k).cloned().flatten()).collect()
+    }
+}
+
+/// Rows a change only read: its premises and the tables its operation reads, on a linked table
+/// of the same source. They are checked again inside the write transaction (locked
+/// `FOR SHARE`, or read under SERIALIZABLE), against the workbook's copy that the premises were
+/// checked on, so a source that moved since its last refresh refuses the write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadTable {
+    pub target: WriteTarget,
+    /// The workbook table it is a copy of.
+    pub table: String,
+    /// The copy's rows, each value as text, in the target's column order.
+    pub rows: Vec<Vec<Option<String>>>,
+    /// The read covers the whole table, which has this many rows in the copy: the source must
+    /// hold exactly as many.
+    pub total: Option<usize>,
+}
+
+impl ReadTable {
+    /// SHA-256 over the rows in order (NULL apart from any text): what the receipt names.
+    pub fn digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        for r in &self.rows {
+            h.update((r.len() as u64).to_le_bytes());
+            for v in r {
+                match v {
+                    None => h.update(b"\x00null"),
+                    Some(s) => {
+                        h.update((s.len() as u64).to_le_bytes());
+                        h.update(s.as_bytes());
+                    }
+                }
+            }
+        }
+        alephgrid_auth::hex(&h.finalize())
+    }
+}
+
+/// How one write transaction runs.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteOptions<'a> {
+    /// The server's `server_version_num`.
+    pub version: i32,
+    /// Write the idempotency marker (`alephgrid.applied`).
+    pub marker: bool,
+    /// Run at SERIALIZABLE: the rows read are tracked by the source's serializable snapshot
+    /// isolation instead of `FOR SHARE` locks, which also catches rows that appeared.
+    pub serializable: bool,
+    /// Rows the change only read, checked again in the transaction.
+    pub read_set: &'a [ReadTable],
+}
+
+/// The stale reason for rows a change read that moved at the source.
+pub fn read_moved_reason(read: &ReadTable, moved: &[usize], count: Option<(i64, usize)>) -> String {
+    let key = read.target.key();
+    let shown: Vec<String> = moved
+        .iter()
+        .take(MOVED_SHOWN)
+        .filter_map(|&o| read.rows.get(o))
+        .map(|r| {
+            let parts: Vec<String> = key.iter().map(|&k| format!("{}={}", read.target.columns[k].name, r.get(k).cloned().flatten().unwrap_or_else(|| "NULL".into()))).collect();
+            if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(", ")) }
+        })
+        .collect();
+    let what = match count {
+        Some((now, copy)) if shown.is_empty() => format!("it has {now} rows where the workbook's copy has {copy}"),
+        _ => format!("rows are not as the workbook's copy has them ({}{})", shown.join(", "), if moved.len() > MOVED_SHOWN { " and more" } else { "" }),
+    };
+    format!(
+        "The data this change relied on moved at the source: at {}, which the change read as {}, {what}. Nothing was written, there or here. Refresh {} and ask for the change again.",
+        read.target.name(),
+        read.table,
+        read.table
+    )
 }
 
 /// The write target of a link, checked against the source's catalog now: the same columns
@@ -1039,17 +1220,74 @@ pub fn copy_field(v: Option<&str>) -> String {
     }
 }
 
-/// Write `rows` to the source in one transaction and commit it (READ COMMITTED: each
-/// conditional statement re-checks its before-image against the newest committed row after
-/// waiting for a concurrent writer, so the rows it writes are sound; rows the change only read
-/// are guarded by premise pins).
+/// Check the rows a change only read inside the write transaction `tx` (see [`ReadTable`]):
+/// each table's rows go into a temporary table with `COPY`, are locked `FOR SHARE` in key
+/// order (not under SERIALIZABLE, where the source tracks the reads itself), and must equal the
+/// copy, every column; a whole-table read must also find as many rows. Returns what the receipt
+/// says about each table; a row that moved is [`SourceMoved`].
+async fn check_read_set(tx: &tokio_postgres::Transaction<'_>, read_set: &[ReadTable], serializable: bool) -> Result<Vec<Value>> {
+    use futures_util::SinkExt;
+    let mut order: Vec<&ReadTable> = read_set.iter().filter(|r| !r.rows.is_empty() || r.total.is_some()).collect();
+    // One order for every writer, so two of them never wait on each other in a circle.
+    order.sort_by_key(|r| r.target.name());
+    let mut out = Vec::new();
+    for (i, read) in order.into_iter().enumerate() {
+        let name = format!("alephgrid_read_{i}");
+        let t = &read.target;
+        let n = t.columns.len();
+        tx.batch_execute(&t.readset_ddl(&name)).await.map_err(|e| pg_error(e, "loading the rows the change read"))?;
+        if !read.rows.is_empty() {
+            let cols: Vec<String> = std::iter::once("ord".to_string()).chain((0..n).map(|c| format!("b{c}"))).collect();
+            let sink = tx.copy_in(&format!("COPY pg_temp.{name} ({}) FROM STDIN", cols.join(", "))).await.map_err(|e| pg_error(e, "loading the rows the change read"))?;
+            futures_util::pin_mut!(sink);
+            let mut buf = String::new();
+            for (ord, r) in read.rows.iter().enumerate() {
+                let mut fields = vec![ord.to_string()];
+                fields.extend((0..n).map(|c| copy_field(r.get(c).and_then(|v| v.as_deref()))));
+                buf.push_str(&fields.join("\t"));
+                buf.push('\n');
+                if buf.len() > 1 << 20 {
+                    sink.send(bytes::Bytes::from(std::mem::take(&mut buf))).await.map_err(|e| pg_error(e, "loading the rows the change read"))?;
+                }
+            }
+            if !buf.is_empty() {
+                sink.send(bytes::Bytes::from(buf)).await.map_err(|e| pg_error(e, "loading the rows the change read"))?;
+            }
+            sink.finish().await.map_err(|e| pg_error(e, "loading the rows the change read"))?;
+            if !serializable {
+                tx.execute(&t.readset_lock_sql(&name), &[]).await.map_err(|e| pg_error(e, "locking the rows the change read"))?;
+            }
+            let moved: Vec<usize> = tx.query(&t.readset_moved_sql(&name), &[]).await.map_err(|e| pg_error(e, "checking the rows the change read"))?.iter().map(|r| r.get::<_, i32>(0) as usize).collect();
+            if !moved.is_empty() {
+                bail!(SourceMoved(read_moved_reason(read, &moved, None)));
+            }
+        }
+        if let Some(total) = read.total {
+            let now: i64 = tx.query_one(&t.count_sql(), &[]).await.map_err(|e| pg_error(e, "counting the rows the change read"))?.get(0);
+            if now != total as i64 {
+                bail!(SourceMoved(read_moved_reason(read, &[], Some((now, total)))));
+            }
+        }
+        out.push(serde_json::json!({ "table": read.table, "source": t.name(), "rows": read.rows.len(), "whole": read.total.is_some(), "digest": read.digest(),
+                                     "held": if serializable { "serializable" } else { "for share" } }));
+    }
+    Ok(out)
+}
+
+/// Write `rows` to the source in one transaction and commit it. At READ COMMITTED (the
+/// default) each conditional statement re-checks its before-image against the newest committed
+/// row after waiting for a concurrent writer, so the rows it writes are sound, and the rows the
+/// change only read ([`WriteOptions::read_set`]) are locked `FOR SHARE` and compared with the
+/// copy. At SERIALIZABLE the source's serializable snapshot isolation guards them instead (and a
+/// serialization failure runs the transaction again).
 ///
-/// In order: the idempotency marker (when the source keeps one), locks on the rows that change
-/// in key order, the conditional writes with `RETURNING` (the rows as the source holds them
-/// now), the count checks, the transaction id handed to the ledger (`intent.record`, before
-/// `COMMIT`, so the ledger names every commit), then `COMMIT`. Rows that moved roll the source
-/// back ([`SourceMoved`]); a connection lost during `COMMIT` is in doubt ([`InDoubt`]).
-pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &WritebackRows, digest: String, intent: &mut Intent<'_>, marker: bool) -> Result<TargetCommit> {
+/// In order: the idempotency marker, the rows the change read, locks on the rows that change in
+/// key order, the conditional writes with `RETURNING` (the rows as the source holds them now),
+/// the count checks, the transaction id handed to the ledger (`intent.record`, before `COMMIT`,
+/// so the ledger names every commit), then `COMMIT`. Rows that moved roll the source back
+/// ([`SourceMoved`]); a connection lost during `COMMIT` is in doubt ([`InDoubt`]). Returns the
+/// commit and what was checked of the rows read.
+pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &WritebackRows, digest: String, intent: &mut Intent<'_>, opts: &WriteOptions<'_>) -> Result<(TargetCommit, Vec<Value>)> {
     use futures_util::SinkExt;
     let plan = plan(target, rows)?;
     let n = target.columns.len();
@@ -1058,11 +1296,20 @@ pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &Writeb
     let wanted_u = if plan.set.is_empty() { 0 } else { want_u };
     let mut images: Vec<Option<Vec<Option<String>>>> = vec![None; rows.rows.len()];
     let image = |r: &tokio_postgres::Row, from: usize| -> Vec<Option<String>> { (from..from + n).map(|i| r.get::<_, Option<String>>(i)).collect() };
-    let tx = client.transaction().await.map_err(|e| pg_error(e, "starting the write"))?;
+    if opts.version >= 170_000 {
+        // The whole transaction is bounded, not only each statement (Postgres 17 and later).
+        client.batch_execute(&format!("SET transaction_timeout = '{TRANSACTION_TIMEOUT}'")).await.map_err(|e| pg_error(e, "starting the write"))?;
+    }
+    let tx = if opts.serializable {
+        client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::Serializable).start().await
+    } else {
+        client.transaction().await
+    }
+    .map_err(|e| pg_error(e, "starting the write"))?;
     tx.batch_execute("SET LOCAL lock_timeout = '10s'; SET LOCAL statement_timeout = '300s'").await.map_err(|e| pg_error(e, "starting the write"))?;
     // The marker first: a second attempt for the same changeset stops here.
-    if marker {
-        if let Err(e) = tx.execute(WriteTarget::marker_sql(), &[&intent.workbook, &intent.changeset, &intent.attempt, &digest]).await {
+    if opts.marker {
+        if let Err(e) = tx.execute(&WriteTarget::marker_sql(opts.version), &[&intent.workbook, &intent.changeset, &intent.attempt, &digest]).await {
             if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) {
                 drop(tx);
                 bail!(SourceUnavailable("The source already holds this change: an earlier attempt committed it. Approve it again to finish recording it here.".into()));
@@ -1070,6 +1317,8 @@ pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &Writeb
             return Err(pg_error(e, "writing the change's marker"));
         }
     }
+    // The rows the change only read: as the copy has them, and held until the commit.
+    let read = check_read_set(&tx, opts.read_set, opts.serializable).await?;
     let (mut updated, mut deleted, mut inserted) = (0u64, 0u64, 0u64);
     let method;
     if plan.row_by_row {
@@ -1210,7 +1459,7 @@ pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &Writeb
             target.schema, target.table
         )));
     }
-    let txid: String = tx.query_one("SELECT txid_current()::text", &[]).await.map_err(|e| pg_error(e, "reading the transaction id"))?.get(0);
+    let txid: String = tx.query_one(&format!("SELECT {}", xact_id_sql(opts.version)), &[]).await.map_err(|e| pg_error(e, "reading the transaction id"))?.get(0);
     let at: String = tx.query_one("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')", &[]).await.map_err(|e| pg_error(e, "reading the time"))?.get(0);
     // The ledger names this transaction before it commits.
     if let Err(e) = (intent.record)(&txid) {
@@ -1231,9 +1480,9 @@ pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &Writeb
     }
     // Evidence after the commit (best effort, outside the transaction).
     let log_position: Option<String> = client.query_one("SELECT pg_current_wal_lsn()::text", &[]).await.ok().and_then(|r| r.get(0));
-    let mut commit = TargetCommit { id: txid, at: Some(at), inserted, updated, deleted, method: method.to_string(), digest, returned_digest: None, marker, log_position, images, details: Value::Null };
+    let mut commit = TargetCommit { id: txid, at: Some(at), inserted, updated, deleted, method: method.to_string(), digest, returned_digest: None, marker: opts.marker, log_position, images, details: Value::Null };
     commit.returned_digest = Some(rows_digest(&target_images(rows, &commit)));
-    Ok(commit)
+    Ok((commit, read))
 }
 
 /// A serialization failure or deadlock: nothing committed, the whole transaction may run again.
@@ -1251,11 +1500,22 @@ impl std::error::Error for Retryable {}
 /// How many times a write runs again after a serialization failure or deadlock.
 const RETRIES: usize = 3;
 
+/// A read of a linked table that a change relied on, before it is matched against the
+/// source's catalog: the link, the workbook column types and the copy's rows.
+#[derive(Debug, Clone)]
+pub struct ReadRequest {
+    pub link: alephgrid_core::SourceLink,
+    pub local_types: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub whole: bool,
+}
+
 /// A linked Postgres table as a [`ChangeTarget`]: the first implementation of the interface
 /// every system of record will share. It connects lazily with the credential it is given
 /// (the write credential for apply and revert; the read one is enough for describe, preview,
 /// `applied` and `status`), checks the source's catalog against the link before writing, and
-/// keeps an idempotency marker in `alephgrid.applied` when the owner made that table.
+/// keeps an idempotency marker in `alephgrid.applied` (required: without it nothing is
+/// written).
 pub struct PostgresTarget {
     config: LakeConfig,
     user: String,
@@ -1265,20 +1525,71 @@ pub struct PostgresTarget {
     local_types: Vec<String>,
     read_only: bool,
     client: Option<Client>,
+    /// `server_version_num`, once connected.
+    version: i32,
+    /// Rows the change only read, checked again in the write transaction.
+    reads: Vec<ReadRequest>,
+    /// Run writes at SERIALIZABLE.
+    serializable: bool,
+    /// What the last apply checked of the rows read, for the receipt.
+    checked: Vec<Value>,
 }
 
 impl PostgresTarget {
     /// `read_only`: describe, preview, `applied` and `status` only.
     pub fn new(config: LakeConfig, user: String, password: Option<String>, link: alephgrid_core::SourceLink, local_types: Vec<String>, read_only: bool) -> PostgresTarget {
-        PostgresTarget { config, user, password: password.map(zeroize::Zeroizing::new), link, local_types, read_only, client: None }
+        PostgresTarget { config, user, password: password.map(zeroize::Zeroizing::new), link, local_types, read_only, client: None, version: 0, reads: vec![], serializable: false, checked: vec![] }
+    }
+
+    /// Check `reads` (rows the change only read) again inside each write, at SERIALIZABLE when
+    /// `serializable`, else locked `FOR SHARE`.
+    pub fn with_reads(mut self, reads: Vec<ReadRequest>, serializable: bool) -> PostgresTarget {
+        self.reads = reads;
+        self.serializable = serializable;
+        self
+    }
+
+    /// What the last apply checked of the rows the change read (one entry per table).
+    pub fn checked_reads(&self) -> &[Value] {
+        &self.checked
+    }
+
+    /// The server's version number, once connected (0 before).
+    pub fn version(&self) -> i32 {
+        self.version
     }
 
     async fn client(&mut self) -> Result<&mut Client> {
         if self.client.is_none() {
             let pw = self.password.as_ref().map(|p| p.as_str().to_string());
-            self.client = Some(connect(&self.config, &self.user, pw.as_deref(), self.read_only).await?);
+            let c = connect(&self.config, &self.user, pw.as_deref(), self.read_only).await?;
+            self.version = server_version(&c).await.unwrap_or(0);
+            self.client = Some(c);
         }
         self.client.as_mut().ok_or_else(|| anyhow!("no connection"))
+    }
+
+    /// The reads matched against the source's catalog now; rows of the written table that the
+    /// change writes are left out (the write checks them, whole row, under a stronger lock).
+    async fn read_set(&mut self, writing: &WriteTarget, rows: &WritebackRows) -> Result<Vec<ReadTable>> {
+        let mut out = Vec::new();
+        let reads = std::mem::take(&mut self.reads);
+        let written: std::collections::HashSet<Vec<Option<String>>> = rows
+            .rows
+            .iter()
+            .map(|r| r.key(&rows.key).map(|v| v.map(str::to_string)).collect::<Vec<_>>())
+            .collect();
+        for r in &reads {
+            let now = describe(self.client().await?, &r.link.schema, &r.link.source_table).await?;
+            let target = write_target(&r.link, &now, &r.local_types)?;
+            let same_table = target.schema == writing.schema && target.table == writing.table;
+            let rows: Vec<Vec<Option<String>>> = if same_table { r.rows.iter().filter(|x| !written.contains(&target.key_of(x))).cloned().collect() } else { r.rows.clone() };
+            // The count is checked before anything is written, so it is the copy's whole count.
+            let total = r.whole.then_some(r.rows.len());
+            out.push(ReadTable { target, table: r.link.table.clone(), rows, total });
+        }
+        self.reads = reads;
+        Ok(out)
     }
 
     /// The write target, checked against the source's catalog now.
@@ -1351,8 +1662,10 @@ impl ChangeTarget for PostgresTarget {
         if commit_id.is_empty() || !commit_id.chars().all(|c| c.is_ascii_digit()) {
             return Ok(CommitStatus::Unknown);
         }
+        self.client().await?;
+        let sql = xact_status_sql(self.version);
         let c = self.client().await?;
-        let s: Option<String> = c.query_one("SELECT txid_status($1::text::int8)", &[&commit_id]).await.map_err(|e| pg_error(e, "asking whether a transaction committed"))?.get(0);
+        let s: Option<String> = c.query_one(sql, &[&commit_id]).await.map_err(|e| pg_error(e, "asking whether a transaction committed"))?.get(0);
         Ok(match s.as_deref() {
             Some("committed") => CommitStatus::Committed,
             Some("aborted") => CommitStatus::Aborted,
@@ -1364,18 +1677,32 @@ impl ChangeTarget for PostgresTarget {
     async fn apply(&mut self, rows: &WritebackRows, reviewed: Option<&str>, intent: &mut Intent<'_>) -> Result<TargetCommit> {
         let digest = check_reviewed(rows, reviewed)?;
         let target = self.target().await?;
-        let marker = self.has_marker("INSERT").await;
+        // The marker is what makes a write happen at most once (a new row without a natural
+        // key has nothing else) and keeps the evidence after the source forgets the
+        // transaction: without it, nothing is written.
+        if !self.has_marker("INSERT").await {
+            bail!(SourceUnavailable(
+                "The source's marker table alephgrid.applied is gone, or the write user may no longer insert into it, so nothing was written. A space owner restores it (docs/OPERATIONS.md, Write-back); the change stays waiting.".into()
+            ));
+        }
+        let read_set = self.read_set(&target, rows).await?;
+        let (version, serializable) = (self.version, self.serializable);
         let mut tries = 0;
         loop {
             tries += 1;
             let c = self.client().await?;
-            match write_back(c, &target, rows, digest.clone(), intent, marker).await {
+            let opts = WriteOptions { version, marker: true, serializable, read_set: &read_set };
+            match write_back(c, &target, rows, digest.clone(), intent, &opts).await {
                 Err(e) if e.downcast_ref::<Retryable>().is_some() => {
                     if tries >= RETRIES {
                         bail!(SourceUnavailable(format!("the source kept refusing the change for conflicts with other writers ({e}); nothing was written. Try again.")));
                     }
                 }
-                other => return other,
+                Ok((commit, checked)) => {
+                    self.checked = checked;
+                    return Ok(commit);
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -1447,7 +1774,33 @@ mod tests {
         assert_eq!(t.insert_sql(&[0, 2], 2), "INSERT INTO \"public\".\"orders\" (\"id\", \"amount\") VALUES ($1::text::bigint, $2::text::numeric(12,2)), ($3::text::bigint, $4::text::numeric(12,2)) RETURNING \"id\"::text, \"status\"::text, \"amount\"::text, \"meta\"::text");
         // Locks in key order: updated rows without blocking foreign-key checks, deleted rows fully.
         assert_eq!(t.lock_sql(2, "NO KEY UPDATE"), "SELECT 1 FROM \"public\".\"orders\" WHERE (\"id\") IN (($1::text::bigint), ($2::text::bigint)) ORDER BY \"id\" FOR NO KEY UPDATE");
-        assert!(WriteTarget::marker_sql().starts_with("INSERT INTO alephgrid.applied (workbook, changeset, attempt, digest, xid)"));
+        assert!(WriteTarget::marker_sql(120_000).starts_with("INSERT INTO alephgrid.applied (workbook, changeset, attempt, digest, xid)"));
+        // Transaction ids: xid8 functions from Postgres 13, the txid ones before.
+        assert!(WriteTarget::marker_sql(160_000).ends_with("pg_current_xact_id()::text)"));
+        assert!(WriteTarget::marker_sql(120_000).ends_with("txid_current()::text)"));
+        assert_eq!(xact_status_sql(130_000), "SELECT pg_xact_status($1::text::xid8)");
+        assert_eq!(xact_status_sql(120_017), "SELECT txid_status($1::text::int8)");
+    }
+
+    #[test]
+    fn rows_a_change_read_are_locked_and_compared_with_the_copy() {
+        let t = target();
+        assert!(t.readset_ddl("alephgrid_read_0").starts_with("CREATE TEMPORARY TABLE alephgrid_read_0 (ord int4 NOT NULL, b0 text, b1 text, b2 text, b3 text)"));
+        assert_eq!(
+            t.readset_lock_sql("alephgrid_read_0"),
+            "SELECT 1 FROM \"public\".\"orders\" t JOIN pg_temp.alephgrid_read_0 w ON t.\"id\" = w.b0::text::bigint ORDER BY t.\"id\" FOR SHARE OF t"
+        );
+        let moved = t.readset_moved_sql("alephgrid_read_0");
+        assert!(moved.contains("LEFT JOIN \"public\".\"orders\" t ON t.\"id\" = w.b0::text::bigint WHERE t.\"id\" IS NULL OR NOT (t.\"id\" IS NOT DISTINCT FROM w.b0::text::bigint AND t.\"status\"::text IS NOT DISTINCT FROM w.b1::text"), "{moved}");
+        assert_eq!(t.count_sql(), "SELECT count(*) FROM \"public\".\"orders\"");
+        let read = ReadTable { target: t.clone(), table: "orders".into(), rows: vec![vec![s("17"), s("a"), None, None]], total: Some(1) };
+        let why = read_moved_reason(&read, &[0], None);
+        assert!(why.contains("public.orders") && why.contains("id=17") && why.contains("Refresh orders"), "{why}");
+        assert!(read_moved_reason(&read, &[], Some((3, 1))).contains("it has 3 rows where the workbook's copy has 1"));
+        let mut other = read.clone();
+        other.rows[0][1] = None;
+        assert_ne!(read.digest(), other.digest(), "NULL is not text");
+        assert_eq!(t.key_of(&read.rows[0]), vec![s("17")]);
     }
 
     #[test]
@@ -1617,13 +1970,16 @@ mod tests {
             Ok(())
         };
         let mut intent = Intent { workbook: "wb", changeset: "cs1", attempt: "a1", record: &mut record };
-        let done = write_back(&mut c, &target, &rows, rows_digest(&rows), &mut intent, false).await.unwrap();
+        let ver = server_version(&c).await.unwrap();
+        assert!(ver >= 90_600, "a version number: {ver}");
+        let plain = WriteOptions { version: ver, marker: false, serializable: false, read_set: &[] };
+        let (done, _) = write_back(&mut c, &target, &rows, rows_digest(&rows), &mut intent, &plain).await.unwrap();
         assert_eq!(done.updated, 1);
         assert!(!done.id.is_empty());
         assert_eq!(recorded.borrow().last(), Some(&done.id));
         assert_eq!(done.images[0].as_ref().map(|i| i[1].clone()), Some(s("closed")), "the row as the source holds it");
         // The same before-image again: the row moved, nothing is written.
-        let again = write_back(&mut c, &target, &rows, rows_digest(&rows), &mut intent, false).await.unwrap_err();
+        let again = write_back(&mut c, &target, &rows, rows_digest(&rows), &mut intent, &plain).await.unwrap_err();
         assert!(again.downcast_ref::<SourceMoved>().is_some(), "{again:#}");
         // Through the change-target interface: the commit's status, a preview that finds the
         // moved row, a compensating revert from the source's own images, and the digest check.
@@ -1632,26 +1988,47 @@ mod tests {
         assert_eq!(t.describe().await.unwrap().columns.len(), 5);
         assert_eq!(t.preview(&rows).await.unwrap().moved, vec![0]);
         let held = super::super::targets::target_images(&rows, &done);
-        let back = t.revert(&held, &mut intent).await.unwrap();
+        // Without the marker table the change target writes nothing.
+        c.batch_execute("DROP TABLE IF EXISTS alephgrid.applied").await.unwrap();
+        let mut irev = Intent { workbook: "wb", changeset: "cs1:revert", attempt: "a1r", record: &mut |_x: &str| -> Result<()> { Ok(()) } };
+        let refused = t.revert(&held, &mut irev).await.unwrap_err();
+        assert!(refused.downcast_ref::<alephgrid_core::sources::SourceUnavailable>().is_some(), "{refused:#}");
+        assert!(marker_problem(&c, "write user", &["INSERT", "SELECT"]).await.unwrap().is_some());
+        c.batch_execute(MARKER_DDL).await.unwrap();
+        assert_eq!(marker_problem(&c, "write user", &["INSERT", "SELECT"]).await.unwrap(), None);
+        let back = t.revert(&held, &mut irev).await.unwrap();
         assert_eq!(back.updated, 1);
+        assert!(back.marker);
         assert!(t.preview(&rows).await.unwrap().moved.is_empty());
-        assert!(t.apply(&rows, Some("not the reviewed digest"), &mut intent).await.unwrap_err().downcast_ref::<SourceMoved>().is_some());
-        let applied = t.apply(&rows, Some(&rows_digest(&rows)), &mut intent).await.unwrap();
+        let mut i4 = Intent { workbook: "wb", changeset: "cs4", attempt: "a4", record: &mut |_x: &str| -> Result<()> { Ok(()) } };
+        assert!(t.apply(&rows, Some("not the reviewed digest"), &mut i4).await.unwrap_err().downcast_ref::<SourceMoved>().is_some());
+        let applied = t.apply(&rows, Some(&rows_digest(&rows)), &mut i4).await.unwrap();
         assert_eq!(applied.digest, rows_digest(&rows));
-        // With the owner's marker table, a second attempt for the same changeset is refused.
-        c.batch_execute(
-            "CREATE SCHEMA IF NOT EXISTS alephgrid; DROP TABLE IF EXISTS alephgrid.applied;
-             CREATE TABLE alephgrid.applied (workbook text NOT NULL, changeset text NOT NULL, attempt text NOT NULL, digest text NOT NULL, xid text NOT NULL, at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (workbook, changeset));",
-        )
-        .await
-        .unwrap();
-        let held = super::super::targets::target_images(&rows, &applied);
-        let mut intent2 = Intent { workbook: "wb", changeset: "cs2", attempt: "a2", record: &mut |_x: &str| -> Result<()> { Ok(()) } };
-        let marked = t.revert(&held, &mut intent2).await.unwrap();
-        assert!(marked.marker);
-        assert_eq!(t.applied("wb", "cs2").await.unwrap(), Some(marked.id.clone()));
-        let twice = t.apply(&rows, None, &mut intent2).await.unwrap_err();
+        // The marker refuses a second attempt for the same changeset.
+        assert_eq!(t.applied("wb", "cs4").await.unwrap(), Some(applied.id.clone()));
+        let twice = t.apply(&rows, None, &mut i4).await.unwrap_err();
         assert!(twice.downcast_ref::<alephgrid_core::sources::SourceUnavailable>().is_some(), "{twice:#}");
+        // Rows the change only read: one that is not as the copy has it refuses the write; one
+        // that is lets it through, here at SERIALIZABLE; a whole-table read counts the rows.
+        let at8: Option<String> = c.query_one("SELECT created_at::text FROM public.alephgrid_test_orders WHERE id = 8", &[]).await.unwrap().get(0);
+        let good = vec![s("8"), s("open"), s("12.00"), s("{\"a\": 1}"), at8];
+        let mut stale = good.clone();
+        stale[1] = s("closed");
+        let undo7 = super::super::targets::inverse(&super::super::targets::target_images(&rows, &applied));
+        let moved_read = ReadTable { target: target.clone(), table: "orders".into(), rows: vec![stale], total: None };
+        let mut i5 = Intent { workbook: "wb", changeset: "cs5", attempt: "a5", record: &mut |_x: &str| -> Result<()> { Ok(()) } };
+        let opts = WriteOptions { version: ver, marker: false, serializable: false, read_set: std::slice::from_ref(&moved_read) };
+        let err = write_back(&mut c, &target, &undo7, rows_digest(&undo7), &mut i5, &opts).await.unwrap_err();
+        assert!(err.downcast_ref::<SourceMoved>().is_some_and(|m| m.0.contains("relied on") && m.0.contains("id=8")), "{err:#}");
+        let counted = ReadTable { rows: vec![good.clone()], total: Some(5), ..moved_read.clone() };
+        let opts = WriteOptions { version: ver, marker: false, serializable: false, read_set: std::slice::from_ref(&counted) };
+        let err = write_back(&mut c, &target, &undo7, rows_digest(&undo7), &mut i5, &opts).await.unwrap_err();
+        assert!(err.downcast_ref::<SourceMoved>().is_some_and(|m| m.0.contains("where the workbook's copy has 5")), "{err:#}");
+        let held_read = ReadTable { rows: vec![good], ..moved_read.clone() };
+        let opts = WriteOptions { version: ver, marker: false, serializable: true, read_set: std::slice::from_ref(&held_read) };
+        let (ok, checked) = write_back(&mut c, &target, &undo7, rows_digest(&undo7), &mut i5, &opts).await.unwrap();
+        assert_eq!(ok.updated, 1);
+        assert_eq!(checked[0]["held"], "serializable");
         c.batch_execute("DROP TABLE alephgrid.applied").await.unwrap();
         // A large change goes through the temporary table.
         let mut big = Vec::new();
@@ -1665,7 +2042,7 @@ mod tests {
         big.push(RowChange { kind: RowKind::Insert, before: vec![], after: vec![s("20000"), s("new"), None, None, None] });
         let big = WritebackRows { table: "orders".into(), columns: vec![], key: vec![0], rows: big };
         let mut intent3 = Intent { workbook: "wb", changeset: "cs3", attempt: "a3", record: &mut |_x: &str| -> Result<()> { Ok(()) } };
-        let done = write_back(&mut c, &target, &big, rows_digest(&big), &mut intent3, false).await.unwrap();
+        let (done, _) = write_back(&mut c, &target, &big, rows_digest(&big), &mut intent3, &plain).await.unwrap();
         assert_eq!((done.updated, done.inserted, done.method.as_str()), (1001, 1, "temp_table"));
         assert!(done.images.last().unwrap().as_ref().unwrap()[4].is_some(), "the new row's default came back");
         c.batch_execute("DROP TABLE public.alephgrid_test_orders").await.unwrap();

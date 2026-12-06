@@ -24,7 +24,9 @@ export const sourcesApi = {
     http<{ table: { name: string; row_count: number }; link: LinkedTable["link"]; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources`, b),
   refresh: (wb: string, link: string, full = false) =>
     http<{ outcome: RefreshOutcome; snapshot: string; rows_read: number; source_rows: number; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/refresh`, { full }),
-  writeback: (wb: string, link: string, enabled: boolean) => http<{ source: string; guarantee?: string; receipt?: Receipt }>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`, { enabled }),
+  /** `isolation` (Postgres): how the rows a change only read are guarded at the source (`read_committed`: locked FOR SHARE; `serializable`). */
+  writeback: (wb: string, link: string, enabled: boolean, isolation?: "read_committed" | "serializable") =>
+    http<{ source: string; guarantee?: string; receipt?: Receipt }>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`, { enabled, isolation }),
   schedule: (wb: string, link: string, every_minutes: number | null) => http<unknown>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/schedule`, { every_minutes }),
   unlink: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}`),
 };
@@ -106,6 +108,7 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
     `read ${ago(t.link.refreshed_at)} (${t.link.refresh_mode})`,
     t.control.refresh_minutes ? `refreshed every ${t.control.refresh_minutes} min` : "refreshed on request",
     key.length ? `key ${key.join(", ")}` : "no key: read whole",
+    ...(t.control.writeback ? [t.control.isolation === "serializable" ? "rows read: serializable" : "rows read: locked FOR SHARE"] : []),
   ];
   const act = (label: string, f: () => Promise<void>, title?: string) => el("button", { class: "btn btn-small", type: "button", title, onclick: async () => {
     try { await f(); await redraw(); } catch (e) { toastError(e, near); }
@@ -142,9 +145,20 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
       })
       : act("Turn on write-back…", async () => {
         if (!t.can_write) { toast("The connection has no write credential. Add one in Lake connections first.", "info", 6000); return; }
-        if (!(await confirmDialog(`Write approved changes to ${source}?`,
+        let isolation: "read_committed" | "serializable" | undefined;
+        if (t.link.kind === "postgres") {
+          // Postgres: the rows a change was computed from are checked again in its transaction.
+          const v = await formDialog(`Write approved changes to ${source}?`, [
+            { name: "isolation", label: "Rows a change only read", type: "select", value: "read_committed", options: [
+              { value: "read_committed", label: "Lock them and compare with this copy (FOR SHARE)" },
+              { value: "serializable", label: "Serializable: the source also catches rows that appeared" },
+            ], hint: `From now on, approving a change to ${t.link.table} writes it to ${source} first, in one transaction, each row only if it is still as the review saw it. The rows the change was computed from are checked again there too. Guarantee: ${t.guarantee}. The source needs the marker table alephgrid.applied (see Operations, Write-back).` },
+          ], "Turn on write-back");
+          if (!v) return;
+          isolation = v.isolation === "serializable" ? "serializable" : "read_committed";
+        } else if (!(await confirmDialog(`Write approved changes to ${source}?`,
           `From now on, approving a change to ${t.link.table} writes it to ${source} first, each row only if it is still as the review saw it. Guarantee: ${t.guarantee}. The review page and the sign-off say so.`, "Turn on write-back"))) return;
-        const r = await withStepUp(() => sourcesApi.writeback(workbook, t.link.id, true));
+        const r = await withStepUp(() => sourcesApi.writeback(workbook, t.link.id, true, isolation));
         toast(`Write-back to ${r.source} is on${r.receipt ? `; receipt #${r.receipt.seq}` : ""}`, "success");
       }));
   }

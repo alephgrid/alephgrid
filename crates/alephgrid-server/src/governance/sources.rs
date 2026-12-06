@@ -79,7 +79,16 @@ pub struct LinkControl {
     pub last_error: Option<String>,
     /// The source took a change the workbook could not record: the next refresh catches up.
     pub reconcile: bool,
+    /// How write-backs to this table guard the rows a change only read: `read_committed`
+    /// (the default: locked `FOR SHARE` and compared with the copy) or `serializable` (the
+    /// source's serializable isolation, which also catches rows that appeared).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub isolation: Option<String>,
 }
+
+/// [`LinkControl::isolation`] for SERIALIZABLE write-backs.
+pub const SERIALIZABLE: &str = "serializable";
 
 /// A linked table as people see it.
 #[derive(Debug, Clone, Serialize, ts_rs::TS)]
@@ -109,10 +118,11 @@ fn control_row(r: &duckdb::Row) -> duckdb::Result<LinkControl> {
         last_full_at: u(r.get(6)?),
         last_error: r.get(7)?,
         reconcile: r.get(8)?,
+        isolation: r.get(9)?,
     })
 }
 
-const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile";
+const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile, isolation";
 
 pub fn control(store: &crate::auth::Store, workbook: &str, link: &str) -> Result<LinkControl> {
     store.txn(|c| {
@@ -669,12 +679,18 @@ pub mod routes {
     #[derive(Deserialize)]
     pub struct WritebackBody {
         enabled: bool,
+        /// `read_committed` (default) or `serializable`: how the rows a change only read are
+        /// guarded in the source transaction.
+        #[serde(default)]
+        isolation: Option<String>,
     }
 
-    /// `PUT /api/workbooks/{id}/sources/{link}/writeback {enabled}`: turn write-back on or
-    /// off (space owners, people only, recent sign-in; a `decision` receipt). Turning it on
-    /// checks the source now: a table with the same columns and primary key, types the server
-    /// writes, and a write credential that signs in.
+    /// `PUT /api/workbooks/{id}/sources/{link}/writeback {enabled, isolation?}`: turn
+    /// write-back on or off (space owners, people only, recent sign-in; a `decision` receipt).
+    /// Turning it on checks the source now: a table with the same columns and primary key,
+    /// types the server writes, a write credential that signs in, and the marker table
+    /// `alephgrid.applied` that the write user may insert into and the read user may read
+    /// (without it, write-back stays off).
     pub async fn writeback(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>, Json(b): Json<WritebackBody>) -> ApiResult<Json<Value>> {
         let space = allowed(&state, &p, &id, Cap::View).await?;
         {
@@ -694,13 +710,22 @@ pub mod routes {
             Ok((l, types))
         })
         .await?;
+        let isolation = match b.isolation.as_deref() {
+            None | Some("") | Some("read_committed") => None,
+            Some(super::SERIALIZABLE) => Some(super::SERIALIZABLE.to_string()),
+            Some(other) => return Err(crate::auth::bad_request(format!("isolation is read_committed or serializable, not {other:?}")).into()),
+        };
         let (s, sp, cid) = (state.clone(), space.id.clone(), found.connection.clone());
-        let (conn, write) = blocking(move || {
+        let (conn, write, read) = blocking(move || {
             let c = super::connection_of(&s, &sp, &cid)?;
             let w = crate::governance::lake::write_secret(&s.auth.store, &c.id)?;
-            Ok((c, w))
+            let r = crate::governance::lake::secret(&s.auth.store, &c.id)?;
+            Ok((c, w, r))
         })
         .await?;
+        // The isolation of the source transaction is a Postgres setting; other targets keep
+        // their own (connectors::guarantee).
+        let isolation = if conn.config.is_postgres() { isolation } else { None };
         if b.enabled && !conn.config.is_postgres() {
             if write.is_none() {
                 return Err(crate::auth::conflict(format!("the connection {:?} has no write credential; a space owner sets one in Lake connections", conn.name)).into());
@@ -718,14 +743,24 @@ pub mod routes {
             let now = crate::governance::postgres::describe(&client, &found.schema, &found.source_table).await?;
             super::same_shape(&found, &now)?;
             crate::governance::postgres::write_target(&found, &now, &local_types)?;
+            // The marker table makes every write happen at most once and keeps the evidence
+            // after the source forgets the transaction: required (docs/OPERATIONS.md).
+            if let Some(why) = crate::governance::postgres::marker_problem(&client, "write user", &["INSERT", "SELECT"]).await? {
+                return Err(crate::auth::conflict(why).into());
+            }
+            // The reconciler asks with the read credential.
+            let reader = crate::governance::postgres::connect_read(&conn.config, read.as_ref()).await?;
+            if let Some(why) = crate::governance::postgres::marker_problem(&reader, "read user", &["SELECT"]).await? {
+                return Err(crate::auth::conflict(why).into());
+            }
         }
-        let (s, w, l, sp, c, by, on) = (state.clone(), id.clone(), found.id.clone(), space.id.clone(), conn.id.clone(), p.actor(), b.enabled);
+        let (s, w, l, sp, c, by, on, iso) = (state.clone(), id.clone(), found.id.clone(), space.id.clone(), conn.id.clone(), p.actor(), b.enabled, isolation.clone());
         let control = blocking(move || {
             s.auth.store.txn(|x| {
                 super::ensure(x, &w, &l, &sp, &c)?;
                 x.execute(
-                    "UPDATE source_links SET writeback = ?, writeback_by = ?, writeback_at = ? WHERE workbook = ? AND link_id = ?",
-                    duckdb::params![on, by, crate::auth::now_ms() as i64, w, l],
+                    "UPDATE source_links SET writeback = ?, writeback_by = ?, writeback_at = ?, isolation = ? WHERE workbook = ? AND link_id = ?",
+                    duckdb::params![on, by, crate::auth::now_ms() as i64, iso, w, l],
                 )?;
                 Ok(())
             })?;
@@ -741,7 +776,9 @@ pub mod routes {
             Some(&space.id),
             Some(&id),
             &p.actor(),
-            json!({ "action": if b.enabled { "writeback_enabled" } else { "writeback_disabled" }, "table": found.table, "link": found.id, "connection": conn.id, "source": found.qualified(), "kind": conn.config.kind(), "guarantee": guarantee }),
+            json!({ "action": if b.enabled { "writeback_enabled" } else { "writeback_disabled" }, "table": found.table, "link": found.id, "connection": conn.id, "source": found.qualified(), "kind": conn.config.kind(), "guarantee": guarantee,
+                    "isolation": if conn.config.is_postgres() { Some(isolation.as_deref().unwrap_or("read_committed")) } else { None },
+                    "marker": if b.enabled && conn.config.is_postgres() { Some("alephgrid.applied") } else { None } }),
         ) {
             v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
         }

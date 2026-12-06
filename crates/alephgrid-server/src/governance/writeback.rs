@@ -8,9 +8,11 @@
 //! 1. **Intent.** A row in `source_writebacks` (status `intent`: attempt id, changeset, kind,
 //!    who, the reviewed rows' digest) commits in the control database before the source is
 //!    touched.
-//! 2. **Source transaction.** Its idempotency marker (when the owner made `alephgrid.applied`),
-//!    row locks in key order, the conditional writes, and, before `COMMIT`, its transaction id
-//!    recorded on the intent ([`Intent::record`]). Then `COMMIT`.
+//! 2. **Source transaction.** Its idempotency marker (`alephgrid.applied`, required), the rows
+//!    the change only read checked against the copy ([`reads_of`]: locked `FOR SHARE`, or at
+//!    SERIALIZABLE), row locks in key order, the conditional writes, and, before `COMMIT`, its
+//!    transaction id recorded on the intent ([`Intent::record`]). Then `COMMIT`. The record and
+//!    the rows the source returned are kept in the workbook, in its transaction.
 //! 3. **Workbook, then settle.** The workbook commits; the intent is settled: `applied`,
 //!    `aborted`, `unreconciled` (the source committed, the workbook did not), `committed` (an
 //!    earlier attempt another one finished), or `unknown`.
@@ -23,15 +25,16 @@
 //! the intent is closed and the changeset stays pending; the source no longer knows → the table
 //! is refreshed from the source and the case is flagged. Every settlement leaves a receipt.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use duckdb::{params, OptionalExt};
 use serde_json::{json, Value};
 
-use alephgrid_core::sources::{RowChange, RowKind, SourceCommitted, SourceMoved, WritebackRows};
+use alephgrid_core::sources::{SourceCommitted, SourceMoved, SourceWrite, WritebackRows};
 use alephgrid_core::{Changeset, Committed, SourceLink, Workbook};
 
 use super::connectors::AnyTarget;
 use super::lake;
+use super::postgres::ReadRequest;
 use super::sources::{self, Writeback};
 use super::targets::{inverse, rows_digest, target_images, ChangeTarget, CommitStatus, InDoubt, Intent};
 use crate::sched::Class;
@@ -134,51 +137,83 @@ pub fn record(state: &Shared, workbook: &str, changeset: &str, kind: &str) -> Re
 
 // ------------------------------------------------------------------ the rows a write left
 
-/// Where the rows an applied write left at the source are kept, for a revert: in the
-/// workbook's own directory, so they go wherever it goes and are never served.
-fn images_file(state: &Shared, workbook: &str, changeset: &str) -> std::path::PathBuf {
+/// Where an earlier version kept the rows an applied write left at the source: a file in the
+/// workbook's directory. They are now kept in the workbook itself (`_rf_writebacks`, written in
+/// the apply's own transaction), so backups and realm moves carry them; the file is still read
+/// for changes applied before.
+fn legacy_images_file(state: &Shared, workbook: &str, changeset: &str) -> std::path::PathBuf {
     state.workbook_dir(workbook).join("writebacks").join(format!("{changeset}.json"))
 }
 
-fn save_images(path: &std::path::Path, rows: &WritebackRows) {
-    let doc = json!({
-        "table": rows.table, "columns": rows.columns, "key": rows.key,
-        "rows": rows.rows.iter().map(|r| json!({ "kind": r.kind, "before": r.before, "after": r.after })).collect::<Vec<_>>(),
-    });
-    let written = (|| -> Result<()> {
-        std::fs::create_dir_all(path.parent().context("no directory")?)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&doc)?)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-        }
-        std::fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if let Err(e) = written {
-        tracing::warn!("keeping the rows of a write-back at {} (needed to revert it): {e:#}", path.display());
-    }
+fn load_legacy_images(path: &std::path::Path) -> Option<WritebackRows> {
+    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    WritebackRows::from_json(&v)
 }
 
-fn load_images(path: &std::path::Path) -> Option<WritebackRows> {
-    let v: Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    let image = |x: &Value| -> Vec<Option<String>> { x.as_array().map(|a| a.iter().map(|c| c.as_str().map(str::to_string)).collect()).unwrap_or_default() };
-    let rows = v["rows"]
-        .as_array()?
-        .iter()
-        .map(|r| {
-            let kind: RowKind = serde_json::from_value(r["kind"].clone()).ok()?;
-            Some(RowChange { kind, before: image(&r["before"]), after: image(&r["after"]) })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    Some(WritebackRows {
-        table: v["table"].as_str().unwrap_or("").to_string(),
-        columns: v["columns"].as_array()?.iter().filter_map(|c| c.as_str().map(str::to_string)).collect(),
-        key: v["key"].as_array()?.iter().filter_map(|k| k.as_u64().map(|k| k as usize)).collect(),
-        rows,
-    })
+/// The rows an applied write left at the source, for its revert.
+fn applied_images(state: &Shared, workbook: &str, wb: &Workbook, changeset: &str) -> Result<Option<WritebackRows>> {
+    if let Some((_, Some(rows))) = wb.writeback_kept(changeset, "apply")? {
+        return Ok(Some(rows));
+    }
+    Ok(load_legacy_images(&legacy_images_file(state, workbook, changeset)))
+}
+
+// ------------------------------------------------------------------ rows a change only read
+
+/// Most rows of one linked table that a change's reads are checked on at the source; a larger
+/// table is checked only in the workbook's copy (by the premise pins), and the receipt says so.
+pub const READ_SET_MAX_ROWS: u64 = 100_000;
+
+/// Whether `sql` names `table` (a word of it, or a quoted identifier), case aside.
+fn names_table(sql: &str, table: &str) -> bool {
+    let t = table.to_lowercase();
+    let lower = sql.to_lowercase();
+    lower.contains(&format!("\"{}\"", t.replace('"', "\"\""))) || lower.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| w == t)
+}
+
+/// The rows a pending change only read that live in linked tables of the source it writes to:
+/// the tables its premises read (the agent's evidence) and the tables its operation names
+/// (what the change was computed from, the written table included). Each is read from the
+/// workbook's copy, whole, to be checked again inside the source transaction. Returns those
+/// reads, and the tables that are checked only in the copy, with why.
+fn reads_of(wb: &Workbook, cs: &Changeset, w: &Writeback) -> Result<(Vec<ReadRequest>, Vec<Value>)> {
+    let links = wb.source_links()?;
+    let mut tables: Vec<String> = cs.effect.premises.iter().flat_map(|p| p.tables.iter().map(|t| t.table.clone())).collect();
+    let sql = match &cs.op {
+        alephgrid_core::ChangeOp::SqlChange { sql, .. } | alephgrid_core::ChangeOp::CreateTableFromQuery { sql, .. } => Some(sql.as_str()),
+        _ => None,
+    };
+    if let Some(sql) = sql {
+        tables.extend(links.iter().filter(|l| names_table(sql, &l.table)).map(|l| l.table.clone()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut reads, mut unchecked) = (Vec::new(), Vec::new());
+    for name in tables {
+        let Some(link) = links.iter().find(|l| l.table.eq_ignore_ascii_case(&name)) else { continue };
+        if !seen.insert(link.id.clone()) {
+            continue;
+        }
+        let why = if link.connection != w.link.connection {
+            Some("it comes from another connection, which cannot be locked in the same transaction".to_string())
+        } else if link.view || !link.has_key() {
+            Some("it is a view or has no primary key".to_string())
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            unchecked.push(json!({ "table": link.table, "source": link.qualified(), "why": why }));
+            continue;
+        }
+        match wb.source_rows_text(link, READ_SET_MAX_ROWS)? {
+            Some(rows) => {
+                let cols = wb.columns(&link.table)?;
+                let local_types = link.columns.iter().map(|c| cols.iter().find(|x| x.name == c.name).map(|x| x.sql_type.clone()).unwrap_or_else(|| "VARCHAR".into())).collect();
+                reads.push(ReadRequest { link: link.clone(), local_types, rows, whole: true });
+            }
+            None => unchecked.push(json!({ "table": link.table, "source": link.qualified(), "why": format!("it has more than {READ_SET_MAX_ROWS} rows") })),
+        }
+    }
+    Ok((reads, unchecked))
 }
 
 // ------------------------------------------------------------------ apply and revert
@@ -241,7 +276,17 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
     let Some(w) = (if cs.state == "pending" { sources::writeback_for(state, workbook, wb, &cs.op)? } else { None }) else {
         return Ok(wb.apply_changeset(id, actor)?.map(|(c, k)| (c, k, None)));
     };
-    let mut target = write_target(state, wb, &w)?;
+    // The rows the change only read, checked again in the source transaction (locked, or at
+    // SERIALIZABLE when the owner chose it for this table). Postgres only: the other targets
+    // check them in the workbook's copy (premise pins), and the receipt says so.
+    let (reads, mut unchecked) = reads_of(wb, &cs, &w)?;
+    if !w.connection.config.is_postgres() {
+        let kind = w.link.kind.clone();
+        unchecked.extend(reads.iter().map(|r| json!({ "table": r.link.table, "source": r.link.qualified(), "why": format!("a {kind} target checks the rows a change only read in the workbook's copy") })));
+    }
+    let reads = if w.connection.config.is_postgres() { reads } else { vec![] };
+    let serializable = sources::control(&state.auth.store, workbook, &w.link.id)?.isolation.as_deref() == Some(sources::SERIALIZABLE);
+    let mut target = write_target(state, wb, &w)?.with_reads(reads, serializable);
     let spec = w.link.writeback_spec(w.max_rows());
     // The digest of the rows the proposal's preview collected: what the person reviewed.
     let reviewed: Option<String> =
@@ -249,18 +294,28 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
     // The intent, before the source is touched.
     let attempt = crate::auth::random_id();
     begin(state, &attempt, workbook, id, "apply", &w, actor, reviewed.as_deref())?;
-    let (st, att, wbid, csid, table, handle, images) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone(), images_file(state, workbook, id));
-    let commit = Box::new(move |rows: &WritebackRows| -> Result<Value> {
+    let premises = cs.effect.premises.len();
+    let (st, att, wbid, csid, table, handle) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone());
+    let commit = Box::new(move |rows: &WritebackRows| -> Result<SourceWrite> {
         handle.block_on(async {
-            // Exactly once: the source may hold this change already.
+            // Exactly once: the source may hold this change already. The rows it left there
+            // were not returned to this attempt; the reviewed rows stand in for them, so a
+            // revert takes back only rows that still hold exactly what was reviewed.
             if let Some(v) = already(&st, &mut target, &wbid, &csid, "apply", &att).await? {
-                return Ok(v);
+                return Ok(SourceWrite { record: v, images: Some(rows.clone()) });
             }
             let mut rec = |x: &str| record_txid(&st, &att, x);
             let mut intent = Intent { workbook: &wbid, changeset: &csid, attempt: &att, record: &mut rec };
             let done = target.apply(rows, reviewed.as_deref(), &mut intent).await?;
-            save_images(&images, &target_images(rows, &done));
-            Ok(done.to_value(&table))
+            let mut record = done.to_value(&table);
+            // Which guards ran (docs/GOVERNED_SCALE_PLAN.md E2): the effect digest, the
+            // whole-row compare-and-set, the rows read checked at the source, the marker.
+            record["guards"] = json!({
+                "effect_digest": true, "compare_and_set": "whole row", "marker": done.marker,
+                "isolation": if serializable { "serializable" } else { "read committed" },
+                "premises_in_copy": premises, "reads_at_source": target.checked_reads(), "reads_in_copy_only": unchecked,
+            });
+            Ok(SourceWrite { record, images: Some(target_images(rows, &done)) })
         })
     });
     let out = wb.apply_changeset_writeback(id, actor, spec, commit);
@@ -301,7 +356,7 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
     if rec["status"] != "applied" {
         bail!(crate::auth::conflict("this change reached the source but not the workbook; refresh the table instead of reverting it"));
     }
-    let rows = load_images(&images_file(state, workbook, id)).ok_or_else(|| {
+    let rows = applied_images(state, workbook, wb, id)?.ok_or_else(|| {
         crate::auth::conflict(format!(
             "this change was written to {} in source transaction {}, and the rows it left there were not kept, so it cannot be taken back here; propose the opposite change instead",
             rec["table"].as_str().unwrap_or("its source"),
@@ -316,15 +371,17 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
     let attempt = crate::auth::random_id();
     begin(state, &attempt, workbook, id, "revert", &w, actor, Some(&rows_digest(&inverse(&rows))))?;
     let (st, att, wbid, csid, table, handle) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone());
-    let commit = Box::new(move || -> Result<Value> {
+    let commit = Box::new(move || -> Result<SourceWrite> {
         handle.block_on(async {
             if let Some(v) = already(&st, &mut target, &wbid, &csid, "revert", &att).await? {
-                return Ok(v);
+                return Ok(SourceWrite { record: v, images: None });
             }
             let key = marker_key(&csid, "revert");
             let mut rec = |x: &str| record_txid(&st, &att, x);
             let mut intent = Intent { workbook: &wbid, changeset: &key, attempt: &att, record: &mut rec };
-            Ok(target.revert(&rows, &mut intent).await?.to_value(&table))
+            let back = inverse(&rows);
+            let done = target.revert(&rows, &mut intent).await?;
+            Ok(SourceWrite { record: done.to_value(&table), images: Some(target_images(&back, &done)) })
         })
     });
     match wb.revert_changeset_writeback(id, actor, commit) {
@@ -550,20 +607,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kept_rows_read_back_as_written() {
+    fn rows_kept_in_a_file_by_an_earlier_version_still_read() {
+        use alephgrid_core::sources::{RowChange, RowKind};
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("w").join("cs.json");
+        let path = dir.path().join("cs.json");
         let rows = WritebackRows {
             table: "orders".into(),
             columns: vec!["id".into(), "note".into()],
             key: vec![0],
-            rows: vec![
-                RowChange { kind: RowKind::Update, before: vec![Some("1".into()), None], after: vec![Some("1".into()), Some("tab\there".into())] },
-                RowChange { kind: RowKind::Delete, before: vec![Some("2".into()), Some("x".into())], after: vec![] },
-            ],
+            rows: vec![RowChange { kind: RowKind::Update, before: vec![Some("1".into()), None], after: vec![Some("1".into()), Some("x".into())] }],
         };
-        save_images(&path, &rows);
-        assert_eq!(load_images(&path), Some(rows));
+        std::fs::write(&path, rows.to_json().to_string()).unwrap();
+        assert_eq!(load_legacy_images(&path), Some(rows));
+        assert_eq!(load_legacy_images(&dir.path().join("none.json")), None);
+    }
+
+    #[test]
+    fn an_operation_names_the_tables_it_reads() {
+        assert!(names_table("UPDATE orders SET x = (SELECT max(y) FROM Customers)", "customers"));
+        assert!(names_table("select * from \"Order Lines\"", "Order Lines"));
+        assert!(!names_table("UPDATE orders_archive SET x = 1", "orders"));
     }
 
     #[test]
