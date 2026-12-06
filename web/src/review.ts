@@ -6,6 +6,8 @@
 // when the person has one. An applied change shows its receipt stub.
 
 import { withStepUp } from "./agents";
+import { api } from "./api";
+import { readOnly } from "./roles";
 import { changesetApi, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
@@ -150,7 +152,13 @@ function approveLabel(cs: ChangesetView): string {
 
 /** `/review/{workbook}/{changeset}` */
 export async function reviewPage(app: HTMLElement, workbook: string, id: string, navigate: Navigate): Promise<void> {
-  let cs: ChangesetView = await changesetApi.get(workbook, id);
+  const [first, role] = await Promise.all([
+    changesetApi.get(workbook, id),
+    // Viewers and auditors read the change but cannot decide (the server refuses them too).
+    api.get(workbook).then((w) => w.role, () => null),
+  ]);
+  let cs: ChangesetView = first;
+  const viewOnly = readOnly(role);
   let current = 0;
   const page = el("main", { class: "rv", "aria-label": "Review change" });
   app.replaceChildren(page);
@@ -200,7 +208,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
           cs.applied_revision ? el("dt", {}, "applied") : null, cs.applied_revision ? el("dd", {}, `revision ${cs.applied_revision}`) : null)),
       cs.receipt ? el("section", { class: "receipt-stub", "aria-label": "Receipt" }, el("span", { class: "seal-mark", "aria-hidden": "true" }),
         el("span", { class: "mono" }, `#${cs.receipt.seq} · ${cs.receipt.hash.slice(0, 10)}…`), el("span", {}, cs.decided_by ? ` signed by ${cs.decided_by_name ?? cs.decided_by.replace(/^user:/, "")}` : " signed")) : null,
-      el("p", { class: "rv-keys muted" }, el("kbd", {}, "a"), " approve  ", el("kbd", {}, "r"), " request changes  ", el("kbd", {}, "j"), el("kbd", {}, "k"), " tables"));
+      el("p", { class: "rv-keys muted" }, ...(viewOnly ? [] : [el("kbd", {}, "a"), " approve  ", el("kbd", {}, "r"), " request changes  "]), el("kbd", {}, "j"), el("kbd", {}, "k"), " tables"));
     page.replaceChildren(
       el("header", { class: "rv-head" },
         el("a", { class: "rv-back", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "← Review"),
@@ -213,16 +221,17 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         side),
       el("footer", { class: "rv-bar" },
         el("span", { class: "rv-sentence" }, sentence(cs)),
-        cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
-        pending || cs.state === "stale" ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
-        pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
+        viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
+        !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
+        !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
+        !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
           title: failing().length ? "A tie-out check fails with this change" : undefined }, approveLabel(cs)) : null));
   };
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }
     if (e.metaKey || e.ctrlKey || e.altKey || (e.target as HTMLElement).closest("input, textarea, select, [role=dialog]")) return;
-    if (e.key === "a") { e.preventDefault(); void approve(); }
-    else if (e.key === "r") { e.preventDefault(); void requestChanges(); }
+    if (e.key === "a" && !viewOnly) { e.preventDefault(); void approve(); }
+    else if (e.key === "r" && !viewOnly) { e.preventDefault(); void requestChanges(); }
     else if ((e.key === "j" || e.key === "k") && cs.samples.length > 1) { current = (current + (e.key === "j" ? 1 : cs.samples.length - 1)) % cs.samples.length; draw(); }
   };
   document.addEventListener("keydown", keys);
