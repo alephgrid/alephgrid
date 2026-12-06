@@ -333,6 +333,17 @@ label asks the owner to confirm it is them. The Agent connections dialog shows e
 connection's label and today's reads against its budget. Details: MCP.md, "Column labels and
 masked reads" and "Read budgets and the read audit".
 
+## Integrations
+
+Space owners set up how the systems around agents work with a space under **Integrations…**
+in its menu ([INTEGRATIONS.md](INTEGRATIONS.md)). Each change needs a recent sign-in and is in
+the audit log.
+
+- **Gateway hooks** (`/api/spaces/{id}/hooks`): a gateway asks before a tool runs, and writes
+  become changesets. Each hook makes its own agent connection, acting for the owner who made it;
+  revoking the hook revokes the connection. Audit: `gateway_hook_created`, `gateway_hook_changed`,
+  `gateway_hook_revoked`, and `agent_hook_call` for each call.
+
 ## Realms
 
 A realm is a separate tenant on one server: its own people, organizations, sign-in, agent

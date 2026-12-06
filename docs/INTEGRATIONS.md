@@ -1,0 +1,209 @@
+# Integrations
+
+Alephgrid sits behind the systems around your agents. This page says how to connect each
+one. Space owners set integrations up under **Integrations…** in a space's menu, or with the
+API listed at `/api/openapi.json`.
+
+Every outbound address here comes from the operator (server flags) or a space owner, never
+from an agent. Addresses an owner gives are checked like lake endpoints: https on a plain host,
+and every address the host resolves to must be public (not this machine, a private network, a
+link-local or a cloud metadata address). The checked address is used for the request, so a new
+DNS answer cannot redirect it. An operator whose services sit on an internal network starts the
+server with `--allow-private-integration-endpoints`.
+
+## Gateway hooks: writes become changesets
+
+A gateway that sits between an agent and its tools can ask Alephgrid before a tool runs. The
+hook answers one of three things:
+
+- **allow**: a read, or a tool the rules let through. The gateway runs the tool.
+- **pending changeset**: a write the rules map to a workbook. Alephgrid proposes it as a
+  changeset, exactly as an agent's `propose_sql_change` or `propose_append_rows` would: the
+  change is previewed, masks, budgets, checks and approval rules apply, and a person reviews it.
+  The original tool call does not run. The agent is told `Pending changeset <id>` and where a
+  person reviews it.
+- **deny**: anything else, with a plain reason the agent sees.
+
+With linked Postgres tables and write-back on, an approved changeset is written to the source
+by Alephgrid, each row only if it is still as the preview saw it. So the gateway's tool can keep
+a read-only database role, and writes go through review.
+
+### Make a hook
+
+1. Under **Integrations… → New gateway hook**, name the hook, choose the gateway and the
+   workbook its changes go to.
+2. Choose how the gateway proves it is itself: a bearer secret, a signature with a shared
+   secret, or a client certificate (see "Authentication" below).
+3. Write the rules (below), then **Make hook**. Copy the hook URL and the secret. The secret is
+   shown once.
+
+Each hook has its own agent connection (shown under Agent connections as "… (gateway hook)"),
+acting for the owner who made it. Its scopes are read and propose. Its workbooks are the ones
+the rules name. Its column label, read budget and exposure budgets can be set there like any
+connection's. Its tool calls show in its Activity, as `hook:<tool>`. Revoking the hook revokes
+the connection, and the gateway's calls are refused from then on.
+
+### Rules
+
+The first rule whose `tool` matches decides. A trailing `*` matches every name with that
+beginning. A tool no rule names is refused, unless `allow_unmatched` is true.
+
+```json
+{
+  "allow_unmatched": false,
+  "rules": [
+    { "tool": "execute_sql", "kind": "sql", "workbook": "WORKBOOK_ID", "sql_arg": "query" },
+    { "tool": "insert_rows", "kind": "append", "workbook": "WORKBOOK_ID", "table_arg": "table", "rows_arg": "rows" },
+    { "tool": "update_order", "kind": "update", "workbook": "WORKBOOK_ID", "table": "orders", "key_arg": "where", "values_arg": "set" },
+    { "tool": "delete_order", "kind": "delete", "workbook": "WORKBOOK_ID", "table": "orders", "key_arg": "where" },
+    { "tool": "list_*", "kind": "read" },
+    { "tool": "send_email", "kind": "deny", "reason": "Email is not sent from this agent." }
+  ]
+}
+```
+
+| Kind | What happens |
+| --- | --- |
+| `read` | The tool runs. |
+| `deny` | Refused with `reason`. |
+| `sql` | The SQL text (at `sql_arg`; default `sql`, then `query`, then `statement`) is classified without running it. A read runs (unless `allow_reads` is false). `INSERT`, `UPDATE` and `DELETE` become a changeset. Anything else is refused: schema changes, grants, settings, several statements in one call. |
+| `append` | The rows (at `rows_arg`: a list of objects, one object, or `{columns, rows}`) are added to the table (`table`, or the name at `table_arg`), at most 5,000 per call. |
+| `update` | The rows matching the key object (at `key_arg`) get the values object (at `values_arg`). The change is an `UPDATE` with every value passed as a parameter. |
+| `delete` | The rows matching the key object are removed. |
+
+Argument paths are dotted (`params.sql`, `rows.0`). The workbook's tables must have the names
+the tool uses: link the source tables into the workbook under those names. SQL is previewed in
+the workbook's engine, so a statement that uses features the engine lacks is refused with the
+engine's reason.
+
+The hook answers within about four seconds. A preview that takes longer goes on: the agent is
+told the change is being recorded and to send the same call again, which then returns the
+changeset id. Retries never make a second changeset: the gateway's call id (or, when it has
+none, the tool and arguments within the hour) is the changeset's operation id.
+
+### Authentication
+
+- **Bearer secret**: `Authorization: Bearer <secret>`. Gateways that cannot send headers of
+  ours (Docker MCP Gateway, ContextForge) put it in the hook URL instead: `…?key=<secret>`. Keep
+  such URLs out of logs.
+- **Signature**: an HMAC-SHA256 of the request body with a shared secret, in the gateway's own
+  header (below). Alephgrid's own shape uses `X-Alephgrid-Signature: t=<unix seconds>,v1=<hex
+  HMAC-SHA256 of "t.body">`, refused when older than five minutes or seen before. For gateways
+  that make the secret themselves (Obot, Composio), paste their secret when making the hook.
+- **Client certificate**: Alephgrid does not terminate TLS. Your TLS proxy verifies the
+  gateway's certificate and forwards it in a header (RFC 9440 `Client-Cert: :<base64 DER>:`, or
+  URL-encoded PEM). The operator names that header with `--hook-client-cert-header`; the hook
+  pins the certificate's SHA-256 fingerprint. Use it only when every request reaches Alephgrid
+  through that proxy and the proxy replaces the header on every request.
+
+An unknown hook, a revoked hook and a wrong credential all get the same 401.
+
+### Arcade (contextual access)
+
+1. In the Arcade dashboard, add a contextual access extension whose base URL is the hook URL.
+   Authentication: bearer, with the hook's secret (or mTLS through your proxy).
+2. Enable only the **pre-execution** hook (path `/pre`). Set its failure mode to fail closed.
+   The default 5-second timeout fits; raise it if previews of large tables take longer.
+3. Tool names arrive as `Toolkit.Name` (for example `Postgres.ExecuteQuery`); write rules for
+   those names. Inputs are the tool's arguments.
+
+The hook answers `{"code": "OK"}` to allow, and `{"code": "CHECK_FAILED", "error_message":
+"Pending changeset …"}` for a changeset or a refusal, so the agent reads why the tool did not
+run. The post-execution and access paths, if enabled, are let through. `GET …/health` answers.
+
+### Docker MCP Gateway (before interceptor)
+
+Start the gateway with:
+
+```sh
+docker mcp gateway run --interceptor "before:http:https://grid.example.com/hooks/HOOK_ID?key=SECRET"
+```
+
+Use a bearer hook (the gateway sends no headers). An empty answer lets the tool run; otherwise
+the answer is the tool's result: `Pending changeset …` (with `structuredContent` naming the
+changeset) or the refusal (`isError: true`). This interceptor is a beta feature of the gateway,
+and at the time of writing it only works over its stdio transport: on its streaming
+transports the gateway fails to send the request.
+
+### Obot (webhook filter)
+
+1. Add an HTTP webhook filter with the hook URL, selecting `tools/call` on the servers to
+   govern, and set a signing secret there.
+2. Make the hook with **Signature** and paste that secret.
+
+Obot signs the body with `X-Obot-Signature-256` (hex HMAC-SHA256). A 2xx answer lets the
+request through; any other message passes untouched. For a changeset or a refusal the hook
+answers 403 with the message as its body, which Obot passes to the agent as the reason the call
+was blocked.
+
+### ContextForge (external plugin)
+
+Add an external plugin served by the hook:
+
+```yaml
+plugins:
+  - name: Alephgrid
+    kind: external
+    hooks: ["tool_pre_invoke"]
+    mode: sequential
+    on_error: fail
+    mcp:
+      proto: STREAMABLEHTTP
+      url: "https://grid.example.com/hooks/HOOK_ID?key=SECRET"
+```
+
+The hook speaks the plugin protocol over MCP: `get_plugin_config` and `invoke_hook`. For a
+changeset or a refusal it returns `continue_processing: false` with a violation
+(`PENDING_CHANGESET` or `ALEPHGRID_DENY`) whose description the agent sees. For mTLS, use
+the plugin's `mcp.tls` settings towards your proxy and a client-certificate hook instead of
+`?key=`.
+
+### AWS AgentCore Gateway (REQUEST interceptor)
+
+The gateway calls a Lambda function, not a URL. Deploy a small function that forwards the
+event and returns the answer unchanged, and attach it as the gateway's REQUEST interceptor
+(`passRequestHeaders: true` lets the hook name the caller from the bearer token's `sub`):
+
+```python
+import json, os, urllib.request
+
+def handler(event, context):
+    req = urllib.request.Request(os.environ["HOOK_URL"], data=json.dumps(event).encode(), method="POST",
+        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["HOOK_SECRET"]})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read())
+```
+
+Keep the secret in AWS Secrets Manager or an encrypted environment variable. Tool names arrive
+as `target___tool`. To allow, the hook returns the request unchanged
+(`transformedGatewayRequest`); otherwise it returns `transformedGatewayResponse` with a tool
+result, and the target is not called. Pair it with a Cedar policy that forbids direct writes, so
+a misconfigured interceptor cannot let them through.
+
+### Composio (before_execute webhook)
+
+1. In the project settings, set the tool execution webhook to the hook URL and copy the webhook
+   secret. Make the hook with **Signature** and paste that secret.
+2. In each session's hooks, add a `before_execute` hook with a `webhook` handler and
+   `fallback_action: "block"`.
+
+Composio signs with `webhook-id`, `webhook-timestamp` and `webhook-signature` (HMAC-SHA256 of
+`id.timestamp.body`); requests older than five minutes and repeated ids are refused. Tool names
+are tool slugs (`GMAIL_SEND_EMAIL`); proxied HTTP requests arrive as `proxy.<toolkit>`. The hook
+answers `{"action": "continue"}` or `{"action": "block", "message": "Pending changeset …"}`.
+
+### Any other gateway
+
+POST JSON to the hook URL:
+
+```json
+{ "tool": "execute_sql", "arguments": { "query": "UPDATE orders SET status = 'shipped' WHERE id = 7" },
+  "call_id": "call-123", "user": "ana@example.com", "agent": "billing-bot", "trace": "4bf92f3577b34da6a3ce929d0e0e4736" }
+```
+
+The answer is `{"decision": "allow"}`, `{"decision": "deny", "message": "…"}`, or
+`{"decision": "pending", "message": "Pending changeset …", "changeset": "…", "workbook": "…",
+"state": "pending", "review_url": "…"}`.
+
+Gateways that can only allow or deny (no callout with a message) can still send agents here:
+deny direct writes in the gateway's policy, and give agents Alephgrid's MCP server for changes.

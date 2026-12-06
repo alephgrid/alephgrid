@@ -281,6 +281,15 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
 
 The protocol is written up as an open draft: [spec/governed-changes.md](spec/governed-changes.md).
 
+## Behind a gateway
+
+An agent that reaches its tools through a gateway can be governed without talking to
+Alephgrid at all: the gateway calls a **pre-execution hook** before each tool runs, and a write
+the space's rules map to a workbook becomes a changeset. The agent reads `Pending changeset
+<id>` as the tool's answer (or as the reason it was refused, on gateways that can only refuse).
+Each hook has its own agent connection, so everything above applies to it: scopes, labels,
+budgets, checks, approval rules, receipts. Setup per gateway: [INTEGRATIONS.md](INTEGRATIONS.md).
+
 ## Lake data
 
 `list_lake_connections`, `browse_lake` and `query_lake` read Iceberg catalogs, S3 Parquet and

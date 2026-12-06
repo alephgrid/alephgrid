@@ -222,6 +222,7 @@ pub fn bindings() -> String {
         alephgrid_core::sampling::Stratum, alephgrid_core::sampling::SampledRow, alephgrid_core::sampling::SampleDraw, alephgrid_core::sampling::SampleDecision, alephgrid_core::sampling::SampleEvaluation,
         BackupListing, BackupStatus, Verified,
         ControlSpace, ControlMember, ControlAgent, ControlToken, ControlBackups, ControlsReport,
+        crate::integrations::hooks::HookRuleKind, crate::integrations::hooks::HookRule, crate::integrations::hooks::HookRules, crate::integrations::hooks::HookAuth, crate::integrations::hooks::GatewayHook,
     );
     out.push_str("\n/** Result type of each operation. */\nexport interface Results {\n");
     for (op, ty) in RESULTS {

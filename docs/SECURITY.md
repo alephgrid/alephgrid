@@ -203,6 +203,32 @@ The same holds for Snowflake, BigQuery, Salesforce, Google Sheets and Excel onli
   started it and expires in ten minutes. A person's own identity (`on_behalf_of`) is used only
   for reads, as a token this server signs for that person.
 
+## Integrations
+
+Integrations ([INTEGRATIONS.md](INTEGRATIONS.md)) connect the server to gateways, identity
+providers, observability and recovery tools. What holds:
+
+* **No URLs from agents.** Every outbound address comes from a server flag or a space owner.
+  Owner addresses must be https on a plain host whose every address is public (no loopback,
+  private, link-local or metadata addresses) unless the operator starts the server with
+  `--allow-private-integration-endpoints`; the checked address is pinned for the request; no
+  proxy, no redirects, a timeout and a cap on what is read back.
+* **Gateway hooks authenticate per hook.** A bearer secret is stored as a keyed hash. A
+  signing secret must be readable to check signatures, so it is sealed under the `enc` key with
+  its own purpose, like lake credentials. Signed requests with a timestamp are refused when
+  older than five minutes or seen before. A client certificate is accepted only from the header
+  the operator names (`--hook-client-cert-header`, RFC 9440), pinned by fingerprint; this trusts
+  the TLS proxy, so it is safe only when every request goes through that proxy. Gateways that
+  cannot send headers carry the bearer secret in the URL (`?key=`); such URLs are secrets.
+  Unknown, revoked and unauthenticated hooks get the same 401.
+* **A hook is an agent connection.** Its changes are proposals with the connection's scopes,
+  workbooks, column label and budgets; it never applies anything. Reads it allows run in the
+  gateway's tool, not here: the hook classifies SQL without running it and is not a SQL
+  firewall. Give the gateway's tool a read-only role and let writes reach the source only
+  through approved changesets (write-back).
+* **What a hook tells the gateway**: the decision, the changeset id, its review link and
+  state, and the change as authorization details; never rows or values.
+
 ## Evidence packs
 
 An evidence pack is what an auditor needs to check, outside Alephgrid, what changed in a

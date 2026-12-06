@@ -274,6 +274,18 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_TENANT", default_value = "organizations")]
     microsoft_oauth_tenant: String,
 
+    /// Let space owners point integrations (approval channels, receipt feeds, identity
+    /// providers' keys) at hosts on private networks or this machine, and allow plain http.
+    /// Off by default, for the same reason as lake endpoints.
+    #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_INTEGRATION_ENDPOINTS")]
+    allow_private_integration_endpoints: bool,
+
+    /// The header a TLS-terminating proxy puts a verified client certificate in (RFC 9440
+    /// Client-Cert), for gateway hooks that authenticate with mutual TLS. Set it only when
+    /// every request reaches the server through that proxy and the proxy replaces the header.
+    #[arg(long, env = "ALEPHGRID_HOOK_CLIENT_CERT_HEADER", value_name = "NAME")]
+    hook_client_cert_header: Option<String>,
+
     /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
     /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
     /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
@@ -387,6 +399,16 @@ struct Cli {
     /// GET /metrics. Instance admins can always read it; without a token nobody else can.
     #[arg(long, env = "ALEPHGRID_METRICS_TOKEN", hide_env_values = true)]
     metrics_token: Option<String>,
+}
+
+/// What the server flags say about integrations (docs/INTEGRATIONS.md).
+fn integration_settings(cli: &Cli) -> Result<alephgrid_server::integrations::Settings> {
+    let header = match cli.hook_client_cert_header.as_deref().map(str::trim) {
+        Some(h) if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => anyhow::bail!("--hook-client-cert-header takes a header name"),
+        Some(h) => Some(h.to_ascii_lowercase()),
+        None => None,
+    };
+    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header })
 }
 
 /// `alephgrid diagnose [server flags] [--out FILE]`.
@@ -704,6 +726,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
             microsoft_tenant: cli.microsoft_oauth_tenant.clone(),
         });
     }
+    alephgrid_server::integrations::configure(&integration_settings(cli)?);
     if let Some(url) = &cli.control_db {
         if !url.starts_with("postgres://") && !url.starts_with("postgresql://") && !url.contains("dbname=") {
             anyhow::bail!("--control-db takes a PostgreSQL URL (postgres://…) or a libpq string with dbname=");

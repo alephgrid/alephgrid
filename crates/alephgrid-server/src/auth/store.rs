@@ -656,6 +656,7 @@ impl Store {
         let conn = alephgrid_core::storage::connect_locked(path, &lock).with_context(|| format!("opening the control database {}", path.display()))?;
         conn.execute_batch("SET memory_limit = '128MB'; SET threads = 1;")?;
         conn.execute_batch(DDL)?;
+        conn.execute_batch(crate::integrations::DDL)?;
         Store::finish_open(conn, path, dir, key)
     }
 
@@ -694,7 +695,7 @@ impl Store {
         conn.execute_batch("USE ctl; SET pg_experimental_filter_pushdown = true;")?;
         // DDL runs natively in Postgres (it understands IF NOT EXISTS on columns), then the
         // engine forgets what it knew of the schema.
-        for stmt in DDL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        for stmt in DDL.split(';').chain(crate::integrations::DDL.split(';')).map(str::trim).filter(|s| !s.is_empty()) {
             conn.execute(&format!("CALL postgres_execute('ctl', {})", lit(stmt)), []).with_context(|| format!("preparing the shared control database: {}", stmt.lines().next().unwrap_or("")))?;
         }
         conn.execute_batch("CALL pg_clear_cache();")?;

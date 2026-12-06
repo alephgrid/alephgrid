@@ -237,6 +237,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/lake", get(crate::governance::lake::routes::list).post(crate::governance::lake::routes::create))
         .route("/api/spaces/{id}/policy", get(crate::governance::policy::routes::get).put(crate::governance::policy::routes::put))
         .route("/api/spaces/{id}/trust", get(crate::governance::trust::routes::get).put(crate::governance::trust::routes::put))
+        .route("/api/spaces/{id}/hooks", get(crate::integrations::hooks::list).post(crate::integrations::hooks::create))
+        .route("/api/spaces/{id}/hooks/{hook}", axum::routing::put(crate::integrations::hooks::update).delete(crate::integrations::hooks::revoke))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
         .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
@@ -385,7 +387,10 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/scim/v2/Groups", get(crate::auth::scim::list_groups).post(crate::auth::scim::create_group))
         .route("/scim/v2/Groups/{id}", get(crate::auth::scim::get_group).put(crate::auth::scim::replace_group).patch(crate::auth::scim::patch_group).delete(crate::auth::scim::delete_group))
         // L.04: agents authenticate with their own connection token, in every auth mode.
-        .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete));
+        .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete))
+        // Gateways ask before a tool runs; each hook checks its own credential (docs/INTEGRATIONS.md).
+        .route("/hooks/{id}", post(crate::integrations::hooks::call))
+        .route("/hooks/{id}/{phase}", post(crate::integrations::hooks::call_phase).get(crate::integrations::hooks::health));
     // Each realm authenticates its own requests behind the dispatcher.
     #[cfg(feature = "realms")]
     let public = public

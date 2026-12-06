@@ -1884,6 +1884,77 @@ from_ms: number, to_ms: number, spaces: Array<ControlSpace>, members: Array<Cont
  */
 configuration_changes: Array<AuditEvent>, backups: ControlBackups, };
 
+export type HookRuleKind = "read" | "deny" | "sql" | "append" | "update" | "delete";
+
+export type HookRule = { 
+/**
+ * The tool's name as the gateway sends it; a trailing `*` matches every name with that
+ * beginning.
+ */
+tool: string, kind: HookRuleKind, 
+/**
+ * The workbook its changes go to (every kind that writes).
+ */
+workbook?: string, 
+/**
+ * The table, when the tool always writes the same one.
+ */
+table?: string, 
+/**
+ * Where the table name is in the arguments (a dotted path), when the tool names it.
+ */
+table_arg?: string, 
+/**
+ * Where the SQL is (`sql`); default `sql`, then `query`, then `statement`.
+ */
+sql_arg?: string, 
+/**
+ * Where the rows are (`append`): a list of objects, one object, or `{columns, rows}`.
+ */
+rows_arg?: string, 
+/**
+ * Where the key is (`update`, `delete`): an object of column and value.
+ */
+key_arg?: string, 
+/**
+ * Where the new values are (`update`): an object of column and value.
+ */
+values_arg?: string, 
+/**
+ * `sql`: whether a read statement runs (default) or is refused.
+ */
+allow_reads?: boolean, 
+/**
+ * `deny`: what the agent is told.
+ */
+reason?: string, };
+
+export type HookRules = { rules: Array<HookRule>, 
+/**
+ * What happens to a tool no rule names: refused (default) or let through.
+ */
+allow_unmatched: boolean, };
+
+export type HookAuth = "hmac" | "bearer" | "mtls";
+
+export type GatewayHook = { id: string, space_id: string, name: string, 
+/**
+ * Which gateway's request shape it speaks (docs/INTEGRATIONS.md).
+ */
+adapter: string, auth: HookAuth, 
+/**
+ * `mtls`: the pinned certificate's SHA-256 (hex).
+ */
+cert_sha256?: string, 
+/**
+ * The agent connection its changesets are proposed by.
+ */
+connection_id: string, rules: HookRules, 
+/**
+ * Where the gateway sends requests (needs `--public-url` to be absolute).
+ */
+url: string, created_by: string, created_at: number, revoked_at?: number, last_used?: number, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

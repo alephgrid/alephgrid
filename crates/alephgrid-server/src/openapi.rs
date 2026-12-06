@@ -43,6 +43,10 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("PUT", "/api/spaces/{id}/policy", "spaces", "Replace approval rules (owners; receipt)", "session", "write"),
     ("GET", "/api/spaces/{id}/trust", "spaces", "Overwrite guard and trust settings", "session", "read"),
     ("PUT", "/api/spaces/{id}/trust", "spaces", "Set the overwrite guard (owners; receipt)", "session", "write"),
+    ("GET", "/api/spaces/{id}/hooks", "integrations", "Gateway hooks of a space (owners)", "session", "read"),
+    ("POST", "/api/spaces/{id}/hooks", "integrations", "Make a gateway hook and its agent connection (owners, recent sign-in; secret shown once)", "session", "write"),
+    ("PUT", "/api/spaces/{id}/hooks/{hook}", "integrations", "Replace a gateway hook's rules (owners, recent sign-in)", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/hooks/{hook}", "integrations", "Revoke a gateway hook and its connection", "session", "write"),
     ("POST", "/api/spaces/{id}/lake", "spaces", "Create", "session", "write"),
     ("DELETE", "/api/spaces/{id}/lake/{conn}", "spaces", "Revoke", "session", "write"),
     ("POST", "/api/spaces/{id}/lake/{conn}/test", "spaces", "Test", "session", "write"),
@@ -173,6 +177,9 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/mcp", "agents", "MCP endpoint (JSON-RPC; tools listed under x-mcp-tools)", "agent", "read"),
     ("GET", "/mcp", "agents", "MCP server-sent stream (not offered: 405)", "agent", "read"),
     ("DELETE", "/mcp", "agents", "MCP session end (stateless: 405)", "agent", "read"),
+    ("POST", "/hooks/{id}", "integrations", "Pre-execution hook: a gateway asks before a tool runs; a write becomes a pending changeset (the hook's own credential)", "hook", "propose"),
+    ("POST", "/hooks/{id}/{phase}", "integrations", "Pre-execution hook at a per-phase path (only pre decides)", "hook", "propose"),
+    ("GET", "/hooks/{id}/{phase}", "integrations", "Health answer for gateways that poll one", "none", "read"),
     ("GET", "/oauth/authorize", "oauth", "Authorize", "none", "read"),
     ("POST", "/oauth/token", "oauth", "Token", "none", "write"),
     ("POST", "/oauth/revoke", "oauth", "Revoke", "none", "write"),
@@ -255,6 +262,7 @@ pub fn document(base: &str) -> Value {
             "agent" => json!([{ "agentToken": [] }, { "oauth": ["read"] }]),
             "scim" => json!([{ "scimToken": [] }]),
             "ticket" => json!([{ "ticket": [] }]),
+            "hook" => json!([{ "hookSecret": [] }, { "hookSignature": [] }]),
             _ => json!([{ "session": [] }, { "serviceToken": [] }]),
         };
         let mut op = json!({
@@ -309,6 +317,8 @@ pub fn document(base: &str) -> Value {
                 "serviceToken": { "type": "http", "scheme": "bearer", "description": "agt_… service token (read-only)." },
                 "ticket": { "type": "http", "scheme": "bearer", "description": "A PASETO v4.public ticket from a trusted node (keys at /.well-known/alephgrid/keys.json)." },
                 "scimToken": { "type": "http", "scheme": "bearer", "description": "ags_… SCIM provisioning token (POST /api/admin/scim/token)." },
+                "hookSecret": { "type": "http", "scheme": "bearer", "description": "A gateway hook's bearer secret (or ?key= for gateways that send no headers)." },
+                "hookSignature": { "type": "apiKey", "in": "header", "name": "X-Alephgrid-Signature", "description": "An HMAC-SHA256 of the body with the hook's secret, in the gateway's own signature header (docs/INTEGRATIONS.md)." },
                 "agentToken": { "type": "http", "scheme": "bearer", "description": "agc_… agent connection (loopback only unless allowed), or ago_… OAuth access token." },
                 "oauth": {
                     "type": "oauth2",

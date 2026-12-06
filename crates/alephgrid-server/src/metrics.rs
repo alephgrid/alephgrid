@@ -60,6 +60,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("alephgrid_backups_total", "counter", "Online backups attempted, by trigger (schedule, manual) and result (ok, failed)."),
     ("alephgrid_backup_seconds", "histogram", "Time an online backup took."),
     ("alephgrid_token_cache_total", "counter", "Agent token checks answered by the verified cache (hit) or the store (miss)."),
+    ("alephgrid_hook_decisions_total", "counter", "Gateway hook answers, by decision (allow, deny, pending)."),
 ];
 
 /// Changeset events counted in `alephgrid_changesets_total`.
