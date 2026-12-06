@@ -101,7 +101,7 @@ it, no protection from conflicts in meaning that no check states, no schema chan
 table per target, and how far tamper evidence goes, is in
 **[docs/GUARANTEES.md](docs/GUARANTEES.md)**.
 
-## Controls people asked for
+## Controls
 
 - **Approval rules per space**: ask for several people, refuse some changes, or approve in
   advance, within limits, for agents that have earned it. Automatic approval is off by default
