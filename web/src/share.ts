@@ -9,7 +9,7 @@ import { membersDialog } from "./account";
 import { rulesDialog } from "./policy";
 import { el, openModal, toast, toastError } from "./ui";
 
-const ROLE: Record<string, string> = { viewer: "can view", editor: "can edit", owner: "owns the space" };
+const ROLE: Record<string, string> = { viewer: "can view", auditor: "can view and export evidence", editor: "can edit", owner: "owns the space" };
 
 export async function shareDialog(workbook: { id: string; name: string; space: string }, history: () => void): Promise<void> {
   let me: Me | null = null, space: SpaceListing | undefined;

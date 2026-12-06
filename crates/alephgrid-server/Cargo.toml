@@ -51,6 +51,8 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
+# Evidence packs are zip archives (the engine already builds this crate for XLSX files).
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

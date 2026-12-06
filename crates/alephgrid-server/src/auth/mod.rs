@@ -2,8 +2,10 @@
 //!
 //! * An **organization** has members (`admin` or `member`) and owns **spaces**; a space
 //!   holds workbooks (each `workbook.json` names its space).
-//! * A space grants roles (`owner`, `editor`, `viewer`) to users and to identity-provider
-//!   groups. Organization admins are owners of every space of their organization; the
+//! * A space grants roles (`owner`, `editor`, `auditor`, `viewer`) to users and to
+//!   identity-provider groups. An `auditor` reads like a viewer and may also export the
+//!   space's evidence (receipts, changesets, decisions); it never changes or decides
+//!   anything. Organization admins are owners of every space of their organization; the
 //!   instance admin (made at setup) is an admin of every organization. Only members of the
 //!   organization receive a space's roles, directly or through a group.
 //! * A request acts as a [`Principal`]: the local user (`--auth local`, loopback only), a
@@ -71,6 +73,10 @@ pub const IDENTITY_HEADERS: &[&str] =
 #[serde(rename_all = "snake_case")]
 pub enum SpaceRole {
     Viewer,
+    /// Reads like a viewer and exports evidence (receipts, changesets, decisions, history).
+    /// Never edits, decides, publishes, creates agents or changes settings. It ranks below
+    /// `editor`: a person with both an auditor and an editor grant is an editor.
+    Auditor,
     Editor,
     Owner,
 }
@@ -79,6 +85,7 @@ impl SpaceRole {
     pub fn as_str(self) -> &'static str {
         match self {
             SpaceRole::Viewer => "viewer",
+            SpaceRole::Auditor => "auditor",
             SpaceRole::Editor => "editor",
             SpaceRole::Owner => "owner",
         }
@@ -87,15 +94,25 @@ impl SpaceRole {
     pub fn parse(s: &str) -> Option<SpaceRole> {
         match s {
             "viewer" => Some(SpaceRole::Viewer),
+            "auditor" => Some(SpaceRole::Auditor),
             "editor" => Some(SpaceRole::Editor),
             "owner" => Some(SpaceRole::Owner),
             _ => None,
         }
     }
 
-    /// Whether this role may do `cap`.
+    /// Whether this role may do `cap`. Evidence is for owners and auditors only: an editor
+    /// outranks an auditor but does not audit.
     pub fn allows(self, cap: Cap) -> bool {
-        self >= cap.least_role()
+        match cap {
+            Cap::Audit => matches!(self, SpaceRole::Auditor | SpaceRole::Owner),
+            _ => self >= cap.least_role(),
+        }
+    }
+
+    /// Whether the role only reads (viewer, auditor).
+    pub fn read_only(self) -> bool {
+        self < SpaceRole::Editor
     }
 }
 
@@ -154,6 +171,9 @@ pub enum Cap {
     /// Approve or reject what agents propose (the space's `decide_role`, owner by default).
     /// Only people hold it: tokens are refused whatever their role.
     Decide,
+    /// Export evidence: receipts with the keys to verify them, changesets, decisions and
+    /// history over a period (owners and auditors).
+    Audit,
 }
 
 impl Cap {
@@ -162,6 +182,8 @@ impl Cap {
             Cap::View | Cap::Query | Cap::Export => SpaceRole::Viewer,
             Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook => SpaceRole::Editor,
             Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide => SpaceRole::Owner,
+            // Not by rank: see [`SpaceRole::allows`].
+            Cap::Audit => SpaceRole::Auditor,
         }
     }
 
@@ -179,6 +201,7 @@ impl Cap {
             Cap::ManageSpace => "rename or delete this space",
             Cap::ChooseCompute => "choose compute profiles in this space",
             Cap::Decide => "decide on agent proposals in this space",
+            Cap::Audit => "export evidence from this space",
         }
     }
 }

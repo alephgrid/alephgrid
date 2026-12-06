@@ -322,6 +322,20 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     backup_to: Option<PathBuf>,
 
+    /// Where online backups go: scheduled ones (--backup-every) and those made from
+    /// Administration. Default: `.backups` in the data directory. Put it on another disk.
+    #[arg(long, env = "ALEPHGRID_BACKUP_DIR", value_name = "DIR")]
+    backup_dir: Option<PathBuf>,
+
+    /// Make an online backup this often while the server runs, e.g. "6h", "30m", "1d"
+    /// (at least a minute). Default: only when asked.
+    #[arg(long, env = "ALEPHGRID_BACKUP_EVERY", value_name = "INTERVAL", value_parser = alephgrid_server::backup::parse_every)]
+    backup_every: Option<Duration>,
+
+    /// Online backups kept; older ones are removed after each new one.
+    #[arg(long, env = "ALEPHGRID_BACKUP_KEEP", value_name = "COUNT", default_value_t = 5)]
+    backup_keep: usize,
+
     /// Restore the backup in this directory into --data-dir (which must be empty), then exit.
     #[arg(long, value_name = "DIR", conflicts_with = "backup_to")]
     restore_from: Option<PathBuf>,
@@ -399,6 +413,14 @@ async fn main() -> Result<()> {
             init_logging(LogFormat::Text);
             return alephgrid_server::governance::ledger::command(std::env::args().skip(2).collect());
         }
+        Some("backup") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::backup::command(std::env::args().skip(2).collect());
+        }
+        Some("evidence") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::evidence::command(std::env::args().skip(2).collect());
+        }
         Some("python-runtime") => {
             init_logging(LogFormat::Text);
             return python_runtime_command();
@@ -463,6 +485,7 @@ async fn main() -> Result<()> {
     let janitor = alephgrid_server::state::start_janitor(&state);
     let _cluster = alephgrid_server::cluster::start(&state)?;
     let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
+    let backups = alephgrid_server::backup::start_schedule(&state);
     let default_space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
 
     let mut open_path = String::new();
@@ -550,6 +573,10 @@ async fn main() -> Result<()> {
         }
     }
     janitor.abort();
+    if let Some(b) = backups {
+        // A backup cut short by the exit has no manifest: it is never listed or restored.
+        b.abort();
+    }
     let s = state.clone();
     tokio::task::spawn_blocking(move || s.checkpoint_all()).await?;
     tracing::info!("stopped cleanly");
@@ -685,6 +712,22 @@ fn build_config(cli: &Cli) -> Result<Config> {
     config.shutdown_grace = Duration::from_secs(cli.shutdown_grace);
     config.max_upload_bytes = cli.max_upload;
     config.max_workbook_bytes = cli.max_workbook_size;
+    if cli.backup_keep == 0 {
+        anyhow::bail!("--backup-keep must be at least 1");
+    }
+    config.backups_kept = cli.backup_keep;
+    config.backup_every = cli.backup_every;
+    config.backup_dir = match &cli.backup_dir {
+        Some(d) => {
+            let dir = std::path::absolute(d).with_context(|| format!("--backup-dir {}", d.display()))?;
+            let data = std::path::absolute(&cli.data_dir).unwrap_or_else(|_| cli.data_dir.clone());
+            if data.starts_with(&dir) {
+                anyhow::bail!("--backup-dir must not hold the data directory");
+            }
+            Some(dir)
+        }
+        None => None,
+    };
     config.max_message_bytes = cli.max_message as usize;
     config.request_timeout = Duration::from_secs(cli.request_timeout.max(1));
     config.job_timeout = Duration::from_secs(cli.job_timeout.max(1));

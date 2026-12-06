@@ -5,6 +5,7 @@ pub mod auth;
 pub mod backup;
 pub mod client;
 pub mod cluster;
+pub mod controls;
 pub mod diagnostics;
 pub mod governance;
 pub mod health;

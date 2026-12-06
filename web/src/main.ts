@@ -19,6 +19,8 @@ import { inboxPage, reviewPage } from "./review";
 import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
+import { canAudit, readOnly } from "./roles";
+import { evidenceDialog } from "./evidence";
 
 const app = document.getElementById("app")!;
 let current: WorkbookScreen | null = null;
@@ -236,7 +238,7 @@ function scopeTitle(scope: Scope): string {
 
 /** Spaces where the principal may create workbooks. */
 function writableSpaces(): SpaceListing[] {
-  return home.spaces.filter((s) => s.role !== "viewer");
+  return home.spaces.filter((s) => !readOnly(s.role));
 }
 
 /** Space that new workbooks land in, given the sidebar selection (the server picks otherwise). */
@@ -324,7 +326,7 @@ function renderHome(): void {
 
   const spaceItems = home.spaces.map((sp) => {
     const item = navItem(sp.id, sp.name, "folder");
-    if (sp.role === "viewer") item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, "view only"));
+    if (readOnly(sp.role)) item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, sp.role === "auditor" ? "auditor" : "view only"));
     item.addEventListener("contextmenu", (e) => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
     item.append(el("span", { class: "nav-more", role: "button", tabindex: "0", "aria-label": `${sp.name} options`, title: "Options",
       onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, "⋯"));
@@ -403,14 +405,14 @@ function renderHome(): void {
         const space = showSpace ? spaceName(w.space) : undefined;
         return el("div", { class: "wb-row", role: "row" },
           el("span", { role: "cell", class: "cell-center" },
-            el("button", { class: `star${w.starred ? " on" : ""}`, title: w.role === "viewer" ? "View only" : w.starred ? "Unstar" : "Star", disabled: w.role === "viewer",
+            el("button", { class: `star${w.starred ? " on" : ""}`, title: readOnly(w.role) ? "View only" : w.starred ? "Unstar" : "Star", disabled: readOnly(w.role),
               "aria-label": w.starred ? `Unstar ${w.name}` : `Star ${w.name}`, "aria-pressed": w.starred ? "true" : "false",
               onclick: () => toggleStar(w) }, w.starred ? "★" : "☆")),
           el("a", { role: "cell", class: "wb-name", href: `/w/${seg(w.id)}`, onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/w/${seg(w.id)}`); } },
             el("span", { class: "wb-icon" }, icon(w.summary?.tables ? "table" : "sheet")),
             el("strong", {}, w.name),
             space ? el("span", { class: "badge" }, space) : null,
-            w.role === "viewer" ? el("span", { class: "badge" }, "view only") : null),
+            readOnly(w.role) ? el("span", { class: "badge" }, "view only") : null),
           el("span", { role: "cell", class: "muted hide-sm" }, describeContents(w)),
           el("span", { role: "cell", class: "muted hide-sm num" }, bytes(w.size_bytes)),
           el("span", { role: "cell", class: "muted hide-xs", title: w.opened_at ? new Date(w.opened_at * 1000).toLocaleString() : "" }, relativeTime(w.opened_at)),
@@ -550,7 +552,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
         (x) => refusal(() => api.renameSpace(sp.id, x.name)));
       if (v) await reloadHome();
     } },
-    { label: "New workbook here", disabled: sp.role === "viewer" && "Viewers cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
+    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
     { label: "Library…", action: () => libraryDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name, role: w.role ?? undefined })),
       home.me ?? { kind: "local", instance_admin: true, orgs: [] }) },
   ];
@@ -561,6 +563,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
   }
   if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP, read-only", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) },
     { label: "Lake connections…", hint: "Iceberg, S3, warehouses", action: () => lakeDialog(sp) });
+  if (canAudit(sp.role)) items.push({ label: "Evidence pack…", hint: "receipts, changesets, decisions", action: () => evidenceDialog({ kind: "space", id: sp.id, name: sp.name }) });
   {
     const admin = !!home.me && home.me.kind !== "local" && isOrgAdmin(home.me, sp.org_id);
     items.push({ label: "Settings…", action: () => spaceSettingsDialog(sp, home.me ?? null,
@@ -589,7 +592,7 @@ async function toggleStar(w: WorkbookListing): Promise<void> {
 }
 
 function workbookMenu(w: WorkbookListing, x: number, y: number): void {
-  const viewer = w.role === "viewer";
+  const viewer = readOnly(w.role);
   const items: MenuItem[] = [
     { label: "Open", action: () => navigate(`/w/${seg(w.id)}`) },
     { label: "Open in new tab", action: () => window.open(`/w/${seg(w.id)}`, "_blank") },
@@ -614,6 +617,7 @@ function workbookMenu(w: WorkbookListing, x: number, y: number): void {
       if (v && v.space !== w.space) await reloadHome();
     } },
     { label: w.starred ? "Unstar" : "Star", disabled: viewer && "View only", action: () => toggleStar(w) },
+    ...(canAudit(w.role) ? [{ label: "Evidence pack…", action: () => evidenceDialog({ kind: "workbook", id: w.id, name: w.name }) }] : []),
     "sep",
     { label: "Delete", danger: true, disabled: viewer && "View only", action: async () => {
       if (!(await confirmDialog(`Move “${w.name}” to the trash?`, "Anyone who has it open is disconnected. You can restore it from Trash.", "Delete", () => api.remove(w.id)))) return;

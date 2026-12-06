@@ -9,13 +9,15 @@ import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, 
 import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, toastError } from "./ui";
 import { brandMark } from "./icons";
 import { bytes } from "./format";
+import { readOnly } from "./roles";
 
 type Navigate = (path: string) => void;
 type Config = Awaited<ReturnType<typeof api.config>>;
 
-const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", editor: "Editor", owner: "Owner" };
+const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", auditor: "Auditor", editor: "Editor", owner: "Owner" };
 const ROLE_HINT: Record<SpaceRole, string> = {
   viewer: "Open, read, query and download",
+  auditor: "Read like a viewer, and export evidence: receipts, changesets, decisions",
   editor: "Also change workbooks, add and delete them",
   owner: "Also manage members, tokens and the space",
 };
@@ -238,7 +240,7 @@ function roleSelect(value: string, roles: readonly string[], labels: Record<stri
   return s;
 }
 
-const SPACE_ROLES = ["viewer", "editor", "owner"] as const;
+const SPACE_ROLES = ["viewer", "auditor", "editor", "owner"] as const;
 const ORG_ROLES = ["member", "admin"] as const;
 
 /** Who has which role in a space; owners can change them. */
@@ -435,7 +437,7 @@ const KIND_LABEL = { query: "Query", view: "View", function: "Function" } as con
 /** A space's library (7.11): what its members published, to read and to add to a workbook. */
 export function libraryDialog(space: SpaceListing, workbooks: { id: string; name: string; role?: SpaceRole }[], me: Me): void {
   const canPublish = space.role === "owner" || (space.role === "editor" && space.publish_role !== "owner");
-  const writable = workbooks.filter((w) => w.role !== "viewer");
+  const writable = workbooks.filter((w) => !readOnly(w.role));
   panelDialog(`Library of “${space.name}”`, async function render(body) {
     const entries = await api.library(space.id);
     const act = async (f: () => Promise<unknown>, done?: string) => {

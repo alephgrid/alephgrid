@@ -1,10 +1,21 @@
 // U.04a / U.T05: commands a space role does not allow are disabled where they are offered, with
 // the reason, while the server still refuses them (docs/DESIGN.md, screen states).
 
+import type { SpaceRole } from "./protocol";
 import type { MenuItem } from "./ui";
 
 /** Why a viewer cannot use a command that changes the workbook. */
 export const VIEW_ONLY = "View only";
+
+/** Roles that only read: viewers and auditors (an auditor also exports evidence). */
+export function readOnly(role: SpaceRole | null | undefined): boolean {
+  return role === "viewer" || role === "auditor";
+}
+
+/** Roles that may export evidence packs: owners and auditors. */
+export function canAudit(role: SpaceRole | null | undefined): boolean {
+  return role === "owner" || role === "auditor";
+}
 
 /** Menus whose every command changes the workbook. */
 const CHANGING_MENUS = new Set(["Insert", "Format"]);

@@ -80,6 +80,12 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/admin/backups", "admin", "Create backup", "session", "write"),
     ("GET", "/api/admin/backups", "admin", "List backups", "session", "read"),
     ("DELETE", "/api/admin/backups/{name}", "admin", "Delete backup", "session", "write"),
+    ("GET", "/api/admin/backups/status", "admin", "Backup schedule and the last attempt", "session", "read"),
+    ("GET", "/api/admin/backups/{name}/verify", "admin", "Check a backup against its manifest", "session", "read"),
+    ("GET", "/api/admin/controls", "admin", "Controls report: members and roles, agent connections, service tokens, configuration changes, backups (instance admins)", "session", "read"),
+    ("GET", "/api/orgs/{id}/controls", "orgs", "Controls report of one organization (organization admins)", "session", "read"),
+    ("GET", "/api/workbooks/{id}/evidence", "workbooks", "Evidence pack of a workbook over a period (owners and auditors)", "session", "read"),
+    ("GET", "/api/spaces/{id}/evidence", "spaces", "Evidence pack of a space over a period (owners and auditors)", "session", "read"),
     ("GET", "/api/admin/audit", "admin", "Instance audit", "session", "read"),
     ("GET", "/api/admin/diagnostics", "admin", "Endpoint", "session", "read"),
     ("GET", "/api/agents", "agents", "List", "session", "read"),
@@ -191,6 +197,26 @@ fn parameters(path: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Query parameters of the routes that take them.
+fn query_parameters(path: &str) -> Vec<Value> {
+    let q = |name: &str, kind: &str, description: &str| json!({ "name": name, "in": "query", "required": false, "schema": { "type": kind }, "description": description });
+    let period = || {
+        vec![
+            q("from", "integer", "Start of the period, ms since the epoch (inclusive). Default: 90 days before `to`."),
+            q("to", "integer", "End of the period, ms since the epoch (inclusive). Default: now."),
+        ]
+    };
+    if path.ends_with("/evidence") {
+        period()
+    } else if path.ends_with("/controls") {
+        let mut v = vec![q("format", "string", "`json` (default) or `csv`."), q("section", "string", "With csv: spaces, members, agents, tokens, changes or backups.")];
+        v.extend(period());
+        v
+    } else {
+        Vec::new()
+    }
+}
+
 /// The OpenAPI 3.1 document for a server at `base`.
 pub fn document(base: &str) -> Value {
     let mut paths = Map::new();
@@ -220,9 +246,15 @@ pub fn document(base: &str) -> Value {
                 "404": { "description": "Not found (also when the caller may not see it)" }
             }
         });
-        let params = parameters(path);
+        let mut params = parameters(path);
+        params.extend(query_parameters(path));
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
+        }
+        if path.ends_with("/evidence") {
+            op["responses"]["200"] = json!({ "description": "The evidence pack: a zip archive with a README on how to verify it", "content": { "application/zip": { "schema": { "type": "string", "format": "binary" } } } });
+        } else if path.ends_with("/controls") {
+            op["responses"]["200"] = json!({ "description": "The controls report", "content": { "application/json": { "schema": { "type": "object" } }, "text/csv": { "schema": { "type": "string" } } } });
         }
         if matches!(*method, "POST" | "PUT" | "PATCH") {
             op["requestBody"] = json!({ "content": { "application/json": { "schema": { "type": "object" } } } });

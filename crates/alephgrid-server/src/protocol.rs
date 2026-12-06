@@ -14,7 +14,8 @@ use alephgrid_core::tools::{FormulaInspection, Rule, Transform, TransformPreview
 use alephgrid_core::reports::{Calculated, ChartKind, Dashboard, DashboardResult, Measure, Slicer, Tile, TileResult};
 use ts_rs::{Config, TS};
 
-use crate::backup::{BackupEntry, BackupManifest};
+use crate::backup::{BackupEntry, BackupListing, BackupManifest, BackupStatus, Verified};
+use crate::controls::{ControlAgent, ControlBackups, ControlMember, ControlSpace, ControlToken, ControlsReport};
 use crate::http::{ImportRequest, JobStatus, ProfileChoice, RuntimeAction, RuntimeRequest, UploadCreated};
 use crate::runtime::budget::{AllocationUsage, HostBudget, ResourceUsage};
 use crate::runtime::controller::RuntimeStatus;
@@ -211,6 +212,8 @@ pub fn bindings() -> String {
         HostBudget, AllocationUsage, ResourceUsage, BackupEntry, BackupManifest,
         alephgrid_core::Check, alephgrid_core::CheckResult, alephgrid_core::PeriodLock, alephgrid_core::LockVerification,
         crate::governance::policy::RuleAction, crate::governance::policy::RuleMatch, crate::governance::policy::PolicyRule, crate::governance::policy::SpacePolicy, crate::governance::policy::Approval,
+        BackupListing, BackupStatus, Verified,
+        ControlSpace, ControlMember, ControlAgent, ControlToken, ControlBackups, ControlsReport,
     );
     out.push_str("\n/** Result type of each operation. */\nexport interface Results {\n");
     for (op, ty) in RESULTS {

@@ -102,6 +102,29 @@ export async function http<T>(method: string, path: string, body?: unknown): Pro
   return res.json();
 }
 
+/**
+ * Download a file the server makes (an evidence pack, a report) with this window's
+ * credentials, under the name the server gives. Returns the response's headers.
+ */
+export async function downloadFile(path: string, fallbackName: string): Promise<Headers> {
+  const res = await fetch(path, { headers: localHeaders() });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error ?? msg; } catch { /* not json */ }
+    throw new HttpError(res.status, msg);
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return res.headers;
+}
+
 /** Thrown for an id that is not a plain path segment (SEC.06). */
 class BadId extends Error {}
 

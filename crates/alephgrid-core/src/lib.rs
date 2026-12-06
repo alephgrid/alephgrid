@@ -18,6 +18,7 @@ pub mod checks;
 pub mod locks;
 pub mod descriptions;
 pub mod labels;
+pub mod evidence;
 pub mod regions;
 pub mod faults;
 mod formula;

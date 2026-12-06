@@ -6,6 +6,7 @@ pub mod budgets;
 pub mod labels;
 pub mod changesets;
 pub mod controls;
+pub mod evidence;
 pub mod grant;
 pub mod lake;
 pub mod publish;

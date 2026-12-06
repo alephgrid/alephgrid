@@ -57,6 +57,8 @@ const HELP: &[(&str, &str, &str)] = &[
     ("alephgrid_mcp_tool_calls_total", "counter", "Agent tool calls, by tool and outcome."),
     ("alephgrid_changesets_total", "counter", "Changesets by what happened: proposed, applied, rejected, stale, withdrawn, reverted."),
     ("alephgrid_changeset_decision_seconds", "histogram", "Time from a changeset's proposal to a person's decision."),
+    ("alephgrid_backups_total", "counter", "Online backups attempted, by trigger (schedule, manual) and result (ok, failed)."),
+    ("alephgrid_backup_seconds", "histogram", "Time an online backup took."),
     ("alephgrid_token_cache_total", "counter", "Agent token checks answered by the verified cache (hit) or the store (miss)."),
 ];
 
@@ -170,6 +172,12 @@ impl Metrics {
             m.add("alephgrid_changesets_total", &[("event", e)], 0);
         }
         m.histogram("alephgrid_changeset_decision_seconds", &[]);
+        for t in ["schedule", "manual"] {
+            for r in ["ok", "failed"] {
+                m.add("alephgrid_backups_total", &[("trigger", t), ("result", r)], 0);
+            }
+        }
+        m.histogram("alephgrid_backup_seconds", &[]);
         m
     }
 
@@ -320,12 +328,20 @@ pub fn gauges(state: &Shared) -> Vec<Gauge> {
         gauge("alephgrid_jobs_running", "Jobs running.", running as f64),
         gauge("alephgrid_websocket_connections", "Open WebSocket sessions.", state.sessions.lock().unwrap().len() as f64),
     ];
-    let newest = crate::backup::list(&state.config.data_dir.join(crate::state::BACKUPS)).ok().and_then(|l| l.first().map(|b| b.created_at_ms));
+    let newest = crate::backup::list(&crate::backup::root(&state.config)).ok().and_then(|l| l.first().map(|b| b.created_at_ms));
     g.push(gauge(
         "alephgrid_last_backup_timestamp_seconds",
-        "When the newest online backup in the data directory was made (Unix time; 0: none).",
+        "When the newest online backup in the backup directory was made (Unix time; 0: none).",
         newest.unwrap_or(0) as f64 / 1000.0,
     ));
+    let failed = state.backup_status.lock().unwrap().consecutive_failures > 0;
+    g.push(gauge("alephgrid_backup_last_failed", "1 when the last online backup attempt failed.", b(failed)));
+    g.push(gauge("alephgrid_backup_interval_seconds", "Seconds between scheduled backups (--backup-every; 0: none).", state.config.backup_every.map(|d| d.as_secs_f64()).unwrap_or(0.0)));
+    g.push(Gauge {
+        name: "alephgrid_backup_state",
+        help: "Scheduled backups: off, ok, failed or stale (one of them is 1).",
+        values: ["off", "ok", "failed", "stale"].iter().map(|s| (vec![("state", *s)], b(ready.backups == *s))).collect(),
+    });
     g
 }
 

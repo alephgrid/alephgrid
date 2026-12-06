@@ -4,7 +4,8 @@
 //! * `GET /readyz`: the server can do its work: it is not shutting down, the data directory
 //!   accepts writes and the control database answers. 503 when one of those fails. A released
 //!   disk reserve (the disk filled up) is reported as `degraded` with 200, so administrators
-//!   can still reach the server to free space.
+//!   can still reach the server to free space. So are scheduled backups that failed or fell
+//!   behind (`backups`: `failed`, `stale`): the server still serves, but needs attention.
 //!
 //! Neither needs a sign-in, so both say only which check failed: no paths, sizes or errors.
 
@@ -31,7 +32,7 @@ pub async fn readyz(State(state): State<Shared>) -> Response {
     let checks = tokio::task::spawn_blocking(move || readiness(&s)).await.unwrap_or_else(|_| Readiness::failed());
     let status = if !checks.ready() {
         "unavailable"
-    } else if checks.disk_reserve == "released" {
+    } else if checks.disk_reserve == "released" || matches!(checks.backups, "failed" | "stale") {
         "degraded"
     } else {
         "ok"
@@ -44,6 +45,7 @@ pub async fn readyz(State(state): State<Shared>) -> Response {
             "data_dir_writable": ok(checks.data_dir_writable),
             "control_db": ok(checks.control_db),
             "disk_reserve": checks.disk_reserve,
+            "backups": checks.backups,
         },
     });
     let mut res = (code, Json(body)).into_response();
@@ -65,11 +67,14 @@ pub struct Readiness {
     pub control_db: bool,
     /// `held`, `released` (the disk filled up, or had no room for it at start) or `off`.
     pub disk_reserve: &'static str,
+    /// Scheduled backups: `off`, `ok`, `failed` (the last attempt) or `stale` (none in two
+    /// intervals). Never makes the server unready.
+    pub backups: &'static str,
 }
 
 impl Readiness {
     fn failed() -> Readiness {
-        Readiness { accepting_work: false, data_dir_writable: false, control_db: false, disk_reserve: "off" }
+        Readiness { accepting_work: false, data_dir_writable: false, control_db: false, disk_reserve: "off", backups: "off" }
     }
 
     pub fn ready(&self) -> bool {
@@ -89,6 +94,7 @@ pub fn readiness(state: &Shared) -> Readiness {
             (_, true) => "held",
             (_, false) => "released",
         },
+        backups: crate::backup::health(state),
     }
 }
 

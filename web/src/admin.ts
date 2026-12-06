@@ -2,12 +2,12 @@
 // SQL), its resources and the open workbooks, live sessions, backups, usage and limits per
 // space, and the audit log. Standalone use stays simple: one dialog, opened from the hub.
 
-import { http } from "./api";
+import { downloadFile, http } from "./api";
 import { bytes } from "./format";
-import type { AuditEvent, ResourceUsage, SpaceUsage } from "./protocol";
+import type { AuditEvent, BackupListing, BackupStatus, ControlsReport, ResourceUsage, SpaceUsage, Verified } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
-type Backup = { name: string; created_at_ms: number; workbooks: number; bytes: number };
+type Backup = BackupListing;
 type Session = { session: number; workbook: string; outbox_bytes: number; peak_outbox_bytes: number };
 
 function table(caption: string, head: string[], rows: (string | Node)[][]): HTMLElement {
@@ -18,7 +18,43 @@ function table(caption: string, head: string[], rows: (string | Node)[][]): HTML
     el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c))))));
 }
 
-const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Single sign-on", "Realms"] as const;
+const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Controls", "Single sign-on", "Realms"] as const;
+
+/** A time for people, or a dash. */
+function when(ms: number | null | undefined): string {
+  return ms ? new Date(ms).toLocaleString() : "—";
+}
+
+/** A duration in words: "6 h", "30 min", "1 d". */
+function every(seconds: number): string {
+  if (seconds % 86_400 === 0) return `${seconds / 86_400} d`;
+  if (seconds % 3600 === 0) return `${seconds / 3600} h`;
+  if (seconds % 60 === 0) return `${seconds / 60} min`;
+  return `${seconds} s`;
+}
+
+/** The schedule and the last attempt, as facts (Redline and Ledger: what happened, plainly). */
+function backupFacts(s: BackupStatus): HTMLElement {
+  const failed = s.consecutive_failures > 0;
+  return el("dl", { class: "admin-facts" },
+    el("dt", {}, "Schedule"), el("dd", {}, s.every_seconds ? `every ${every(s.every_seconds)}, keeping the newest ${s.keep}` : `only when asked (keeping the newest ${s.keep}); set --backup-every to schedule`),
+    el("dt", {}, "Where"), el("dd", {}, s.custom_dir ? "the directory set with --backup-dir" : ".backups in the data directory (put them on another disk with --backup-dir)"),
+    el("dt", {}, "Last attempt"), el("dd", { class: failed ? "admin-warning" : "" },
+      s.last_attempt_ms ? `${when(s.last_attempt_ms)} (${s.last_trigger ?? "manual"}): ${failed ? `failed${s.consecutive_failures > 1 ? ` ${s.consecutive_failures} times in a row` : ""}` : "made"}` : "none since the server started"),
+    ...(failed && s.last_error ? [el("dt", {}, "Why"), el("dd", { class: "admin-warning mono" }, s.last_error)] : []),
+    el("dt", {}, "Last success"), el("dd", {}, s.last_success_ms ? `${when(s.last_success_ms)}${s.last_name ? ` · ${s.last_name}` : ""}${s.last_duration_ms != null ? ` · ${(s.last_duration_ms / 1000).toFixed(1)} s` : ""}` : "—"),
+    ...(s.next_due_ms ? [el("dt", {}, "Next"), el("dd", {}, when(s.next_due_ms))] : []));
+}
+
+/** One downloadable section of the controls report. */
+function controlsDownload(label: string, query: string): HTMLButtonElement {
+  const b = el("button", { class: "btn btn-small", type: "button" }, label);
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await downloadFile(`/api/admin/controls?${query}`, "alephgrid-controls"); } catch (e) { toastError(e, b); } finally { b.disabled = false; }
+  });
+  return b;
+}
 
 interface SsoState { configured: boolean; source?: string; issuer?: string; client_id?: string; client_secret?: boolean; scopes?: string; groups_claim?: string; label?: string; join?: string; redirect_uri?: string | null }
 
@@ -167,7 +203,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
       break;
     }
     case "Backups": {
-      const list = await http<Backup[]>("GET", "/api/admin/backups");
+      const [list, status] = await Promise.all([http<Backup[]>("GET", "/api/admin/backups"), http<BackupStatus>("GET", "/api/admin/backups/status")]);
       const make = el("button", { class: "btn btn-primary", type: "button" }, "Back up now");
       make.addEventListener("click", async () => {
         make.disabled = true;
@@ -175,18 +211,60 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
         catch (e) { toastError(e, body); make.disabled = false; }
       });
       const rows = list.map((b) => {
+        const state = el("span", { class: "muted" }, "not checked");
+        const check = el("button", { class: "btn btn-small", type: "button", "aria-label": `Verify backup ${b.name}` }, "Verify");
+        check.addEventListener("click", async () => {
+          check.disabled = true;
+          try {
+            const v = await http<Verified>("GET", `/api/admin/backups/${encodeURIComponent(b.name)}/verify`);
+            state.className = v.problems.length ? "state-chip state-failed" : "state-chip state-applied";
+            state.textContent = v.problems.length ? "damaged" : "verified";
+            state.title = v.problems.join("\n") || "Every checksum matches the manifest";
+          } catch (e) { toastError(e, body); } finally { check.disabled = false; }
+        });
         const del = el("button", { class: "btn btn-small", type: "button", "aria-label": `Delete backup ${b.name}` }, "Delete");
         del.addEventListener("click", async () => {
           if (!(await confirmDialog(`Delete backup ${b.name}?`, "The copy is removed from the server's disk.", "Delete",
             () => http("DELETE", `/api/admin/backups/${encodeURIComponent(b.name)}`)))) return;
           await render(section, body);
         });
-        return [new Date(b.created_at_ms).toLocaleString(), String(b.workbooks), bytes(b.bytes), del];
+        return [new Date(b.created_at_ms).toLocaleString(), String(b.workbooks), bytes(b.bytes), state, el("span", { class: "admin-row-actions" }, check, del)];
       });
       body.replaceChildren(
-        el("p", { class: "dialog-lede" }, "Backups are consistent copies of every workbook and the server's settings, kept on this server's disk under .backups (the newest few). Restore with alephgrid --restore-from while the server is stopped; copy them elsewhere for safety."),
+        el("p", { class: "dialog-lede" }, "Backups are consistent copies of every workbook and the server's settings (the newest few are kept). Restore with alephgrid --restore-from while the server is stopped; check one with alephgrid backup verify; copy them to another machine for safety."),
+        backupFacts(status),
         el("div", { class: "dialog-actions admin-actions" }, make),
-        table("Backups", ["Made", "Workbooks", "Size", ""], rows));
+        table("Backups", ["Made", "Workbooks", "Size", "Check", ""], rows));
+      break;
+    }
+    case "Controls": {
+      // D3: who can do what and what changed, for an access review (JSON and CSV downloads).
+      const r = await http<ControlsReport>("GET", "/api/admin/controls?format=json");
+      const active = (s: string) => s === "active";
+      const people = new Set(r.members.filter((m) => m.kind === "user").map((m) => m.principal)).size;
+      const summary = el("dl", { class: "rv-facts controls-summary" },
+        el("dt", {}, "Spaces"), el("dd", {}, String(r.spaces.length)),
+        el("dt", {}, "People with a role"), el("dd", {}, String(people)),
+        el("dt", {}, "Agent connections"), el("dd", {}, `${r.agent_connections.filter((a) => active(a.status)).length} active of ${r.agent_connections.length}`),
+        el("dt", {}, "Service tokens"), el("dd", {}, `${r.service_tokens.filter((t) => active(t.status)).length} active of ${r.service_tokens.length}`),
+        el("dt", {}, "Configuration changes"), el("dd", {}, `${r.configuration_changes.length} since ${new Date(r.from_ms).toLocaleDateString()}`),
+        el("dt", {}, "Backups on disk"), el("dd", {}, String(r.backups.on_disk.length)));
+      const downloads = el("div", { class: "dialog-actions admin-actions controls-downloads" },
+        controlsDownload("Whole report (JSON)", "format=json"),
+        ...["members", "agents", "tokens", "changes", "backups", "spaces"].map((s) => controlsDownload(`${s[0].toUpperCase()}${s.slice(1)} (CSV)`, `format=csv&section=${s}`)));
+      const credential = (status: string) => el("span", { class: `state-chip ${active(status) ? "state-applied" : status === "revoked" ? "state-rejected" : "state-stale"}` }, status);
+      body.replaceChildren(
+        el("p", { class: "eyebrow" }, `Controls report · ${new Date(r.generated_at_ms).toLocaleString()}`),
+        el("p", { class: "dialog-lede" }, "Members and roles per space, agent connections and service tokens with their last use, configuration changes from the audit log and backup history. Reading it is recorded in the audit log."),
+        summary, downloads,
+        el("h3", { class: "controls-h" }, "Agent connections"),
+        table("Agent connections", ["Name", "Space", "Scopes", "Acts for", "Last used", "Expires", "State"], r.agent_connections.map((a) => [a.name, a.space_name, a.scopes.join(", "), a.on_behalf_of ?? "—", when(a.last_used), when(a.expires_at), credential(a.status)])),
+        el("h3", { class: "controls-h" }, "Service tokens"),
+        table("Service tokens", ["Name", "Space", "Role", "Last used", "Expires", "State"], r.service_tokens.map((t) => [t.name, t.space_name, t.role, when(t.last_used), when(t.expires_at), credential(t.status)])),
+        el("h3", { class: "controls-h" }, "Roles"),
+        table("Roles", ["Space", "Who", "Role", "How"], r.members.map((m) => [m.space_name, m.kind === "group" ? `group ${m.principal}` : (m.email ?? m.principal), m.role, m.via])),
+        el("h3", { class: "controls-h" }, "Configuration changes"),
+        table("Configuration changes", ["When", "Who", "What", "Where"], r.configuration_changes.slice(0, 200).map((e) => [when(e.at), e.actor, e.action, e.space_id ?? e.org_id ?? ""])));
       break;
     }
     case "Usage and limits": {

@@ -983,10 +983,14 @@ pub struct Config {
     /// Largest a workbook's database may grow; operations that add data are refused past
     /// it (deleting stays possible). None: no limit (SEC.11).
     pub max_workbook_bytes: Option<u64>,
-    /// Online backups kept under `<data-dir>/.backups` (older ones are removed), and the
-    /// least time between two (SEC.11).
+    /// Online backups kept (`--backup-keep`; older ones are removed), and the least time
+    /// between two made on request (SEC.11).
     pub backups_kept: usize,
     pub backup_interval: Duration,
+    /// Where online backups go (`--backup-dir`, absolute); None: `<data-dir>/.backups`.
+    pub backup_dir: Option<PathBuf>,
+    /// Make an online backup this often (`--backup-every`); None: only on request.
+    pub backup_every: Option<Duration>,
     /// Default and longest time an interactive request may take (waiting included).
     pub request_timeout: Duration,
     /// Default and longest time a bulk job (import, query, sort, copy) may take.
@@ -1053,6 +1057,8 @@ impl Config {
             max_workbook_bytes: self.max_workbook_bytes,
             backups_kept: self.backups_kept,
             backup_interval: self.backup_interval,
+            backup_dir: None,
+            backup_every: None,
             request_timeout: self.request_timeout,
             job_timeout: self.job_timeout,
             outbox_pause_bytes: self.outbox_pause_bytes,
@@ -1094,6 +1100,8 @@ impl Config {
             max_workbook_bytes: None,
             backups_kept: 5,
             backup_interval: Duration::from_secs(60),
+            backup_dir: None,
+            backup_every: None,
             request_timeout: Duration::from_secs(30),
             job_timeout: Duration::from_secs(3600),
             outbox_pause_bytes: 16 << 20,
@@ -1199,6 +1207,8 @@ pub struct AppState {
     /// Online backups: one at a time, and when the last one finished (SEC.11).
     pub backup_running: Mutex<()>,
     pub last_backup: Mutex<Option<std::time::Instant>>,
+    /// The last online backup attempts and the schedule (`--backup-every`).
+    pub backup_status: Mutex<crate::backup::BackupStatus>,
     /// Open WebSocket sessions (for `/api/admin/sessions`).
     pub sessions: Mutex<HashMap<u64, crate::ws::SessionInfo>>,
     /// Exported query results waiting to be downloaded.
@@ -1375,8 +1385,13 @@ impl AppState {
         }
         let store = match &config.control_db {
             Some(url) => crate::auth::Store::open_shared(url, config.control_schema.as_deref(), &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
-            None => crate::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &config.auth.master_key)?,
+            // The control database is copied into backups: it may write into --backup-dir too.
+            None => crate::auth::Store::open_keyed(&control.join("control.duckdb"), config.backup_dir.as_slice(), &config.auth.master_key)?,
         };
+        if let Some(dir) = &config.backup_dir {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating the backup directory {}", dir.display()))?;
+        }
+        let backup_status = crate::backup::BackupStatus::new(&config);
         migrate_to_spaces(&config.data_dir, &store)?;
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
         let ledger = crate::governance::ledger::Ledger::open(&control)?;
@@ -1402,6 +1417,7 @@ impl AppState {
             shutting_down: AtomicBool::new(false),
             backup_running: Mutex::new(()),
             last_backup: Mutex::new(None),
+            backup_status: Mutex::new(backup_status),
             sessions: Mutex::new(HashMap::new()),
             downloads: Arc::new(Downloads::default()),
             python,
@@ -1718,12 +1734,15 @@ impl AppState {
 
     /// Copy workbook `id`'s database (open as `handle`) to `target` from one snapshot and
     /// return its revision. The database may only write its own scratch directories (4.07):
-    /// copy there, then move the file to `target`.
+    /// copy there, then move the file to `target` (copied when `target` is on another file
+    /// system, such as a `--backup-dir` volume).
     pub fn snapshot_to(&self, handle: &WorkbookHandle, id: &str, target: &Path) -> Result<u64> {
         let scratch = self.scratch_dir(EXPORTS, id)?;
         let staged = scratch.join(DB_FILE);
         let copied = handle.with_reader(|r| r.backup_to(&staged)).and_then(|rev| {
-            std::fs::rename(&staged, target)?;
+            if std::fs::rename(&staged, target).is_err() {
+                alephgrid_core::storage::copy_durably(&staged, target)?;
+            }
             Ok(rev)
         });
         let _ = std::fs::remove_dir_all(&scratch);

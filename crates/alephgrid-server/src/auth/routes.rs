@@ -756,7 +756,7 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 state.auth.audit(&p, "space_renamed", Some(&space.org_id), Some(&id), None, json!({ "from": space.name, "to": renamed.name }));
             }
             if let Some(role) = b.publish_role {
-                if role == SpaceRole::Viewer {
+                if role.read_only() {
                     return Err(bad("publishing needs at least an editor"));
                 }
                 state.auth.store.set_publish_role(&id, role)?;
@@ -767,7 +767,7 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 if !p.is_person() {
                     return Err(forbidden("change who decides on agent proposals with a token"));
                 }
-                if b.decide_role == Some(SpaceRole::Viewer) {
+                if b.decide_role.is_some_and(SpaceRole::read_only) {
                     return Err(bad("deciding on agent proposals needs at least an editor"));
                 }
                 state.auth.store.set_space_decisions(&id, b.decide_role, b.allow_self_approval)?;
@@ -912,6 +912,9 @@ pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<P
             let (space, _) = state.auth.require_space(&p, &id, Cap::ManageMembers)?;
             if b.role == SpaceRole::Owner {
                 return Err(bad("a service token can be a viewer or an editor, not an owner"));
+            }
+            if b.role == SpaceRole::Auditor {
+                return Err(bad("auditor is a role for people; a service token is a viewer"));
             }
             if b.role == SpaceRole::Editor && !state.auth.config.legacy_writing_tokens {
                 return Err(bad("service tokens only read; changes are made by people (start the server with --legacy-writing-tokens to keep editor tokens for one release)"));

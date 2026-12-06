@@ -1119,6 +1119,25 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .rule-auto_approve { color: var(--seal); border-color: var(--seal); }
 .rule-block { color: var(--diff-del); border-color: var(--diff-del); }
 @media (max-width: 900px) { .rv-body { grid-template-columns: 1fr; } .rv-tables, .rv-side { border: 0; } }
+
+/* ---------------------------------------------------------------- evidence and controls (Ledger) */
+.evidence-dialog { width: min(560px, 100%); }
+.evidence-dialog .eyebrow { margin-bottom: -8px; }
+.dialog h2.evidence-title { font: 600 22px/1.25 var(--font-serif); letter-spacing: -0.01em; }
+.evidence-period { border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px 12px; margin: 0; display: flex; flex-direction: column; gap: 10px; }
+.evidence-period legend { padding: 0 4px; font: 500 11px/1.3 var(--font-mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.evidence-dates { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.evidence-dates input { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.evidence-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.btn-small { padding: 2px 8px; font-size: 12px; }
+.evidence-contents { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; padding: 10px 0 0; border-top: 1px solid var(--border); font-size: 12.5px; }
+.evidence-contents dt { font: 500 12px var(--font-mono); color: var(--text); }
+.evidence-contents dd { margin: 0; color: var(--muted); }
+.evidence-result .receipt-stub { flex-wrap: wrap; }
+.admin-row-actions { display: inline-flex; gap: 6px; }
+.controls-summary { margin: 4px 0 8px; font-size: 13px; }
+.controls-downloads { flex-wrap: wrap; gap: 6px; }
+.controls-h { margin: 16px 0 6px; font: 600 15px/1.3 var(--font-serif); }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 
 /* ---------------------------------------------------------------- column labels and read budgets (track C, Redline and Ledger) */

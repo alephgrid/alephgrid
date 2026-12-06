@@ -34,7 +34,8 @@ import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
 import { closeMenu, confirmDialog, disabledFor, el, formDialog, openModal, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
 import { sheetList, type SheetListItem } from "./sheetlist";
-import { forViewer, VIEW_ONLY } from "./roles";
+import { canAudit, forViewer, readOnly, VIEW_ONLY } from "./roles";
+import { evidenceDialog } from "./evidence";
 import { brandMark, icon, type IconName } from "./icons";
 import { dockPanel } from "./dock";
 import { closeFilterPopup, filterPopup } from "./filterpopup";
@@ -752,6 +753,8 @@ export class WorkbookScreen {
         { label: "SQL workspace", disabled: sqlOff, action: act.sql },
         { label: "Functions…", action: act.functions },
         { label: "Change history…", action: act.history },
+        { label: "Evidence pack…", hint: "receipts · changesets", disabled: !canAudit(this.role) && "Owners and auditors",
+          action: () => evidenceDialog({ kind: "workbook", id: this.meta.id, name: this.meta.name }) },
         { label: "Compute and size…", action: act.compute },
         "sep",
         { label: "Command palette", hint: "⌘K", action: act.commands },
@@ -771,7 +774,7 @@ export class WorkbookScreen {
       b.focus({ preventScroll: true });
       const r = b.getBoundingClientRect();
       b.setAttribute("aria-expanded", "true");
-      showMenu(this.role === "viewer" ? forViewer(label, items()) : items(), r.left, r.bottom + 2, { label,
+      showMenu(readOnly(this.role) ? forViewer(label, items()) : items(), r.left, r.bottom + 2, { label,
         onArrow: (d) => openMenuAt(menuButtons.indexOf(b) + d),
         onClose: () => b.setAttribute("aria-expanded", "false") });
     };
@@ -1087,7 +1090,7 @@ export class WorkbookScreen {
     this.groupSep.hidden = !this.active;
     if (this.exportBtn) disabledFor(this.exportBtn, !this.active && "Open a table or sheet to export it", this.exportBtn.dataset.title ?? "");
     // A viewer: what would change the workbook says why it is not offered (the server refuses it too).
-    const viewer = this.role === "viewer" && VIEW_ONLY;
+    const viewer = readOnly(this.role) && VIEW_ONLY;
     this.roleBadge.hidden = !viewer;
     if (this.importBtn) disabledFor(this.importBtn, viewer, this.importBtn.dataset.title ?? "");
     const changing = (b: HTMLElement) => ["Add column", "Format table", "Undo", "Redo"].includes(b.getAttribute("aria-label") ?? "");
@@ -2109,7 +2112,7 @@ export class WorkbookScreen {
 
   /** The viewer check before a paste or cut changes anything (the server refuses it too). */
   private viewOnly(): boolean {
-    if (this.role !== "viewer") return false;
+    if (!readOnly(this.role)) return false;
     this.refuse("Nothing was pasted: you can only view this workbook.");
     return true;
   }
@@ -2280,7 +2283,7 @@ export class WorkbookScreen {
 
   private cut(): Promise<void> {
     const work = (async () => {
-      if (this.role === "viewer") { this.refuse("Nothing was cut: you can only view this workbook."); return; }
+      if (readOnly(this.role)) { this.refuse("Nothing was cut: you can only view this workbook."); return; }
       await this.copyNow(this.grid.selection());
       if (this.clip) {
         this.clip.cut = true;
@@ -2420,7 +2423,7 @@ export class WorkbookScreen {
   private openFunctions(): void {
     if (this.analysis) { this.analysis.close(); this.analysis = null; }
     this.functions ??= functionPanel(this.rpc, this.allowSql, (panel) => this.mainEl.parentElement!.append(panel), () => undefined);
-    this.functions.setViewOnly(this.role === "viewer");
+    this.functions.setViewOnly(readOnly(this.role));
     this.functions.setConnection(this.connection === "open" ? "open" : this.connection === "paused" ? "paused" : "closed");
     if (this.functions.isOpen) this.functions.close();
     else this.functions.open();
@@ -3049,7 +3052,7 @@ export class WorkbookScreen {
     if (this.active?.kind !== "sheet") return [];
     const sheet = this.active.index;
     const hit = this.regionLayer.hit(r, c);
-    const editor = this.role !== "viewer";
+    const editor = !readOnly(this.role);
     if (hit) {
       const info = hit.region.info;
       const rel = info.relation;
@@ -3648,8 +3651,8 @@ export class WorkbookScreen {
       case "role_changed":
         this.role = e.role;
         this.updateToolbar();
-        this.functions?.setViewOnly(e.role === "viewer");
-        toast(e.role === "viewer" ? "You can now only view this workbook." : `Your role in this space is now ${e.role}.`);
+        this.functions?.setViewOnly(readOnly(e.role));
+        toast(readOnly(e.role) ? "You can now only view this workbook." : `Your role in this space is now ${e.role}.`);
         break;
       case "tables_changed": {
         await this.loadItems();

@@ -255,7 +255,13 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/resources", get(resources))
         .route("/api/admin/sessions", get(sessions))
         .route("/api/admin/backups", post(create_backup).get(list_backups))
+        .route("/api/admin/backups/status", get(backup_status))
         .route("/api/admin/backups/{name}", axum::routing::delete(delete_backup))
+        .route("/api/admin/backups/{name}/verify", get(verify_backup))
+        .route("/api/admin/controls", get(crate::controls::instance))
+        .route("/api/orgs/{id}/controls", get(crate::controls::org))
+        .route("/api/workbooks/{id}/evidence", get(crate::governance::evidence::workbook_pack))
+        .route("/api/spaces/{id}/evidence", get(crate::governance::evidence::space_pack))
         .route("/api/admin/audit", get(crate::auth::routes::instance_audit))
         .route("/api/admin/diagnostics", get(crate::diagnostics::endpoint))
         .route("/api/agents", get(crate::mcp::list).post(crate::mcp::create))
@@ -703,51 +709,50 @@ async fn runtime_action(
     Ok(Json(status))
 }
 
-/// Back up every workbook into `<data-dir>/.backups/<time>/`, each from one snapshot while
-/// work continues. The path is chosen by the server, never by the client.
+/// Back up every workbook into `<backup dir>/backup-<time>/`, each from one snapshot while
+/// work continues. The path is chosen by the server, never by the client. One at a time, not
+/// too often, only with room for it, and only the newest few kept (SEC.11).
 async fn create_backup(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
     state.auth.require_instance_admin(&p)?;
     let out = blocking(move || {
-        // One at a time, not too often, only with room for it, and only the newest few kept (SEC.11).
-        let Ok(_running) = state.backup_running.try_lock() else {
-            return Err(crate::auth::conflict("a backup is already running; wait for it to finish"));
-        };
-        if let Some(at) = *state.last_backup.lock().unwrap() {
-            let wait = state.config.backup_interval.saturating_sub(at.elapsed());
-            if !wait.is_zero() {
-                return Err(crate::auth::conflict(format!("the last backup finished moments ago; try again in {} s", wait.as_secs().max(1))));
-            }
-        }
-        let root = backups_root(&state);
-        std::fs::create_dir_all(&root)?;
-        let needed: u64 = state.list()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
-        if let Some(free) = crate::backup::free_bytes(&root) {
-            if free < needed + needed / 10 + (64 << 20) {
-                bail!(alephgrid_core::limits::TooLarge(format!(
-                    "not enough free disk for a backup: it needs about {} MiB, {} MiB are free",
-                    needed >> 20,
-                    free >> 20
-                )));
-            }
-        }
-        let dest = root.join(format!("backup-{}", alephgrid_core::storage::now_ms()));
-        let manifest = crate::backup::backup_online(&state, &dest);
-        *state.last_backup.lock().unwrap() = Some(std::time::Instant::now());
-        let manifest = manifest?;
-        let removed = crate::backup::prune(&root, state.config.backups_kept)?;
-        state.auth.audit(&p, "backup_created", None, None, None, json!({ "workbooks": manifest.workbooks.len(), "removed": removed }));
-        Ok(json!({ "path": dest, "name": dest.file_name().map(|n| n.to_string_lossy().to_string()), "manifest": manifest }))
+        let made = crate::backup::run_online(&state, "manual", Some(&p))?;
+        Ok(json!({ "path": made.path, "name": made.name, "manifest": made.manifest }))
     })
     .await?;
     Ok(Json(out))
 }
 
-/// Where online backups go: `<data-dir>/.backups`.
+/// Where online backups go: `--backup-dir`, or `<data-dir>/.backups`.
 fn backups_root(state: &Shared) -> std::path::PathBuf {
-    state.config.data_dir.join(crate::state::BACKUPS)
+    crate::backup::root(&state.config)
 }
 
-/// The online backups under `<data-dir>/.backups`, newest first.
+/// `GET /api/admin/backups/status`: the schedule and the last attempt.
+async fn backup_status(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<crate::backup::BackupStatus>> {
+    state.auth.require_instance_admin(&p)?;
+    let status = state.backup_status.lock().unwrap().clone();
+    Ok(Json(status))
+}
+
+/// `GET /api/admin/backups/{name}/verify`: check one backup against its manifest.
+async fn verify_backup(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(name): Path<String>) -> ApiResult<Json<crate::backup::Verified>> {
+    state.auth.require_instance_admin(&p)?;
+    Ok(Json(
+        blocking(move || {
+            if !name.starts_with("backup-") || !crate::state::valid_id(&name) {
+                bail!(crate::auth::not_found("backup not found"));
+            }
+            let dir = backups_root(&state).join(&name);
+            if !dir.join("manifest.json").exists() {
+                bail!(crate::auth::not_found("backup not found"));
+            }
+            crate::backup::verify(&dir, false)
+        })
+        .await?,
+    ))
+}
+
+/// The online backups in the backup directory, newest first.
 async fn list_backups(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
     state.auth.require_instance_admin(&p)?;
     Ok(Json(blocking(move || crate::backup::list(&backups_root(&state))).await?))

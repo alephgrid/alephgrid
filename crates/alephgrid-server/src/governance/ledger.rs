@@ -317,6 +317,171 @@ pub fn verify_dual(entries: &[Receipt], public_hex: &str, pq_public_hex: Option<
     Ok(entries.len())
 }
 
+/// The newest and oldest `seq` of entries written between two times (inclusive), if any.
+pub fn seq_range(store: &Store, from_ms: u64, to_ms: u64) -> Result<Option<(u64, u64)>> {
+    store.txn(|c| {
+        let r: (Option<i64>, Option<i64>) = c.query_row("SELECT min(seq), max(seq) FROM receipts WHERE at_ms BETWEEN ? AND ?", params![from_ms as i64, to_ms as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(match r {
+            (Some(a), Some(b)) => Some((a as u64, b as u64)),
+            _ => None,
+        })
+    })
+}
+
+/// One entry of a chain segment in an evidence pack: a receipt in full, or, for a receipt
+/// outside the pack's scope, only what links the chain (its number, hashes and Ed25519
+/// signature). A stub shows that a receipt exists, never what it says.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChainEntry {
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbook: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// Absent on a stub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub prev: String,
+    pub hash: String,
+    pub alg: String,
+    pub kid: String,
+    pub sig: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_alg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_kid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_sig: Option<String>,
+}
+
+impl ChainEntry {
+    pub fn full(r: &Receipt) -> ChainEntry {
+        ChainEntry {
+            seq: r.seq,
+            at_ms: Some(r.at_ms),
+            kind: Some(r.kind.clone()),
+            space_id: r.space_id.clone(),
+            workbook: r.workbook.clone(),
+            actor: Some(r.actor.clone()),
+            body: Some(r.body.clone()),
+            prev: r.prev.clone(),
+            hash: r.hash.clone(),
+            alg: r.alg.clone(),
+            kid: r.kid.clone(),
+            sig: r.sig.clone(),
+            pq_alg: r.pq_alg.clone(),
+            pq_kid: r.pq_kid.clone(),
+            pq_sig: r.pq_sig.clone(),
+        }
+    }
+
+    pub fn stub(r: &Receipt) -> ChainEntry {
+        ChainEntry { seq: r.seq, at_ms: None, kind: None, space_id: None, workbook: None, actor: None, body: None, prev: r.prev.clone(), hash: r.hash.clone(), alg: r.alg.clone(), kid: r.kid.clone(), sig: r.sig.clone(), pq_alg: None, pq_kid: None, pq_sig: None }
+    }
+}
+
+/// What [`verify_segment`] checked.
+#[derive(Debug, Clone, Serialize)]
+pub struct SegmentReport {
+    pub first: u64,
+    pub last: u64,
+    /// Entries with their contents (each hash recomputed from its body).
+    pub full: usize,
+    /// Entries outside the pack's scope (hash and signature checked, contents withheld).
+    pub stubs: usize,
+    /// Full entries whose ML-DSA signature was checked too.
+    pub pq_checked: usize,
+    /// The `prev` of the first entry: the hash the segment hangs from (`genesis` from entry 1).
+    pub anchor: String,
+}
+
+/// Check a contiguous run of entries that may start anywhere in the chain: consecutive `seq`,
+/// each `prev` the previous `hash` (`genesis` for entry 1), each full entry's hash recomputed
+/// from its body, every Ed25519 signature valid, and with `pq_public_hex` every ML-DSA
+/// signature a full entry carries. A stub's hash cannot be recomputed, but it is signed and
+/// linked, so no entry can be dropped, added or reordered inside the run unnoticed.
+pub fn verify_segment(entries: &[ChainEntry], public_hex: &str, pq_public_hex: Option<&str>) -> Result<SegmentReport> {
+    let first = entries.first().ok_or_else(|| anyhow!("the segment is empty"))?;
+    let pk = alephgrid_auth::unhex(public_hex.trim()).filter(|b| b.len() == 32).ok_or_else(|| anyhow!("the public key must be 64 hex characters"))?;
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&pk);
+    let key = VerifyingKey::from_bytes(&bytes).map_err(|e| anyhow!("not an Ed25519 public key: {e}"))?;
+    let kid = kid_of(&key);
+    let pq_public = match pq_public_hex {
+        Some(h) => Some(alephgrid_auth::unhex(h.trim()).ok_or_else(|| anyhow!("the post-quantum public key must be hex"))?),
+        None => None,
+    };
+    let pq_kid = pq_public.as_deref().map(pq_kid_of);
+    if first.seq == 1 && first.prev != "genesis" {
+        bail!("entry 1 does not start the chain");
+    }
+    let mut report = SegmentReport { first: first.seq, last: first.seq, full: 0, stubs: 0, pq_checked: 0, anchor: first.prev.clone() };
+    let mut prev = first.prev.clone();
+    for (i, e) in entries.iter().enumerate() {
+        let n = first.seq + i as u64;
+        if e.seq != n {
+            bail!("entry {n}: sequence number {} (entries missing or reordered)", e.seq);
+        }
+        if e.prev != prev {
+            bail!("entry {n}: does not link to the entry before it");
+        }
+        match &e.body {
+            Some(body) => {
+                if entry_hash(&e.prev, body) != e.hash {
+                    bail!("entry {n}: its contents do not match its hash");
+                }
+                report.full += 1;
+            }
+            None => report.stubs += 1,
+        }
+        if e.alg != ALG {
+            bail!("entry {n}: unknown signature algorithm {:?}", e.alg);
+        }
+        if e.kid != kid {
+            bail!("entry {n}: signed with key {}, not {kid}", e.kid);
+        }
+        let sig = alephgrid_auth::unhex(&e.sig).filter(|b| b.len() == 64).ok_or_else(|| anyhow!("entry {n}: malformed signature"))?;
+        let mut s = [0u8; 64];
+        s.copy_from_slice(&sig);
+        key.verify(e.hash.as_bytes(), &ed25519_dalek::Signature::from_bytes(&s)).map_err(|_| anyhow!("entry {n}: the signature does not verify"))?;
+        if let (Some(pk), Some(pq_kid), Some(alg), Some(k), Some(sig)) = (&pq_public, &pq_kid, &e.pq_alg, &e.pq_kid, &e.pq_sig) {
+            if alg != PQ_ALG {
+                bail!("entry {n}: unknown post-quantum algorithm {alg:?}");
+            }
+            if k != pq_kid {
+                bail!("entry {n}: post-quantum signature by key {k}, not {pq_kid}");
+            }
+            let sig = alephgrid_auth::unhex(sig).ok_or_else(|| anyhow!("entry {n}: malformed post-quantum signature"))?;
+            if !alephgrid_auth::pq::verify(pk, PQ_CONTEXT, e.hash.as_bytes(), &sig) {
+                bail!("entry {n}: the post-quantum signature does not verify");
+            }
+            report.pq_checked += 1;
+        }
+        prev = e.hash.clone();
+        report.last = n;
+    }
+    Ok(report)
+}
+
+/// Verify an Ed25519 signature (hex) of `data` with the receipt public key (hex): an evidence
+/// pack's manifest is signed this way.
+pub fn verify_statement(public_hex: &str, data: &[u8], sig_hex: &str) -> Result<()> {
+    let pk = alephgrid_auth::unhex(public_hex.trim()).filter(|b| b.len() == 32).ok_or_else(|| anyhow!("the public key must be 64 hex characters"))?;
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&pk);
+    let key = VerifyingKey::from_bytes(&bytes).map_err(|e| anyhow!("not an Ed25519 public key: {e}"))?;
+    let sig = alephgrid_auth::unhex(sig_hex.trim()).filter(|b| b.len() == 64).ok_or_else(|| anyhow!("malformed signature"))?;
+    let mut s = [0u8; 64];
+    s.copy_from_slice(&sig);
+    key.verify(data, &ed25519_dalek::Signature::from_bytes(&s)).map_err(|_| anyhow!("the signature does not verify"))
+}
+
 /// An entry as an OpenLineage run event (for lineage tools and SIEMs).
 pub fn openlineage(e: &Receipt, producer: &str) -> Value {
     let body: Value = serde_json::from_str(&e.body).unwrap_or(Value::Null);
@@ -336,7 +501,7 @@ pub fn openlineage(e: &Receipt, producer: &str) -> Value {
 }
 
 /// RFC 3339 UTC time of a millisecond timestamp (no date library needed).
-fn chrono_like(ms: u64) -> String {
+pub fn chrono_like(ms: u64) -> String {
     let secs = (ms / 1000) as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Civil from days (Howard Hinnant's algorithm).
@@ -454,5 +619,39 @@ mod tests {
         assert!(ledger.anchor_history(&store).unwrap().is_none(), "the head is already dual-signed");
         assert_eq!(chrono_like(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(chrono_like(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    }
+
+    #[test]
+    fn a_segment_with_stubs_verifies_and_catches_gaps_and_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join(".control");
+        std::fs::create_dir_all(&control).unwrap();
+        let store = Store::open(&control.join("control.duckdb")).unwrap();
+        let ledger = Ledger::open(&control).unwrap();
+        for i in 0..6 {
+            ledger.append(&store, "change", Some("s"), Some(if i % 2 == 0 { "mine" } else { "other" }), "user:x", &json!({ "i": i })).unwrap();
+        }
+        let all = entries(&store, 0, 100).unwrap();
+        let pk = ledger.public()["public_key"].as_str().unwrap().to_string();
+        let pq = ledger.public()["pq"]["public_key"].as_str().unwrap().to_string();
+        // Entries 2 to 5; the other workbook's are stubs.
+        let seg: Vec<ChainEntry> = all[1..5].iter().map(|r| if r.workbook.as_deref() == Some("mine") { ChainEntry::full(r) } else { ChainEntry::stub(r) }).collect();
+        let report = verify_segment(&seg, &pk, Some(&pq)).unwrap();
+        assert_eq!((report.first, report.last, report.full, report.stubs, report.pq_checked), (2, 5, 2, 2, 2));
+        let mut gap = seg.clone();
+        gap.remove(1);
+        assert!(verify_segment(&gap, &pk, None).is_err(), "a dropped stub");
+        let mut edited = seg.clone();
+        edited[1].body = Some("{\"i\":9}".into());
+        assert!(verify_segment(&edited, &pk, None).is_err(), "an edited entry");
+        let mut forged = seg.clone();
+        forged[0].body = Some("{\"i\":7}".into());
+        assert!(verify_segment(&forged, &pk, None).is_err(), "a stub given made-up contents");
+        // The whole chain as a segment from entry 1.
+        let whole: Vec<ChainEntry> = all.iter().map(ChainEntry::full).collect();
+        assert_eq!(verify_segment(&whole, &pk, Some(&pq)).unwrap().anchor, "genesis");
+        let statement = b"alephgrid-evidence\nabc";
+        assert!(verify_statement(&pk, statement, &ledger.sign_hex(statement)).is_ok());
+        assert!(verify_statement(&pk, b"other", &ledger.sign_hex(statement)).is_err());
     }
 }

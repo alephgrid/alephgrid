@@ -295,6 +295,8 @@ pub fn redacted_config(c: &Config) -> Value {
         "max_workbook_bytes": c.max_workbook_bytes,
         "backups_kept": c.backups_kept,
         "backup_interval_seconds": c.backup_interval.as_secs(),
+        "backup_dir": set(c.backup_dir.is_some()),
+        "backup_every_seconds": c.backup_every.map(|d| d.as_secs()),
         "request_timeout_seconds": c.request_timeout.as_secs(),
         "job_timeout_seconds": c.job_timeout.as_secs(),
         "outbox_pause_bytes": c.outbox_pause_bytes,
@@ -408,6 +410,26 @@ fn logs(lines: Vec<String>, config: &Config, note: &str) -> Value {
     json!({ "lines": lines, "note": note })
 }
 
+/// The schedule and the last backup attempt; its error text (which can name paths) only as
+/// set / not set.
+fn backup_schedule(state: &Shared, now: u64) -> Value {
+    let st = state.backup_status.lock().unwrap().clone();
+    let on_disk = crate::backup::list(&crate::backup::root(&state.config)).unwrap_or_default();
+    json!({
+        "every_seconds": st.every_seconds,
+        "keep": st.keep,
+        "custom_dir": st.custom_dir,
+        "last_trigger": st.last_trigger,
+        "last_attempt_age_seconds": st.last_attempt_ms.map(|t| now.saturating_sub(t) / 1000),
+        "last_success_age_seconds": st.last_success_ms.map(|t| now.saturating_sub(t) / 1000),
+        "last_duration_ms": st.last_duration_ms,
+        "last_error": set(st.last_error.is_some()),
+        "consecutive_failures": st.consecutive_failures,
+        "next_due_in_seconds": st.next_due_ms.map(|t| t.saturating_sub(now) / 1000),
+        "in_backup_dir": { "count": on_disk.len(), "bytes": on_disk.iter().map(|b| b.bytes).sum::<u64>() },
+    })
+}
+
 /// The bundle of a running server (blocking: it probes readiness and reads the disk).
 pub fn online(state: &Shared) -> Value {
     let ready = crate::health::readiness(state);
@@ -430,7 +452,9 @@ pub fn online(state: &Shared) -> Value {
             "data_dir_writable": ready.data_dir_writable,
             "control_db": ready.control_db,
             "disk_reserve": ready.disk_reserve,
+            "backups": ready.backups,
         },
+        "backup_schedule": backup_schedule(state, now),
         "runtime": {
             "allocations": counts.by_state.iter().map(|(s, n)| (crate::metrics::state_label(*s), *n)).collect::<BTreeMap<_, _>>(),
             "allocations_queued": counts.queued,
