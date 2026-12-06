@@ -111,7 +111,7 @@ pub struct PolicyRule {
     pub sample: Option<SampleRule>,
 }
 
-/// How a `require` rule samples large changes (docs/GOVERNED_SCALE_PLAN.md F1).
+/// How a `require` rule samples large changes (docs/GOVERNED_SCALE_PLAN.md G1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SampleRule {
     /// The error rate a reviewer can live with, as a fraction (0.02 is 2%; 0.001 to 0.2).

@@ -29,7 +29,7 @@
 //! * **11** (docs/GOVERNED_SCALE_PLAN.md track B): `_rf_checks`, tie-out checks every
 //!   changeset must pass; `_rf_period_locks`, periods of a table that no change may touch.
 //!
-//! * **12** (docs/GOVERNED_SCALE_PLAN.md F2): `_rf_provenance`, the last writer of each cell a
+//! * **12** (docs/GOVERNED_SCALE_PLAN.md G2): `_rf_provenance`, the last writer of each cell a
 //!   table change set; `_rf_outcomes`, what happened to what writers wrote (see `provenance.rs`).
 //!
 //! Opening an older file keeps a copy of it (`<file>.v<N>.bak`) and migrates it in one

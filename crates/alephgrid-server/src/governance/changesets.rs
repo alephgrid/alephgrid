@@ -127,7 +127,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
     };
     let rules_after = rules.clone();
-    // Earned trust (F2): the space's guard, with the workbook's latest outcomes counted first.
+    // Earned trust (G2): the space's guard, with the workbook's latest outcomes counted first.
     super::trust::drain(state, &conn.space_id, workbook).await;
     let trust_policy = {
         let (s, sp) = (state.clone(), conn.space_id.clone());
@@ -210,7 +210,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         Ok((cs, None, exposure, numbers, superseded, contested))
     })
     .await?;
-    // The changeset it revises leaves the inbox too, and counts as superseded (F2).
+    // The changeset it revises leaves the inbox too, and counts as superseded (G2).
     if let Some(prev) = &superseded {
         let (s, i, by) = (state.clone(), prev.id.clone(), proposer.clone());
         let r = json!({ "reason": "revised", "superseded_by": cs.id });
@@ -275,7 +275,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         v["note"] = json!(format!("Applied at once: the space's rule {:?} approves changes like this one automatically. A person can still revert it.", rule.name));
         return Ok(v);
     }
-    // Sampled sign-off (F1): the effect digest is fixed now, so the seed is made, committed to
+    // Sampled sign-off (G1): the effect digest is fixed now, so the seed is made, committed to
     // in the ledger, and the sample drawn. The agent learns only its size.
     let route = policy::route(&rules_after, &Facts::of(&cs));
     if let (Some(terms), Some(rule), "pending") = (super::sampling::required(&route, &cs), route.rule.clone(), cs.state.as_str()) {
@@ -404,7 +404,7 @@ pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, app
 }
 
 /// `signed`: the effect digest the person's passkey signed, when it did. `full_review`: the
-/// person confirms they checked every row, when a sample asks for that (F1).
+/// person confirms they checked every row, when a sample asks for that (G1).
 #[allow(clippy::too_many_arguments)]
 async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, signed: Option<String>, full_review: bool) -> Result<Value> {
     let passkey = signed.is_some();
@@ -465,7 +465,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         }
     }
     let mut approvals: Vec<Approval> = Vec::new();
-    // The sampled check (F1): what the receipt says about it.
+    // The sampled check (G1): what the receipt says about it.
     let mut sample_block: Option<Value> = None;
     match (approve, route.action(), &route.rule) {
         (true, Some(RuleAction::Block), Some(r)) => {
@@ -574,7 +574,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     }
     notify(state, workbook, id, &cs_state);
     super::plane::changeset_event(state, workbook, id, &cs_state, None, None);
-    // Earned trust (F2): what happened to the agent's change.
+    // Earned trust (G2): what happened to the agent's change.
     match cs_state.as_str() {
         "applied" => super::trust::label_changeset(state, &space.id, workbook, &current, "approved"),
         "rejected" => super::trust::label_changeset(state, &space.id, workbook, &current, "rejected"),
@@ -839,13 +839,13 @@ pub mod routes {
                 }
             }
         }
-        // Earned trust (F2): the proposer's record on what it writes, and what it overwrites.
+        // Earned trust (G2): the proposer's record on what it writes, and what it overwrites.
         super::super::trust::drain(&state, &space.id, &id).await;
         let (s, w, sp, c2) = (state.clone(), id.clone(), space.id.clone(), c.clone());
         if let Ok(tv) = crate::http::blocking(move || super::super::trust::review_view(&s.auth.store, &sp, &w, &c2)).await {
             v["trust"] = tv;
         }
-        // Sampled sign-off (F1): people see the sampled rows; everyone sees the seed once decided.
+        // Sampled sign-off (G1): people see the sampled rows; everyone sees the seed once decided.
         let (s, w, sp, c2, person) = (state.clone(), id.clone(), space.id.clone(), c.clone(), p.is_person());
         if let Ok(sv) = crate::http::blocking(move || sample_view(&s, &sp, &w, &c2, person)).await {
             if !sv.is_null() {
@@ -946,7 +946,7 @@ pub mod routes {
         approve: bool,
         #[serde(default)]
         comment: Option<String>,
-        /// The person checked every row (when a sampled check asks for that, F1).
+        /// The person checked every row (when a sampled check asks for that, G1).
         #[serde(default)]
         full_review: bool,
         /// A passkey assertion over the decision challenge (people with passkeys).

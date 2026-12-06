@@ -1,4 +1,4 @@
-//! Sampled sign-off on the server (docs/GOVERNED_SCALE_PLAN.md F1).
+//! Sampled sign-off on the server (docs/GOVERNED_SCALE_PLAN.md G1).
 //!
 //! A `require` rule may carry a [`SampleRule`]: a tolerable error rate and a confidence. When
 //! a changeset routed to it touches at least the rule's row count, the person approving it

@@ -370,12 +370,13 @@ run on the table before they are saved (`Reader::check_valuation`).
 Masking holds throughout: premises are rerun under the masks they were read with and store
 only keyed digests; figure values and exposure amounts are not shown to an agent with masked
 columns in the workbook.
-## Track F: review that scales and trust that is earned (N05, N09)
+
+## Track G: review that scales and trust that is earned (N05, N09)
 
 From the second persona panel (December 2026). Both features keep the rules above: a person
 still decides every change, and cost follows the change, not the table.
 
-**F1. Sampled sign-off (N05).** A `require` rule can carry a sampled check: a tolerable error
+**G1. Sampled sign-off (N05).** A `require` rule can carry a sampled check: a tolerable error
 rate and a confidence (for example 2% at 95%), from a row count up (default 1,000). A change of
 that size is approved after a person checked a random sample of its rows, row by row. No decoy
 values are ever shown: every sampled row is a real row of the change.
@@ -428,7 +429,7 @@ values are ever shown: every sampled row is a real row of the change.
 - Left for later: weighting by amount (monetary-unit sampling), expanding a sample in steps, and
   splitting the rows marked wrong into their own changeset.
 
-**F2. Earned trust and the overwrite guard (N09).** Every writer (an agent connection, a
+**G2. Earned trust and the overwrite guard (N09).** Every writer (an agent connection, a
 person, a sync) earns a record per column from what happened to what it wrote. An owner can let
 the record decide: a change that would overwrite values set by a writer with a better record on
 the column is refused or flagged.

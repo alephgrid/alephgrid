@@ -38,7 +38,7 @@ export function describeRule(r: PolicyRule): string {
   }
 }
 
-/** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md F1). */
+/** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md G1). */
 function sampleWords(r: PolicyRule): string {
   const sm = r.sample;
   if (!sm) return "";

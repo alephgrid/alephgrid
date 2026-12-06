@@ -1,4 +1,4 @@
-// Sampled sign-off on the review page (docs/GOVERNED_SCALE_PLAN.md F1). A space's approval rule
+// Sampled sign-off on the review page (docs/GOVERNED_SCALE_PLAN.md G1). A space's approval rule
 // can ask that a large change be approved after a person checks a random sample of its rows.
 // The server drew the sample after the change was fixed, from a seed it committed to in the
 // receipt ledger; here the reviewer marks each sampled row correct or wrong, and reads what the

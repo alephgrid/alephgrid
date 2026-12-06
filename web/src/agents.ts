@@ -342,7 +342,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
           await render();
         } }, "Revoke"))))
       : [el("p", { class: "muted agents-empty" }, "No agent connections yet.", " Create one below; its token is shown once, with setup lines for Claude Code and other MCP clients.")]));
-    // Today's reads against each live connection's budget, and its earned record (F2).
+    // Today's reads against each live connection's budget, and its earned record (G2).
     for (const c of all.filter((x) => !x.revoked_at)) {
       api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.prepend(usageView(u))).catch(() => {});
       // What its changes used of its exposure budgets.

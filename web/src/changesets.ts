@@ -34,7 +34,7 @@ export type SampleRowView = {
   verdict?: "correct" | "wrong" | null; reason?: string | null; by?: string | null;
 };
 
-/** The sampled check of a change (docs/GOVERNED_SCALE_PLAN.md F1). `drawn` false: the rule asks for one, none was drawn yet. */
+/** The sampled check of a change (docs/GOVERNED_SCALE_PLAN.md G1). `drawn` false: the rule asks for one, none was drawn yet. */
 export type SampleView = {
   required: true; drawn: boolean; planned: number; terms: SampleRule;
   table?: string; population?: number; sampled?: number; strata?: Stratum[]; strata_column?: string | null;

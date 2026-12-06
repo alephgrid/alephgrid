@@ -1,4 +1,4 @@
-//! Sampled sign-off (docs/GOVERNED_SCALE_PLAN.md, track F1).
+//! Sampled sign-off (docs/GOVERNED_SCALE_PLAN.md G1).
 //!
 //! A large change is approved after a person checked a random sample of its rows. The server
 //! makes a random seed only once the proposal's effect digest is fixed, commits to it in the

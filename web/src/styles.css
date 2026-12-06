@@ -1144,7 +1144,7 @@ dialog progress, .dialog progress { width: 100%; }
 .rv-summary .eyebrow { margin: 0 0 8px; }
 .rv-summary .rv-facts { font-size: 13px; gap: 4px 16px; }
 
-/* Sampled check (docs/GOVERNED_SCALE_PLAN.md F1): sampled rows in the redline's marks, each with a verdict. */
+/* Sampled check (docs/GOVERNED_SCALE_PLAN.md G1): sampled rows in the redline's marks, each with a verdict. */
 .sample { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .sample .eyebrow { margin: 0; }
 .sample-lede { margin: 0; font-size: 13px; max-width: 72ch; }
