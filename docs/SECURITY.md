@@ -232,6 +232,12 @@ providers, observability and recovery tools. What holds:
   `--otlp-endpoint`. Spans name tools, connections, workbooks, changesets, digests and receipt
   hashes, never rows, values, SQL text or tool arguments. Export never blocks work: a full queue
   or a collector that is down drops spans.
+* **Receipt feeds read what an evidence pack holds.** A feed token (`agf_…`, a keyed hash in
+  the database) reads its space's receipts, which carry operations and digests (SQL of applied
+  changes and appended values included), never result rows. Treat it like an auditor's export.
+  Push deliveries are signed (Standard Webhooks HMAC with a sealed per-feed secret, and an
+  asymmetric ticket naming the body's hash), go only to the URL the owner gave, checked as
+  above, and move on only after a 2xx answer.
 
 ## Evidence packs
 

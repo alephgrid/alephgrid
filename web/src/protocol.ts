@@ -1955,6 +1955,20 @@ connection_id: string, rules: HookRules,
  */
 url: string, created_by: string, created_at: number, revoked_at?: number, last_used?: number, };
 
+export type ReceiptFeed = { id: string, name: string, 
+/**
+ * Only this space's receipts; absent: every receipt (instance admins).
+ */
+space_id?: string, 
+/**
+ * Where receipts are pushed, if anywhere.
+ */
+url?: string, 
+/**
+ * The last sequence number delivered (push) or the start (pull-only feeds).
+ */
+cursor: number, created_by: string, created_at: number, last_attempt?: number, last_error?: string, failures: number, last_pulled?: number, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

@@ -241,3 +241,53 @@ remembers the link (in memory, the latest 10,000 changesets); after a restart it
 trace and still carries `alephgrid.changeset.id`, so a trace store can join them. Names follow
 the OpenTelemetry semantic conventions for MCP and generative AI, which are still marked
 "development". No rows, values, SQL text or arguments are put on spans.
+
+## Receipt feed: a timeline for backup and recovery tools
+
+Receipts are the record of what agents did here: every result an agent read, every change
+applied (by a person or an approval rule) and every decision, each signed with the server's
+receipt keys. A recovery tool can use them as its timeline of agent actions: exactly which rows
+an agent changed, when, approved by whom. Alephgrid decides before a change; the recovery tool
+restores after one, including for writes that did not go through Alephgrid.
+
+Under **Integrations… → New receipt feed**, a space owner makes a feed of that space's receipts
+(instance admins can make one of every receipt with `POST /api/receipt-feeds` and no `space`).
+The token, and for a push feed the signing secret, are shown once.
+
+**Pull.** Ask for the receipts after a sequence number, oldest first:
+
+```sh
+curl -s -H "Authorization: Bearer agf_…" "https://grid.example.com/feeds/receipts?after=0&limit=100"
+```
+
+```json
+{ "type": "alephgrid.receipts", "feed": "…", "server": "https://grid.example.com",
+  "after": 0, "next": 412, "more": true,
+  "entries": [ { "seq": 3, "at_ms": 1765012345678, "kind": "change", "workbook": "…", "actor": "user:…",
+                 "body": "{…canonical JSON…}", "prev": "…", "hash": "…", "alg": "ed25519", "kid": "…", "sig": "…",
+                 "pq_alg": "…", "pq_kid": "…", "pq_sig": "…" } ],
+  "public_keys": { "alg": "ed25519", "kid": "…", "public_key": "…", "pq": { … } } }
+```
+
+Ask again with `after=<next>` until `more` is false. Without `after`, a pull starts from where
+the feed was made. At most 500 entries per page.
+
+**Push.** A feed with a URL gets the same batches by POST as soon as receipts are written (and
+within 15 seconds otherwise). Each delivery carries:
+
+- `webhook-id` (`<feed>-<after>-<next>`), `webhook-timestamp` (seconds) and
+  `webhook-signature: v1,<base64 HMAC-SHA256 of "id.timestamp.body">`, keyed with the feed's
+  `whsec_…` secret (base64 after the prefix), as the Standard Webhooks specification says;
+- `Alephgrid-Ticket`: a PASETO v4.public token signed by the server (keys at
+  `/.well-known/alephgrid/keys.json`), whose `body_sha256` claim is the SHA-256 of the body.
+
+Delivery is at least once and in order: the feed moves on only after a 2xx answer, so use
+`seq` to ignore a batch you already have. A failing receiver is retried with growing waits, up
+to an hour; the feed's row under Integrations shows the last error. With a shared control
+database, one node at a time delivers each feed.
+
+**Checking entries.** Each entry verifies on its own: `hash = SHA-256(prev + "\n" + body)`, and
+`sig` is the Ed25519 signature of `hash` with the key named by `kid`. A feed of every receipt
+also forms an unbroken chain (each `prev` is the previous `hash`); `alephgrid receipts verify`
+checks a saved run of them. A space's feed leaves out other spaces' entries and instance-wide
+ones, so its chain has gaps by design.

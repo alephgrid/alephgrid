@@ -430,3 +430,6 @@ with the server stopped); anyone verifies it offline:
 curl -s https://grid.example.com/.well-known/alephgrid/receipts.pub > receipts.pub
 alephgrid receipts verify ledger.jsonl --public-key receipts.pub
 ```
+
+Backup and recovery tools can follow the receipts as they are written, by pull or signed push:
+see the receipt feed in [INTEGRATIONS.md](INTEGRATIONS.md#receipt-feed-a-timeline-for-backup-and-recovery-tools).

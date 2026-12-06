@@ -3,7 +3,7 @@
 
 import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
-import type { GatewayHook, HookAuth, HookRules } from "./protocol";
+import type { GatewayHook, HookAuth, HookRules, ReceiptFeed } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
 import { shortStamp } from "./format";
 
@@ -15,6 +15,10 @@ export const integrationsApi = {
     http<Created<{ hook: GatewayHook }>>("POST", `/api/spaces/${seg(space)}/hooks`, body),
   updateHook: (space: string, id: string, rules: HookRules) => http<GatewayHook>("PUT", `/api/spaces/${seg(space)}/hooks/${seg(id)}`, { rules }),
   revokeHook: (space: string, id: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/hooks/${seg(id)}`),
+  feeds: () => http<ReceiptFeed[]>("GET", "/api/receipt-feeds"),
+  createFeed: (body: { name: string; space?: string; url?: string; from?: string }) =>
+    http<{ feed: ReceiptFeed; token: string; signing_secret?: string }>("POST", "/api/receipt-feeds", body),
+  revokeFeed: (id: string) => http<void>("DELETE", `/api/receipt-feeds/${seg(id)}`),
 };
 
 /** Gateways a hook speaks for, with how each one authenticates. */
@@ -145,11 +149,62 @@ async function hooksSection(space: SpaceListing, workbooks: { id: string; name: 
   await draw();
 }
 
+// ---------------------------------------------------------------- receipt feeds (item 21)
+
+async function newFeed(space: SpaceListing, done: () => void): Promise<void> {
+  await formDialog("New receipt feed", [
+    { name: "name", label: "Name", placeholder: "e.g. Backup timeline" },
+    { name: "url", label: "Push to (optional)", mono: true, placeholder: "https://backup.example.com/alephgrid/receipts",
+      hint: "Batches are posted here as receipts are written, signed with a secret shown once. Leave blank to only pull with the token." },
+    { name: "from", label: "Start from", type: "select", value: "now", options: [{ value: "now", label: "Receipts from now on" }, { value: "start", label: "Every receipt of this space so far" }] },
+  ], "Make feed", async (v) => {
+    if (!v.name.trim()) return "Name the feed.";
+    try {
+      const out = await withStepUp(() => integrationsApi.createFeed({ name: v.name.trim(), space: space.id, url: v.url.trim() || undefined, from: v.from }));
+      const items: [string, string][] = [["Token (pull)", out.token], ["Pull URL", `${location.origin}/feeds/receipts`]];
+      if (out.signing_secret) items.push(["Signing secret (push)", out.signing_secret]);
+      shownOnce("Receipt feed made", "Copy these now. They are not shown again.", items,
+        "Pull with GET /feeds/receipts?after=SEQ and Authorization: Bearer <token>. Pushed batches carry webhook-id, webhook-timestamp and webhook-signature (Standard Webhooks).");
+      done();
+      return null;
+    } catch (e) { return (e as Error).message; }
+  });
+}
+
+async function feedsSection(space: SpaceListing, into: HTMLElement): Promise<void> {
+  const draw = async () => {
+    const list = (await integrationsApi.feeds()).filter((f) => f.space_id === space.id);
+    const add = el("button", { class: "btn btn-primary", type: "button" }, "New receipt feed…");
+    add.addEventListener("click", () => newFeed(space, () => { draw().catch((e) => toastError(e, into)); }));
+    into.replaceChildren(
+      el("h3", {}, "Receipt feeds"),
+      el("p", { class: "muted" }, "Backup and recovery tools read this space's receipts as their timeline of agent actions: every read, applied change and decision, each signed."),
+      list.length ? el("ul", { class: "agent-list" }, ...list.map((f) => {
+        const revoke = el("button", { class: "btn btn-small btn-danger", type: "button" }, "Revoke");
+        revoke.addEventListener("click", async () => {
+          if (await confirmDialog(`Revoke “${f.name}”?`, "Its token stops working and nothing more is pushed.", "Revoke", () => integrationsApi.revokeFeed(f.id))) draw().catch((e) => toastError(e, into));
+        });
+        const state = f.url
+          ? (f.last_error ? `push failing (${f.failures}): ${f.last_error}` : `pushed up to receipt #${f.cursor}${f.last_attempt ? ` · ${shortStamp(f.last_attempt)}` : ""}`)
+          : (f.last_pulled ? `last pulled ${shortStamp(f.last_pulled)}` : "not pulled yet");
+        return el("li", { class: "agent-row" },
+          el("div", { class: "agent-main" }, el("strong", {}, f.name), f.url ? el("div", { class: "muted mono" }, f.url) : null, el("div", { class: "muted" }, state)),
+          el("div", { class: "agent-actions" }, revoke));
+      })) : el("p", { class: "muted" }, "No receipt feeds yet."),
+      el("div", { class: "dialog-actions share-actions" }, add));
+  };
+  await draw();
+}
+
 /** "Integrations…" in a space's menu (owners). */
 export function integrationsDialog(space: SpaceListing, workbooks: { id: string; name: string }[]): void {
   panelDialog("Integrations", async (body) => {
     const hooks = el("section", { "aria-label": "Gateway hooks" });
-    body.replaceChildren(hooks);
-    await hooksSection(space, workbooks, hooks).catch((e) => toastError(e, hooks));
+    const feeds = el("section", { "aria-label": "Receipt feeds" });
+    body.replaceChildren(hooks, feeds);
+    await Promise.all([
+      hooksSection(space, workbooks, hooks).catch((e) => toastError(e, hooks)),
+      feedsSection(space, feeds).catch((e) => toastError(e, feeds)),
+    ]);
   }, { lede: `How agents and the tools around them work with “${space.name}”.` });
 }

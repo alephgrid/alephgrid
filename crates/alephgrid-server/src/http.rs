@@ -317,6 +317,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/passkeys/decision-challenge", post(crate::auth::passkeys::decision_challenge))
         .route("/api/passkeys/batch-challenge", post(crate::auth::passkeys::batch_challenge))
         .route("/api/admin/receipts", get(admin_receipts))
+        .route("/api/receipt-feeds", get(crate::integrations::feed::list).post(crate::integrations::feed::create))
+        .route("/api/receipt-feeds/{id}", axum::routing::delete(crate::integrations::feed::revoke))
         .route("/api/admin/keys/rotate", post(rotate_key))
         .route("/api/admin/scim/token", post(crate::auth::scim::new_token))
         .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
@@ -364,6 +366,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
+        // Backup and recovery tools pull receipts with their feed token.
+        .route("/feeds/receipts", get(crate::integrations::feed::pull))
         .route("/.well-known/alephgrid/keys.json", get(ticket_keys))
         .route("/internal/cluster/epoch", post(crate::cluster::epoch))
         .route("/.well-known/jwks.json", get(jwks))

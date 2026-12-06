@@ -6,6 +6,7 @@
 //! from an agent; owner addresses are checked like lake endpoints ([`net`]).
 
 pub mod adapters;
+pub mod feed;
 pub mod hooks;
 pub mod net;
 pub mod otel;
@@ -18,6 +19,11 @@ CREATE TABLE IF NOT EXISTS gateway_hooks(
     id VARCHAR PRIMARY KEY, space_id VARCHAR NOT NULL, name VARCHAR NOT NULL, adapter VARCHAR NOT NULL, auth VARCHAR NOT NULL,
     secret_hash VARCHAR, secret_sealed VARCHAR, cert_sha256 VARCHAR, connection_id VARCHAR NOT NULL, rules VARCHAR NOT NULL,
     created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT, last_used BIGINT);
+CREATE TABLE IF NOT EXISTS receipt_feeds(
+    id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, space_id VARCHAR, url VARCHAR, delivered_seq BIGINT NOT NULL DEFAULT 0,
+    token_hash VARCHAR NOT NULL, secret_sealed VARCHAR, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT,
+    last_attempt BIGINT, last_error VARCHAR, failures BIGINT NOT NULL DEFAULT 0, next_attempt BIGINT, last_pulled BIGINT,
+    lease_until BIGINT, lease_node VARCHAR);
 ";
 
 /// What the operator configured for integrations (server flags).
@@ -48,11 +54,12 @@ pub fn settings() -> Settings {
 /// Called after every receipt is appended to the ledger. Cheap: never blocks on the network.
 pub fn receipt_appended(r: &crate::governance::ledger::Receipt) {
     otel::receipt_span(r);
+    feed::wake().notify_waiters();
 }
 
 /// Start what runs in the background for integrations (call once, inside the runtime).
-pub fn start(_state: &crate::state::Shared) -> Vec<tokio::task::JoinHandle<()>> {
-    let mut tasks = Vec::new();
+pub fn start(state: &crate::state::Shared) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = vec![feed::start(state)];
     if let Some(cfg) = settings().otlp {
         if let Some(t) = otel::start(cfg) {
             tasks.push(t);

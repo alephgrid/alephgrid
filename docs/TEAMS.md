@@ -343,6 +343,10 @@ the audit log.
   become changesets. Each hook makes its own agent connection, acting for the owner who made it;
   revoking the hook revokes the connection. Audit: `gateway_hook_created`, `gateway_hook_changed`,
   `gateway_hook_revoked`, and `agent_hook_call` for each call.
+- **Receipt feeds** (`/api/receipt-feeds`): a space's receipts, pulled with a token or pushed
+  to a URL, for backup and recovery tools. Space owners make feeds of their space (the same
+  receipts its evidence packs hold); instance admins can make one of every receipt. Audit:
+  `receipt_feed_created`, `receipt_feed_revoked`.
 
 ## Realms
 

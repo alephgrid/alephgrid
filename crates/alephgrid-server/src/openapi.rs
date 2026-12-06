@@ -130,6 +130,9 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/passkeys/decision-challenge", "passkeys", "Decision challenge", "session", "write"),
     ("POST", "/api/passkeys/batch-challenge", "passkeys", "Batch decision challenge", "session", "write"),
     ("GET", "/api/admin/receipts", "admin", "Admin receipts", "session", "read"),
+    ("GET", "/api/receipt-feeds", "integrations", "Receipt feeds the caller manages", "session", "read"),
+    ("POST", "/api/receipt-feeds", "integrations", "Make a receipt feed of a space (owners) or of every receipt (instance admins); token and signing secret shown once", "session", "write"),
+    ("DELETE", "/api/receipt-feeds/{id}", "integrations", "Revoke a receipt feed", "session", "write"),
     ("POST", "/api/admin/keys/rotate", "admin", "Rotate key", "session", "write"),
     ("GET", "/api/workbooks/{id}/changesets", "workbooks", "List", "session", "read"),
     ("GET", "/api/workbooks/{id}/checks", "workbooks", "List tie-out checks", "session", "read"),
@@ -170,6 +173,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/auth/login", "auth", "Login", "none", "write"),
     ("POST", "/api/auth/local/redeem", "auth", "Redeem local", "none", "write"),
     ("GET", "/.well-known/alephgrid/receipts.pub", "well-known", "Receipts pub", "none", "read"),
+    ("GET", "/feeds/receipts", "integrations", "Pull receipts after a sequence number, with the cursor to ask from next (feed token)", "feed", "read"),
     ("GET", "/.well-known/jwks.json", "well-known", "Jwks", "none", "read"),
     ("GET", "/.well-known/oauth-authorization-server", "well-known", "As metadata", "none", "read"),
     ("GET", "/.well-known/oauth-protected-resource", "well-known", "Resource metadata", "none", "read"),
@@ -240,6 +244,8 @@ fn query_parameters(path: &str) -> Vec<Value> {
     };
     if path.ends_with("/evidence") {
         period()
+    } else if path == "/feeds/receipts" {
+        vec![q("after", "integer", "Receipts after this sequence number (default: where the feed starts)."), q("limit", "integer", "At most this many (1 to 500, default 100).")]
     } else if path.ends_with("/controls") {
         let mut v = vec![q("format", "string", "`json` (default) or `csv`."), q("section", "string", "With csv: spaces, members, agents, tokens, changes or backups.")];
         v.extend(period());
@@ -263,6 +269,7 @@ pub fn document(base: &str) -> Value {
             "scim" => json!([{ "scimToken": [] }]),
             "ticket" => json!([{ "ticket": [] }]),
             "hook" => json!([{ "hookSecret": [] }, { "hookSignature": [] }]),
+            "feed" => json!([{ "feedToken": [] }]),
             _ => json!([{ "session": [] }, { "serviceToken": [] }]),
         };
         let mut op = json!({
@@ -318,6 +325,7 @@ pub fn document(base: &str) -> Value {
                 "ticket": { "type": "http", "scheme": "bearer", "description": "A PASETO v4.public ticket from a trusted node (keys at /.well-known/alephgrid/keys.json)." },
                 "scimToken": { "type": "http", "scheme": "bearer", "description": "ags_… SCIM provisioning token (POST /api/admin/scim/token)." },
                 "hookSecret": { "type": "http", "scheme": "bearer", "description": "A gateway hook's bearer secret (or ?key= for gateways that send no headers)." },
+                "feedToken": { "type": "http", "scheme": "bearer", "description": "agf_… receipt feed token (POST /api/receipt-feeds)." },
                 "hookSignature": { "type": "apiKey", "in": "header", "name": "X-Alephgrid-Signature", "description": "An HMAC-SHA256 of the body with the hook's secret, in the gateway's own signature header (docs/INTEGRATIONS.md)." },
                 "agentToken": { "type": "http", "scheme": "bearer", "description": "agc_… agent connection (loopback only unless allowed), or ago_… OAuth access token." },
                 "oauth": {
