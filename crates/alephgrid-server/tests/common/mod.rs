@@ -190,6 +190,14 @@ pub struct Ws {
 const REPLY_WITHIN: Duration = Duration::from_secs(180);
 
 impl Ws {
+    /// [`Ws::connect`] carrying a local session (`--auth local`), when there is one.
+    pub async fn connect_local(addr: SocketAddr, workbook: &str, local: Option<&str>) -> Ws {
+        match local {
+            Some(s) => Ws::try_connect_with(addr, workbook, &[("Sec-WebSocket-Protocol".to_string(), format!("{}{s}", alephgrid_server::auth::local::SUBPROTOCOL))]).await.unwrap(),
+            None => Ws::connect(addr, workbook).await,
+        }
+    }
+
     pub async fn connect(addr: SocketAddr, workbook: &str) -> Ws {
         Self::try_connect(addr, workbook).await.expect("websocket connect")
     }

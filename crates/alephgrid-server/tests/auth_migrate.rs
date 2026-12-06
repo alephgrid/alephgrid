@@ -39,7 +39,7 @@ async fn a_schema_1_control_database_migrates_without_signing_anyone_out() {
     {
         let c = duckdb::Connection::open(control(dir.path())).unwrap();
         c.execute_batch("CREATE TEMP TABLE s AS SELECT * FROM sessions; DELETE FROM sessions;").unwrap();
-        c.execute("INSERT INTO sessions SELECT ?, user_id, created_at, expires_at, via FROM s WHERE hash = ?", duckdb::params![sha256_hex(&cookie), stored]).unwrap();
+        c.execute("INSERT INTO sessions (hash, user_id, created_at, expires_at, via) SELECT ?, user_id, created_at, expires_at, via FROM s WHERE hash = ?", duckdb::params![sha256_hex(&cookie), stored]).unwrap();
         c.execute("UPDATE tokens SET hash = ? WHERE id = ?", duckdb::params![sha256_hex(&token_secret), tid]).unwrap();
         c.execute_batch("UPDATE settings SET value = '1' WHERE key = 'schema'; DELETE FROM settings WHERE key LIKE 'auth.%';").unwrap();
     }
@@ -83,7 +83,7 @@ async fn the_master_key_can_come_from_a_file_or_a_value() {
     let file = keys.path().join("k");
     std::fs::write(&file, [9u8; 32]).unwrap();
     let server = TestServer::start_accounts(dir.path(), |c| c.auth.master_key = alephgrid_auth::KeySource::File(file.clone())).await;
-    assert!(!dir.path().join(".control").join("keys").exists(), "no default key file when one is given");
+    assert!(!dir.path().join(".control").join("keys").join("master.key").exists(), "no default master key file when one is given");
     let admin = server.admin().await;
     let cookie = admin.cookie.clone().unwrap();
     server.stop().await;

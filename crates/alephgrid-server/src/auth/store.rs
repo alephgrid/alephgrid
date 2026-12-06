@@ -553,9 +553,15 @@ fn rehash_secrets(c: &Connection, pepper: &alephgrid_auth::Pepper) -> Result<()>
     let mut s = c.prepare("SELECT hash, user_id, created_at, expires_at, via FROM sessions")?;
     let sessions: Vec<(String, String, i64, i64, String)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<duckdb::Result<_>>()?;
     c.execute("DELETE FROM sessions", [])?;
+    // The upgrade counts as use (a session left with no `last_seen` would look idle since
+    // 1970 and end at once); the sign-in time and method carry over.
+    let now = now_ms() as i64;
     for (hash, user, created, expires, via) in sessions {
         if let Some(h) = pepper.rehash(&hash) {
-            c.execute("INSERT INTO sessions(hash, user_id, created_at, expires_at, via) VALUES (?, ?, ?, ?, ?)", params![h, user, created, expires, via])?;
+            c.execute(
+                "INSERT INTO sessions(hash, user_id, created_at, expires_at, via, id, last_seen, auth_time, amr) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![h, user, created, expires, via, super::random_id(), now, created, via],
+            )?;
         }
     }
     for table in ["agent_connections", "tokens", "invites"] {

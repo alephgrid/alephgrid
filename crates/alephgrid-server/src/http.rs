@@ -1350,6 +1350,10 @@ async fn websocket(
 }
 
 async fn static_asset(uri: axum::http::Uri) -> Response {
+    // An unknown API address is "not found", never the web app's page with 200.
+    if ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/"].iter().any(|p| uri.path().starts_with(p)) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+    }
     let path = uri.path().trim_start_matches('/');
     let (path, file) = match Assets::get(path) {
         Some(f) if !path.is_empty() => (path, f),

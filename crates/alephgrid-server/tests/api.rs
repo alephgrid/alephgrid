@@ -130,8 +130,9 @@ async fn interrupted_upload_leaves_no_file_and_no_table() {
     let wb = server.create_workbook("interrupted").await;
     // Promise 1 MB, send 100 bytes, then hang up.
     let mut tcp = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let local = server.local.as_deref().map(|s| format!("{}: {s}\r\n", alephgrid_server::auth::local::HEADER)).unwrap_or_default();
     let head = format!(
-        "POST /api/workbooks/{wb}/import?filename=big.csv HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\n"
+        "POST /api/workbooks/{wb}/import?filename=big.csv HTTP/1.1\r\nHost: 127.0.0.1\r\n{local}Content-Length: 1000000\r\n\r\n"
     );
     tcp.write_all(head.as_bytes()).await.unwrap();
     tcp.write_all(&b"a,b\n1,2\n".repeat(13)[..100]).await.unwrap();
@@ -229,8 +230,9 @@ async fn delete_waits_for_the_running_operation() {
     // A slow write runs while the delete arrives.
     let addr = server.addr;
     let wb2 = wb.clone();
+    let local = server.local.clone();
     let slow = tokio::spawn(async move {
-        let mut w = Ws::connect(addr, &wb2).await;
+        let mut w = Ws::connect_local(addr, &wb2, local.as_deref()).await;
         w.call("create_demo_table", json!({ "rows": 3_000_000 })).await
     });
     eventually("slow op holds the workbook", || {

@@ -93,7 +93,7 @@ async fn agents_read_only_their_workbooks_with_pinned_results() {
     let (status, _, _) = mcp.raw(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &[]).await;
     assert_eq!(status, 202);
     let old = mcp.rpc("initialize", json!({ "protocolVersion": "1999-01-01" })).await;
-    assert_eq!(old["result"]["protocolVersion"], "2025-06-18", "an unknown version gets the newest");
+    assert_eq!(old["result"]["protocolVersion"], alephgrid_server::mcp::PROTOCOL_VERSIONS[0], "an unknown version gets the newest");
 
     // Every tool is read-only.
     let tools = mcp.rpc("tools/list", json!({})).await;
@@ -101,9 +101,15 @@ async fn agents_read_only_their_workbooks_with_pinned_results() {
     for want in ["list_workbooks", "describe_workbook", "search_catalog", "preview_table", "read_sheet", "run_query", "fetch_result", "verify_result", "job_status", "cancel_job"] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
-    // Every tool only reads, except proposing a change for a person to approve.
+    // Every tool only reads, except the propose tools, and none of them can destroy data:
+    // a proposal is applied only when a person approves it.
     for t in tools["result"]["tools"].as_array().unwrap() {
-        assert_eq!(t["annotations"]["readOnlyHint"], t["name"] != "propose_saved_query", "{t}");
+        let proposes = t["name"].as_str().unwrap().starts_with("propose_");
+        assert_eq!(t["annotations"]["readOnlyHint"], !proposes, "{t}");
+        // destructiveHint only means something on a tool that is not read-only (MCP spec).
+        if proposes {
+            assert_eq!(t["annotations"]["destructiveHint"], false, "{t}");
+        }
     }
 
     // Scope: only the given workbook is listed or readable.

@@ -17,7 +17,7 @@ use crate::auth::{Auth, AuthMode, Principal, SpaceRole};
 /// The scope a tool needs, or `None` for a tool agents may never call.
 pub fn tool_scope(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "list_lake_connections" | "browse_lake" | "query_lake" | "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" => "read",
+        "list_lake_connections" | "browse_lake" | "query_lake" | "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "read_sheet" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" => "read",
         "propose_publish" | "propose_table_from_lake" | "propose_saved_query" | "proposal_status" | "propose_table_from_query" | "propose_sql_change" | "propose_append_rows" | "propose_descriptions" | "changeset_status" | "list_changesets" | "withdraw_changeset" => "propose",
         _ => return None,
     })
@@ -67,6 +67,15 @@ pub fn agent_authority(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tool that tools/list shows but no scope opens is refused as unknown on every call.
+    #[test]
+    fn every_listed_tool_has_a_scope() {
+        for t in crate::mcp::tool_list() {
+            let name = t["name"].as_str().unwrap();
+            assert!(tool_scope(name).is_some(), "{name} is listed but no scope opens it");
+        }
+    }
 
     #[test]
     fn every_scope_is_read_or_propose() {

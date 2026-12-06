@@ -51,8 +51,10 @@ async fn rows_of_another_realm_are_invisible_and_never_authenticate() {
     let (s, _) = server.bearer(&format!("agc_ghostagent000000_{agent}")).post("/mcp", init).await;
     assert_eq!(s, 401);
     // Its invitation does not exist.
-    let (s, _) = server.anonymous().get(&format!("/api/invites/ghostinvite.{invite}")).await;
+    let (s, _) = server.anonymous().post("/api/invites/lookup", json!({ "code": format!("ghostinvite.{invite}") })).await;
     assert!(s == 404 || s == 400, "{s}");
+    let (s, _) = server.anonymous().get(&format!("/api/invites/ghostinvite.{invite}")).await;
+    assert_eq!(s, 404, "an unknown API address is not found, not the web page");
     // Listings never show its organization, space, user or connection, even to the instance admin.
     let (_, orgs) = admin.get("/api/orgs").await;
     assert!(!orgs.to_string().contains("ghostorg"), "{orgs}");
