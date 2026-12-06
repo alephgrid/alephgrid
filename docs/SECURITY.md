@@ -114,6 +114,8 @@ depend on the agent's cooperation:
 * **Oracles**: filters, joins and sorts in reads compare masked values only. Proposals may not
   name masked columns, so their row counts cannot probe them. `preview_table` on a table with
   masked columns reads through the view with SQL, so its filters and sorting see masked values.
+* **Owner queries**: tie-out check messages and errors come from queries over stored values;
+  agents with masked columns do not see them (only whether each check passes).
 * **The hash key** is read inside the query from the workbook's internal metadata, never written
   into SQL text, so plans and error messages do not show it. Agents cannot read internal tables.
 * **Old results**: a result handle records a hash of the masks it was read under; it stops

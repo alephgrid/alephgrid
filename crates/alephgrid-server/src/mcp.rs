@@ -239,6 +239,41 @@ fn mask_samples(v: &mut Value, m: &alephgrid_core::Masking) -> u64 {
     rows
 }
 
+/// Whether a check's SQL may read a table with masked columns (any mention of its name: it
+/// errs on the side of hiding).
+fn check_reads_masked(sql: &str, m: &alephgrid_core::Masking) -> bool {
+    let sql = sql.to_lowercase();
+    m.columns.iter().any(|c| sql.contains(&c.table.to_lowercase()))
+}
+
+/// Hide what a check said (its message and error, which an owner's query computes from stored
+/// values) from an agent that has columns masked.
+fn hide_check(result: &mut Value) {
+    if let Some(o) = result.as_object_mut() {
+        let had = o.remove("message").is_some() | o.remove("error").is_some();
+        if had {
+            o.insert("hidden".into(), json!("what this check says is hidden: it reads a table with columns masked for this connection"));
+        }
+    }
+}
+
+/// Hide check messages in changeset replies when anything is masked for the agent (the reply
+/// does not say which tables a check reads, so all of them).
+fn hide_changeset_checks(v: &mut Value, hide: bool) {
+    if !hide {
+        return;
+    }
+    let mut one = |cs: &mut Value| {
+        for r in cs.get_mut("checks").and_then(Value::as_array_mut).into_iter().flatten() {
+            hide_check(r);
+        }
+    };
+    match v {
+        Value::Array(list) => list.iter_mut().for_each(&mut one),
+        other => one(other),
+    }
+}
+
 /// Drop the samples of a changeset reply (a connection past its read budget).
 fn drop_samples(v: &mut Value) {
     let mut one = |cs: &mut Value| {
@@ -1009,10 +1044,13 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
         let label = a.label();
         let masking = s.get(&w).and_then(|l| l.with_reader(|r| r.masking_for(label)));
         let (Ok(m), Ok(())) = (masking, crate::governance::budgets::check(&s, &a.conn)) else {
-            // Fail closed: no samples when the masks cannot be worked out or the budget is gone.
+            // Fail closed: no samples or check messages when the masks cannot be worked out or
+            // the budget is gone.
             drop_samples(&mut v);
+            hide_changeset_checks(&mut v, true);
             return v;
         };
+        hide_changeset_checks(&mut v, !m.is_empty());
         let rows = mask_samples(&mut v, &m);
         let mut tables: Vec<String> = Vec::new();
         let list = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v.clone()] };
@@ -1329,12 +1367,27 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
         "list_controls" => {
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
-            crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Interactive, |w| {
+            // What a check says is computed from stored values: hidden when it reads a table
+            // with columns masked for this connection (C1).
+            let masking = {
+                let (s, w, label) = (state.clone(), wb.clone(), a.label());
+                tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| r.masking_for(label)))
+                    .await
+                    .map_err(|e| tool_err(e.to_string(), "try again"))?
+                    .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
+            };
+            crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Interactive, move |w| {
                 let checks = w.checks()?;
                 let results = w.run_checks()?;
                 let locks: Vec<Value> = w.period_locks()?.into_iter().map(|l| json!({ "table": l.table, "date_column": l.date_column, "through": l.through, "note": l.note })).collect();
                 Ok(json!({
-                    "checks": checks.iter().zip(results.iter()).map(|(c, r)| json!({ "name": c.name, "sql": c.sql, "description": c.description, "now": r })).collect::<Vec<_>>(),
+                    "checks": checks.iter().zip(results.iter()).map(|(c, r)| {
+                        let mut now = json!(r);
+                        if check_reads_masked(&c.sql, &masking) {
+                            hide_check(&mut now);
+                        }
+                        json!({ "name": c.name, "sql": c.sql, "description": c.description, "now": now })
+                    }).collect::<Vec<_>>(),
                     "period_locks": locks,
                 }))
             })

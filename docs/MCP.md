@@ -126,6 +126,10 @@ Raising it asks the owner to confirm it is them.
 - **Sheets.** When a sheet formula in the workbook reads a masked column, `read_sheet` shows no
   values for formula cells (their formulas still show): a sheet formula can pass a value on to
   any other cell. Values typed or pasted into sheets carry no label.
+- **Checks.** What a tie-out check says (its message or error) is computed from stored values,
+  so `list_controls` hides it for a check that reads a table with masked columns, and changeset
+  replies hide every check's message when anything is masked for the connection. Whether each
+  check passes still shows.
 - **Proposals.** A proposal may not use a masked column at all, because its counts and samples
   would tell the agent what the column holds. That means: no masked column by name, no `*`, no
   whole-row reference (`SELECT p FROM people p`), no column numbers, no `NATURAL JOIN` or
