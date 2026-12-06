@@ -51,6 +51,15 @@ feature included.
 
 ### Agents propose, people decide
 
+- **Apply intents and a local reconciler.** Every approval and revert records an intent in the
+  control database before the workbook changes. If the server stops, a request is dropped or a
+  job fails between the workbook's commit and the control side, a reconciler (at start and every
+  30 seconds) reads the workbook's own record and writes the missing inbox state and receipt,
+  flagged `recovered`. A change is never applied twice.
+- **Outcome unknown.** A write-back whose connection was lost while Postgres committed is marked
+  "outcome unknown" instead of being retried: the review page and the inbox say so, approving
+  and reverting wait, agents are told not to propose it again, and the reconciler asks the
+  source and settles it.
 - **Changesets.** MCP tools `propose_sql_change` (an `INSERT`, `UPDATE` or `DELETE` on one
   table), `propose_table_from_query`, `propose_append_rows`, `propose_descriptions`,
   `propose_table_from_lake` and `propose_publish`, with `changeset_status`, `list_changesets` and

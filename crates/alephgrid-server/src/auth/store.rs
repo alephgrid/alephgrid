@@ -190,6 +190,10 @@ CREATE TABLE IF NOT EXISTS source_links(
     refresh_minutes BIGINT, next_refresh_at BIGINT, last_refresh_at BIGINT, last_full_at BIGINT, last_error VARCHAR,
     reconcile BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (workbook, link_id));
 ALTER TABLE source_links ADD COLUMN IF NOT EXISTS isolation VARCHAR;
+CREATE TABLE IF NOT EXISTS changeset_intents(
+    attempt VARCHAR PRIMARY KEY, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL,
+    space_id VARCHAR, actor VARCHAR NOT NULL, digest VARCHAR, node VARCHAR NOT NULL, process BIGINT NOT NULL,
+    started_at BIGINT NOT NULL, status VARCHAR NOT NULL, detail VARCHAR, receipt_seq BIGINT, settled_at BIGINT);
 CREATE TABLE IF NOT EXISTS source_writebacks(
     attempt VARCHAR PRIMARY KEY, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL,
     link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, source_table VARCHAR NOT NULL, actor VARCHAR NOT NULL,
@@ -1994,6 +1998,23 @@ impl Store {
             let n = c.execute(
                 "UPDATE agent_proposals SET status = ?, decided_by = ?, decided_at = ?, result = ? WHERE id = ? AND status IN ('pending', 'deciding')",
                 params![status, by, super::now_ms() as i64, result.map(|r| r.to_string()), id],
+            )?;
+            c.execute("UPDATE exposure_usage SET state = ? WHERE changeset = ?", params![status, id])?;
+            c.execute("UPDATE exposure_keys SET state = ? WHERE changeset = ?", params![status, id])?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Bring a proposal's status in line with what its workbook says, from `pending`,
+    /// `deciding` or `unknown` (an apply whose outcome was not known), or from `applied` to
+    /// `reverted` or `partly_reverted`: the reconciler's and revert's way to settle the index.
+    /// False when it was in none of those.
+    pub fn resettle_proposal(&self, id: &str, status: &str, by: &str, result: Option<&serde_json::Value>) -> Result<bool> {
+        self.txn(|c| {
+            let n = c.execute(
+                "UPDATE agent_proposals SET status = ?, decided_by = ?, decided_at = ?, result = coalesce(?, result) WHERE id = ?
+                   AND (status IN ('pending', 'deciding', 'unknown') OR (status = 'applied' AND ? IN ('reverted', 'partly_reverted')))",
+                params![status, by, super::now_ms() as i64, result.map(|r| r.to_string()), id, status],
             )?;
             c.execute("UPDATE exposure_usage SET state = ? WHERE changeset = ?", params![status, id])?;
             c.execute("UPDATE exposure_keys SET state = ? WHERE changeset = ?", params![status, id])?;

@@ -1073,6 +1073,11 @@ dialog progress, .dialog progress { width: 100%; }
 .state-applied::before, .seal-mark { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; border: 2px solid var(--seal); }
 .state-stale, .state-failed { color: var(--warn); border-color: var(--warn); }
 .state-rejected, .state-withdrawn { color: var(--danger); border-color: var(--danger); }
+/* Outcome unknown: a dashed ring, not the seal: nothing here may be taken as applied. */
+.state-unknown { color: var(--warn); border-color: var(--warn); border-style: dashed; }
+.state-unknown::before { content: "?"; font: 600 11px/1 var(--font-mono); }
+.state-partly_reverted { color: var(--warn); border-color: var(--warn); }
+.inbox-unknown { font: 500 12px var(--font-ui); color: var(--warn); border: 1px dashed var(--warn); border-radius: var(--radius); padding: 1px 6px; }
 .count-pill { display: inline-block; min-width: 20px; padding: 0 4px; margin-left: 4px; border-radius: var(--radius); background: var(--accent); color: var(--accent-text); font: 500 11px/18px var(--font-mono); text-align: center; }
 .review-btn { text-decoration: none; }
 

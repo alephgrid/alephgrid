@@ -79,6 +79,9 @@ export type ChangesetView = {
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
   /** The receipt of the revert, once an applied change was reverted. */
   revert_receipt?: { seq: number; hash: string; kid: string };
+  /** An approval or revert of this change that is still running, or whose outcome is unknown
+   *  (a lost connection while the source committed, a crash): approving and reverting wait. */
+  in_flight?: InFlight;
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
   proposer_name?: string | null; decided_by_name?: string | null;
 };
@@ -95,6 +98,12 @@ export type SourceWrite = {
     reads_at_source?: { table: string; source: string; rows: number; whole: boolean; held: string }[];
     reads_in_copy_only?: { table: string; source: string; why: string }[];
   };
+};
+
+/** An apply or revert in flight: `running`, or `unknown` (never resent automatically; the reconciler settles it). */
+export type InFlight = {
+  kind: "apply" | "revert" | string; status: "running" | "unknown"; by: string; since: number;
+  detail?: string | null; source?: string | null; transaction?: string | null;
 };
 
 /** What a receipt keeps of a commit at (or a read of) an external target, so it can be checked there. */
@@ -114,6 +123,8 @@ export type InboxItem = {
   figures?: { name: string; unit: string; delta: number; before?: number | null }[];
   /** Other pending changesets whose evidence approving this one would move. */
   moves_premises_of?: string[];
+  /** An approval of it is running or its outcome is unknown: it cannot be approved again until settled. */
+  outcome_unknown?: boolean;
 };
 
 /** One changeset's outcome in a batch approval. `not_decided`: the batch stopped before it. */

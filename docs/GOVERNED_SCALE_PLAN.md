@@ -737,9 +737,33 @@ How the next targets map to it:
   changeset's own state commits with the data in the workbook (`_rf_changesets`, invariant 3), so
   the workbook says by itself whether a change landed; what can be lost in a crash between the
   two commits is the control side (the inbox entry's state, the receipt). The same intent,
-  marker and reconciler pattern applies: the workbook row is the marker, and a reconciler that
-  compares open intents with `_rf_changesets` would settle them. Not built yet for the local
-  path.
+  marker and reconciler pattern applies, and is built (`governance/intents.rs`):
+  1. **Intent.** Every apply (a person's approval, a batch, an automatic rule) and every revert
+     writes a row in `changeset_intents` (attempt, changeset, kind, who, the effect digest, the
+     node and the process) before its workbook job runs. A second apply or revert of the same
+     changeset is refused while one is open, here or at its source.
+  2. **Marker.** The workbook's `_rf_changesets` row commits with the data.
+  3. **Settle.** After the inbox index and the receipt are written, the intent is settled with
+     the outcome and the receipt's number. A job that fails settles it `not_applied` (the
+     workbook rolled back); one whose outcome is ambiguous settles nothing.
+  4. **Reconciler** (at start and every 30 seconds): an intent is settled once its job is no
+     longer running (a guard held by the job says so on this process; an earlier process's
+     intents at start; another node's after its job time limit and five minutes). It reads the
+     changeset in the workbook: applied, stale, failed or reverted → the inbox index is brought
+     in line and the missing receipt written by `reconciler`, flagged `recovered`, never a second
+     apply; still pending → `not_applied`. An intent whose write to a source is still open waits
+     for the write-back reconciler.
+
+  **Outcome unknown.** An apply whose result is ambiguous is never sent again automatically. A
+  write-back whose connection was lost while the source committed leaves the changeset in state
+  `unknown` (it cannot be approved again) and the intent `unknown`; a job that ended in a panic
+  leaves the intent `unknown`. The review page says "Outcome unknown" (approve and revert wait,
+  the page looks again every 10 seconds), the inbox marks the row and leaves it out of batch
+  approval, agents' `changeset_status` says not to propose it again, and exposure budgets count
+  it. The write-back reconciler asks the source after a minute (intents with a transaction id)
+  or ten minutes: committed → recorded in the workbook exactly once; not committed → back to
+  `pending` with a reason, for a person to approve again; the source no longer knows → `failed`,
+  and the table is read whole. The local reconciler then writes the missing receipt.
 - **Warehouses** (Snowflake, BigQuery, Databricks): `describe` from the information schema and
   the table's version (a time-travel id or snapshot id); `apply` loads the rows into a staging
   table and runs one `MERGE` whose `ON` matches the key and every before-image, inside one

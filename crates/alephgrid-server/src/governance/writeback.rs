@@ -238,6 +238,13 @@ async fn already(state: &Shared, target: &mut AnyTarget, workbook: &str, changes
     Ok(None)
 }
 
+/// Why a changeset's outcome is unknown, as people and agents read it.
+pub fn unknown_reason(source: &str, transaction: &str) -> String {
+    format!(
+        "Outcome unknown: the connection to {source} was lost while it committed source transaction {transaction}, so whether the change reached the source is not known yet. It is never sent again automatically; the reconciler asks the source and settles it within minutes."
+    )
+}
+
 /// The source evidence of a write an earlier attempt committed (found by its marker or its
 /// transaction status): the commit id and how the ledger knows; the commit time and log
 /// position were not seen by this attempt.
@@ -366,8 +373,14 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
         Err(e) => {
             if let Some(sc) = e.chain().find_map(|c| c.downcast_ref::<SourceCommitted>()) {
                 source_committed(state, workbook, id, actor, &attempt, &w, sc, "apply");
-            } else if e.chain().any(|c| c.downcast_ref::<InDoubt>().is_some()) {
+            } else if let Some(d) = e.chain().find_map(|c| c.downcast_ref::<InDoubt>()) {
+                // Outcome unknown: the source may or may not have committed. The changeset says
+                // so and cannot be approved again (nothing is ever sent twice automatically);
+                // the reconciler asks the source and settles it.
                 tracing::warn!(workbook, changeset = id, attempt = %attempt, "write-back in doubt: {e:#}; the reconciler settles it");
+                let reason = unknown_reason(&w.writes_to(), &d.0);
+                wb.set_changeset_state(id, &["pending"], "unknown", Some(actor), Some(&reason))?;
+                return Ok(Err(reason));
             } else {
                 settle_row(state, &attempt, "aborted", None, Some(&crate::http::sentence(&format!("{e:#}"))));
             }
@@ -495,13 +508,20 @@ struct OpenIntent {
     table: String,
 }
 
+/// Intents with a transaction id recorded (the source was about to commit, or a commit was
+/// lost in flight: outcome unknown) are asked about after this long, not [`SETTLE_AFTER_MS`].
+/// Asking early is safe: a status still in progress waits, and recording runs on the
+/// workbook's write lane after the original apply.
+pub const ASK_IN_DOUBT_AFTER_MS: u64 = 60 * 1000;
+
 fn stale_intents(state: &Shared, before: u64) -> Result<Vec<OpenIntent>> {
+    let in_doubt = crate::auth::now_ms().saturating_sub(ASK_IN_DOUBT_AFTER_MS);
     state.auth.store.txn(|c| {
         let mut s = c.prepare(
             "SELECT attempt, workbook, changeset, kind, link_id, connection_id, space_id, actor, source_txid, source_table FROM source_writebacks
-             WHERE status = 'intent' AND started_at < ? ORDER BY started_at LIMIT 20",
+             WHERE status = 'intent' AND (started_at < ? OR (source_txid IS NOT NULL AND started_at < ?)) ORDER BY started_at LIMIT 20",
         )?;
-        let r = s.query_map(params![before as i64], |r| {
+        let r = s.query_map(params![before as i64, in_doubt as i64], |r| {
             Ok(OpenIntent {
                 attempt: r.get(0)?,
                 workbook: r.get(1)?,
@@ -586,6 +606,18 @@ fn settled_receipt(state: &Shared, it: &OpenIntent, outcome: &str, detail: Value
     );
 }
 
+/// Move a changeset whose outcome was unknown to `to` (`pending`: nothing reached the source;
+/// `failed`: it cannot be known), with `reason`, and the inbox index with it.
+async fn reopen(state: &Shared, it: &OpenIntent, to: &str, reason: &str) {
+    let (c, to2, why) = (it.changeset.clone(), to.to_string(), reason.to_string());
+    let moved = super::changesets::on_workbook(state, &it.workbook, Class::Interactive, move |wb| wb.set_changeset_state(&c, &["unknown"], &to2, Some("reconciler"), Some(&why))).await;
+    if matches!(moved, Ok(true)) {
+        let (s, i, to2) = (state.clone(), it.changeset.clone(), to.to_string());
+        let _ = tokio::task::spawn_blocking(move || s.auth.store.resettle_proposal(&i, &to2, "reconciler", Some(&json!({ "recovered": true })))).await;
+        super::changesets::notify(state, &it.workbook, &it.changeset, to);
+    }
+}
+
 /// Settle open write-back intents older than [`SETTLE_AFTER_MS`] (run with the refresh
 /// schedule, so also soon after a start).
 pub async fn settle(state: &Shared) {
@@ -608,6 +640,11 @@ pub async fn settle(state: &Shared) {
                 let s2 = state.clone();
                 let a = it.attempt.clone();
                 let _ = tokio::task::spawn_blocking(move || settle_row(&s2, &a, "aborted", None, Some("settled by the reconciler: the source did not commit it"))).await;
+                // An approval left with its outcome unknown goes back to waiting: nothing
+                // reached the source, and a person approves it again (never automatically).
+                if it.kind == "apply" {
+                    reopen(state, &it, "pending", "The earlier approval did not reach the source (the reconciler asked it). Nothing was written; approve it again.").await;
+                }
                 settled_receipt(state, &it, "aborted", json!("the source did not commit it; the changeset stays as it was"));
             }
             CommitStatus::Unknown => {
@@ -618,20 +655,28 @@ pub async fn settle(state: &Shared) {
                     reconcile_link(&s2, &w, &l);
                 })
                 .await;
+                if it.kind == "apply" {
+                    reopen(state, &it, "failed", "The source no longer knows whether this change committed, and its marker row is gone. The table is read again from the source; check the source by hand and propose the change again if it is missing.").await;
+                }
                 settled_receipt(state, &it, "unknown", json!("the source no longer knows; the table is read again from the source"));
             }
             CommitStatus::Committed => {
                 // Record it in the workbook now, exactly once: apply and revert find the
-                // committed attempt and do not write the source again.
+                // committed attempt and do not write the source again. A changeset the workbook
+                // already records is done: its `_rf_changesets` row is the marker.
                 let (s2, w, c, a, kind) = (state.clone(), it.workbook.clone(), it.changeset.clone(), it.actor.clone(), it.kind.clone());
                 let rt = tokio::runtime::Handle::current();
                 let finished = super::changesets::on_workbook(state, &it.workbook, Class::Bulk, move |wb| -> Result<Value> {
                     let cs = wb.changeset(&c)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
                     match (kind.as_str(), cs.state.as_str()) {
-                        ("apply", "pending") => Ok(match apply(&s2, &rt, &w, wb, &c, &a)? {
-                            Ok((_, k, v)) => json!({ "recorded": true, "revision": k.revision, "source": v }),
-                            Err(reason) => json!({ "recorded": false, "reason": reason }),
-                        }),
+                        ("apply", "pending") | ("apply", "unknown") => {
+                            wb.set_changeset_state(&c, &["unknown"], "pending", None, None)?;
+                            Ok(match apply(&s2, &rt, &w, wb, &c, &a)? {
+                                Ok((_, k, v)) => json!({ "recorded": true, "revision": k.revision, "source": v }),
+                                Err(reason) => json!({ "recorded": false, "reason": reason }),
+                            })
+                        }
+                        ("apply", "applied") | ("revert", "reverted") | ("revert", "partly_reverted") => Ok(json!({ "recorded": true, "already": true })),
                         ("revert", "applied") => Ok(match revert(&s2, &rt, &w, wb, &c, &a)? {
                             Some((_, v)) => json!({ "recorded": true, "source": v }),
                             None => json!({ "recorded": false, "reason": "no write-back to revert" }),
@@ -641,6 +686,10 @@ pub async fn settle(state: &Shared) {
                 })
                 .await;
                 let recorded = finished.as_ref().ok().is_some_and(|v| v["recorded"] == true);
+                if recorded && it.kind == "apply" {
+                    let (s2, i) = (state.clone(), it.changeset.clone());
+                    let _ = tokio::task::spawn_blocking(move || s2.auth.store.resettle_proposal(&i, "applied", "reconciler", Some(&json!({ "recovered": true })))).await;
+                }
                 if recorded {
                     let (s2, a) = (state.clone(), it.attempt.clone());
                     let _ = tokio::task::spawn_blocking(move || settle_if_open(&s2, &a, "committed", "committed at the source; recorded in the workbook by the reconciler")).await;

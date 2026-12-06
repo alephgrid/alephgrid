@@ -706,6 +706,13 @@ When something goes wrong:
   for as long as it is kept; if someone deleted it and Postgres no longer knows the status, the
   table is read whole from Postgres and the server logs an error naming the transaction; check
   it in Postgres by hand.
+- **"Outcome unknown"** on a change (review page, inbox): the connection to Postgres was lost
+  while it committed, or the server stopped or failed between writing the workbook and the
+  control database. Nothing is sent again automatically. The reconcilers settle it: write-backs
+  with a recorded transaction id are asked about after a minute; a local apply is settled from
+  the workbook's own record within a minute of its job ending, and at the next start. Receipts
+  written this way come from `reconciler` with `recovered: true`. If one stays unknown for long,
+  check the server log for `cannot settle`.
 - **Revert of a written-back change** takes it back in Postgres first, only where each row still
   holds what the change wrote; if any row changed since, nothing is reverted and the reason says
   which. The rows a write-back left at the source, and its record (transaction id, evidence),

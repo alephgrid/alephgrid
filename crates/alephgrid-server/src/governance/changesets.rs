@@ -62,7 +62,7 @@ pub(crate) async fn on_workbook<T: Send + 'static>(state: &Shared, workbook: &st
     h.run(crate::http::http_job(class, state), None, None, Work::Write(Box::new(f))).await
 }
 
-fn notify(state: &Shared, workbook: &str, changeset: &str, cs_state: &str) {
+pub(crate) fn notify(state: &Shared, workbook: &str, changeset: &str, cs_state: &str) {
     state.metrics.inc("alephgrid_changesets_total", &[("event", crate::metrics::changeset_label(cs_state))]);
     if let Ok(h) = state.get(workbook) {
         let _ = h.events.send(crate::ws::Event::ChangesetChanged { origin: 0, changeset: changeset.to_string(), state: cs_state.to_string() });
@@ -161,9 +161,9 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         })
         .await??
     };
-    let (st, conn_id, label, wb_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string());
-    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>);
-    let (cs, auto, exposure, numbers, superseded, contested, writes_to) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
+    let (st, conn_id, label, wb_id, sp_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string(), conn.space_id.clone());
+    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>, Option<String>);
+    let (cs, auto, exposure, numbers, superseded, contested, writes_to, auto_attempt) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
         // A revision supersedes a changeset of the same connection; any other is not found.
         let prev = match supersedes.as_deref() {
             Some(id) => Some(wb.changeset(id)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("supersedes names no changeset of this connection"))?),
@@ -234,12 +234,21 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let over = exposure.iter().any(|l| l.over) || writes_to.is_some();
         if let (Some(RuleAction::AutoApprove), Some(r), "pending", false) = (route.action(), route.rule, cs.state.as_str(), over) {
             let decider = format!("policy:{}", r.id);
+            // The intent first, as for a person's approval (intents.rs); the guard lives as long
+            // as this job.
+            let (attempt, _running) = match super::intents::begin(&st, &wb_id, &cs.id, "apply", Some(&sp_id), &decider, Some(&cs.effect.digest)) {
+                Ok((a, g)) => (Some(a), Some(g)),
+                Err(_) => (None, None),
+            };
+            if attempt.is_none() {
+                return Ok((cs, None, exposure, numbers, superseded, contested, writes_to, None));
+            }
             return match wb.apply_changeset(&cs.id, &decider) {
-                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested, writes_to)),
-                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested, writes_to)),
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested, writes_to, attempt)),
+                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested, writes_to, attempt)),
             };
         }
-        Ok((cs, None, exposure, numbers, superseded, contested, writes_to))
+        Ok((cs, None, exposure, numbers, superseded, contested, writes_to, None))
     })
     .await?;
     // The changeset it revises leaves the inbox too, and counts as superseded (G2).
@@ -290,6 +299,10 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
                     "premises_digest": super::premises::premises_digest(&cs.effect.premises), "figures": cs.effect.figures, "exposure": exposure,
                     "replay": "the effect digest and the stored op; revert within retention" }),
         );
+    }
+    if let Some(a) = auto_attempt {
+        let (s, st, seq) = (state.clone(), cs.state.clone(), auto_receipt.as_ref().map(|r| r.seq));
+        let _ = tokio::task::spawn_blocking(move || super::intents::settle(&s, &a, &st, None, seq)).await;
     }
     notify(state, workbook, &cs.id, &cs.state);
     super::plane::changeset_event(state, workbook, &cs.id, &cs.state, Some(&cs.title), Some(&alephgrid_core::changeset::effect_summary(&cs.effect)));
@@ -355,6 +368,10 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
         Ok((view(&w, &cs), cs))
     })
     .await?;
+    // Outcome unknown (intents.rs): agents must not propose it again; nothing is resent.
+    if cs.state == "unknown" {
+        v["note"] = json!("Outcome unknown: a person approved this change, and whether it reached its source is not known yet. Do not propose it again: it is never sent again automatically, and the server settles it within minutes. Check changeset_status again later.");
+    }
     // How it is approved: the rule that applies and the approvals so far (B3).
     if cs.state == "pending" {
         let (s, sp, w, c) = (state.clone(), conn.space_id.clone(), workbook.to_string(), cs.clone());
@@ -576,7 +593,19 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     let id2 = id.to_string();
     let st = state.clone();
     let rt = tokio::runtime::Handle::current();
+    // The intent, before the workbook job (intents.rs): the control side and the workbook
+    // cannot commit together, so a crash or a lost request between them is settled from the
+    // workbook's own record. A second approval waits while one runs or its outcome is unknown.
+    let (attempt, guard) = if approve {
+        let (s, w, c, a, sp, d) = (state.clone(), workbook.to_string(), id.to_string(), actor.clone(), space.id.clone(), current.effect.digest.clone());
+        let (a, g) = tokio::task::spawn_blocking(move || super::intents::begin(&s, &w, &c, "apply", Some(&sp), &a, Some(&d))).await??;
+        (Some(a), Some(g))
+    } else {
+        (None, None)
+    };
     let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
+        // While this lives, the attempt is running here (it goes with the job).
+        let _running = guard;
         if approve {
             // The owner's check: exactly the changeset and effect the person decided on.
             let current = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
@@ -606,8 +635,16 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None))
         }
     })
-    .await?;
-    let (mut v, revision) = outcome;
+    .await;
+    let (mut v, revision) = match outcome {
+        Ok(o) => o,
+        Err(e) => {
+            if let Some(a) = &attempt {
+                super::intents::settle_error(state, a, &e).await;
+            }
+            return Err(e);
+        }
+    };
     if route.rule.is_some() {
         v["policy"] = route.view(&approvals);
     }
@@ -647,7 +684,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             sample_block = Some(super::sampling::receipt_block(&rec, false));
         }
     }
-    if let Some(r) = state.auth.receipt(
+    let receipt = state.auth.receipt(
         kind,
         Some(&space.id),
         Some(workbook),
@@ -662,11 +699,25 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
                 "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
                 "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
                 "sample": sample_block,
-                "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
-    ) {
-        let mut v = v;
+                "outcome_unknown": if cs_state == "unknown" { Some(true) } else { None },
+                "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else if cs_state == "unknown" { "an approval whose result at the source is not known yet; the reconciler settles it" } else { "proof of the decision" } }),
+    );
+    // The control side is written: settle the intent (an outcome still unknown stays open for
+    // the reconciler).
+    if let Some(a) = attempt {
+        let (s, st, seq) = (state.clone(), cs_state.clone(), receipt.as_ref().map(|r| r.seq));
+        let _ = tokio::task::spawn_blocking(move || {
+            if st == "unknown" {
+                super::intents::mark_unknown(&s, &a, "the connection to the source was lost while it committed");
+            } else {
+                super::intents::settle(&s, &a, &st, None, seq);
+            }
+        })
+        .await;
+    }
+    let mut v = v;
+    if let Some(r) = receipt {
         v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
-        return Ok(v);
     }
     Ok(v)
 }
@@ -804,7 +855,13 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     let space = tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)).await??;
     let (id2, a, w, st) = (id.to_string(), p.actor(), workbook.to_string(), state.clone());
     let rt = tokio::runtime::Handle::current();
-    let (v, reverted, source) = on_workbook(state, workbook, Class::Bulk, move |wb| {
+    // The intent first (intents.rs), as for an approval.
+    let (attempt, guard) = {
+        let (s, w, c, a, sp) = (state.clone(), workbook.to_string(), id.to_string(), p.actor(), space.id.clone());
+        tokio::task::spawn_blocking(move || super::intents::begin(&s, &w, &c, "revert", Some(&sp), &a, None)).await??
+    };
+    let ran = on_workbook(state, workbook, Class::Bulk, move |wb| {
+        let _running = guard;
         // Written to a linked table's source (E2): a compensating change there first.
         if let Some((cs, source)) = super::writeback::revert(&st, &rt, &w, wb, &id2, &a)? {
             return Ok((view(&w, &cs), cs, Some(source)));
@@ -812,16 +869,23 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
         let cs = wb.revert_changeset(&id2, &a)?;
         Ok((view(&w, &cs), cs, None))
     })
-    .await?;
+    .await;
+    let (v, reverted, source) = match ran {
+        Ok(r) => r,
+        Err(e) => {
+            super::intents::settle_error(state, &attempt, &e).await;
+            return Err(e);
+        }
+    };
     super::trust::label_changeset(state, &space.id, workbook, &reverted, "reverted");
     let (s, i, a) = (state.clone(), id.to_string(), p.actor());
-    let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "reverted", &a, None)).await;
+    let _ = tokio::task::spawn_blocking(move || s.auth.store.resettle_proposal(&i, "reverted", &a, None)).await;
     if let Ok(h) = state.get(workbook) {
         let _ = h.events.send(crate::ws::Event::Resync { revision: None });
     }
     notify(state, workbook, id, "reverted");
     state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
-    state.auth.receipt(
+    let receipt = state.auth.receipt(
         "decision",
         Some(&space.id),
         Some(workbook),
@@ -829,9 +893,16 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
         json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source,
                 "source_evidence": source.as_ref().map(|s| s["source_evidence"].clone()) }),
     );
+    {
+        let (s, seq) = (state.clone(), receipt.as_ref().map(|r| r.seq));
+        let _ = tokio::task::spawn_blocking(move || super::intents::settle(&s, &attempt, "reverted", None, seq)).await;
+    }
     let mut v = v;
     if let Some(s) = source {
         v["writeback_revert"] = s;
+    }
+    if let Some(r) = receipt {
+        v["revert_receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
     }
     Ok(v)
 }
@@ -894,6 +965,12 @@ pub mod routes {
             if !wv.is_null() {
                 v["writeback"] = wv;
             }
+        }
+        // An apply or revert that is running, or whose outcome is unknown (intents.rs):
+        // approving and reverting wait until it is settled.
+        let (s, w, i) = (state.clone(), id.clone(), c.id.clone());
+        if let Ok(Some(o)) = crate::http::blocking(move || super::super::intents::open_for(&s, &w, &i)).await {
+            v["in_flight"] = o;
         }
         let (s, w, sp, c2) = (state.clone(), id.clone(), space.id.clone(), c.clone());
         let policy = crate::http::blocking(move || policy_view(&s, &sp, &w, &c2)).await;
@@ -1078,9 +1155,12 @@ pub mod routes {
                 let mut out = Vec::new();
                 let mut keys = Vec::new();
                 let mut pending = Vec::new();
+                // Changes still waiting, and approvals whose outcome is unknown (they stay in
+                // the inbox, marked, until the reconciler settles them).
+                let in_flight = super::super::intents::open_keys(&state).unwrap_or_default();
                 for c in state.auth.store.agents()? {
                     for prop in state.auth.store.proposals(&c.id)? {
-                        if prop.kind == "changeset" && prop.status == "pending" {
+                        if prop.kind == "changeset" && (prop.status == "pending" || prop.status == "unknown") {
                             pending.push((c.clone(), prop));
                         }
                     }
@@ -1106,6 +1186,7 @@ pub mod routes {
                         "premise_tables": prop.payload.get("premise_tables").cloned().unwrap_or(json!([])),
                         "writes_to": prop.payload.get("writes_to").cloned().unwrap_or(Value::Null),
                         "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
+                        "outcome_unknown": prop.status == "unknown" || in_flight.contains(&(prop.workbook.clone(), prop.id.clone())),
                     }));
                 }
                 // Premise links (F1): approving A moves the evidence of every other pending

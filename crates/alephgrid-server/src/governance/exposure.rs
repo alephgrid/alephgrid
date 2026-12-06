@@ -265,7 +265,7 @@ fn lines_in(c: &duckdb::Connection, connection: &str, workbook: &str, list: &[Ex
             }
             let list = keys.iter().map(|k| alephgrid_core::sql::lit(&k.key)).collect::<Vec<_>>().join(", ");
             let mut s = c.prepare(&format!(
-                "SELECT key_value, coalesce(sum({}), 0) FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied') AND at_ms >= ? AND changeset <> ? AND key_value IN ({list}) GROUP BY key_value",
+                "SELECT key_value, coalesce(sum({}), 0) FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? AND changeset <> ? AND key_value IN ({list}) GROUP BY key_value",
                 counted_sql(b.direction)
             ))?;
             let before: BTreeMap<String, f64> = s.query_map(params![b.id, connection, since, exclude], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?.collect::<duckdb::Result<_>>()?;
@@ -283,7 +283,7 @@ fn lines_in(c: &duckdb::Connection, connection: &str, workbook: &str, list: &[Ex
             continue;
         }
         let used: f64 = c.query_row(
-            &format!("SELECT coalesce(sum({}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied') AND at_ms >= ? AND changeset <> ?", counted_sql(b.direction)),
+            &format!("SELECT coalesce(sum({}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? AND changeset <> ?", counted_sql(b.direction)),
             params![b.id, connection, since, exclude],
             |r| r.get(0),
         )?;
@@ -395,20 +395,20 @@ pub fn usage(store: &Store, connection: &str) -> Result<Vec<BudgetUsage>> {
             let since = b.window_start(now) as i64;
             let counted = counted_sql(b.direction);
             let changesets: i64 = c.query_row(
-                "SELECT count(DISTINCT changeset) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied') AND at_ms >= ?",
+                "SELECT count(DISTINCT changeset) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ?",
                 params![b.id, connection, since],
                 |r| r.get(0),
             )?;
             if b.kind == ExposureKind::PerKey {
                 let mut s = c.prepare(&format!(
-                    "SELECT key_value, sum({counted}) AS u FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied') AND at_ms >= ? GROUP BY key_value ORDER BY u DESC LIMIT 5"
+                    "SELECT key_value, sum({counted}) AS u FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? GROUP BY key_value ORDER BY u DESC LIMIT 5"
                 ))?;
                 let keys: Vec<KeyAmount> = s.query_map(params![b.id, connection, since], |r| Ok(KeyAmount { key: r.get(0)?, amount: r.get(1)? }))?.collect::<duckdb::Result<_>>()?;
                 let used = keys.first().map(|k| k.amount).unwrap_or(0.0);
                 out.push(BudgetUsage { budget: b, used, changesets: changesets.max(0) as u64, keys });
             } else {
                 let used: f64 = c.query_row(
-                    &format!("SELECT coalesce(sum({counted}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied') AND at_ms >= ?"),
+                    &format!("SELECT coalesce(sum({counted}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ?"),
                     params![b.id, connection, since],
                     |r| r.get(0),
                 )?;

@@ -640,6 +640,9 @@ async fn main() -> Result<()> {
     let backups = alephgrid_server::backup::start_schedule(&state);
     // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
     let _sources = alephgrid_server::governance::sources::start_schedule(&state);
+    // Settling applies whose control side a crash or a lost request left open, at start and
+    // every 30 seconds (governance/intents.rs).
+    let _intents = alephgrid_server::governance::intents::start(&state);
     let default_space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
 
     let mut open_path = String::new();

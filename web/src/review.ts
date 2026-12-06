@@ -116,6 +116,8 @@ function outcome(cs: ChangesetView): string {
     case "withdrawn": return `Withdrawn by ${who(cs)}, usually for a newer proposal. Nothing was written.`;
     case "stale": return "The data moved since the preview, so nothing was written. Request changes so the agent proposes it again.";
     case "failed": return "It could not be applied. Nothing was written.";
+    case "unknown": return `Approved, but whether it reached ${cs.writeback?.source ?? "its source"} is not known yet. It is never sent again automatically; the server asks the source and settles it within minutes.`;
+    case "partly_reverted": return `Applied to ${tables}, then reverted where later work had not touched it. Proposed by ${who(cs)}.`;
     default: return sentence(cs);
   }
 }
@@ -379,8 +381,24 @@ function exposureSection(cs: ChangesetView): HTMLElement | null {
     over.length && pending ? el("p", {}, "It cannot be approved while it is past a budget: reject it, or ask a space owner to change the budget.") : null);
 }
 
+/** An approval or revert in flight: running now, or its outcome unknown (never resent; the reconciler settles it). */
+function inFlightSection(cs: ChangesetView): HTMLElement | null {
+  const f = cs.in_flight;
+  if (!f && cs.state !== "unknown") return null;
+  const what = (f?.kind ?? "apply") === "revert" ? "A revert" : "An approval";
+  const since = f?.since ? ` (started ${stamp(f.since)}${f.by ? ` by ${personName(f.by)}` : ""})` : "";
+  const unknown = cs.state === "unknown" || f?.status === "unknown";
+  return el("section", { class: "rv-margin-note", role: "status", "aria-label": "Outcome" },
+    el("p", { class: "eyebrow" }, unknown ? "Outcome unknown" : "Being applied"),
+    el("p", {}, unknown
+      ? `${what} of this change${since} ended without a known result${f?.source ? `: the connection to ${f.source} was lost while it committed${f.transaction ? ` transaction ${f.transaction}` : ""}` : ""}. It is never sent again automatically. The server asks ${f?.source ? "the source" : "this workbook"} and settles it within minutes; this page updates then.`
+      : `${what} of this change is running${since}. Approving or reverting waits until it ends.`),
+    f?.detail ? el("p", { class: "muted check-detail" }, f.detail) : null);
+}
+
 /** Why Approve is off, or null. */
 function approveBlocked(cs: ChangesetView): string | null {
+  if (cs.in_flight) return cs.in_flight.status === "unknown" ? "The outcome of an earlier approval is not known yet" : "An approval of this change is running";
   if ((cs.checks ?? []).some((c) => !c.ok)) return "A tie-out check fails with this change";
   if ((cs.exposure ?? []).some((l) => l.over)) return "This change is past one of its agent's exposure budgets";
   if (movedPremises(cs).length) return "The evidence this change relied on moved";
@@ -440,9 +458,10 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   const decide = async (f: () => Promise<ChangesetView>, done: string) => {
     try {
       cs = await withStepUp(f);
-      toast(cs.state === "stale" ? "The data moved since the preview; nothing was written" : cs.state === "pending" && cs.note ? cs.note : done, cs.state === "stale" ? "info" : "success");
-      // The approval rule and approvals so far come with the full view.
-      if (cs.state === "pending") cs = await changesetApi.get(workbook, id);
+      if (cs.state === "unknown") toast("Outcome unknown: the connection to the source was lost while it committed. Nothing is sent again; the server settles it within minutes.", "info", 8000);
+      else toast(cs.state === "stale" ? "The data moved since the preview; nothing was written" : cs.state === "pending" && cs.note ? cs.note : done, cs.state === "stale" ? "info" : "success");
+      // The approval rule and approvals so far (and what is in flight) come with the full view.
+      if (cs.state === "pending" || cs.state === "unknown") cs = await changesetApi.get(workbook, id);
       draw();
     } catch (e) { toastError(e, page); }
   };
@@ -470,6 +489,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       ...cs.samples.map((s, i) => el("button", { class: `rv-table${i === current ? " active" : ""}`, type: "button", "aria-current": i === current ? "true" : "false",
         onclick: () => { current = i; draw(); } }, el("span", { class: "mono rv-table-name" }, s.table), diffstat(s), el("span", { class: "rv-counts mono" }, counts(s)))));
     const side = el("aside", { class: "rv-side", "aria-label": "About this change" },
+      inFlightSection(cs),
       receiptCard(cs),
       writebackSection(cs),
       cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
@@ -496,7 +516,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("p", { class: "eyebrow" }, "Changeset ", el("span", { class: "mono" }, cs.changeset), ` · proposed ${stamp(cs.created_at)}`),
         el("h1", { class: "rv-title" }, cs.title),
         el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`),
-          el("span", { class: `state-chip state-${cs.state}` }, cs.state))),
+          el("span", { class: `state-chip state-${cs.state}` }, cs.state === "unknown" ? "outcome unknown" : cs.state.replace("_", " ")))),
       // One table: its name and counts sit above the redline instead of in a column of their own.
       el("div", { class: `rv-body${cs.samples.length > 1 ? "" : " single"}` }, cs.samples.length > 1 ? tables : null,
         el("section", { class: "rv-diff", "aria-label": "The change" },
@@ -510,8 +530,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("span", { class: "rv-sentence" }, outcome(cs)),
         el("span", { class: "rv-bar-actions" },
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
-          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert,
-            title: cs.writeback?.written?.status === "applied" ? "Takes the change back at the source first, only where each row still holds what the change wrote, then here." : undefined }, "Revert") : null,
+          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert, disabled: cs.in_flight !== undefined,
+            title: cs.in_flight ? "A revert or approval of this change is running or its outcome is not known yet" : cs.writeback?.written?.status === "applied" ? "Takes the change back at the source first, only where each row still holds what the change wrote, then here." : undefined }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
           !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null || sampleBlocks(cs) !== null,
             title: approveBlocked(cs) ?? sampleBlocks(cs) ?? undefined }, approveLabel(cs)) : null)));
@@ -534,6 +554,12 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   };
   document.addEventListener("keydown", keys);
   draw();
+  // While an apply is in flight or its outcome unknown, look again every 10 s until it settles.
+  const poll = window.setInterval(async () => {
+    if (!page.isConnected) { window.clearInterval(poll); return; }
+    if (!cs.in_flight && cs.state !== "unknown") return;
+    try { cs = await changesetApi.get(workbook, id); draw(); } catch { /* the page stays as it is */ }
+  }, 10_000);
 }
 
 /** Under an inbox row's tables: the key figure it moves most, and the pending changes whose
@@ -611,7 +637,8 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
   const sorted = items.sort((a, b) => b.created_at - a.created_at);
   const rows = sorted.map((i) => {
     const total = totalOf(i);
-    const box = el("input", { type: "checkbox", class: "inbox-pick", "aria-label": `Select “${i.title}”` }) as HTMLInputElement;
+    const box = el("input", { type: "checkbox", class: "inbox-pick", "aria-label": `Select “${i.title}”`, disabled: i.outcome_unknown === true,
+      title: i.outcome_unknown ? "An approval of this change is running or its outcome is not known yet" : undefined }) as HTMLInputElement;
     box.addEventListener("change", () => { if (box.checked) chosen.add(keyOf(i)); else chosen.delete(keyOf(i)); refresh(); });
     boxes.push(box);
     const link = el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); open(i); } },
@@ -619,14 +646,15 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
       el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
       el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", "), ...inboxNotes(i)),
       diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
-      i.taint?.length ? el("span", { class: "flag-taint inbox-flag", title: "The agent read text that could carry instructions" }, "Look closely")
+      i.outcome_unknown ? el("span", { class: "inbox-unknown inbox-flag", title: "It is never sent again automatically; the server settles it within minutes" }, "Outcome unknown")
+        : i.taint?.length ? el("span", { class: "flag-taint inbox-flag", title: "The agent read text that could carry instructions" }, "Look closely")
         : i.approvals ? el("span", { class: "check-mark check-pass inbox-flag", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", { class: "inbox-flag" }),
       el("span", { class: "muted inbox-age" }, ago(i.created_at)));
     return { item: el("div", { class: "inbox-item", role: "listitem" }, box, link), link };
   });
   selectAll.addEventListener("change", () => {
     chosen.clear();
-    boxes.forEach((b, k) => { b.checked = selectAll.checked; if (selectAll.checked) chosen.add(keyOf(sorted[k])); });
+    boxes.forEach((b, k) => { if (b.disabled) return; b.checked = selectAll.checked; if (selectAll.checked) chosen.add(keyOf(sorted[k])); });
     refresh();
   });
   approveSelected.addEventListener("click", async () => {

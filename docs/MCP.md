@@ -238,6 +238,11 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
 
 - Approving reruns the stored change and commits only if its effect equals the reviewed one;
   otherwise the changeset is `stale` and nothing is written.
+- Outcome unknown: when an approved change is written to a linked table's source and the
+  connection is lost while the source commits, the changeset's state is `unknown` and its
+  `note` says so. Do not propose it again: nothing is ever sent twice automatically, and the
+  server asks the source and settles it within minutes (to `applied`, or back to `pending` if
+  nothing reached the source). Check `changeset_status` again later.
 - Evidence (premise pins): every read a run makes (`run_query`, `run_saved_query`,
   `preview_table`, `read_sheet`, `run_analysis`) becomes a premise of what the run proposes
   next; its reply names it (`premise`). The server keeps the request, the tables and their

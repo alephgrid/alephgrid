@@ -17,6 +17,7 @@ pub mod evidence;
 pub mod exposure;
 pub mod figures;
 pub mod grant;
+pub mod intents;
 pub mod lake;
 pub mod publish;
 pub mod ledger;
