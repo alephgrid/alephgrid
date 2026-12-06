@@ -258,10 +258,8 @@ pub fn checkpoint(store: &Store, ledger: &Ledger, seal: bool) -> Result<Option<C
     })?;
     let Some(root) = root else { return Ok(None) };
     if let Some(l) = latest(store)? {
-        if l.size > size {
-            bail!("the newest checkpoint ({}) is larger than the tree ({size})", l.size);
-        }
-        if l.size == size && (l.sealed || !seal) {
+        // Another thread (or node) checkpointed a larger tree meanwhile: nothing to add.
+        if l.size > size || (l.size == size && (l.sealed || !seal)) {
             return Ok(None);
         }
     }
