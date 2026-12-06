@@ -12,6 +12,8 @@ export interface WorkbookActions {
   palette(): void; shortcuts(): void; history(): void; compute(): void;
   /** Tie-out checks and period locks of the workbook. */
   controls(): void;
+  /** Linked tables: read from a Postgres source, refreshed, written back (track E). */
+  sources(): void;
   find(replace: boolean): void;
   /** Toggle bold, italic or underline on the selected sheet cells. */
   toggleStyle(key: "b" | "i" | "u"): void;
@@ -54,6 +56,7 @@ export function workbookCommands(a: WorkbookActions): Command[] {
     { id: "app.history", label: "Change history…", group: "Workbook", shortcuts: [], contexts: ["grid"], run: () => a.history() },
     { id: "app.compute", label: "Compute and size…", group: "Workbook", shortcuts: [], contexts: ["grid"], run: () => a.compute() },
     { id: "app.controls", label: "Checks and locks…", group: "Workbook", shortcuts: [], contexts: ["grid"], run: () => a.controls() },
+    { id: "app.sources", label: "Linked tables…", group: "Workbook", shortcuts: [], contexts: ["grid"], run: () => a.sources() },
     { id: "app.sql", label: "Open SQL workspace", group: "Workbook", shortcuts: [], contexts: ["grid"], unavailable: () => a.allowSql() ? null : "SQL is turned off on this server", run: () => a.sql() },
     { id: "app.commands", label: "Command palette", group: "Help", shortcuts: [{ key: "k", mod: true }], contexts: ["grid"], run: () => a.palette() },
     { id: "help.shortcuts", label: "Keyboard shortcuts", group: "Help", shortcuts: [{ key: "/", mod: true }], contexts: ["grid"], run: () => a.shortcuts() },

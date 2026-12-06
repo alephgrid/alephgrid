@@ -65,6 +65,12 @@ export type ChangesetView = {
   trust?: TrustView;
   /** A sentence for the person who just acted (an approval recorded, say). */
   note?: string;
+  /** A change to a linked table (track E): whether approving writes it to the table's source
+   *  (`writes`), in a sentence (`note`), and what was written there once applied. */
+  writeback?: {
+    source?: string; table?: string; writes?: boolean; link?: string; note?: string;
+    written?: { table: string; transaction: string | null; inserted: number; updated: number; deleted: number; method: string; status: string; at_ms: number };
+  };
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
   /** The receipt of the revert, once an applied change was reverted. */
@@ -78,6 +84,8 @@ export type InboxItem = {
   effect: { table: string; inserted: number; updated: number; deleted: number; created: boolean }[]; taint: string[]; review_link: string;
   /** People who approved it so far (a rule may ask for several). */
   approvals?: number;
+  /** The source approving it writes to (a linked table with write-back on, at proposal). */
+  writes_to?: string | null;
   /** Key figures it moves. */
   figures?: { name: string; unit: string; delta: number; before?: number | null }[];
   /** Other pending changesets whose evidence approving this one would move. */

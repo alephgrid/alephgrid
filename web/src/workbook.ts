@@ -14,6 +14,7 @@ import { dataToolsDialog } from "./tools";
 import { functionCompletion, functionPanel, type FunctionPanel } from "./functions";
 import { api, HttpError, isRuntimeFailure, Rpc, RpcError } from "./api";
 import { importFile } from "./importer";
+import { freshness, linkedTablesDialog, linkTableDialog, sourcesApi } from "./sources";
 import { historyDialog } from "./history";
 import { controlsDialog } from "./controls";
 import { computeDialog, pausedText, profileLabel, waitForCompute } from "./compute";
@@ -31,6 +32,7 @@ import type {
   CellValue, Column, ColumnLabel, Filter, FilterOp, Imported, SavedView, ServerEvent, SheetCopy, SheetInfo, TableInfo, ViewInfo, ViewSpec, WorkbookMeta,
 } from "./types";
 import { columnLabelDialog, labelApi, labelName, labelOf, labelTag, tableLabelsDialog } from "./labels";
+import type { LinkedTable } from "./protocol";
 import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
 import { closeMenu, confirmDialog, disabledFor, el, formDialog, openModal, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
@@ -214,6 +216,10 @@ export class WorkbookScreen {
   private rowsEl = el("div", { class: "row-count" });
   /** Says whether the open item is a Table or a Sheet, and what that means. */
   private kindEl = el("span", { class: "kind-badge", hidden: true });
+  /** A linked table's source and freshness, next to the kind badge (track E). */
+  private sourceEl = el("button", { class: "kind-badge source-badge", type: "button", hidden: true, onclick: () => this.act.sources() });
+  /** Linked tables by table name. */
+  private linked = new Map<string, LinkedTable>();
   private gridWrap = el("div", { class: "grid-wrap" });
   private busyEl = el("div", { class: "busy", hidden: true });
   /** Shown when the workbook cannot be opened (incompatible, held elsewhere, no capacity). */
@@ -287,6 +293,9 @@ export class WorkbookScreen {
     history: () => historyDialog(this.rpc, () => void this.resync()),
     compute: () => computeDialog(this.meta.id),
     controls: () => controlsDialog(this.meta.id, !readOnly(this.role), async () => (await this.rpc.call("tables", {})).map((t) => t.name)),
+    // Linked tables (track E): tables read from a Postgres source.
+    sources: () => linkedTablesDialog(this.meta.id, !readOnly(this.role), this.role === "owner", (name) => void this.loadItems().then(() => this.openTable(name))),
+    linkTable: () => void linkTableDialog(this.meta.id, (name) => void this.loadItems().then(() => this.openTable(name))),
   };
 
   /** The caller's role in the workbook's space: a viewer is offered no changes (U.04a). */
@@ -681,6 +690,8 @@ export class WorkbookScreen {
       ["File", () => [
         { label: "New sheet", action: () => this.createSheet() },
         { label: "Import file…", hint: "CSV · Parquet · JSON · XLSX", action: act.importFile },
+        { label: "Link a Postgres table…", hint: "Read from a source, refresh", disabled: readOnly(this.role) && "Your role cannot add tables", action: act.linkTable },
+        { label: "Linked tables…", action: act.sources },
         "sep",
         ...this.exportItems().map((i): MenuItem => i === "sep" ? i : { ...i, label: `Export ${i.label}` }),
         ...(this.exportItems().length ? ["sep" as const] : []),
@@ -851,6 +862,7 @@ export class WorkbookScreen {
         el("div", { class: "spacer" }),
         this.statsEl,
         this.kindEl,
+        this.sourceEl,
         this.rowsEl,
       ),
     );
@@ -908,8 +920,11 @@ export class WorkbookScreen {
         items.length ? el("ul", {}, ...items) : el("p", { class: "explorer-empty" }, empty));
     };
     this.explorerEl.replaceChildren(...[
-      section("Tables", this.tables.map((t) => item("table", t.name, `${formatCompact(t.row_count)} rows`, a?.kind === "table" && a.name === t.name, () => void this.openTable(t.name),
-        `${t.name} · ${formatCount(t.row_count)} rows · ${t.column_count} columns`)), "Import a file to add a table.", ["Add a table from a file", () => this.fileInput.click()]),
+      section("Tables", this.tables.map((t) => {
+        const linked = this.linked.get(t.name);
+        return item("table", t.name, linked ? `${formatCompact(t.row_count)} · linked` : `${formatCompact(t.row_count)} rows`, a?.kind === "table" && a.name === t.name, () => void this.openTable(t.name),
+          `${t.name} · ${formatCount(t.row_count)} rows · ${t.column_count} columns${linked ? ` · linked to ${linked.link.schema}.${linked.link.source_table}, ${freshness(linked)}` : ""}`);
+      }), "Import a file to add a table.", ["Add a table from a file", () => this.fileInput.click()]),
       section("Sheets", this.sheets.map((sh) => item("sheet", sh.name, "", a?.kind === "sheet" && a.index === sh.index,
         () => this.pickingFormula() ? this.showSheetForPicking(sh.index) : void this.openSheet(sh.index))), "No sheets yet.", ["Add a sheet", () => void this.createSheet()]),
       this.allowSql ? section("Queries", this.savedQueries.map((q) => item("query", q.name, `v${q.version}`, false, () => this.sqlPanel(q.id),
@@ -921,6 +936,7 @@ export class WorkbookScreen {
 
   private setKind(kind: "table" | "sheet"): void {
     this.kindEl.hidden = false;
+    if (kind !== "table") this.sourceEl.hidden = true;
     this.kindEl.className = `kind-badge kind-${kind}`;
     this.kindEl.textContent = kind === "table" ? "Table" : "Sheet";
     this.kindEl.title = kind === "table"
@@ -1139,6 +1155,7 @@ export class WorkbookScreen {
     this.grid.setColumns([]);
     this.rowsEl.textContent = "";
     this.kindEl.hidden = true;
+    this.sourceEl.hidden = true;
     this.renderTabs();
     this.renderSnapshot();
     this.renderChips();
@@ -1173,6 +1190,26 @@ export class WorkbookScreen {
     this.renderTabs();
     if (this.allowSql) this.loadMaterialized();
     this.refreshFunctionsSoon();
+    void this.loadLinked();
+  }
+
+  /** The workbook's linked tables, for freshness in the explorer and the footer. */
+  private async loadLinked(): Promise<void> {
+    try {
+      const all = await sourcesApi.list(this.meta.id);
+      this.linked = new Map(all.map((t) => [t.link.table, t]));
+    } catch { this.linked = new Map(); }
+    if (!this.disposed) { this.renderExplorer(); this.showSource(); }
+  }
+
+  /** The footer badge of a linked table: its source and when it was read. */
+  private showSource(): void {
+    const t = this.active?.kind === "table" ? this.linked.get(this.active.name) : undefined;
+    this.sourceEl.hidden = !t;
+    if (!t) return;
+    this.sourceEl.textContent = `Linked · ${freshness(t)}`;
+    this.sourceEl.title = `Read from ${t.connection_name ?? "a revoked connection"}: ${t.link.schema}.${t.link.source_table}, ${formatCount(t.link.source_rows)} rows at the source`
+      + `${t.control.writeback ? ". Approved changes are written back to it." : ". Approved changes stay in this workbook until the next refresh."}`;
   }
 
   private renderTabs(): void {
@@ -1393,6 +1430,7 @@ export class WorkbookScreen {
     this.renderStale(info);
     void this.rpc.call("validations", { table: info.spec.table }).then(r => { this.rules = r; }).catch(() => { this.rules = []; });
     this.setKind("table");
+    this.showSource();
     this.renderChips();
     this.grid.invalidate();
     this.onSelection(this.grid.selection(), this.grid.active);
@@ -2428,6 +2466,7 @@ export class WorkbookScreen {
       history: this.act.history,
       compute: this.act.compute,
       controls: this.act.controls,
+      sources: this.act.sources,
       find: (replace) => this.openFind(replace),
       toggleStyle: (key) => void this.applyStyle({ [key]: !(this.sheetCache.style(this.grid.active.r, this.grid.active.c)?.[key] ?? false) }),
       tour: () => startTour(),
@@ -3254,6 +3293,7 @@ export class WorkbookScreen {
     showMenu([
       { label: "New sheet", hint: "Excel formulas", action: () => this.createSheet() },
       { label: "Import file…", hint: "CSV · Parquet · JSON · XLSX", action: () => this.fileInput.click() },
+      { label: "Link a Postgres table…", disabled: readOnly(this.role) && "Your role cannot add tables", action: () => this.act.linkTable() },
       { label: "From SQL query…", disabled: !this.allowSql && "SQL is off on this server", action: () => this.sqlPanel() },
       "sep",
       { label: "Demo data: 1M rows", action: () => this.createDemo(1_000_000) },

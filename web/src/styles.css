@@ -566,6 +566,8 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible, select:
 dialog progress, .dialog progress { width: 100%; }
 .kind-badge { font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: var(--radius); border: 1px solid var(--border); color: var(--text); background: var(--panel); cursor: help; }
 .kind-table { border-color: var(--border-strong); }
+/* A linked table (track E): its source and freshness; opens Linked tables. */
+.kind-badge.source-badge { cursor: pointer; font: inherit; font-size: 11px; margin-left: 4px; }
 
 .fn-title { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .fn-signature { font: 600 15px var(--font-mono); color: var(--text); overflow-wrap: anywhere; }

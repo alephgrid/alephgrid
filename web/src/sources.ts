@@ -1,0 +1,155 @@
+// Linked tables (docs/GOVERNED_SCALE_PLAN.md track E): a table or view of a Postgres
+// connection, read by the server into a workbook table. Editors link and refresh them and set
+// a refresh schedule; space owners turn write-back on, after which an approved change to the
+// table is written to its source first, each row only if it is still as the review saw it.
+// The connection's credentials stay on the server; nothing here ever sees them.
+
+import { withStepUp } from "./agents";
+import { http, seg } from "./api";
+import { formatCount } from "./format";
+import type { LinkedTable, RefreshOutcome, SourceEntry } from "./protocol";
+import { confirmDialog, el, formDialog, panelDialog, refusal, toast, toastError } from "./ui";
+
+type PgConnection = { id: string; name: string; can_write: boolean };
+type Receipt = { seq: number; hash: string; kid: string };
+
+export const sourcesApi = {
+  list: (wb: string) => http<LinkedTable[]>("GET", `/api/workbooks/${seg(wb)}/sources`),
+  connections: (wb: string) => http<PgConnection[]>("GET", `/api/workbooks/${seg(wb)}/sources/connections`),
+  browse: (wb: string, connection: string) => http<SourceEntry[]>("GET", `/api/workbooks/${seg(wb)}/sources/browse?connection=${encodeURIComponent(connection)}`),
+  link: (wb: string, b: { connection: string; schema: string; table: string; name?: string; updated_column?: string }) =>
+    http<{ table: { name: string; row_count: number }; link: LinkedTable["link"]; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources`, b),
+  refresh: (wb: string, link: string, full = false) =>
+    http<{ outcome: RefreshOutcome; snapshot: string; rows_read: number; source_rows: number; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/refresh`, { full }),
+  writeback: (wb: string, link: string, enabled: boolean) => http<{ source: string; receipt?: Receipt }>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`, { enabled }),
+  schedule: (wb: string, link: string, every_minutes: number | null) => http<unknown>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/schedule`, { every_minutes }),
+  unlink: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}`),
+};
+
+/** "3 min ago", "2 h ago", or the day. */
+export function ago(ms: number): string {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(ms).toLocaleDateString();
+}
+
+/** Freshness in a few words: "read 3 min ago" (with a warning when the last refresh failed). */
+export function freshness(t: LinkedTable): string {
+  const read = `read ${ago(t.link.refreshed_at)}`;
+  if (t.control.reconcile) return `${read} · catching up with the source`;
+  if (t.control.last_error) return `${read} · last refresh failed`;
+  return read;
+}
+
+/** "Link a Postgres table…": pick a connection, then a table or view, then a name. */
+export async function linkTableDialog(workbook: string, opened: (table: string) => void): Promise<void> {
+  let conns: PgConnection[];
+  try { conns = await sourcesApi.connections(workbook); } catch (e) { toastError(e); return; }
+  if (!conns.length) {
+    toast("This space has no Postgres connection yet. A space owner adds one in Lake connections.", "info", 6000);
+    return;
+  }
+  const pick = conns.length === 1 ? { connection: conns[0].id } : await formDialog("Link a Postgres table", [
+    { name: "connection", label: "Connection", type: "select", options: conns.map((c) => ({ value: c.id, label: c.name })) },
+  ], "Next");
+  if (!pick) return;
+  let entries: SourceEntry[];
+  try { entries = await sourcesApi.browse(workbook, pick.connection); } catch (e) { toastError(e); return; }
+  if (!entries.length) { toast("The connection's read user may not select any table.", "info"); return; }
+  const label = (e: SourceEntry) => `${e.schema}.${e.table} · ${e.kind.replace("_", " ")}${e.key.length ? ` · key ${e.key.join(", ")}` : " · no key"}${e.estimated_rows >= 0 ? ` · about ${formatCount(e.estimated_rows)} rows` : ""}`;
+  const v = await formDialog("Link a Postgres table", [
+    { name: "source", label: "Table or view", type: "select", options: entries.map((e, i) => ({ value: String(i), label: label(e) })) },
+    { name: "name", label: "Name in this workbook (optional)", placeholder: "the source table's name" },
+    { name: "updated_column", label: "Updated-at column (optional)", placeholder: "e.g. updated_at",
+      hint: "A column the source sets when a row changes. Refreshes then read only changed rows. Without one, a table is read by transaction (Postgres 13 and later) or whole." },
+  ], "Link", (vals) => refusal(async () => {
+    const e = entries[Number(vals.source)];
+    const out = await sourcesApi.link(workbook, { connection: pick.connection, schema: e.schema, table: e.table, name: vals.name.trim() || undefined, updated_column: vals.updated_column.trim() || undefined });
+    toast(`Linked ${e.schema}.${e.table} as ${out.table.name}: ${formatCount(out.table.row_count)} rows${out.receipt ? `, receipt #${out.receipt.seq}` : ""}`, "success");
+    opened(out.table.name);
+  }));
+  void v;
+}
+
+/** One linked table in the dialog: source, freshness, schedule, write-back and actions. */
+function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boolean, redraw: () => Promise<void>, near: HTMLElement): HTMLElement {
+  const source = `${t.connection_name ?? "a revoked connection"}: ${t.link.schema}.${t.link.source_table}`;
+  const key = t.link.columns.filter((c) => c.key).map((c) => c.source);
+  const facts = [
+    `${formatCount(t.link.source_rows)} rows at the source`,
+    `read ${ago(t.link.refreshed_at)} (${t.link.refresh_mode})`,
+    t.control.refresh_minutes ? `refreshed every ${t.control.refresh_minutes} min` : "refreshed on request",
+    key.length ? `key ${key.join(", ")}` : "no key: read whole",
+  ];
+  const act = (label: string, f: () => Promise<void>, title?: string) => el("button", { class: "btn btn-small", type: "button", title, onclick: async () => {
+    try { await f(); await redraw(); } catch (e) { toastError(e, near); }
+  } }, label);
+  const actions: HTMLElement[] = [];
+  if (editor) {
+    actions.push(act("Refresh", async () => {
+      const r = await sourcesApi.refresh(workbook, t.link.id);
+      const o = r.outcome;
+      toast(`${o.table}: ${o.mode} read, +${o.inserted} ~${o.updated} −${o.deleted}`, "success");
+    }, "Read the source again; only changed rows when it can"));
+    actions.push(act("Read whole", async () => {
+      const r = await sourcesApi.refresh(workbook, t.link.id, true);
+      toast(`${r.outcome.table}: read whole, +${r.outcome.inserted} ~${r.outcome.updated} −${r.outcome.deleted}`, "success");
+    }));
+    actions.push(act("Schedule…", async () => {
+      const v = await formDialog(`Refresh ${t.link.table}`, [
+        { name: "every", label: "Every (minutes)", type: "number", value: t.control.refresh_minutes ? String(t.control.refresh_minutes) : "", hint: "5 to 10,080; empty: on request only." },
+      ], "Save");
+      if (!v) return;
+      const n = v.every.trim() ? Number(v.every) : null;
+      await sourcesApi.schedule(workbook, t.link.id, n);
+      toast(n ? `${t.link.table} is refreshed every ${n} min` : `${t.link.table} is refreshed on request only`, "success");
+    }));
+  }
+  if (owner && !t.link.view && key.length) {
+    actions.push(t.control.writeback
+      ? act("Stop write-back", async () => {
+        if (!(await confirmDialog(`Stop writing ${t.link.table} back?`, `Approved changes to ${t.link.table} will change only this workbook's copy, and the next refresh replaces them.`, "Stop write-back"))) return;
+        await withStepUp(() => sourcesApi.writeback(workbook, t.link.id, false));
+        toast("Write-back is off", "success");
+      })
+      : act("Turn on write-back…", async () => {
+        if (!t.can_write) { toast("The connection has no write credential. Add one in Lake connections first.", "info", 6000); return; }
+        if (!(await confirmDialog(`Write approved changes to ${source}?`,
+          `From now on, approving a change to ${t.link.table} writes it to ${source} first, in one transaction, each row only if it is still as the review saw it. The review page and the sign-off say so.`, "Turn on write-back"))) return;
+        const r = await withStepUp(() => sourcesApi.writeback(workbook, t.link.id, true));
+        toast(`Write-back to ${r.source} is on${r.receipt ? `; receipt #${r.receipt.seq}` : ""}`, "success");
+      }));
+  }
+  if (editor) {
+    actions.push(act("Unlink", async () => {
+      if (!(await confirmDialog(`Unlink ${t.link.table}?`, "The table stays as it is; it is no longer refreshed or written back.", "Unlink"))) return;
+      await sourcesApi.unlink(workbook, t.link.id);
+    }));
+  }
+  return el("li", { class: "control-row" },
+    el("div", { class: "control-main" },
+      el("strong", { class: "mono" }, t.link.table),
+      el("span", { class: "muted" }, ` from ${source}`),
+      t.control.writeback ? el("span", { class: "check-mark check-pass", title: "Approved changes are written to the source" }, " ✓ writes back") : null),
+    el("p", { class: "muted check-detail" }, facts.join(" · ")),
+    t.control.last_error ? el("p", { class: "check-detail rv-margin-note" }, `The last refresh failed: ${t.control.last_error}`) : null,
+    t.control.reconcile ? el("p", { class: "check-detail rv-margin-note" }, "A change reached the source but not this workbook; the next refresh brings it in.") : null,
+    actions.length ? el("div", { class: "agent-actions" }, ...actions) : null);
+}
+
+/** "Linked tables…": every linked table of the workbook. `editor`: may refresh, schedule and
+ *  unlink; `owner`: may turn write-back on and off. */
+export function linkedTablesDialog(workbook: string, editor: boolean, owner: boolean, opened: (table: string) => void): void {
+  panelDialog("Linked tables", async (body) => {
+    const draw = async () => {
+      const all = await sourcesApi.list(workbook);
+      const list = all.length ? el("ul", { class: "check-list" }, ...all.map((t) => linkRow(workbook, t, editor, owner, draw, body)))
+        : el("p", { class: "muted" }, "No linked tables yet.");
+      const add = el("div", { class: "dialog-actions" }, el("button", { class: "btn", type: "button", onclick: () => void linkTableDialog(workbook, (n) => { opened(n); void draw(); }) }, "Link a Postgres table…"));
+      body.replaceChildren(...(editor ? [list, add] : [list]));
+    };
+    await draw();
+  }, { lede: "Tables read from a Postgres source. A refresh merges the source's rows by key; with write-back on, approved changes go to the source first." });
+}

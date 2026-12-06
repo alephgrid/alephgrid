@@ -133,7 +133,9 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       cs.receipt ? el("dt", {}, "receipt") : null, cs.receipt ? el("dd", { title: cs.receipt.hash }, `#${cs.receipt.seq} · ${cs.receipt.hash.slice(0, 12)}…`) : null,
       cs.revert_receipt ? el("dt", {}, "reverted") : null, cs.revert_receipt ? el("dd", { title: cs.revert_receipt.hash }, `#${cs.revert_receipt.seq} · ${cs.revert_receipt.hash.slice(0, 12)}…`) : null,
       el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
-      el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`)),
+      el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`),
+      cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `transaction ${cs.writeback.written.transaction ?? "?"}`) : null),
+    cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${cs.writeback.written.method.replace("_", " ")}): +${cs.writeback.written.inserted} ~${cs.writeback.written.updated} −${cs.writeback.written.deleted}.`) : null,
     cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
 }
 
@@ -180,8 +182,27 @@ function sentence(cs: ChangesetView): string {
   const tables = cs.samples.map((t) => t.table).join(", ") || "this workbook";
   const what = total ? `${total.toLocaleString()} row change${total === 1 ? "" : "s"}` : "this change";
   const left = cs.state === "pending" ? missing(cs.policy) : 0;
-  if (left > 0) return `Approve ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}. It applies after ${left} more approval${left === 1 ? "" : "s"}.`;
-  return `Apply ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}.`;
+  const source = writesTo(cs);
+  const there = source ? ` This writes to ${source} on approval, before this workbook.` : "";
+  if (left > 0) return `Approve ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}. It applies after ${left} more approval${left === 1 ? "" : "s"}.${there}`;
+  return `Apply ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}.${there}`;
+}
+
+/** The source a pending change writes to on approval (a linked table with write-back on). */
+function writesTo(cs: ChangesetView): string | null {
+  return cs.state === "pending" && cs.writeback?.writes && cs.writeback.source ? cs.writeback.source : null;
+}
+
+/** Where the change goes: the source first (write-back), the workbook's copy only, or what
+ *  was written there. */
+function writebackSection(cs: ChangesetView): HTMLElement | null {
+  const w = cs.writeback;
+  if (!w?.note) return null;
+  const loud = writesTo(cs) !== null || w.written?.status === "unreconciled";
+  return el("section", { class: loud ? "rv-margin-note" : "", role: loud ? "note" : undefined, "aria-label": "Source" },
+    el("p", { class: "eyebrow" }, w.written ? "Written to the source" : w.writes ? "Writes to the source" : "Linked table"),
+    el("p", {}, w.note),
+    writesTo(cs) ? el("p", { class: "muted check-detail" }, "Each row is written only if it is still as this preview saw it; if any moved, nothing is written there or here and the change goes stale.") : null);
 }
 
 /** The approval rule that applies, and who has approved so far. */
@@ -324,6 +345,7 @@ function signOff(cs: ChangesetView, fullReview = false): Promise<boolean> {
         checks.length ? el("dt", {}, "checks") : null, checks.length ? el("dd", {}, `${checks.filter((c) => c.ok).length} of ${checks.length} pass`) : null,
         ...(cs.figures ?? []).filter((f) => f.before !== undefined && f.after !== undefined).flatMap((f) => [el("dt", {}, f.name), el("dd", {}, showAmount(f.unit, f.after! - f.before!, true))]),
         cs.premises?.length ? el("dt", {}, "evidence") : null, cs.premises?.length ? el("dd", {}, `${cs.premises.length} read${cs.premises.length === 1 ? "" : "s"}, checked again as it applies`) : null,
+        writesTo(cs) ? el("dt", {}, "writes to") : null, writesTo(cs) ? el("dd", {}, writesTo(cs)) : null,
         ev ? el("dt", {}, "sample") : null, ev ? el("dd", {}, `${ev.wrong} of ${ev.sampled} wrong · bound ${(ev.upper * 100).toFixed(2)}%`) : null,
         el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`)),
       fullReview ? el("label", { class: "pick-item rv-margin-note" }, attest, "The sample alone does not support approval. I checked every row of this change, not only the sample.") : null,
@@ -389,6 +411,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         onclick: () => { current = i; draw(); } }, el("span", { class: "mono rv-table-name" }, s.table), diffstat(s), el("span", { class: "rv-counts mono" }, counts(s)))));
     const side = el("aside", { class: "rv-side", "aria-label": "About this change" },
       receiptCard(cs),
+      writebackSection(cs),
       cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
       cs.taint.length ? el("section", { class: "rv-margin-note", role: "note" }, el("p", { class: "eyebrow" }, "Look closely"),
         el("p", {}, "While preparing this, the agent read text that could carry instructions to it: ", cs.taint.join("; "), ".")) : null,
@@ -427,7 +450,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("span", { class: "rv-sentence" }, outcome(cs)),
         el("span", { class: "rv-bar-actions" },
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
-          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
+          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert, disabled: cs.writeback?.written?.status === "applied",
+            title: cs.writeback?.written?.status === "applied" ? "It was written to its source; reverting here would not take it back there. Propose the opposite change instead." : undefined }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
           !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null || sampleBlocks(cs) !== null,
             title: approveBlocked(cs) ?? sampleBlocks(cs) ?? undefined }, approveLabel(cs)) : null)));
@@ -458,6 +482,7 @@ function inboxNotes(i: InboxItem): HTMLElement[] {
   const out: HTMLElement[] = [];
   const top = [...(i.figures ?? [])].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
   if (top && top.delta !== 0) out.push(el("span", { class: `inbox-move ${top.delta > 0 ? "fig-up" : "fig-down"}`, title: (i.figures ?? []).map(moveText).join("; ") }, moveText(top)));
+  if (i.writes_to) out.push(el("span", { class: "inbox-link", title: "Approving writes this change to its source first" }, `writes to ${i.writes_to}`));
   const n = i.moves_premises_of?.length ?? 0;
   if (n) out.push(el("span", { class: "inbox-link", title: "Approving this changes data that other pending changes relied on; they will go stale" }, `moves the evidence of ${n} pending change${n === 1 ? "" : "s"}`));
   return out;
@@ -476,7 +501,9 @@ function batchSignOff(chosen: InboxItem[]): Promise<boolean> {
     const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
     const dialog = el("div", { class: "dialog signoff", "aria-label": "Sign off these changes" },
       el("p", { class: "eyebrow" }, `Sign-off · ${rows} changes`),
-      el("ol", { class: "batch-list" }, ...chosen.map((i) => el("li", {}, el("strong", {}, i.title), el("span", { class: "muted mono" }, ` ${counts(totalOf(i))} · ${i.effect.map((t) => t.table).join(", ")}`)))),
+      el("ol", { class: "batch-list" }, ...chosen.map((i) => el("li", {}, el("strong", {}, i.title), el("span", { class: "muted mono" }, ` ${counts(totalOf(i))} · ${i.effect.map((t) => t.table).join(", ")}`),
+        i.writes_to ? el("span", { class: "flag-taint" }, ` writes to ${i.writes_to}`) : null))),
+      chosen.some((i) => i.writes_to) ? el("p", { class: "rv-margin-note" }, `Some of these write to their source on approval: ${[...new Set(chosen.filter((i) => i.writes_to).map((i) => i.writes_to))].join("; ")}.`) : null,
       el("p", { class: "signoff-sentence" }, `Apply ${rows} changes (${sum.toLocaleString()} row change${sum === 1 ? "" : "s"}) in ${books} workbook${books === 1 ? "" : "s"}, each exactly as previewed, in the order they were proposed.`),
       el("p", { class: "muted" }, "Each change gets its own receipt with your name. It stops at the first change that cannot apply (the data moved, a check fails, a rule needs more people) and tells you which; the ones after it stay waiting. If you have a passkey, your browser asks for it once."),
       el("div", { class: "dialog-actions" }, cancel, sign));
