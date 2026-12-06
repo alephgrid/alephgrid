@@ -7,7 +7,7 @@
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
 import type { TrustView } from "./trust";
-import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum } from "./protocol";
+import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
 export type ChangesetPolicy = {
@@ -170,8 +170,15 @@ export const changesetApi = {
   /** Mark sampled rows correct or wrong (`clear` takes a mark back). */
   markSample: (wb: string, id: string, marks: { kind: string; id: number; verdict: "correct" | "wrong" | "clear"; reason?: string }[]) =>
     http<SampleView>("PUT", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/sample`, { marks }),
-  revert: (wb: string, id: string) => http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`),
+  /** `planDigest`: revert only the rows later work left untouched, exactly as in that plan. */
+  revert: (wb: string, id: string, planDigest?: string) =>
+    http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`, planDigest ? { plan_digest: planDigest } : undefined),
+  /** The three-way revert plan: which rows can be taken back, and the cells later work changed since. */
+  revertPlan: (wb: string, id: string) => http<RevertPlanView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert-plan`),
 };
+
+/** A three-way revert plan, and whether the change was written to a source (its conflicts there are listed too). */
+export type RevertPlanView = { plan: RevertPlan; source?: string | null };
 
 /** Tie-out checks of a workbook (read-only queries every changeset must pass). */
 export const checksApi = {

@@ -722,8 +722,9 @@ When something goes wrong:
   written this way come from `reconciler` with `recovered: true`. If one stays unknown for long,
   check the server log for `cannot settle`.
 - **Revert of a written-back change** takes it back in Postgres first, only where each row still
-  holds what the change wrote; if any row changed since, nothing is reverted and the reason says
-  which. The rows a write-back left at the source, and its record (transaction id, evidence),
+  holds what the change wrote. If later work changed some of its rows (here or in Postgres), the
+  review page lists the conflicts per cell and offers to revert only the untouched rows; the
+  others stay as they are for a person, and the change shows as partly reverted. The rows a write-back left at the source, and its record (transaction id, evidence),
   are kept inside the workbook (`_rf_writebacks`), written in the same transaction as the
   change, so backups and moves to another realm carry them. Changes applied by an earlier
   version kept them in the workbook's directory (`writebacks/<changeset>.json`), which is still

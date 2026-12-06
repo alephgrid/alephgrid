@@ -9,12 +9,12 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type SourceEvidence, type SourceWrite } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type RevertPlanView, type SourceEvidence, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
 import { personName, shortDay, shortStamp as stamp } from "./format";
-import type { ExposureLine, Premise, TableChange } from "./protocol";
+import type { CellConflict, ExposureLine, Premise, TableChange } from "./protocol";
 import { icon } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -436,6 +436,47 @@ function signOff(cs: ChangesetView, fullReview = false): Promise<boolean> {
   });
 }
 
+/** A conflict's kind in words (whole-row conflicts have no column). */
+function conflictWords(c: CellConflict): string {
+  switch (c.kind) {
+    case "deleted": return "row deleted since";
+    case "back": return "the row it deleted is back";
+    case "place_taken": return "another row took its place";
+    case "at_source": return "changed at the source since";
+    default: return "changed since";
+  }
+}
+
+/** The three-way revert sheet: later work touched some rows this change wrote. Lists the
+ *  conflicts per cell (before the change, what it wrote, what is there now) and offers to take
+ *  back only the untouched rows; the conflicts stay for a person. */
+function revertPlanDialog(cs: ChangesetView, view: RevertPlanView): Promise<boolean> {
+  const p = view.plan;
+  return new Promise((resolve) => {
+    const go = el("button", { class: "btn btn-primary", type: "button", disabled: p.untouched === 0 }, p.untouched ? `Revert the ${p.untouched.toLocaleString()} untouched row${p.untouched === 1 ? "" : "s"}` : "Nothing can be reverted");
+    const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
+    const head = el("tr", {}, ...["Row", "Column", "Before the change", "The change wrote", "Now"].map((h) => el("th", { scope: "col" }, h)));
+    const rows = p.conflicts.map((c) => el("tr", { class: c.column ? "rl-mod" : "rl-del" },
+      el("td", { class: "mono" }, c.key ?? `#${c.row}`),
+      el("td", { class: "mono" }, c.column ?? conflictWords(c)),
+      el("td", {}, c.column ? text(c.before) : ""),
+      el("td", {}, c.column ? el("del", { class: "rl-old" }, text(c.wrote)) : ""),
+      el("td", { class: c.column ? "rl-cell-mod" : "" }, c.column ? el("ins", { class: "rl-new" }, text(c.now)) : conflictWords(c))));
+    const dialog = el("div", { class: "dialog wide signoff", "aria-label": "Revert where untouched" },
+      el("p", { class: "eyebrow" }, "Revert · three-way"),
+      el("p", { class: "signoff-sentence" }, `Later work changed ${p.conflicts_total.toLocaleString()} cell${p.conflicts_total === 1 ? "" : "s"} in ${p.conflicted.toLocaleString()} of the ${p.rows.toLocaleString()} rows “${cs.title}” wrote${view.source ? `, here or at ${view.source}` : ""}.`),
+      el("p", {}, `Reverting the untouched rows takes back ${p.untouched.toLocaleString()} row${p.untouched === 1 ? "" : "s"}${view.source ? ` at ${view.source} first, then here` : ""}. The rows below stay exactly as they are now, for a person to settle; nothing anyone wrote later is lost.`),
+      el("div", { class: "rl" }, el("table", { class: "rl-table", "aria-label": "Conflicts per cell" }, el("thead", {}, head), el("tbody", {}, ...rows))),
+      p.conflicts_total > p.conflicts.length ? el("p", { class: "muted rl-more" }, `Showing ${p.conflicts.length.toLocaleString()} of ${p.conflicts_total.toLocaleString()} conflicts.`) : null,
+      el("p", { class: "muted mono check-detail", title: p.digest }, `plan ${p.digest.slice(0, 12)}… · if anything moves before you confirm, nothing is reverted and the plan is shown again`),
+      el("div", { class: "dialog-actions" }, cancel, go));
+    const modal = openModal(dialog, () => { modal.close(); resolve(false); });
+    go.addEventListener("click", () => { modal.close(); resolve(true); });
+    cancel.addEventListener("click", () => { modal.close(); resolve(false); });
+    cancel.focus();
+  });
+}
+
 /** The approve button's words: the Nth approval applies, the ones before it are recorded. */
 function approveLabel(cs: ChangesetView): string {
   const p = cs.policy;
@@ -481,7 +522,15 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
     const v = await formDialog("Request changes", [{ name: "comment", label: "What should the agent change?", type: "textarea" }], "Send to the agent", async (vals) => (vals.comment.trim() ? null : "Say what to change, so the agent can revise it"));
     if (v) await decide(() => changesetApi.decideSigned(workbook, id, false, v.comment.trim()), "Sent back to the agent with your comment");
   };
-  const revert = async () => { if (cs.state === "applied") await decide(() => changesetApi.revert(workbook, id), "Reverted"); };
+  // Revert by three-way merge: when later work touched rows this change wrote, offer to take
+  // back the untouched rows and list the conflicts per cell, instead of refusing outright.
+  const revert = async () => {
+    if (cs.state !== "applied") return;
+    let view: RevertPlanView;
+    try { view = await changesetApi.revertPlan(workbook, id); } catch (e) { toastError(e, page); return; }
+    if (!view.plan.conflicts_total) { await decide(() => changesetApi.revert(workbook, id), "Reverted"); return; }
+    if (await revertPlanDialog(cs, view)) await decide(() => changesetApi.revert(workbook, id, view.plan.digest), "Reverted the untouched rows; the conflicts stay as they are");
+  };
   const draw = () => {
     const t = cs.samples[current];
     const pending = cs.state === "pending";

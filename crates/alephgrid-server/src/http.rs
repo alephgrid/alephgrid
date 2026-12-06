@@ -315,8 +315,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
         .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
         .route("/api/tour/sample", post(crate::tour::sample))
-        .route("/api/changesets/approve", post(crate::governance::changesets::routes::approve_batch))
-        .route("/api/publish/{id}", post(crate::governance::publish::routes::decide))
+        .route("/api/changesets/approve", post(crate::governance::changesets::routes::approve_batch))        .route("/api/publish/{id}", post(crate::governance::publish::routes::decide))
         .route("/api/oauth/requests/{id}", get(crate::auth::oauth::request_info))
         .route("/api/oauth/consent", post(crate::auth::oauth::consent))
         .route("/api/passkeys", get(crate::auth::passkeys::list))
@@ -354,6 +353,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
         .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
+        .route("/api/workbooks/{id}/changesets/{changeset}/revert-plan", get(crate::governance::changesets::routes::revert_plan))
         .route("/api/workbooks/{id}/changesets/{changeset}/receipt", get(crate::governance::tlog::routes::changeset_receipt))
         .route("/api/workbooks/{id}/changesets/{changeset}/sample", post(crate::governance::sampling::routes::draw).put(crate::governance::sampling::routes::marks))
         .route("/ws/{id}", get(websocket));

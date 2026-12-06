@@ -70,7 +70,7 @@ pub use queries::SchemaChanged;
 pub use results::{ResultsActivity, RESULTS_MIN_ROWS};
 pub use sqlpolicy::{BadParameter, IsChange, NotAllowed, ParamType, QueryParam};
 pub use storage::{HistoryEntry, OpenReport, TooNew, WrongWorkbook};
-pub use undo::{UndoKind, UndoOutcome, UndoState};
+pub use undo::{CellConflict, ExcludeKeys, RevertPlan, UndoKind, UndoOutcome, UndoState};
 pub use workbook::{Committed, Imported, Mutation, Reader, SheetCopy, UploadPreview, Workbook};
 
 /// DuckDB handles the server uses for progress and cancellation.

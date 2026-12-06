@@ -1386,6 +1386,49 @@ keys_total: number, error?: string, };
 
 export type RevertRefusal = { revision: number, reason: string, };
 
+export type RevertPlan = { table: string, revision: number, 
+/**
+ * Rows the change inserted, changed or deleted.
+ */
+rows: number, 
+/**
+ * Rows a revert takes back.
+ */
+untouched: number, 
+/**
+ * Rows left as they are: at least one conflict.
+ */
+conflicted: number, 
+/**
+ * Up to [`CONFLICTS_SHOWN`] conflicts, by row.
+ */
+conflicts: Array<CellConflict>, conflicts_total: number, 
+/**
+ * SHA-256 over the revision and the conflicted rows: a partial revert takes back exactly
+ * the plan a person saw, or nothing.
+ */
+digest: string, };
+
+export type CellConflict = { 
+/**
+ * The row (`_rf_id`).
+ */
+row: number, 
+/**
+ * The row's key as people read it (`id=17`), when the caller named key columns.
+ */
+key?: string, 
+/**
+ * The column; `None`: the whole row.
+ */
+column?: string, 
+/**
+ * `changed` (a cell holds another value now), `deleted` (the row went since), `back` (a
+ * row the change deleted is back), `place_taken` (another row took its place),
+ * `at_source` (it changed at the source the change was written to).
+ */
+kind: string, before: CellValue, wrote: CellValue, now: CellValue, };
+
 export type SourceColumn = { 
 /**
  * Its name in the workbook (follows renames).

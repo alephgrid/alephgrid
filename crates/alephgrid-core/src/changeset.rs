@@ -900,6 +900,80 @@ impl Workbook {
         }
     }
 
+    /// The three-way plan of taking an applied changeset back now ([`crate::RevertPlan`]): the
+    /// rows later work left untouched and, per cell, what it changed since. `key_columns` name
+    /// the conflicts' rows by key; `exclude` leaves more rows as they are (rows that moved at
+    /// the source the change was written to).
+    pub fn changeset_revert_plan(&self, id: &str, key_columns: &[String], exclude: Option<&crate::ExcludeKeys>) -> Result<crate::RevertPlan> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        let rev = match (cs.state.as_str(), cs.applied_revision) {
+            ("applied", Some(r)) => r,
+            (s, _) => bail!("this changeset is {s}; only an applied one can be reverted"),
+        };
+        self.revert_plan(rev, key_columns, exclude)
+    }
+
+    /// Revert by three-way merge: take back only the rows of an applied changeset that later
+    /// work left untouched, exactly as in the plan with `digest` (else nothing changes), and
+    /// leave the conflicts as they are for a person. The changeset becomes `partly_reverted`
+    /// (`reverted` when nothing conflicted), with a reason that counts what was left. `commit`
+    /// (a change written back to its source) takes the same rows back at the source, inside
+    /// this transaction: it gets the keys (the `key_columns`' text) of the rows left as they
+    /// are. A workbook commit that fails after it committed is
+    /// [`crate::sources::SourceCommitted`].
+    #[allow(clippy::type_complexity)]
+    pub fn revert_changeset_partial(
+        &mut self,
+        id: &str,
+        by: &str,
+        digest: &str,
+        key_columns: &[String],
+        exclude: Option<&crate::ExcludeKeys>,
+        commit: Option<Box<dyn FnOnce(&[Vec<Option<String>>]) -> Result<crate::sources::SourceWrite> + '_>>,
+    ) -> Result<(Changeset, crate::RevertPlan, Option<Value>)> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        let rev = match (cs.state.as_str(), cs.applied_revision) {
+            ("applied", Some(r)) => r,
+            (s, _) => bail!("this changeset is {s}; only an applied one can be reverted"),
+        };
+        let m = Mutation { id: None, op: "revert_changeset", actor: Some(by), summary: format!("revert the untouched rows of changeset {:?} proposed by {}", cs.title, cs.proposer) };
+        let (who, cid) = (by.to_string(), cs.id.clone());
+        let mut plan: Option<crate::RevertPlan> = None;
+        let mut source: Option<Value> = None;
+        let (plan_slot, slot) = (&mut plan, &mut source);
+        let ran = self.mutate(m, None, move |wb| {
+            let (_, p, kept) = wb.undo_partial_in_txn(rev, key_columns, exclude, digest)?;
+            let (state, reason) = if p.conflicted == 0 {
+                ("reverted", None)
+            } else {
+                ("partly_reverted", Some(format!("Reverted where later work had not touched it: {} of {} rows taken back; {} rows with {} conflicting cells were left as they are.", p.untouched, p.rows, p.conflicted, p.conflicts_total)))
+            };
+            let n = wb.conn.execute(
+                "UPDATE _rf_changesets SET state = ?, decided_by = ?, decided_at = ?, reason = ? WHERE id = ? AND state = 'applied'",
+                params![state, who, storage::now_ms() as i64, reason, cid],
+            )?;
+            if n == 0 {
+                bail!("someone else changed this changeset");
+            }
+            *plan_slot = Some(p);
+            // Last: once the source commits, all that is left is keeping its record here and
+            // the workbook's own commit.
+            if let Some(commit) = commit {
+                let written = commit(&kept)?;
+                *slot = Some(written.record.clone());
+                wb.keep_writeback(&cid, "revert", &written)?;
+            }
+            Ok(Value::Null)
+        });
+        match ran {
+            Ok(_) => Ok((self.changeset(id)?.context("changeset vanished")?, plan.context("no plan")?, source)),
+            Err(e) => match source {
+                Some(v) => Err(anyhow::Error::new(crate::sources::SourceCommitted { source: v, error: format!("{e:#}") })),
+                None => Err(e),
+            },
+        }
+    }
+
     /// Take back an applied changeset through the table undo rules (refused when later work
     /// touched the same rows).
     pub fn revert_changeset(&mut self, id: &str, by: &str) -> Result<Changeset> {

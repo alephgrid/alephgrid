@@ -676,6 +676,26 @@ E2, governed write-back:
   first, then the workbook's own undo in the same workbook transaction
   (`Workbook::revert_changeset_writeback`). If a row moved at the source, nothing is reverted,
   there or here. The revert receipt names the source transaction.
+- **Revert by three-way merge** (local changes and written-back ones alike): base = what the
+  change left, theirs = before it, ours = now. `GET …/changesets/{cs}/revert-plan` computes, in
+  the engine and set-based over the change's undo copies, every conflict per cell: a cell it set
+  that holds another value now (with the value before the change, what it wrote and what is
+  there now), a row it touched that was deleted since, a row it deleted that is back or whose
+  place another row took, and, for a written-back change, every row that no longer holds at the
+  source what the change left there (`at_source`, from a dry run of the inverse rows). The rows
+  without a conflict are untouched. The plan's digest covers the revision and the conflicted
+  rows. When there is none, Revert works as before. Otherwise the review page lists the
+  conflicts and offers "Revert the N untouched rows"; `POST …/revert {plan_digest}` recomputes
+  the plan inside the write job and refuses (nothing changes) if its digest is not the one the
+  person saw, then takes back only the untouched rows: at the source first, through the same
+  intent, marker key and whole-row conditional writes as any revert (a row that moved since the
+  plan refuses it all), then here in the same workbook transaction. The conflicting rows stay
+  exactly as they are, for a person. The changeset becomes `partly_reverted` (`reverted` when
+  nothing conflicted), with a reason that counts what was left; the revision counts as taken
+  back (no redo). The `decision` receipt carries `three_way`: the plan's digest, the counts and
+  the first 20 conflicts. Keys are matched as text between the source and the copy. The source's
+  dry run checks the first 1,000 rows; a move beyond them is caught by the conditional writes,
+  which then refuse.
 - People: the review page says "This writes to *connection: schema.table* on approval" (or that
   the change touches only the workbook's copy, which the next refresh replaces), the sign-off
   sheet and its sentence say it again, inbox rows and the batch sign-off name the source, and

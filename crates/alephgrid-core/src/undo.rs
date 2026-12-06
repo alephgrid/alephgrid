@@ -99,6 +99,70 @@ pub struct UndoOutcome {
     pub rows: u64,
 }
 
+/// One cell (or row) that later work changed since a change wrote it: what a three-way revert
+/// leaves for a person. Base = what the change left (`wrote`), theirs = before it (`before`),
+/// ours = now (`now`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CellConflict {
+    /// The row (`_rf_id`).
+    #[ts(type = "number")]
+    pub row: i64,
+    /// The row's key as people read it (`id=17`), when the caller named key columns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key: Option<String>,
+    /// The column; `None`: the whole row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub column: Option<String>,
+    /// `changed` (a cell holds another value now), `deleted` (the row went since), `back` (a
+    /// row the change deleted is back), `place_taken` (another row took its place),
+    /// `at_source` (it changed at the source the change was written to).
+    pub kind: String,
+    #[ts(type = "CellValue")]
+    pub before: serde_json::Value,
+    #[ts(type = "CellValue")]
+    pub wrote: serde_json::Value,
+    #[ts(type = "CellValue")]
+    pub now: serde_json::Value,
+}
+
+/// What taking a change back would do now, by three-way merge: the rows later work left
+/// untouched (a revert takes them back) and, per cell, what later work changed (left for a
+/// person).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RevertPlan {
+    pub table: String,
+    #[ts(type = "number")]
+    pub revision: u64,
+    /// Rows the change inserted, changed or deleted.
+    #[ts(type = "number")]
+    pub rows: u64,
+    /// Rows a revert takes back.
+    #[ts(type = "number")]
+    pub untouched: u64,
+    /// Rows left as they are: at least one conflict.
+    #[ts(type = "number")]
+    pub conflicted: u64,
+    /// Up to [`CONFLICTS_SHOWN`] conflicts, by row.
+    pub conflicts: Vec<CellConflict>,
+    #[ts(type = "number")]
+    pub conflicts_total: u64,
+    /// SHA-256 over the revision and the conflicted rows: a partial revert takes back exactly
+    /// the plan a person saw, or nothing.
+    pub digest: String,
+}
+
+/// Conflicts a plan lists.
+pub const CONFLICTS_SHOWN: usize = 200;
+
+/// Rows a plan leaves as they are besides its own conflicts: those whose key columns hold one
+/// of `keys` (text), in the change's copies (a source that moved since the change).
+pub struct ExcludeKeys<'a> {
+    pub columns: &'a [String],
+    pub keys: &'a [Vec<Option<String>>],
+}
+
 /// Columns whose values a change set, each with its records (`None`: every row in both
 /// copies).
 pub(crate) type Cells = BTreeMap<String, Option<Vec<i64>>>;
@@ -296,6 +360,201 @@ impl Workbook {
         self.conn.execute("UPDATE _rf_undo SET undone_by = ? WHERE revision = ?", duckdb::params![now as i64, found.revision as i64])?;
         prune(&self.conn)?;
         Ok(Some(UndoOutcome { table: found.table.clone(), undone: found.revision, kind, rows: outcome }))
+    }
+
+    /// The three-way plan of taking back revision `revision` now (see [`RevertPlan`]):
+    /// `key_columns` name each conflict's row by key, `exclude` leaves more rows as they are.
+    /// Writes nothing (its scratch tables are temporary and dropped).
+    pub fn revert_plan(&self, revision: u64, key_columns: &[String], exclude: Option<&ExcludeKeys>) -> Result<RevertPlan> {
+        let e = self.revertible(revision)?;
+        let plan = self.plan_of(&e, key_columns, exclude);
+        let _ = self.conn.execute_batch("DROP TABLE IF EXISTS temp._rf_revert_conflicts; DROP TABLE IF EXISTS temp._rf_revert_exclude;");
+        plan
+    }
+
+    fn revertible(&self, revision: u64) -> Result<Entry> {
+        let e = entry(&self.conn, &format!("revision = {revision}"))?
+            .ok_or_else(|| anyhow::anyhow!("revision {revision} cannot be undone: it is not a table change, it was too large, or it is no longer kept (the last {UNDO_KEEP} are)"))?;
+        if let Some(by) = e.undone_by {
+            bail!("revision {} was already taken back by revision {by}", e.revision);
+        }
+        Ok(e)
+    }
+
+    /// Fill `temp._rf_revert_conflicts` with every conflict of taking `e` back and sum them up.
+    fn plan_of(&self, e: &Entry, key_columns: &[String], exclude: Option<&ExcludeKeys>) -> Result<RevertPlan> {
+        let conn = &self.conn;
+        let what = format!("revision {}", e.revision);
+        if count(conn, &format!("SELECT count(*) FROM _rf_tables WHERE table_name = {}", lit(&e.table)))? == 0 {
+            bail!(Conflict::moved(format!("{what} cannot be undone: its table {:?} no longer exists", e.table)));
+        }
+        let now = columns(conn, &e.table)?;
+        if columns(conn, &e.before)? != now || columns(conn, &e.after)? != now {
+            bail!(Conflict::moved(format!("{what} cannot be undone: the columns of {:?} changed since", e.table)));
+        }
+        let (t, b, a) = (ident(&e.table), ident(&e.before), ident(&e.after));
+        let data: Vec<&String> = now.keys().filter(|c| c.as_str() != ID && c.as_str() != ORD).collect();
+        let inserted = format!("a.{ID} NOT IN (SELECT {ID} FROM main.{b})");
+        let deleted = format!("b.{ID} NOT IN (SELECT {ID} FROM main.{a})");
+        let json = |x: &str| format!("CAST(to_json({x}) AS VARCHAR)");
+        conn.execute_batch(
+            "CREATE OR REPLACE TEMP TABLE _rf_revert_conflicts (id BIGINT NOT NULL, col VARCHAR, kind VARCHAR NOT NULL, before_v VARCHAR, wrote_v VARCHAR, now_v VARCHAR);",
+        )?;
+        let add = |sql: String| -> Result<()> {
+            conn.execute_batch(&format!("INSERT INTO temp._rf_revert_conflicts {sql};"))?;
+            Ok(())
+        };
+        // Rows it inserted: deleted since, or a cell changed since.
+        add(format!("SELECT a.{ID}, NULL, 'deleted', NULL, NULL, NULL FROM main.{a} a LEFT JOIN main.{t} t ON t.{ID} = a.{ID} WHERE {inserted} AND t.{ID} IS NULL"))?;
+        for name in &data {
+            let c = ident(name);
+            add(format!(
+                "SELECT a.{ID}, {col}, 'changed', NULL, {w}, {n} FROM main.{a} a JOIN main.{t} t ON t.{ID} = a.{ID} WHERE {inserted} AND t.{c} IS DISTINCT FROM a.{c}",
+                col = lit(name),
+                w = json(&format!("a.{c}")),
+                n = json(&format!("t.{c}"))
+            ))?;
+        }
+        // Cells it set: the row went since, or the cell holds another value now.
+        add(format!(
+            "SELECT DISTINCT a.{ID}, NULL, 'deleted', NULL, NULL, NULL FROM main.{a} a JOIN main.{b} b ON b.{ID} = a.{ID} LEFT JOIN main.{t} t ON t.{ID} = a.{ID} WHERE t.{ID} IS NULL"
+        ))?;
+        for (column, ids) in &e.cells {
+            if !now.contains_key(column) {
+                bail!(Conflict::moved(format!("{what} cannot be undone: column {column:?} of {:?} is gone", e.table)));
+            }
+            let only = match ids {
+                Some(ids) if ids.is_empty() => continue,
+                Some(ids) => format!(" AND a.{ID} IN ({})", id_list(ids)),
+                None => String::new(),
+            };
+            let c = ident(column);
+            add(format!(
+                "SELECT a.{ID}, {col}, 'changed', {bv}, {w}, {n} FROM main.{a} a JOIN main.{b} b ON b.{ID} = a.{ID} JOIN main.{t} t ON t.{ID} = a.{ID} WHERE t.{c} IS DISTINCT FROM a.{c}{only}",
+                col = lit(column),
+                bv = json(&format!("b.{c}")),
+                w = json(&format!("a.{c}")),
+                n = json(&format!("t.{c}"))
+            ))?;
+        }
+        // Rows it deleted: back, or their place in the order taken.
+        add(format!("SELECT b.{ID}, NULL, 'back', NULL, NULL, NULL FROM main.{b} b JOIN main.{t} t ON t.{ID} = b.{ID} WHERE {deleted}"))?;
+        add(format!("SELECT b.{ID}, NULL, 'place_taken', NULL, NULL, NULL FROM main.{b} b JOIN main.{t} t ON t.{ORD} = b.{ORD} WHERE {deleted} AND t.{ID} <> b.{ID}"))?;
+        // Rows to leave as they are for another reason (they moved at the source).
+        if let Some(x) = exclude.filter(|x| !x.keys.is_empty() && !x.columns.is_empty()) {
+            let cols: Vec<String> = (0..x.columns.len()).map(|i| format!("k{i} VARCHAR")).collect();
+            conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE _rf_revert_exclude ({});", cols.join(", ")))?;
+            let marks = vec!["?"; x.columns.len()].join(", ");
+            let mut ins = conn.prepare(&format!("INSERT INTO temp._rf_revert_exclude VALUES ({marks})"))?;
+            for k in x.keys {
+                let vals: Vec<Option<String>> = (0..x.columns.len()).map(|i| k.get(i).cloned().flatten()).collect();
+                ins.execute(duckdb::params_from_iter(vals.iter()))?;
+            }
+            let on: Vec<String> = x.columns.iter().enumerate().map(|(i, c)| format!("CAST(r.{} AS VARCHAR) IS NOT DISTINCT FROM x.k{i}", ident(c))).collect();
+            let keys: Vec<String> = x.columns.iter().map(|c| ident(c)).collect();
+            add(format!(
+                "SELECT DISTINCT r.{ID}, NULL, 'at_source', NULL, NULL, NULL FROM (SELECT {ID}, {k} FROM main.{a} UNION ALL SELECT {ID}, {k} FROM main.{b}) r JOIN temp._rf_revert_exclude x ON {}",
+                on.join(" AND "),
+                k = keys.join(", ")
+            ))?;
+        }
+        let rows = count(conn, &format!("SELECT count(*) FROM (SELECT {ID} FROM main.{a} UNION SELECT {ID} FROM main.{b})"))?;
+        let conflicted = count(conn, "SELECT count(DISTINCT id) FROM temp._rf_revert_conflicts")?;
+        let conflicts_total = count(conn, "SELECT count(*) FROM temp._rf_revert_conflicts")?;
+        let digest: String = conn.query_row(
+            &format!("SELECT sha256({} || ':' || coalesce((SELECT string_agg(CAST(id AS VARCHAR), ',' ORDER BY id) FROM (SELECT DISTINCT id FROM temp._rf_revert_conflicts)), ''))", lit(&e.revision.to_string())),
+            [],
+            |r| r.get(0),
+        )?;
+        // Keys as people read them, when the caller named the key columns.
+        let label = if key_columns.is_empty() || key_columns.iter().any(|k| !now.contains_key(k)) {
+            "NULL".to_string()
+        } else {
+            let parts: Vec<String> = key_columns.iter().map(|k| format!("{} || '=' || coalesce(CAST(r.{} AS VARCHAR), 'NULL')", lit(k), ident(k))).collect();
+            if parts.len() == 1 { parts[0].clone() } else { format!("'(' || {} || ')'", parts.join(" || ', ' || ")) }
+        };
+        let mut s = conn.prepare(&format!(
+            "SELECT c.id, k.lbl, c.col, c.kind, c.before_v, c.wrote_v, c.now_v FROM temp._rf_revert_conflicts c
+             LEFT JOIN (SELECT {ID} AS id, min(lbl) AS lbl FROM (SELECT r.{ID}, {label} AS lbl FROM (SELECT * FROM main.{a} UNION ALL SELECT * FROM main.{b}) r) GROUP BY {ID}) k ON k.id = c.id
+             ORDER BY c.id, c.col NULLS FIRST, c.kind LIMIT {CONFLICTS_SHOWN}"
+        ))?;
+        let parse = |v: Option<String>| v.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok()).unwrap_or(serde_json::Value::Null);
+        let conflicts = s
+            .query_map([], |r| {
+                Ok(CellConflict {
+                    row: r.get(0)?,
+                    key: r.get(1)?,
+                    column: r.get(2)?,
+                    kind: r.get(3)?,
+                    before: parse(r.get(4)?),
+                    wrote: parse(r.get(5)?),
+                    now: parse(r.get(6)?),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(RevertPlan { table: e.table.clone(), revision: e.revision, rows, untouched: rows.saturating_sub(conflicted), conflicted, conflicts, conflicts_total, digest })
+    }
+
+    /// Take back the rows of revision `revision` that later work left untouched, inside the
+    /// current transaction, exactly as in the plan with `digest` (else nothing, and a
+    /// [`Conflict`]); the conflicts stay as they are. The revision counts as taken back: it
+    /// cannot be undone again, and this partial revert has no redo. Also returns the keys (the
+    /// `key_columns`' text) of the rows left as they are.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn undo_partial_in_txn(&mut self, revision: u64, key_columns: &[String], exclude: Option<&ExcludeKeys>, digest: &str) -> Result<(UndoOutcome, RevertPlan, Vec<Vec<Option<String>>>)> {
+        let e = self.revertible(revision)?;
+        let plan = self.plan_of(&e, key_columns, exclude)?;
+        if plan.digest != digest {
+            bail!(Conflict::moved(format!(
+                "revision {revision}: the rows later work touched changed since the plan you saw ({} conflicting rows now); nothing was reverted. Look at the revert again",
+                plan.conflicted
+            )));
+        }
+        let (t, b, a) = (ident(&e.table), ident(&e.before), ident(&e.after));
+        let keep = "(SELECT DISTINCT id FROM temp._rf_revert_conflicts)";
+        let kept_keys: Vec<Vec<Option<String>>> = if key_columns.is_empty() {
+            vec![]
+        } else {
+            let cols: Vec<String> = key_columns.iter().map(|k| format!("CAST(r.{} AS VARCHAR)", ident(k))).collect();
+            let n = cols.len();
+            let mut s = self.conn.prepare(&format!(
+                "SELECT DISTINCT {} FROM (SELECT * FROM main.{a} UNION ALL SELECT * FROM main.{b}) r WHERE r.{ID} IN {keep}",
+                cols.join(", ")
+            ))?;
+            let r = s.query_map([], |r| (0..n).map(|i| r.get::<_, Option<String>>(i)).collect::<duckdb::Result<Vec<_>>>())?;
+            r.collect::<duckdb::Result<Vec<_>>>()?
+        };
+        let inserted = format!("a.{ID} NOT IN (SELECT {ID} FROM main.{b})");
+        let deleted = format!("b.{ID} NOT IN (SELECT {ID} FROM main.{a})");
+        // Period locks: what it brings back and takes away, untouched rows only.
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{b} WHERE {ID} NOT IN {keep}"))?;
+        self.refuse_locked(&e.table, &format!("SELECT * FROM main.{a} WHERE {ID} NOT IN {keep}"))?;
+        let conn2 = &self.conn;
+        let removed = conn2.execute(&format!("DELETE FROM main.{t} WHERE {ID} IN (SELECT {ID} FROM main.{a} a WHERE {inserted}) AND {ID} NOT IN {keep}"), [])? as u64;
+        let restored = conn2.execute(&format!("INSERT INTO main.{t} BY NAME SELECT * FROM main.{b} b WHERE {deleted} AND b.{ID} NOT IN {keep}"), [])? as u64;
+        let mut changed = 0;
+        for (column, ids) in &e.cells {
+            let only = match ids {
+                Some(ids) if ids.is_empty() => continue,
+                Some(ids) => format!(" AND b.{ID} IN ({})", id_list(ids)),
+                None => String::new(),
+            };
+            changed = changed.max(conn2.execute(
+                &format!(
+                    "UPDATE main.{t} SET {c} = b.{c} FROM main.{b} b WHERE {t}.{ID} = b.{ID} AND b.{ID} IN (SELECT {ID} FROM main.{a}) AND b.{ID} NOT IN {keep}{only}",
+                    c = ident(column)
+                ),
+                [],
+            )? as u64);
+        }
+        storage::touch_table(conn2, &e.table)?;
+        crate::provenance::forget_revision(conn2, &e.table, e.revision)?;
+        if removed > 0 || restored > 0 {
+            storage::update_table(conn2, &e.table, None, Some(false))?;
+        }
+        conn2.execute("UPDATE _rf_undo SET undone_by = ? WHERE revision = ?", duckdb::params![self.txn_revision as i64, e.revision as i64])?;
+        conn2.execute_batch("DROP TABLE IF EXISTS temp._rf_revert_conflicts; DROP TABLE IF EXISTS temp._rf_revert_exclude;")?;
+        Ok((UndoOutcome { table: e.table.clone(), undone: e.revision, kind: UndoKind::Undo, rows: removed + restored + changed }, plan, kept_keys))
     }
 
     /// Bring the rows of `e` from its *after* copy back to its *before* copy, or refuse.

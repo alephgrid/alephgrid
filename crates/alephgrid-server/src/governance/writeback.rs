@@ -458,6 +458,113 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
     }
 }
 
+/// A change written back to its source, as a revert needs it: where (the link and connection),
+/// its key columns (workbook names) and the rows it left at the source. `None`: it was not
+/// written back (or reached the source only).
+struct WrittenBack {
+    w: Writeback,
+    rows: WritebackRows,
+    key_columns: Vec<String>,
+}
+
+fn written_back(state: &Shared, workbook: &str, wb: &Workbook, id: &str) -> Result<Option<WrittenBack>> {
+    let Some(rec) = record(state, workbook, id, "apply")? else { return Ok(None) };
+    if rec["status"] != "applied" {
+        bail!(crate::auth::conflict("this change reached the source but not the workbook; refresh the table instead of reverting it"));
+    }
+    let rows = applied_images(state, workbook, wb, id)?.ok_or_else(|| crate::auth::conflict("the rows this change left at its source were not kept, so it cannot be taken back there; propose the opposite change instead"))?;
+    let link: SourceLink = wb.source_link(rec["link"].as_str().unwrap_or(""))?.ok_or_else(|| crate::auth::conflict("the table is no longer linked to its source, so the change cannot be taken back there"))?;
+    let space = state.workbook_space(workbook)?;
+    let connection = sources::connection_of(state, &space, &link.connection)?;
+    let key_columns = link.columns.iter().filter(|c| c.key).map(|c| c.name.clone()).collect();
+    Ok(Some(WrittenBack { w: Writeback { link, connection }, rows, key_columns }))
+}
+
+/// The keys (text, in key order) of rows a change wrote that no longer hold, at the source, what
+/// it left there: a revert leaves them as they are. The source is checked without writing.
+async fn moved_at_source(target: &mut PostgresTarget, rows: &WritebackRows) -> Result<Vec<Vec<Option<String>>>> {
+    let back = inverse(rows);
+    let p = target.preview(&back).await?;
+    Ok(p.moved.iter().filter_map(|&i| back.rows.get(i)).map(|r| r.key(&back.key).map(|v| v.map(str::to_string)).collect()).collect())
+}
+
+/// The three-way revert plan of an applied changeset (inside the workbook's job): the rows later
+/// work left untouched and the conflicts per cell, here and, for a change written back to its
+/// source, there too (rows that no longer hold what it left are conflicts `at_source`). Returns
+/// the plan and the source, when it was written back.
+pub fn revert_plan(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &Workbook, id: &str) -> Result<(alephgrid_core::RevertPlan, Option<String>)> {
+    let Some(x) = written_back(state, workbook, wb, id)? else {
+        return Ok((wb.changeset_revert_plan(id, &[], None)?, None));
+    };
+    let mut target = write_target(state, wb, &x.w)?;
+    let moved = rt.block_on(moved_at_source(&mut target, &x.rows))?;
+    let exclude = alephgrid_core::ExcludeKeys { columns: &x.key_columns, keys: &moved };
+    Ok((wb.changeset_revert_plan(id, &x.key_columns, Some(&exclude))?, Some(x.w.writes_to())))
+}
+
+/// Revert by three-way merge (inside the workbook's job): take back only the rows of an applied
+/// changeset that later work left untouched, here and at its source, exactly as in the plan with
+/// `digest`; the conflicts stay as they are for a person. For a change written back, the
+/// source's untouched rows are taken back first through the same intent, marker and
+/// conditional writes as any revert (a row that moved since the plan refuses it all). Returns the
+/// changeset, the plan and the source's record.
+pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &mut Workbook, id: &str, actor: &str, digest: &str) -> Result<(Changeset, alephgrid_core::RevertPlan, Option<Value>)> {
+    let Some(x) = written_back(state, workbook, wb, id)? else {
+        return wb.revert_changeset_partial(id, actor, digest, &[], None, None);
+    };
+    let mut target = write_target(state, wb, &x.w)?;
+    let moved = rt.block_on(moved_at_source(&mut target, &x.rows))?;
+    let attempt = crate::auth::random_id();
+    begin(state, &attempt, workbook, id, "revert", &x.w, actor, None)?;
+    let (st, att, wbid, csid, table, handle, conn_id, rows, key) =
+        (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), x.w.link.qualified(), rt.clone(), x.w.connection.id.clone(), x.rows.clone(), x.rows.key.clone());
+    let commit: Box<dyn FnOnce(&[Vec<Option<String>>]) -> Result<SourceWrite>> = Box::new(move |kept: &[Vec<Option<String>>]| -> Result<SourceWrite> {
+        // Only the rows taken back here: those whose key is not among the rows left as they are.
+        let kept: std::collections::HashSet<&Vec<Option<String>>> = kept.iter().collect();
+        let mut subset = rows.clone();
+        subset.rows.retain(|r| !kept.contains(&r.key(&key).map(|v| v.map(str::to_string)).collect::<Vec<_>>()));
+        if subset.rows.is_empty() {
+            return Ok(SourceWrite { record: json!({ "table": table, "method": "nothing_at_source", "note": "every row it wrote at the source was changed since; nothing was taken back there" }), images: None });
+        }
+        handle.block_on(async {
+            let mk = marker_key(&csid, "revert");
+            let mut rec = |x: &str| record_txid(&st, &att, x);
+            let mut intent = Intent { workbook: &wbid, changeset: &mk, attempt: &att, record: &mut rec };
+            let back = inverse(&subset);
+            let done = target.revert(&subset, &mut intent).await?;
+            let mut record = done.to_value(&table);
+            record["partial"] = json!({ "rows": subset.rows.len(), "left": rows.rows.len() - subset.rows.len() });
+            record["source_evidence"] = SourceEvidence::of_commit(target.kind(), &conn_id, &table, &done, target.evidence_details(), target.evidence_check(&wbid, &mk, &done.id)).to_value();
+            Ok(SourceWrite { record, images: Some(target_images(&back, &done)) })
+        })
+    });
+    let exclude = alephgrid_core::ExcludeKeys { columns: &x.key_columns, keys: &moved };
+    match wb.revert_changeset_partial(id, actor, digest, &x.key_columns, Some(&exclude), Some(commit)) {
+        Ok((cs, plan, source)) => {
+            let mut v = source.unwrap_or(Value::Null);
+            v["source"] = json!(x.w.writes_to());
+            v["attempt"] = json!(attempt);
+            settle_row(state, &attempt, "applied", Some(&v), None);
+            Ok((cs, plan, Some(v)))
+        }
+        Err(e) => {
+            if let Some(sc) = e.chain().find_map(|c| c.downcast_ref::<SourceCommitted>()) {
+                source_committed(state, workbook, id, actor, &attempt, &x.w, sc, "revert");
+                return Err(e);
+            }
+            if e.chain().any(|c| c.downcast_ref::<InDoubt>().is_some()) {
+                tracing::warn!(workbook, changeset = id, attempt = %attempt, "write-back revert in doubt: {e:#}; the reconciler settles it");
+                return Err(e);
+            }
+            settle_row(state, &attempt, "aborted", None, Some(&crate::http::sentence(&format!("{e:#}"))));
+            if let Some(m) = e.chain().find_map(|c| c.downcast_ref::<SourceMoved>()) {
+                bail!(crate::auth::conflict(format!("Rows changed at the source since the plan you saw, so nothing was reverted, there or here. Look at the revert again. {}", m.0)));
+            }
+            Err(e)
+        }
+    }
+}
+
 /// What the review page says about where a change goes: "This writes to <source> on
 /// approval", or that it changes only the workbook's copy of a linked table, and what was
 /// written (and reverted) there.

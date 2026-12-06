@@ -846,8 +846,26 @@ pub async fn approve_batch(state: &Shared, p: &Principal, headers: &axum::http::
     Ok(v)
 }
 
-/// A person takes back an applied changeset (refused when later work touched the same rows).
+/// The three-way revert plan of an applied changeset, for a person (see
+/// `writeback::revert_plan`): what a revert takes back and the conflicts per cell.
+pub async fn revert_plan(state: &Shared, p: &Principal, workbook: &str, id: &str) -> Result<Value> {
+    let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
+    tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|_| ())).await??;
+    let (id2, w, st) = (id.to_string(), workbook.to_string(), state.clone());
+    let rt = tokio::runtime::Handle::current();
+    let (plan, source) = on_workbook(state, workbook, Class::Interactive, move |wb| super::writeback::revert_plan(&st, &rt, &w, wb, &id2)).await?;
+    Ok(json!({ "plan": plan, "source": source }))
+}
+
+/// A person takes back an applied changeset. Without `plan_digest`, all of it, refused when
+/// later work touched the same rows; with it, by three-way merge, only the rows later work left
+/// untouched, exactly as in that plan (here and at its source), and the conflicts stay for a
+/// person (the changeset becomes `partly_reverted`).
 pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> Result<Value> {
+    revert_with(state, p, workbook, id, None).await
+}
+
+pub async fn revert_with(state: &Shared, p: &Principal, workbook: &str, id: &str, plan_digest: Option<String>) -> Result<Value> {
     if !p.is_person() {
         bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
     }
@@ -860,8 +878,16 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
         let (s, w, c, a, sp) = (state.clone(), workbook.to_string(), id.to_string(), p.actor(), space.id.clone());
         tokio::task::spawn_blocking(move || super::intents::begin(&s, &w, &c, "revert", Some(&sp), &a, None)).await??
     };
+    let partial = plan_digest.clone();
     let ran = on_workbook(state, workbook, Class::Bulk, move |wb| {
         let _running = guard;
+        // Three-way: the untouched rows only, here and at the source, as in the plan seen.
+        if let Some(d) = partial {
+            let (cs, plan, source) = super::writeback::revert_partial(&st, &rt, &w, wb, &id2, &a, &d)?;
+            let mut v = view(&w, &cs);
+            v["revert_plan"] = json!(plan);
+            return Ok((v, cs, source));
+        }
         // Written to a linked table's source (E2): a compensating change there first.
         if let Some((cs, source)) = super::writeback::revert(&st, &rt, &w, wb, &id2, &a)? {
             return Ok((view(&w, &cs), cs, Some(source)));
@@ -877,25 +903,35 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
             return Err(e);
         }
     };
+    let new_state = reverted.state.clone();
     super::trust::label_changeset(state, &space.id, workbook, &reverted, "reverted");
-    let (s, i, a) = (state.clone(), id.to_string(), p.actor());
-    let _ = tokio::task::spawn_blocking(move || s.auth.store.resettle_proposal(&i, "reverted", &a, None)).await;
+    let (s, i, a, st2) = (state.clone(), id.to_string(), p.actor(), new_state.clone());
+    let _ = tokio::task::spawn_blocking(move || s.auth.store.resettle_proposal(&i, &st2, &a, None)).await;
     if let Ok(h) = state.get(workbook) {
         let _ = h.events.send(crate::ws::Event::Resync { revision: None });
     }
-    notify(state, workbook, id, "reverted");
-    state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
+    notify(state, workbook, id, &new_state);
+    state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id, "state": new_state }));
+    // A three-way revert names the plan the person saw and what it left for a person.
+    let plan = &v["revert_plan"];
+    let conflicts = if plan.is_null() {
+        Value::Null
+    } else {
+        json!({ "digest": plan["digest"], "rows": plan["rows"], "untouched": plan["untouched"], "conflicted": plan["conflicted"], "cells": plan["conflicts_total"],
+                "sample": plan["conflicts"].as_array().map(|a| a.iter().take(20).cloned().collect::<Vec<_>>()) })
+    };
     let receipt = state.auth.receipt(
         "decision",
         Some(&space.id),
         Some(workbook),
         &p.actor(),
-        json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source,
-                "source_evidence": source.as_ref().map(|s| s["source_evidence"].clone()) }),
+        json!({ "changeset": id, "state": new_state, "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source,
+                "source_evidence": source.as_ref().map(|s| s["source_evidence"].clone()),
+                "three_way": if conflicts.is_null() { None } else { Some(conflicts) } }),
     );
     {
-        let (s, seq) = (state.clone(), receipt.as_ref().map(|r| r.seq));
-        let _ = tokio::task::spawn_blocking(move || super::intents::settle(&s, &attempt, "reverted", None, seq)).await;
+        let (s, seq, st2) = (state.clone(), receipt.as_ref().map(|r| r.seq), new_state.clone());
+        let _ = tokio::task::spawn_blocking(move || super::intents::settle(&s, &attempt, &st2, None, seq)).await;
     }
     let mut v = v;
     if let Some(s) = source {
@@ -1141,10 +1177,28 @@ pub mod routes {
         Ok(Json(super::approve_batch(&state, &p, &headers, items, b.assertion).await?))
     }
 
-    /// `POST /api/workbooks/{id}/changesets/{changeset}/revert`
-    pub async fn revert(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
-        let v = super::revert(&state, &p, &id, &cs).await?;
+    #[derive(Deserialize, Default)]
+    pub struct RevertBody {
+        /// Revert by three-way merge: only the rows later work left untouched, exactly as in
+        /// the plan with this digest (`GET …/revert-plan`).
+        #[serde(default)]
+        plan_digest: Option<String>,
+    }
+
+    /// `POST /api/workbooks/{id}/changesets/{changeset}/revert {plan_digest?}`
+    pub async fn revert(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>, body: Option<Json<RevertBody>>) -> ApiResult<Json<Value>> {
+        let digest = body.and_then(|b| b.0.plan_digest).filter(|d| !d.is_empty());
+        let v = super::revert_with(&state, &p, &id, &cs, digest).await?;
         Ok(Json(with_names(&state, v).await))
+    }
+
+    /// `GET /api/workbooks/{id}/changesets/{changeset}/revert-plan`: what reverting it would
+    /// take back now and the conflicts per cell (people who decide).
+    pub async fn revert_plan(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        if !p.is_person() {
+            return Err(crate::auth::forbidden("revert changesets: only a signed-in person can").into());
+        }
+        Ok(Json(super::revert_plan(&state, &p, &id, &cs).await?))
     }
 
     /// `GET /api/changesets`: pending changesets across the workbooks this person may decide

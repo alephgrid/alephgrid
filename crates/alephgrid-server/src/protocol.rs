@@ -213,7 +213,7 @@ pub fn bindings() -> String {
         alephgrid_core::Check, alephgrid_core::CheckResult, alephgrid_core::PeriodLock, alephgrid_core::LockVerification,
         alephgrid_core::PremiseTable, alephgrid_core::TableChange, alephgrid_core::PremiseCheck, alephgrid_core::Premise,
         alephgrid_core::FigureSource, alephgrid_core::KeyFigure, alephgrid_core::FigureImpact, alephgrid_core::FigureValue, alephgrid_core::KeyAmount, alephgrid_core::ValuationResult,
-        alephgrid_core::RevertRefusal,
+        alephgrid_core::RevertRefusal, alephgrid_core::RevertPlan, alephgrid_core::CellConflict,
         alephgrid_core::SourceColumn, alephgrid_core::SourceLink, alephgrid_core::RefreshOutcome, alephgrid_core::sources::Drift, alephgrid_core::sources::DriftKey,
         crate::governance::sources::LinkControl, crate::governance::sources::DriftReport, crate::governance::sources::LinkedTable, crate::governance::postgres::SourceEntry,
         crate::governance::exposure::ExposureKind, crate::governance::exposure::Direction, crate::governance::exposure::ExposureAction, crate::governance::exposure::ExposureBudget,

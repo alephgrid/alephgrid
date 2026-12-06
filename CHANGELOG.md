@@ -51,6 +51,11 @@ feature included.
 
 ### Agents propose, people decide
 
+- **Revert by three-way merge.** When later work touched some rows a change wrote, Revert no
+  longer refuses outright: the review page lists the conflicts per cell (before, what the change
+  wrote, now) and offers to revert only the untouched rows, at the source first for a
+  written-back change. The conflicts stay for a person; the change shows as partly reverted and
+  the receipt names the plan.
 - **Apply intents and a local reconciler.** Every approval and revert records an intent in the
   control database before the workbook changes. If the server stops, a request is dropped or a
   job fails between the workbook's commit and the control side, a reconciler (at start and every

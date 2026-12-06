@@ -242,6 +242,37 @@ fn a_written_back_change_is_reverted_at_the_source_first_or_not_at_all() {
 }
 
 #[test]
+fn a_revert_takes_back_the_rows_later_work_left_and_lists_the_conflicts() {
+    let (mut t, _id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id IN (2, 4, 6)");
+    t.wb.apply_changeset(&cs.id, "user:approver").unwrap().expect("applied");
+    // Later work changed row 4: a plain revert is refused.
+    t.wb.sql_change("UPDATE orders SET status = 'later' WHERE id = 4", &[]).unwrap();
+    assert!(t.wb.revert_changeset(&cs.id, "user:approver").is_err());
+    let key = vec!["id".to_string()];
+    let plan = t.wb.changeset_revert_plan(&cs.id, &key, None).unwrap();
+    assert_eq!((plan.rows, plan.untouched, plan.conflicted, plan.conflicts_total), (3, 2, 1, 1));
+    let c = &plan.conflicts[0];
+    assert_eq!((c.key.as_deref(), c.column.as_deref(), c.kind.as_str()), (Some("id=4"), Some("status"), "changed"));
+    assert_eq!((c.before.clone(), c.wrote.clone(), c.now.clone()), (json!("open"), json!("held"), json!("later")));
+    // Rows that moved at the source stay as they are too.
+    let moved = vec![vec![Some("2".to_string())]];
+    let at_source = t.wb.changeset_revert_plan(&cs.id, &key, Some(&crate::ExcludeKeys { columns: &key, keys: &moved })).unwrap();
+    assert_eq!(at_source.conflicted, 2);
+    assert!(at_source.conflicts.iter().any(|c| c.kind == "at_source" && c.key.as_deref() == Some("id=2")));
+    assert_ne!(at_source.digest, plan.digest);
+    // Another plan than the one seen changes nothing.
+    assert!(t.wb.revert_changeset_partial(&cs.id, "user:approver", &at_source.digest, &key, None, None).is_err());
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "applied");
+    let (after, done, source) = t.wb.revert_changeset_partial(&cs.id, "user:approver", &plan.digest, &key, None, None).unwrap();
+    assert_eq!((after.state.as_str(), done.untouched, source), ("partly_reverted", 2, None));
+    let status = |t: &mut TempWb, id: i64| t.wb.run_query(&format!("SELECT status FROM orders WHERE id = {id}"), &[], 1).unwrap().rows[0][0].clone();
+    assert_eq!((status(&mut t, 2), status(&mut t, 4), status(&mut t, 6)), (json!("open"), json!("later"), json!("open")));
+    // It cannot be reverted again.
+    assert!(t.wb.changeset_revert_plan(&cs.id, &key, None).is_err());
+}
+
+#[test]
 fn a_workbook_commit_that_fails_after_the_source_committed_is_reported_loudly() {
     let (mut t, id) = linked();
     let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
