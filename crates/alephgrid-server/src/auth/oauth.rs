@@ -81,6 +81,8 @@ pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> 
         "authorization_response_iss_parameter_supported": true,
         // Optional sender-constrained tokens (RFC 9449, EA.14.9).
         "dpop_signing_alg_values_supported": super::dpop::ALGS,
+        // Narrower agent tokens and changesets as authorization details (RFC 9396).
+        "authorization_details_types_supported": [crate::integrations::authz::TYPE],
     })))
 }
 
@@ -339,6 +341,8 @@ pub struct TokenForm {
     scope: Option<String>,
     client_assertion_type: Option<String>,
     client_assertion: Option<String>,
+    /// RFC 9396: what the token may propose (narrows it).
+    authorization_details: Option<String>,
 }
 
 fn token_error(err: &str, desc: &str) -> Response {
@@ -462,7 +466,26 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
             "client_credentials" => {
                 let issuer = base(&s)?;
                 let mcp = resource(&s)?;
-                super::keyclient::client_credentials(&s, f.client_assertion_type.as_deref(), f.client_assertion.as_deref(), f.resource.as_deref(), f.scope.as_deref(), &issuer, &mcp, jkt.as_deref())
+                // A request signed with the key client's key (RFC 9421) binds the tokens to that
+                // key, as a DPoP proof does.
+                let jkt = match (jkt, crate::integrations::httpsig::present(&headers)) {
+                    (None, true) => {
+                        let client = f.client_assertion.as_deref().and_then(assertion_issuer).unwrap_or_default();
+                        let Some((alg, jwk)) = crate::integrations::httpsig::key_of_client(&s, &client) else { return Ok(Err(("invalid_client", "the request is signed, but not by a registered key client".into()))) };
+                        let target = format!("{issuer}/oauth/token");
+                        let req = crate::integrations::httpsig::Request { method: "POST", target_uri: &target, headers: &headers };
+                        match crate::integrations::httpsig::verify(&s, &req, &[], (&alg, &jwk), false) {
+                            Ok(t) => Some(t),
+                            Err(why) => return Ok(Err(("invalid_request", why))),
+                        }
+                    }
+                    (j, _) => j,
+                };
+                let out = super::keyclient::client_credentials(&s, f.client_assertion_type.as_deref(), f.client_assertion.as_deref(), f.resource.as_deref(), f.scope.as_deref(), &issuer, &mcp, jkt.as_deref())?;
+                Ok(match (out, f.authorization_details.as_deref()) {
+                    (Ok(v), Some(text)) => narrow(&s, v, text, &mcp)?,
+                    (other, _) => other,
+                })
             }
             _ => Ok(Err(("unsupported_grant_type", "authorization_code, refresh_token or client_credentials".into()))),
         }
@@ -472,6 +495,37 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
         Ok(Ok(v)) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         Ok(Err((e, d))) => token_error(e, &d),
         Err(e) => e.into_response(),
+    }
+}
+
+/// The `iss` of a client assertion, unverified (to find the key that signed the request; the
+/// assertion itself is verified after).
+fn assertion_issuer(assertion: &str) -> Option<String> {
+    let claims = assertion.split('.').nth(1)?;
+    let raw = alephgrid_auth::webauthn::unb64(claims).ok()?;
+    serde_json::from_slice::<Value>(&raw).ok()?.get("iss").and_then(Value::as_str).map(str::to_string)
+}
+
+/// Narrow a just-issued access token with RFC 9396 `authorization_details`, or revoke it and
+/// refuse when they ask for more than its connection may do.
+fn narrow(state: &Shared, mut v: Value, text: &str, mcp: &str) -> Result<std::result::Result<Value, (&'static str, String)>> {
+    let token = v["access_token"].as_str().unwrap_or("").to_string();
+    let id = crate::integrations::authz::token_id(&token).ok_or_else(|| anyhow!("not an access token"))?;
+    let conn: Option<String> = state.auth.store.txn(|c| Ok(c.query_row("SELECT connection_id FROM oauth_tokens WHERE id = ?", params![id], |r| r.get(0)).optional()?))?;
+    let Some((conn, _)) = conn.and_then(|c| state.auth.store.agent(&c).ok().flatten()) else { return Ok(Err(("invalid_grant", "the grant is gone".into()))) };
+    match crate::integrations::authz::parse_request(text, &conn, mcp) {
+        Ok(d) => {
+            crate::integrations::authz::attach(state, &token, &d)?;
+            v["authorization_details"] = json!(d);
+            Ok(Ok(v))
+        }
+        Err(why) => {
+            state.auth.store.txn(|c| {
+                c.execute("UPDATE oauth_tokens SET revoked_at = ? WHERE id = ?", params![super::now_ms() as i64, id])?;
+                Ok(())
+            })?;
+            Ok(Err(("invalid_authorization_details", why)))
+        }
     }
 }
 
@@ -502,9 +556,22 @@ pub async fn revoke(State(state): State<Shared>, Form(f): Form<RevokeForm>) -> S
     StatusCode::OK
 }
 
+/// A valid `ago_` access token: its id, connection, bound key and expiry.
+pub struct AccessToken {
+    pub id: String,
+    pub connection: String,
+    pub jkt: Option<String>,
+    pub expires_at: u64,
+}
+
 /// The connection an `ago_` access token stands for, if it is valid for `resource`, and the
 /// DPoP key thumbprint it is bound to, if any.
 pub fn access_connection(state: &Shared, token: &str) -> Result<(String, Option<String>)> {
+    access_token(state, token).map(|t| (t.connection, t.jkt))
+}
+
+/// [`access_connection`], with the token's id and expiry.
+pub fn access_token(state: &Shared, token: &str) -> Result<AccessToken> {
     let (id, secret) = token.strip_prefix(ACCESS_PREFIX).and_then(|r| r.split_once('_')).ok_or(super::Denied::Unauthenticated)?;
     #[allow(clippy::type_complexity)]
     let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = state.auth.store.txn(|c| {
@@ -514,7 +581,7 @@ pub fn access_connection(state: &Shared, token: &str) -> Result<(String, Option<
     if !state.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || resource(state).ok().as_deref() != Some(res.as_str()) {
         bail!(super::Denied::Unauthenticated);
     }
-    Ok((conn, jkt))
+    Ok(AccessToken { id: id.to_string(), connection: conn, jkt, expires_at: expires as u64 })
 }
 
 /// Clear the error/headers helper used by `/mcp` when it answers 401.

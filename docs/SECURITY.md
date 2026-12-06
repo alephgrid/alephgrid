@@ -238,6 +238,15 @@ providers, observability and recovery tools. What holds:
   Push deliveries are signed (Standard Webhooks HMAC with a sealed per-feed secret, and an
   asymmetric ticket naming the body's hash), go only to the URL the owner gave, checked as
   above, and move on only after a 2xx answer.
+* **Key-bound agent requests.** A bound token needs proof of its key on every call: a DPoP
+  proof or an HTTP message signature (RFC 9421) that covers the method, the full target URI, the
+  `Authorization` header and the body's digest, made within a minute and used once. Keys are
+  the ones people registered for key clients; the server never fetches a key named in a
+  request.
+* **Authorization details only narrow.** A token's RFC 9396 details can limit the workbooks,
+  tables, kinds and size of what it proposes; they never add a scope, a workbook or an action
+  beyond `propose`. Limits that depend on the change's effect are checked on a rolled-back
+  preview before anything is recorded.
 
 ## Evidence packs
 

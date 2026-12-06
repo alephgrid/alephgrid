@@ -103,9 +103,11 @@ impl From<anyhow::Error> for ToolError {
 
 /// The connection a request came with, and the principal it acts as.
 #[derive(Clone)]
-struct Agent {
-    conn: AgentConnection,
+pub(crate) struct Agent {
+    pub(crate) conn: AgentConnection,
     principal: Principal,
+    /// The `ago_` access token's id, when it came with one (its authorization details apply).
+    token: Option<String>,
 }
 
 /// Whether a request came straight from this machine: a loopback peer and no header saying
@@ -115,7 +117,7 @@ pub fn direct_loopback(peer: Option<std::net::SocketAddr>, headers: &HeaderMap) 
     !forwarded && peer.is_some_and(|p| p.ip().is_loopback())
 }
 
-fn agent_of(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>) -> Result<Agent> {
+fn agent_at(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAddr>, method: &str, path: &str, body: &[u8]) -> Result<Agent> {
     let (dpop_scheme, token) = crate::auth::bearer_or_dpop(headers)?.ok_or(crate::auth::Denied::Unauthenticated)?;
     let oauth = token.starts_with(crate::auth::oauth::ACCESS_PREFIX);
     // Static tokens only from this machine unless the operator allows them remotely (EA.5.7).
@@ -129,44 +131,63 @@ fn agent_of(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAd
         Some(v) => v,
         None => {
             // OAuth access tokens (remote clients, E7) or static connection tokens.
-            let (conn, stored, secret, jkt) = if oauth {
-                let (cid, jkt) = crate::auth::oauth::access_connection(state, token)?;
-                let Some((conn, _)) = state.auth.store.agent(&cid)? else { bail!(crate::auth::Denied::Unauthenticated) };
-                (conn, String::new(), None, jkt)
+            let (conn, stored, secret, jkt, token_until) = if oauth {
+                let t = crate::auth::oauth::access_token(state, token)?;
+                let Some((conn, _)) = state.auth.store.agent(&t.connection)? else { bail!(crate::auth::Denied::Unauthenticated) };
+                (conn, String::new(), None, t.jkt, Some(t.expires_at))
             } else {
                 let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
                 let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
                 let Some((conn, stored)) = state.auth.store.agent(id)? else { bail!(crate::auth::Denied::Unauthenticated) };
-                (conn, stored, Some(secret.to_string()), None)
+                (conn, stored, Some(secret.to_string()), None, None)
             };
             if secret.as_deref().is_some_and(|s| !state.auth.store.verify(s, &stored)) || conn.revoked_at.is_some() || conn.expires_at <= crate::auth::now_ms() {
                 bail!(crate::auth::Denied::Unauthenticated);
             }
-            // An OAuth access token lives an hour at most; never cache past the connection.
-            let until = if oauth { conn.expires_at.min(crate::auth::now_ms() + 3_600_000) } else { conn.expires_at };
+            // An OAuth access token lives an hour at most (an exchanged one may end sooner); never
+            // cache past the token or the connection.
+            let until = match token_until {
+                Some(t) => conn.expires_at.min(t).min(crate::auth::now_ms() + 3_600_000),
+                None => conn.expires_at,
+            };
             state.auth.tokens.put(key, (conn.clone(), jkt.clone()), epoch, until);
             (conn, jkt)
         }
     };
-    // A DPoP-bound token (RFC 9449): the DPoP scheme and a fresh proof by its key, naming this
-    // token, on every request. A bound token sent as a bearer is refused.
+    // A DPoP-bound token (RFC 9449): the DPoP scheme and, on every request, a fresh proof by
+    // its key naming this token, or a request signed by that key (RFC 9421). A bound token
+    // sent as a bearer is refused. A signature on any other token must verify too.
+    let target = || -> Result<String> { Ok(format!("{}{path}", state.auth.config.public_url.as_deref().ok_or(crate::auth::Denied::Unauthenticated)?.trim_end_matches('/'))) };
+    let signed = || -> Result<Option<String>> {
+        if !crate::integrations::httpsig::present(headers) {
+            return Ok(None);
+        }
+        let t = target()?;
+        let req = crate::integrations::httpsig::Request { method, target_uri: &t, headers };
+        let keys = crate::integrations::httpsig::keys_of(state, &conn.id);
+        crate::integrations::httpsig::verify_any(state, &req, body, &keys, true).map_err(|_| anyhow::Error::new(crate::auth::Denied::Unauthenticated))
+    };
     match (&bound, dpop_scheme) {
-        (None, false) => {}
+        (None, false) => {
+            signed()?;
+        }
         (None, true) => bail!(crate::auth::Denied::Unauthenticated),
         (Some(_), false) => bail!(crate::auth::Denied::Unauthenticated),
-        (Some(jkt), true) => {
-            let proof = crate::auth::dpop::proof_header(headers).ok().flatten().ok_or(crate::auth::Denied::Unauthenticated)?;
-            let htu = format!("{}/mcp", state.auth.config.public_url.as_deref().ok_or(crate::auth::Denied::Unauthenticated)?.trim_end_matches('/'));
-            match crate::auth::dpop::check(state, proof, "POST", &htu, Some(token)) {
+        (Some(jkt), true) => match crate::auth::dpop::proof_header(headers).ok().flatten() {
+            Some(proof) => match crate::auth::dpop::check(state, proof, method, &target()?, Some(token)) {
                 Ok(k) if crate::auth::same(&k, jkt) => {}
                 _ => bail!(crate::auth::Denied::Unauthenticated),
-            }
-        }
+            },
+            None => match signed()? {
+                Some(k) if crate::auth::same(&k, jkt) => {}
+                _ => bail!(crate::auth::Denied::Unauthenticated),
+            },
+        },
     }
     // Its person's current access, every call (EA.4.4): read and propose at most.
     let role = crate::governance::scopes::agent_authority(&state.auth, &conn)?;
     let principal = Principal::Token { id: format!("agent-{}", conn.id), name: conn.name.clone(), space: conn.space_id.clone(), role, expires_at: conn.expires_at };
-    Ok(Agent { conn, principal })
+    Ok(Agent { conn, principal, token: if oauth { crate::integrations::authz::token_id(token) } else { None } })
 }
 
 impl Agent {
@@ -1145,6 +1166,8 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
         hide_changeset_checks(&mut v, !m.is_empty());
         agent_measures(&mut v, !m.is_empty());
         let rows = mask_samples(&mut v, &m);
+        // Each changeset also as RFC 9396 authorization details: what a person's approval authorizes.
+        crate::integrations::authz::annotate(&s, &mut v);
         let mut tables: Vec<String> = Vec::new();
         let list = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v.clone()] };
         for cs in &list {
@@ -1366,6 +1389,26 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "leave masked columns out of the change; describe_workbook marks them"))?;
             }
+            // A token issued with RFC 9396 authorization details proposes only what they cover.
+            let details = match &a.token {
+                Some(t) => {
+                    let (s, t) = (state.clone(), t.clone());
+                    tokio::task::spawn_blocking(move || crate::integrations::authz::for_token(&s, &t)).await.map_err(|e| tool_err(e.to_string(), "try again"))?.map_err(|e| tool_err(format!("{e:#}"), "try again"))?
+                }
+                None => None,
+            };
+            let kind = crate::integrations::authz::kind_of(&op);
+            crate::integrations::authz::check_before(details.as_deref(), &wb, &op).map_err(|e| tool_err(e, "ask for a token whose authorization_details cover this change"))?;
+            // Limits on tables or rows of a SQL change are checked on a preview first (rolled
+            // back), so nothing past them is recorded or applied by an automatic rule.
+            if let Some(d) = details.as_deref().filter(|d| crate::integrations::authz::needs_preview(d, &op)) {
+                let (o, who) = (op.clone(), format!("agent:{}", a.conn.id));
+                let effect = crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Bulk, move |book| book.preview_change(&who, &o, 1))
+                    .await
+                    .map_err(|e| tool_err(format!("{e:#}"), "fix the change and propose it again"))?;
+                let summary = json!({ "effect": alephgrid_core::changeset::effect_summary(&effect) });
+                crate::integrations::authz::check_after(Some(d), &wb, &kind, &summary).map_err(|e| tool_err(e, "propose a smaller change, or ask for a token that covers it"))?;
+            }
             let p = crate::governance::changesets::Proposal {
                 op,
                 title: text("title").unwrap_or_default(),
@@ -1376,6 +1419,13 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 taint: crate::governance::runs::taint_of(&a.conn.id),
             };
             let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the change and propose it again"))?;
+            if let Err(why) = crate::integrations::authz::check_after(details.as_deref(), &wb, &kind, &v) {
+                // Larger than the token allows: taken back at once (nothing was applied).
+                if let Some(id) = v["changeset"].as_str().filter(|_| v["state"] == "pending") {
+                    let _ = crate::governance::changesets::withdraw(state, &a.conn, &wb, id).await;
+                }
+                return Err(tool_err(format!("{why}; the changeset was withdrawn"), "propose a smaller change, or ask for a token that covers it"));
+            }
             Ok(changesets_for_agent(state, &a, &wb, "propose", v).await)
         }
         "list_lake_connections" => {
@@ -1643,7 +1693,8 @@ pub async fn post(State(state): State<Shared>, extensions: axum::http::Extension
     }
     let s = state.clone();
     let h = headers.clone();
-    let agent = match tokio::task::spawn_blocking(move || agent_of(&s, &h, peer)).await {
+    let b = body.clone();
+    let agent = match tokio::task::spawn_blocking(move || agent_at(&s, &h, peer, "POST", "/mcp", &b)).await {
         Ok(Ok(a)) => a,
         _ => {
             // A DPoP request is answered with a DPoP challenge (RFC 9449 §7.1).

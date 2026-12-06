@@ -400,6 +400,52 @@ naming the request; `iat` within a minute; each `jti` once; `ath` naming the tok
 thumbprint equal to the one the token is bound to. A bound refresh token needs a proof by the
 same key. A bound token sent as `Bearer` is refused.
 
+### Signed requests (HTTP Message Signatures)
+
+Instead of DPoP proofs, a headless agent may sign its requests with its registered key (RFC
+9421). The `keyid` is the key's JWK thumbprint (RFC 7638), the one DPoP calls `jkt`:
+
+```text
+Content-Digest: sha-256=:<base64 SHA-256 of the body>:
+Signature-Input: sig1=("@method" "@target-uri" "authorization" "content-digest");created=1765000000;keyid="<thumbprint>";nonce="<random>"
+Signature: sig1=:<base64 signature>:
+```
+
+- At `/oauth/token`, a signed `client_credentials` request binds the tokens to the key, as a
+  DPoP proof does (`token_type: DPoP`). A key client made with "Require key-bound tokens"
+  accepts either.
+- At `/mcp`, a bound token is accepted with either a DPoP proof or a signature by its key
+  (`Authorization: DPoP <token>`). A signature on an unbound token must verify too.
+
+The server checks: `@method`, `@target-uri` (or `@authority` and `@path`) and `authorization`
+are covered, and `content-digest` when there is a body, whose SHA-256 must match; `created`
+within a minute; `expires`, if any, not passed; `alg`, if given, `ed25519` or
+`ecdsa-p256-sha256` as the key says; each signature once. Covered components with parameters
+are refused.
+
+### Narrower tokens and changesets as authorization details
+
+A token request (`client_credentials`, or a token exchange) may carry RFC 9396
+`authorization_details` that narrow what the token may propose:
+
+```text
+authorization_details=[{"type":"alephgrid_changeset","actions":["propose"],"workbooks":["WORKBOOK_ID"],
+                        "tables":["orders"],"kinds":["sql_change","append_rows"],"max_rows":500}]
+```
+
+The response echoes what was granted. A proposal made with the token must fit one entry: its
+workbook, kind (`sql_change`, `create_table_from_query`, `append_rows`, `set_descriptions`,
+`import_file`), the tables it touches and the rows it changes. A change whose tables or size are
+known only by running it is previewed first (and rolled back); a change past the limits is
+refused before anything is recorded. Details only narrow: never past the connection's scopes or
+workbooks, and the only action is `propose` (agents never apply).
+
+Every changeset an agent proposes or looks at carries `authorization_details` too: one
+`alephgrid_changeset` object with `actions: ["apply"]`, the workbook, the changeset, the effect
+digest a person approves, the base revision and the rows per table. That is exactly what a
+person's approval authorizes; push approval answers with it (see Approvals in
+[INTEGRATIONS.md](INTEGRATIONS.md)).
+
 ## Scripts and automation
 
 The same tools from a shell, for scripts and CI. Each prints text, or the structured result

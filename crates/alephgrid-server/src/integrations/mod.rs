@@ -6,8 +6,10 @@
 //! from an agent; owner addresses are checked like lake endpoints ([`net`]).
 
 pub mod adapters;
+pub mod authz;
 pub mod feed;
 pub mod hooks;
+pub mod httpsig;
 pub mod net;
 pub mod otel;
 
@@ -24,6 +26,7 @@ CREATE TABLE IF NOT EXISTS receipt_feeds(
     token_hash VARCHAR NOT NULL, secret_sealed VARCHAR, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT,
     last_attempt BIGINT, last_error VARCHAR, failures BIGINT NOT NULL DEFAULT 0, next_attempt BIGINT, last_pulled BIGINT,
     lease_until BIGINT, lease_node VARCHAR);
+ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS authorization_details VARCHAR;
 ";
 
 /// What the operator configured for integrations (server flags).

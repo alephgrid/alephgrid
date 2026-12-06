@@ -88,7 +88,8 @@ none, the tool and arguments within the hour) is the changeset's operation id.
   such URLs out of logs.
 - **Signature**: an HMAC-SHA256 of the request body with a shared secret, in the gateway's own
   header (below). Alephgrid's own shape uses `X-Alephgrid-Signature: t=<unix seconds>,v1=<hex
-  HMAC-SHA256 of "t.body">`, refused when older than five minutes or seen before. For gateways
+  HMAC-SHA256 of "t.body">`, refused when older than five minutes or seen before (sign each
+  attempt with a fresh timestamp). For gateways
   that make the secret themselves (Obot, Composio), paste their secret when making the hook.
 - **Client certificate**: Alephgrid does not terminate TLS. Your TLS proxy verifies the
   gateway's certificate and forwards it in a header (RFC 9440 `Client-Cert: :<base64 DER>:`, or
@@ -134,7 +135,8 @@ transports the gateway fails to send the request.
 Obot signs the body with `X-Obot-Signature-256` (hex HMAC-SHA256). A 2xx answer lets the
 request through; any other message passes untouched. For a changeset or a refusal the hook
 answers 403 with the message as its body, which Obot passes to the agent as the reason the call
-was blocked.
+was blocked. Obot's signature carries no timestamp, so a captured request could be sent again;
+it can only propose the same change again, which a person still decides.
 
 ### ContextForge (external plugin)
 
@@ -207,6 +209,16 @@ The answer is `{"decision": "allow"}`, `{"decision": "deny", "message": "…"}`,
 
 Gateways that can only allow or deny (no callout with a message) can still send agents here:
 deny direct writes in the gateway's policy, and give agents Alephgrid's MCP server for changes.
+
+## Standards for agent authority
+
+- **A changeset as `authorization_details`** (RFC 9396): changesets carry one
+  `alephgrid_changeset` entry with `actions: ["apply"]`, the effect digest, the base revision and
+  the rows per table. Gateway hook replies include it, so a gateway or a policy engine can log
+  or check exactly what a person's approval will authorize. Token requests may carry entries
+  with `actions: ["propose"]` to narrow an agent token (MCP.md, "Narrower tokens").
+- **Signed agent requests** (RFC 9421) are accepted next to DPoP (RFC 9449) for key-bound
+  tokens (MCP.md, "Signed requests").
 
 ## OpenTelemetry: traces that link to receipts
 

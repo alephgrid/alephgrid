@@ -60,7 +60,7 @@ pub fn parse_jwk(jwk: &Value) -> Result<(&'static str, Value)> {
     }
 }
 
-pub(super) fn verify_signature(alg: &str, jwk: &Value, input: &[u8], sig: &[u8]) -> bool {
+pub(crate) fn verify_signature(alg: &str, jwk: &Value, input: &[u8], sig: &[u8]) -> bool {
     let un = |k: &str| jwk[k].as_str().and_then(unb64);
     match alg {
         "EdDSA" => {

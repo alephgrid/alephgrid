@@ -650,12 +650,11 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%' && i + 2 < b.len() && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit() {
+            let hex = |c: u8| (c as char).to_digit(16).unwrap_or(0) as u8;
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]));
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -759,7 +758,9 @@ pub async fn decide(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, 
     }
 }
 
-fn pending(state: &Shared, workbook: &str, v: Value) -> Decision {
+fn pending(state: &Shared, workbook: &str, mut v: Value) -> Decision {
+    // The change as RFC 9396 authorization details, for the gateway's own records.
+    super::authz::annotate(state, &mut v);
     let id = v["changeset"].as_str().unwrap_or("").to_string();
     let cs_state = v["state"].as_str().unwrap_or("pending").to_string();
     let base = state.auth.config.public_url.clone().unwrap_or_default();
