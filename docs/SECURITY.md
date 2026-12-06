@@ -15,13 +15,16 @@ archive someone else made or from a data directory someone else could write to.
   may read or write are the workbook's own scratch directories. The settings are applied as
   the connection's first statements, before format detection, migration or the sheets are
   read, and SQL cannot re-enable them (`storage::Lockdown`, `Workbook::open_locked`).
-  Restoring a backup and duplicating a workbook open the copy the same way.
+  Restoring a backup and duplicating a workbook open the copy the same way, and a backup reads
+  each workbook file's format and revision on a locked-down connection.
 * **What is stored is checked again when it is read back.** A SQL formula column is checked
   with the same rules as when it was written before it reaches a query; one that fails reads
   as empty. A SQL function from the registry is checked again before it becomes a macro.
 * **A workbook's id is its directory's name.** `workbook.json` must name the directory it is
   in, or the workbook does not open; restore refuses an archive whose `workbook.json` names a
-  different workbook than its manifest. Paths are never built from an id read out of a file.
+  different workbook than its manifest. Paths are never built from an id read out of a file:
+  a lake result handle must name its own file, and a realm whose name (from the control
+  database) is not a plain name is not opened.
 * **Restore copies only plain files** (no links) into a staging directory of its own.
 * **The control database is opened the same way.** `control.duckdb` (users, roles, tokens) can
   come from an archive too: no extensions, and files only in `.control/` and `.backups/`.
