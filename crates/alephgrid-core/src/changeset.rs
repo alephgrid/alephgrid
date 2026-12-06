@@ -646,6 +646,10 @@ impl Workbook {
             };
             parts.push(format!("{real}|{}|{}|{}|{}|{}", columns.join(";"), digest(&ins)?, digest(&del)?, digest(&upd_a)?, digest(&upd_b)?));
             effects.push(e);
+            if self.writeback_hook.as_ref().is_some_and(|h| h.spec.table.eq_ignore_ascii_case(&real)) {
+                // A change written back to its source: every changed row by key (sources.rs).
+                self.collect_writeback(&real, &ins_id, &upd_a, &upd_b, &del)?;
+            }
             if !real.starts_with("_rf_") {
                 diffs.push(crate::figures::DiffSource { table: real.clone(), old: format!("({upd_b}) UNION ALL ({del})"), new: format!("({upd_a}) UNION ALL ({ins_id})") });
             }
@@ -743,6 +747,45 @@ impl Workbook {
     /// Apply a pending changeset as `approver`: run its op again and commit only if the effect
     /// equals the reviewed one. `Ok(Err(reason))`: it went stale and nothing was written.
     pub fn apply_changeset(&mut self, id: &str, approver: &str) -> Result<std::result::Result<(Changeset, Committed), String>> {
+        Ok(self.apply_inner(id, approver, None)?.map(|(cs, c, _)| (cs, c)))
+    }
+
+    /// [`Self::apply_changeset`] for a change to a linked table that writes back to its source
+    /// (docs/GOVERNED_SCALE_PLAN.md E2). The capture collects every row the change writes, by
+    /// key ([`crate::sources::WritebackRows`]). Once the effect equals the reviewed one, every
+    /// check passes and the changeset is marked applied inside the workbook's transaction,
+    /// `commit` writes those rows to the source in one source transaction and commits it; only
+    /// then does the workbook commit. So:
+    ///
+    /// * `commit` fails with [`crate::sources::SourceMoved`] (rows changed at the source): the
+    ///   changeset goes `stale` with that reason; nothing is written anywhere (`Ok(Err)`).
+    /// * `commit` fails with [`crate::sources::SourceUnavailable`] (the source cannot be
+    ///   reached, a lock is held): nothing is written and the changeset stays pending.
+    /// * `commit` fails otherwise: the changeset goes `failed`; nothing is written.
+    /// * the source committed and the workbook's commit then fails: the changeset goes
+    ///   `failed` with a reason that says the source has the change, and the error is
+    ///   [`crate::sources::SourceCommitted`], so the server can record it loudly. The next
+    ///   refresh brings the source's rows in.
+    ///
+    /// On success, the value `commit` returned comes back with the changeset.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_changeset_writeback(
+        &mut self,
+        id: &str,
+        approver: &str,
+        spec: crate::sources::WritebackSpec,
+        commit: Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<Value> + '_>,
+    ) -> Result<std::result::Result<(Changeset, Committed, Value), String>> {
+        self.apply_inner(id, approver, Some((spec, commit)))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn apply_inner(
+        &mut self,
+        id: &str,
+        approver: &str,
+        writeback: Option<(crate::sources::WritebackSpec, Box<dyn FnOnce(&crate::sources::WritebackRows) -> Result<Value> + '_>)>,
+    ) -> Result<std::result::Result<(Changeset, Committed, Value), String>> {
         let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
         if cs.state != "pending" {
             bail!("this changeset is {}; only a pending one can be applied", cs.state);
@@ -754,6 +797,14 @@ impl Workbook {
         let who = approver.to_string();
         // The cells it sets are the proposing agent's, by this changeset (provenance.rs).
         self.txn_writer = Some((cs.proposer.clone(), Some(cs.id.clone())));
+        let (spec, commit) = match writeback {
+            Some((spec, commit)) => (Some(spec), Some(commit)),
+            None => (None, None),
+        };
+        self.set_writeback_capture(spec);
+        // What the source commit returned, once the source committed.
+        let mut source: Option<Value> = None;
+        let slot = &mut source;
         let ran = self.capture_change(m, &cs.op, 50, |e| e.digest == reviewed && e.failed_checks().next().is_none(), move |wb, _e, rev| {
             let n = wb.conn.execute(
                 "UPDATE _rf_changesets SET state = 'applied', decided_by = ?, decided_at = ?, applied_revision = ? WHERE id = ? AND state = 'pending'",
@@ -762,17 +813,41 @@ impl Workbook {
             if n == 0 {
                 bail!("someone else decided this changeset");
             }
+            if let Some(commit) = commit {
+                // Last, so all that is left to fail once the source commits is the workbook's
+                // own commit.
+                let rows = wb.take_writeback_rows().ok_or_else(|| anyhow!("internal: the rows this change writes to its source were not collected"))?;
+                *slot = Some(commit(&rows)?);
+            }
             Ok(())
         });
         self.txn_writer = None;
+        self.set_writeback_capture(None);
         match ran {
-            Ok((_, Some(c))) => Ok(Ok((self.changeset(id)?.context("changeset vanished")?, c))),
+            Ok((_, Some(c))) => Ok(Ok((self.changeset(id)?.context("changeset vanished")?, c, source.unwrap_or(Value::Null)))),
             Ok((effect, None)) => {
                 let reason = stale_reason(&cs.effect, &effect);
                 self.set_changeset_state(id, &["pending"], "stale", None, Some(&reason))?;
                 Ok(Err(reason))
             }
             Err(e) => {
+                if let Some(v) = source {
+                    let txid = v.get("transaction").and_then(Value::as_str).map(|t| format!(" in transaction {t}")).unwrap_or_default();
+                    let reason = format!(
+                        "The change was written to the source{txid}, but the workbook could not record it ({e:#}). The next refresh of the table brings the source's rows in."
+                    );
+                    let _ = self.set_changeset_state(id, &["pending"], "failed", Some(approver), Some(&reason));
+                    return Err(anyhow::Error::new(crate::sources::SourceCommitted { source: v, error: format!("{e:#}") }));
+                }
+                if let Some(moved) = e.downcast_ref::<crate::sources::SourceMoved>() {
+                    let reason = moved.0.clone();
+                    self.set_changeset_state(id, &["pending"], "stale", None, Some(&reason))?;
+                    return Ok(Err(reason));
+                }
+                if e.downcast_ref::<crate::sources::SourceUnavailable>().is_some() {
+                    // Nothing was written anywhere; it waits to be approved again.
+                    return Err(e);
+                }
                 let reason = sentence(&format!("{e:#}"));
                 self.set_changeset_state(id, &["pending"], "failed", Some(approver), Some(&reason))?;
                 Err(e)

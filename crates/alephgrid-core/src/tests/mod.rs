@@ -21,6 +21,7 @@ mod sheets;
 mod sql;
 mod sqlwork;
 mod changesets;
+mod sources;
 mod governed;
 mod cleanup;
 mod comments;

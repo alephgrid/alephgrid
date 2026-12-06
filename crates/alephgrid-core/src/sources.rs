@@ -1,0 +1,668 @@
+//! Linked source tables (docs/GOVERNED_SCALE_PLAN.md track E).
+//!
+//! A linked table is an ordinary table whose rows come from a table or view of a database
+//! outside the workbook (Postgres today). The engine never reaches that database: the server
+//! reads the source into a Parquet file in the workbook's upload directory and hands it here.
+//! This module keeps:
+//!
+//! * **The link** (`_rf_sources`, made by the first link like labels, so no storage format
+//!   bump): the connection, the source table, its columns with their source types and primary
+//!   key, the snapshot marker and row count of the last read, and when and by whom it was
+//!   read. It travels with the workbook, follows renamed tables and columns, and goes when the
+//!   table is dropped.
+//! * **Refresh** ([`Workbook::refresh_source`]): a read is merged by primary key, so rows that
+//!   did not change keep their ids and pending changesets on them stay valid. A full read also
+//!   deletes the rows the source no longer has; an incremental read (rows changed since the
+//!   last one) must leave the table with exactly the source's row count, or the merge is taken
+//!   back ([`NeedsFullRefresh`]) and the server reads the whole table. A source without a key
+//!   (a view) is replaced whole. Like refreshing a materialized table, a refresh records no
+//!   undo copies.
+//! * **Write-back capture**: while a changeset whose target writes back to its source is
+//!   previewed or applied, the capture collects every changed row with its before- and
+//!   after-image, by primary key, as text ([`WritebackRows`]). The server writes exactly those
+//!   rows to the source inside the apply's transaction (see `changeset.rs`,
+//!   [`Workbook::apply_changeset_writeback`]).
+
+use anyhow::{anyhow, bail, Context, Result};
+use duckdb::{params, Connection};
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::sql::ident;
+use crate::storage::{self, ID, ORD, ORD_GAP};
+use crate::workbook::Workbook;
+
+const DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_sources (
+    id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, connection VARCHAR NOT NULL, kind VARCHAR NOT NULL,
+    source_schema VARCHAR NOT NULL, source_table VARCHAR NOT NULL, is_view BOOLEAN NOT NULL, columns VARCHAR NOT NULL,
+    updated_column VARCHAR, snapshot VARCHAR, high_water VARCHAR, source_rows BIGINT NOT NULL,
+    refreshed_at BIGINT NOT NULL, refreshed_by VARCHAR NOT NULL, refresh_mode VARCHAR NOT NULL,
+    created_at BIGINT NOT NULL, created_by VARCHAR NOT NULL)";
+
+const COLS: &str = "id, table_name, connection, kind, source_schema, source_table, is_view, columns, updated_column, snapshot, high_water, source_rows, refreshed_at, refreshed_by, refresh_mode, created_at, created_by";
+
+/// Where an incoming read is staged inside a refresh.
+const INCOMING: &str = "_rf_source_incoming";
+
+/// One column of a linked table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SourceColumn {
+    /// Its name in the workbook (follows renames).
+    pub name: String,
+    /// Its name in the source.
+    pub source: String,
+    /// Its type in the source, as the source names it (`numeric(12,2)`, `timestamp with time zone`).
+    pub source_type: String,
+    /// Part of the source's primary key.
+    #[serde(default)]
+    pub key: bool,
+}
+
+/// What the workbook knows about one linked table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SourceLink {
+    pub id: String,
+    /// The table in the workbook.
+    pub table: String,
+    /// The connection it is read with (`lake_connections` in the server's control database).
+    pub connection: String,
+    /// `postgres`.
+    pub kind: String,
+    pub schema: String,
+    pub source_table: String,
+    /// A view: read whole each time, never written back.
+    pub view: bool,
+    pub columns: Vec<SourceColumn>,
+    /// A column the source sets when a row changes (`updated_at`): refreshes read only rows
+    /// changed since the last read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub updated_column: Option<String>,
+    /// Where the source was when it was last read (a Postgres snapshot, `xmin:xmax:xip`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot: Option<String>,
+    /// The largest `updated_column` value read so far (as text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub high_water: Option<String>,
+    /// Rows the source had at the last read.
+    #[ts(type = "number")]
+    pub source_rows: u64,
+    #[ts(type = "number")]
+    pub refreshed_at: u64,
+    pub refreshed_by: String,
+    /// How the last read was done: `link`, `full` or `incremental`.
+    pub refresh_mode: String,
+    #[ts(type = "number")]
+    pub created_at: u64,
+    pub created_by: String,
+}
+
+impl SourceLink {
+    /// Whether the source has a primary key (needed for merging and for write-back).
+    pub fn has_key(&self) -> bool {
+        self.columns.iter().any(|c| c.key)
+    }
+
+    /// `schema.table`, as people read it.
+    pub fn qualified(&self) -> String {
+        format!("{}.{}", self.schema, self.source_table)
+    }
+
+    /// The write-back spec of this link (`max_rows`: most rows one changeset may write).
+    pub fn writeback_spec(&self, max_rows: u64) -> WritebackSpec {
+        WritebackSpec {
+            table: self.table.clone(),
+            columns: self.columns.iter().map(|c| c.name.clone()).collect(),
+            key: self.columns.iter().enumerate().filter(|(_, c)| c.key).map(|(i, _)| i).collect(),
+            max_rows,
+        }
+    }
+}
+
+/// A new link: what the server read and how.
+pub struct NewLink<'a> {
+    pub connection: &'a str,
+    pub kind: &'a str,
+    pub schema: &'a str,
+    pub source_table: &'a str,
+    pub view: bool,
+    /// `(source name, source type, key)` in the order of the file's columns.
+    pub columns: &'a [(String, String, bool)],
+    pub updated_column: Option<&'a str>,
+    pub snapshot: Option<&'a str>,
+    pub high_water: Option<&'a str>,
+    pub source_rows: u64,
+}
+
+/// What a read brought, for the link record.
+pub struct RefreshFacts<'a> {
+    /// `full` or `incremental`.
+    pub mode: &'a str,
+    pub snapshot: Option<&'a str>,
+    pub high_water: Option<&'a str>,
+    pub source_rows: u64,
+}
+
+/// What a refresh did to the table.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct RefreshOutcome {
+    pub table: String,
+    pub mode: String,
+    #[ts(type = "number")]
+    pub inserted: u64,
+    #[ts(type = "number")]
+    pub updated: u64,
+    #[ts(type = "number")]
+    pub deleted: u64,
+    /// Rows in the table after it.
+    #[ts(type = "number")]
+    pub rows: u64,
+}
+
+/// An incremental merge left the table with another row count than the source has (rows were
+/// deleted at the source, which reading changed rows cannot see). Nothing was kept; read the
+/// whole table.
+#[derive(Debug)]
+pub struct NeedsFullRefresh(pub String);
+
+impl std::fmt::Display for NeedsFullRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsFullRefresh {}
+
+// ------------------------------------------------------------------ write-back capture
+
+/// Which rows of which table a capture collects for write-back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WritebackSpec {
+    pub table: String,
+    /// Workbook column names, in the order of the source's columns.
+    pub columns: Vec<String>,
+    /// Positions in `columns` of the key.
+    pub key: Vec<usize>,
+    /// Most rows one changeset may write.
+    pub max_rows: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowKind {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// One changed row, every value as text (`None` is NULL). `before` is empty for an insert,
+/// `after` for a delete.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowChange {
+    pub kind: RowKind,
+    pub before: Vec<Option<String>>,
+    pub after: Vec<Option<String>>,
+}
+
+impl RowChange {
+    /// The key values of the row (from the before-image, or the after-image of an insert).
+    pub fn key<'a>(&'a self, key: &'a [usize]) -> impl Iterator<Item = Option<&'a str>> + 'a {
+        let image = if self.kind == RowKind::Insert { &self.after } else { &self.before };
+        key.iter().map(move |&i| image.get(i).and_then(|v| v.as_deref()))
+    }
+}
+
+/// Every row a change writes to its source.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WritebackRows {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub key: Vec<usize>,
+    pub rows: Vec<RowChange>,
+}
+
+impl WritebackRows {
+    /// `(inserted, updated, deleted)`.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        let n = |k: RowKind| self.rows.iter().filter(|r| r.kind == k).count() as u64;
+        (n(RowKind::Insert), n(RowKind::Update), n(RowKind::Delete))
+    }
+}
+
+/// While a capture runs for a write-back: what to collect, and what was collected.
+pub(crate) struct WritebackHook {
+    pub(crate) spec: WritebackSpec,
+    pub(crate) rows: Option<WritebackRows>,
+}
+
+/// A change the source cannot take as it is (a key changed or left empty, too many rows).
+#[derive(Debug)]
+pub struct WritebackRefused(pub String);
+
+impl std::fmt::Display for WritebackRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WritebackRefused {}
+
+/// The source moved since the change was reviewed: some rows it writes are no longer as they
+/// were. Raised by the server's source commit; the changeset goes `stale` and nothing is
+/// written anywhere.
+#[derive(Debug)]
+pub struct SourceMoved(pub String);
+
+impl std::fmt::Display for SourceMoved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceMoved {}
+
+/// The source cannot be reached or used right now (a refused connection, a row lock another
+/// transaction holds). An apply that meets it writes nothing and leaves the changeset
+/// pending, so a person can try again.
+#[derive(Debug)]
+pub struct SourceUnavailable(pub String);
+
+impl std::fmt::Display for SourceUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceUnavailable {}
+
+/// The source committed but the workbook did not: the change is at the source and not in the
+/// workbook. The changeset is marked `failed` with a reason that says so; the server records
+/// it loudly and the next refresh brings the source's rows in.
+#[derive(Debug)]
+pub struct SourceCommitted {
+    /// What the source commit returned (its transaction id, rows written).
+    pub source: serde_json::Value,
+    pub error: String,
+}
+
+impl std::fmt::Display for SourceCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the source committed the change but the workbook did not: {}", self.error)
+    }
+}
+
+impl std::error::Error for SourceCommitted {}
+
+// ------------------------------------------------------------------ storage
+
+fn exists(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_rf_sources'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0)
+}
+
+fn link_row(r: &duckdb::Row) -> duckdb::Result<SourceLink> {
+    let columns: String = r.get(7)?;
+    Ok(SourceLink {
+        id: r.get(0)?,
+        table: r.get(1)?,
+        connection: r.get(2)?,
+        kind: r.get(3)?,
+        schema: r.get(4)?,
+        source_table: r.get(5)?,
+        view: r.get(6)?,
+        columns: serde_json::from_str(&columns).map_err(|e| duckdb::Error::FromSqlConversionFailure(7, duckdb::types::Type::Text, Box::new(e)))?,
+        updated_column: r.get(8)?,
+        snapshot: r.get(9)?,
+        high_water: r.get(10)?,
+        source_rows: r.get::<_, i64>(11)?.max(0) as u64,
+        refreshed_at: r.get::<_, i64>(12)?.max(0) as u64,
+        refreshed_by: r.get(13)?,
+        refresh_mode: r.get(14)?,
+        created_at: r.get::<_, i64>(15)?.max(0) as u64,
+        created_by: r.get(16)?,
+    })
+}
+
+pub(crate) fn links(conn: &Connection) -> Result<Vec<SourceLink>> {
+    if !exists(conn)? {
+        return Ok(vec![]);
+    }
+    let mut s = conn.prepare(&format!("SELECT {COLS} FROM _rf_sources ORDER BY lower(table_name), id"))?;
+    let r = s.query_map([], link_row)?;
+    Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+}
+
+fn save_columns(conn: &Connection, id: &str, columns: &[SourceColumn]) -> Result<()> {
+    conn.execute("UPDATE _rf_sources SET columns = ? WHERE id = ?", params![serde_json::to_string(columns)?, id])?;
+    Ok(())
+}
+
+/// The link of a renamed table follows it (inside the rename's transaction).
+pub(crate) fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<()> {
+    if exists(conn)? {
+        conn.execute("UPDATE _rf_sources SET table_name = ? WHERE lower(table_name) = lower(?)", params![to, from])?;
+    }
+    Ok(())
+}
+
+/// A renamed column keeps its place in the link (inside the rename's transaction).
+pub(crate) fn rename_column(conn: &Connection, table: &str, from: &str, to: &str) -> Result<()> {
+    for mut link in links(conn)?.into_iter().filter(|l| l.table.eq_ignore_ascii_case(table)) {
+        let mut moved = false;
+        for c in link.columns.iter_mut().filter(|c| c.name.eq_ignore_ascii_case(from)) {
+            c.name = to.to_string();
+            moved = true;
+        }
+        if moved {
+            save_columns(conn, &link.id, &link.columns)?;
+        }
+    }
+    Ok(())
+}
+
+/// A dropped table takes its link with it.
+pub(crate) fn forget_table(conn: &Connection, table: &str) -> Result<()> {
+    if exists(conn)? {
+        conn.execute("DELETE FROM _rf_sources WHERE lower(table_name) = lower(?)", params![table])?;
+    }
+    Ok(())
+}
+
+/// `CAST(<alias>.<col> AS VARCHAR)` for each column.
+fn as_text(alias: &str, columns: &[String]) -> Vec<String> {
+    columns.iter().map(|c| format!("CAST({alias}.{} AS VARCHAR)", ident(c))).collect()
+}
+
+/// The key condition joining `a` and `b` on `key` columns (keys are never NULL in a source
+/// with a primary key; `IS NOT DISTINCT FROM` keeps it total anyway).
+fn key_match(a: &str, b: &str, key: &[&str]) -> String {
+    key.iter().map(|k| format!("{a}.{c} IS NOT DISTINCT FROM {b}.{c}", c = ident(k))).collect::<Vec<_>>().join(" AND ")
+}
+
+impl Workbook {
+    /// Every linked table of the workbook.
+    pub fn source_links(&self) -> Result<Vec<SourceLink>> {
+        links(&self.conn)
+    }
+
+    pub fn source_link(&self, id: &str) -> Result<Option<SourceLink>> {
+        Ok(self.source_links()?.into_iter().find(|l| l.id == id))
+    }
+
+    /// The link of `table`, if it is a linked table.
+    pub fn source_link_for_table(&self, table: &str) -> Result<Option<SourceLink>> {
+        Ok(self.source_links()?.into_iter().find(|l| l.table.eq_ignore_ascii_case(table)))
+    }
+
+    /// Bring a source read (a Parquet file in the workbook's upload directory) in as a new
+    /// table named after `name` (made unique), and record the link, as one change.
+    pub fn link_source(&mut self, path: &std::path::Path, name: &str, link: NewLink, by: &str) -> Result<(crate::TableInfo, SourceLink)> {
+        if link.columns.is_empty() {
+            bail!("the source has no columns to read");
+        }
+        let table = self.unique_table_name(name)?;
+        let id = self.conn.query_row("SELECT substr(replace(CAST(gen_random_uuid() AS VARCHAR), '-', ''), 1, 16)", [], |r| r.get::<_, String>(0))?;
+        self.acting_as(by, |wb| {
+            wb.mutating("link_source", None, |wb| {
+                let info = wb.import_file(path, Some(&table)).with_context(|| format!("bringing the read of {}.{} in", link.schema, link.source_table))?;
+                let local: Vec<String> = wb.columns(&info.name)?.into_iter().filter(|c| !c.is_computed()).map(|c| c.name).collect();
+                if local.len() != link.columns.len() {
+                    bail!("the read has {} columns but the table got {}", link.columns.len(), local.len());
+                }
+                let columns: Vec<SourceColumn> = link
+                    .columns
+                    .iter()
+                    .zip(local)
+                    .map(|((source, source_type, key), name)| SourceColumn { name, source: source.clone(), source_type: source_type.clone(), key: *key })
+                    .collect();
+                wb.conn.execute_batch(DDL)?;
+                let now = storage::now_ms() as i64;
+                wb.conn.execute(
+                    &format!("INSERT INTO _rf_sources ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'link', ?, ?)"),
+                    params![
+                        id,
+                        info.name,
+                        link.connection,
+                        link.kind,
+                        link.schema,
+                        link.source_table,
+                        link.view,
+                        serde_json::to_string(&columns)?,
+                        link.updated_column,
+                        link.snapshot,
+                        link.high_water,
+                        link.source_rows as i64,
+                        now,
+                        by,
+                        now,
+                        by
+                    ],
+                )?;
+                let info = wb.table_info(&info.name)?;
+                let saved = links(&wb.conn)?.into_iter().find(|l| l.id == id).ok_or_else(|| anyhow!("the link vanished"))?;
+                Ok((info, saved))
+            })
+        })
+    }
+
+    /// Forget a link; the table stays as it is.
+    pub fn unlink_source(&mut self, id: &str, by: &str) -> Result<bool> {
+        if self.source_link(id)?.is_none() {
+            return Ok(false);
+        }
+        self.acting_as(by, |wb| {
+            wb.mutating("unlink_source", None, |wb| {
+                wb.conn.execute("DELETE FROM _rf_sources WHERE id = ?", params![id])?;
+                Ok(true)
+            })
+        })
+    }
+
+    /// Set (or clear) the column whose value tells which rows changed since the last read.
+    pub fn set_source_updated_column(&mut self, id: &str, column: Option<&str>, by: &str) -> Result<SourceLink> {
+        let link = self.source_link(id)?.ok_or_else(|| anyhow!("no such linked table"))?;
+        if let Some(c) = column {
+            if !link.columns.iter().any(|x| x.source == c) {
+                bail!("{} has no column {c:?}", link.qualified());
+            }
+        }
+        self.acting_as(by, |wb| {
+            wb.mutating("link_source_settings", None, |wb| {
+                wb.conn.execute("UPDATE _rf_sources SET updated_column = ?, high_water = NULL WHERE id = ?", params![column, id])?;
+                Ok(())
+            })
+        })?;
+        self.source_link(id)?.ok_or_else(|| anyhow!("the link vanished"))
+    }
+
+    /// Bring a new read of a linked table in (a Parquet file in the workbook's upload
+    /// directory with the link's source columns, in order). With a key: rows are merged by
+    /// key; `full` also deletes rows the read does not have, `incremental` must leave the
+    /// table with `facts.source_rows` rows ([`NeedsFullRefresh`] otherwise, nothing kept).
+    /// Without a key, the rows are replaced whole.
+    pub fn refresh_source(&mut self, id: &str, path: &std::path::Path, facts: RefreshFacts, by: &str) -> Result<RefreshOutcome> {
+        let link = self.source_link(id)?.ok_or_else(|| anyhow!("no such linked table"))?;
+        let table = link.table.clone();
+        if !storage::user_tables(&self.conn)?.iter().any(|t| t == &table) {
+            bail!("the linked table {table:?} is gone");
+        }
+        let present: Vec<String> = self.columns(&table)?.into_iter().filter(|c| !c.is_computed()).map(|c| c.name).collect();
+        let typed: Vec<(String, String)> = self.columns(&table)?.into_iter().filter(|c| !c.is_computed()).map(|c| (c.name, c.sql_type)).collect();
+        for c in &link.columns {
+            if !present.iter().any(|p| p == &c.name) {
+                bail!("the linked table {table:?} has no column {:?} any more (it holds the source's {:?}); link the table again", c.name, c.source);
+            }
+        }
+        let incremental = facts.mode == "incremental";
+        if incremental && !link.has_key() {
+            bail!("only a source with a primary key can be read incrementally");
+        }
+        let select = crate::import::reader_select(path, &[])?;
+        let names: Vec<String> = link.columns.iter().map(|c| c.name.clone()).collect();
+        let type_of = |n: &str| typed.iter().find(|(c, _)| c == n).map(|(_, t)| t.clone()).unwrap_or_else(|| "VARCHAR".into());
+        let key: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect();
+        let rest: Vec<&str> = link.columns.iter().filter(|c| !c.key).map(|c| c.name.as_str()).collect();
+        let (snapshot, high_water, mode) = (facts.snapshot.map(str::to_string), facts.high_water.map(str::to_string), facts.mode.to_string());
+        let expect = facts.source_rows;
+        self.acting_as(by, |wb| {
+            wb.mutating("refresh_source", None, |wb| {
+                let t = format!("main.{}", ident(&table));
+                // The file's columns are the source's, in the link's order: rename them to the
+                // table's names and cast to the table's types.
+                let file_cols: Vec<String> = wb.db().describe(&select)?.into_iter().map(|c| c.name).collect();
+                if file_cols.len() != names.len() {
+                    bail!("the read has {} columns but {} has {}; link the table again", file_cols.len(), link.qualified(), names.len());
+                }
+                let casts: Vec<String> = file_cols.iter().zip(&names).map(|(f, n)| format!("CAST({} AS {}) AS {}", ident(f), type_of(n), ident(n))).collect();
+                wb.conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {INCOMING} AS SELECT {} FROM ({select});", casts.join(", ")))?;
+                let inc = format!("temp.{INCOMING}");
+                let meta = storage::table_meta(&wb.conn, &table)?;
+                let (mut updated, mut deleted) = (0u64, 0u64);
+                if key.is_empty() {
+                    deleted = wb.conn.execute(&format!("DELETE FROM {t}"), [])? as u64;
+                } else {
+                    if !rest.is_empty() {
+                        let sets: Vec<String> = rest.iter().map(|c| format!("{c} = i.{c}", c = ident(c))).collect();
+                        let differs: Vec<String> = rest.iter().map(|c| format!("{t}.{c} IS DISTINCT FROM i.{c}", c = ident(c))).collect();
+                        updated = wb.conn.execute(
+                            &format!("UPDATE {t} SET {} FROM {inc} i WHERE {} AND ({})", sets.join(", "), key_match(&t, "i", &key), differs.join(" OR ")),
+                            [],
+                        )? as u64;
+                    }
+                    if !incremental {
+                        deleted = wb.conn.execute(&format!("DELETE FROM {t} WHERE NOT EXISTS (SELECT 1 FROM {inc} i WHERE {})", key_match(&t, "i", &key)), [])? as u64;
+                    }
+                }
+                // New rows go after the last row, with new ids.
+                let base: i64 = wb.conn.query_row(&format!("SELECT coalesce(max({ORD}) + {ORD_GAP}, 0) FROM {t}"), [], |r| r.get(0))?;
+                let cols: Vec<String> = names.iter().map(|n| ident(n)).collect();
+                let picked: Vec<String> = names.iter().map(|n| format!("i.{}", ident(n))).collect();
+                let fresh = if key.is_empty() { String::new() } else { format!("WHERE NOT EXISTS (SELECT 1 FROM {t} WHERE {})", key_match(&t, "i", &key)) };
+                let inserted = wb.conn.execute(
+                    &format!(
+                        "INSERT INTO {t} ({ID}, {ORD}, {cols}) SELECT {next} + _rf_n, {base} + _rf_n * {ORD_GAP}, {vals}
+                         FROM (SELECT (row_number() OVER ())::BIGINT - 1 AS _rf_n, * FROM (SELECT {picked} FROM {inc} i {fresh}))",
+                        cols = cols.join(", "),
+                        next = meta.next_id,
+                        vals = names.iter().map(|n| ident(n)).collect::<Vec<_>>().join(", "),
+                        picked = picked.join(", "),
+                    ),
+                    [],
+                )? as u64;
+                wb.conn.execute_batch(&format!("DROP TABLE {inc};"))?;
+                let rows: u64 = wb.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))? as u64;
+                if incremental && rows != expect {
+                    bail!(NeedsFullRefresh(format!(
+                        "after reading the changed rows, {table:?} has {rows} rows but {} has {expect}: rows were deleted at the source",
+                        link.qualified()
+                    )));
+                }
+                if inserted + updated + deleted > 0 {
+                    let dense = if deleted > 0 { Some(false) } else { None };
+                    storage::update_table(&wb.conn, &table, Some(meta.next_id + inserted as i64), dense)?;
+                }
+                let keep_high = if incremental || high_water.is_some() { high_water.clone().or(link.high_water.clone()) } else { None };
+                wb.conn.execute(
+                    "UPDATE _rf_sources SET snapshot = ?, high_water = ?, source_rows = ?, refreshed_at = ?, refreshed_by = ?, refresh_mode = ? WHERE id = ?",
+                    params![snapshot, keep_high, expect as i64, storage::now_ms() as i64, by, mode, id],
+                )?;
+                Ok(RefreshOutcome { table: table.clone(), mode: mode.clone(), inserted, updated, deleted, rows })
+            })
+        })
+    }
+
+    /// Collect the rows a change writes back (see [`WritebackHook`]); called by the capture
+    /// with the queries of one target's diff.
+    pub(crate) fn collect_writeback(&mut self, table: &str, ins_id: &str, upd_after: &str, upd_before: &str, del: &str) -> Result<()> {
+        let Some(hook) = self.writeback_hook.as_ref() else { return Ok(()) };
+        if !hook.spec.table.eq_ignore_ascii_case(table) {
+            return Ok(());
+        }
+        let spec = hook.spec.clone();
+        let present: Vec<String> = self.columns(table)?.into_iter().map(|c| c.name).collect();
+        for c in &spec.columns {
+            if !present.iter().any(|p| p == c) {
+                bail!(WritebackRefused(format!("the linked table {table:?} has no column {c:?} any more; link the table again before writing back")));
+            }
+        }
+        let n = spec.columns.len();
+        let count = |q: &str| -> Result<u64> { Ok(self.conn.query_row(&format!("SELECT count(*) FROM ({q})"), [], |r| r.get::<_, i64>(0))? as u64) };
+        let total = count(ins_id)? + count(upd_after)? + count(del)?;
+        if total > spec.max_rows {
+            bail!(WritebackRefused(format!(
+                "this change writes {total} rows back to the source; one changeset writes at most {} rows back. Split it",
+                spec.max_rows
+            )));
+        }
+        let read = |sql: &str, width: usize| -> Result<Vec<Vec<Option<String>>>> {
+            let mut s = self.conn.prepare(sql)?;
+            let r = s.query_map([], |r| (0..width).map(|i| r.get::<_, Option<String>>(i)).collect::<duckdb::Result<Vec<_>>>())?;
+            Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+        };
+        let mut rows = Vec::new();
+        let b = as_text("b", &spec.columns);
+        let a = as_text("a", &spec.columns);
+        for r in read(&format!("SELECT {}, {} FROM ({upd_before}) b JOIN ({upd_after}) a ON a.{ID} = b.{ID} ORDER BY b.{ID}", b.join(", "), a.join(", ")), 2 * n)? {
+            let (before, after) = (r[..n].to_vec(), r[n..].to_vec());
+            if before == after {
+                // Only columns the source does not have changed: nothing to write there.
+                continue;
+            }
+            rows.push(RowChange { kind: RowKind::Update, before, after });
+        }
+        for r in read(&format!("SELECT {} FROM ({del}) b ORDER BY b.{ID}", b.join(", ")), n)? {
+            rows.push(RowChange { kind: RowKind::Delete, before: r, after: vec![] });
+        }
+        for r in read(&format!("SELECT {} FROM ({ins_id}) a ORDER BY a.{ID}", a.join(", ")), n)? {
+            rows.push(RowChange { kind: RowKind::Insert, before: vec![], after: r });
+        }
+        let out = WritebackRows { table: table.to_string(), columns: spec.columns.clone(), key: spec.key.clone(), rows };
+        check_writeback(&out)?;
+        if let Some(h) = self.writeback_hook.as_mut() {
+            h.rows = Some(out);
+        }
+        Ok(())
+    }
+
+    /// Collect write-back rows during the next captures (a proposal's preview); `None` stops.
+    pub fn set_writeback_capture(&mut self, spec: Option<WritebackSpec>) {
+        self.writeback_hook = spec.map(|spec| WritebackHook { spec, rows: None });
+    }
+
+    /// The rows the last capture collected for write-back.
+    pub fn take_writeback_rows(&mut self) -> Option<WritebackRows> {
+        self.writeback_hook.as_mut().and_then(|h| h.rows.take())
+    }
+}
+
+/// The rules the source holds a change to: a key is never changed (a row is identified by it
+/// at the source) and never left empty in a new row.
+pub fn check_writeback(rows: &WritebackRows) -> Result<()> {
+    if rows.key.is_empty() {
+        bail!(WritebackRefused("the source has no primary key, so changes cannot be written back to it".into()));
+    }
+    for r in &rows.rows {
+        match r.kind {
+            RowKind::Update => {
+                if let Some(&k) = rows.key.iter().find(|&&k| r.before.get(k) != r.after.get(k)) {
+                    bail!(WritebackRefused(format!(
+                        "this change sets the key column {:?}, which identifies rows at the source; propose deleting the row and adding it with the new key instead",
+                        rows.columns[k]
+                    )));
+                }
+            }
+            RowKind::Insert => {
+                if let Some(&k) = rows.key.iter().find(|&&k| r.after.get(k).is_none_or(|v| v.is_none())) {
+                    bail!(WritebackRefused(format!("a new row needs a value in the key column {:?} to be written to the source", rows.columns[k])));
+                }
+            }
+            RowKind::Delete => {}
+        }
+    }
+    Ok(())
+}

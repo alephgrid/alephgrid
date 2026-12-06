@@ -1,0 +1,190 @@
+//! Linked source tables (docs/GOVERNED_SCALE_PLAN.md track E): refresh merges by key, links
+//! follow renames, and a change written back carries exactly its rows, by key, with the rules
+//! the source holds it to.
+
+use super::*;
+use crate::changeset::{ChangeOp, NewChangeset};
+use crate::sources::{NeedsFullRefresh, NewLink, RefreshFacts, RowKind, SourceCommitted, SourceMoved, SourceUnavailable, WritebackRefused, WritebackRows};
+use serde_json::json;
+
+/// A Parquet file of `select` (columns `id`, `status`, `amount` as the server writes them).
+fn parquet(t: &TempWb, name: &str, select: &str) -> std::path::PathBuf {
+    let path = t.dir.path().join(name);
+    let c = duckdb::Connection::open_in_memory().unwrap();
+    c.execute_batch(&format!("COPY ({select}) TO {} (FORMAT parquet)", crate::sql::lit(&path.to_string_lossy()))).unwrap();
+    path
+}
+
+fn columns() -> Vec<(String, String, bool)> {
+    vec![("id".into(), "bigint".into(), true), ("status".into(), "text".into(), false), ("amount".into(), "numeric(12,2)".into(), false)]
+}
+
+fn linked() -> (TempWb, String) {
+    let mut t = TempWb::new();
+    let file = parquet(&t, "first.parquet", "SELECT i::BIGINT AS id, CASE WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount FROM range(1, 101) r(i)");
+    let cols = columns();
+    let link = NewLink { connection: "c1", kind: "postgres", schema: "public", source_table: "orders", view: false, columns: &cols, updated_column: None, snapshot: Some("10:12:"), high_water: None, source_rows: 100 };
+    let (info, saved) = t.wb.link_source(&file, "orders", link, "user:owner").unwrap();
+    assert_eq!((info.name.as_str(), info.row_count), ("orders", 100));
+    assert_eq!(saved.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id"]);
+    (t, saved.id)
+}
+
+fn ids_of(t: &mut TempWb, cond: &str) -> Vec<serde_json::Value> {
+    t.wb.run_query(&format!("SELECT _rf_id FROM orders WHERE {cond} ORDER BY id"), &[], 1000).unwrap().rows.into_iter().map(|r| r[0].clone()).collect()
+}
+
+#[test]
+fn a_full_refresh_merges_by_key_and_keeps_row_ids() {
+    let (mut t, id) = linked();
+    let kept_before = ids_of(&mut t, "id BETWEEN 10 AND 20");
+    // At the source: row 5 changed, row 7 went, row 500 is new.
+    let file = parquet(
+        &t,
+        "second.parquet",
+        "SELECT i::BIGINT AS id, CASE WHEN i = 5 THEN 'held' WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount
+         FROM (SELECT * FROM range(1, 101) UNION ALL SELECT 500) r(i) WHERE i <> 7",
+    );
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("20:21:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    assert_eq!((out.inserted, out.updated, out.deleted, out.rows), (1, 1, 1, 100));
+    assert_eq!(ids_of(&mut t, "id BETWEEN 10 AND 20"), kept_before, "unchanged rows keep their ids");
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 5", &[], 1).unwrap().rows[0][0], json!("held"));
+    let link = t.wb.source_link(&id).unwrap().unwrap();
+    assert_eq!((link.snapshot.as_deref(), link.refresh_mode.as_str(), link.source_rows), (Some("20:21:"), "full", 100));
+}
+
+#[test]
+fn an_incremental_refresh_that_misses_deletes_is_taken_back() {
+    let (mut t, id) = linked();
+    // Only changed rows come in; the source says it has 99 rows (one was deleted), the merge
+    // leaves 100: nothing is kept and the server reads the whole table.
+    let file = parquet(&t, "delta.parquet", "SELECT 3::BIGINT AS id, 'held' AS status, 4.50::DECIMAL(12,2) AS amount");
+    let err = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 99 }, "user:owner").unwrap_err();
+    assert!(err.downcast_ref::<NeedsFullRefresh>().is_some(), "{err:#}");
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 3", &[], 1).unwrap().rows[0][0], json!("closed"));
+    // With the right count it is kept.
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    assert_eq!((out.inserted, out.updated, out.deleted), (0, 1, 0));
+}
+
+#[test]
+fn links_follow_renamed_tables_and_columns_and_go_with_the_table() {
+    let (mut t, id) = linked();
+    t.wb.rename_table("orders", "sales").unwrap();
+    t.wb.rename_column("sales", "status", "state").unwrap();
+    let link = t.wb.source_link(&id).unwrap().unwrap();
+    assert_eq!(link.table, "sales");
+    assert!(link.columns.iter().any(|c| c.name == "state" && c.source == "status"));
+    assert_eq!(t.wb.source_link_for_table("SALES").unwrap().map(|l| l.id), Some(id.clone()));
+    t.wb.drop_table("sales").unwrap();
+    assert!(t.wb.source_link(&id).unwrap().is_none());
+}
+
+fn propose(t: &mut TempWb, s: &str) -> crate::Changeset {
+    let op = ChangeOp::SqlChange { sql: s.into(), params: vec![] };
+    let effect = t.wb.preview_change("agent:test", &op, 50).unwrap();
+    let n = NewChangeset { op: &op, title: s, rationale: "", proposer: "agent:test", run: None, taint: &[], supersedes: None, operation_id: None };
+    t.wb.create_changeset(n, &effect).unwrap()
+}
+
+fn spec(t: &TempWb, id: &str) -> crate::sources::WritebackSpec {
+    t.wb.source_link(id).unwrap().unwrap().writeback_spec(1000)
+}
+
+#[test]
+fn a_write_back_capture_collects_every_changed_row_by_key() {
+    let (mut t, id) = linked();
+    t.wb.set_writeback_capture(Some(spec(&t, &id)));
+    let op = ChangeOp::SqlChange { sql: "UPDATE orders SET status = 'held' WHERE id IN (2, 3)".into(), params: vec![] };
+    t.wb.preview_change("agent:test", &op, 50).unwrap();
+    let rows = t.wb.take_writeback_rows().unwrap();
+    assert_eq!(rows.counts(), (0, 2, 0));
+    let r = &rows.rows[0];
+    assert_eq!(r.kind, RowKind::Update);
+    assert_eq!(r.before, vec![Some("2".into()), Some("open".into()), Some("3.00".into())]);
+    assert_eq!(r.after, vec![Some("2".into()), Some("held".into()), Some("3.00".into())]);
+    // Inserts and deletes too.
+    let op = ChangeOp::SqlChange { sql: "DELETE FROM orders WHERE id = 9".into(), params: vec![] };
+    t.wb.preview_change("agent:test", &op, 50).unwrap();
+    assert_eq!(t.wb.take_writeback_rows().unwrap().counts(), (0, 0, 1));
+    let op = ChangeOp::AppendRows { table: "orders".into(), columns: vec!["id".into(), "status".into()], rows: vec![vec![json!(1000), json!("new")]] };
+    t.wb.preview_change("agent:test", &op, 50).unwrap();
+    let rows = t.wb.take_writeback_rows().unwrap();
+    assert_eq!((rows.counts(), rows.rows[0].after.clone()), ((1, 0, 0), vec![Some("1000".into()), Some("new".into()), None]));
+    t.wb.set_writeback_capture(None);
+}
+
+#[test]
+fn the_source_rules_refuse_key_changes_and_rows_without_a_key() {
+    let (mut t, id) = linked();
+    t.wb.set_writeback_capture(Some(spec(&t, &id)));
+    let refused = |e: anyhow::Error| e.chain().any(|c| c.downcast_ref::<WritebackRefused>().is_some());
+    let key = ChangeOp::SqlChange { sql: "UPDATE orders SET id = id + 1000 WHERE id = 4".into(), params: vec![] };
+    assert!(refused(t.wb.preview_change("agent:test", &key, 50).unwrap_err()));
+    let no_key = ChangeOp::AppendRows { table: "orders".into(), columns: vec!["status".into()], rows: vec![vec![json!("x")]] };
+    assert!(refused(t.wb.preview_change("agent:test", &no_key, 50).unwrap_err()));
+    let mut small = spec(&t, &id);
+    small.max_rows = 1;
+    t.wb.set_writeback_capture(Some(small));
+    let many = ChangeOp::SqlChange { sql: "UPDATE orders SET status = 'x' WHERE id < 5".into(), params: vec![] };
+    assert!(refused(t.wb.preview_change("agent:test", &many, 50).unwrap_err()));
+    t.wb.set_writeback_capture(None);
+    // Without the capture the same change is an ordinary local change.
+    t.wb.preview_change("agent:test", &key, 50).unwrap();
+}
+
+#[test]
+fn a_written_back_change_commits_the_source_first_and_reports_what_it_returned() {
+    let (mut t, id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    let seen = std::cell::RefCell::new(None::<WritebackRows>);
+    let out = t
+        .wb
+        .apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|rows| {
+            *seen.borrow_mut() = Some(rows.clone());
+            Ok(json!({ "transaction": "4711", "updated": 1 }))
+        }))
+        .unwrap();
+    let (applied, _, source) = out.expect("applied");
+    assert_eq!((applied.state.as_str(), source["transaction"].as_str()), ("applied", Some("4711")));
+    assert_eq!(seen.borrow().as_ref().map(|r| r.counts()), Some((0, 1, 0)));
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("held"));
+}
+
+#[test]
+fn a_moved_source_makes_the_change_stale_and_writes_nothing() {
+    let (mut t, id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    let out = t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| Err(anyhow::Error::new(SourceMoved("rows moved at the source (id=2)".into()))))).unwrap();
+    assert_eq!(out.err().as_deref(), Some("rows moved at the source (id=2)"));
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "stale");
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("open"));
+}
+
+#[test]
+fn an_unreachable_source_leaves_the_change_pending() {
+    let (mut t, id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    let err = t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| Err(anyhow::Error::new(SourceUnavailable("connection refused".into()))))).unwrap_err();
+    assert!(err.downcast_ref::<SourceUnavailable>().is_some());
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "pending");
+}
+
+#[test]
+fn a_workbook_commit_that_fails_after_the_source_committed_is_reported_loudly() {
+    let (mut t, id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    let err = t
+        .wb
+        .apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| {
+            crate::faults::fail_next("commit");
+            Ok(json!({ "transaction": "99" }))
+        }))
+        .unwrap_err();
+    crate::faults::reset();
+    let committed = err.downcast_ref::<SourceCommitted>().expect("the source committed");
+    assert_eq!(committed.source["transaction"], json!("99"));
+    let after = t.wb.changeset(&cs.id).unwrap().unwrap();
+    assert_eq!(after.state, "failed");
+    assert!(after.reason.as_deref().is_some_and(|r| r.contains("transaction 99") && r.contains("next refresh")), "{:?}", after.reason);
+}

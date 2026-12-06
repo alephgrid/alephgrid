@@ -64,6 +64,9 @@ pub struct Workbook {
     pub(crate) txn_writer: Option<(String, Option<String>)>,
     /// While a capture runs: values written by others that the change overwrites.
     pub(crate) overwrites: Option<Vec<crate::provenance::Overwritten>>,
+    /// While a capture runs for a change written back to a linked table's source: the rows
+    /// it writes there (see `sources.rs`).
+    pub(crate) writeback_hook: Option<crate::sources::WritebackHook>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -166,7 +169,7 @@ impl Workbook {
         sheets.set_table_cells(storage::table_cells(&conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
         let layouts = storage::meta_get(&conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
         sheets.set_layouts(layouts, storage::revision(&conn)?);
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -675,6 +678,7 @@ impl Workbook {
                 lit(table)
             ))?;
             storage::forget_table(&wb.conn, table)?;
+            crate::sources::forget_table(&wb.conn, table)?;
             wb.sync_links()?;
             wb.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
             Ok(())
@@ -711,6 +715,7 @@ impl Workbook {
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table(f, table, &new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             storage::rename_table(&wb.conn, table, &new_name)?;
             crate::labels::rename_table(&wb.conn, table, &new_name)?;
+            crate::sources::rename_table(&wb.conn, table, &new_name)?;
             wb.rewrite_saved_views(table, |spec, _| {
                 spec.table = new_name.clone();
                 Ok(())
@@ -1001,6 +1006,7 @@ impl Workbook {
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table_column(f, table, name, new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             crate::labels::rename_column(&wb.conn, table, name, new_name)?;
+            crate::sources::rename_column(&wb.conn, table, name, new_name)?;
             crate::provenance::rename_column(&wb.conn, table, name, new_name)?;
             wb.rewrite_saved_views(table, |spec, widths| {
                 for k in &mut spec.sort {
