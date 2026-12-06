@@ -4,6 +4,7 @@ import { applyReferenceLock, referenceInsertion, referenceRanges } from "./refer
 import { goToDialog, namesDialog, parseAddress, quoteSheet, type Address, type NamesContext } from "./names";
 import { CommandRegistry, commandPalette, shortcutHelp } from "./commands";
 import { workbookCommands } from "./workbookcommands";
+import { startTour } from "./tour";
 import type { CellArea, CellComment, CellStyle, ColumnValues, MaterializedTable, PastedCell, PasteMode, RuntimeStatus, SavedQuery, SheetLayout, SheetRules, SpaceRole, StylePatch, Validation, WorkbookFunction } from "./protocol";
 import { displayValue, cellColor, emptyPresentation, presentationDialog } from "./presentation";
 import { dashboardsDialog } from "./analysis";
@@ -763,6 +764,8 @@ export class WorkbookScreen {
       ["Help", () => [
         { label: "Formula help", hint: "⇧F3", action: act.formulaHelp },
         { label: "Keyboard shortcuts", hint: "⌘/", action: act.shortcuts },
+        "sep",
+        { label: "Take the tour", action: () => startTour() },
       ]],
     ];
     // A menu bar of menu buttons: click or ArrowDown opens a menu; ArrowLeft/Right move between
@@ -2427,6 +2430,7 @@ export class WorkbookScreen {
       controls: this.act.controls,
       find: (replace) => this.openFind(replace),
       toggleStyle: (key) => void this.applyStyle({ [key]: !(this.sheetCache.style(this.grid.active.r, this.grid.active.c)?.[key] ?? false) }),
+      tour: () => startTour(),
     }));
   }
 

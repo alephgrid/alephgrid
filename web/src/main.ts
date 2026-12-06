@@ -21,6 +21,8 @@ import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
 import { canAudit, readOnly } from "./roles";
 import { evidenceDialog } from "./evidence";
+import { startTour, tour } from "./tour";
+import "./toursteps";
 
 const app = document.getElementById("app")!;
 let current: WorkbookScreen | null = null;
@@ -75,7 +77,18 @@ async function launch(): Promise<void> {
   } catch { /* the page shows its own error */ }
 }
 
+tour.attach({ navigate });
+
+/** Show the page for the address, then let a running tour follow it. */
 async function route(): Promise<void> {
+  try {
+    await show();
+  } finally {
+    tour.sync();
+  }
+}
+
+async function show(): Promise<void> {
   shownPath = location.pathname + location.search;
   current?.dispose();
   current = null;
@@ -83,6 +96,15 @@ async function route(): Promise<void> {
   try {
     config ??= await api.config();
     await launch();
+    // `?tour` (a link, or the tour's e2e spec) starts the guided tour on this page.
+    const params = new URLSearchParams(location.search);
+    if (params.has("tour")) {
+      params.delete("tour");
+      const q = params.toString();
+      history.replaceState(null, "", location.pathname + (q ? `?${q}` : ""));
+      shownPath = location.pathname + location.search;
+      startTour();
+    }
     if (config.auth === "accounts") {
       // Pages that work without signing in.
       if (appPath() === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
@@ -303,6 +325,13 @@ async function showHome(): Promise<void> {
     home.scope = "all";
   }
   renderHome();
+  // The guided tour starts by itself once: on a first visit to an empty library, for a person
+  // who can add workbooks. Never under automation (navigator.webdriver: the e2e specs and the
+  // screenshot script) or with ?notour; `?tour` starts it anyway (show()).
+  if (tour.fresh && !tour.active && workbooks.length === 0 && me.kind !== "token" && writableSpaces().length > 0
+    && !navigator.webdriver && !new URLSearchParams(location.search).has("notour")) {
+    startTour();
+  }
 }
 
 async function reloadHome(): Promise<void> {
@@ -494,7 +523,8 @@ function renderHome(): void {
   );
 
   const page = el("div", { class: "home-layout" }, sidebar, main);
-  void fillStartPanel(startPanel, () => fileInput.click());
+  // `data-ready`: the panel has decided what to show (the guided tour waits for it).
+  void fillStartPanel(startPanel, () => fileInput.click()).finally(() => { startPanel.dataset.ready = "1"; });
   page.addEventListener("dragover", (e) => { e.preventDefault(); page.classList.add("dropping"); });
   page.addEventListener("dragleave", (e) => { if (e.target === page) page.classList.remove("dropping"); });
   page.addEventListener("drop", (e) => {
@@ -670,10 +700,12 @@ const START_HIDDEN = "alephgrid-start-hidden";
 /**
  * The first run on the hub, as three steps: bring in data, connect an agent, review its first
  * change. Shown while the library is empty, and afterwards until an agent is connected to a
- * space this person owns (Hide puts it away for good in this browser).
+ * space this person owns (Hide puts it away for good in this browser). While the guided tour
+ * runs it is always shown, with the buttons the tour points at.
  */
 async function fillStartPanel(panel: HTMLElement, pickFile: () => void): Promise<void> {
   if (home.scope === "trash" || home.me?.kind === "token") return;
+  const touring = tour.active;
   const empty = home.workbooks.length === 0;
   let hidden = false;
   try { hidden = localStorage.getItem(START_HIDDEN) === "1"; } catch { /* storage off: show it */ }
@@ -683,27 +715,28 @@ async function fillStartPanel(panel: HTMLElement, pickFile: () => void): Promise
   const connected = space && !(empty && hidden)
     ? await api.agents().then((list) => list.some((c) => !c.revoked_at && owned.some((s) => s.id === c.space_id)), () => true)
     : false;
-  if (!empty && (hidden || !space || connected)) return;
+  if (!touring && !empty && (hidden || !space || connected)) return;
   const step = (n: number, done: boolean, title: string, text: string, ...actions: (HTMLElement | null)[]) =>
     el("li", { class: `start-step${done ? " done" : ""}` },
       el("span", { class: "start-num", "aria-hidden": "true" }, done ? "✓" : String(n)),
       el("span", { class: "start-text" }, el("strong", {}, title, done ? el("span", { class: "sr-only" }, " (done)") : null), el("span", {}, text)),
       el("span", { class: "start-actions" }, ...actions));
   const canAdd = writableSpaces().length > 0;
-  const hide = empty ? null : el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => {
+  const hide = empty || touring ? null : el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => {
     try { localStorage.setItem(START_HIDDEN, "1"); } catch { /* */ }
     panel.hidden = true;
   } }, "Hide");
+  const takeTour = canAdd && !touring ? el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => startTour() }, "Take the tour") : null;
   panel.replaceChildren(
-    el("div", { class: "home-start-head" }, el("h3", {}, "Get started"), hide),
+    el("div", { class: "home-start-head" }, el("h3", {}, "Get started"), el("span", { class: "home-start-tools" }, takeTour, hide)),
     el("ol", {},
       step(1, !empty, "Bring in data", "Open a CSV, Parquet, JSON or Excel file of any size, or start with sample data. Files stay on this server.",
         canAdd && empty ? el("button", { class: "btn btn-small", type: "button", onclick: pickFile }, "Choose a file…") : null,
-        canAdd && empty ? el("button", { class: "btn btn-small", type: "button", onclick: () => createDemo(10_000_000) }, "Try sample data (10M rows)") : null),
+        canAdd && (empty || touring) ? el("button", { class: "btn btn-small", type: "button", "data-tour": "sample-data", onclick: () => createDemo(10_000_000) }, "Try sample data (10M rows)") : null),
       step(2, connected, "Connect an agent", space
         ? `Give an MCP client such as Claude access to the workbooks in “${space.name}”. It reads them and proposes changes; it never writes.`
         : "A space owner connects agents. Ask one to connect yours.",
-        space && !connected ? el("button", { class: "btn btn-small", type: "button",
+        space && (!connected || touring) ? el("button", { class: "btn btn-small", type: "button", "data-tour": "agents",
           onclick: () => agentsDialog(space, home.workbooks.filter((w) => w.space === space.id).map((w) => ({ id: w.id, name: w.name }))) }, "Agent connections…") : null),
       step(3, false, "Review its first change", "Each change an agent proposes waits in Review as a redline. Signing it off applies it and records a receipt; until then nothing is written.",
         el("button", { class: "btn btn-small", type: "button", onclick: () => navigate("/review") }, "Open review"))));
@@ -719,7 +752,7 @@ route();
 
 /** The hub's way into review: always there, with the count of changes waiting. */
 function reviewButton(): HTMLElement {
-  const btn = el("a", { class: "btn review-btn", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "Review");
+  const btn = el("a", { class: "btn review-btn", href: "/review", "data-tour": "review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "Review");
   changesetApi.inbox().then((items) => {
     if (items.length) btn.replaceChildren("Review ", el("span", { class: "count-pill" }, String(items.length)));
   }).catch(() => {});

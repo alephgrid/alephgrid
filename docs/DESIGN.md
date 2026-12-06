@@ -116,7 +116,7 @@ closing tools saves nothing).
 | Format | Sheets: bold, italic, underline · number formats with examples · merge and unmerge · conditional colour, allowed values, rules · clear formatting. Tables: Format table… | S.01 · S.02 · S.05 · S.10 · S.01 · 6.06 |
 | Data | Filter… · Analyze… · Dashboards… · Data tools… | U.16 · U.15 (6.01, 6.03) · 6.02, U.19 · F.12 |
 | Tools | SQL workspace · Functions… · Change history… · Compute and size… · Command palette | U.05 (phase 4) · U.06 · 7.09 · 7.13–7.16, U.09 · F.04, U.12 |
-| Help | Formula help · Keyboard shortcuts | F.03 · F.04, U.12 |
+| Help | Formula help · Keyboard shortcuts · Take the tour | F.03 · F.04, U.12 · guided tour |
 
 The **explorer** (collapsed by default) lists tables with row counts, sheets, saved queries and
 functions; each opens from there. The **SQL workspace** docks under the grid: drag its top edge
@@ -142,7 +142,7 @@ back from a workbook.
 or sample data), connect an agent (Agent connections of a space the person owns), review its
 first change (Review). A finished step shows a filled tick. It shows while the library is
 empty, and afterwards until an agent is connected to a space the person owns; Hide puts it away
-in this browser. Below 900 px the sidebar becomes a compact header (mark, theme and
+in this browser. Its **Take the tour** button starts the guided tour (below). Below 900 px the sidebar becomes a compact header (mark, theme and
 Administration, then the library, spaces and trash as rows that scroll sideways); below 520 px
 the recent cards give way to the list.
 
@@ -161,6 +161,50 @@ number, effect and revisions in mono; when the receipt number is not in the page
 reload), it says that evidence packs for the period include it. The sign-off sheet repeats the
 sentence and lists the tables with their counts, the checks and the effect digest before
 **Sign and apply**. Below 900 px the columns stack and the bar's buttons take the full width.
+
+## Guided tour
+
+The tour (`web/src/tour.ts`, its steps and words in `web/src/toursteps.ts`) walks a first-time
+person through the product on the real screens, one element at a time: bring in data (sample
+flights), see the big table and run a query, connect an agent (the MCP setup), let the built-in
+Sample agent propose a change, open it in Review and read the redline, sign it off, read the
+receipt, revert it. Fourteen steps.
+
+- **One element, one sentence or two, one action.** A step leaves its element undimmed with the
+  cobalt ring of focus (elements read alongside it get a hairline), says what it is, and asks
+  for one thing in its own line ("Click Run."). The card names the step ("Step 3 of 14"), a
+  title in sentence case, and offers Back and Skip tour; only informational steps have Next.
+- **It waits for the real action.** A step is done when the screen shows the result (a route,
+  a dialog, a state the server reports such as Applied), never on a timer. Steps move past
+  what is already done, skip what does not apply (SQL turned off, no space the person owns),
+  and fall back to the control that reopens a closed dialog. Back returns to a step even if its
+  action already happened; it waits until the person uses its element again.
+- **Nothing is blocked.** The scrim takes no clicks, so the target and the rest of the page work
+  as usual, and a dialog the step does not point into (a password prompt) is not dimmed. Away
+  from a step's screen, the card says where the tour continues and offers to go there.
+- **Quiet.** Paper card, hairline, 8 px corners, no arrow, no progress bar, no celebration;
+  words follow the rules above (no exclamation marks, no hype, sentence case). The scrim is the
+  dialog scrim token, so it works in both themes. Below 600 px the card is a sheet along the
+  bottom, or the top when the element is low. Reduced motion turns the card's rise off.
+- **Keyboard and screen readers.** The card is a non-modal dialog: focus moves into it at each
+  step, Tab goes through its buttons and then to the step's element, Escape ends the tour. A
+  polite live region reads each step.
+- **Remembered in this browser** (`localStorage` key `alephgrid-tour`, read and written in
+  `try`/`catch`): a reload resumes the same step; Done or Skip tour ends it for good. Help >
+  Take the tour (also in the command palette) and the hub's Get started panel start it again.
+- **Starts by itself once:** on the hub, on a first visit (no tour state in this browser) with
+  an empty library, for a person who can add workbooks. Never under automation
+  (`navigator.webdriver`, so the e2e specs and the screenshot script are not disturbed) or with
+  `?notour` in the address; `?tour` starts it on any page (`e2e/tour.spec.ts`).
+- **The sample change** (`POST /api/tour/sample`, people only, authorized like making a
+  workbook; `crates/alephgrid-server/src/tour.rs`): a workbook "Sample: invoices" (an `invoices`
+  and a `payments` table) and one pending changeset from a connection named "Sample agent",
+  proposed through the normal changeset path, so it is previewed and waits for a person; the
+  server never applies it. The connection reads only that workbook, its token is never shown or
+  kept, and it is revoked right after proposing (so it never counts as a connected agent). With
+  accounts, the agent acts for the person who asked, so the sample goes into a space of their
+  own, "Sample space of …", made once with self-approval allowed; the tour's text says so.
+  Their other spaces keep their settings.
 
 ## Editing, selection and clipboard
 

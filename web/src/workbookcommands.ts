@@ -15,6 +15,8 @@ export interface WorkbookActions {
   find(replace: boolean): void;
   /** Toggle bold, italic or underline on the selected sheet cells. */
   toggleStyle(key: "b" | "i" | "u"): void;
+  /** Start the guided tour from its first step. */
+  tour?(): void;
 }
 
 /** Every workbook command with its keys. Grid keys without `run` are handled by the grid;
@@ -55,6 +57,7 @@ export function workbookCommands(a: WorkbookActions): Command[] {
     { id: "app.sql", label: "Open SQL workspace", group: "Workbook", shortcuts: [], contexts: ["grid"], unavailable: () => a.allowSql() ? null : "SQL is turned off on this server", run: () => a.sql() },
     { id: "app.commands", label: "Command palette", group: "Help", shortcuts: [{ key: "k", mod: true }], contexts: ["grid"], run: () => a.palette() },
     { id: "help.shortcuts", label: "Keyboard shortcuts", group: "Help", shortcuts: [{ key: "/", mod: true }], contexts: ["grid"], run: () => a.shortcuts() },
+    ...(a.tour ? [{ id: "help.tour", label: "Take the tour", group: "Help", shortcuts: [], contexts: ["grid"], run: () => a.tour?.() } satisfies Command] : []),
     { id: "editor.commit", label: "Save the edit and move down", group: "Editing", shortcuts: [{ key: "Enter" }], contexts: ["editor"] },
     { id: "editor.commitRight", label: "Save the edit and move right", group: "Editing", shortcuts: [{ key: "Tab" }], contexts: ["editor"], note: "Accepts a function suggestion first when one is shown" },
     { id: "editor.cancel", label: "Discard the edit", group: "Editing", shortcuts: [{ key: "Escape" }], contexts: ["editor"] },

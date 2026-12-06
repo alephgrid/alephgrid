@@ -140,6 +140,19 @@ export function seg(id: string | number): string {
   return encodeURIComponent(s);
 }
 
+/** What `POST /api/tour/sample` made. */
+export interface TourSample {
+  workbook: string;
+  workbook_name: string;
+  space: string;
+  space_name: string;
+  changeset: string;
+  state: string;
+  agent: string;
+  self_approval: boolean;
+  review_path: string;
+}
+
 export const api = {
   config: () => http<{
     version: string; auth: AuthMode; setup_required: boolean; sso: { label: string } | null; allow_sql: boolean; sheet_copy_rows?: number;
@@ -185,6 +198,10 @@ export const api = {
     http<{ token: Token; secret: string }>("POST", `/api/spaces/${seg(space)}/tokens`, { name, role, days }),
   revokeToken: (space: string, token: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/tokens/${seg(token)}`),
   agents: () => http<AgentConnection[]>("GET", "/api/agents"),
+  /** The guided tour's sample: a small workbook and a pending change from the built-in Sample
+   *  agent (docs/LAUNCH.md). `self_approval`: it went into a space of the person's own where
+   *  they may approve it (accounts mode). */
+  tourSample: () => http<TourSample>("POST", "/api/tour/sample"),
   createAgent: (name: string, space: string, workbooks: string[] | null, days: number, limits: AgentLimits = {}) =>
     http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}), ...limits }),
   /** Change what a connection may read (its label, its daily read budget; `null` budget: the server's default). */

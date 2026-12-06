@@ -141,6 +141,8 @@ const OPENS: Record<string, Outcome> = {
   "SQL workspace": "sql", "Functions…": "functions", "Change history…": "dialog", "Compute and size…": "dialog",
   "Evidence pack…": "dialog",
   "Command palette": "dialog", "Formula help": "dialog", "Keyboard shortcuts": "dialog",
+  // The guided tour's card is a non-modal dialog; Escape (closeAll) ends the tour.
+  "Take the tour": "dialog",
 };
 const CHANGES = new Set(["New sheet", "Sheet", "Demo data: 1M rows", "Bold", "Italic", "Underline", "Number: 1,234.56", "Percent: 12.35%",
   "Currency: $1,234.56", "Date: 2026-11-01", "General number format", "Merge cells", "Merge and centre", "Merge each row", "Unmerge cells",

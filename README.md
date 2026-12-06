@@ -130,6 +130,17 @@ spaces grant them roles; see [docs/TEAMS.md](docs/TEAMS.md). Without it (the def
 machine), there is no sign-in and the server only listens on 127.0.0.1. Running it for others,
 backups, upgrades and restores are covered in [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
+### First run: the guided tour
+
+The first time you open an empty library, a short tour starts on the real screens. It points
+at one control at a time and moves on when you use it: sample data (10 million flights), a
+query, an agent connection with its MCP setup, then a change proposed by a built-in "Sample
+agent" to a small invoices workbook, which you read as a redline in Review, sign off, and
+revert. The sample change is a normal pending changeset; nothing is applied until you sign it.
+With `--auth accounts` it goes into a space of your own that allows self-approval. Skip it at
+any time; Help > Take the tour starts it again. How it works: [docs/DESIGN.md](docs/DESIGN.md)
+("Guided tour").
+
 ### Options
 
 | Flag | Env | Default |
