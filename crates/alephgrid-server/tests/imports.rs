@@ -10,9 +10,9 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 async fn stage(server: &TestServer, wb: &str, filename: &str, bytes: Vec<u8>) -> (u16, Value) {
+    // The local session: in local mode only the person at this machine changes workbooks.
     let res = server
-        .http
-        .post(server.url(&format!("/api/workbooks/{wb}/uploads?filename={}", urlencode(filename))))
+        .request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename={}", urlencode(filename)))
         .body(bytes)
         .send()
         .await
@@ -139,10 +139,9 @@ async fn a_running_import_reports_progress_and_can_be_cancelled() {
 
     let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
     assert_eq!(status, 409, "nothing to cancel yet");
-    let http = server.http.clone();
-    let url = server.url(&format!("/api/workbooks/{wb}/uploads/{upload}/import"));
+    let req = server.request(Method::POST, &format!("/api/workbooks/{wb}/uploads/{upload}/import"));
     let import = tokio::spawn(async move {
-        let res = http.post(url).json(&json!({ "job": "j1" })).send().await.unwrap();
+        let res = req.json(&json!({ "job": "j1" })).send().await.unwrap();
         (res.status().as_u16(), res.json::<Value>().await.unwrap())
     });
     // Wait until the job runs and reports progress.

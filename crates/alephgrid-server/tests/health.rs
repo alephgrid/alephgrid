@@ -154,7 +154,8 @@ fn value(samples: &[Sample], name: &str, labels: &[(&str, &str)]) -> f64 {
 }
 
 async fn scrape(srv: &TestServer) -> (String, Vec<Sample>) {
-    let res = srv.http.get(srv.url("/metrics")).send().await.unwrap();
+    // Local mode: the person at this machine (the local session) may read metrics.
+    let res = srv.request(reqwest::Method::GET, "/metrics").send().await.unwrap();
     assert_eq!(res.status(), 200);
     assert_eq!(res.headers()["content-type"], "text/plain; version=0.0.4; charset=utf-8");
     let text = res.text().await.unwrap();
@@ -273,13 +274,18 @@ async fn metrics_follow_workbook_lifecycle_events_with_bounded_labels() {
     assert_eq!(value(&m, "alephgrid_allocations", &[("state", "ready")]), 0.0);
 
     // Every label is from a fixed set; nothing names the workbook, its data or the disk.
+    let tools: Vec<String> = alephgrid_server::mcp::tool_list().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).chain(["unknown".to_string()]).collect();
+    let tools: Vec<&str> = tools.iter().map(String::as_str).collect();
     let allowed: &[(&str, &[&str])] = &[
+        // Agent tool calls (a server tool or `unknown`), changeset events, token cache results.
+        ("tool", &tools),
+        ("event", &["proposed", "applied", "rejected", "stale", "withdrawn", "reverted", "other"]),
         ("reason", &["incompatible", "capacity", "quota", "owned_elsewhere", "startup_failed", "cancelled", "lost", "deleted", "evicted", "requested", "shutdown", "restarting"]),
         ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off"]),
         ("class", &["interactive", "bulk"]),
         ("lane", &["read", "write"]),
-        ("outcome", &["ok", "failed", "cancelled", "deadline_exceeded", "rejected"]),
-        ("result", &["ok", "failed"]),
+        ("outcome", &["ok", "failed", "cancelled", "deadline_exceeded", "rejected", "refused"]),
+        ("result", &["ok", "failed", "hit", "miss"]),
         ("version", &[env!("CARGO_PKG_VERSION")]),
         ("le", &["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "300", "900", "3600", "+Inf"]),
     ];
@@ -474,8 +480,8 @@ async fn the_diagnostics_bundle_holds_no_secrets_names_or_contents() {
     assert_eq!(stopped["health"]["data_dir_writable"], true);
     assert_eq!(stopped["source"], "offline");
     assert_eq!(stopped["storage"]["workbooks"], 1);
-    // Storage format 9 is this build's (alephgrid_core::storage::FORMAT).
-    assert_eq!(stopped["storage"]["workbooks_by_storage_format"], serde_json::json!({ "9": 1 }));
+    // Every workbook is in this build's storage format.
+    assert_eq!(stopped["storage"]["workbooks_by_storage_format"], serde_json::json!({ alephgrid_core::storage::FORMAT.to_string(): 1 }));
     assert_eq!(stopped["config"]["auth"]["oidc"]["client_secret"], "set");
     assert_eq!(stopped["logs"]["lines"], serde_json::json!([]));
     let text = stopped.to_string();

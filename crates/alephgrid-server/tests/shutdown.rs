@@ -18,7 +18,8 @@ struct Proc {
 }
 
 async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
-    let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2"];
+    // These tests are about shutdown, not sign-in: every client on this machine may change data.
+    let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2", "--unsafe-trust-loopback"];
     // Let the child reserve its own port. Releasing a probe listener first races
     // parallel tests and a TCP readiness probe can connect to the wrong child.
     args.extend(["--port", "0"]);

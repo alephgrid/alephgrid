@@ -22,7 +22,8 @@ async fn spawn(data_dir: &std::path::Path) -> Proc {
     // the same port, one failed to bind, and the readiness probe reached the other test's
     // server (CI, 7 November: "connection refused" once that server was killed).
     let mut child = Command::new(env!("CARGO_BIN_EXE_alephgrid"))
-        .args(["--data-dir", data_dir.to_str().unwrap(), "--port", "0", "--threads", "2"])
+        // About crashes, not sign-in: every client on this machine may change data.
+        .args(["--data-dir", data_dir.to_str().unwrap(), "--port", "0", "--threads", "2", "--unsafe-trust-loopback"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

@@ -394,8 +394,9 @@ async fn two_collaborators_opening_a_stopped_workbook_share_one_allocation() {
 
     hold.hold(AllocationState::Starting);
     let (addr, w1, w2) = (server.addr, wb.clone(), wb.clone());
-    let a = tokio::spawn(async move { Ws::connect(addr, &w1).await });
-    let b = tokio::spawn(async move { Ws::connect(addr, &w2).await });
+    let (l1, l2) = (server.local.clone(), server.local.clone());
+    let a = tokio::spawn(async move { Ws::connect_local(addr, &w1, l1.as_deref()).await });
+    let b = tokio::spawn(async move { Ws::connect_local(addr, &w2, l2.as_deref()).await });
     eventually("the start is under way", || hold.arrived.load(Ordering::SeqCst) == 1).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(hold.arrived.load(Ordering::SeqCst), 1, "the second collaborator waits for the first start");
