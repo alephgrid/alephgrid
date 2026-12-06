@@ -6,10 +6,12 @@
 
 import { appPath, withBase } from "./base";
 import { api, needsStepUp, type AgentLimits, type SpaceListing } from "./api";
+import { exposureApi, figuresApi, showAmount } from "./changesets";
+import type { BudgetUsage, Direction, ExposureAction, ExposureBudget, ExposureKind } from "./protocol";
 import type { AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label } from "./types";
 import { shortDay, shortStamp } from "./format";
 import { LABELS, labelChip, labelName } from "./labels";
-import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
+import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
 
 /** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
 export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
@@ -88,6 +90,118 @@ async function limitsDialog(c: AgentConnection, done: () => void): Promise<void>
       return null;
     } catch (e) { return (e as Error).message; }
   });
+}
+
+// ------------------------------------------------------------- exposure budgets (track F)
+
+const KINDS: { value: ExposureKind; label: string }[] = [
+  { value: "total", label: "A value of each change (an aggregate over its rows)" },
+  { value: "per_key", label: "A move per key (each key has the limit)" },
+  { value: "figure", label: "The move of a key figure" },
+];
+const DIRECTIONS: { value: Direction; label: string }[] = [
+  { value: "increase", label: "Increases count" },
+  { value: "decrease", label: "Decreases count" },
+  { value: "both", label: "Both directions count" },
+];
+const ACTIONS: { value: ExposureAction; label: string }[] = [
+  { value: "refuse", label: "Refuse the proposal" },
+  { value: "block_approval", label: "Record it, but block approval" },
+];
+
+function windowWords(days: number): string {
+  return days === 1 ? "a day" : days === 7 ? "a week" : `${days} days`;
+}
+
+/** One budget's use as a ledger line: used of the limit in its window. */
+function budgetMeter(u: BudgetUsage): HTMLElement {
+  const b = u.budget;
+  return meter(u.used, b.limit, (n) => showAmount(b.unit, n), `per ${windowWords(b.window_days)}${b.kind === "per_key" && u.keys[0] ? ` (most: ${u.keys[0].key})` : ""}`);
+}
+
+/** Under a connection: what its changes used of each budget. */
+function exposureSummary(list: BudgetUsage[]): HTMLElement {
+  return el("span", { class: "agent-usage", "aria-label": "Exposure budgets" },
+    el("span", { class: "eyebrow" }, "Exposure"),
+    ...list.slice(0, 3).map((u) => el("span", { class: "usage-line" }, el("span", {}, u.budget.name), budgetMeter(u))),
+    list.length > 3 ? el("span", { class: "muted" }, `and ${list.length - 3} more`) : null);
+}
+
+/** The form for one budget; resolves with it, or null when cancelled. */
+async function budgetForm(c: AgentConnection, workbooks: { id: string; name: string }[], existing: ExposureBudget | null, save: (b: ExposureBudget) => Promise<void>): Promise<boolean> {
+  const scoped = workbooks.filter((w) => !c.workbooks || c.workbooks.includes(w.id));
+  const v = await formDialog(existing ? `Change “${existing.name}”` : `New exposure budget for “${c.name}”`, [
+    { name: "name", label: "Name", value: existing?.name ?? "", placeholder: "e.g. Inventory added per week" },
+    { name: "workbook", label: "Workbook", type: "select", value: existing?.workbook ?? scoped[0]?.id, options: scoped.map((w) => ({ value: w.id, label: w.name })) },
+    { name: "kind", label: "Measures", type: "select", value: existing?.kind ?? "total", options: KINDS },
+    { name: "table", label: "Table (value or per key)", value: existing?.table ?? "", placeholder: "e.g. stock" },
+    { name: "expr", label: "Expression over old and new rows", type: "textarea", mono: true, value: existing?.expr ?? "",
+      placeholder: "sum((coalesce(new.qty, 0) - coalesce(old.qty, 0)) * coalesce(new.unit_cost, old.unit_cost))",
+      hint: "old is a row before the change (empty for added rows), new a row after it (empty for deleted rows); stored columns only. A value is an aggregate such as sum(…); a move per key is a row expression such as new.price / old.price - 1." },
+    { name: "key", label: "Key column (per key)", value: existing?.key ?? "", placeholder: "e.g. sku" },
+    { name: "figure", label: "Key figure (its name)", value: existing?.figure ?? "", hint: "For a budget on a key figure's move." },
+    { name: "direction", label: "Counts", type: "select", value: existing?.direction ?? "increase", options: DIRECTIONS },
+    { name: "limit", label: "Limit", type: "number", value: existing ? String(existing.limit) : "" },
+    { name: "window", label: "Window in days", type: "number", value: String(existing?.window_days ?? 7) },
+    { name: "unit", label: "Unit (optional)", value: existing?.unit ?? "", placeholder: "$, units, %" },
+    { name: "action", label: "Past the limit", type: "select", value: existing?.action ?? "refuse", options: ACTIONS },
+  ], existing ? "Save" : "Add budget", async (vals) => {
+    const limit = Number(vals.limit), window = Number(vals.window);
+    if (!Number.isFinite(limit) || limit <= 0) return "The limit is a number above 0.";
+    if (!Number.isInteger(window) || window < 1 || window > 366) return "The window is 1 to 366 days.";
+    let figure = vals.figure.trim();
+    if (vals.kind === "figure" && figure) {
+      // People name the figure; the server keeps its id.
+      const found = (await figuresApi.list(vals.workbook).catch(() => [])).find((f) => f.id === figure || f.name.toLowerCase() === figure.toLowerCase());
+      if (!found) return `There is no key figure named “${figure}” in that workbook. Pin it under Checks and locks first.`;
+      figure = found.id;
+    }
+    const b: ExposureBudget = {
+      id: existing?.id ?? "", name: vals.name.trim(), workbook: vals.workbook, kind: vals.kind as ExposureKind, table: vals.table.trim(), expr: vals.expr.trim(),
+      ...(vals.key.trim() ? { key: vals.key.trim() } : {}), figure, direction: vals.direction as Direction, limit, window_days: window, action: vals.action as ExposureAction, unit: vals.unit.trim(),
+    };
+    try { await save(b); return null; } catch (e) { return (e as Error).message; }
+  });
+  return v !== null;
+}
+
+/** "Exposure": an agent connection's rolling limits on what its changes may move. */
+function exposureDialog(c: AgentConnection, workbooks: { id: string; name: string }[], done: () => void): void {
+  panelDialog(`Exposure budgets · ${c.name}`, async (body) => {
+    const draw = async () => {
+      const list = await exposureApi.get(c.id);
+      const budgets = list.map((u) => u.budget);
+      const put = async (next: ExposureBudget[]) => {
+        const out = await withStepUp(() => exposureApi.put(c.id, next));
+        toast(`Saved${out.receipt ? `; receipt #${out.receipt.seq}` : ""}`, "success");
+        done();
+      };
+      const wbName = (id: string) => workbooks.find((w) => w.id === id)?.name ?? id;
+      const rows = list.map((u, i) => {
+        const b = u.budget;
+        const what = b.kind === "figure" ? "the move of a key figure" : b.kind === "per_key" ? `moves of ${b.table} per ${b.key ?? "key"}` : `changes to ${b.table}`;
+        return el("li", { class: "control-row budget-row" },
+          el("div", { class: "control-main" },
+            el("strong", {}, b.name),
+            el("span", { class: "muted check-detail" }, `${wbName(b.workbook)} · ${what} · ${DIRECTIONS.find((d) => d.value === b.direction)?.label.toLowerCase()} · ${b.action === "refuse" ? "past the limit, proposals are refused" : "past the limit, approval is blocked"}`),
+            b.expr ? el("code", { class: "premise-what mono" }, b.expr) : null,
+            budgetMeter(u),
+            el("span", { class: "muted check-detail" }, `${u.changesets} pending or applied change${u.changesets === 1 ? "" : "s"} in the window`)),
+          el("div", { class: "control-actions" },
+            el("button", { class: "btn btn-small", type: "button", onclick: async () => {
+              if (await budgetForm(c, workbooks, b, (nb) => put(budgets.map((x, k) => (k === i ? nb : x))))) await draw();
+            } }, "Change…"),
+            el("button", { class: "btn btn-small", type: "button", onclick: async () => {
+              if (await confirmDialog(`Remove “${b.name}”?`, "Changes of this connection stop counting against it. The removal leaves a receipt.", "Remove", () => put(budgets.filter((_, k) => k !== i)))) await draw();
+            } }, "Remove")));
+      });
+      body.replaceChildren(
+        rows.length ? el("ul", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, "No exposure budgets yet."),
+        el("div", { class: "dialog-actions share-actions" },
+          el("button", { class: "btn", type: "button", onclick: async () => { if (await budgetForm(c, workbooks, null, (nb) => put([...budgets, nb]))) await draw(); } }, "Add a budget…")));
+    };
+    await draw();
+  }, { lede: "Rolling limits, in business terms, on what this agent's changes may move: every pending and applied changeset counts, so splitting a change does not help. Rejected, withdrawn, stale and reverted changes give their share back." });
 }
 
 function setup(token: string): HTMLElement {
@@ -220,6 +334,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Limits of ${c.name}`, title: `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
+        c.revoked_at || !c.scopes.includes("propose") ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Exposure budgets of ${c.name}`, title: `What ${c.name}'s changes may move`, onclick: () => exposureDialog(c, workbooks, () => void render()) }, "Exposure"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Revoke ${c.name}`, onclick: async () => {
           if (!(await confirmDialog(`Revoke “${c.name}”?`, "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
           await render();
@@ -227,7 +342,9 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
       : [el("p", { class: "muted agents-empty" }, "No agent connections yet.", " Create one below; its token is shown once, with setup lines for Claude Code and other MCP clients.")]));
     // Today's reads against each live connection's budget.
     for (const c of all.filter((x) => !x.revoked_at)) {
-      api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.replaceChildren(usageView(u))).catch(() => {});
+      api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.prepend(usageView(u))).catch(() => {});
+      // What its changes used of its exposure budgets.
+      if (c.scopes.includes("propose")) exposureApi.get(c.id).then((list) => { if (list.length) usageCells.get(c.id)?.append(exposureSummary(list)); }).catch(() => {});
     }
   };
   form.addEventListener("submit", async (e) => {
