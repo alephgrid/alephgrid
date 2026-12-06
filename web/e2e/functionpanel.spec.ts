@@ -373,7 +373,7 @@ test("denied: a viewer sees the code, tests and docs read-only, with the reason"
   await accounts.start();
   await page.goto(`${accounts.url}/login`);
   const json = async (path: string, method = "GET", body?: unknown) => page.evaluate(async ({ path, method, body }) => {
-    const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const r = await fetch(path, { method, headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" }, body: body === undefined ? undefined : JSON.stringify(body) });
     if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
     return r.status === 204 ? null : r.json();
   }, { path, method, body });
@@ -400,7 +400,7 @@ test("denied: a viewer sees the code, tests and docs read-only, with the reason"
   await vic.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
   await vic.goto(`${accounts.url}/login`);
   await vic.evaluate(async (code) => {
-    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" },
       body: JSON.stringify({ code, name: "Vic", password: "a long enough password" }) });
     if (!r.ok) throw new Error(await r.text());
   }, code);

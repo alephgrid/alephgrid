@@ -85,7 +85,7 @@ test("setup, sign-in, spaces, invitation, viewer limits, revocation and sign-out
   // She is offered no changes, and the server refuses them anyway.
   await expect(vera.getByRole("button", { name: "New workbook" })).toHaveCount(0);
   const refused = await vera.evaluate(async (id) => (await fetch(`/api/workbooks/${id}`, {
-    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Mine now" }),
+    method: "PATCH", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" }, body: JSON.stringify({ name: "Mine now" }),
   })).status, workbook);
   expect(refused).toBe(403);
   await vera.locator("a.wb-name", { hasText: "Budget" }).click();
@@ -130,7 +130,7 @@ async function op(page: Page, workbook: string, name: string, params: Record<str
 
 async function create(page: Page, name: string): Promise<string> {
   return page.evaluate(async (name) => (await (await fetch("/api/workbooks", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }),
+    method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" }, body: JSON.stringify({ name }),
   })).json()).id, name);
 }
 

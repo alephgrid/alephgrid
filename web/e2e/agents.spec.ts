@@ -30,7 +30,8 @@ test("M.07: create an agent connection, see what the agent did, revoke it", asyn
   expect(token).toMatch(/^agc_/);
   await expect(dialog.getByRole("textbox", { name: "Claude Code" })).toHaveValue(new RegExp(`claude mcp add --transport http alephgrid ${server.url}/mcp`));
   await expect(dialog.getByRole("textbox", { name: /stdio clients/ })).toHaveValue(/"ALEPHGRID_AGENT_TOKEN"/);
-  await expect(dialog.getByRole("row")).toContainText("reads Agent book");
+  // A new connection reads and may propose changes (a person approves them); it never writes.
+  await expect(dialog.getByRole("row")).toContainText("reads and proposes changes to Agent book");
   const axe = await new AxeBuilder({ page }).include(".agents-dialog").analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical").map((v) => v.id)).toEqual([]);
 

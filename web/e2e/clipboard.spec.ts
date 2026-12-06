@@ -680,7 +680,7 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     const adminContext = await browser.newContext(), viewerContext = await browser.newContext();
     const url = accounts.url;
     // Requests made with a session cookie must say they come from the server's own pages.
-    const headers = { Origin: url };
+    const headers = { Origin: url, "X-Alephgrid-CSRF": "1" };
     const post = async (ctx: typeof adminContext, path: string, data: unknown) => {
       const r = await ctx.request.post(`${url}${path}`, { data, headers });
       expect(r.ok(), `${path}: ${r.status()} ${await r.text()}`).toBe(true);

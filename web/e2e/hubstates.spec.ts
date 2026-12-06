@@ -86,7 +86,7 @@ test("U.03b: a workbook in a space someone is not in opens the not-found screen,
   await accounts.start();
   await page.goto(`${accounts.url}/login`);
   const json = async (path: string, method = "GET", body?: unknown) => page.evaluate(async ({ path, method, body }) => {
-    const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const r = await fetch(path, { method, headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" }, body: body === undefined ? undefined : JSON.stringify(body) });
     if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
     return r.status === 204 ? null : r.json();
   }, { path, method, body });
@@ -102,7 +102,7 @@ test("U.03b: a workbook in a space someone is not in opens the not-found screen,
   const eve = await (await browser.newContext()).newPage();
   await eve.goto(`${accounts.url}/login`);
   await eve.evaluate(async (code) => {
-    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" },
       body: JSON.stringify({ code, name: "Eve", password: "a long enough password" }) });
     if (!r.ok) throw new Error(await r.text());
   }, code);
