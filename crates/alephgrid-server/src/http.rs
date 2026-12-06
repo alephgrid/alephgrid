@@ -272,6 +272,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
         .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
+        .route("/api/tour/sample", post(crate::tour::sample))
         .route("/api/changesets/approve", post(crate::governance::changesets::routes::approve_batch))
         .route("/api/publish/{id}", post(crate::governance::publish::routes::decide))
         .route("/api/oauth/requests/{id}", get(crate::auth::oauth::request_info))

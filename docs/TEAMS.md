@@ -121,6 +121,13 @@ Agents propose changes; people decide (docs/MCP.md). By default one person with 
 deciding role (owner, or editor when the owner allows it) approves each change, and never the
 person the agent acts for unless an owner allows self-approval.
 
+* **The guided tour's sample** (`POST /api/tour/sample`, docs/DESIGN.md "Guided tour"): its
+  built-in Sample agent acts for the person taking the tour, so the sample workbook goes into a
+  space of their own, "Sample space of …", made on their first sample with self-approval
+  allowed and reused afterwards. Their other spaces keep their settings. An owner can turn
+  self-approval off there (`PATCH /api/spaces/{id}` with `"allow_self_approval": false`; a
+  later sample then makes a new space) or delete the space once it is empty.
+
 * **Approval rules** (owners, *Settings → Approval rules*, `GET/PUT /api/spaces/{id}/policy`): an
   ordered list kept in the control database, so every node of a cluster applies the same one. The
   first rule that matches a change (its tables, kinds of change, row count, changed columns,

@@ -98,6 +98,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/agents/{id}/proposals", "agents", "Proposals", "session", "read"),
     ("POST", "/api/agents/{id}/proposals/{proposal}", "agents", "Decide", "session", "decide"),
     ("GET", "/api/changesets", "changesets", "Inbox", "session", "read"),
+    ("POST", "/api/tour/sample", "tour", "Sample agent change for the guided tour (people; pending, never applied)", "session", "write"),
     ("POST", "/api/changesets/approve", "changesets", "Approve several changesets in one sign-off", "session", "decide"),
     ("POST", "/api/publish/{id}", "publish", "Decide", "session", "decide"),
     ("GET", "/api/oauth/requests/{id}", "oauth", "Request info", "session", "read"),
