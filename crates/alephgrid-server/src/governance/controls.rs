@@ -41,6 +41,15 @@ async fn allowed(state: &Shared, p: &Principal, id: &str, cap: Cap) -> ApiResult
     .await
 }
 
+/// A check is a query someone writes: refused while `--disable-sql` is on (SEC.10). Checks
+/// written before still run, like saved queries.
+fn sql_allowed(state: &Shared) -> ApiResult<()> {
+    if !state.config.allow_sql {
+        return Err(crate::auth::bad_request("SQL is disabled on this server").into());
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 pub struct CheckBody {
     name: String,
@@ -58,6 +67,7 @@ pub async fn list_checks(State(state): State<Shared>, Extension(p): Extension<Pr
 /// `POST /api/workbooks/{id}/checks {name, sql, description?}` (editors)
 pub async fn add_check(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<CheckBody>) -> ApiResult<Json<Value>> {
     let space = allowed(&state, &p, &id, Cap::Edit).await?;
+    sql_allowed(&state)?;
     let actor = p.actor();
     let check = on_workbook(&state, &id, Class::Interactive, move |wb| wb.acting_as(&actor.clone(), |wb| wb.save_check(None, &b.name, &b.sql, &b.description, &actor))).await?;
     state.auth.record(&p, "check_added", &space, &id, json!({ "check": check.id, "name": check.name, "sql": check.sql }));
@@ -67,6 +77,7 @@ pub async fn add_check(State(state): State<Shared>, Extension(p): Extension<Prin
 /// `PUT /api/workbooks/{id}/checks/{check} {name, sql, description?}` (editors)
 pub async fn update_check(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, check)): Path<(String, String)>, Json(b): Json<CheckBody>) -> ApiResult<Json<Value>> {
     let space = allowed(&state, &p, &id, Cap::Edit).await?;
+    sql_allowed(&state)?;
     let actor = p.actor();
     let c2 = check.clone();
     let saved = on_workbook(&state, &id, Class::Interactive, move |wb| {

@@ -55,7 +55,11 @@ archive someone else made or from a data directory someone else could write to.
 
 Refuses every operation that runs user-written SQL: the SQL console, saved queries, tables from
 queries, SQL formula columns (adding or changing one) and SQL functions (testing or publishing),
-also when a saved query or SQL function is taken in from a space library.
+also when a saved query or SQL function is taken in from a space library. The same holds for
+SQL written for governed changes: tie-out checks (adding or changing one), exposure budgets
+written as an expression, and agents' SQL (`run_query`, `explain_query`, `query_lake` with a
+query, and proposals written in SQL); a SQL changeset proposed before SQL was turned off cannot
+be approved. Checks and saved queries written earlier still run.
 Spreadsheet formulas, no-code analysis and Python functions stay available. A new column's type
 must be one of the import types (`BIGINT`, `VARCHAR`, `DECIMAL(p,s)`, …), never an expression.
 

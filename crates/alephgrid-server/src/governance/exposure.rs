@@ -543,6 +543,10 @@ pub mod routes {
                 }
                 state.auth.require_recent_auth(&p, "change an agent connection's exposure budgets")?;
                 let mut list = b.budgets;
+                // A total or per-key budget is a SQL expression someone wrote (SEC.10).
+                if !state.config.allow_sql && list.iter().any(|b| b.valuation().is_some()) {
+                    anyhow::bail!(crate::auth::bad_request("SQL is disabled on this server: a budget can follow a key figure, not an expression"));
+                }
                 super::validate(&mut list, |budget| {
                     // The workbook must be in the connection's space; anything else is "not found".
                     let space = state.workbook_space(&budget.workbook).map_err(|_| crate::auth::not_found(format!("workbook {} not found", budget.workbook)))?;

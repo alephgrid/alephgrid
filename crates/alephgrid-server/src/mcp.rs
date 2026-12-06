@@ -1380,6 +1380,10 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             on(Box::new(move |s, _a| Ok(json!({ "connections": crate::governance::lake::list(&s.auth.store, &space)? })))).await
         }
         "browse_lake" | "query_lake" => {
+            // A query over the lake source is SQL the agent wrote (SEC.10).
+            if name == "query_lake" && !state.config.allow_sql && args.get("sql").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                return Err(tool_err("SQL is disabled on this server", "read the source without sql"));
+            }
             let cid = arg(args, "connection")?.to_string();
             let conn = {
                 let (s, c) = (state.clone(), cid.clone());

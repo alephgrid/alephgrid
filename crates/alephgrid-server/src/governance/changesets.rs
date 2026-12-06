@@ -102,8 +102,22 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
     })
 }
 
+/// Whether an operation runs SQL that someone wrote: refused, like the SQL console, while
+/// `--disable-sql` is on (SEC.10).
+fn runs_sql(op: &ChangeOp) -> bool {
+    matches!(op, ChangeOp::SqlChange { .. } | ChangeOp::CreateTableFromQuery { .. })
+}
+
+fn sql_allowed(state: &Shared, op: &ChangeOp) -> Result<()> {
+    if runs_sql(op) && !state.config.allow_sql {
+        bail!(crate::auth::bad_request("SQL is disabled on this server"));
+    }
+    Ok(())
+}
+
 /// Preview an agent's operation and record it as a pending changeset.
 pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: Proposal) -> Result<Value> {
+    sql_allowed(state, &p.op)?;
     if p.title.trim().is_empty() || p.title.chars().count() > 200 {
         bail!(crate::auth::bad_request("give the change a title (1 to 200 characters) that says what it does"));
     }
@@ -450,6 +464,10 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     // The changeset as the person decides on it: who proposed it (separation of duties), the
     // effect, and the facts the space's rules match on.
     let current = on_workbook(state, workbook, Class::Interactive, move |wb| wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))).await?;
+    // Approving runs the proposed SQL (proposed before SQL was turned off, say).
+    if approve {
+        sql_allowed(state, &current.op)?;
+    }
     let (proposer, reviewed) = (current.proposer.clone(), current.effect.digest.clone());
     // The decision as the owner receives it (EA.9.1): what a passkey signed, else what the
     // person was shown now.

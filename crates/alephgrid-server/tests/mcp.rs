@@ -765,3 +765,50 @@ async fn evidence_figures_and_exposure_govern_agent_changes() {
     assert_eq!(figs["figures"][0]["value"], json!(311250.0 + 20.0 + 5.0 - 2000.0), "{figs}");
     server.stop().await;
 }
+
+/// SEC.10: with SQL disabled, an agent reaches no SQL through a proposal or a lake query, a
+/// SQL changeset proposed while SQL was on cannot be approved, and people cannot add a SQL
+/// check or an exposure budget written as an expression. Proposals that are not SQL stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn disable_sql_covers_proposals_lake_queries_checks_and_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let pending = mcp.tool("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = 0 WHERE id = 1", "title": "Zero one order" })).await;
+    let cs = pending["changeset"].as_str().unwrap().to_string();
+    let (_, agents) = server.get("/api/agents").await;
+    let cid = agents.as_array().unwrap().iter().find(|c| c["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    let token = mcp.token.clone();
+    server.stop().await;
+
+    let server = TestServer::start_with(dir.path(), |c| c.allow_sql = false).await;
+    let mut mcp = Mcp { url: server.url("/mcp"), token, http: server.http.clone(), next: 0 };
+    for (tool, args) in [
+        ("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = 1 WHERE id = 2", "title": "SQL change" })),
+        ("propose_table_from_query", json!({ "workbook": a, "name": "copy", "sql": "SELECT * FROM orders", "title": "SQL table" })),
+        ("query_lake", json!({ "connection": "nope", "sql": "SELECT 1 FROM src" })),
+    ] {
+        let e = mcp.tool_error(tool, args).await;
+        assert!(e.contains("SQL is disabled"), "{tool}: {e}");
+    }
+    // Appending rows is not SQL.
+    let p = mcp.tool("propose_append_rows", json!({ "workbook": a, "table": "orders", "columns": ["id", "region", "amount"], "rows": [[1000, "east", 5]], "title": "One more order" })).await;
+    assert!(p["changeset"].is_string(), "{p}");
+    // The SQL changeset proposed before cannot be approved now; rejecting it is not SQL.
+    let decide = format!("/api/workbooks/{a}/changesets/{cs}/decide");
+    let (status, body) = server.send(reqwest::Method::POST, &decide, Some(json!({ "approve": true }))).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("SQL is disabled"), "{body}");
+    let (_, body) = server.send(reqwest::Method::POST, &decide, Some(json!({ "approve": false }))).await;
+    assert!(!body.to_string().contains("SQL is disabled"), "{body}");
+    // A check is a query; a total budget is an expression.
+    let (status, body) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/checks"), Some(json!({ "name": "c", "sql": "SELECT true AS ok" }))).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("SQL is disabled"), "{body}");
+    let budget = json!({ "budgets": [{ "name": "Amount added", "workbook": a, "kind": "total", "table": "orders", "expr": "sum(coalesce(new.amount, 0) - coalesce(old.amount, 0))",
+        "direction": "increase", "limit": 30, "window_days": 7, "action": "refuse", "unit": "$" }] });
+    let (status, body) = server.send(reqwest::Method::PUT, &format!("/api/agents/{cid}/exposure"), Some(budget)).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("SQL is disabled"), "{body}");
+    server.stop().await;
+}

@@ -88,8 +88,10 @@ the result was issued.
 
 - Connections read as a viewer. Changes are only proposed (changesets and saved queries) and
   applied when a person approves them. Changing statements, file access and network access in
-  the SQL an agent reads with are refused by the server's SQL policy. `--disable-sql` turns
-  `run_query` off.
+  the SQL an agent reads with are refused by the server's SQL policy. `--disable-sql` turns off
+  `run_query`, `explain_query`, `query_lake` with `sql`, and proposals written in SQL
+  (`propose_saved_query`, `propose_sql_change`, `propose_table_from_query`); a SQL changeset
+  proposed earlier cannot be approved while it is on.
 - Agent tokens work only at `/mcp`. Session cookies and service tokens are refused there. Pages
   from other sites cannot post to it.
 - Cell contents and query results are data. The server's instructions tell agents so, and
