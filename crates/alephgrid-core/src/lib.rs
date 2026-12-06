@@ -15,6 +15,7 @@ pub use analysis::*;
 pub mod catalog;
 pub mod changeset;
 pub mod sampling;
+pub mod provenance;
 pub mod checks;
 pub mod figures;
 pub mod locks;
@@ -50,6 +51,7 @@ mod workbook;
 
 pub use model::*;
 pub use changeset::{ChangeOp, Changeset, Effect, NewChangeset, TableEffect};
+pub use provenance::{Outcome, Overwritten};
 pub use checks::{Check, CheckResult};
 pub use figures::{FigureImpact, FigureSource, FigureValue, GroupValues, KeyAmount, KeyFigure, PeriodChange, RevertGroup, RevertRefusal, Valuation, ValuationResult};
 pub use premises::{Premise, PremiseCheck, PremiseTable, TableChange};

@@ -18,5 +18,6 @@ pub mod premises;
 pub mod runs;
 pub mod sampling;
 pub mod scopes;
+pub mod trust;
 pub mod warehouse;
 pub mod plane;

@@ -127,6 +127,12 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
     };
     let rules_after = rules.clone();
+    // Earned trust (F2): the space's guard, with the workbook's latest outcomes counted first.
+    super::trust::drain(state, &conn.space_id, workbook).await;
+    let trust_policy = {
+        let (s, sp) = (state.clone(), conn.space_id.clone());
+        tokio::task::spawn_blocking(move || super::trust::policy(&s.auth.store, &sp)).await??
+    };
     // The run's reads of this workbook: the evidence this change relies on (F1). The
     // connection's exposure budgets for this workbook (F3): their valuations run in the preview.
     let run_id = super::runs::touch(&conn.id, p.run.as_deref());
@@ -140,7 +146,13 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         .await??
     };
     let (st, conn_id, label, wb_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string());
-    let (cs, auto, exposure, numbers) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool)> {
+    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>);
+    let (cs, auto, exposure, numbers, superseded, contested) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
+        // A revision supersedes a changeset of the same connection; any other is not found.
+        let prev = match supersedes.as_deref() {
+            Some(id) => Some(wb.changeset(id)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("supersedes names no changeset of this connection"))?),
+            None => None,
+        };
         // Evidence that moved since it was read refuses the proposal: nothing is recorded.
         let premises = super::premises::at_proposal(&st, &wb_id, wb, &premises)?;
         // Amounts may be named to the agent only when nothing is masked for it.
@@ -162,6 +174,9 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if let (Some(RuleAction::Block), Some(r)) = (route.action(), &route.rule) {
             bail!(crate::auth::bad_request(format!("the space's approval rule {:?} refuses this change; nothing was recorded", r.name)));
         }
+        // The overwrite guard: refuse here, or say what a reviewer sees as contested.
+        let contested = super::trust::guard(&st.auth.store, &trust_policy, &wb_id, &who, &effect.overwrites)?;
+        let superseded = prev.filter(|c| matches!(c.state.as_str(), "pending" | "stale"));
         // Exposure budgets (F3): checked and reserved in the control database, in one
         // transaction, before the changeset is recorded; a `refuse` budget past its limit
         // refuses the proposal.
@@ -188,13 +203,21 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if let (Some(RuleAction::AutoApprove), Some(r), "pending", false) = (route.action(), route.rule, cs.state.as_str(), over) {
             let decider = format!("policy:{}", r.id);
             return match wb.apply_changeset(&cs.id, &decider) {
-                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers)),
-                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers)),
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested)),
+                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested)),
             };
         }
-        Ok((cs, None, exposure, numbers))
+        Ok((cs, None, exposure, numbers, superseded, contested))
     })
     .await?;
+    // The changeset it revises leaves the inbox too, and counts as superseded (F2).
+    if let Some(prev) = &superseded {
+        let (s, i, by) = (state.clone(), prev.id.clone(), proposer.clone());
+        let r = json!({ "reason": "revised", "superseded_by": cs.id });
+        let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "withdrawn", &by, Some(&r))).await;
+        super::trust::label_changeset(state, &conn.space_id, workbook, prev, "superseded");
+        notify(state, workbook, &prev.id, "withdrawn");
+    }
     // The inbox index (control database).
     {
         let (s, c, w, cs2) = (state.clone(), conn.id.clone(), workbook.to_string(), cs.clone());
@@ -204,7 +227,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             // pending changesets), and what it moves.
             let read: std::collections::BTreeSet<String> = cs2.effect.premises.iter().flat_map(|p| p.tables.iter().map(|t| t.table.to_lowercase())).collect();
             let figures: Vec<Value> = cs2.effect.figures.iter().filter_map(|f| Some(json!({ "name": f.name, "unit": f.unit, "delta": f.delta()?, "before": f.before }))).collect();
-            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures });
+            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures, "supersedes": cs2.supersedes });
             s.auth.store.create_proposal(&cs2.id, &c, op_id.as_deref(), &w, "changeset", &cs2.title, &payload, cs2.effect.base_revision)
         })
         .await??;
@@ -215,6 +238,9 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, &st, &by, Some(&r))).await;
     }
     let mut auto_receipt = None;
+    if cs.state == "applied" {
+        super::trust::label_changeset(state, &conn.space_id, workbook, &cs, "approved");
+    }
     if let Some((rule, revision)) = &auto {
         if let Ok(h) = state.get(workbook) {
             let _ = h.events.send(crate::ws::Event::TablesChanged { origin: 0, revision: *revision });
@@ -263,16 +289,20 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     }
     let failed: Vec<&str> = cs.effect.failed_checks().map(|c| c.name.as_str()).collect();
     let over: Vec<String> = exposure.iter().filter(|l| l.over).map(|l| super::exposure::over_sentence(l, numbers)).collect();
-    v["note"] = if !over.is_empty() && failed.is_empty() {
-        json!(format!("Nothing has changed. It is recorded, but it cannot be approved while {}. Make it smaller, or wait for the budget's window to move on.", over.join("; and ")))
+    let note = if !over.is_empty() && failed.is_empty() {
+        format!("Nothing has changed. It is recorded, but it cannot be approved while {}. Make it smaller, or wait for the budget's window to move on.", over.join("; and "))
     } else if failed.is_empty() {
-        json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.")
+        "Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.".to_string()
     } else {
-        json!(format!(
+        format!(
             "Nothing has changed. With this change the workbook's checks {} fail (see checks), so it cannot be approved as it is. Fix the change and propose it again with supersedes.",
             failed.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ")
-        ))
+        )
     };
+    v["note"] = json!(match &contested {
+        Some(c) => format!("{note} {c}"),
+        None => note,
+    });
     Ok(v)
 }
 
@@ -544,6 +574,12 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     }
     notify(state, workbook, id, &cs_state);
     super::plane::changeset_event(state, workbook, id, &cs_state, None, None);
+    // Earned trust (F2): what happened to the agent's change.
+    match cs_state.as_str() {
+        "applied" => super::trust::label_changeset(state, &space.id, workbook, &current, "approved"),
+        "rejected" => super::trust::label_changeset(state, &space.id, workbook, &current, "rejected"),
+        _ => {}
+    }
     let action = match cs_state.as_str() {
         "applied" => "changeset_applied",
         "stale" => "changeset_stale",
@@ -710,7 +746,12 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
     let space = tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)).await??;
     let (id2, a, w) = (id.to_string(), p.actor(), workbook.to_string());
-    let v = on_workbook(state, workbook, Class::Bulk, move |wb| Ok(view(&w, &wb.revert_changeset(&id2, &a)?))).await?;
+    let (v, reverted) = on_workbook(state, workbook, Class::Bulk, move |wb| {
+        let cs = wb.revert_changeset(&id2, &a)?;
+        Ok((view(&w, &cs), cs))
+    })
+    .await?;
+    super::trust::label_changeset(state, &space.id, workbook, &reverted, "reverted");
     let (s, i, a) = (state.clone(), id.to_string(), p.actor());
     let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "reverted", &a, None)).await;
     if let Ok(h) = state.get(workbook) {
@@ -777,6 +818,12 @@ pub mod routes {
         let policy = crate::http::blocking(move || policy_view(&s, &sp, &w, &c2)).await;
         if let Ok(pv) = policy {
             v["policy"] = pv;
+        }
+        // Earned trust (F2): the proposer's record on what it writes, and what it overwrites.
+        super::super::trust::drain(&state, &space.id, &id).await;
+        let (s, w, sp, c2) = (state.clone(), id.clone(), space.id.clone(), c.clone());
+        if let Ok(tv) = crate::http::blocking(move || super::super::trust::review_view(&s.auth.store, &sp, &w, &c2)).await {
+            v["trust"] = tv;
         }
         // Sampled sign-off (F1): people see the sampled rows; everyone sees the seed once decided.
         let (s, w, sp, c2, person) = (state.clone(), id.clone(), space.id.clone(), c.clone(), p.is_person());

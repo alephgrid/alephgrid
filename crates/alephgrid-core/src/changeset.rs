@@ -160,6 +160,10 @@ pub struct Effect {
     /// proposal on exactly the rows the digest covers; not part of the digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub valuations: Vec<crate::figures::ValuationResult>,
+    /// Values other writers set that the change overwrites, per column and writer (the
+    /// overwrite guard compares their records, `provenance.rs`). Not part of the digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overwrites: Vec<crate::provenance::Overwritten>,
 }
 
 impl Effect {
@@ -371,6 +375,7 @@ impl Workbook {
             let (keep, on_keep, targets) = (&mut keep, &mut on_keep, &targets);
             let ran = self.mutate(m.clone(), None, move |wb| {
                 let snaps = wb.snapshot(targets, op, scoped)?;
+                wb.overwrites = Some(Vec::new());
                 let out = wb.run_change(op);
                 let hook = wb.scope_hook.take();
                 let out = out.and_then(|v| match hook {
@@ -380,6 +385,7 @@ impl Workbook {
                 // On an error the transaction is taken back, copies included, and the error
                 // stays the change's own.
                 let (mut effect, diffs) = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
+                effect.overwrites = wb.overwrites.take().unwrap_or_default();
                 // Valuations read the copies; a measured preview always rolls back, which
                 // drops them.
                 if measures.is_none() {
@@ -409,6 +415,7 @@ impl Workbook {
                 Ok(Value::Null)
             });
             self.scope_hook = None;
+            self.overwrites = None;
             match ran {
                 Ok(c) => return Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, Some(c))),
                 Err(e) if e.downcast_ref::<Held>().is_some() => return Ok((captured.ok_or_else(|| anyhow!("no effect was captured"))?, None)),
@@ -645,7 +652,7 @@ impl Workbook {
         }
         let joined = parts.join("\n");
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
-        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![] }, diffs))
+        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![], overwrites: vec![] }, diffs))
     }
 
     /// Columns whose values differ between the updated rows after (`after`) and before
@@ -745,6 +752,8 @@ impl Workbook {
         let m = Mutation { id: None, op: "apply_changeset", actor: Some(approver), summary };
         let cid = cs.id.clone();
         let who = approver.to_string();
+        // The cells it sets are the proposing agent's, by this changeset (provenance.rs).
+        self.txn_writer = Some((cs.proposer.clone(), Some(cs.id.clone())));
         let ran = self.capture_change(m, &cs.op, 50, |e| e.digest == reviewed && e.failed_checks().next().is_none(), move |wb, _e, rev| {
             let n = wb.conn.execute(
                 "UPDATE _rf_changesets SET state = 'applied', decided_by = ?, decided_at = ?, applied_revision = ? WHERE id = ? AND state = 'pending'",
@@ -755,6 +764,7 @@ impl Workbook {
             }
             Ok(())
         });
+        self.txn_writer = None;
         match ran {
             Ok((_, Some(c))) => Ok(Ok((self.changeset(id)?.context("changeset vanished")?, c))),
             Ok((effect, None)) => {

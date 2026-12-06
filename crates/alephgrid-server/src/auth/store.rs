@@ -160,6 +160,18 @@ CREATE TABLE IF NOT EXISTS changeset_samples(
     workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, digest VARCHAR NOT NULL, seed VARCHAR NOT NULL, commitment VARCHAR NOT NULL,
     commit_seq BIGINT, rule VARCHAR NOT NULL, terms VARCHAR NOT NULL, planned BIGINT NOT NULL, draw VARCHAR NOT NULL,
     marks VARCHAR NOT NULL DEFAULT '{}', created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS trust_counters(
+    space_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, table_name VARCHAR NOT NULL, column_name VARCHAR NOT NULL, writer VARCHAR NOT NULL,
+    writes BIGINT NOT NULL DEFAULT 0, approved BIGINT NOT NULL DEFAULT 0, rejected BIGINT NOT NULL DEFAULT 0, reverted BIGINT NOT NULL DEFAULT 0,
+    overwritten BIGINT NOT NULL DEFAULT 0, superseded BIGINT NOT NULL DEFAULT 0, updated_at BIGINT NOT NULL,
+    PRIMARY KEY (workbook, table_name, column_name, writer));
+CREATE TABLE IF NOT EXISTS trust_labels(
+    workbook VARCHAR NOT NULL, ref_id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, column_name VARCHAR NOT NULL, writer VARCHAR NOT NULL,
+    outcome VARCHAR NOT NULL, at_ms BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS trust_watermarks(workbook VARCHAR PRIMARY KEY, revision BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS trust_policy(
+    space_id VARCHAR PRIMARY KEY, guard VARCHAR NOT NULL, window_days BIGINT NOT NULL, min_outcomes BIGINT NOT NULL,
+    updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);

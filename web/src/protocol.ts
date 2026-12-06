@@ -1532,6 +1532,46 @@ strata_column?: string,
  */
 bands?: number, };
 
+export type Guard = "off" | "flag" | "refuse";
+
+export type TrustPolicy = { guard: Guard, 
+/**
+ * A person's overwrite within this many days counts against the earlier writer (1 to 365).
+ */
+window_days: number, 
+/**
+ * Outcomes before a record counts (1 to 1,000).
+ */
+min_outcomes: number, updated_by?: string, updated_at?: number, };
+
+export type Trust = { writer: string, workbook: string, table: string, 
+/**
+ * The column, or `*` for rows added or deleted.
+ */
+column: string, writes: number, approved: number, rejected: number, reverted: number, overwritten: number, superseded: number, 
+/**
+ * writes − reverted − overwritten.
+ */
+kept: number, 
+/**
+ * writes + rejected.
+ */
+decided: number, 
+/**
+ * kept / decided, when anything was decided.
+ */
+rate?: number, 
+/**
+ * At least the space's minimum of outcomes.
+ */
+established: boolean, };
+
+export type Overwritten = { table: string, column: string, 
+/**
+ * `agent:<connection>`, `user:<id>`, `local` or another actor.
+ */
+writer: string, cells: number, };
+
 export type Stratum = { 
 /**
  * `update`, `insert` or `delete`.

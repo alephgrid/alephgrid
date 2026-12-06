@@ -29,6 +29,9 @@
 //! * **11** (docs/GOVERNED_SCALE_PLAN.md track B): `_rf_checks`, tie-out checks every
 //!   changeset must pass; `_rf_period_locks`, periods of a table that no change may touch.
 //!
+//! * **12** (docs/GOVERNED_SCALE_PLAN.md F2): `_rf_provenance`, the last writer of each cell a
+//!   table change set; `_rf_outcomes`, what happened to what writers wrote (see `provenance.rs`).
+//!
 //! Opening an older file keeps a copy of it (`<file>.v<N>.bak`) and migrates it in one
 //! transaction. There is no downgrade: the copy is the only way back. Opening a file
 //! written by a newer format is refused.
@@ -42,7 +45,7 @@ use crate::faults;
 use crate::sql::{ident, lit};
 
 /// The format this build writes.
-pub const FORMAT: u32 = 11;
+pub const FORMAT: u32 = 12;
 /// Spacing of `_rf_ord` values for rows written in order, leaving room for inserts.
 pub const ORD_GAP: i64 = 1 << 20;
 /// History entries kept; a mutation id older than this many revisions can be applied again.
@@ -324,9 +327,20 @@ CREATE TABLE IF NOT EXISTS _rf_period_locks(
     rows BIGINT NOT NULL, digest VARCHAR NOT NULL, note VARCHAR NOT NULL DEFAULT '', author VARCHAR NOT NULL, created_at BIGINT NOT NULL);
 ";
 
+/// Format 12: who wrote each cell and what happened to it (crate::provenance). No primary keys
+/// (see [`V2_SCHEMA`]).
+const V12_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_provenance(
+    table_name VARCHAR NOT NULL, row_id BIGINT NOT NULL, column_name VARCHAR NOT NULL, writer VARCHAR NOT NULL,
+    changeset VARCHAR, at_ms BIGINT NOT NULL, revision BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_outcomes(
+    revision BIGINT NOT NULL, at_ms BIGINT NOT NULL, writer VARCHAR NOT NULL, changeset VARCHAR, table_name VARCHAR NOT NULL,
+    column_name VARCHAR NOT NULL, outcome VARCHAR NOT NULL, cells BIGINT NOT NULL, prev_revision BIGINT, prev_at_ms BIGINT);
+";
+
 fn create_fresh(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
-        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA} {V11_SCHEMA}
+        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA} {V11_SCHEMA} {V12_SCHEMA}
          ALTER TABLE _rf_tables ADD COLUMN data_rev BIGINT NOT NULL DEFAULT 0;
          INSERT INTO _rf_meta VALUES ('format', '{FORMAT}'), ('revision', '0');
          COMMIT;"
@@ -377,6 +391,10 @@ fn migrate(conn: &Connection, from: u32) -> Result<()> {
         if from < 11 {
             conn.execute_batch(V11_SCHEMA)?;
             meta_set(conn, "format", "11")?;
+        }
+        if from < 12 {
+            conn.execute_batch(V12_SCHEMA)?;
+            meta_set(conn, "format", "12")?;
         }
         faults::check("migrate")?;
         Ok(())
@@ -617,6 +635,7 @@ pub fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<()> {
     conn.execute("UPDATE _rf_tables SET table_name = ?, gen = gen + 1 WHERE table_name = ?", duckdb::params![to, from])?;
     conn.execute("UPDATE _rf_materialized SET table_name = ? WHERE table_name = ?", duckdb::params![to, from])?;
     conn.execute("UPDATE _rf_undo SET table_name = ? WHERE table_name = ?", duckdb::params![to, from])?;
+    crate::provenance::rename_table(conn, from, to)?;
     Ok(())
 }
 
@@ -624,6 +643,7 @@ pub fn forget_table(conn: &Connection, table: &str) -> Result<()> {
     conn.execute("DELETE FROM _rf_tables WHERE table_name = ?", [table])?;
     conn.execute("DELETE FROM _rf_materialized WHERE table_name = ?", [table])?;
     conn.execute("DELETE FROM _rf_undo WHERE table_name = ?", [table])?;
+    crate::provenance::forget(conn, table)?;
     crate::undo::drop_unused(conn)?;
     Ok(())
 }
@@ -686,6 +706,8 @@ pub fn record(conn: &Connection, mutation_id: Option<&str>, op: &str, actor: Opt
     conn.execute("UPDATE _rf_query_versions SET revision = ? WHERE revision = -1", [next as i64])?;
     if next > HISTORY_KEEP {
         conn.execute("DELETE FROM _rf_history WHERE revision <= ?", [(next - HISTORY_KEEP) as i64])?;
+        // Outcomes the server has not read by then are dropped with the history (provenance.rs).
+        conn.execute("DELETE FROM _rf_outcomes WHERE revision <= ?", [(next - HISTORY_KEEP) as i64])?;
     }
     Ok(next)
 }

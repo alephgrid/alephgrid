@@ -11,6 +11,7 @@ import { readOnly } from "./roles";
 import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
+import { trustSection } from "./trust";
 import { personName, shortDay, shortStamp as stamp } from "./format";
 import type { ExposureLine, Premise, TableChange } from "./protocol";
 import { icon } from "./icons";
@@ -366,6 +367,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       exposureSection(cs),
       evidenceSection(cs, navigate),
       pending ? policySection(cs) : null,
+      trustSection(cs.trust, who(cs)),
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
       cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
       cs.state === "applied" || cs.state === "reverted" ? null : el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),

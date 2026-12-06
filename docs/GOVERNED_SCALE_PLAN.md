@@ -428,6 +428,53 @@ values are ever shown: every sampled row is a real row of the change.
 - Left for later: weighting by amount (monetary-unit sampling), expanding a sample in steps, and
   splitting the rows marked wrong into their own changeset.
 
+**F2. Earned trust and the overwrite guard (N09).** Every writer (an agent connection, a
+person, a sync) earns a record per column from what happened to what it wrote. An owner can let
+the record decide: a change that would overwrite values set by a writer with a better record on
+the column is refused or flagged.
+
+*Built.*
+
+- Outcomes: `approved` (applied, by a person or a rule; each is also a write), `rejected`,
+  `superseded` (the agent revised it: shown, not counted), `reverted` (applied, then taken
+  back), `overwritten` (a person replaced what it wrote within the space's window, default 30
+  days), and `written` (a person's or a sync's own edits). Column `*` stands for rows added or
+  deleted. Kept = writes − reverted − overwritten, out of writes + rejected; a record counts from
+  5 outcomes (owner-set). A writer without one counts as below any writer with one.
+- Cell provenance (storage format 12, `alephgrid_core::provenance`): `_rf_provenance` holds the
+  last writer of each cell a table change set, `(table, row id, column)` or `(table, row id, *)`
+  for every cell of an added row. It is kept where every table change records its undo copies, so
+  people's edits, SQL changes, added rows and applied changesets are covered. An applied
+  changeset's cells are its agent's, with the changeset id, whoever approved it. The work is one
+  set-based pass over the cells a change sets; a change of more than 1,000,000 cells, or one too
+  large to undo, forgets the table's provenance instead, so no stale writer is reported. Undo
+  forgets what the undone change wrote. Renames follow the table and the column.
+- Outcome log: `_rf_outcomes` in the workbook, written in the same transaction: `written` per
+  column and change, and `overwritten` when a person sets cells another writer set (grouped by
+  that earlier write, with its revision and time). Pruned with the history (10,000 revisions).
+- Counters (`governance/trust.rs`, control database): `trust_counters` per workbook, table,
+  column and writer; `trust_labels` makes each outcome count once (keyed by the changeset, or
+  `rev:<n>` outside changesets); `trust_watermarks` per workbook. Decisions label at once
+  (apply, rejection, revert, a revision that supersedes). The workbook's outcome log is read past
+  the watermark when a change in that workbook is proposed or reviewed. No ledger or history scan:
+  a proposal costs the new outcomes since the last read plus one counter lookup per column and
+  writer. Overwrite and revert labels also go to the receipt ledger (kind `outcome`).
+- Guard (`trust_policy`, per space: `off` by default, `flag` or `refuse`; the window and the
+  minimum outcomes): the preview computes which values of other writers the change overwrites
+  (`effect.overwrites`, per column and writer; not part of the digest; agents never see who).
+  `refuse` turns a contested change away at proposal with a plain reason and records nothing;
+  `flag` records it, tells the agent a reviewer sees it as contested, and the review page lists
+  the contested values with both records. `GET/PUT /api/spaces/{id}/trust` (PUT: owners, people
+  only, recent sign-in, a `decision` receipt). UI: space *Settings → Overwrite guard…*.
+- Where people see it: the review page's *Track record* ("this agent's changes to `status` were
+  kept 97% of the time (33 of 34)") and *Contested* sections; Agent connections shows each
+  connection's record in its row and per column under *Record* (`GET /api/agents/{id}/trust`).
+- A revision may supersede only a changeset of the same connection; another id is "not found".
+- Tests: `alephgrid-core` `tests/changesets.rs` (`provenance_follows_writers_and_outcomes`), the
+  rate and comparison in `governance::trust::tests`.
+- Left for later: time decay of old outcomes, imported outcome tables (appeal results), approver
+  scorecards, a per-cell badge in the redline, and rule conditions on a writer's record.
+
 ## Track E: connect to where the data lives (F06, F08)
 
 This widens the server's network surface, so it starts after tracks A to D land.

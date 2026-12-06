@@ -204,6 +204,8 @@ impl Workbook {
         // Period locks (locks.rs): the rows the change targets, before it runs.
         self.refuse_locked(table, &format!("SELECT * FROM main.{t} WHERE {condition}"))?;
         if count(&self.conn, &format!("SELECT count(*) FROM main.{t} WHERE {condition}"))? > MAX_UNDO_ROWS {
+            // Too large to keep, and too large to track who wrote what (provenance.rs).
+            crate::provenance::forget(&self.conn, table)?;
             return Ok(None);
         }
         let before = side_table(self.txn_revision, "b");
@@ -220,6 +222,8 @@ impl Workbook {
         // Period locks (locks.rs): the rows the change changed or added, after it ran.
         self.refuse_locked(table, &format!("SELECT * FROM main.{} WHERE {condition}", ident(table)))?;
         let Some(Capture { table, before }) = capture else { return Ok(()) };
+        // Who set these cells (provenance.rs), before anything below can return early.
+        self.record_provenance(&table, condition, &cells)?;
         let revision = self.txn_revision;
         // Two undoable changes in one transaction cannot be taken back separately: neither is.
         let twice = count(&self.conn, &format!("SELECT count(*) FROM _rf_undo WHERE revision = {revision}"))? > 0;
@@ -383,6 +387,8 @@ impl Workbook {
             )? as u64);
         }
         storage::touch_table(conn, &e.table)?;
+        // What the undone change wrote has no writer of record any more.
+        crate::provenance::forget_revision(conn, &e.table, e.revision)?;
         if removed > 0 || restored > 0 {
             // Rows moved: views and the position index are rebuilt on next use.
             storage::update_table(conn, &e.table, None, Some(false))?;

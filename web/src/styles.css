@@ -1271,6 +1271,9 @@ dialog progress, .dialog progress { width: 100%; }
 .agent-usage-cell { display: block; margin-top: 8px; }
 .agent-usage { display: grid; gap: 4px; max-width: 360px; }
 .agent-usage .eyebrow { margin: 0; }
+.agent-record { display: block; margin-top: 4px; font-size: 12px; }
+.trust-contested { margin-top: 12px; }
+.trust-contested .eyebrow { margin: 0 0 4px; }
 .usage-line { display: flex; align-items: center; gap: 8px; font: 12px var(--font-mono); color: var(--muted); }
 .usage-bar { flex: none; width: 96px; height: 4px; background: var(--grid-line); border: 1px solid var(--border); }
 .usage-fill { display: block; height: 100%; background: var(--text); }

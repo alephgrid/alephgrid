@@ -216,7 +216,7 @@ pub fn bindings() -> String {
         alephgrid_core::RevertRefusal,
         crate::governance::exposure::ExposureKind, crate::governance::exposure::Direction, crate::governance::exposure::ExposureAction, crate::governance::exposure::ExposureBudget,
         crate::governance::exposure::ExposureLine, crate::governance::exposure::BudgetUsage,
-        crate::governance::policy::RuleAction, crate::governance::policy::RuleMatch, crate::governance::policy::PolicyRule, crate::governance::policy::SpacePolicy, crate::governance::policy::Approval, crate::governance::policy::SampleRule,
+        crate::governance::policy::RuleAction, crate::governance::policy::RuleMatch, crate::governance::policy::PolicyRule, crate::governance::policy::SpacePolicy, crate::governance::policy::Approval, crate::governance::policy::SampleRule, crate::governance::trust::Guard, crate::governance::trust::TrustPolicy, crate::governance::trust::Trust, alephgrid_core::Overwritten,
         alephgrid_core::sampling::Stratum, alephgrid_core::sampling::SampledRow, alephgrid_core::sampling::SampleDraw, alephgrid_core::sampling::SampleDecision, alephgrid_core::sampling::SampleEvaluation,
         BackupListing, BackupStatus, Verified,
         ControlSpace, ControlMember, ControlAgent, ControlToken, ControlBackups, ControlsReport,

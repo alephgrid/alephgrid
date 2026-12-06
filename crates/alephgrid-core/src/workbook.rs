@@ -59,6 +59,11 @@ pub struct Workbook {
     pub(crate) scope_hook: Option<crate::changeset::ScopeHook>,
     /// While a capture draws the sample of a sampled sign-off (see `sampling.rs`).
     pub(crate) sample_hook: Option<crate::sampling::SampleHook>,
+    /// Who writes the change in progress when it is not its actor: the agent that proposed an
+    /// applied changeset, with the changeset id (see `provenance.rs`).
+    pub(crate) txn_writer: Option<(String, Option<String>)>,
+    /// While a capture runs: values written by others that the change overwrites.
+    pub(crate) overwrites: Option<Vec<crate::provenance::Overwritten>>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -161,7 +166,7 @@ impl Workbook {
         sheets.set_table_cells(storage::table_cells(&conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
         let layouts = storage::meta_get(&conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
         sheets.set_layouts(layouts, storage::revision(&conn)?);
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -996,6 +1001,7 @@ impl Workbook {
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table_column(f, table, name, new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             crate::labels::rename_column(&wb.conn, table, name, new_name)?;
+            crate::provenance::rename_column(&wb.conn, table, name, new_name)?;
             wb.rewrite_saved_views(table, |spec, widths| {
                 for k in &mut spec.sort {
                     if k.column == name {

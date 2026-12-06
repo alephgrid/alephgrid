@@ -142,6 +142,12 @@ person the agent acts for unless an owner allows self-approval.
   was proposed and committed in the receipt ledger first; agents never see the sample. The marks
   decide: approval, a full review the approver confirms, or rejection. The decision receipt holds
   the seed, the rows and the math (docs/GOVERNED_SCALE_PLAN.md F1).
+* **Earned trust and the overwrite guard** (owners, *Settings → Overwrite guard…*,
+  `GET/PUT /api/spaces/{id}/trust`): each writer earns a record per column from what happened to
+  what it wrote (kept, rejected, reverted, overwritten by a person within 30 days). With the guard
+  on, a change that would overwrite values a better-kept writer set is flagged on its review page
+  or refused at proposal. The review page and Agent connections show the records
+  (docs/GOVERNED_SCALE_PLAN.md F2).
 * **Tie-out checks** (editors) and **period locks** (people who decide, recent sign-in), per
   workbook under *Checks and locks…*: checks must pass for a change to apply; locked periods
   cannot be changed by anyone until the lock is removed. Locks leave receipts with a proof.

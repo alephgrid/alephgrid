@@ -12,6 +12,7 @@ import type { AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Lab
 import { shortDay, shortStamp } from "./format";
 import { LABELS, labelChip, labelName } from "./labels";
 import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
+import { recordDialog, recordLine, trustApi } from "./trust";
 
 /** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
 export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
@@ -332,6 +333,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
         ` · last used ${when(c.last_used)}`),
       el("span", { role: "cell", class: "agent-actions" },
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
+        el("button", { class: "btn btn-small", type: "button", "aria-label": `Record of ${c.name}`, title: "How often its changes were kept", onclick: () => recordDialog(c.name, c.id, workbooks) }, "Record"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Limits of ${c.name}`, title: `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
         c.revoked_at || !c.scopes.includes("propose") ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Exposure budgets of ${c.name}`, title: `What ${c.name}'s changes may move`, onclick: () => exposureDialog(c, workbooks, () => void render()) }, "Exposure"),
@@ -340,11 +342,12 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
           await render();
         } }, "Revoke"))))
       : [el("p", { class: "muted agents-empty" }, "No agent connections yet.", " Create one below; its token is shown once, with setup lines for Claude Code and other MCP clients.")]));
-    // Today's reads against each live connection's budget.
+    // Today's reads against each live connection's budget, and its earned record (F2).
     for (const c of all.filter((x) => !x.revoked_at)) {
       api.agentUsage(c.id).then((u) => usageCells.get(c.id)?.prepend(usageView(u))).catch(() => {});
       // What its changes used of its exposure budgets.
       if (c.scopes.includes("propose")) exposureApi.get(c.id).then((list) => { if (list.length) usageCells.get(c.id)?.append(exposureSummary(list)); }).catch(() => {});
+      trustApi.agent(c.id).then((r) => usageCells.get(c.id)?.append(recordLine(r))).catch(() => {});
     }
   };
   form.addEventListener("submit", async (e) => {

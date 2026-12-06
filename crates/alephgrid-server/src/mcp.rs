@@ -1964,6 +1964,21 @@ pub async fn usage(State(state): State<Shared>, Extension(p): Extension<Principa
     ))
 }
 
+/// `GET /api/agents/{id}/trust`: the connection's earned record per column (docs/GOVERNED_SCALE_PLAN.md
+/// F2): how often what it wrote was kept, rejected, reverted or overwritten by a person.
+pub async fn trust(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    Ok(Json(
+        blocking(move || {
+            let c = managed(&state, &p, &id)?;
+            let pol = crate::governance::trust::policy(&state.auth.store, &c.space_id)?;
+            let records = crate::governance::trust::records_of(&state.auth.store, &format!("agent:{id}"), pol.min_outcomes)?;
+            let (kept, decided) = records.iter().fold((0u64, 0u64), |(k, d), t| (k + t.kept, d + t.decided));
+            Ok(json!({ "records": records, "kept": kept, "decided": decided, "rate": (decided > 0).then(|| kept as f64 / decided as f64), "min_outcomes": pol.min_outcomes, "window_days": pol.window_days }))
+        })
+        .await?,
+    ))
+}
+
 pub async fn activity(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Vec<AgentActivity>>> {
     Ok(Json(
         blocking(move || {

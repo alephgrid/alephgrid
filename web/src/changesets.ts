@@ -6,6 +6,7 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
+import type { TrustView } from "./trust";
 import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
@@ -58,6 +59,8 @@ export type ChangesetView = {
   exposure?: ExposureLine[];
   /** The sampled check, when the rule asks for one. */
   sample?: SampleView;
+  /** The proposer's earned record on what it writes, and the records of the writers it overwrites. */
+  trust?: TrustView;
   /** A sentence for the person who just acted (an approval recorded, say). */
   note?: string;
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;

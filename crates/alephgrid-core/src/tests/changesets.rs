@@ -174,3 +174,49 @@ fn a_seed_draws_the_same_stratified_sample_again() {
     t.wb.sql_change("UPDATE t SET amount = 0 WHERE id = 25", &[]).unwrap();
     assert!(t.wb.draw_sample(&cs.id, &plan("one")).is_err());
 }
+
+/// Earned trust (docs/GOVERNED_SCALE_PLAN.md F2): the last writer of each cell, an applied
+/// changeset written as its agent's, a person's overwrite as an outcome, and what a proposal
+/// would overwrite.
+#[test]
+fn provenance_follows_writers_and_outcomes() {
+    let mut t = setup();
+    let id_of = |t: &TempWb, id: i64| -> i64 { t.wb.run_query(&format!("SELECT _rf_id FROM t WHERE id = {id}"), &[], 1).unwrap().rows[0][0].as_i64().unwrap() };
+    let writer = |t: &TempWb, rid: i64, col: &str| t.wb.provenance_of("t", rid).unwrap().into_iter().find(|p| p.0 == col).map(|p| (p.1, p.2));
+    // A person sets a cell.
+    t.wb.acting_as("user:pat", |wb| wb.sql_change("UPDATE t SET region = 'west' WHERE id = 7", &[])).unwrap();
+    let r7 = id_of(&t, 7);
+    assert_eq!(writer(&t, r7, "region"), Some(("user:pat".into(), None)));
+    let mark = t.wb.outcomes_since(0, 100).unwrap().last().map(|o| o.revision).unwrap();
+
+    // An agent's proposal over it says whose value it overwrites; nothing is written.
+    let op = sql("UPDATE t SET region = 'east' WHERE id IN (7, 8)");
+    let effect = t.wb.preview_change("agent:bot", &op, 50).unwrap();
+    assert_eq!(effect.overwrites, vec![crate::Overwritten { table: "t".into(), column: "region".into(), writer: "user:pat".into(), cells: 1 }]);
+    assert_eq!(writer(&t, r7, "region"), Some(("user:pat".into(), None)));
+
+    // Applied, the cells are the agent's, by the changeset, whoever approved it.
+    let n = NewChangeset { op: &op, title: "east", rationale: "", proposer: "agent:bot", run: None, taint: &[], supersedes: None, operation_id: None };
+    let cs = t.wb.create_changeset(n, &effect).unwrap();
+    t.wb.apply_changeset(&cs.id, "user:approver").unwrap().unwrap();
+    assert_eq!(writer(&t, r7, "region"), Some(("agent:bot".into(), Some(cs.id.clone()))));
+    let written = t.wb.outcomes_since(mark, 100).unwrap();
+    assert!(written.iter().any(|o| o.outcome == "written" && o.writer == "agent:bot" && o.changeset.as_deref() == Some(cs.id.as_str()) && o.column == "region" && o.cells == 2));
+    // No outcome counts an agent's overwrite against a person.
+    assert!(!written.iter().any(|o| o.outcome == "overwritten"));
+
+    // A person changes it back: an overwrite outcome for the agent's changeset.
+    let mark = written.last().unwrap().revision;
+    t.wb.acting_as("user:pat", |wb| wb.sql_change("UPDATE t SET region = 'west' WHERE id = 7", &[])).unwrap();
+    let after = t.wb.outcomes_since(mark, 100).unwrap();
+    let over = after.iter().find(|o| o.outcome == "overwritten").expect("an overwrite outcome");
+    assert_eq!((over.writer.as_str(), over.changeset.as_deref(), over.column.as_str(), over.cells), ("agent:bot", Some(cs.id.as_str()), "region", 1));
+    assert!(over.prev_revision.is_some() && over.prev_at_ms.is_some());
+
+    // Added rows carry a row-level writer; undoing a change forgets what it wrote.
+    t.wb.acting_as("user:pat", |wb| wb.sql_change("INSERT INTO t (id, region) VALUES (5000, 'x')", &[])).unwrap();
+    let r = id_of(&t, 5000);
+    assert_eq!(writer(&t, r, "*"), Some(("user:pat".into(), None)));
+    t.wb.acting_as("user:pat", |wb| wb.undo_change(None, false)).unwrap();
+    assert!(t.wb.provenance_of("t", r).unwrap().is_empty());
+}

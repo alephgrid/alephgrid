@@ -261,6 +261,11 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   sample of its rows. The proposal and `changeset_status` then carry `sample` with the number of
   rows a person checks. The sample is drawn from a seed made after the proposal was recorded, and
   the agent never sees which rows; the decision receipt reveals the seed and the marks.
+- Overwrite guard: a space may refuse or flag a change that overwrites values set by a writer
+  with a better record on those columns (a person who checked them, say). A refusal says which
+  columns and records nothing; a flagged proposal's note says a reviewer sees it as contested.
+  What happens to each change (kept, rejected, reverted, overwritten soon after) builds the
+  connection's record. `supersedes` names a changeset of the same connection only.
 - Period locks: rows of a table dated on or before a day may be locked. A proposal that touches
   them, before or after the change, is refused with a plain reason; so are people's edits.
 - The person an agent acts for cannot approve its proposals unless a space owner allows it.
