@@ -4,6 +4,19 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Agent, setGlobalDispatcher } from "undici";
+
+// One keep-alive HTTP client for the whole test process: every fetch (the fixture's and the
+// specs') reuses a few pooled connections instead of opening and closing one per request,
+// which left thousands of sockets in TIME_WAIT and exhausted the machine's local ports.
+setGlobalDispatcher(new Agent({ connections: 8, keepAliveTimeout: 30_000, keepAliveMaxTimeout: 60_000 }));
+
+// Every server this process started, so none outlives it (a crashed or timed-out worker
+// included).
+const live = new Set<ChildProcess>();
+const killAll = () => { for (const p of live) { try { p.kill("SIGKILL"); } catch { /* gone */ } } live.clear(); };
+process.once("exit", killAll);
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { killAll(); process.exit(130); });
 
 const BIN = process.env.ALEPHGRID_BIN ?? resolve(fileURLToPath(new URL(".", import.meta.url)), "../../target/debug/alephgrid");
 
@@ -35,10 +48,15 @@ export class Server {
 
   async start(): Promise<void> {
     if (!this.port) this.port = await freePort();
-    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", "--no-browser",
+    // No shutdown grace: a stop or teardown ends the server at once, never lingers.
+    const grace = this.extraArgs.includes("--shutdown-grace") ? [] : ["--shutdown-grace", "0"];
+    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", "--no-browser", ...grace,
       // Scripted browsers have no launch ticket; the local-session gate has its own Rust tests.
       ...(this.extraArgs.includes("accounts") ? [] : ["--unsafe-trust-loopback"]), ...this.extraArgs],
       { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...this.env } });
+    const child = this.proc;
+    live.add(child);
+    child.once("exit", () => live.delete(child));
     this.proc.stdout?.on("data", (d: Buffer) => { this.output = (this.output + d.toString()).slice(-16_384); });
     const deadline = Date.now() + 30_000;
     for (;;) {
@@ -57,7 +75,11 @@ export class Server {
     if (!p || p.exitCode !== null) return;
     const exited = new Promise((r) => p.once("exit", r));
     p.kill(signal);
+    // A graceful stop that does not finish in 5 s becomes a kill: teardown never lingers.
+    const escalate = signal === "SIGTERM" ? setTimeout(() => { try { p.kill("SIGKILL"); } catch { /* gone */ } }, 5_000) : null;
     await exited;
+    if (escalate) clearTimeout(escalate);
+    live.delete(p);
     this.proc = null;
   }
 

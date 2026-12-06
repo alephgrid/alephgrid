@@ -14,6 +14,17 @@ use serde_json::{json, Value};
 struct Proc {
     child: Child,
     addr: std::net::SocketAddr,
+    /// One keep-alive client for every request of the test (a fresh client per request
+    /// leaves a socket in TIME_WAIT each time, and a full run exhausts local ports).
+    http: reqwest::Client,
+}
+
+/// Teardown always ends the server, even when the test failed half way.
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 async fn spawn(data_dir: &std::path::Path) -> Proc {
@@ -50,7 +61,7 @@ async fn spawn(data_dir: &std::path::Path) -> Proc {
             panic!("server did not report its bound address: {other:?}");
         }
     };
-    Proc { child, addr }
+    Proc { child, addr, http: reqwest::Client::new() }
 }
 
 impl Proc {
@@ -60,15 +71,15 @@ impl Proc {
     }
 }
 
-async fn post_json(addr: std::net::SocketAddr, path: &str, body: Value) -> Value {
-    reqwest::Client::new().post(format!("http://{addr}{path}")).json(&body).send().await.unwrap().json().await.unwrap()
+async fn post_json(p: &Proc, path: &str, body: Value) -> Value {
+    p.http.post(format!("http://{}{path}", p.addr)).json(&body).send().await.unwrap().json().await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn acknowledged_changes_survive_sigkill() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path()).await;
-    let wb = post_json(p.addr, "/api/workbooks", json!({ "name": "crash" })).await["id"].as_str().unwrap().to_string();
+    let wb = post_json(&p, "/api/workbooks", json!({ "name": "crash" })).await["id"].as_str().unwrap().to_string();
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT i::INTEGER AS n, 'v' || i AS s FROM range(1000) r(i)" })).await;
     let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
@@ -122,7 +133,7 @@ async fn acknowledged_changes_survive_sigkill() {
 async fn kill_during_a_large_write_leaves_the_old_or_new_state() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path()).await;
-    let wb = post_json(p.addr, "/api/workbooks", json!({ "name": "big write" })).await["id"].as_str().unwrap().to_string();
+    let wb = post_json(&p, "/api/workbooks", json!({ "name": "big write" })).await["id"].as_str().unwrap().to_string();
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "base", "sql": "SELECT 1 AS x" })).await;
     let addr = p.addr;
@@ -162,7 +173,7 @@ async fn kill_during_a_large_write_leaves_the_old_or_new_state() {
 async fn a_killed_servers_allocations_are_reconciled_on_restart() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path()).await;
-    let wb = post_json(p.addr, "/api/workbooks", json!({ "name": "lost" })).await["id"].as_str().unwrap().to_string();
+    let wb = post_json(&p, "/api/workbooks", json!({ "name": "lost" })).await["id"].as_str().unwrap().to_string();
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 5 AS x" })).await;
     let before: Value = reqwest::get(format!("http://{}/api/workbooks/{wb}/runtime", p.addr)).await.unwrap().json().await.unwrap();
@@ -193,7 +204,7 @@ async fn a_killed_servers_allocations_are_reconciled_on_restart() {
 async fn a_killed_materialization_or_refresh_is_all_or_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path()).await;
-    let wb = post_json(p.addr, "/api/workbooks", json!({ "name": "mat" })).await["id"].as_str().unwrap().to_string();
+    let wb = post_json(&p, "/api/workbooks", json!({ "name": "mat" })).await["id"].as_str().unwrap().to_string();
     let mut ws = Ws::connect(p.addr, &wb).await;
     let n: u64 = 20_000_000;
     ws.ok("create_table_from_query", json!({ "name": "src", "sql": format!("SELECT i, i % 97 AS k FROM range({n}) r(i)") })).await;

@@ -473,7 +473,7 @@ async fn browser_and_proxy_protections() {
     let t = team(dir.path()).await;
     let url = |p: &str| t.server.url(p);
     let cookie = format!("alephgrid_session={}", t.editor.cookie.as_deref().unwrap());
-    let http = reqwest::Client::new();
+    let http = t.server.http.clone();
     for h in ["X-Forwarded-User", "X-Remote-User", "Remote-User", "X-Auth-Request-Email", "X-Forwarded-Email"] {
         let r = http.get(url("/api/me")).header("Cookie", &cookie).header(h, "admin@example.com").send().await.unwrap();
         assert_eq!(r.status().as_u16(), 400, "{h}");

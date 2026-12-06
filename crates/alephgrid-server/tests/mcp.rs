@@ -74,7 +74,7 @@ async fn setup(server: &TestServer) -> (String, String, Mcp) {
     assert_eq!(status, 200, "{created}");
     let token = created["secret"].as_str().unwrap().to_string();
     assert!(token.starts_with("agc_"));
-    let mcp = Mcp { url: server.url("/mcp"), token, http: reqwest::Client::new(), next: 0 };
+    let mcp = Mcp { url: server.url("/mcp"), token, http: server.http.clone(), next: 0 };
     (a, b, mcp)
 }
 
@@ -241,19 +241,19 @@ async fn agent_credentials_and_other_credentials_do_not_cross() {
     let server = TestServer::start(dir.path()).await;
     let (_a, _b, mcp) = setup(&server).await;
     // No token, a wrong token, a made-up service token: refused.
-    let r = reqwest::Client::new().post(server.url("/mcp")).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
+    let r = server.http.clone().post(server.url("/mcp")).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
     assert!(r.headers().get("www-authenticate").is_some());
     for bad in ["agc_nope_nope", "agt_x_y", "", &format!("{}x", mcp.token)] {
-        let r = reqwest::Client::new().post(server.url("/mcp")).bearer_auth(bad).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
+        let r = server.http.clone().post(server.url("/mcp")).bearer_auth(bad).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
         assert_eq!(r.status().as_u16(), 401, "{bad}");
     }
     // A request from another site's page is refused (DNS rebinding, cross-site POST).
-    let r = reqwest::Client::new().post(server.url("/mcp")).bearer_auth(&mcp.token).header("Origin", "https://evil.example").json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
+    let r = server.http.clone().post(server.url("/mcp")).bearer_auth(&mcp.token).header("Origin", "https://evil.example").json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
     // The connection is not a key to the rest of the API in an accounts deployment; here the
     // MCP route is the only one that reads it. GET is not a stream.
-    let r = reqwest::Client::new().get(server.url("/mcp")).bearer_auth(&mcp.token).send().await.unwrap();
+    let r = server.http.clone().get(server.url("/mcp")).bearer_auth(&mcp.token).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 405);
     // Creating connections is validated.
     let (status, _) = server.send(reqwest::Method::POST, "/api/agents", Some(json!({ "name": "", "days": 7 }))).await;
@@ -275,10 +275,10 @@ async fn accounts_mode_keeps_agent_tokens_off_the_api() {
     assert_eq!(status, 200, "{created}");
     let token = created["secret"].as_str().unwrap();
     // On the ordinary API the agent token is no credential at all.
-    let r = reqwest::Client::new().get(server.url("/api/workbooks")).bearer_auth(token).send().await.unwrap();
+    let r = server.http.clone().get(server.url("/api/workbooks")).bearer_auth(token).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
     // On /mcp it reads the workbook it was given.
-    let r = reqwest::Client::new().post(server.url("/mcp")).bearer_auth(token)
+    let r = server.http.clone().post(server.url("/mcp")).bearer_auth(token)
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "list_workbooks", "arguments": {} } })).send().await.unwrap();
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["result"]["structuredContent"]["workbooks"][0]["id"], wb.as_str(), "{v}");
@@ -483,7 +483,7 @@ async fn connections_and_results_survive_a_server_restart() {
 
     let server = TestServer::start(dir.path()).await;
     // A fresh client (no initialize, no session id) carries on with the same token.
-    let mut mcp = Mcp { url: server.url("/mcp"), token, http: reqwest::Client::new(), next: 100 };
+    let mut mcp = Mcp { url: server.url("/mcp"), token, http: server.http.clone(), next: 100 };
     let page = mcp.tool("fetch_result", json!({ "handle": handle })).await;
     assert_eq!(page["rows"], json!([[0], [1], [2]]));
     let v = mcp.tool("verify_result", json!({ "handle": handle })).await;
