@@ -44,6 +44,18 @@ export async function signDecision(workbook: string, changeset: string, approve:
   return { credential_id: b64(cred.rawId), authenticator_data: b64(r.authenticatorData), client_data_json: b64(r.clientDataJSON), signature: b64(r.signature) };
 }
 
+/** Sign one approval of several changesets (the list and their effect digests) with a passkey. */
+export async function signBatch(items: { workbook: string; changeset: string }[]): Promise<PasskeyAssertion> {
+  const c = await http<{ challenge: string; credential_ids: string[] }>("POST", "/api/passkeys/batch-challenge", { items });
+  const cred = await navigator.credentials.get({ publicKey: {
+    challenge: unb64(c.challenge), userVerification: "required",
+    allowCredentials: c.credential_ids.map((id) => ({ type: "public-key" as const, id: unb64(id) })),
+  } }) as PublicKeyCredential | null;
+  if (!cred) throw new Error("the passkey was not used");
+  const r = cred.response as AuthenticatorAssertionResponse;
+  return { credential_id: b64(cred.rawId), authenticator_data: b64(r.authenticatorData), client_data_json: b64(r.clientDataJSON), signature: b64(r.signature) };
+}
+
 /** Whether an error asks for a passkey signature. */
 export function needsPasskey(e: unknown): boolean {
   return e instanceof Error && e.message.includes("confirm with your passkey");

@@ -1092,6 +1092,15 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .flag-taint { font: 500 11px var(--font-mono); color: var(--warn); }
 .inbox-empty { padding: 32px; border: 1px dashed var(--border-strong); background: var(--bg); }
 .inbox-empty p { margin: 0 0 4px; }
+.inbox-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 8px; }
+.inbox-toolbar .eyebrow { margin: 0; }
+.inbox-select-all { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+.inbox-item { display: grid; grid-template-columns: 32px minmax(0, 1fr); align-items: center; border-bottom: 1px solid var(--grid-line); }
+.inbox-item:last-child { border-bottom: 0; }
+.inbox-item .inbox-row { border-bottom: 0; padding-left: 4px; }
+.inbox-pick { justify-self: center; }
+.batch-list { margin: 0 0 12px; padding-left: 20px; max-height: 40vh; overflow: auto; font-size: 13px; }
+.batch-list li { margin: 3px 0; }
 
 /* Workbook controls: tie-out checks and period locks, as ledger lines. */
 .check-list, .control-list { list-style: none; margin: 0; padding: 0; }

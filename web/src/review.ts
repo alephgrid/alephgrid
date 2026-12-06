@@ -6,7 +6,7 @@
 // when the person has one. An applied change shows its receipt stub.
 
 import { withStepUp } from "./agents";
-import { changesetApi, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
+import { changesetApi, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -229,19 +229,92 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
   draw();
 }
 
-/** `/review`: changes waiting for this person's decision, newest first. */
+type Totals = { inserted: number; updated: number; deleted: number };
+const totalOf = (i: InboxItem): Totals => i.effect.reduce((acc, t) => ({ inserted: acc.inserted + t.inserted, updated: acc.updated + t.updated, deleted: acc.deleted + t.deleted }), { inserted: 0, updated: 0, deleted: 0 });
+
+/** The batch sign-off sheet: every change listed, then one sentence for all of them. */
+function batchSignOff(chosen: InboxItem[]): Promise<boolean> {
+  return new Promise((resolve) => {
+    const rows = chosen.length;
+    const sum = chosen.reduce((n, i) => { const t = totalOf(i); return n + t.inserted + t.updated + t.deleted; }, 0);
+    const books = new Set(chosen.map((i) => i.workbook)).size;
+    const sign = el("button", { class: "btn btn-primary", type: "button" }, `Sign and apply ${rows}`);
+    const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
+    const dialog = el("div", { class: "dialog signoff", "aria-label": "Sign off these changes" },
+      el("p", { class: "eyebrow" }, `Sign-off · ${rows} changes`),
+      el("ol", { class: "batch-list" }, ...chosen.map((i) => el("li", {}, el("strong", {}, i.title), el("span", { class: "muted mono" }, ` ${counts(totalOf(i))} · ${i.effect.map((t) => t.table).join(", ")}`)))),
+      el("p", { class: "signoff-sentence" }, `Apply ${rows} changes (${sum.toLocaleString()} row change${sum === 1 ? "" : "s"}) in ${books} workbook${books === 1 ? "" : "s"}, each exactly as previewed, in the order they were proposed.`),
+      el("p", { class: "muted" }, "Each change gets its own receipt with your name. It stops at the first change that cannot apply (the data moved, a check fails, a rule needs more people) and tells you which; the ones after it stay waiting. If you have a passkey, your browser asks for it once."),
+      el("div", { class: "dialog-actions" }, cancel, sign));
+    const modal = openModal(dialog, () => { modal.close(); resolve(false); });
+    sign.addEventListener("click", () => { modal.close(); resolve(true); });
+    cancel.addEventListener("click", () => { modal.close(); resolve(false); });
+    sign.focus();
+  });
+}
+
+/** What a batch did, change by change. */
+function batchReport(out: BatchOutcome, titles: Map<string, string>, onClose: () => void): void {
+  const word = (r: BatchResult) => r.state === "applied" ? "✓ applied" : r.state === "pending" ? "✓ approval recorded" : r.state === "not_decided" ? "not decided" : `✗ ${r.state}`;
+  const close = el("button", { class: "btn btn-primary", type: "button" }, "Done");
+  const dialog = el("div", { class: "dialog wide", "aria-label": "Batch approval" },
+    el("h2", {}, out.stopped ? "Stopped before the end" : "Approved"),
+    out.stopped ? el("p", { class: "rv-margin-note" }, `It stopped at “${out.stopped.title ?? titles.get(out.stopped.changeset) ?? out.stopped.changeset}”: ${out.stopped.reason}. The changes after it were not decided.`) : null,
+    el("ul", { class: "check-list" }, ...out.results.map((r) => el("li", { class: "check-line" },
+      el("span", { class: `check-mark ${r.state === "applied" || r.state === "pending" ? "check-pass" : r.state === "not_decided" ? "" : "check-fail"}` }, word(r)),
+      el("span", {}, r.title ?? titles.get(r.changeset) ?? r.changeset, r.receipt ? el("span", { class: "muted mono" }, ` · receipt #${r.receipt.seq}`) : null),
+      r.note || (r.reason && r.state !== "applied") ? el("span", { class: "muted check-detail" }, r.note ?? r.reason ?? "") : null))),
+    out.passkey_signed ? el("p", { class: "muted" }, `Signed with your passkey once for the whole list${out.receipt ? ` (receipt #${out.receipt.seq})` : ""}.`) : null,
+    el("div", { class: "dialog-actions" }, close));
+  const modal = openModal(dialog, () => { modal.close(); onClose(); });
+  close.addEventListener("click", () => { modal.close(); onClose(); });
+  close.focus();
+}
+
+/** `/review`: changes waiting for this person's decision, newest first. Select several to
+ *  approve them in one sign-off. */
 export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<void> {
   const items: InboxItem[] = await changesetApi.inbox();
   const open = (i: InboxItem) => navigate(`/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`);
-  const rows = items.sort((a, b) => b.created_at - a.created_at).map((i) => {
-    const total = i.effect.reduce((acc, t) => ({ inserted: acc.inserted + t.inserted, updated: acc.updated + t.updated, deleted: acc.deleted + t.deleted }), { inserted: 0, updated: 0, deleted: 0 });
-    return el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); open(i); } },
+  const chosen = new Set<string>();
+  const keyOf = (i: InboxItem) => `${i.workbook}/${i.changeset}`;
+  const approveSelected = el("button", { class: "btn btn-primary", type: "button", disabled: true }, "Approve selected…");
+  const selectAll = el("input", { type: "checkbox", "aria-label": "Select every change" }) as HTMLInputElement;
+  const boxes: HTMLInputElement[] = [];
+  const refresh = () => {
+    approveSelected.disabled = chosen.size === 0;
+    approveSelected.textContent = chosen.size ? `Approve ${chosen.size} selected…` : "Approve selected…";
+    selectAll.checked = items.length > 0 && chosen.size === items.length;
+    selectAll.indeterminate = chosen.size > 0 && chosen.size < items.length;
+  };
+  const sorted = items.sort((a, b) => b.created_at - a.created_at);
+  const rows = sorted.map((i) => {
+    const total = totalOf(i);
+    const box = el("input", { type: "checkbox", class: "inbox-pick", "aria-label": `Select “${i.title}”` }) as HTMLInputElement;
+    box.addEventListener("change", () => { if (box.checked) chosen.add(keyOf(i)); else chosen.delete(keyOf(i)); refresh(); });
+    boxes.push(box);
+    const link = el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); open(i); } },
       agentTile(i.agent),
       el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
       el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", ")),
       diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
       i.taint?.length ? el("span", { class: "flag-taint", title: "The agent read text that could carry instructions" }, "look closely") : el("span", {}),
       el("span", { class: "muted inbox-age" }, ago(i.created_at)));
+    return { item: el("div", { class: "inbox-item", role: "listitem" }, box, link), link };
+  });
+  selectAll.addEventListener("change", () => {
+    chosen.clear();
+    boxes.forEach((b, k) => { b.checked = selectAll.checked; if (selectAll.checked) chosen.add(keyOf(sorted[k])); });
+    refresh();
+  });
+  approveSelected.addEventListener("click", async () => {
+    // Oldest first: the server applies them in the order they were proposed per workbook.
+    const pick = sorted.filter((i) => chosen.has(keyOf(i))).sort((a, b) => a.created_at - b.created_at);
+    if (!pick.length || !(await batchSignOff(pick))) return;
+    try {
+      const out = await withStepUp(() => changesetApi.approveBatch(pick.map((i) => ({ workbook: i.workbook, changeset: i.changeset }))));
+      batchReport(out, new Map(pick.map((i) => [i.changeset, i.title])), () => void inboxPage(app, navigate));
+    } catch (e) { toastError(e, page); }
   });
   const page = el("main", { class: "inbox", "aria-label": "Review" },
     el("header", { class: "inbox-head" },
@@ -249,15 +322,18 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
       el("h1", {}, "Review"),
       el("p", { class: "muted" }, "Agents propose; nothing changes until a person signs off here.")),
     el("section", { "aria-label": "Needs your review" },
-      el("h2", { class: "eyebrow" }, `Needs your review · ${items.length}`),
-      rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => { r.setAttribute("role", "listitem"); return r; }))
+      el("div", { class: "inbox-toolbar" },
+        rows.length ? el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, `Needs your review · ${items.length}`)) : el("h2", { class: "eyebrow" }, `Needs your review · ${items.length}`),
+        rows.length ? approveSelected : null),
+      rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => r.item))
         : el("div", { class: "inbox-empty" }, el("p", {}, "Nothing waiting."), el("p", { class: "muted" }, "When an agent proposes a change with a propose_* tool, it lands here for a person to review."))));
   app.replaceChildren(page);
   let at = -1;
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }
     if (!rows.length || e.metaKey || e.ctrlKey || (e.target as HTMLElement).closest("input, textarea, select, [role=dialog]")) return;
-    if (e.key === "j" || e.key === "k") { at = Math.max(0, Math.min(rows.length - 1, at + (e.key === "j" ? 1 : -1))); rows[at].focus(); e.preventDefault(); }
+    if (e.key === "j" || e.key === "k") { at = Math.max(0, Math.min(rows.length - 1, at + (e.key === "j" ? 1 : -1))); rows[at].link.focus(); e.preventDefault(); }
+    else if (e.key === "x" && at >= 0) { boxes[at].click(); e.preventDefault(); }
   };
   document.addEventListener("keydown", keys);
 }

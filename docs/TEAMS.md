@@ -118,6 +118,9 @@ person the agent acts for unless an owner allows self-approval.
 * **Tie-out checks** (editors) and **period locks** (people who decide, recent sign-in), per
   workbook under *Checks and locks…*: checks must pass for a change to apply; locked periods
   cannot be changed by anyone until the lock is removed. Locks leave receipts with a proof.
+* **Batch approval**: the review inbox approves several changes in one sign-off, applied in the
+  order they were proposed, one receipt each; it stops at the first that cannot apply and says
+  which. A passkey signs the whole list once.
 
 ## Enforcement
 

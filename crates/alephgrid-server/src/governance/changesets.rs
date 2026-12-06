@@ -6,6 +6,9 @@
 //!   `agent_proposals` (kind `changeset`) indexes it for the inbox across workbooks.
 //! * [`decide`]: a person approves (the workbook reruns the op and commits only on an equal
 //!   effect, else the changeset goes stale) or rejects, with a comment.
+//! * [`approve_batch`]: several pending changesets in one sign-off (A2), each decided as
+//!   [`decide`] would, in the order they were proposed per workbook; it stops at the first one
+//!   that does not go through and says which.
 //! * [`revert`], [`withdraw`], [`status`], [`list`].
 //!
 //! Write policy (§6.1): at most [`MAX_PENDING`] pending changesets per connection and
@@ -460,6 +463,129 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     Ok(v)
 }
 
+/// Most changesets one batch approval decides.
+pub const MAX_BATCH: usize = 50;
+
+/// What a batch signs: one line `workbook|changeset|digest` per changeset, in the order given.
+/// Returns the batch key (it stands for the changeset in the passkey challenge) and the digest
+/// over all lines (it stands for the effect digest).
+pub fn batch_terms(items: &[(String, String, String)]) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let ids = items.iter().map(|(w, c, _)| format!("{w}|{c}")).collect::<Vec<_>>().join("\n");
+    let lines = items.iter().map(|(w, c, d)| format!("{w}|{c}|{d}")).collect::<Vec<_>>().join("\n");
+    (format!("batch:{}", &alephgrid_auth::hex(&Sha256::digest(ids.as_bytes()))[..16]), alephgrid_auth::hex(&Sha256::digest(lines.as_bytes())))
+}
+
+/// The effect digests of `items` (`(workbook, changeset)`), checking the person may decide on
+/// every workbook. A workbook they cannot see is "not found", like a missing one.
+pub async fn batch_digests(state: &Shared, p: &Principal, items: &[(String, String)]) -> Result<Vec<(String, String, String, u64)>> {
+    if items.is_empty() || items.len() > MAX_BATCH {
+        bail!(crate::auth::bad_request(format!("approve 1 to {MAX_BATCH} changesets at once")));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for it in items {
+        if !seen.insert(it.clone()) {
+            bail!(crate::auth::bad_request(format!("changeset {} is listed twice", it.1)));
+        }
+    }
+    let workbooks: std::collections::BTreeSet<String> = items.iter().map(|(w, _)| w.clone()).collect();
+    for w in &workbooks {
+        let (s, pp, w) = (state.clone(), p.clone(), w.clone());
+        tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide)).await??;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (w, c) in items {
+        let c2 = c.clone();
+        let (digest, created) = on_workbook(state, w, Class::Interactive, move |wb| {
+            let cs = wb.changeset(&c2)?.ok_or_else(|| crate::auth::not_found(format!("no such changeset {c2}")))?;
+            Ok((cs.effect.digest, cs.created_at))
+        })
+        .await?;
+        out.push((w.clone(), c.clone(), digest, created));
+    }
+    Ok(out)
+}
+
+/// A person approves several pending changesets in one sign-off (docs/GOVERNED_SCALE_PLAN.md
+/// A2). Each one goes through exactly what a single approval does (rights, separation of
+/// duties, the space's rules, tie-out checks, period locks, the digest the person saw) and gets
+/// its own receipt. They are decided per workbook in the order they were proposed (workbooks in
+/// the order of their oldest changeset); the batch stops at the first one that is refused, goes
+/// stale or fails, and says which. A person with a passkey signs the whole list once.
+pub async fn approve_batch(state: &Shared, p: &Principal, headers: &axum::http::HeaderMap, items: Vec<(String, String)>, assertion: Option<crate::auth::passkeys::Assertion>) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
+    }
+    let listed = batch_digests(state, p, &items).await?;
+    let signed_list: Vec<(String, String, String)> = listed.iter().map(|(w, c, d, _)| (w.clone(), c.clone(), d.clone())).collect();
+    let (key, digest) = batch_terms(&signed_list);
+    let passkey = {
+        let (s, pp) = (state.clone(), p.clone());
+        let has = tokio::task::spawn_blocking(move || crate::auth::passkeys::has_passkey(&s, &pp)).await??;
+        match (has, assertion) {
+            (false, _) => None,
+            (true, None) => bail!(crate::auth::Denied::StepUp("decide on changesets: confirm with your passkey".into())),
+            (true, Some(a)) => {
+                let (s, pp, h, k, d) = (state.clone(), p.clone(), headers.clone(), key.clone(), digest.clone());
+                Some(tokio::task::spawn_blocking(move || crate::auth::passkeys::verify_decision(&s, &pp, &h, "batch", &k, &d, true, &a)).await??)
+            }
+        }
+    };
+    if passkey.is_none() {
+        let (s, pp) = (state.clone(), p.clone());
+        tokio::task::spawn_blocking(move || s.auth.require_recent_auth(&pp, "decide on changesets")).await??;
+    }
+    // Per workbook in the order proposed; workbooks by their oldest changeset.
+    let mut order = listed.clone();
+    let first: std::collections::BTreeMap<String, u64> = listed.iter().fold(Default::default(), |mut m, (w, _, _, at)| {
+        let e = m.entry(w.clone()).or_insert(*at);
+        *e = (*e).min(*at);
+        m
+    });
+    order.sort_by(|a, b| (first[&a.0], &a.0, a.3, &a.1).cmp(&(first[&b.0], &b.0, b.3, &b.1)));
+    let batch_receipt = passkey.as_ref().and_then(|sig| {
+        state.auth.receipt(
+            "decision",
+            None,
+            None,
+            &p.actor(),
+            json!({ "batch": signed_list.iter().map(|(w, c, d)| json!({ "workbook": w, "changeset": c, "digest": d })).collect::<Vec<_>>(),
+                    "batch_key": key, "digest": digest, "approve": true, "passkey_assertion": sig }),
+        )
+    });
+    let mut results = Vec::new();
+    let mut stopped: Option<Value> = None;
+    for (w, c, d, _) in &order {
+        if stopped.is_some() {
+            results.push(json!({ "workbook": w, "changeset": c, "state": "not_decided" }));
+            continue;
+        }
+        let signed = passkey.as_ref().map(|_| d.clone());
+        match decide_inner(state, p, w, c, true, None, signed).await {
+            Ok(v) => {
+                let st = v["state"].as_str().unwrap_or("").to_string();
+                let ok = st == "applied" || st == "pending";
+                let r = json!({ "workbook": w, "changeset": c, "title": v["title"], "state": st, "reason": v["reason"], "receipt": v["receipt"], "note": v["note"], "policy": v["policy"] });
+                if !ok {
+                    stopped = Some(json!({ "workbook": w, "changeset": c, "title": v["title"], "reason": v["reason"].as_str().map(str::to_string).unwrap_or_else(|| format!("it is {st}")) }));
+                }
+                results.push(r);
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                results.push(json!({ "workbook": w, "changeset": c, "state": "refused", "reason": reason }));
+                stopped = Some(json!({ "workbook": w, "changeset": c, "reason": reason }));
+            }
+        }
+    }
+    let mut v = json!({ "results": results, "stopped": stopped, "digest": digest });
+    if let Some(r) = batch_receipt {
+        v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
+        v["passkey_signed"] = json!(true);
+    }
+    Ok(v)
+}
+
 /// A person takes back an applied changeset (refused when later work touched the same rows).
 pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> Result<Value> {
     if !p.is_person() {
@@ -478,6 +604,21 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
     state.auth.receipt("decision", Some(&space.id), Some(workbook), &p.actor(), json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"] }));
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_batch_signs_every_changeset_and_its_digest_in_order() {
+        let list = |d2: &str| vec![("w".to_string(), "c1".to_string(), "d1".to_string()), ("w".to_string(), "c2".to_string(), d2.to_string())];
+        let (key, digest) = super::batch_terms(&list("d2"));
+        let (key2, digest2) = super::batch_terms(&list("d3"));
+        assert_eq!(key, key2, "the key names the changesets");
+        assert_ne!(digest, digest2, "the digest covers every effect digest");
+        let mut swapped = list("d2");
+        swapped.swap(0, 1);
+        assert_ne!(super::batch_terms(&swapped).1, digest);
+    }
 }
 
 // ------------------------------------------------------------------ HTTP (people)
@@ -580,6 +721,27 @@ pub mod routes {
         }
         let v = super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion).await?;
         Ok(Json(with_names(&state, v).await))
+    }
+
+    #[derive(Deserialize)]
+    pub struct BatchItem {
+        workbook: String,
+        changeset: String,
+    }
+
+    #[derive(Deserialize)]
+    pub struct BatchBody {
+        items: Vec<BatchItem>,
+        /// A passkey assertion over the batch challenge (people with passkeys).
+        #[serde(default)]
+        assertion: Option<crate::auth::passkeys::Assertion>,
+    }
+
+    /// `POST /api/changesets/approve {items: [{workbook, changeset}], assertion?}`: approve
+    /// several pending changesets in one sign-off (see [`super::approve_batch`]).
+    pub async fn approve_batch(State(state): State<Shared>, Extension(p): Extension<Principal>, headers: axum::http::HeaderMap, Json(b): Json<BatchBody>) -> ApiResult<Json<Value>> {
+        let items = b.items.into_iter().map(|i| (i.workbook, i.changeset)).collect();
+        Ok(Json(super::approve_batch(&state, &p, &headers, items, b.assertion).await?))
     }
 
     /// `POST /api/workbooks/{id}/changesets/{changeset}/revert`

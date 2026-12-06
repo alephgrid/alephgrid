@@ -202,6 +202,40 @@ pub async fn decision_challenge(State(state): State<Shared>, Extension(p): Exten
     Ok(Json(json!({ "challenge": challenge, "credential_ids": ids })))
 }
 
+#[derive(Deserialize)]
+pub struct BatchChallengeItem {
+    workbook: String,
+    changeset: String,
+}
+
+#[derive(Deserialize)]
+pub struct BatchChallengeBody {
+    items: Vec<BatchChallengeItem>,
+}
+
+/// `POST /api/passkeys/batch-challenge {items}`: a one-time challenge bound to the list of
+/// changesets and their effect digests, for a batch approval (one signature for the list).
+pub async fn batch_challenge(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<BatchChallengeBody>) -> ApiResult<Json<Value>> {
+    let o = owner(&p)?;
+    let items: Vec<(String, String)> = b.items.into_iter().map(|i| (i.workbook, i.changeset)).collect();
+    let listed = crate::governance::changesets::batch_digests(&state, &p, &items).await?;
+    let list: Vec<(String, String, String)> = listed.into_iter().map(|(w, c, d, _)| (w, c, d)).collect();
+    let (key, digest) = crate::governance::changesets::batch_terms(&list);
+    let nonce = super::random_id();
+    let challenge = webauthn::decision_challenge("batch", &key, &digest, true, &nonce);
+    challenges().lock().unwrap().insert(format!("{o}|decide|{challenge}"), (nonce.clone(), super::now_ms() + 120_000));
+    let (s, oo) = (state.clone(), o.clone());
+    let ids: Vec<String> = blocking(move || {
+        s.auth.store.txn(|c| {
+            let mut st = c.prepare("SELECT id FROM webauthn_credentials WHERE user_id = ? AND revoked_at IS NULL")?;
+            let r = st.query_map(params![oo], |r| r.get::<_, String>(0))?;
+            Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+        })
+    })
+    .await?;
+    Ok(Json(json!({ "challenge": challenge, "credential_ids": ids, "batch_key": key, "digest": digest })))
+}
+
 /// Check a decision assertion: the challenge was issued for exactly this changeset digest and
 /// decision, the key is the person's, the signature verifies. Returns what the receipt keeps.
 pub fn verify_decision(state: &Shared, p: &Principal, origin_headers: &HeaderMap, workbook: &str, changeset: &str, digest: &str, approve: bool, a: &Assertion) -> Result<Value> {

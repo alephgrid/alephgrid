@@ -49,6 +49,22 @@ preview and an apply agree. Test: `crates/alephgrid-core/src/tests/changesets.rs
 apply in creation order per workbook under one lease; each gets its own receipt; the batch
 stops at the first one that is stale or fails, and says which.
 
+*Built.* `POST /api/changesets/approve {items: [{workbook, changeset}]}` (at most 50;
+`governance/changesets.rs`, `approve_batch`). Every workbook must allow the person to decide,
+else the whole batch is refused ("not found" for a workbook they cannot see). Each changeset
+goes through exactly the single approval path (rights, separation of duties, the space's rules,
+checks, locks, the digest the person saw) and gets its own receipt. Order: per workbook by
+creation time, workbooks by their oldest changeset. The batch stops at the first changeset that
+is refused, goes stale or fails; the reply lists each changeset's outcome (`applied`, `pending`
+when a rule still needs more approvals, the failing state, or `not_decided` after the stop) and
+`stopped` says which and why. A person with a passkey signs the list once
+(`POST /api/passkeys/batch-challenge`; the challenge covers every `workbook|changeset|digest`
+line), and a `decision` receipt keeps that signature with the list. Change from the plan: each
+changeset is applied in its own write job on the workbook, one after the other, not all under
+one lease; another writer may commit between two of them, which the digest check already
+covers. UI: the review inbox has a checkbox per change (and `x` on the focused row), "Approve N
+selected…", a sign-off sheet that lists them, and a report of what happened to each.
+
 ## Track B: approval policy (F01, F02, F13, F22)
 
 **B1. Tie-out checks as gates (F13).** A workbook keeps named checks: a read-only query that

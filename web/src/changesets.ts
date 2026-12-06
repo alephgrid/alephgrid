@@ -5,7 +5,7 @@
 // comment back to the agent; an applied changeset can be reverted.
 
 import { http, seg } from "./api";
-import { needsPasskey, signDecision, type PasskeyAssertion } from "./passkeys";
+import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
 import type { Approval, Check, CheckResult, LockVerification, PeriodLock, RuleAction, SpaceRole } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
@@ -46,8 +46,30 @@ export type InboxItem = {
   effect: { table: string; inserted: number; updated: number; deleted: number; created: boolean }[]; taint: string[]; review_link: string;
 };
 
+/** One changeset's outcome in a batch approval. `not_decided`: the batch stopped before it. */
+export type BatchResult = {
+  workbook: string; changeset: string; title?: string; state: string; reason?: string | null; note?: string | null;
+  receipt?: { seq: number; hash: string; kid: string } | null;
+};
+
+export type BatchOutcome = {
+  results: BatchResult[];
+  /** The changeset the batch stopped at, and why. */
+  stopped: { workbook: string; changeset: string; title?: string; reason: string } | null;
+  digest: string; receipt?: { seq: number; hash: string; kid: string }; passkey_signed?: boolean;
+};
+
 export const changesetApi = {
   inbox: () => http<InboxItem[]>("GET", "/api/changesets"),
+  /** Approve several changesets in one sign-off; with a passkey, it signs the whole list once. */
+  approveBatch: async (items: { workbook: string; changeset: string }[]): Promise<BatchOutcome> => {
+    try {
+      return await http<BatchOutcome>("POST", "/api/changesets/approve", { items });
+    } catch (e) {
+      if (!needsPasskey(e)) throw e;
+      return await http<BatchOutcome>("POST", "/api/changesets/approve", { items, assertion: await signBatch(items) });
+    }
+  },
   list: (wb: string, state?: string) => http<ChangesetView[]>("GET", `/api/workbooks/${seg(wb)}/changesets${state ? `?state=${encodeURIComponent(state)}` : ""}`),
   get: (wb: string, id: string) => http<ChangesetView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}`),
   decide: (wb: string, id: string, approve: boolean, comment?: string, assertion?: PasskeyAssertion) =>
