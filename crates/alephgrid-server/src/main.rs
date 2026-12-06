@@ -486,6 +486,8 @@ async fn main() -> Result<()> {
     let _cluster = alephgrid_server::cluster::start(&state)?;
     let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
     let backups = alephgrid_server::backup::start_schedule(&state);
+    // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
+    let _sources = alephgrid_server::governance::sources::start_schedule(&state);
     let default_space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
 
     let mut open_path = String::new();

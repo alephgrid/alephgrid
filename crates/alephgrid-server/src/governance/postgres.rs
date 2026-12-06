@@ -1,0 +1,1453 @@
+//! The server's Postgres client for linked tables (docs/GOVERNED_SCALE_PLAN.md track E).
+//!
+//! The workbook engine never reaches the network; this module, in the server, is the only code
+//! that talks to Postgres, and only with SQL it builds itself (people and agents never send SQL
+//! here).
+//!
+//! * **Connect**: structured fields only (host, port, database, user, TLS mode, a sealed
+//!   password), never a URI. The host is resolved once, every address is checked against
+//!   private, loopback and link-local ranges (unless the operator allows them), and the TCP
+//!   connection goes to the checked address, so DNS cannot point it elsewhere in between.
+//!   TLS is on by default: rustls with the ring provider, the server's certificate verified
+//!   against the system's roots (or the owner's CA) and the host name. Plain connections exist
+//!   only with `--allow-private-lake-endpoints`. Each session sets `search_path` to
+//!   `pg_catalog`, UTC, and time limits; read sessions are read-only.
+//! * **Catalog**: tables and views the read credential may select, with columns, source types
+//!   and primary keys.
+//! * **Read**: one `REPEATABLE READ READ ONLY` transaction, so every page sees the same
+//!   snapshot: the snapshot marker (`xmin:xmax:xip`), the row count, then pages ordered by the
+//!   primary key (keyset: `WHERE (k) > (last k)`), each value read as the source's own text.
+//!   A view without a key is read through a cursor. Incremental reads take only rows changed
+//!   since the last read: by an `updated_at`-style column the owner chose, else by `xmin`
+//!   against the last snapshot. Rows go to newline-delimited JSON, then a locked-down
+//!   in-memory DuckDB writes them to Parquet with types mapped from the source's.
+//! * **Write-back** ([`write_back`]): exactly the rows an approved changeset changes, in one
+//!   source transaction, each conditional on its before-image
+//!   (`col IS NOT DISTINCT FROM $before`). Up to [`ROW_BY_ROW_MAX`] rows go one statement per
+//!   row; larger changes load keys and images into a temporary table, lock and check the rows
+//!   in one pass, and apply with one `UPDATE … FROM` and one `DELETE … USING`. Any row that
+//!   moved rolls the source back and the changeset goes stale ([`SourceMoved`]).
+//!
+//! Source type names (from `format_type`) are put into SQL only after [`safe_type`] accepts
+//! them; identifiers are always quoted.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use alephgrid_core::sources::{RowChange, RowKind, SourceMoved, WritebackRows};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_postgres::Client;
+
+use super::lake::{LakeConfig, LakeSecret};
+use super::targets::{check_reviewed, rows_digest, ChangeTarget, TargetCommit, TargetPreview, TargetShape};
+
+/// Rows per page of a read.
+pub const PAGE_ROWS: i64 = 5_000;
+/// Most rows a linked table may have.
+pub const MAX_ROWS: u64 = 10_000_000;
+/// Changes up to this many updated and deleted rows go one statement per row; larger ones
+/// through a temporary table.
+pub const ROW_BY_ROW_MAX: usize = 500;
+/// Most parameters one statement carries (Postgres allows 65,535).
+const MAX_PARAMS: usize = 30_000;
+/// How long connecting may take.
+const CONNECT_SECONDS: u64 = 10;
+/// Rows of a moved-rows message.
+const MOVED_SHOWN: usize = 5;
+
+/// Why a source cannot be reached or used right now (a refused connection, a lock held by
+/// another transaction). An apply that meets it leaves the changeset pending.
+pub use alephgrid_core::sources::SourceUnavailable;
+
+// ------------------------------------------------------------------ identifiers and types
+
+/// A Postgres identifier, quoted.
+pub fn qi(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// `schema.table`, quoted.
+pub fn qualified(schema: &str, table: &str) -> String {
+    format!("{}.{}", qi(schema), qi(table))
+}
+
+/// Whether a type name from the source's catalog (`format_type`) is safe to put in a cast:
+/// words, quoted names without quotes inside, dots, one `(digits[,digits])` group and `[]`.
+/// Nothing that could end the cast, start a comment or a string, or add an operator.
+pub fn safe_type(t: &str) -> bool {
+    if t.is_empty() || t.len() > 160 {
+        return false;
+    }
+    let b = t.as_bytes();
+    let mut i = 0;
+    let mut groups = 0;
+    let mut words = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_alphabetic() || c == b'_' {
+            words += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+        } else if c == b'"' {
+            words += 1;
+            i += 1;
+            let start = i;
+            while i < b.len() && b[i] != b'"' {
+                if !(b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b' ' || b[i] == b'$') {
+                    return false;
+                }
+                i += 1;
+            }
+            if i >= b.len() || i == start {
+                return false;
+            }
+            i += 1;
+        } else if c == b' ' || c == b'.' {
+            i += 1;
+        } else if c == b'(' {
+            groups += 1;
+            if groups > 1 {
+                return false;
+            }
+            i += 1;
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b',') {
+                i += 1;
+            }
+            if i >= b.len() || b[i] != b')' || i == start || b[start] == b',' || b[i - 1] == b',' {
+                return false;
+            }
+            i += 1;
+        } else if c == b'[' {
+            if i + 1 >= b.len() || b[i + 1] != b']' {
+                return false;
+            }
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    words > 0
+}
+
+/// The DuckDB type a source column is kept as. Types without an exact match are kept as the
+/// source's own text (`VARCHAR`), which round-trips through write-back exactly.
+pub fn duck_type(source_type: &str) -> String {
+    let t = source_type.to_ascii_lowercase();
+    if t.ends_with("[]") {
+        return "VARCHAR".into();
+    }
+    let base = t.split('(').next().unwrap_or("").trim();
+    let digits: Vec<u32> = t.split_once('(').and_then(|(_, r)| r.split_once(')')).map(|(d, _)| d.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default();
+    match base {
+        "smallint" => "SMALLINT".into(),
+        "integer" => "INTEGER".into(),
+        "bigint" => "BIGINT".into(),
+        "real" => "FLOAT".into(),
+        "double precision" => "DOUBLE".into(),
+        "numeric" => match digits.as_slice() {
+            [] => "DOUBLE".into(),
+            [p] if *p <= 38 => format!("DECIMAL({p},0)"),
+            [p, s] if *p <= 38 && s <= p => format!("DECIMAL({p},{s})"),
+            _ => "VARCHAR".into(),
+        },
+        "boolean" => "BOOLEAN".into(),
+        "date" => "DATE".into(),
+        "uuid" => "UUID".into(),
+        _ if base.starts_with("timestamp") && t.contains("with time zone") => "TIMESTAMPTZ".into(),
+        _ if base.starts_with("timestamp") => "TIMESTAMP".into(),
+        _ if base.starts_with("time") && t.contains("without time zone") => "TIME".into(),
+        "time" => "TIME".into(),
+        _ => "VARCHAR".into(),
+    }
+}
+
+/// Whether the source type is an unconstrained `numeric`, kept as `DOUBLE`: its values are
+/// compared as `float8` on write-back.
+fn loose_numeric(source_type: &str) -> bool {
+    source_type.trim().eq_ignore_ascii_case("numeric")
+}
+
+// ------------------------------------------------------------------ connecting
+
+/// What a connection needs, from a `postgres` lake connection.
+pub struct Target {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub sslmode: String,
+    pub ca_cert: Option<String>,
+}
+
+impl Target {
+    pub fn of(config: &LakeConfig) -> Result<Target> {
+        match config {
+            LakeConfig::Postgres { host, port, database, sslmode, ca_cert, .. } => {
+                Ok(Target { host: host.clone(), port: *port, database: database.clone(), sslmode: sslmode.clone(), ca_cert: ca_cert.clone() })
+            }
+            _ => bail!("not a Postgres connection"),
+        }
+    }
+}
+
+/// Resolve `host` once and keep only addresses the operator allows.
+async fn resolve(host: &str, port: u16) -> Result<std::net::SocketAddr> {
+    let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((host, port)).await.map_err(|e| SourceUnavailable(format!("the host {host} does not resolve: {e}")))?.collect(),
+    };
+    let first = *addrs.first().ok_or_else(|| SourceUnavailable(format!("the host {host} does not resolve")))?;
+    if !super::lake::ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(bad) = addrs.iter().find(|a| crate::auth::oauth::forbidden_ip(a.ip())) {
+            bail!(crate::auth::bad_request(format!(
+                "the host {host} is a private, loopback or link-local address ({}); an operator allows these with --allow-private-lake-endpoints",
+                bad.ip()
+            )));
+        }
+    }
+    Ok(first)
+}
+
+/// The TLS settings: the owner's CA when given, else the system's roots.
+fn tls_config(ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+    use rustls_pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    match ca_pem.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pem) => {
+            for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                roots.add(cert.map_err(|e| crate::auth::bad_request(format!("the CA certificate is not PEM: {e:?}")))?).map_err(|e| crate::auth::bad_request(format!("the CA certificate: {e}")))?;
+            }
+        }
+        None => {
+            for cert in rustls_native_certs::load_native_certs().certs {
+                let _ = roots.add(cert);
+            }
+        }
+    }
+    if roots.is_empty() {
+        bail!("there is no certificate authority to check the source's certificate against");
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
+/// rustls for tokio-postgres: verifies the certificate and the host name. No channel binding
+/// (the verified certificate already rules out a man in the middle).
+struct Tls {
+    config: Arc<rustls::ClientConfig>,
+    name: rustls_pki_types::ServerName<'static>,
+}
+
+struct TlsStream(tokio_rustls::client::TlsStream<TcpStream>);
+
+impl tokio::io::AsyncRead for TlsStream {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for TlsStream {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl tokio_postgres::tls::TlsStream for TlsStream {
+    fn channel_binding(&self) -> tokio_postgres::tls::ChannelBinding {
+        tokio_postgres::tls::ChannelBinding::none()
+    }
+}
+
+impl tokio_postgres::tls::TlsConnect<TcpStream> for Tls {
+    type Stream = TlsStream;
+    type Error = std::io::Error;
+    type Future = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<TlsStream>> + Send>>;
+
+    fn connect(self, stream: TcpStream) -> Self::Future {
+        Box::pin(async move { tokio_rustls::TlsConnector::from(self.config).connect(self.name, stream).await.map(TlsStream) })
+    }
+}
+
+/// Connect as `user` with `password`. `read_only` sessions refuse writes.
+pub async fn connect(config: &LakeConfig, user: &str, password: Option<&str>, read_only: bool) -> Result<Client> {
+    let t = Target::of(config)?;
+    let addr = resolve(&t.host, t.port).await?;
+    let stream = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), TcpStream::connect(addr))
+        .await
+        .map_err(|_| SourceUnavailable(format!("connecting to {}:{} took longer than {CONNECT_SECONDS} s", t.host, t.port)))?
+        .map_err(|e| SourceUnavailable(format!("connecting to {}:{}: {e}", t.host, t.port)))?;
+    let _ = stream.set_nodelay(true);
+    let mut pg = tokio_postgres::Config::new();
+    pg.host(&t.host).port(t.port).user(user).dbname(&t.database).application_name("alephgrid");
+    if let Some(p) = password {
+        pg.password(p);
+    }
+    let client = if t.sslmode == "disable" {
+        if !super::lake::ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!(crate::auth::bad_request("a Postgres connection without TLS needs --allow-private-lake-endpoints"));
+        }
+        pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tokio_postgres::NoTls))
+            .await
+            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
+            .map_err(|e| pg_error(e, "signing in to the source"))?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!("postgres connection ended: {e}");
+            }
+        });
+        client
+    } else {
+        // Always required: the default (`prefer`) would fall back to a plain connection.
+        pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+        let name = rustls_pki_types::ServerName::try_from(t.host.clone()).map_err(|_| crate::auth::bad_request(format!("{} is not a host name TLS can check", t.host)))?;
+        let tls = Tls { config: tls_config(t.ca_cert.as_deref())?, name };
+        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tls))
+            .await
+            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
+            .map_err(|e| pg_error(e, "signing in to the source"))?;
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!("postgres connection ended: {e}");
+            }
+        });
+        client
+    };
+    client
+        .batch_execute(&format!(
+            "SET search_path = pg_catalog; SET TimeZone = 'UTC'; SET statement_timeout = '120s'; SET lock_timeout = '10s'; \
+             SET idle_in_transaction_session_timeout = '300s'; SET default_transaction_read_only = {};",
+            if read_only { "on" } else { "off" }
+        ))
+        .await
+        .map_err(|e| pg_error(e, "preparing the session"))?;
+    Ok(client)
+}
+
+/// A Postgres error as a sentence, keeping its SQLSTATE where it says something.
+fn pg_error(e: tokio_postgres::Error, doing: &str) -> anyhow::Error {
+    if let Some(db) = e.as_db_error() {
+        let code = db.code().code();
+        let msg = format!("{doing}: {} (SQLSTATE {code})", db.message());
+        return match code {
+            "28P01" | "28000" => crate::auth::bad_request(msg),
+            "55P03" | "57014" | "53300" | "57P01" | "57P03" => anyhow::Error::new(SourceUnavailable(msg)),
+            _ => anyhow!(msg),
+        };
+    }
+    if e.is_closed() {
+        return anyhow::Error::new(SourceUnavailable(format!("{doing}: the connection closed")));
+    }
+    anyhow::Error::new(SourceUnavailable(format!("{doing}: {e}")))
+}
+
+/// The read connection of `config` with its sealed password.
+pub async fn connect_read(config: &LakeConfig, secret: Option<&LakeSecret>) -> Result<Client> {
+    let user = match config {
+        LakeConfig::Postgres { user, .. } => user.clone(),
+        _ => bail!("not a Postgres connection"),
+    };
+    connect(config, &user, secret.and_then(|s| s.secret.as_deref()), true).await
+}
+
+// ------------------------------------------------------------------ catalog
+
+/// One table or view the read credential may select.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+pub struct SourceEntry {
+    pub schema: String,
+    pub table: String,
+    /// `table`, `partitioned`, `view`, `materialized_view` or `foreign`.
+    pub kind: String,
+    /// Primary key columns, in key order (empty: none).
+    pub key: Vec<String>,
+    /// The planner's estimate.
+    #[ts(type = "number")]
+    pub estimated_rows: i64,
+}
+
+/// One column of a source table.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+pub struct PgColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// Position in the primary key (1-based), if part of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub key: Option<i32>,
+    /// Computed by the source (`GENERATED ALWAYS AS`) or an `ALWAYS` identity: never written.
+    pub generated: bool,
+}
+
+/// A source table as the catalog describes it now.
+#[derive(Debug, Clone, Serialize, ts_rs::TS)]
+pub struct PgTable {
+    pub schema: String,
+    pub table: String,
+    pub view: bool,
+    pub columns: Vec<PgColumn>,
+}
+
+impl PgTable {
+    /// Positions of the key columns in key order.
+    pub fn key(&self) -> Vec<usize> {
+        let mut k: Vec<(i32, usize)> = self.columns.iter().enumerate().filter_map(|(i, c)| c.key.map(|p| (p, i))).collect();
+        k.sort();
+        k.into_iter().map(|(_, i)| i).collect()
+    }
+}
+
+/// Tables and views the connection's read credential may select (at most 1,000).
+pub async fn list_tables(client: &Client) -> Result<Vec<SourceEntry>> {
+    let rows = client
+        .query(
+            "SELECT n.nspname::text, c.relname::text,
+                    CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized_view' ELSE 'foreign' END,
+                    coalesce((SELECT array_agg(a.attname::text ORDER BY array_position(i.indkey::int2[], a.attnum))
+                              FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey::int2[])
+                              WHERE i.indrelid = c.oid AND i.indisprimary), ARRAY[]::text[]),
+                    greatest(c.reltuples, -1)::int8
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%' AND has_table_privilege(c.oid, 'SELECT')
+             ORDER BY 1, 2 LIMIT 1000",
+            &[],
+        )
+        .await
+        .map_err(|e| pg_error(e, "listing the source's tables"))?;
+    Ok(rows.iter().map(|r| SourceEntry { schema: r.get(0), table: r.get(1), kind: r.get(2), key: r.get(3), estimated_rows: r.get(4) }).collect())
+}
+
+/// The columns, types and primary key of `schema.table` now.
+pub async fn describe(client: &Client, schema: &str, table: &str) -> Result<PgTable> {
+    let kind: Option<String> = client
+        .query_opt(
+            "SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+            &[&schema, &table],
+        )
+        .await
+        .map_err(|e| pg_error(e, "reading the source's catalog"))?
+        .map(|r| r.get(0));
+    let kind = kind.ok_or_else(|| crate::auth::not_found(format!("the source has no table or view {schema}.{table} this connection may read")))?;
+    let rows = client
+        .query(
+            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod),
+                    array_position(i.indkey::int2[], a.attnum),
+                    (a.attgenerated <> '' OR a.attidentity = 'a')
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+             LEFT JOIN pg_index i ON i.indrelid = c.oid AND i.indisprimary
+             WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped
+             ORDER BY a.attnum",
+            &[&schema, &table],
+        )
+        .await
+        .map_err(|e| pg_error(e, "reading the source's columns"))?;
+    let columns: Vec<PgColumn> = rows.iter().map(|r| PgColumn { name: r.get(0), ty: r.get(1), key: r.get(2), generated: r.get(3) }).collect();
+    if columns.is_empty() {
+        bail!(crate::auth::bad_request(format!("{schema}.{table} has no columns this connection may read")));
+    }
+    Ok(PgTable { schema: schema.into(), table: table.into(), view: kind == "v" || kind == "m" || kind == "f", columns })
+}
+
+// ------------------------------------------------------------------ reading
+
+/// Which rows a read takes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Since {
+    /// Every row.
+    All,
+    /// Rows whose column (by position) is at or after the last read's largest value.
+    Updated { column: usize, after: String },
+    /// Rows written by transactions at or after the 32-bit `xmin` of the last read's snapshot.
+    Xmin { xmin32: String },
+}
+
+/// What a read found.
+#[derive(Debug, Clone, Default)]
+pub struct ReadOutcome {
+    /// Rows read.
+    pub rows: u64,
+    /// Rows the source has in the read's snapshot.
+    pub source_rows: u64,
+    /// The snapshot (`xmin:xmax:xip`).
+    pub snapshot: String,
+    /// The largest value of the updated-at column, if one is used.
+    pub high_water: Option<String>,
+}
+
+/// The `xmin` (64-bit) of a snapshot marker `xmin:xmax:xip`.
+pub fn snapshot_xmin(snapshot: &str) -> Option<u64> {
+    snapshot.split(':').next()?.trim().parse().ok()
+}
+
+/// How the next incremental read of a table can find changed rows: by the owner's column,
+/// else by `xmin` when the last snapshot is close enough (fewer than 2^31 transactions ago),
+/// else not at all (read it whole).
+pub fn incremental_since(view: bool, updated: Option<(usize, Option<&str>)>, last_snapshot: Option<&str>, now_snapshot: Option<&str>) -> Since {
+    if let Some((column, Some(after))) = updated {
+        return Since::Updated { column, after: after.to_string() };
+    }
+    if updated.is_some() || view {
+        return Since::All;
+    }
+    match (last_snapshot.and_then(snapshot_xmin), now_snapshot.and_then(snapshot_xmin)) {
+        (Some(old), Some(now)) if now >= old && now - old < (1u64 << 31) - 1_000_000 => Since::Xmin { xmin32: (old % (1u64 << 32)).to_string() },
+        _ => Since::All,
+    }
+}
+
+/// `SELECT c::text, … FROM t [WHERE since] [AND (k) > (last k)] ORDER BY k LIMIT n`: the
+/// statement of one page. Parameters: the `since` value (if any), then the last key values.
+pub fn page_sql(table: &PgTable, key: &[usize], since: &Since, after_key: bool) -> Result<String> {
+    let cols: Vec<String> = table.columns.iter().map(|c| format!("t.{}::text", qi(&c.name))).collect();
+    let mut sql = format!("SELECT {} FROM {} t", cols.join(", "), qualified(&table.schema, &table.table));
+    let mut conds = Vec::new();
+    let mut n = 1;
+    match since {
+        Since::All => {}
+        Since::Updated { column, .. } => {
+            let c = &table.columns[*column];
+            if !safe_type(&c.ty) {
+                bail!("the column {} has a type this server does not cast ({})", c.name, c.ty);
+            }
+            conds.push(format!("t.{} >= ${n}::text::{}", qi(&c.name), c.ty));
+            n += 1;
+        }
+        Since::Xmin { .. } => {
+            conds.push(format!("age(t.xmin) <= age(${n}::text::xid)"));
+            n += 1;
+        }
+    }
+    if after_key && !key.is_empty() {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for &k in key {
+            let c = &table.columns[k];
+            if !safe_type(&c.ty) {
+                bail!("the key column {} has a type this server does not cast ({})", c.name, c.ty);
+            }
+            left.push(format!("t.{}", qi(&c.name)));
+            right.push(format!("${n}::text::{}", c.ty));
+            n += 1;
+        }
+        conds.push(format!("({}) > ({})", left.join(", "), right.join(", ")));
+    }
+    if !conds.is_empty() {
+        sql.push_str(&format!(" WHERE {}", conds.join(" AND ")));
+    }
+    if !key.is_empty() {
+        let order: Vec<String> = key.iter().map(|&k| format!("t.{}", qi(&table.columns[k].name))).collect();
+        sql.push_str(&format!(" ORDER BY {} LIMIT {PAGE_ROWS}", order.join(", ")));
+    }
+    Ok(sql)
+}
+
+/// Read `table` (rows per `since`) into `out` (Parquet). One transaction: every page sees
+/// the same snapshot.
+pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, updated: Option<usize>, out: &Path) -> Result<ReadOutcome> {
+    use std::io::Write;
+    let key = table.key();
+    let tx = client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(|e| pg_error(e, "starting the read"))?;
+    let version: i32 = tx.query_one("SELECT current_setting('server_version_num')::int4", &[]).await.map_err(|e| pg_error(e, "reading the server version"))?.get(0);
+    let snap_sql = if version >= 130000 { "SELECT pg_current_snapshot()::text" } else { "SELECT txid_current_snapshot()::text" };
+    let snapshot: String = tx.query_one(snap_sql, &[]).await.map_err(|e| pg_error(e, "reading the snapshot"))?.get(0);
+    if matches!(since, Since::Xmin { .. }) && version < 130000 {
+        bail!("reading changed rows by xmin needs Postgres 13 or later");
+    }
+    let q = qualified(&table.schema, &table.table);
+    let source_rows: i64 = tx.query_one(&format!("SELECT count(*) FROM {q}"), &[]).await.map_err(|e| pg_error(e, "counting the source's rows"))?.get(0);
+    if source_rows as u64 > MAX_ROWS {
+        bail!(crate::auth::bad_request(format!("{}.{} has {source_rows} rows; a linked table holds at most {MAX_ROWS}", table.schema, table.table)));
+    }
+    let high_water: Option<String> = match updated {
+        Some(c) => tx.query_one(&format!("SELECT max({})::text FROM {q}", qi(&table.columns[c].name)), &[]).await.map_err(|e| pg_error(e, "reading the newest change"))?.get(0),
+        None => None,
+    };
+    let ndjson = out.with_extension("ndjson");
+    let mut file = std::io::BufWriter::new(std::fs::File::create(&ndjson).context("writing the read")?);
+    let width = table.columns.len();
+    let mut rows: u64 = 0;
+    let since_param: Option<String> = match since {
+        Since::All => None,
+        Since::Updated { after, .. } => Some(after.clone()),
+        Since::Xmin { xmin32 } => Some(xmin32.clone()),
+    };
+    let write_rows = |page: &[tokio_postgres::Row], file: &mut std::io::BufWriter<std::fs::File>| -> Result<()> {
+        for r in page {
+            let obj: serde_json::Map<String, Value> = (0..width).map(|i| (format!("c{i}"), r.get::<_, Option<String>>(i).map(Value::String).unwrap_or(Value::Null))).collect();
+            writeln!(file, "{}", Value::Object(obj))?;
+        }
+        Ok(())
+    };
+    if key.is_empty() {
+        // No key to page by: a cursor in the same snapshot.
+        let sql = page_sql(table, &key, since, false)?;
+        tx.batch_execute(&format!("DECLARE alephgrid_read NO SCROLL CURSOR FOR {}", sql.replace("$1", &since_param.clone().map(|v| quote_literal(&v)).unwrap_or_default())))
+            .await
+            .map_err(|e| pg_error(e, "reading the source"))?;
+        loop {
+            let page = tx.query(&format!("FETCH {PAGE_ROWS} FROM alephgrid_read"), &[]).await.map_err(|e| pg_error(e, "reading the source"))?;
+            write_rows(&page, &mut file)?;
+            rows += page.len() as u64;
+            if (page.len() as i64) < PAGE_ROWS {
+                break;
+            }
+            if rows > MAX_ROWS {
+                bail!(crate::auth::bad_request(format!("the source has more than {MAX_ROWS} rows")));
+            }
+        }
+    } else {
+        let mut last: Option<Vec<String>> = None;
+        loop {
+            let sql = page_sql(table, &key, since, last.is_some())?;
+            let mut params: Vec<String> = Vec::new();
+            params.extend(since_param.clone());
+            if let Some(l) = &last {
+                params.extend(l.iter().cloned());
+            }
+            let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = params.iter().map(|p| p as &(dyn tokio_postgres::types::ToSql + Sync)).collect();
+            let page = tx.query(&sql, &refs).await.map_err(|e| pg_error(e, "reading the source"))?;
+            write_rows(&page, &mut file)?;
+            rows += page.len() as u64;
+            if (page.len() as i64) < PAGE_ROWS {
+                break;
+            }
+            if rows > MAX_ROWS {
+                bail!(crate::auth::bad_request(format!("the source has more than {MAX_ROWS} rows")));
+            }
+            let end = page.last().ok_or_else(|| anyhow!("an empty page"))?;
+            let mut next = Vec::new();
+            for &k in &key {
+                next.push(end.get::<_, Option<String>>(k).ok_or_else(|| anyhow!("a key value of {}.{} is NULL", table.schema, table.table))?);
+            }
+            last = Some(next);
+        }
+    }
+    file.flush()?;
+    drop(file);
+    tx.commit().await.map_err(|e| pg_error(e, "ending the read"))?;
+    let (columns, nd, o) = (table.columns.clone(), ndjson.clone(), out.to_path_buf());
+    let written = tokio::task::spawn_blocking(move || write_parquet(&nd, &o, &columns)).await?;
+    let _ = std::fs::remove_file(&ndjson);
+    written?;
+    Ok(ReadOutcome { rows, source_rows: source_rows as u64, snapshot, high_water })
+}
+
+/// A string literal for Postgres (`standard_conforming_strings` is on since 9.1).
+fn quote_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Newline-delimited JSON of text values to Parquet with the columns' DuckDB types, by a
+/// locked-down in-memory engine. A column whose values do not all convert is kept as text.
+fn write_parquet(ndjson: &Path, out: &Path, columns: &[PgColumn]) -> Result<()> {
+    let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
+    let conn = duckdb::Connection::open_in_memory()?;
+    conn.execute_batch(&format!(
+        "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        alephgrid_core::sql::lit(&dir.to_string_lossy())
+    ))?;
+    let _ = conn.execute_batch("SET TimeZone = 'UTC';");
+    let lit = |p: &Path| alephgrid_core::sql::lit(&p.to_string_lossy());
+    let schema = (0..columns.len()).map(|i| format!("c{i}: 'VARCHAR'")).collect::<Vec<_>>().join(", ");
+    conn.execute_batch(&format!("CREATE TEMP TABLE src AS SELECT * FROM read_json({}, columns = {{{schema}}}, format = 'newline_delimited');", lit(ndjson)))?;
+    let mut types: Vec<String> = columns.iter().map(|c| duck_type(&c.ty)).collect();
+    // Values a type cannot hold (a BC date, say) keep the column as text, never NULL.
+    let checks: Vec<String> = types.iter().enumerate().map(|(i, t)| if t == "VARCHAR" { "0".into() } else { format!("count(*) FILTER (WHERE c{i} IS NOT NULL AND TRY_CAST(c{i} AS {t}) IS NULL)") }).collect();
+    if !checks.is_empty() {
+        let bad: Vec<i64> = conn.query_row(&format!("SELECT {} FROM src", checks.join(", ")), [], |r| (0..checks.len()).map(|i| r.get::<_, i64>(i)).collect::<duckdb::Result<Vec<_>>>())?;
+        for (i, n) in bad.iter().enumerate() {
+            if *n > 0 {
+                types[i] = "VARCHAR".into();
+            }
+        }
+    }
+    let select: Vec<String> = columns.iter().enumerate().map(|(i, c)| format!("CAST(c{i} AS {}) AS {}", types[i], alephgrid_core::sql::ident(&c.name))).collect();
+    conn.execute_batch(&format!("COPY (SELECT {} FROM src) TO {} (FORMAT parquet);", select.join(", "), lit(out))).context("writing the read to Parquet")?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ write-back
+
+/// How one column takes part in a write-back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteColumn {
+    /// Its name in the source.
+    pub name: String,
+    /// Its source type (checked by [`safe_type`]).
+    pub ty: String,
+    pub key: bool,
+    /// The workbook keeps it as the source's text: compared as text.
+    pub as_text: bool,
+    /// An unconstrained `numeric` kept as a double: compared as `float8`.
+    pub as_float: bool,
+    /// Computed by the source: never set.
+    pub generated: bool,
+}
+
+/// The source table a write-back writes, column by column in the link's order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WriteTarget {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<WriteColumn>,
+}
+
+impl WriteTarget {
+    fn q(&self) -> String {
+        qualified(&self.schema, &self.table)
+    }
+
+    fn key(&self) -> Vec<usize> {
+        self.columns.iter().enumerate().filter(|(_, c)| c.key).map(|(i, _)| i).collect()
+    }
+
+    /// `column = $n` for the key (typed, so the source's index is used).
+    fn key_match(&self, alias: &str, first: usize) -> (String, usize) {
+        let mut n = first;
+        let parts: Vec<String> = self
+            .key()
+            .iter()
+            .map(|&k| {
+                let c = &self.columns[k];
+                let s = format!("{alias}{} = ${n}::text::{}", qi(&c.name), c.ty);
+                n += 1;
+                s
+            })
+            .collect();
+        (parts.join(" AND "), n)
+    }
+
+    /// One column compared with its before-image in `value` (a parameter or a temp column).
+    fn same(&self, alias: &str, i: usize, value: &str) -> String {
+        let c = &self.columns[i];
+        let col = format!("{alias}{}", qi(&c.name));
+        if c.as_text {
+            format!("{col}::text IS NOT DISTINCT FROM {value}::text")
+        } else if c.as_float {
+            format!("{col}::float8 IS NOT DISTINCT FROM {value}::text::float8")
+        } else {
+            format!("{col} IS NOT DISTINCT FROM {value}::text::{}", c.ty)
+        }
+    }
+
+    /// The before-image of every column, from parameters `$first…`.
+    fn before_match(&self, alias: &str, first: usize) -> (String, usize) {
+        let parts: Vec<String> = (0..self.columns.len()).map(|i| self.same(alias, i, &format!("${}", first + i))).collect();
+        (parts.join(" AND "), first + self.columns.len())
+    }
+
+    /// `UPDATE t SET c = $1, … WHERE key = $k AND <before-image>`; parameters: the values of
+    /// `set`, the key, then every column's before-image.
+    pub fn update_sql(&self, set: &[usize]) -> String {
+        let mut n = 1;
+        let sets: Vec<String> = set
+            .iter()
+            .map(|&i| {
+                let c = &self.columns[i];
+                let s = format!("{} = ${n}::text::{}", qi(&c.name), c.ty);
+                n += 1;
+                s
+            })
+            .collect();
+        let (key, n) = self.key_match("", n);
+        let (before, _) = self.before_match("", n);
+        format!("UPDATE {} SET {} WHERE {key} AND {before}", self.q(), sets.join(", "))
+    }
+
+    /// `DELETE FROM t WHERE key = $k AND <before-image>`; parameters: the key, then every
+    /// column's before-image.
+    pub fn delete_sql(&self) -> String {
+        let (key, n) = self.key_match("", 1);
+        let (before, _) = self.before_match("", n);
+        format!("DELETE FROM {} WHERE {key} AND {before}", self.q())
+    }
+
+    /// `INSERT INTO t (cols) VALUES (…), (…)` for `rows` rows of the columns `cols`.
+    pub fn insert_sql(&self, cols: &[usize], rows: usize) -> String {
+        let names: Vec<String> = cols.iter().map(|&i| qi(&self.columns[i].name)).collect();
+        let mut n = 1;
+        let tuples: Vec<String> = (0..rows)
+            .map(|_| {
+                let vals: Vec<String> = cols
+                    .iter()
+                    .map(|&i| {
+                        let s = format!("${n}::text::{}", self.columns[i].ty);
+                        n += 1;
+                        s
+                    })
+                    .collect();
+                format!("({})", vals.join(", "))
+            })
+            .collect();
+        format!("INSERT INTO {} ({}) VALUES {}", self.q(), names.join(", "), tuples.join(", "))
+    }
+
+    /// The temporary table a large change is loaded into: `ord`, `kind` (`u`, `d`, `i`), then
+    /// the before-image `b0…` and after-image `a0…` of every column, as text.
+    pub fn temp_ddl(&self) -> String {
+        let n = self.columns.len();
+        let b: Vec<String> = (0..n).map(|i| format!("b{i} text")).collect();
+        let a: Vec<String> = (0..n).map(|i| format!("a{i} text")).collect();
+        format!("CREATE TEMPORARY TABLE alephgrid_writeback (ord int4 NOT NULL, kind text NOT NULL, {}, {}) ON COMMIT DROP", b.join(", "), a.join(", "))
+    }
+
+    fn temp_key(&self, image: char) -> String {
+        self.key().iter().map(|&k| format!("t.{} = w.{image}{k}::text::{}", qi(&self.columns[k].name), self.columns[k].ty)).collect::<Vec<_>>().join(" AND ")
+    }
+
+    /// `SELECT count(*) … WHERE key = $k AND <before-image>` (a preview's check of one row);
+    /// parameters: the key, then every column's before-image.
+    pub fn check_sql(&self) -> String {
+        let (key, n) = self.key_match("", 1);
+        let (before, _) = self.before_match("", n);
+        format!("SELECT count(*) FROM {} WHERE {key} AND {before}", self.q())
+    }
+
+    /// `SELECT count(*) … WHERE key = $k` (whether a new row's key is taken).
+    pub fn taken_sql(&self) -> String {
+        let (key, _) = self.key_match("", 1);
+        format!("SELECT count(*) FROM {} WHERE {key}", self.q())
+    }
+
+    /// Lock the rows a large change updates or deletes.
+    pub fn temp_lock_sql(&self) -> String {
+        format!("SELECT 1 FROM {} t JOIN pg_temp.alephgrid_writeback w ON {} WHERE w.kind IN ('u', 'd') FOR UPDATE OF t", self.q(), self.temp_key('b'))
+    }
+
+    /// The rows of a large change that moved: gone, or not as their before-image says.
+    pub fn temp_moved_sql(&self) -> String {
+        let first_key = self.key().first().map(|&k| qi(&self.columns[k].name)).unwrap_or_default();
+        let before: Vec<String> = (0..self.columns.len()).map(|i| self.same("t.", i, &format!("w.b{i}"))).collect();
+        format!(
+            "SELECT w.ord FROM pg_temp.alephgrid_writeback w LEFT JOIN {} t ON {} WHERE w.kind IN ('u', 'd') AND (t.{first_key} IS NULL OR NOT ({})) ORDER BY w.ord LIMIT {}",
+            self.q(),
+            self.temp_key('b'),
+            before.join(" AND "),
+            MOVED_SHOWN + 1
+        )
+    }
+
+    /// New rows of a large change whose key the source already has.
+    pub fn temp_taken_sql(&self) -> String {
+        format!("SELECT w.ord FROM pg_temp.alephgrid_writeback w JOIN {} t ON {} WHERE w.kind = 'i' ORDER BY w.ord LIMIT {}", self.q(), self.temp_key('a'), MOVED_SHOWN + 1)
+    }
+
+    /// One `UPDATE … FROM` for every updated row, setting the columns in `set`.
+    pub fn temp_update_sql(&self, set: &[usize]) -> String {
+        let sets: Vec<String> = set.iter().map(|&i| format!("{} = w.a{i}::text::{}", qi(&self.columns[i].name), self.columns[i].ty)).collect();
+        format!("UPDATE {} t SET {} FROM pg_temp.alephgrid_writeback w WHERE w.kind = 'u' AND {}", self.q(), sets.join(", "), self.temp_key('b'))
+    }
+
+    /// One `DELETE … USING` for every deleted row.
+    pub fn temp_delete_sql(&self) -> String {
+        format!("DELETE FROM {} t USING pg_temp.alephgrid_writeback w WHERE w.kind = 'd' AND {}", self.q(), self.temp_key('b'))
+    }
+}
+
+/// The write target of a link, checked against the source's catalog now: the same columns
+/// with the same types, a primary key on the same columns, and type names safe to cast to.
+/// `local_types`: the workbook column types, in the link's order.
+pub fn write_target(link: &alephgrid_core::SourceLink, now: &PgTable, local_types: &[String]) -> Result<WriteTarget> {
+    if now.view || link.view {
+        bail!(crate::auth::bad_request(format!("{} is a view; changes are written back only to tables", link.qualified())));
+    }
+    let mut columns = Vec::new();
+    for (i, c) in link.columns.iter().enumerate() {
+        let found = now.columns.iter().find(|x| x.name == c.source).ok_or_else(|| {
+            crate::auth::bad_request(format!("the source's column {:?} is gone since {} was linked; link the table again", c.source, link.qualified()))
+        })?;
+        if found.ty != c.source_type {
+            bail!(crate::auth::bad_request(format!(
+                "the source's column {:?} is now {} (it was {} when linked); link the table again",
+                c.source, found.ty, c.source_type
+            )));
+        }
+        if found.key.is_some() != c.key {
+            bail!(crate::auth::bad_request(format!("the primary key of {} changed since it was linked; link the table again", link.qualified())));
+        }
+        if !safe_type(&found.ty) {
+            bail!(crate::auth::bad_request(format!("the column {:?} has a type this server does not write ({})", c.source, found.ty)));
+        }
+        let local = local_types.get(i).map(|t| t.to_ascii_uppercase()).unwrap_or_else(|| "VARCHAR".into());
+        columns.push(WriteColumn {
+            name: c.source.clone(),
+            ty: found.ty.clone(),
+            key: c.key,
+            as_text: local == "VARCHAR",
+            as_float: local != "VARCHAR" && loose_numeric(&found.ty),
+            generated: found.generated,
+        });
+    }
+    if now.columns.iter().filter(|c| c.key.is_some()).count() != columns.iter().filter(|c| c.key).count() || !columns.iter().any(|c| c.key) {
+        bail!(crate::auth::bad_request(format!("{} has no primary key the link knows; changes are written back only to tables with one", link.qualified())));
+    }
+    Ok(WriteTarget { schema: link.schema.clone(), table: link.source_table.clone(), columns })
+}
+
+/// The plan of a write-back: what goes how, before anything runs (checked in unit tests).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WritePlan {
+    /// Updated and deleted rows go one statement per row (else through a temporary table).
+    pub row_by_row: bool,
+    /// Columns any updated row sets.
+    pub set: Vec<usize>,
+    /// New rows, grouped by the columns they give a value to (NULLs are left to the source's
+    /// defaults), with the rows of each group.
+    pub inserts: Vec<(Vec<usize>, Vec<usize>)>,
+}
+
+pub fn plan(target: &WriteTarget, rows: &WritebackRows) -> Result<WritePlan> {
+    let mut set: Vec<usize> = Vec::new();
+    for r in rows.rows.iter().filter(|r| r.kind == RowKind::Update) {
+        for i in 0..target.columns.len() {
+            if r.before.get(i) != r.after.get(i) && !set.contains(&i) {
+                if target.columns[i].generated {
+                    bail!(crate::auth::bad_request(format!("this change sets {:?}, which the source computes itself", target.columns[i].name)));
+                }
+                set.push(i);
+            }
+        }
+    }
+    set.sort();
+    let mut inserts: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for (n, r) in rows.rows.iter().enumerate().filter(|(_, r)| r.kind == RowKind::Insert) {
+        let cols: Vec<usize> = (0..target.columns.len()).filter(|&i| r.after.get(i).is_some_and(|v| v.is_some()) && !target.columns[i].generated).collect();
+        match inserts.iter_mut().find(|(c, _)| *c == cols) {
+            Some((_, list)) => list.push(n),
+            None => inserts.push((cols, vec![n])),
+        }
+    }
+    let changed = rows.rows.iter().filter(|r| r.kind != RowKind::Insert).count();
+    Ok(WritePlan { row_by_row: changed <= ROW_BY_ROW_MAX, set, inserts })
+}
+
+/// One row's key as people read it: `id=17` or `(region=EU, id=17)`.
+fn key_text(target: &WriteTarget, r: &RowChange) -> String {
+    let key = target.key();
+    let parts: Vec<String> = r.key(&key).zip(key.iter()).map(|(v, &k)| format!("{}={}", target.columns[k].name, v.unwrap_or("NULL"))).collect();
+    if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(", ")) }
+}
+
+/// The stale reason for rows that moved at the source.
+pub fn moved_reason(target: &WriteTarget, moved: &[&RowChange], taken: bool) -> String {
+    let shown: Vec<String> = moved.iter().take(MOVED_SHOWN).map(|r| key_text(target, r)).collect();
+    let more = if moved.len() > MOVED_SHOWN { " and more" } else { "" };
+    let what = if taken { "a row with the same key now exists" } else { "rows changed or went" };
+    format!(
+        "The source moved since this change was reviewed: at {}.{} {what} ({}{more}). Nothing was written, there or here. Refresh the table and ask for the change again.",
+        target.schema,
+        target.table,
+        shown.join(", ")
+    )
+}
+
+type Params = Vec<Option<String>>;
+
+fn refs(p: &Params) -> Vec<&(dyn tokio_postgres::types::ToSql + Sync)> {
+    p.iter().map(|v| v as &(dyn tokio_postgres::types::ToSql + Sync)).collect()
+}
+
+/// COPY text format: tab-separated, `\N` for NULL, backslash escapes.
+pub fn copy_field(v: Option<&str>) -> String {
+    match v {
+        None => "\\N".into(),
+        Some(s) => {
+            let mut o = String::with_capacity(s.len());
+            for c in s.chars() {
+                match c {
+                    '\\' => o.push_str("\\\\"),
+                    '\t' => o.push_str("\\t"),
+                    '\n' => o.push_str("\\n"),
+                    '\r' => o.push_str("\\r"),
+                    _ => o.push(c),
+                }
+            }
+            o
+        }
+    }
+}
+
+/// Write `rows` to the source in one transaction and commit it. Returns the source
+/// transaction id and what was written. Rows that moved roll the source back
+/// ([`SourceMoved`]). `digest`: the rows' digest, for the commit record.
+pub async fn write_back(client: &mut Client, target: &WriteTarget, rows: &WritebackRows, digest: String) -> Result<TargetCommit> {
+    use futures_util::SinkExt;
+    let plan = plan(target, rows)?;
+    let n = target.columns.len();
+    let (want_i, want_u, want_d) = rows.counts();
+    let tx = client.transaction().await.map_err(|e| pg_error(e, "starting the write"))?;
+    tx.batch_execute("SET LOCAL lock_timeout = '10s'; SET LOCAL statement_timeout = '300s'").await.map_err(|e| pg_error(e, "starting the write"))?;
+    let (mut updated, mut deleted, mut inserted) = (0u64, 0u64, 0u64);
+    let method;
+    if plan.row_by_row {
+        method = "row_by_row";
+        let mut moved: Vec<&RowChange> = Vec::new();
+        let update = if plan.set.is_empty() { None } else { Some(tx.prepare(&target.update_sql(&plan.set)).await.map_err(|e| pg_error(e, "preparing the write"))?) };
+        let delete = if want_d > 0 { Some(tx.prepare(&target.delete_sql()).await.map_err(|e| pg_error(e, "preparing the write"))?) } else { None };
+        let key = target.key();
+        for r in &rows.rows {
+            let (stmt, mut params): (_, Params) = match r.kind {
+                RowKind::Update => {
+                    let Some(s) = &update else { continue };
+                    (s, plan.set.iter().map(|&i| r.after[i].clone()).collect())
+                }
+                RowKind::Delete => match &delete {
+                    Some(s) => (s, Vec::new()),
+                    None => continue,
+                },
+                RowKind::Insert => continue,
+            };
+            params.extend(key.iter().map(|&k| r.before[k].clone()));
+            params.extend((0..n).map(|i| r.before[i].clone()));
+            let got = tx.execute(stmt, &refs(&params)).await.map_err(|e| pg_error(e, "writing a row"))?;
+            if got != 1 {
+                moved.push(r);
+            } else if r.kind == RowKind::Update {
+                updated += 1;
+            } else {
+                deleted += 1;
+            }
+        }
+        if !moved.is_empty() {
+            drop(tx);
+            bail!(SourceMoved(moved_reason(target, &moved, false)));
+        }
+    } else {
+        method = "temp_table";
+        tx.batch_execute(&target.temp_ddl()).await.map_err(|e| pg_error(e, "preparing the write"))?;
+        let cols: Vec<String> = std::iter::once("ord".to_string()).chain(std::iter::once("kind".to_string())).chain((0..n).map(|i| format!("b{i}"))).chain((0..n).map(|i| format!("a{i}"))).collect();
+        let sink = tx.copy_in(&format!("COPY pg_temp.alephgrid_writeback ({}) FROM STDIN", cols.join(", "))).await.map_err(|e| pg_error(e, "loading the change"))?;
+        futures_util::pin_mut!(sink);
+        let mut buf = String::new();
+        for (ord, r) in rows.rows.iter().enumerate() {
+            let kind = match r.kind {
+                RowKind::Update => "u",
+                RowKind::Delete => "d",
+                RowKind::Insert => "i",
+            };
+            let mut fields = vec![ord.to_string(), kind.to_string()];
+            fields.extend((0..n).map(|i| copy_field(r.before.get(i).and_then(|v| v.as_deref()))));
+            fields.extend((0..n).map(|i| copy_field(r.after.get(i).and_then(|v| v.as_deref()))));
+            buf.push_str(&fields.join("\t"));
+            buf.push('\n');
+            if buf.len() > 1 << 20 {
+                sink.send(bytes::Bytes::from(std::mem::take(&mut buf))).await.map_err(|e| pg_error(e, "loading the change"))?;
+            }
+        }
+        if !buf.is_empty() {
+            sink.send(bytes::Bytes::from(buf)).await.map_err(|e| pg_error(e, "loading the change"))?;
+        }
+        sink.finish().await.map_err(|e| pg_error(e, "loading the change"))?;
+        tx.execute(&target.temp_lock_sql(), &[]).await.map_err(|e| pg_error(e, "locking the rows"))?;
+        let moved: Vec<i32> = tx.query(&target.temp_moved_sql(), &[]).await.map_err(|e| pg_error(e, "checking the rows"))?.iter().map(|r| r.get(0)).collect();
+        if !moved.is_empty() {
+            let list: Vec<&RowChange> = moved.iter().filter_map(|&o| rows.rows.get(o as usize)).collect();
+            drop(tx);
+            bail!(SourceMoved(moved_reason(target, &list, false)));
+        }
+        if !plan.set.is_empty() && want_u > 0 {
+            updated = tx.execute(&target.temp_update_sql(&plan.set), &[]).await.map_err(|e| pg_error(e, "writing the rows"))?;
+        }
+        if want_d > 0 {
+            deleted = tx.execute(&target.temp_delete_sql(), &[]).await.map_err(|e| pg_error(e, "deleting the rows"))?;
+        }
+        if want_i > 0 {
+            let taken: Vec<i32> = tx.query(&target.temp_taken_sql(), &[]).await.map_err(|e| pg_error(e, "checking the new rows"))?.iter().map(|r| r.get(0)).collect();
+            if !taken.is_empty() {
+                let list: Vec<&RowChange> = taken.iter().filter_map(|&o| rows.rows.get(o as usize)).collect();
+                drop(tx);
+                bail!(SourceMoved(moved_reason(target, &list, true)));
+            }
+        }
+    }
+    // New rows, grouped by the columns they set, many per statement.
+    for (cols, list) in &plan.inserts {
+        let per = (MAX_PARAMS / cols.len().max(1)).clamp(1, 1000);
+        for chunk in list.chunks(per) {
+            let params: Params = chunk.iter().flat_map(|&ri| cols.iter().map(move |&c| rows.rows[ri].after[c].clone())).collect();
+            match tx.execute(&target.insert_sql(cols, chunk.len()), &refs(&params)).await {
+                Ok(k) => inserted += k,
+                Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => {
+                    let list: Vec<&RowChange> = chunk.iter().map(|&ri| &rows.rows[ri]).collect();
+                    drop(tx);
+                    bail!(SourceMoved(moved_reason(target, &list, true)));
+                }
+                Err(e) => return Err(pg_error(e, "adding rows")),
+            }
+        }
+    }
+    let wanted_u = if plan.set.is_empty() { 0 } else { want_u };
+    if updated != wanted_u || deleted != want_d || inserted != want_i {
+        drop(tx);
+        bail!(SourceMoved(format!(
+            "The source moved since this change was reviewed: at {}.{} it would update {updated} of {wanted_u}, delete {deleted} of {want_d} and add {inserted} of {want_i} rows. Nothing was written, there or here. Refresh the table and ask for the change again.",
+            target.schema, target.table
+        )));
+    }
+    let txid: String = tx.query_one("SELECT txid_current()::text", &[]).await.map_err(|e| pg_error(e, "reading the transaction id"))?.get(0);
+    let at: String = tx.query_one("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')", &[]).await.map_err(|e| pg_error(e, "reading the time"))?.get(0);
+    tx.commit().await.map_err(|e| match e.code() {
+        Some(c) if *c == tokio_postgres::error::SqlState::T_R_SERIALIZATION_FAILURE || *c == tokio_postgres::error::SqlState::UNIQUE_VIOLATION => {
+            anyhow::Error::new(SourceMoved(format!("The source refused the change at commit ({e}). Nothing was written, there or here. Refresh the table and ask for the change again.")))
+        }
+        _ => pg_error(e, "committing at the source"),
+    })?;
+    Ok(TargetCommit { id: txid, at: Some(at), inserted, updated, deleted, method: method.to_string(), digest })
+}
+
+/// A linked Postgres table as a [`ChangeTarget`]: the first implementation of the interface
+/// every system of record will share. It connects lazily with the credential it is given
+/// (the write credential for apply and revert, the read one is enough for describe and
+/// preview), and checks the source's catalog against the link before writing.
+pub struct PostgresTarget {
+    config: LakeConfig,
+    user: String,
+    password: Option<zeroize::Zeroizing<String>>,
+    link: alephgrid_core::SourceLink,
+    /// The workbook column types, in the link's order (how values are compared).
+    local_types: Vec<String>,
+    client: Option<Client>,
+}
+
+impl PostgresTarget {
+    pub fn new(config: LakeConfig, user: String, password: Option<String>, link: alephgrid_core::SourceLink, local_types: Vec<String>) -> PostgresTarget {
+        PostgresTarget { config, user, password: password.map(zeroize::Zeroizing::new), link, local_types, client: None }
+    }
+
+    async fn client(&mut self, read_only: bool) -> Result<&mut Client> {
+        if self.client.is_none() {
+            let pw = self.password.as_ref().map(|p| p.as_str().to_string());
+            self.client = Some(connect(&self.config, &self.user, pw.as_deref(), read_only).await?);
+        }
+        self.client.as_mut().ok_or_else(|| anyhow!("no connection"))
+    }
+
+    /// The write target, checked against the source's catalog now.
+    async fn target(&mut self, read_only: bool) -> Result<WriteTarget> {
+        let (schema, table) = (self.link.schema.clone(), self.link.source_table.clone());
+        let now = describe(self.client(read_only).await?, &schema, &table).await?;
+        write_target(&self.link, &now, &self.local_types)
+    }
+}
+
+/// Rows a preview checks one by one (the rest are left to the apply's own checks).
+const PREVIEW_ROWS: usize = 1_000;
+
+impl ChangeTarget for PostgresTarget {
+    fn kind(&self) -> &'static str {
+        "postgres"
+    }
+
+    async fn describe(&mut self) -> Result<TargetShape> {
+        let (schema, table) = (self.link.schema.clone(), self.link.source_table.clone());
+        let c = self.client(true).await?;
+        let t = describe(c, &schema, &table).await?;
+        let snapshot: Option<String> = c.query_one("SELECT CASE WHEN current_setting('server_version_num')::int4 >= 130000 THEN pg_current_snapshot()::text ELSE txid_current_snapshot()::text END", &[]).await.ok().and_then(|r| r.get(0));
+        Ok(TargetShape { columns: t.columns.iter().map(|c| (c.name.clone(), c.ty.clone(), c.key.is_some())).collect(), snapshot })
+    }
+
+    async fn preview(&mut self, rows: &WritebackRows) -> Result<TargetPreview> {
+        let digest = rows_digest(rows);
+        let target = self.target(true).await?;
+        let key = target.key();
+        let n = target.columns.len();
+        let check = target.check_sql();
+        let taken = target.taken_sql();
+        let c = self.client(true).await?;
+        let mut moved = Vec::new();
+        let checked = rows.rows.len().min(PREVIEW_ROWS);
+        for (i, r) in rows.rows.iter().take(PREVIEW_ROWS).enumerate() {
+            let (sql, params): (&str, Params) = match r.kind {
+                RowKind::Insert => (&taken, key.iter().map(|&k| r.after[k].clone()).collect()),
+                _ => (&check, key.iter().map(|&k| r.before[k].clone()).chain((0..n).map(|j| r.before[j].clone())).collect()),
+            };
+            let found: i64 = c.query_one(sql, &refs(&params)).await.map_err(|e| pg_error(e, "checking a row"))?.get(0);
+            let ok = if r.kind == RowKind::Insert { found == 0 } else { found == 1 };
+            if !ok {
+                moved.push(i);
+            }
+        }
+        Ok(TargetPreview { digest, moved, checked })
+    }
+
+    async fn apply(&mut self, rows: &WritebackRows, reviewed: Option<&str>) -> Result<TargetCommit> {
+        let digest = check_reviewed(rows, reviewed)?;
+        let target = self.target(false).await?;
+        let c = self.client(false).await?;
+        write_back(c, &target, rows, digest).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> WriteTarget {
+        WriteTarget {
+            schema: "public".into(),
+            table: "orders".into(),
+            columns: vec![
+                WriteColumn { name: "id".into(), ty: "bigint".into(), key: true, as_text: false, as_float: false, generated: false },
+                WriteColumn { name: "status".into(), ty: "text".into(), key: false, as_text: true, as_float: false, generated: false },
+                WriteColumn { name: "amount".into(), ty: "numeric(12,2)".into(), key: false, as_text: false, as_float: false, generated: false },
+                WriteColumn { name: "meta".into(), ty: "jsonb".into(), key: false, as_text: true, as_float: false, generated: false },
+            ],
+        }
+    }
+
+    fn s(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn type_names_are_checked_before_they_reach_sql() {
+        for ok in ["bigint", "numeric(12,2)", "character varying(20)", "timestamp(3) with time zone", "text[]", "public.\"Order Status\"", "double precision", "\"my_enum\"[]"] {
+            assert!(safe_type(ok), "{ok}");
+        }
+        for bad in ["", "int) OR (true", "text; DROP TABLE x", "int -- x", "text'", "\"a\"\"b\"", "numeric(1,2)(3)", "int[", "a/*b*/", "numeric()", "numeric(,2)", "x\"y"] {
+            assert!(!safe_type(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn source_types_map_to_engine_types() {
+        assert_eq!(duck_type("integer"), "INTEGER");
+        assert_eq!(duck_type("numeric(12,2)"), "DECIMAL(12,2)");
+        assert_eq!(duck_type("numeric"), "DOUBLE");
+        assert_eq!(duck_type("numeric(50,2)"), "VARCHAR");
+        assert_eq!(duck_type("timestamp(3) with time zone"), "TIMESTAMPTZ");
+        assert_eq!(duck_type("timestamp without time zone"), "TIMESTAMP");
+        assert_eq!(duck_type("time without time zone"), "TIME");
+        assert_eq!(duck_type("time with time zone"), "VARCHAR");
+        assert_eq!(duck_type("jsonb"), "VARCHAR");
+        assert_eq!(duck_type("integer[]"), "VARCHAR");
+        assert_eq!(duck_type("uuid"), "UUID");
+    }
+
+    #[test]
+    fn identifiers_are_quoted() {
+        assert_eq!(qi("a\"b"), "\"a\"\"b\"");
+        assert_eq!(qualified("public", "Orders"), "\"public\".\"Orders\"");
+    }
+
+    #[test]
+    fn row_statements_check_every_before_value() {
+        let t = target();
+        assert_eq!(
+            t.update_sql(&[1]),
+            "UPDATE \"public\".\"orders\" SET \"status\" = $1::text::text WHERE \"id\" = $2::text::bigint AND \"id\" IS NOT DISTINCT FROM $3::text::bigint AND \"status\"::text IS NOT DISTINCT FROM $4::text AND \"amount\" IS NOT DISTINCT FROM $5::text::numeric(12,2) AND \"meta\"::text IS NOT DISTINCT FROM $6::text"
+        );
+        assert_eq!(
+            t.delete_sql(),
+            "DELETE FROM \"public\".\"orders\" WHERE \"id\" = $1::text::bigint AND \"id\" IS NOT DISTINCT FROM $2::text::bigint AND \"status\"::text IS NOT DISTINCT FROM $3::text AND \"amount\" IS NOT DISTINCT FROM $4::text::numeric(12,2) AND \"meta\"::text IS NOT DISTINCT FROM $5::text"
+        );
+        assert_eq!(t.insert_sql(&[0, 2], 2), "INSERT INTO \"public\".\"orders\" (\"id\", \"amount\") VALUES ($1::text::bigint, $2::text::numeric(12,2)), ($3::text::bigint, $4::text::numeric(12,2))");
+    }
+
+    #[test]
+    fn large_changes_go_through_one_temporary_table() {
+        let t = target();
+        assert!(t.temp_ddl().contains("b0 text, b1 text, b2 text, b3 text, a0 text, a1 text, a2 text, a3 text"));
+        assert_eq!(t.temp_update_sql(&[1, 2]), "UPDATE \"public\".\"orders\" t SET \"status\" = w.a1::text::text, \"amount\" = w.a2::text::numeric(12,2) FROM pg_temp.alephgrid_writeback w WHERE w.kind = 'u' AND t.\"id\" = w.b0::text::bigint");
+        assert_eq!(t.temp_delete_sql(), "DELETE FROM \"public\".\"orders\" t USING pg_temp.alephgrid_writeback w WHERE w.kind = 'd' AND t.\"id\" = w.b0::text::bigint");
+        let moved = t.temp_moved_sql();
+        assert!(moved.contains("LEFT JOIN \"public\".\"orders\" t ON t.\"id\" = w.b0::text::bigint"));
+        assert!(moved.contains("t.\"id\" IS NULL OR NOT (t.\"id\" IS NOT DISTINCT FROM w.b0::text::bigint AND t.\"status\"::text IS NOT DISTINCT FROM w.b1::text"));
+        assert!(t.temp_lock_sql().ends_with("FOR UPDATE OF t"));
+        assert!(t.temp_taken_sql().contains("t.\"id\" = w.a0::text::bigint"));
+    }
+
+    #[test]
+    fn the_plan_sets_changed_columns_and_groups_new_rows_by_what_they_set() {
+        let t = target();
+        let rows = WritebackRows {
+            table: "orders".into(),
+            columns: vec!["id".into(), "status".into(), "amount".into(), "meta".into()],
+            key: vec![0],
+            rows: vec![
+                RowChange { kind: RowKind::Update, before: vec![s("1"), s("open"), s("10.00"), None], after: vec![s("1"), s("closed"), s("10.00"), None] },
+                RowChange { kind: RowKind::Insert, before: vec![], after: vec![s("2"), s("open"), None, None] },
+                RowChange { kind: RowKind::Insert, before: vec![], after: vec![s("3"), s("open"), None, None] },
+                RowChange { kind: RowKind::Insert, before: vec![], after: vec![s("4"), None, s("5.00"), None] },
+                RowChange { kind: RowKind::Delete, before: vec![s("9"), s("void"), s("0.00"), None], after: vec![] },
+            ],
+        };
+        let p = plan(&t, &rows).unwrap();
+        assert!(p.row_by_row);
+        assert_eq!(p.set, vec![1]);
+        assert_eq!(p.inserts, vec![(vec![0, 1], vec![1, 2]), (vec![0, 2], vec![3])]);
+        let mut big = rows.clone();
+        big.rows = (0..ROW_BY_ROW_MAX + 1).map(|i| RowChange { kind: RowKind::Delete, before: vec![Some(i.to_string()), None, None, None], after: vec![] }).collect();
+        assert!(!plan(&t, &big).unwrap().row_by_row);
+    }
+
+    #[test]
+    fn a_change_to_a_computed_column_is_refused() {
+        let mut t = target();
+        t.columns[2].generated = true;
+        let rows = WritebackRows {
+            table: "orders".into(),
+            columns: vec![],
+            key: vec![0],
+            rows: vec![RowChange { kind: RowKind::Update, before: vec![s("1"), s("a"), s("1"), None], after: vec![s("1"), s("a"), s("2"), None] }],
+        };
+        assert!(plan(&t, &rows).is_err());
+    }
+
+    #[test]
+    fn moved_rows_are_named_by_key() {
+        let t = target();
+        let r = RowChange { kind: RowKind::Update, before: vec![s("17"), s("a"), None, None], after: vec![s("17"), s("b"), None, None] };
+        let why = moved_reason(&t, &[&r], false);
+        assert!(why.contains("public.orders") && why.contains("id=17") && why.contains("Nothing was written"), "{why}");
+    }
+
+    #[test]
+    fn copy_fields_escape_what_copy_reads() {
+        assert_eq!(copy_field(None), "\\N");
+        assert_eq!(copy_field(Some("a\tb\nc\\d")), "a\\tb\\nc\\\\d");
+        assert_eq!(copy_field(Some("\\N")), "\\\\N");
+    }
+
+    #[test]
+    fn pages_follow_the_key() {
+        let table = PgTable {
+            schema: "s".into(),
+            table: "t".into(),
+            view: false,
+            columns: vec![
+                PgColumn { name: "region".into(), ty: "text".into(), key: Some(1), generated: false },
+                PgColumn { name: "id".into(), ty: "integer".into(), key: Some(2), generated: false },
+                PgColumn { name: "updated_at".into(), ty: "timestamp with time zone".into(), key: None, generated: false },
+            ],
+        };
+        assert_eq!(table.key(), vec![0, 1]);
+        assert_eq!(page_sql(&table, &[0, 1], &Since::All, false).unwrap(), "SELECT t.\"region\"::text, t.\"id\"::text, t.\"updated_at\"::text FROM \"s\".\"t\" t ORDER BY t.\"region\", t.\"id\" LIMIT 5000");
+        assert_eq!(
+            page_sql(&table, &[0, 1], &Since::Updated { column: 2, after: "x".into() }, true).unwrap(),
+            "SELECT t.\"region\"::text, t.\"id\"::text, t.\"updated_at\"::text FROM \"s\".\"t\" t WHERE t.\"updated_at\" >= $1::text::timestamp with time zone AND (t.\"region\", t.\"id\") > ($2::text::text, $3::text::integer) ORDER BY t.\"region\", t.\"id\" LIMIT 5000"
+        );
+        assert!(page_sql(&table, &[0, 1], &Since::Xmin { xmin32: "5".into() }, false).unwrap().contains("age(t.xmin) <= age($1::text::xid)"));
+    }
+
+    #[test]
+    fn incremental_reads_pick_a_safe_way() {
+        assert_eq!(incremental_since(false, Some((2, Some("2026-01-01"))), None, None), Since::Updated { column: 2, after: "2026-01-01".into() });
+        assert_eq!(incremental_since(false, Some((2, None)), Some("100:105:"), Some("200:200:")), Since::All);
+        assert_eq!(incremental_since(true, None, Some("100:105:"), Some("200:200:")), Since::All);
+        assert_eq!(incremental_since(false, None, Some("4294967396:4294967400:"), Some("4294967500:4294967500:")), Since::Xmin { xmin32: "100".into() });
+        assert_eq!(incremental_since(false, None, Some("100:105:"), Some(&format!("{}:0:", 100u64 + (1 << 31)))), Since::All);
+        assert_eq!(incremental_since(false, None, None, Some("1:1:")), Since::All);
+    }
+
+    /// End to end against a real Postgres, when `ALEPHGRID_TEST_POSTGRES_URL` names one
+    /// (`postgres://user:password@127.0.0.1:5432/db`, test-only; plain TCP on loopback).
+    #[tokio::test]
+    async fn round_trip_against_a_real_postgres() {
+        let Ok(url) = std::env::var("ALEPHGRID_TEST_POSTGRES_URL") else { return };
+        super::super::lake::ALLOW_PRIVATE_ENDPOINTS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let rest = url.split_once("://").map(|x| x.1).unwrap_or(&url);
+        let (auth, place) = rest.split_once('@').expect("user:password@host:port/db");
+        let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
+        let (hostport, db) = place.split_once('/').expect("a database");
+        let (host, port) = hostport.split_once(':').map(|(h, p)| (h, p.parse().unwrap())).unwrap_or((hostport, 5432));
+        let config = LakeConfig::Postgres {
+            host: host.into(),
+            port,
+            database: db.split('?').next().unwrap().into(),
+            user: user.into(),
+            sslmode: "disable".into(),
+            ca_cert: None,
+            write_user: Some(user.into()),
+        };
+        let mut c = connect(&config, user, Some(password), false).await.expect("connect");
+        c.batch_execute(
+            "DROP TABLE IF EXISTS public.alephgrid_test_orders; CREATE TABLE public.alephgrid_test_orders (id bigint PRIMARY KEY, status text NOT NULL, amount numeric(12,2), meta jsonb, created_at timestamptz DEFAULT now());
+             INSERT INTO public.alephgrid_test_orders (id, status, amount, meta) SELECT g, 'open', g * 1.5, '{\"a\": 1}' FROM generate_series(1, 12000) g;",
+        )
+        .await
+        .unwrap();
+        let table = describe(&c, "public", "alephgrid_test_orders").await.unwrap();
+        assert_eq!(table.key(), vec![0]);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("read.parquet");
+        let read = read_table(&mut c, &table, &Since::All, None, &out).await.unwrap();
+        assert_eq!((read.rows, read.source_rows), (12000, 12000));
+        assert!(snapshot_xmin(&read.snapshot).is_some());
+        // Write back one update, conditional on its before-image.
+        let link = alephgrid_core::SourceLink {
+            id: "l".into(),
+            table: "orders".into(),
+            connection: "c".into(),
+            kind: "postgres".into(),
+            schema: "public".into(),
+            source_table: "alephgrid_test_orders".into(),
+            view: false,
+            columns: table.columns.iter().map(|x| alephgrid_core::SourceColumn { name: x.name.clone(), source: x.name.clone(), source_type: x.ty.clone(), key: x.key.is_some() }).collect(),
+            updated_column: None,
+            snapshot: None,
+            high_water: None,
+            source_rows: 12000,
+            refreshed_at: 0,
+            refreshed_by: "t".into(),
+            refresh_mode: "link".into(),
+            created_at: 0,
+            created_by: "t".into(),
+        };
+        let types: Vec<String> = table.columns.iter().map(|x| duck_type(&x.ty)).collect();
+        let target = write_target(&link, &table, &types).unwrap();
+        let before = vec![s("7"), s("open"), s("10.50"), s("{\"a\": 1}"), None];
+        let mut created: Option<String> = c.query_one("SELECT created_at::text FROM public.alephgrid_test_orders WHERE id = 7", &[]).await.unwrap().get(0);
+        let mut b = before.clone();
+        b[4] = created.take();
+        let mut a = b.clone();
+        a[1] = s("closed");
+        let rows = WritebackRows { table: "orders".into(), columns: vec![], key: vec![0], rows: vec![RowChange { kind: RowKind::Update, before: b.clone(), after: a }] };
+        let done = write_back(&mut c, &target, &rows, rows_digest(&rows)).await.unwrap();
+        assert_eq!(done.updated, 1);
+        assert!(!done.id.is_empty());
+        // The same before-image again: the row moved, nothing is written.
+        let again = write_back(&mut c, &target, &rows, rows_digest(&rows)).await.unwrap_err();
+        assert!(again.downcast_ref::<SourceMoved>().is_some(), "{again:#}");
+        // Through the change-target interface: a preview finds the moved row, a revert takes
+        // the applied change back with a compensating change.
+        let mut t = PostgresTarget::new(config.clone(), user.into(), Some(password.into()), link.clone(), types.clone());
+        assert_eq!(t.describe().await.unwrap().columns.len(), 5);
+        assert_eq!(t.preview(&rows).await.unwrap().moved, vec![0]);
+        let back = t.revert(&rows).await.unwrap();
+        assert_eq!(back.updated, 1);
+        assert!(t.preview(&rows).await.unwrap().moved.is_empty());
+        assert!(t.apply(&rows, Some("not the reviewed digest")).await.unwrap_err().downcast_ref::<SourceMoved>().is_some());
+        let applied = t.apply(&rows, Some(&rows_digest(&rows))).await.unwrap();
+        assert_eq!(applied.digest, rows_digest(&rows));
+        // A large change goes through the temporary table.
+        let mut big = Vec::new();
+        let page: Vec<(i64, String)> = c.query("SELECT id, created_at::text FROM public.alephgrid_test_orders WHERE id BETWEEN 100 AND 1100 ORDER BY id", &[]).await.unwrap().iter().map(|r| (r.get(0), r.get(1))).collect();
+        for (id, at) in page {
+            let b = vec![Some(id.to_string()), s("open"), Some(format!("{:.2}", id as f64 * 1.5)), s("{\"a\": 1}"), Some(at)];
+            let mut a = b.clone();
+            a[1] = s("held");
+            big.push(RowChange { kind: RowKind::Update, before: b, after: a });
+        }
+        big.push(RowChange { kind: RowKind::Insert, before: vec![], after: vec![s("20000"), s("new"), None, None, None] });
+        let big = WritebackRows { table: "orders".into(), columns: vec![], key: vec![0], rows: big };
+        let done = write_back(&mut c, &target, &big, rows_digest(&big)).await.unwrap();
+        assert_eq!((done.updated, done.inserted, done.method.as_str()), (1001, 1, "temp_table"));
+        c.batch_execute("DROP TABLE public.alephgrid_test_orders").await.unwrap();
+    }
+}

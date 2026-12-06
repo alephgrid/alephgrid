@@ -110,6 +110,39 @@ pub enum LakeConfig {
         /// (the person's own token from Databricks token federation).
         auth: String,
     },
+    /// A Postgres database whose tables are linked into workbooks (docs/GOVERNED_SCALE_PLAN.md
+    /// track E, `governance/postgres.rs`). The server reads them; the engine never connects.
+    /// The read password is the sealed `secret.secret`; a separate write credential
+    /// (`write_user` and its sealed password) is used only to write approved changesets back.
+    Postgres {
+        /// A host name or IP address (no scheme, port or path).
+        host: String,
+        #[serde(default = "default_pg_port")]
+        port: u16,
+        database: String,
+        /// The read credential's user; give it SELECT only.
+        user: String,
+        /// `verify-full` (TLS, certificate and host name checked; the default) or `disable`
+        /// (plain, only with `--allow-private-lake-endpoints`).
+        #[serde(default = "default_sslmode")]
+        sslmode: String,
+        /// A PEM certificate authority to trust instead of the system's (a managed service's CA).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ca_cert: Option<String>,
+        /// The write credential's user (its password is sealed apart from the read one).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        write_user: Option<String>,
+    },
+}
+
+fn default_pg_port() -> u16 {
+    5432
+}
+
+fn default_sslmode() -> String {
+    "verify-full".into()
 }
 
 fn default_workgroup() -> String {
@@ -124,6 +157,11 @@ impl LakeConfig {
     /// Whether queries run inside a warehouse engine rather than the reader.
     pub fn is_warehouse(&self) -> bool {
         matches!(self, LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. })
+    }
+
+    /// Whether tables of this connection are linked into workbooks (read by the server).
+    pub fn is_postgres(&self) -> bool {
+        matches!(self, LakeConfig::Postgres { .. })
     }
 }
 
@@ -156,12 +194,19 @@ pub struct LakeConnection {
     pub name: String,
     pub config: LakeConfig,
     pub has_secret: bool,
+    /// A Postgres write credential is set (it is never shown, and used only to write
+    /// approved changesets back).
+    #[serde(default)]
+    pub has_write_credential: bool,
     pub created_by: String,
     #[ts(type = "number")]
     pub created_at: u64,
 }
 
 pub const SEAL_PURPOSE: &str = "alephgrid lake connection secret";
+/// The seal of a Postgres write credential: a purpose of its own, so a read secret can never
+/// be opened as a write one or the other way round.
+pub const WRITE_SEAL_PURPOSE: &str = "alephgrid postgres write credential";
 
 fn ident_ok(s: &str, what: &str, extra: &str) -> Result<()> {
     if s.is_empty() || s.len() > 512 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c) || extra.contains(c)) {
@@ -227,16 +272,29 @@ pub fn check_network(config: &LakeConfig) -> Result<()> {
                 None => (authority.to_string(), 443),
             },
         };
-        let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
-            Ok(ip) => vec![ip],
-            Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(host.as_str(), port)).map_err(|e| crate::auth::bad_request(format!("{what} host {host} does not resolve: {e}")))?.map(|a| a.ip()).collect(),
-        };
-        if addrs.is_empty() {
-            bail!(crate::auth::bad_request(format!("{what} host {host} does not resolve")));
+        check_host(what, &host, port)?;
+    }
+    if let LakeConfig::Postgres { host, port, sslmode, .. } = config {
+        if sslmode == "disable" {
+            bail!(crate::auth::bad_request("a Postgres connection without TLS (sslmode disable) needs --allow-private-lake-endpoints"));
         }
-        if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(**ip)) {
-            bail!(crate::auth::bad_request(format!("{what} host {host} is a private, loopback or link-local address ({bad}); an operator allows these with --allow-private-lake-endpoints")));
-        }
+        check_host("host", host, *port)?;
+    }
+    Ok(())
+}
+
+/// Refuse a host that resolves to a private, loopback or link-local address (every address
+/// it resolves to is checked).
+fn check_host(what: &str, host: &str, port: u16) -> Result<()> {
+    let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map_err(|e| crate::auth::bad_request(format!("{what} host {host} does not resolve: {e}")))?.map(|a| a.ip()).collect(),
+    };
+    if addrs.is_empty() {
+        bail!(crate::auth::bad_request(format!("{what} host {host} does not resolve")));
+    }
+    if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(**ip)) {
+        bail!(crate::auth::bad_request(format!("{what} host {host} is a private, loopback or link-local address ({bad}); an operator allows these with --allow-private-lake-endpoints")));
     }
     Ok(())
 }
@@ -316,30 +374,111 @@ impl LakeConfig {
                 ident_ok(schema, "schema", "")?;
                 auth_ok(auth, &["token", "on_behalf_of"])
             }
+            LakeConfig::Postgres { host, port, database, user, sslmode, ca_cert, write_user } => {
+                pg_host_ok(host)?;
+                if *port == 0 {
+                    bail!(crate::auth::bad_request("port is 1 to 65535"));
+                }
+                pg_name_ok(database, "database")?;
+                pg_name_ok(user, "user")?;
+                if let Some(w) = write_user {
+                    pg_name_ok(w, "write_user")?;
+                }
+                if !matches!(sslmode.as_str(), "verify-full" | "disable") {
+                    bail!(crate::auth::bad_request("sslmode is verify-full (TLS with the certificate checked) or disable"));
+                }
+                if let Some(pem) = ca_cert {
+                    if pem.len() > 64 * 1024 || !pem.contains("-----BEGIN CERTIFICATE-----") {
+                        bail!(crate::auth::bad_request("ca_cert is one or more PEM certificates (-----BEGIN CERTIFICATE-----)"));
+                    }
+                }
+                Ok(())
+            }
         }
     }
+}
+
+/// A Postgres host: a DNS name or an IP address, nothing else (no scheme, user, port or path).
+fn pg_host_ok(host: &str) -> Result<()> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let ok = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !l.starts_with('-') && !l.ends_with('-'));
+    if !ok {
+        bail!(crate::auth::bad_request(format!("host {host:?} is not a host name or IP address (give the scheme, port and database in their own fields)")));
+    }
+    Ok(())
+}
+
+/// A Postgres database or role name as a structured field: 1 to 63 plain characters.
+fn pg_name_ok(s: &str, what: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 63 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.$".contains(c)) {
+        bail!(crate::auth::bad_request(format!("{what} {s:?} must be 1 to 63 letters, digits, _, -, . or $")));
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ registry
 
 pub fn create(store: &Store, space: &str, name: &str, config: &LakeConfig, secret: Option<&LakeSecret>, by: &str) -> Result<LakeConnection> {
+    create_with(store, space, name, config, secret, None, by)
+}
+
+/// [`create`] with a Postgres write credential (its password, sealed apart from the read one).
+pub fn create_with(store: &Store, space: &str, name: &str, config: &LakeConfig, secret: Option<&LakeSecret>, write: Option<&LakeSecret>, by: &str) -> Result<LakeConnection> {
     config.validate()?;
     check_network(config)?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         bail!(crate::auth::bad_request("name the connection (1 to 100 characters)"));
     }
+    if write.is_some() && !matches!(config, LakeConfig::Postgres { write_user: Some(_), .. }) {
+        bail!(crate::auth::bad_request("a write credential needs a Postgres connection with write_user"));
+    }
     let id = crate::auth::random_id();
     let sealed = secret.map(|s| store.seal(SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())).transpose()?;
+    let sealed_write = write.map(|s| store.seal(WRITE_SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())).transpose()?;
     let kind = serde_json::to_value(config)?["kind"].as_str().unwrap_or("").to_string();
     store.txn(|c| {
         c.execute(
-            "INSERT INTO lake_connections VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-            params![id, space, kind, name, serde_json::to_string(config)?, sealed, by, crate::auth::now_ms() as i64],
+            "INSERT INTO lake_connections (id, space_id, kind, name, config, secret, created_by, created_at, revoked_at, write_secret) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            params![id, space, kind, name, serde_json::to_string(config)?, sealed, by, crate::auth::now_ms() as i64, sealed_write],
         )?;
         Ok(())
     })?;
     get(store, &id)?.ok_or_else(|| anyhow!("connection vanished"))
+}
+
+/// Set, replace (`Some`) or remove (`None`) a Postgres connection's write credential.
+pub fn set_write_credential(store: &Store, id: &str, user: Option<&str>, write: Option<&LakeSecret>) -> Result<LakeConnection> {
+    let conn = get(store, id)?.ok_or_else(|| crate::auth::not_found("connection not found"))?;
+    let LakeConfig::Postgres { host, port, database, user: read_user, sslmode, ca_cert, .. } = conn.config.clone() else {
+        bail!(crate::auth::bad_request("only Postgres connections have a write credential"));
+    };
+    let config = LakeConfig::Postgres { host, port, database, user: read_user, sslmode, ca_cert, write_user: user.map(str::to_string) };
+    config.validate()?;
+    let sealed = match (user, write) {
+        (Some(_), Some(s)) => Some(store.seal(WRITE_SEAL_PURPOSE, serde_json::to_string(s)?.as_bytes())?),
+        (None, _) => None,
+        (Some(_), None) => bail!(crate::auth::bad_request("give the write user's password")),
+    };
+    store.txn(|c| {
+        c.execute("UPDATE lake_connections SET config = ?, write_secret = ? WHERE id = ? AND revoked_at IS NULL", params![serde_json::to_string(&config)?, sealed, id])?;
+        Ok(())
+    })?;
+    get(store, id)?.ok_or_else(|| anyhow!("connection vanished"))
+}
+
+/// The sealed write credential of a Postgres connection, opened for one write-back. Only the
+/// apply path calls this.
+pub fn write_secret(store: &Store, id: &str) -> Result<Option<LakeSecret>> {
+    let sealed: Option<String> = store.txn(|c| Ok(c.query_row("SELECT write_secret FROM lake_connections WHERE id = ? AND revoked_at IS NULL", params![id], |r| r.get(0)).optional()?.flatten()))?;
+    match sealed {
+        None => Ok(None),
+        Some(s) => Ok(Some(serde_json::from_slice(&store.unseal(WRITE_SEAL_PURPOSE, &s)?)?)),
+    }
 }
 
 fn row(r: &duckdb::Row) -> duckdb::Result<LakeConnection> {
@@ -352,10 +491,11 @@ fn row(r: &duckdb::Row) -> duckdb::Result<LakeConnection> {
         has_secret: r.get::<_, Option<String>>(4)?.is_some(),
         created_by: r.get(5)?,
         created_at: r.get::<_, i64>(6)? as u64,
+        has_write_credential: r.get::<_, Option<String>>(7)?.is_some(),
     })
 }
 
-const COLS: &str = "id, space_id, name, config, secret, created_by, created_at";
+const COLS: &str = "id, space_id, name, config, secret, created_by, created_at, write_secret";
 
 pub fn get(store: &Store, id: &str) -> Result<Option<LakeConnection>> {
     store.txn(|c| Ok(c.query_row(&format!("SELECT {COLS} FROM lake_connections WHERE id = ? AND revoked_at IS NULL"), params![id], row).optional()?))
@@ -471,7 +611,7 @@ fn secret_sql(config: &LakeConfig, secret: Option<&LakeSecret>) -> Vec<String> {
     match config {
         LakeConfig::S3 { region, auth, endpoint, .. } => out.push(s3(region, auth, endpoint.as_ref())),
         LakeConfig::Lance { region, auth, .. } => out.push(s3(region, auth, None)),
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => {}
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => {}
         LakeConfig::IcebergRest { region, auth, oauth2_server_uri, endpoint_type, .. } => {
             if auth == "credential_chain" || endpoint_type != "rest" {
                 out.push(s3(region, "credential_chain", None));
@@ -520,7 +660,7 @@ fn allowed_prefixes(config: &LakeConfig, out_dir: Option<&Path>) -> Vec<String> 
             v.push("s3://".into());
         }
         LakeConfig::Lance { uri, .. } => v.push(uri.clone()),
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => {}
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => {}
     }
     v
 }
@@ -544,6 +684,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
         LakeConfig::IcebergRest { .. } => &["httpfs", "aws", "avro", "iceberg"],
         LakeConfig::Lance { .. } => &["httpfs", "aws", "lance"],
         LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => bail!("warehouse connections run in the warehouse, not the reader"),
+        LakeConfig::Postgres { .. } => bail!("Postgres connections are read by the server, not the reader"),
     };
     for ext in needs {
         conn.execute_batch(&format!("LOAD {ext};")).with_context(|| format!("the {ext} extension is not installed: run `alephgrid extensions install`"))?;
@@ -609,7 +750,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 json!(r.collect::<duckdb::Result<Vec<_>>>()?)
             }
             LakeConfig::Lance { uri, .. } => json!([uri]),
-            LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => unreachable!("refused above"),
+            LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => unreachable!("refused above"),
         };
         reply.listing = Some(listing);
         return Ok(reply);
@@ -668,7 +809,7 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
                 None => format!("SELECT * FROM lance_scan({})", sql_lit(uri)),
             }
         }
-        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } => unreachable!("refused above"),
+        LakeConfig::Athena { .. } | LakeConfig::DatabricksSql { .. } | LakeConfig::Postgres { .. } => unreachable!("refused above"),
     };
     conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
     if job.action == "pin" {
@@ -701,6 +842,18 @@ pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
     // Again before each job: a name may resolve elsewhere now than when it was added.
     let config = job.config.clone();
     tokio::task::spawn_blocking(move || check_network(&config)).await??;
+    if job.config.is_postgres() {
+        // Linked tables (track E): the server lists what the read credential may select; it
+        // never runs SQL anyone sends it against the source.
+        if job.action != "list" {
+            bail!(crate::auth::bad_request(
+                "a Postgres source is read through linked tables: a person links the table into a workbook, then it is read like any table"
+            ));
+        }
+        let client = super::postgres::connect_read(&job.config, job.secret.as_ref()).await.map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+        let tables = super::postgres::list_tables(&client).await.map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+        return Ok(ReaderReply { ok: true, error: None, snapshot: None, files: None, rows: 0, columns: vec![], listing: Some(json!(tables)) });
+    }
     if job.config.is_warehouse() {
         return super::warehouse::run(job).await.map_err(|e| match e.downcast_ref::<crate::auth::Denied>() {
             Some(_) => e,
@@ -768,6 +921,11 @@ pub struct Handle {
 
 /// Read a lake source pinned to its current (or a given) version into a new handle.
 pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>) -> Result<(Handle, Vec<Value>)> {
+    if conn.config.is_postgres() {
+        bail!(crate::auth::bad_request(
+            "a Postgres source is read through linked tables: a person links the table into a workbook, then it is read like any table"
+        ));
+    }
     if let Some(q) = &sql {
         // The server's SQL policy: one read-only SELECT, no file, network or system functions.
         let parser = duckdb::Connection::open_in_memory()?;
@@ -916,9 +1074,12 @@ pub mod routes {
         config: super::LakeConfig,
         #[serde(default)]
         secret: Option<super::LakeSecret>,
+        /// A Postgres write credential's password (`{secret}`), with `config.write_user`.
+        #[serde(default)]
+        write_secret: Option<super::LakeSecret>,
     }
 
-    /// `POST /api/spaces/{id}/lake {name, config, secret?}` (owners, people only).
+    /// `POST /api/spaces/{id}/lake {name, config, secret?, write_secret?}` (owners, people only).
     pub async fn create(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
         Ok(Json(
             blocking(move || {
@@ -926,8 +1087,42 @@ pub mod routes {
                     return Err(crate::auth::forbidden("add lake connections with a token"));
                 }
                 let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
-                let c = super::create(&state.auth.store, &id, &b.name, &b.config, b.secret.as_ref(), &p.actor())?;
-                state.auth.audit(&p, "lake_connection_created", Some(&space.org_id), Some(&id), None, json!({ "connection": c.id, "name": c.name, "kind": json!(c.config)["kind"] }));
+                if b.write_secret.is_some() {
+                    state.auth.require_recent_auth(&p, "give a connection a write credential")?;
+                }
+                let c = super::create_with(&state.auth.store, &id, &b.name, &b.config, b.secret.as_ref(), b.write_secret.as_ref(), &p.actor())?;
+                state.auth.audit(&p, "lake_connection_created", Some(&space.org_id), Some(&id), None, json!({ "connection": c.id, "name": c.name, "kind": json!(c.config)["kind"], "write_credential": c.has_write_credential }));
+                Ok(json!(c))
+            })
+            .await?,
+        ))
+    }
+
+    #[derive(Deserialize)]
+    pub struct WriteCredentialBody {
+        /// `None` removes the write credential.
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        password: Option<String>,
+    }
+
+    /// `PUT /api/spaces/{id}/lake/{conn}/write-credential {user, password}`: set, replace or
+    /// (with no user) remove a Postgres connection's write credential (owners, people only,
+    /// recent sign-in; audited). It is sealed and never shown again.
+    pub async fn set_write_credential(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, conn)): Path<(String, String)>, Json(b): Json<WriteCredentialBody>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            blocking(move || {
+                if !p.is_person() {
+                    return Err(crate::auth::forbidden("change a write credential with a token"));
+                }
+                let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+                state.auth.require_recent_auth(&p, "change a connection's write credential")?;
+                super::get(&state.auth.store, &conn)?.filter(|c| c.space_id == id).ok_or_else(|| crate::auth::not_found("connection not found"))?;
+                let user = b.user.as_deref().map(str::trim).filter(|u| !u.is_empty());
+                let secret = b.password.map(|pw| super::LakeSecret { secret: Some(pw), ..Default::default() });
+                let c = super::set_write_credential(&state.auth.store, &conn, user, secret.as_ref())?;
+                state.auth.audit(&p, "lake_write_credential_changed", Some(&space.org_id), Some(&id), None, json!({ "connection": conn, "write_credential": c.has_write_credential }));
                 Ok(json!(c))
             })
             .await?,
@@ -959,7 +1154,17 @@ pub mod routes {
         .await?;
         let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
         let r = super::run_job(&job).await?;
-        Ok(Json(json!({ "ok": true, "listing": r.listing })))
+        let mut v = json!({ "ok": true, "listing": r.listing });
+        if let (super::LakeConfig::Postgres { write_user: Some(user), .. }, true) = (&c.config, c.has_write_credential) {
+            // The write credential only signs in here; nothing is written.
+            let (s, id2) = (state.clone(), c.id.clone());
+            let write = blocking(move || super::write_secret(&s.auth.store, &id2)).await?;
+            v["write_credential"] = match super::super::postgres::connect(&c.config, user, write.as_ref().and_then(|w| w.secret.as_deref()), true).await {
+                Ok(_) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "error": format!("{e:#}") }),
+            };
+        }
+        Ok(Json(v))
     }
 }
 
@@ -977,5 +1182,31 @@ mod network_tests {
             assert!(check_network(&iceberg(uri)).is_err(), "{uri}");
         }
         assert!(check_network(&iceberg("https://8.8.8.8/catalog")).is_ok(), "a public address");
+    }
+
+    fn pg(host: &str, sslmode: &str) -> LakeConfig {
+        serde_json::from_value(serde_json::json!({ "kind": "postgres", "host": host, "database": "app", "user": "reader", "sslmode": sslmode })).unwrap()
+    }
+
+    #[test]
+    fn postgres_connections_are_structured_fields_on_public_addresses() {
+        // Structured fields only: no scheme, credentials, port or path in the host.
+        for host in ["postgres://db.example.com", "user@db.example.com", "db.example.com:5432", "db.example.com/app", "db example", "-db.example.com", ""] {
+            assert!(pg(host, "verify-full").validate().is_err(), "{host}");
+        }
+        assert!(pg("db.example.com", "verify-full").validate().is_ok());
+        assert!(pg("10.1.2.3", "verify-full").validate().is_ok(), "an IP address is a host");
+        assert!(pg("db.example.com", "prefer").validate().is_err(), "TLS is verify-full or off");
+        let defaults = pg("db.example.com", "verify-full");
+        assert!(matches!(defaults, LakeConfig::Postgres { port: 5432, .. }));
+        // Private, loopback and link-local addresses, and plain connections, need the operator.
+        for host in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "fd00::1"] {
+            assert!(check_network(&pg(host, "verify-full")).is_err(), "{host}");
+        }
+        assert!(check_network(&pg("8.8.8.8", "disable")).is_err(), "no TLS");
+        assert!(check_network(&pg("8.8.8.8", "verify-full")).is_ok());
+        // Names in the database and user fields are plain.
+        let bad: Result<LakeConfig, _> = serde_json::from_value(serde_json::json!({ "kind": "postgres", "host": "db.example.com", "database": "app; DROP", "user": "r" }));
+        assert!(bad.unwrap().validate().is_err());
     }
 }

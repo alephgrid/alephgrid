@@ -146,8 +146,8 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         .await??
     };
     let (st, conn_id, label, wb_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string());
-    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>);
-    let (cs, auto, exposure, numbers, superseded, contested) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
+    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>);
+    let (cs, auto, exposure, numbers, superseded, contested, writes_to) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
         // A revision supersedes a changeset of the same connection; any other is not found.
         let prev = match supersedes.as_deref() {
             Some(id) => Some(wb.changeset(id)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("supersedes names no changeset of this connection"))?),
@@ -157,7 +157,22 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let premises = super::premises::at_proposal(&st, &wb_id, wb, &premises)?;
         // Amounts may be named to the agent only when nothing is masked for it.
         let numbers = wb.reader()?.masking_for(label)?.is_empty();
-        let mut effect = wb.preview_change_measured(&who, &op, SAMPLE, &valuations)?;
+        // A linked table with write-back on (E2): the preview also collects every row the
+        // change would write to the source, so the source's rules refuse it here, not later.
+        let writeback = super::sources::writeback_for(&st, &wb_id, wb, &op)?;
+        if let Some(w) = &writeback {
+            wb.set_writeback_capture(Some(w.link.writeback_spec(super::sources::WRITEBACK_MAX_ROWS)));
+        }
+        let previewed = wb.preview_change_measured(&who, &op, SAMPLE, &valuations);
+        // The digest of exactly the rows it would write there (targets.rs): the apply writes
+        // only rows with this digest.
+        let source_digest = wb.take_writeback_rows().map(|r| super::targets::rows_digest(&r));
+        wb.set_writeback_capture(None);
+        let writes_to = writeback.as_ref().map(|w| (w.writes_to(), source_digest.unwrap_or_default()));
+        let mut effect = previewed.map_err(|e| match super::sources::refusal(&e) {
+            Some(r) => crate::auth::bad_request(r),
+            None => e,
+        })?;
         effect.premises = premises;
         let touched: u64 = effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
         if touched > MAX_ROWS {
@@ -199,15 +214,16 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         // approval runs, decided by the rule. A retry with the same operation id finds the
         // changeset already decided and leaves it. A change past an exposure budget waits for
         // people.
-        let over = exposure.iter().any(|l| l.over);
+        // A change written back to a source is always decided by a person (E2).
+        let over = exposure.iter().any(|l| l.over) || writes_to.is_some();
         if let (Some(RuleAction::AutoApprove), Some(r), "pending", false) = (route.action(), route.rule, cs.state.as_str(), over) {
             let decider = format!("policy:{}", r.id);
             return match wb.apply_changeset(&cs.id, &decider) {
-                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested)),
-                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested)),
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested, writes_to)),
+                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested, writes_to)),
             };
         }
-        Ok((cs, None, exposure, numbers, superseded, contested))
+        Ok((cs, None, exposure, numbers, superseded, contested, writes_to))
     })
     .await?;
     // The changeset it revises leaves the inbox too, and counts as superseded (G2).
@@ -220,14 +236,15 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     }
     // The inbox index (control database).
     {
-        let (s, c, w, cs2) = (state.clone(), conn.id.clone(), workbook.to_string(), cs.clone());
+        let (s, c, w, cs2, wt) = (state.clone(), conn.id.clone(), workbook.to_string(), cs.clone(), writes_to.clone());
         let op_id = p.operation_id.clone();
         tokio::task::spawn_blocking(move || {
             // The inbox draws from this: what it writes and what it read (premise links between
-            // pending changesets), and what it moves.
+            // pending changesets), what it moves, and the source it writes to.
             let read: std::collections::BTreeSet<String> = cs2.effect.premises.iter().flat_map(|p| p.tables.iter().map(|t| t.table.to_lowercase())).collect();
             let figures: Vec<Value> = cs2.effect.figures.iter().filter_map(|f| Some(json!({ "name": f.name, "unit": f.unit, "delta": f.delta()?, "before": f.before }))).collect();
-            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures, "supersedes": cs2.supersedes });
+            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures, "supersedes": cs2.supersedes,
+                                   "writes_to": wt.as_ref().map(|w| w.0.clone()), "source_digest": wt.as_ref().map(|w| w.1.clone()) });
             s.auth.store.create_proposal(&cs2.id, &c, op_id.as_deref(), &w, "changeset", &cs2.title, &payload, cs2.effect.base_revision)
         })
         .await??;
@@ -298,6 +315,13 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             "Nothing has changed. With this change the workbook's checks {} fail (see checks), so it cannot be approved as it is. Fix the change and propose it again with supersedes.",
             failed.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ")
         )
+    };
+    let note = match writes_to.as_ref().map(|w| &w.0) {
+        Some(w) => {
+            v["writes_to"] = json!(w);
+            format!("{note} Approving it writes the change to {w} first, each row only if it is still as the preview saw it.")
+        }
+        None => note,
     };
     v["note"] = json!(match &contested {
         Some(c) => format!("{note} {c}"),
@@ -531,6 +555,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     }
     let id2 = id.to_string();
     let st = state.clone();
+    let rt = tokio::runtime::Handle::current();
     let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
         if approve {
             // The owner's check: exactly the changeset and effect the person decided on.
@@ -541,8 +566,15 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             if current.state == "pending" && super::premises::guard(&st, &w, wb, &current)?.is_some() {
                 return Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None));
             }
-            match wb.apply_changeset(&id2, grant.actor()) {
-                Ok(Ok((cs, c))) => Ok((view(&w, &cs), Some(c.revision))),
+            // A linked table with write-back on: the source first, then the workbook (E2).
+            match super::sources::apply(&st, &rt, &w, wb, &id2, grant.actor()) {
+                Ok(Ok((cs, c, source))) => {
+                    let mut v = view(&w, &cs);
+                    if let Some(s) = source {
+                        v["writeback"] = s;
+                    }
+                    Ok((v, Some(c.revision)))
+                }
                 Ok(Err(_)) => Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None)),
                 Err(e) => Err(e),
             }
@@ -603,6 +635,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
                 "premises_digest": v["premises_digest"], "figures": v["figures"],
+                // Written back to a linked table's source (E2): its transaction id there.
+                "source": if v["writeback"].is_null() { Value::Null } else { v["writeback"].clone() },
                 "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
                 "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
                 "sample": sample_block,
@@ -744,8 +778,14 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     if !p.is_person() {
         bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
     }
-    let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
-    let space = tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)).await??;
+    let (s, pp, w, i) = (state.clone(), p.clone(), workbook.to_string(), id.to_string());
+    let space = tokio::task::spawn_blocking(move || -> Result<crate::auth::Space> {
+        let sp = s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)?;
+        // Written to a linked table's source (E2): the source would keep it.
+        super::sources::refuse_revert(&s, &w, &i)?;
+        Ok(sp)
+    })
+    .await??;
     let (id2, a, w) = (id.to_string(), p.actor(), workbook.to_string());
     let (v, reverted) = on_workbook(state, workbook, Class::Bulk, move |wb| {
         let cs = wb.revert_changeset(&id2, &a)?;
@@ -810,11 +850,19 @@ pub mod routes {
         let (s, pp, w) = (state.clone(), p.clone(), id.clone());
         let (space, _) = crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View)).await?;
         let w = id.clone();
-        let (mut v, c) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
+        let (mut v, c, link) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
             let c = wb.changeset(&cs)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-            Ok((super::view(&w, &c), c))
+            let link = super::super::sources::linked_target(wb, &c.op).ok().flatten();
+            Ok((super::view(&w, &c), c, link))
         })
         .await?;
+        // A linked table (E2): whether approving writes to its source, or what was written.
+        let (s, w, c2) = (state.clone(), id.clone(), c.clone());
+        if let Ok(wv) = crate::http::blocking(move || super::super::sources::review_view(&s, &w, link.as_ref(), &c2)).await {
+            if !wv.is_null() {
+                v["writeback"] = wv;
+            }
+        }
         let (s, w, sp, c2) = (state.clone(), id.clone(), space.id.clone(), c.clone());
         let policy = crate::http::blocking(move || policy_view(&s, &sp, &w, &c2)).await;
         if let Ok(pv) = policy {
@@ -1024,6 +1072,7 @@ pub mod routes {
                         "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
                         "figures": prop.payload.get("figures").cloned().unwrap_or(json!([])),
                         "premise_tables": prop.payload.get("premise_tables").cloned().unwrap_or(json!([])),
+                        "writes_to": prop.payload.get("writes_to").cloned().unwrap_or(Value::Null),
                         "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
                     }));
                 }

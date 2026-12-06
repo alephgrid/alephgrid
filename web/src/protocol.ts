@@ -1375,6 +1375,111 @@ keys_total: number, error?: string, };
 
 export type RevertRefusal = { revision: number, reason: string, };
 
+export type SourceColumn = { 
+/**
+ * Its name in the workbook (follows renames).
+ */
+name: string, 
+/**
+ * Its name in the source.
+ */
+source: string, 
+/**
+ * Its type in the source, as the source names it (`numeric(12,2)`, `timestamp with time zone`).
+ */
+source_type: string, 
+/**
+ * Part of the source's primary key.
+ */
+key: boolean, };
+
+export type SourceLink = { id: string, 
+/**
+ * The table in the workbook.
+ */
+table: string, 
+/**
+ * The connection it is read with (`lake_connections` in the server's control database).
+ */
+connection: string, 
+/**
+ * `postgres`.
+ */
+kind: string, schema: string, source_table: string, 
+/**
+ * A view: read whole each time, never written back.
+ */
+view: boolean, columns: Array<SourceColumn>, 
+/**
+ * A column the source sets when a row changes (`updated_at`): refreshes read only rows
+ * changed since the last read.
+ */
+updated_column?: string, 
+/**
+ * Where the source was when it was last read (a Postgres snapshot, `xmin:xmax:xip`).
+ */
+snapshot?: string, 
+/**
+ * The largest `updated_column` value read so far (as text).
+ */
+high_water?: string, 
+/**
+ * Rows the source had at the last read.
+ */
+source_rows: number, refreshed_at: number, refreshed_by: string, 
+/**
+ * How the last read was done: `link`, `full` or `incremental`.
+ */
+refresh_mode: string, created_at: number, created_by: string, };
+
+export type RefreshOutcome = { table: string, mode: string, inserted: number, updated: number, deleted: number, 
+/**
+ * Rows in the table after it.
+ */
+rows: number, };
+
+export type LinkControl = { 
+/**
+ * Approved changesets to this table are written to its source.
+ */
+writeback: boolean, writeback_by?: string, writeback_at?: number, 
+/**
+ * Refresh every this many minutes (none: on request only).
+ */
+refresh_minutes?: number, next_refresh_at?: number, last_refresh_at?: number, last_full_at?: number, 
+/**
+ * Why the last refresh failed, if it did.
+ */
+last_error?: string, 
+/**
+ * The source took a change the workbook could not record: the next refresh catches up.
+ */
+reconcile: boolean, };
+
+export type LinkedTable = { link: SourceLink, control: LinkControl, 
+/**
+ * The connection's name (`None`: revoked or in another space).
+ */
+connection_name?: string, 
+/**
+ * The connection has a write credential, so write-back can be turned on.
+ */
+can_write: boolean, };
+
+export type SourceEntry = { schema: string, table: string, 
+/**
+ * `table`, `partitioned`, `view`, `materialized_view` or `foreign`.
+ */
+kind: string, 
+/**
+ * Primary key columns, in key order (empty: none).
+ */
+key: Array<string>, 
+/**
+ * The planner's estimate.
+ */
+estimated_rows: number, };
+
 export type ExposureKind = "total" | "per_key" | "figure";
 
 export type Direction = "increase" | "decrease" | "both";

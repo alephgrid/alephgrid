@@ -172,6 +172,16 @@ CREATE TABLE IF NOT EXISTS trust_watermarks(workbook VARCHAR PRIMARY KEY, revisi
 CREATE TABLE IF NOT EXISTS trust_policy(
     space_id VARCHAR PRIMARY KEY, guard VARCHAR NOT NULL, window_days BIGINT NOT NULL, min_outcomes BIGINT NOT NULL,
     updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
+ALTER TABLE lake_connections ADD COLUMN IF NOT EXISTS write_secret VARCHAR;
+CREATE TABLE IF NOT EXISTS source_links(
+    workbook VARCHAR NOT NULL, link_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
+    writeback BOOLEAN NOT NULL DEFAULT false, writeback_by VARCHAR, writeback_at BIGINT,
+    refresh_minutes BIGINT, next_refresh_at BIGINT, last_refresh_at BIGINT, last_full_at BIGINT, last_error VARCHAR,
+    reconcile BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (workbook, link_id));
+CREATE TABLE IF NOT EXISTS source_writebacks(
+    workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
+    source_table VARCHAR NOT NULL, source_txid VARCHAR, inserted BIGINT NOT NULL, updated BIGINT NOT NULL, deleted BIGINT NOT NULL,
+    method VARCHAR NOT NULL, status VARCHAR NOT NULL, detail VARCHAR, at_ms BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);

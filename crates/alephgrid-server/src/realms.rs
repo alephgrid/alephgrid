@@ -518,10 +518,12 @@ pub async fn move_org(State(state): State<Shared>, Extension(p): Extension<Princ
                 n += copy_rows(sc, dc, "library_versions", "entry_id IN (?)", &entries, &none)?;
                 // Lake credentials are sealed under each realm's own key: open, seal again.
                 let reseal = |cols: &[String], v: &mut Vec<duckdb::types::Value>| -> Result<()> {
-                    if let Some(i) = cols.iter().position(|c| c == "secret") {
-                        if let duckdb::types::Value::Text(sealed) = &v[i] {
-                            let plain = src.auth.store.unseal(crate::governance::lake::SEAL_PURPOSE, sealed)?;
-                            v[i] = duckdb::types::Value::Text(dst.auth.store.seal(crate::governance::lake::SEAL_PURPOSE, &plain)?);
+                    for (col, purpose) in [("secret", crate::governance::lake::SEAL_PURPOSE), ("write_secret", crate::governance::lake::WRITE_SEAL_PURPOSE)] {
+                        if let Some(i) = cols.iter().position(|c| c == col) {
+                            if let duckdb::types::Value::Text(sealed) = &v[i] {
+                                let plain = src.auth.store.unseal(purpose, sealed)?;
+                                v[i] = duckdb::types::Value::Text(dst.auth.store.seal(purpose, &plain)?);
+                            }
                         }
                     }
                     Ok(())

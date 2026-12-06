@@ -60,6 +60,7 @@ fn unseal_with(key: &[u8; 32], version: u32, purpose: &str, sealed: &str) -> Res
 /// Every sealed value: `(table, id column, sealed column, purpose, which rows)`.
 const SEALED: &[(&str, &str, &str, &str, &str)] = &[
     ("lake_connections", "id", "secret", crate::governance::lake::SEAL_PURPOSE, "secret IS NOT NULL"),
+    ("lake_connections", "id", "write_secret", crate::governance::lake::WRITE_SEAL_PURPOSE, "write_secret IS NOT NULL"),
     ("settings", "key", "value", super::oidc::SEAL_PURPOSE, "key = 'oidc.client_secret'"),
 ];
 

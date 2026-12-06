@@ -53,6 +53,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 # Evidence packs are zip archives (the engine already builds this crate for XLSX files).
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# Linked Postgres tables (docs/GOVERNED_SCALE_PLAN.md track E): the server, never the engine,
+# talks to Postgres. A pure-Rust client over rustls (ring provider, the one already in the tree).
+tokio-postgres = { version = "=0.7.18", default-features = false }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "=0.8.5"
+rustls-pki-types = { version = "=1.15.1", features = ["std"] }
+bytes = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"

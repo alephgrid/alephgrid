@@ -94,6 +94,13 @@ impl From<anyhow::Error> for ApiError {
             };
             return ApiError::new(status, j.to_string());
         }
+        if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::sources::SourceUnavailable>()) {
+            // A linked table's source cannot be reached now; nothing was changed.
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, sentence(&u.0));
+        }
+        if e.chain().any(|c| c.downcast_ref::<alephgrid_core::sources::SourceCommitted>().is_some()) {
+            return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, sentence(&format!("{e:#}")));
+        }
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::limits::TooLarge>().is_some()) {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("{e:#}"));
         }
@@ -232,6 +239,14 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/trust", get(crate::governance::trust::routes::get).put(crate::governance::trust::routes::put))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
+        .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
+        .route("/api/workbooks/{id}/sources", get(crate::governance::sources::routes::list).post(crate::governance::sources::routes::link))
+        .route("/api/workbooks/{id}/sources/connections", get(crate::governance::sources::routes::connections))
+        .route("/api/workbooks/{id}/sources/browse", get(crate::governance::sources::routes::browse))
+        .route("/api/workbooks/{id}/sources/{link}", axum::routing::delete(crate::governance::sources::routes::unlink))
+        .route("/api/workbooks/{id}/sources/{link}/refresh", post(crate::governance::sources::routes::refresh))
+        .route("/api/workbooks/{id}/sources/{link}/writeback", axum::routing::put(crate::governance::sources::routes::writeback))
+        .route("/api/workbooks/{id}/sources/{link}/schedule", axum::routing::put(crate::governance::sources::routes::schedule))
         .route("/api/orgs", get(crate::auth::routes::list_orgs).post(crate::auth::routes::create_org))
         .route("/api/orgs/{id}", patch(crate::auth::routes::rename_org))
         .route("/api/orgs/{id}/members", get(crate::auth::routes::org_members))
