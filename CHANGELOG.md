@@ -152,11 +152,6 @@ feature included.
 
 ### Data where it lives
 
-- **Drift detection on linked tables.** A refresh compares what it reads with the source as the
-  last read saw it and flags rows that changed there without a write-back of the ledger: which
-  rows, never who or when. The explorer marks the table, *Linked tables…* lists the keys until
-  an editor dismisses it, the audit log records `source_drift`, and `--notify-webhook` gets a
-  `source.drift` event.
 - **Linked Postgres tables.** Space owners add Postgres connections (structured fields, TLS
   verified by default, private addresses only with `--allow-private-lake-endpoints`). Editors
   link a table or view into a workbook; the server reads it by primary key and refreshes it,
@@ -175,6 +170,11 @@ feature included.
   and the tables its SQL names, on the same Postgres connection) are checked again inside the
   write transaction, locked `FOR SHARE` or, if the owner chooses, at `SERIALIZABLE`; a source
   that moved since the last refresh refuses the write. The receipt says which guards ran.
+- **Drift detection on linked tables.** A refresh compares what it reads with the source as the
+  last read saw it and flags rows that changed there without a write-back of the ledger: which
+  rows, never who or when. The explorer marks the table, *Linked tables…* lists the keys until
+  an editor dismisses it, the audit log records `source_drift`, and `--notify-webhook` gets a
+  `source.drift` event.
 - **Lake and warehouse reads** (experimental): Iceberg catalogs, S3 Parquet and Lance through a
   sandboxed reader process with every read pinned to a snapshot, Athena and Databricks SQL, and
   reads on behalf of a person through this server's workload identity. Lake endpoints on
@@ -228,11 +228,10 @@ feature included.
 
 ### Not done in this release
 
-See docs/GUARANTEES.md for the full list. In short: no local reconciler yet for the control
-side of a workbook apply; Postgres write-back does not yet re-check rows a change only read
-inside the source transaction, does not require the marker table, and keeps the rows needed
-for a revert outside backups; scheduled backups cover only the default realm; tamper evidence
-has no Merkle log or witnesses yet.
+See docs/GUARANTEES.md for the full list. In short: rows a change read from linked tables of
+another connection, or from tables over 100,000 rows, are checked only in the workbook's copy;
+drift detection names rows, not who changed them (no change data capture); scheduled backups
+cover only the default realm; tamper evidence has no Merkle log or witnesses yet.
 
 ## 0.1.0 - 2026-11-08
 

@@ -88,9 +88,9 @@ that allows self-approval. Skip it at any time; Help > Take the tour starts it a
 |---|---|
 | **A person decides** | Agents read and propose. They never commit, and service tokens only read. The person an agent acts for cannot approve its proposals unless a space owner allows it. Deciding needs a recent sign-in; a passkey signs the decision when the person has one. |
 | **Exactly what was reviewed** | Approval reruns the change and commits only if its effect digest (SHA-256 over every row it touches) equals the reviewed one, every tie-out check passes, no period lock is touched, and the agent's evidence has not moved. Otherwise nothing is written. |
-| **Only if the data is unchanged** | In a workbook, applies are serial in one write lane. In Postgres, each written row is locked and conditioned on its whole before-image, in one transaction, and a change applies at most once. |
+| **Only if the data is unchanged** | In a workbook, applies are serial in one write lane. In Postgres, each written row is locked and conditioned on its whole before-image, the rows the change was computed from are checked again, all in one transaction, and a change applies at most once. |
 | **A receipt** | Every agent read, applied change and decision is appended to a hash-chained ledger, signed with Ed25519 and ML-DSA-65. Anyone verifies it offline: `alephgrid receipts verify`. Auditors get evidence packs with a checker that needs only Python. |
-| **An undo** | Revert is a compensating change, cell by cell, refused when later work touched the same cells. For Postgres, it reverts at the source first. |
+| **An undo** | Revert is a compensating change, cell by cell. When later work touched some of the same cells, it lists the conflicts and takes back only the untouched rows; the rest stay for a person. For Postgres, it reverts at the source first. A whole agent run can be reverted at once. |
 
 Where changes can be written today: **workbook tables** and **Postgres tables** linked into a
 workbook with write-back turned on. Snowflake, BigQuery, Salesforce, Google Sheets, Excel
@@ -314,10 +314,12 @@ README screenshots are generated from the running product by
 
 ## Roadmap
 
-Next: the 0.2.0 release, then closing the gaps [GUARANTEES.md](docs/GUARANTEES.md) lists for
-Postgres write-back and the local path, and testing the tamper evidence others can check (a
-Merkle log of receipts with checkpoints that a witness you run cosigns, and public time
-stamps), then new change targets in the order teams using Alephgrid ask for them.
+Next: the 0.2.0 release, with the test phase for what closed the write-path gaps
+[GUARANTEES.md](docs/GUARANTEES.md) listed (the read set checked at the source, the marker
+table, the local reconciler, outcome unknown, drift detection, three-way revert), and testing
+the tamper evidence others can check (a Merkle log of receipts with checkpoints that a witness
+you run cosigns, and public time stamps), then new change targets in the order teams using
+Alephgrid ask for them.
 
 ## Free to run, and how the project is paid for
 

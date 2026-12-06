@@ -113,10 +113,11 @@ Still to decide before the tag:
       feature, or belong to the hosted or enterprise offer?
 - [ ] Automatic approval tied to earned trust: ship 0.2.0 with it, or with today's rule that
       names the agents it covers.
-- [ ] The Postgres write-back gaps listed in [GUARANTEES.md](GUARANTEES.md) (read set inside the
-      source transaction, marker table required, current transaction-status functions and a
-      transaction timeout, revert rows in backups): close before 0.2.0, or ship them listed.
-- [ ] The local reconciler for the control side of a workbook apply: before 0.2.0 or after.
+- [ ] The Postgres write-back gaps (read set inside the source transaction, marker table
+      required, current transaction-status functions and a transaction timeout, revert rows in
+      backups) and the local reconciler are built on this branch, with the outcome-unknown
+      state, drift detection and three-way revert; their tests are written but have not run.
+      Ship them in 0.2.0 once the test phase passes, or hold them for 0.3.0.
 - [ ] `--legacy-writing-tokens` is promised for this release only: confirm it goes in 0.3.0.
 - [ ] npm publishing moves off tokens that bypass two-factor authentication before January
       2027 ([RELEASING.md](RELEASING.md)).
