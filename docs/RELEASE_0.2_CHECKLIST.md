@@ -67,8 +67,9 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 
 ## 4. Product checks by hand
 
-- [ ] Opening a file from the command line works: `alephgrid file.csv` currently fails with
-      "file system operations are disabled".
+- [ ] Opening a file from the command line works: `alephgrid file.csv` and
+      `npx alephgrid file.parquet` (on this branch before its fix, they failed with "file
+      system operations are disabled").
 - [ ] "The loop in 60 seconds" from the README, on a clean machine, word for word: Claude Code
       over HTTP, and `alephgrid mcp --serve`.
 - [ ] Remote clients: one OAuth client (Claude Desktop or ChatGPT) against a server with a
