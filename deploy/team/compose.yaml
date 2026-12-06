@@ -27,6 +27,11 @@ services:
       ALEPHGRID_BOOTSTRAP_EMAIL: ${ALEPHGRID_ADMIN_EMAIL:-}
       ALEPHGRID_BOOTSTRAP_PASSWORD: ${ALEPHGRID_ADMIN_PASSWORD:-}
       ALEPHGRID_LOG_FORMAT: json
+      # Online backups on a schedule into the backups volume, the newest few kept. The last
+      # attempt shows in Administration → Backups, /readyz and the metrics.
+      ALEPHGRID_BACKUP_DIR: /backups
+      ALEPHGRID_BACKUP_EVERY: ${ALEPHGRID_BACKUP_EVERY:-6h}
+      ALEPHGRID_BACKUP_KEEP: ${ALEPHGRID_BACKUP_KEEP:-7}
       # DuckDB's memory defaults to 80% of the container's memory limit (below); set
       # ALEPHGRID_MEMORY_BUDGET to choose another share.
       # Single sign-on (docs/TEAMS.md): uncomment, and set the values in .env.
@@ -37,8 +42,9 @@ services:
       # Named volumes are created owned by the server's user (uid 10001). For a host folder
       # instead, chown -R 10001:10001 it first.
       - alephgrid-data:/data
-      # Offline backups (`--backup-to /backups/...`, see docs/OPERATIONS.md). Copy them off
-      # this host: a backup on the same disk does not survive the disk.
+      # Scheduled online backups (ALEPHGRID_BACKUP_* above) and offline ones (`--backup-to
+      # /backups/...`), see docs/OPERATIONS.md. Copy them off this host: a backup on the same
+      # disk does not survive the disk.
       - alephgrid-backups:/backups
     networks:
       - internal
