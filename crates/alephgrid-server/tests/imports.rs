@@ -61,7 +61,7 @@ async fn stage_preview_override_and_import() {
     // The upload is consumed.
     let (status, err) = server.send(Method::POST, &format!("{base}/import"), Some(json!({}))).await;
     assert_eq!(status, 400);
-    assert!(err["error"].as_str().unwrap().contains("expired"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("expired"), "{err}");
     assert!(files_under(&dir.path().join(".uploads")).is_empty());
     server.stop().await;
 }

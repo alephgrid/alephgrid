@@ -42,9 +42,20 @@ impl ApiError {
     }
 }
 
+/// A message as people read it: a sentence that starts with a capital letter. The server writes
+/// messages in lower case so they compose (`context: cause`); the reply is where they become
+/// sentences.
+pub fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message.to_string(),
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({ "error": self.1 });
+        let mut body = json!({ "error": sentence(&self.1) });
         if let Some(p) = self.2 {
             body["problem"] = json!(p);
         }

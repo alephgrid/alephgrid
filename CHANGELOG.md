@@ -20,6 +20,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   verify them (`alephgrid evidence verify`).
 - **Controls report.** Instance and organization admins get roles, agent connections, service
   tokens with last use, configuration changes and backup history as JSON or CSV.
+- **Sampled sign-off.** An approval rule can ask that a large change be approved after a person
+  checks a random sample of its rows. The seed is committed in the receipt ledger after the
+  change is proposed; the decision receipt holds the seed, the rows, the marks and the math.
+- **Earned trust and the overwrite guard.** Each writer earns a record per column from what
+  happened to what it wrote. Owners can flag or refuse agent changes that would overwrite values
+  a better-kept writer set. Storage format 12 records who wrote each cell.
 
 ### Changed
 
@@ -38,6 +44,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   and tokens (docs/OPERATIONS.md).
 - `Authorization` headers: the `Bearer` scheme is matched in any case, and a header with
   another scheme is refused instead of being ignored in favour of the session cookie.
+- Error messages the server sends with an HTTP refusal start with a capital letter.
+
+### Fixed
+
+- The review page shows the receipt number of an applied or reverted change after a reload.
+- The review inbox no longer lists a changeset next to the revision that superseded it; a
+  revision can supersede only a changeset of the same agent connection.
+- The review page shows the change in short (rows, columns it sets, checks, approval) under a
+  small redline instead of an empty band.
 
 ## 0.1.0 - 2026-11-08
 

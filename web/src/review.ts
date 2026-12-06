@@ -131,9 +131,41 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
     el("p", { class: "receipt-sentence" }, `Applied in revision ${cs.applied_revision ?? "?"}, ${signed}.`),
     el("dl", { class: "rv-facts mono" },
       cs.receipt ? el("dt", {}, "receipt") : null, cs.receipt ? el("dd", { title: cs.receipt.hash }, `#${cs.receipt.seq} · ${cs.receipt.hash.slice(0, 12)}…`) : null,
+      cs.revert_receipt ? el("dt", {}, "reverted") : null, cs.revert_receipt ? el("dd", { title: cs.revert_receipt.hash }, `#${cs.revert_receipt.seq} · ${cs.revert_receipt.hash.slice(0, 12)}…`) : null,
       el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
       el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`)),
     cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
+}
+
+/** The change in short, under the redline: rows, the columns it sets, the checks and how it is
+ *  approved. A small redline leaves room; this fills it with what a reviewer weighs. */
+function changeSummary(cs: ChangesetView): HTMLElement | null {
+  if (!cs.samples.length) return null;
+  const checks = cs.checks ?? [];
+  const passing = checks.filter((c) => c.ok).length;
+  const columns = (t: Effect) => {
+    const set = t.changed_columns ?? [];
+    const parts: string[] = [];
+    if (set.length) parts.push(set.join(", "));
+    if (t.created) parts.push("a new table");
+    else if (t.inserted) parts.push("every column of new rows");
+    if (t.deleted) parts.push("whole rows deleted");
+    return parts.join("; ") || "none";
+  };
+  const rule = cs.policy?.rule;
+  const approval = !cs.policy ? null : !rule ? "one person who decides" : rule.action === "require"
+    ? `${cs.policy.needed} approval${cs.policy.needed === 1 ? "" : "s"} (rule “${rule.name}”)${cs.sample ? ", after a sampled check" : ""}`
+    : rule.action === "block" ? `refused by rule “${rule.name}”` : `automatic (rule “${rule.name}”)`;
+  return el("section", { class: "rv-summary", "aria-label": "The change in short" },
+    el("p", { class: "eyebrow" }, "In short"),
+    el("dl", { class: "rv-facts" },
+      ...cs.samples.flatMap((t) => [
+        el("dt", {}, cs.samples.length > 1 ? t.table : "rows"), el("dd", { class: "mono" }, `${counts(t)}${cs.samples.length > 1 ? "" : ` in ${t.table}`}`),
+        el("dt", {}, cs.samples.length > 1 ? "sets" : "columns"), el("dd", {}, columns(t)),
+      ]),
+      el("dt", {}, "checks"), el("dd", {}, checks.length ? `${passing} of ${checks.length} pass` : "none set for this workbook"),
+      approval && cs.state === "pending" ? el("dt", {}, "approval") : null, approval && cs.state === "pending" ? el("dd", {}, approval) : null,
+      cs.taint.length ? el("dt", {}, "inputs") : null, cs.taint.length ? el("dd", {}, "the agent read text that could carry instructions") : null));
 }
 
 /** Approvals still missing before a `require` rule applies the change (0: this one applies it). */
@@ -388,6 +420,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
           movesStrip(cs),
           t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), diffstat(t), el("span", { class: "mono muted" }, counts(t))) : null,
           t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows."),
+          changeSummary(cs),
           sampleSection(cs, !viewOnly, (s) => { cs = { ...cs, sample: s }; draw(); })),
         side),
       el("footer", { class: `rv-bar${pending ? "" : " decided"}` },

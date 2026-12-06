@@ -724,7 +724,8 @@ pub async fn approve_batch(state: &Shared, p: &Principal, headers: &axum::http::
                 results.push(r);
             }
             Err(e) => {
-                let reason = format!("{e:#}");
+                // People read it in the batch report: a sentence, like every refusal they see.
+                let reason = crate::http::sentence(&crate::http::ApiError::from(e).1);
                 results.push(json!({ "workbook": w, "changeset": c, "state": "refused", "reason": reason }));
                 stopped = Some(json!({ "workbook": w, "changeset": c, "reason": reason }));
             }
@@ -818,6 +819,25 @@ pub mod routes {
         let policy = crate::http::blocking(move || policy_view(&s, &sp, &w, &c2)).await;
         if let Ok(pv) = policy {
             v["policy"] = pv;
+        }
+        // The receipt of an applied change (and of its revert), so the review page shows its
+        // number after a reload too.
+        if matches!(c.state.as_str(), "applied" | "reverted") {
+            let (s, w, i, reverted) = (state.clone(), id.clone(), c.id.clone(), c.state == "reverted");
+            let found = crate::http::blocking(move || -> anyhow::Result<_> {
+                let applied = super::super::ledger::changeset_receipt(&s.auth.store, &w, &i, "change", None)?;
+                let revert = if reverted { super::super::ledger::changeset_receipt(&s.auth.store, &w, &i, "decision", Some("\"state\":\"reverted\""))? } else { None };
+                Ok((applied, revert))
+            })
+            .await;
+            if let Ok((applied, revert)) = found {
+                if let Some((seq, hash, kid)) = applied {
+                    v["receipt"] = json!({ "seq": seq, "hash": hash, "kid": kid });
+                }
+                if let Some((seq, hash, kid)) = revert {
+                    v["revert_receipt"] = json!({ "seq": seq, "hash": hash, "kid": kid });
+                }
+            }
         }
         // Earned trust (F2): the proposer's record on what it writes, and what it overwrites.
         super::super::trust::drain(&state, &space.id, &id).await;
@@ -977,23 +997,35 @@ pub mod routes {
             crate::http::blocking(move || {
                 let mut out = Vec::new();
                 let mut keys = Vec::new();
+                let mut pending = Vec::new();
                 for c in state.auth.store.agents()? {
                     for prop in state.auth.store.proposals(&c.id)? {
-                        if prop.kind != "changeset" || prop.status != "pending" {
-                            continue;
+                        if prop.kind == "changeset" && prop.status == "pending" {
+                            pending.push((c.clone(), prop));
                         }
-                        if state.require_workbook(&p, &prop.workbook, Cap::Decide).is_err() {
-                            continue;
-                        }
-                        keys.push((prop.workbook.clone(), prop.id.clone()));
-                        out.push(json!({
-                            "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
-                            "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
-                            "figures": prop.payload.get("figures").cloned().unwrap_or(json!([])),
-                            "premise_tables": prop.payload.get("premise_tables").cloned().unwrap_or(json!([])),
-                            "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
-                        }));
                     }
+                }
+                // A changeset a pending revision supersedes is withdrawn: list only the revision
+                // (indexes written before revisions closed them, too), and each changeset once.
+                let superseded: std::collections::HashSet<(String, String)> =
+                    pending.iter().filter_map(|(_, x)| x.payload["supersedes"].as_str().map(|s| (x.workbook.clone(), s.to_string()))).collect();
+                let mut seen = std::collections::HashSet::new();
+                for (c, prop) in pending {
+                    let key = (prop.workbook.clone(), prop.id.clone());
+                    if superseded.contains(&key) || !seen.insert(key) {
+                        continue;
+                    }
+                    if state.require_workbook(&p, &prop.workbook, Cap::Decide).is_err() {
+                        continue;
+                    }
+                    keys.push((prop.workbook.clone(), prop.id.clone()));
+                    out.push(json!({
+                        "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
+                        "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
+                        "figures": prop.payload.get("figures").cloned().unwrap_or(json!([])),
+                        "premise_tables": prop.payload.get("premise_tables").cloned().unwrap_or(json!([])),
+                        "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
+                    }));
                 }
                 // Premise links (F1): approving A moves the evidence of every other pending
                 // changeset of the same workbook that read a table A writes.

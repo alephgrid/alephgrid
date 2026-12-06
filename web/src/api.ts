@@ -18,7 +18,7 @@ export type SessionListing = { id: string; created_at: number; expires_at: numbe
 
 /** Whether an error asks the person to confirm it is them (step-up, `step_up_required`). */
 export function needsStepUp(e: unknown): boolean {
-  return e instanceof HttpError && e.status === 403 && e.message.startsWith("confirm it is you");
+  return e instanceof HttpError && e.status === 403 && /^confirm it is you/i.test(e.message);
 }
 
 /** Who is signed in (`/api/me`). */

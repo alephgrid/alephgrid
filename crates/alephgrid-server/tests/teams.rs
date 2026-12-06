@@ -72,7 +72,7 @@ async fn team_with(dir: &std::path::Path, configure: impl FnOnce(&mut alephgrid_
 /// (A 404 for an object that is simply missing — an upload, a download, a member — is an
 /// answer to an allowed request.)
 fn refused(status: u16, v: &Value) -> bool {
-    let msg = v["error"].as_str().unwrap_or("");
+    let msg = v["error"].as_str().unwrap_or("").to_lowercase();
     let hidden = (msg.starts_with("workbook ") && msg.ends_with(" not found")) || msg == "space not found" || msg == "organization not found";
     matches!(status, 401 | 403) || (status == 404 && hidden)
 }
@@ -558,7 +558,7 @@ async fn password_sign_in_refuses_guessing() {
         assert!(server.login(ADMIN_EMAIL, "not the password").await.is_err());
     }
     let (_, locked) = server.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.err().expect("locked out after 5 failures");
-    assert!(locked["error"].as_str().unwrap().contains("too many failed sign-ins"), "{locked}");
+    assert!(locked["error"].as_str().unwrap().to_lowercase().contains("too many failed sign-ins"), "{locked}");
     let audit = server.state.auth.store.audit_events(None, None, None, 100).unwrap();
     assert!(audit.iter().filter(|e| e.action == "sign_in_failed").count() >= 5);
     server.stop().await;
@@ -572,8 +572,8 @@ async fn password_lockout_holds_under_concurrent_attempts() {
     let server = TestServer::start_accounts(dir.path(), |_| {}).await;
     let tries = (0..40).map(|_| server.login(ADMIN_EMAIL, "not the password"));
     let replies = futures_util::future::join_all(tries).await;
-    let checked = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").contains("wrong"))).count();
-    let refused = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").contains("too many"))).count();
+    let checked = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").to_lowercase().contains("wrong"))).count();
+    let refused = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").to_lowercase().contains("too many"))).count();
     assert_eq!(checked, alephgrid_server::auth::MAX_FAILURES as usize, "only {} passwords may be checked", alephgrid_server::auth::MAX_FAILURES);
     assert_eq!(checked + refused, 40);
     assert!(server.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.is_err(), "the right password is refused while locked out");
@@ -1191,7 +1191,7 @@ async fn space_quotas_limit_storage_workbooks_jobs_and_open_workbooks() {
     assert_eq!(new(&t.owner, &alpha).await.0, 200);
     let (s, v) = new(&t.owner, &alpha).await;
     assert_eq!(s, 507, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("holds 2 workbook(s)"), "{v}");
+    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbook(s)"), "{v}");
     // Owners cannot raise their own limits; organization admins can.
     assert_eq!(t.owner.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 403);
     assert_eq!(t.outsider.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 404);

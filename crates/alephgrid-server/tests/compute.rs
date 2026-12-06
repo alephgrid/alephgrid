@@ -189,7 +189,7 @@ async fn concurrent_starts_never_pass_the_space_budgets() {
     let ok = results.iter().filter(|(c, _)| *c == 200).count();
     let refused: Vec<&Value> = results.iter().filter(|(c, _)| *c == 429).map(|(_, b)| b).collect();
     assert_eq!((ok, refused.len()), (3, 3), "{results:?}");
-    assert!(refused.iter().all(|b| b["error"].as_str().unwrap().contains("workbook(s) open")), "{refused:?}");
+    assert!(refused.iter().all(|b| b["error"].as_str().unwrap().to_lowercase().contains("workbook(s) open")), "{refused:?}");
     assert_eq!(server.state.controller.space_usage(&space).0, 3);
 
     // Compute budget 2.5 GiB: three large (1 GiB guaranteed each) and three standard
@@ -228,7 +228,7 @@ async fn concurrent_starts_never_pass_the_space_budgets() {
         // Necessary refusals only: the admitted set only grew, so each refused one would
         // still pass the budget now.
         assert!(admitted + want(*i) > budget, "workbook {i} was refused though it fits: {results:?}");
-        assert!(results[*i].1["error"].as_str().unwrap().contains("compute budget"), "{:?}", results[*i]);
+        assert!(results[*i].1["error"].as_str().unwrap().to_lowercase().contains("compute budget"), "{:?}", results[*i]);
     }
     let (_, usage) = server.get("/api/admin/usage").await;
     let row = usage["spaces"].as_array().unwrap().iter().find(|s| s["space"]["id"] == space.as_str()).unwrap().clone();
@@ -272,7 +272,7 @@ async fn concurrent_starts_never_pass_the_host_budget() {
     assert_eq!(arrived, 4);
     assert!(reserved.memory_bytes <= GIB && reserved.threads <= 8, "{reserved:?}");
     assert_eq!(results.iter().filter(|(c, _)| *c == 200).count(), 4, "{results:?}");
-    assert!(results.iter().filter(|(c, _)| *c != 200).all(|(c, b)| *c == 503 && b["error"].as_str().unwrap().contains("capacity")), "{results:?}");
+    assert!(results.iter().filter(|(c, _)| *c != 200).all(|(c, b)| *c == 503 && b["error"].as_str().unwrap().to_lowercase().contains("capacity")), "{results:?}");
     let (_, usage) = server.get("/api/admin/resources").await;
     let total: u64 = usage["allocations"].as_array().unwrap().iter().map(|a| alephgrid_server::runtime::budget::parse_bytes(a["duckdb_memory_limit"].as_str().unwrap()).unwrap()).sum();
     assert!(total <= GIB, "{usage}");
@@ -340,7 +340,7 @@ async fn forged_profile_requests_are_refused_and_change_nothing() {
     for (who, body, want, says) in forged {
         let (code, reply) = who.send(Method::POST, &path, Some(body.clone())).await;
         assert_eq!(code, want, "{body} → {reply}");
-        assert!(reply["error"].as_str().unwrap_or("").contains(says), "{body} → {reply}");
+        assert!(reply["error"].as_str().unwrap_or("").to_lowercase().contains(says), "{body} → {reply}");
     }
     // Nothing changed: same allocation, same profile, nothing recorded.
     let after = t.admin.ok(Method::GET, &path, None).await;
@@ -457,7 +457,7 @@ async fn a_failed_start_is_reported_with_its_reason_and_holds_nothing() {
     let message = s["allocation"]["failure"]["message"].as_str().unwrap();
     let data = dir.path().to_string_lossy().to_string();
     assert!(message.contains("<data>/") && !message.contains(&data), "{message}");
-    assert!(!body["error"].as_str().unwrap().contains(&data), "{body}");
+    assert!(!body["error"].as_str().unwrap().to_lowercase().contains(&data), "{body}");
     std::fs::write(&file, saved).unwrap();
     server.stop().await;
 }
@@ -519,7 +519,7 @@ async fn starts_wait_in_line_for_capacity_in_order() {
     let (code, body) = runtime(&server, &ids[2], json!({ "action": "start" })).await;
     assert!(t0.elapsed() >= Duration::from_secs(1));
     assert_eq!(code, 503, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("waited 1 s in line"), "{body}");
+    assert!(body["error"].as_str().unwrap().to_lowercase().contains("waited 1 s in line"), "{body}");
     assert_eq!(status(&server, &ids[2]).await["allocation"]["failure"]["kind"], "capacity");
     a.close().await;
     b.close().await;
@@ -604,7 +604,7 @@ async fn a_controlled_resize_keeps_identity_data_pins_and_ownership() {
     hold.fail_next(&wb);
     let (code, body) = runtime(&server, &wb, json!({ "action": "restart", "profile": "standard" })).await;
     assert_eq!(code, 503, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("injected"), "{body}");
+    assert!(body["error"].as_str().unwrap().to_lowercase().contains("injected"), "{body}");
     let s = status(&server, &wb).await;
     assert_eq!(state_of(&s), "ready");
     assert_eq!(s["allocation"]["profile"], "large");

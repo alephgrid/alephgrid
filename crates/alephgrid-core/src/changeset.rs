@@ -773,7 +773,7 @@ impl Workbook {
                 Ok(Err(reason))
             }
             Err(e) => {
-                let reason = format!("{e:#}");
+                let reason = sentence(&format!("{e:#}"));
                 self.set_changeset_state(id, &["pending"], "failed", Some(approver), Some(&reason))?;
                 Err(e)
             }
@@ -806,7 +806,7 @@ fn stale_reason(reviewed: &Effect, now: &Effect) -> String {
             })
             .collect();
         if !failed.is_empty() {
-            return format!("nothing was written: with this change, the check {}. Fix the data or the check, then propose it again", failed.join("; the check "));
+            return format!("Nothing was written: with this change, the check {}. Fix the data or the check, then propose it again.", failed.join("; the check "));
         }
     }
     let mut why = Vec::new();
@@ -825,7 +825,16 @@ fn stale_reason(reviewed: &Effect, now: &Effect) -> String {
     if why.is_empty() {
         why.push("the data moved since the preview".into());
     }
-    format!("the data changed since it was reviewed ({}); preview it again", why.join("; "))
+    format!("The data changed since it was reviewed ({}); preview it again.", why.join("; "))
+}
+
+/// A reason people read: a sentence that starts with a capital letter.
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
+        _ => s.to_string(),
+    }
 }
 
 /// A summary for listings and receipts.

@@ -222,6 +222,21 @@ pub fn head(store: &Store) -> Result<Option<(u64, String)>> {
     store.txn(|c| Ok(c.query_row("SELECT seq, hash FROM receipts ORDER BY seq DESC LIMIT 1", [], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))).optional()?))
 }
 
+/// The newest receipt of `kind` about changeset `changeset` of `workbook` whose body also holds
+/// `also` (bodies are canonical JSON, so a substring is an exact key and value): `(seq, hash, kid)`.
+pub fn changeset_receipt(store: &Store, workbook: &str, changeset: &str, kind: &str, also: Option<&str>) -> Result<Option<(u64, String, String)>> {
+    let needle = format!("\"changeset\":{}", serde_json::to_string(changeset)?);
+    let also = also.unwrap_or("").to_string();
+    store.txn(|c| {
+        Ok(c.query_row(
+            "SELECT seq, hash, kid FROM receipts WHERE workbook = ? AND kind = ? AND contains(body, ?) AND contains(body, ?) ORDER BY seq DESC LIMIT 1",
+            params![workbook, kind, needle, also],
+            |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()?)
+    })
+}
+
 /// Every entry, oldest first (`after`: only entries with a larger `seq`).
 pub fn entries(store: &Store, after: u64, limit: usize) -> Result<Vec<Receipt>> {
     store.txn(|c| {

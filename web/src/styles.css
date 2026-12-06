@@ -1139,6 +1139,11 @@ dialog progress, .dialog progress { width: 100%; }
 .rl-new { display: inline-block; text-decoration: none; background: var(--diff-mod-bg); padding: 0 4px; margin: 0 -4px; border-radius: 2px; }
 .rl-more, .rl-empty { font-size: 12px; margin: 12px 0; }
 
+/* The change in short, under the redline: fills the room a small redline leaves. */
+.rv-summary { margin-top: 16px; padding: 12px 16px; max-width: 640px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.rv-summary .eyebrow { margin: 0 0 8px; }
+.rv-summary .rv-facts { font-size: 13px; gap: 4px 16px; }
+
 /* Sampled check (docs/GOVERNED_SCALE_PLAN.md F1): sampled rows in the redline's marks, each with a verdict. */
 .sample { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .sample .eyebrow { margin: 0; }

@@ -22,6 +22,8 @@ export type ChangesetPolicy = {
 
 type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
+  /** Columns whose values the change sets in updated rows. */
+  changed_columns?: string[];
   sample_inserted: Record<string, unknown>[]; sample_updated_before: Record<string, unknown>[];
   sample_updated_after: Record<string, unknown>[]; sample_deleted: Record<string, unknown>[];
 };
@@ -65,6 +67,8 @@ export type ChangesetView = {
   note?: string;
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
+  /** The receipt of the revert, once an applied change was reverted. */
+  revert_receipt?: { seq: number; hash: string; kid: string };
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
   proposer_name?: string | null; decided_by_name?: string | null;
 };

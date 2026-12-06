@@ -227,7 +227,7 @@ async fn failed_starts_leave_no_lock_reservation_or_scratch() {
     std::fs::write(wbdir.join("data.duckdb"), b"this is not a database").unwrap();
     let (code, err) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(code, 503, "{err}");
-    assert!(err["error"].as_str().unwrap().contains("could not open the workbook"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("could not open the workbook"), "{err}");
     check_clean(&status(&server, &wb).await, "startup_failed");
     // 2. A failure injected between stages.
     std::fs::write(wbdir.join("data.duckdb"), &good).unwrap();
@@ -242,7 +242,7 @@ async fn failed_starts_leave_no_lock_reservation_or_scratch() {
     alephgrid_server::state::arm_fault_in("write_durably", dir.path(), 1);
     let (code, err) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(code, 503, "{err}");
-    assert!(err["error"].as_str().unwrap().contains("no space left"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("no space left"), "{err}");
     assert!(lock_is_free(&wbdir));
     let leftovers: Vec<_> = files_under(&dir.path().join(".control")).into_iter().filter(|p| p.to_string_lossy().ends_with(".tmp")).collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
@@ -268,7 +268,7 @@ async fn incompatible_requirements_are_refused_without_touching_data() {
     let before = std::fs::read(wbdir.join("data.duckdb")).unwrap();
     let (code, err) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(code, 409, "{err}");
-    assert!(err["error"].as_str().unwrap().contains("python"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("python"), "{err}");
     let s = status(&server, &wb).await;
     assert_eq!(s["allocation"]["failure"]["kind"], "incompatible");
     assert_eq!(std::fs::read(wbdir.join("data.duckdb")).unwrap(), before);
@@ -283,7 +283,7 @@ async fn incompatible_requirements_are_refused_without_touching_data() {
     }
     let (code, err) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(code, 409, "{err}");
-    assert!(err["error"].as_str().unwrap().contains("newer version"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("newer version"), "{err}");
     server.stop().await;
 }
 
@@ -316,7 +316,7 @@ async fn a_restarted_controller_reconciles_and_fails_closed_on_foreign_owners() 
     // b: ownership is uncertain, so it is not opened.
     let (code, err) = server.get(&format!("/api/workbooks/{b}")).await;
     assert_eq!(code, 423, "{err}");
-    assert!(err["error"].as_str().unwrap().contains("another process"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("another process"), "{err}");
     drop(foreign);
     let (code, _) = server.get(&format!("/api/workbooks/{b}")).await;
     assert_eq!(code, 200);
@@ -379,7 +379,7 @@ async fn open_workbooks_share_the_budget_and_never_exceed_it() {
     // A fifth does not fit (4 × 256 MiB = 1 GiB) and nothing is idle: refused, nothing changes.
     let (status, body) = server.send(Method::POST, "/api/workbooks", Some(json!({ "name": "w4" }))).await;
     assert_eq!(status, 503, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("capacity"), "{body}");
+    assert!(body["error"].as_str().unwrap().to_lowercase().contains("capacity"), "{body}");
     let (_, usage) = server.get("/api/admin/resources").await;
     assert_eq!(usage["allocations"].as_array().unwrap().len(), 4);
     // Once one is idle it is closed to make room.
