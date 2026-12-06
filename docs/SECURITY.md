@@ -47,7 +47,7 @@ archive someone else made or from a data directory someone else could write to.
 | LAMBDA calls | at most 1,000 inside one another and within the evaluation's stack limit (a lambda that calls itself is `#CALC!`, not a crash); each call counts against the evaluation's budget |
 | An .xlsx import | parts may expand to at most 256 MiB and 100× the file's size (at least 16 MiB is always allowed); at most 2 M cells; the preview is parsed off the workbook's writer, two at a time per server, once per upload |
 | Sheet undo | the newest 200 steps and 500,000 cell changes; the engine keeps no queue of changes for remote copies |
-| A workbook's database | `--max-workbook-size` (no limit by default): past it, operations that add data are refused and deleting stays possible; shown in `/api/admin/resources` |
+| A workbook's database | `--max-workbook-size` (no limit by default): past it, operations that add data are refused (imports, agent proposals, linking or refreshing a source table included) and deleting stays possible; shown in `/api/admin/resources` |
 | Demo tables | 3 per workbook and 10 M rows each over the protocol (`--demo-rows` is the operator's and not capped) |
 | Online backups | one at a time, not more often than once a minute, only with free disk for them, and only the newest five kept; they can be listed and deleted |
 

@@ -118,6 +118,8 @@ fn sql_allowed(state: &Shared, op: &ChangeOp) -> Result<()> {
 /// Preview an agent's operation and record it as a pending changeset.
 pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: Proposal) -> Result<Value> {
     sql_allowed(state, &p.op)?;
+    // A proposal adds data (its preview writes copies too): not past the size limit (SEC.11).
+    state.check_workbook_size(workbook)?;
     if p.title.trim().is_empty() || p.title.chars().count() > 200 {
         bail!(crate::auth::bad_request("give the change a title (1 to 200 characters) that says what it does"));
     }

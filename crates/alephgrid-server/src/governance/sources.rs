@@ -210,6 +210,8 @@ pub struct LinkRequest {
 
 /// Link `schema.table` of a Postgres connection into the workbook as a new table.
 pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, actor: &str, req: LinkRequest) -> Result<Value> {
+    // A linked table adds data: not past the workbook's size limit (SEC.11).
+    state.check_workbook_size(workbook)?;
     let (s, sp, cid) = (state.clone(), space.id.clone(), req.connection.clone());
     let (conn, secret) = tokio::task::spawn_blocking(move || -> Result<_> {
         let c = connection_of(&s, &sp, &cid)?;
@@ -282,6 +284,8 @@ pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, ac
 /// Read a linked table again and merge it in. `full`: read every row even when changed rows
 /// could be read alone. `actor`: the person, or `schedule`.
 pub async fn refresh(state: &Shared, space: &str, workbook: &str, link_id: &str, actor: &str, full: bool) -> Result<Value> {
+    // A refresh can add rows: not past the workbook's size limit (SEC.11).
+    state.check_workbook_size(workbook)?;
     let (lid, w) = (link_id.to_string(), workbook.to_string());
     let link = super::changesets::on_workbook(state, workbook, Class::Interactive, move |wb| wb.source_link(&lid)).await?.ok_or_else(|| crate::auth::not_found("no such linked table"))?;
     let (s, sp, cid, w2, l2) = (state.clone(), space.to_string(), link.connection.clone(), w.clone(), link.id.clone());

@@ -812,3 +812,23 @@ async fn disable_sql_covers_proposals_lake_queries_checks_and_budgets() {
     assert!(body.to_string().contains("SQL is disabled"), "{body}");
     server.stop().await;
 }
+
+/// SEC.11: a workbook at its size limit refuses agent proposals and new linked tables, like
+/// every other way of adding data.
+#[tokio::test(flavor = "multi_thread")]
+async fn proposals_and_linked_tables_stop_at_the_workbook_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let (a, _b, mcp) = setup(&server).await;
+    let token = mcp.token.clone();
+    server.stop().await;
+
+    let server = TestServer::start_with(dir.path(), |c| c.max_workbook_bytes = Some(1)).await;
+    let mut mcp = Mcp { url: server.url("/mcp"), token, http: server.http.clone(), next: 0 };
+    let e = mcp.tool_error("propose_append_rows", json!({ "workbook": a, "table": "orders", "columns": ["id", "region", "amount"], "rows": [[1000, "east", 5]], "title": "One more order" })).await;
+    assert!(e.contains("its limit is"), "{e}");
+    let (status, body) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/sources"), Some(json!({ "connection": "nope", "schema": "public", "table": "t" }))).await;
+    assert_ne!(status, 200, "{body}");
+    assert!(body.to_string().contains("its limit is"), "{body}");
+    server.stop().await;
+}
