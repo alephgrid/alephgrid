@@ -1,6 +1,6 @@
 # Interface design
 
-The rules the web UI follows: grid first, quiet chrome, brand green only where it carries
+The rules the web UI follows: grid first, quiet chrome, color only where it carries
 meaning. This page is the contract for the shell, its states and its brand assets; screens add
 their own detail on top. Concept images are design proposals, never evidence that something
 works.
@@ -39,23 +39,44 @@ and the canvas grid reads the same tokens and repaints when the theme changes.
 | `--focus` (selection, focus rings) | `#2B59D9` cobalt | `#7C9BFF` |
 | `--diff-add` / `--diff-add-bg` | `#1F7A4D` / `#E6F2EA` | `#7CC79D` / `#1C2B22` |
 | `--diff-del` / `--diff-del-bg` | `#B3261E` / `#FBEAE8` | `#F2A49D` / `#33201E` |
+| `--diff-mod` (changed: gutter mark and text) | `#7A5C00` | `#E8C26A` |
+| `--diff-mod-mark` (changed: diffstat squares) | `#B08300` | `#E8C26A` |
 | `--diff-mod-bg` (changed cells) | `#FFF0B3` | `#3A3216` |
 | `--seal` (signed and applied) | `#0F5F45` | `#6FBF97` |
 | `--danger` | `#B3261E` | `#F2A49D` |
+| `--scrim` (behind dialogs; no blur) | ink at 32% | black at 55% |
+
+Shape and motion are tokens too: `--radius` 4 px for controls and rows, `--radius-lg` 8 px for
+floating surfaces (menus, popovers, dialogs, toasts, cards), which is a 4 px row inside 4 px of
+padding; `--ease` `cubic-bezier(0.22, 1, 0.36, 1)` with `--dur-fast` 140 ms for hover and press and
+`--dur-enter` 200 ms for a menu or dialog that fades and rises a few pixels. Nothing loops,
+lifts or scales on hover; a pressed button scales to 0.98. Reduced motion turns all of it off.
 
 The direction is "Redline and Ledger": the product is about inspection and evidence, so it
 borrows from proofreading marks, legal redlines, accounting ledgers and code review, not from
 AI products. Primary buttons are ink on paper (paper on graphite). One cobalt marks selection
 and focus. Green, red and amber mean added, deleted and changed rows or cells and are never
 decorative; seal green means signed and applied. No gradients, glass or sparkles; agents get
-monogram tiles, never robot icons. Formula reference colors stay distinct and carry labels, so
-hue is never the only signal.
+monogram tiles, never robot icons or emoji. Formula reference colors stay distinct and carry
+labels, so hue is never the only signal. Every focus ring, focused field border and selection
+is cobalt; ink is never a focus color. Starred items are ink, not yellow (amber means changed).
+
+The signature is the **seal**: a small ring in seal green. It appears only where something was
+signed and applied (the receipt, the Applied state, an evidence pack result) and nowhere else.
+The two places that get rich detail are the redline of a change and its receipt; the chrome
+around them stays ink, paper and one cobalt.
 
 The type is IBM Plex Sans for the interface and IBM Plex Mono for data, ids, hashes and SQL,
 both with tabular numerals, plus Source Serif 4 only for documents of record: changeset titles
 in review, the sign-off sentence and receipts (all SIL OFL 1.1, `web/public/fonts`). Body text
-is 13–14 px and never below 12 px; controls are compact with 4 px radii (6 px on popovers),
-hairline rules instead of shadows, and a 4/8/12/16/24/32 px spacing scale.
+is 13–14 px and never below 12 px (11 px only for keycaps, tags and the old value struck above
+a changed cell); controls are compact with 4 px radii (8 px on floating surfaces), hairline rules
+instead of shadows, and a 4/8/12/16/24/32 px spacing scale. Weights are 400 and 500, with 600
+for page and dialog titles and the wordmark; nothing is 700 or heavier. Labels are sentence
+case: no uppercase or tracked labels (section labels are 12 px, 500, muted), and ids and hashes
+are never transformed. No italic for emphasis. Dates read one way on every screen ("6 Dec 2026,
+15:40" in the browser's locale; `shortStamp` and `shortDay` in `web/src/format.ts`). Charts use
+ink first, then cobalt, rust, teal, plum and ochre (the formula reference hues).
 
 ## Workbook layout
 
@@ -115,6 +136,30 @@ administrators) and a main column: search, the current scope's title with **Open
 is loaded to draw them), and a sortable list with a per-workbook menu that respects roles. A
 file dropped anywhere on the page is imported. Search, sort and scope are kept when you come
 back from a workbook.
+
+**Get started** (first run) is three ledger lines above the list: bring in data (choose a file
+or sample data), connect an agent (Agent connections of a space the person owns), review its
+first change (Review). A finished step shows a filled tick. It shows while the library is
+empty, and afterwards until an agent is connected to a space the person owns; Hide puts it away
+in this browser. Below 900 px the sidebar becomes a compact header (mark, theme and
+Administration, then the library, spaces and trash as rows that scroll sideways); below 520 px
+the recent cards give way to the list.
+
+## Review and receipts
+
+The inbox lists what waits for this person, newest first, with the agent's tile, the tables,
+a diffstat and a flag when the agent read text that could carry instructions ("Look closely").
+A change's page has a header (changeset id in mono, as written, and when it was proposed), the
+redline in the middle, and a side column: the receipt once applied, the agent's reason in serif,
+"Look closely", checks, approval rule, the operation and the effect digest. With one table the
+table's name and counts sit above the redline instead of in a column. The bar at the bottom says
+what applying means while it waits, and what happened once decided, in the past tense; keyboard
+hints show only the keys that do something. The **receipt** is a paper card with a dashed tear
+line, the seal, "Signed and applied", one sentence (revision, who signed, when) and the receipt
+number, effect and revisions in mono; when the receipt number is not in the page (after a
+reload), it says that evidence packs for the period include it. The sign-off sheet repeats the
+sentence and lists the tables with their counts, the checks and the effect digest before
+**Sign and apply**. Below 900 px the columns stack and the bar's buttons take the full width.
 
 ## Editing, selection and clipboard
 
@@ -179,7 +224,7 @@ closing the tab gets the browser's own warning.
 
 | Screen | Empty | Loading | Working | Failed / refused |
 | --- | --- | --- | --- | --- |
-| Hub | "No workbooks here yet. Drop a file on this page to start."; no spaces: "Ask an admin to add you to one."; search: "No workbooks match …" with Clear search | The sidebar and placeholder rows ("Loading workbooks"), only when loading takes a moment | — | "Workbooks couldn't be loaded" with the reason and Try again (search, sort and scope kept); a workbook that is gone or in another space → "Workbook not found" with Back to workbooks; unauthenticated → sign-in page, then back to the same path |
+| Hub | Get started (three steps) and "No workbooks here yet. Open a file or start a new workbook."; no spaces: "Ask an admin to add you to one."; search: "No workbooks match …" with Clear search | The sidebar and placeholder rows ("Loading workbooks"), only when loading takes a moment | — | "Workbooks couldn't be loaded" with the reason and Try again (search, sort and scope kept); a workbook that is gone or in another space → "Workbook not found" with Back to workbooks; unauthenticated → sign-in page, then back to the same path |
 | Grid (tables) | Empty table with the append row | Placeholder bars in cells being fetched | Busy overlay for long view changes | Error toast; the view keeps its last good state |
 | Grid (sheets) | "Empty sheet" in the status bar | Placeholder bars in cells being fetched | — | Refused edits explain why (allowed values, covered merged cells, a stale layout, someone else's change) and keep the cell's value |
 | Formula bar | — | — | — | "Formula not saved: … Fix it, press Escape to discard…" with the draft kept |

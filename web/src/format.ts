@@ -1,5 +1,20 @@
 import type { CellValue, Kind } from "./types";
 
+/** A person id as people read it; the local user of a server without sign-in is "the local user". */
+export function personName(id: string): string {
+  return id === "local" ? "the local user" : id.replace(/^user:/, "");
+}
+
+/** A day as people read it, the same way on every screen: "5 Jan 2027" (in the browser's locale). */
+export function shortDay(ms: number): string {
+  return new Date(ms).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+
+/** A moment as people read it, the same way on every screen: "6 Dec 2026, 15:40". */
+export function shortStamp(ms: number): string {
+  return new Date(ms).toLocaleString(undefined, { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
 const grouped = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
 
 /** Excel "General"-style display: no thousands separators, at most ~10 significant digits. */
