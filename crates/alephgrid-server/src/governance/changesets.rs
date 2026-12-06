@@ -126,6 +126,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let (s, sp) = (state.clone(), conn.space_id.clone());
         tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
     };
+    let rules_after = rules.clone();
     // The run's reads of this workbook: the evidence this change relies on (F1). The
     // connection's exposure budgets for this workbook (F3): their valuations run in the preview.
     let run_id = super::runs::touch(&conn.id, p.run.as_deref());
@@ -248,6 +249,18 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         v["note"] = json!(format!("Applied at once: the space's rule {:?} approves changes like this one automatically. A person can still revert it.", rule.name));
         return Ok(v);
     }
+    // Sampled sign-off (F1): the effect digest is fixed now, so the seed is made, committed to
+    // in the ledger, and the sample drawn. The agent learns only its size.
+    let route = policy::route(&rules_after, &Facts::of(&cs));
+    if let (Some(terms), Some(rule), "pending") = (super::sampling::required(&route, &cs), route.rule.clone(), cs.state.as_str()) {
+        match super::sampling::ensure(state, &conn.space_id, workbook, &cs, &rule, &terms).await {
+            Ok(rec) => v["sample"] = super::sampling::agent_view(rec.draw.rows.len() as u64),
+            Err(e) => {
+                tracing::warn!("drawing the sample of changeset {}: {e:#}", cs.id);
+                v["sample"] = super::sampling::agent_view(terms.planned());
+            }
+        }
+    }
     let failed: Vec<&str> = cs.effect.failed_checks().map(|c| c.name.as_str()).collect();
     let over: Vec<String> = exposure.iter().filter(|l| l.over).map(|l| super::exposure::over_sentence(l, numbers)).collect();
     v["note"] = if !over.is_empty() && failed.is_empty() {
@@ -274,8 +287,8 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
     .await?;
     // How it is approved: the rule that applies and the approvals so far (B3).
     if cs.state == "pending" {
-        let (s, sp, w) = (state.clone(), conn.space_id.clone(), workbook.to_string());
-        if let Ok(Ok(mut pv)) = tokio::task::spawn_blocking(move || routes::policy_view(&s, &sp, &w, &cs)).await {
+        let (s, sp, w, c) = (state.clone(), conn.space_id.clone(), workbook.to_string(), cs.clone());
+        if let Ok(Ok(mut pv)) = tokio::task::spawn_blocking(move || routes::policy_view(&s, &sp, &w, &c)).await {
             // Agents see how many people approved and with which role, not who.
             if let Some(list) = pv["approvals"].as_array_mut() {
                 for a in list.iter_mut() {
@@ -286,6 +299,12 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
                 }
             }
             v["policy"] = pv;
+        }
+        let (s, sp) = (state.clone(), conn.space_id.clone());
+        if let Ok(Ok(rules)) = tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await {
+            if let Some(terms) = super::sampling::required(&policy::route(&rules.rules, &Facts::of(&cs)), &cs) {
+                v["sample"] = super::sampling::agent_view(terms.planned());
+            }
         }
     }
     Ok(v)
@@ -327,7 +346,7 @@ pub async fn digest_of(state: &Shared, workbook: &str, id: &str) -> Result<Strin
 /// A person approves or rejects a pending changeset. A person with a passkey must sign the
 /// decision with it (`assertion`); the receipt keeps the signature.
 #[allow(clippy::too_many_arguments)]
-pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::HeaderMap, workbook: &str, id: &str, approve: bool, comment: Option<String>, assertion: Option<crate::auth::passkeys::Assertion>) -> Result<Value> {
+pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::HeaderMap, workbook: &str, id: &str, approve: bool, comment: Option<String>, assertion: Option<crate::auth::passkeys::Assertion>, full_review: bool) -> Result<Value> {
     let signed = {
         let (s, pp) = (state.clone(), p.clone());
         let has = tokio::task::spawn_blocking(move || crate::auth::passkeys::has_passkey(&s, &pp)).await??;
@@ -341,7 +360,7 @@ pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::
             }
         }
     };
-    let mut v = decide_inner(state, p, workbook, id, approve, comment, signed.as_ref().map(|(_, d)| d.clone())).await?;
+    let mut v = decide_inner(state, p, workbook, id, approve, comment, signed.as_ref().map(|(_, d)| d.clone()), full_review).await?;
     if let Some((sig, _)) = signed {
         state.auth.receipt("decision", None, Some(workbook), &p.actor(), json!({ "changeset": id, "approve": approve, "passkey_assertion": sig, "digest": v["digest"] }));
         v["passkey_signed"] = json!(true);
@@ -351,11 +370,13 @@ pub async fn decide_signed(state: &Shared, p: &Principal, headers: &axum::http::
 
 /// A person approves or rejects a pending changeset.
 pub async fn decide(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>) -> Result<Value> {
-    decide_inner(state, p, workbook, id, approve, comment, None).await
+    decide_inner(state, p, workbook, id, approve, comment, None, false).await
 }
 
-/// `signed`: the effect digest the person's passkey signed, when it did.
-async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, signed: Option<String>) -> Result<Value> {
+/// `signed`: the effect digest the person's passkey signed, when it did. `full_review`: the
+/// person confirms they checked every row, when a sample asks for that (F1).
+#[allow(clippy::too_many_arguments)]
+async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, approve: bool, comment: Option<String>, signed: Option<String>, full_review: bool) -> Result<Value> {
     let passkey = signed.is_some();
     if !p.is_person() {
         bail!(crate::auth::forbidden("decide on changesets: only a signed-in person can"));
@@ -414,6 +435,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         }
     }
     let mut approvals: Vec<Approval> = Vec::new();
+    // The sampled check (F1): what the receipt says about it.
+    let mut sample_block: Option<Value> = None;
     match (approve, route.action(), &route.rule) {
         (true, Some(RuleAction::Block), Some(r)) => {
             bail!(crate::auth::conflict(format!("the space's approval rule {:?} refuses this change; reject it, or ask an owner to change the rule", r.name)));
@@ -429,6 +452,11 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             grant.check(&current.id, &current.effect.digest)?;
             if current.state != "pending" {
                 bail!(crate::auth::conflict(format!("this changeset is already {}; only a pending one can be approved", current.state)));
+            }
+            if super::sampling::required(&route, &current).is_some() {
+                let (s, w2, c2) = (state.clone(), workbook.to_string(), id.to_string());
+                let rec = tokio::task::spawn_blocking(move || super::sampling::load(&s.auth.store, &w2, &c2)).await??;
+                sample_block = Some(super::sampling::gate(rec.as_ref(), &current.effect.digest, full_review)?);
             }
             let mine = Approval { approver: actor.clone(), role, digest: current.effect.digest.clone(), rule: Some(r.id.clone()), at_ms: crate::auth::now_ms() };
             let (s, w2, c2) = (state.clone(), workbook.to_string(), id.to_string());
@@ -453,7 +481,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
                     Some(workbook),
                     &actor,
                     json!({ "changeset": id, "state": "pending", "approval": approvals.len(), "needed": needed, "proposer": proposer, "decided_by": decided_by, "separation": separation,
-                            "rule": { "id": r.id, "name": r.name, "digest": r.digest() }, "digest": current.effect.digest,
+                            "rule": { "id": r.id, "name": r.name, "digest": r.digest() }, "digest": current.effect.digest, "sample": sample_block,
                             "replay": "an approval of this effect digest; the change applies on the last one" }),
                 ) {
                     v["receipt"] = json!({ "seq": rc.seq, "hash": rc.hash, "kid": rc.kid });
@@ -524,6 +552,13 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     };
     state.auth.record(p, action, &space, workbook, json!({ "changeset": id, "proposer": proposer, "separation": separation, "self_approved": separation == "self", "revision": revision, "digest": v["digest"] }));
     let kind = if cs_state == "applied" { "change" } else { "decision" };
+    if sample_block.is_none() && !approve {
+        // A rejected change reveals its sample's seed, plan and marks too.
+        let (s, w2, c2) = (state.clone(), workbook.to_string(), id.to_string());
+        if let Ok(Ok(Some(rec))) = tokio::task::spawn_blocking(move || super::sampling::load(&s.auth.store, &w2, &c2)).await {
+            sample_block = Some(super::sampling::receipt_block(&rec, false));
+        }
+    }
     if let Some(r) = state.auth.receipt(
         kind,
         Some(&space.id),
@@ -534,6 +569,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
                 "premises_digest": v["premises_digest"], "figures": v["figures"],
                 "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
                 "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
+                "sample": sample_block,
                 "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
     ) {
         let mut v = v;
@@ -641,7 +677,7 @@ pub async fn approve_batch(state: &Shared, p: &Principal, headers: &axum::http::
             continue;
         }
         let signed = passkey.as_ref().map(|_| d.clone());
-        match decide_inner(state, p, w, c, true, None, signed).await {
+        match decide_inner(state, p, w, c, true, None, signed, false).await {
             Ok(v) => {
                 let st = v["state"].as_str().unwrap_or("").to_string();
                 let ok = st == "applied" || st == "pending";
@@ -737,10 +773,17 @@ pub mod routes {
             Ok((super::view(&w, &c), c))
         })
         .await?;
-        let (s, w, c2) = (state.clone(), id.clone(), c.clone());
-        let policy = crate::http::blocking(move || policy_view(&s, &space.id, &w, &c2)).await;
+        let (s, w, sp, c2) = (state.clone(), id.clone(), space.id.clone(), c.clone());
+        let policy = crate::http::blocking(move || policy_view(&s, &sp, &w, &c2)).await;
         if let Ok(pv) = policy {
             v["policy"] = pv;
+        }
+        // Sampled sign-off (F1): people see the sampled rows; everyone sees the seed once decided.
+        let (s, w, sp, c2, person) = (state.clone(), id.clone(), space.id.clone(), c.clone(), p.is_person());
+        if let Ok(sv) = crate::http::blocking(move || sample_view(&s, &sp, &w, &c2, person)).await {
+            if !sv.is_null() {
+                v["sample"] = sv;
+            }
         }
         // While it waits: its evidence checked against the data now (F1), and what it does to
         // its agent's exposure budgets now (F3).
@@ -775,6 +818,21 @@ pub mod routes {
             }
         }
         Ok(Json(with_names(&state, v).await))
+    }
+
+    /// The sample of `c`, if it has one or needs one (null otherwise).
+    pub(crate) fn sample_view(state: &Shared, space: &str, workbook: &str, c: &alephgrid_core::Changeset, person: bool) -> anyhow::Result<Value> {
+        let decided = !matches!(c.state.as_str(), "pending" | "stale");
+        if let Some(r) = super::super::sampling::load(&state.auth.store, workbook, &c.id)?.filter(|r| r.digest == c.effect.digest) {
+            return Ok(super::super::sampling::view(&r, person || decided, decided));
+        }
+        if c.state == "pending" {
+            let rules = super::policy::rules(&state.auth.store, space)?.rules;
+            if let Some(t) = super::super::sampling::required(&super::policy::route(&rules, &super::Facts::of(c)), c) {
+                return Ok(super::super::sampling::pending_view(&t));
+            }
+        }
+        Ok(Value::Null)
     }
 
     /// The rule that applies to `c` now, the approvals so far, with approvers' names.
@@ -821,6 +879,9 @@ pub mod routes {
         approve: bool,
         #[serde(default)]
         comment: Option<String>,
+        /// The person checked every row (when a sampled check asks for that, F1).
+        #[serde(default)]
+        full_review: bool,
         /// A passkey assertion over the decision challenge (people with passkeys).
         #[serde(default)]
         assertion: Option<crate::auth::passkeys::Assertion>,
@@ -831,7 +892,7 @@ pub mod routes {
         if b.comment.as_ref().is_some_and(|c| c.chars().count() > 4000) {
             return Err(crate::auth::bad_request("keep the comment under 4,000 characters").into());
         }
-        let v = super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion).await?;
+        let v = super::decide_signed(&state, &p, &headers, &id, &cs, b.approve, b.comment, b.assertion, b.full_review).await?;
         Ok(Json(with_names(&state, v).await))
     }
 

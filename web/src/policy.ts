@@ -33,10 +33,21 @@ export function describeRule(r: PolicyRule): string {
   const cond = when.length ? `When a change ${when.join(", ")}` : "Any change";
   switch (r.action) {
     case "auto_approve": return `${cond}: applies at once, decided by this rule (up to ${(r.max_rows ?? 1000).toLocaleString()} rows; never deletes, tainted runs or failing checks).`;
-    case "require": return `${cond}: needs ${r.approvals ?? 1} approval${(r.approvals ?? 1) === 1 ? "" : "s"} from different ${r.role ? `${r.role}s` : "people who decide"}, never the person the agent acts for.`;
+    case "require": return `${cond}: needs ${r.approvals ?? 1} approval${(r.approvals ?? 1) === 1 ? "" : "s"} from different ${r.role ? `${r.role}s` : "people who decide"}, never the person the agent acts for.${sampleWords(r)}`;
     default: return `${cond}: refused.`;
   }
 }
+
+/** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md F1). */
+function sampleWords(r: PolicyRule): string {
+  const sm = r.sample;
+  if (!sm) return "";
+  const pct = (x: number) => `${Math.round(x * 1000) / 10}%`;
+  return ` From ${(sm.min_rows ?? 1000).toLocaleString()} rows, approval follows a check of a random sample: at most ${pct(sm.tolerable_rate)} wrong, at ${pct(sm.confidence)} confidence${sm.strata_column ? `, stratified by ${sm.strata_column}` : ""}.`;
+}
+
+/** A percentage typed by a person, as a fraction (blank: undefined). */
+const fraction = (s: string) => (s.trim() === "" ? undefined : Number(s) / 100);
 
 async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null> {
   const r = existing;
@@ -49,6 +60,11 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     { name: "role", label: "Approvers are at least (require)", type: "select", value: r?.role ?? "", options: [
       { value: "", label: "the space's deciding role" }, { value: "editor", label: "editor" }, { value: "owner", label: "owner" }] },
     { name: "auto_rows", label: "Most rows (approve automatically)", type: "number", value: r?.max_rows !== undefined ? String(r.max_rows) : "", placeholder: "1000" },
+    { name: "sample_rows", label: "Check a random sample from rows (require)", type: "number", value: r?.sample ? String(r.sample.min_rows ?? 1000) : "", placeholder: "blank: no sample" },
+    { name: "sample_rate", label: "Tolerable wrong rows, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.tolerable_rate * 1000) / 10) : "2" },
+    { name: "sample_confidence", label: "Confidence, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.confidence * 1000) / 10) : "95" },
+    { name: "sample_column", label: "Stratify the sample by column", value: r?.sample?.strata_column ?? "", placeholder: "e.g. amount; blank: none" },
+    { name: "sample_bands", label: "Bands of a numeric column (sample)", type: "number", value: r?.sample?.bands !== undefined ? String(r.sample.bands) : "", placeholder: "4" },
     { name: "tables", label: "When it touches tables", value: list(r?.match.tables ?? []), placeholder: "comma-separated; empty: any" },
     { name: "kinds", label: "When it does", value: list(r?.match.kinds ?? []), placeholder: "insert, update, delete, create, descriptions" },
     { name: "columns", label: "When it changes columns", value: list(r?.match.columns ?? []), placeholder: "comma-separated" },
@@ -60,6 +76,10 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
   ], r ? "Keep" : "Add", (vals) => {
     if (!vals.name.trim()) return "Give the rule a name";
     const action = vals.action as PolicyRule["action"];
+    const sampled = action === "require" && vals.sample_rows.trim() !== "";
+    const rate = fraction(vals.sample_rate), confidence = fraction(vals.sample_confidence);
+    if (sampled && (rate === undefined || !(rate >= 0.001 && rate <= 0.2))) return "A tolerable share of wrong rows is between 0.1% and 20%";
+    if (sampled && (confidence === undefined || !(confidence >= 0.8 && confidence <= 0.999))) return "A confidence is between 80% and 99.9%";
     out = {
       id: r?.id ?? "", name: vals.name.trim(), action,
       match: { tables: split(vals.tables), kinds: split(vals.kinds), columns: split(vals.columns), agents: split(vals.agents),
@@ -67,6 +87,8 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
       approvals: action === "require" ? num(vals.approvals) ?? 1 : undefined,
       role: action === "require" && vals.role ? (vals.role as PolicyRule["role"]) : undefined,
       max_rows: action === "auto_approve" ? num(vals.auto_rows) : undefined,
+      sample: sampled ? { tolerable_rate: rate as number, confidence: confidence as number, min_rows: num(vals.sample_rows),
+        strata_column: vals.sample_column.trim() || undefined, bands: num(vals.sample_bands) } : undefined,
     };
     return null;
   });

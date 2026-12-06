@@ -308,6 +308,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
         .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
         .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
+        .route("/api/workbooks/{id}/changesets/{changeset}/sample", post(crate::governance::sampling::routes::draw).put(crate::governance::sampling::routes::marks))
         .route("/ws/{id}", get(websocket));
     // Single sign-on saved by an instance admin (EA.14.2), per server or per realm.
     let api = api.route("/api/admin/sso", get(crate::auth::oidc::admin::get).put(crate::auth::oidc::admin::put).delete(crate::auth::oidc::admin::delete));

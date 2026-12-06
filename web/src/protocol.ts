@@ -1485,7 +1485,12 @@ role?: SpaceRole,
 /**
  * `auto_approve`: most rows the change may touch (default 1,000, at most 100,000).
  */
-max_rows?: number, };
+max_rows?: number, 
+/**
+ * `require`: sampled sign-off. Above a row count, a person checks a random sample of the
+ * changed rows before approving ([`super::sampling`]).
+ */
+sample?: SampleRule, };
 
 export type SpacePolicy = { rules: Array<PolicyRule>, 
 /**
@@ -1502,6 +1507,110 @@ approver: string, role: SpaceRole,
  * The effect digest the person approved.
  */
 digest: string, rule?: string, at_ms: number, };
+
+export type SampleRule = { 
+/**
+ * The error rate a reviewer can live with, as a fraction (0.02 is 2%; 0.001 to 0.2).
+ */
+tolerable_rate: number, 
+/**
+ * How sure the result must be, as a fraction (0.95 is 95%; 0.8 to 0.999).
+ */
+confidence: number, 
+/**
+ * Sample changes of at least this many rows (default 1,000); smaller ones are reviewed
+ * as usual.
+ */
+min_rows?: number, 
+/**
+ * A column the sample is stratified on: bands of a numeric column (amounts), or the
+ * common values of a text column.
+ */
+strata_column?: string, 
+/**
+ * Bands of a numeric strata column (2 to 10, default 4).
+ */
+bands?: number, };
+
+export type Stratum = { 
+/**
+ * `update`, `insert` or `delete`.
+ */
+kind: string, 
+/**
+ * The band (`01`…`10`, `empty`), the text value, `other` or `all`.
+ */
+band: string, rows: number, take: number, 
+/**
+ * Smallest and largest value of a numeric strata column in the band.
+ */
+low?: number, high?: number, };
+
+export type SampledRow = { kind: string, band: string, id: number, 
+/**
+ * The row before the change (updates and deletes).
+ */
+before?: Record<string, unknown>, 
+/**
+ * The row after the change (updates and new rows).
+ */
+after?: Record<string, unknown>, };
+
+export type SampleDraw = { table: string, 
+/**
+ * Changed rows (N).
+ */
+population: number, strata: Array<Stratum>, rows: Array<SampledRow>, 
+/**
+ * SHA-256 over `kind:id:band` of every population row, sorted by kind then id and joined
+ * by commas: an auditor who rebuilds the population checks it against this.
+ */
+population_digest: string, 
+/**
+ * The strata column used (none when the table has no such column).
+ */
+strata_column?: string, 
+/**
+ * The effect digest of the change the sample was drawn from.
+ */
+effect_digest: string, };
+
+export type SampleDecision = "incomplete" | "accept" | "full_review" | "reject";
+
+export type SampleEvaluation = { decision: SampleDecision, 
+/**
+ * Changed rows (N).
+ */
+population: number, 
+/**
+ * Rows the plan asks for (n); the bound uses it.
+ */
+planned: number, 
+/**
+ * Rows drawn (at least `planned`, or N when every row is checked).
+ */
+sampled: number, marked: number, 
+/**
+ * Rows marked wrong (k).
+ */
+wrong: number, tolerable: number, confidence: number, 
+/**
+ * One-sided upper and lower bounds on the error rate (exact binomial, Clopper-Pearson);
+ * with every row checked, both are the exact rate k/N.
+ */
+upper: number, lower: number, 
+/**
+ * Every changed row was in the sample.
+ */
+census: boolean, 
+/**
+ * The math in words.
+ */
+method: string, 
+/**
+ * What it means, in one or two sentences.
+ */
+statement: string, };
 
 export type BackupListing = { name: string, created_at_ms: number, workbooks: number, bytes: number, };
 

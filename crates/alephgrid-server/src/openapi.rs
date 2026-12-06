@@ -141,6 +141,8 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/workbooks/{id}/changesets/{changeset}", "workbooks", "Get", "session", "read"),
     ("POST", "/api/workbooks/{id}/changesets/{changeset}/decide", "workbooks", "Decide", "session", "decide"),
     ("POST", "/api/workbooks/{id}/changesets/{changeset}/revert", "workbooks", "Revert", "session", "write"),
+    ("POST", "/api/workbooks/{id}/changesets/{changeset}/sample", "workbooks", "Draw the sample of a sampled sign-off (seed committed first)", "session", "decide"),
+    ("PUT", "/api/workbooks/{id}/changesets/{changeset}/sample", "workbooks", "Mark sampled rows correct or wrong", "session", "decide"),
     ("GET", "/ws/{id}", "ws", "Websocket", "session", "read"),
     ("GET", "/api/config", "config", "Config", "none", "read"),
     ("GET", "/healthz", "healthz", "Healthz", "none", "read"),

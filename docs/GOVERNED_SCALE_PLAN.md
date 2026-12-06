@@ -370,6 +370,63 @@ run on the table before they are saved (`Reader::check_valuation`).
 Masking holds throughout: premises are rerun under the masks they were read with and store
 only keyed digests; figure values and exposure amounts are not shown to an agent with masked
 columns in the workbook.
+## Track F: review that scales and trust that is earned (N05, N09)
+
+From the second persona panel (December 2026). Both features keep the rules above: a person
+still decides every change, and cost follows the change, not the table.
+
+**F1. Sampled sign-off (N05).** A `require` rule can carry a sampled check: a tolerable error
+rate and a confidence (for example 2% at 95%), from a row count up (default 1,000). A change of
+that size is approved after a person checked a random sample of its rows, row by row. No decoy
+values are ever shown: every sampled row is a real row of the change.
+
+*Built.*
+
+- Rule: `PolicyRule.sample` (`tolerable_rate` 0.001 to 0.2, `confidence` 0.8 to 0.999,
+  `min_rows`, optional `strata_column` and `bands`, 2 to 10). Only on `require` rules; rules match
+  tables, so a sampled check can be set per table. UI: *Approval rules…*, "Check a random sample
+  from rows".
+- When: once the proposal is recorded, its effect digest is fixed. Only then does the server make
+  a 32-byte random seed and append a `sample` receipt with the changeset, the digest, the plan and
+  `sha256(seed)` (the commitment). Then it draws. The agent cannot know the seed when it proposes,
+  and it never sees the seed, the sampled rows or the marks before a decision (`changeset_status`
+  says only how many rows a person checks). A rule added later is covered: the review page offers
+  *Draw the sample* (`POST /api/workbooks/{id}/changesets/{cs}/sample`, people who decide).
+- Draw (`alephgrid_core::sampling`, `Workbook::draw_sample`): the changeset's operation runs
+  again inside a transaction that is rolled back, through the same capture as a preview, and the
+  effect digest must equal the proposal's (otherwise the change would go stale and nothing is
+  drawn). The population is the rows the change updates, inserts or deletes, by `_rf_id`. Each
+  row's key is `sha256(seed ":" kind ":" _rf_id)`. Strata are the kind of change times bands of
+  the strata column: `ntile(bands)` of a numeric column (value after the change; before it for
+  deletes; empty values apart), the 7 most common values of a text column plus `other`, or none.
+  Stratum h of N_h rows takes `min(N_h, ceil(n * N_h / N))` rows with the smallest keys. It is
+  one set-based pass in DuckDB over the changed rows; a change of N ≤ n rows is checked whole.
+- Math: attribute sampling with a zero-acceptance plan. n is the smallest n with
+  `(1 - p)^n <= 1 - c` (149 rows for 2% at 95%). With k rows marked wrong, the exact one-sided
+  Clopper-Pearson bounds on the error rate at confidence c decide: upper bound within p:
+  *accept*; lower bound above p: *reject*; otherwise *full review*. Every stratum is sampled at
+  least at the rate n/N, so the bound for a simple random sample of n rows holds (slightly
+  conservative). When every row was checked, the rate is exact: accept with no wrong row,
+  reject otherwise.
+- Review: `PUT /api/workbooks/{id}/changesets/{cs}/sample {marks: [{kind, id, verdict, reason?}]}`
+  (people who decide; never the person the agent acts for). The review page lists the sampled rows
+  in the redline's marks with *Correct* and *Wrong…*, the progress, and the result in words with
+  the math one click away. Approve stays off until every row is marked; *reject* keeps it off;
+  *full review* asks the approver to confirm they checked every row (`full_review: true`), which
+  the receipt records.
+- Receipt: the decision receipt (applied, an approval of k of N, or a rejection) holds `sample`:
+  the revealed seed, the commitment and the receipt that holds it, the plan, the population count
+  and digest (SHA-256 over `kind:id:band` of every changed row, sorted), the strata, every sampled
+  row id with its mark, and the evaluation. An auditor checks `sha256(seed)` against the
+  commitment, rebuilds the population from the workbook history, and draws the same rows.
+- Storage: `changeset_samples` in the control database (the seed stays there until a decision
+  reveals it). Batch approval goes through the same gate, so a batch stops at a change whose
+  sample is not done.
+- Tests: `alephgrid-core` `sampling::tests` (plan size, bounds, decisions) and
+  `tests/changesets.rs` (`a_seed_draws_the_same_stratified_sample_again`); the server gate in
+  `governance::sampling::tests`.
+- Left for later: weighting by amount (monetary-unit sampling), expanding a sample in steps, and
+  splitting the rows marked wrong into their own changeset.
 
 ## Track E: connect to where the data lives (F06, F08)
 

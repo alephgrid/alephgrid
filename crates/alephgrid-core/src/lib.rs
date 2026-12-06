@@ -14,6 +14,7 @@ pub mod analysis;
 pub use analysis::*;
 pub mod catalog;
 pub mod changeset;
+pub mod sampling;
 pub mod checks;
 pub mod figures;
 pub mod locks;

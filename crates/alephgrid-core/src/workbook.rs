@@ -57,6 +57,8 @@ pub struct Workbook {
     /// While a changeset capture runs: where an `UPDATE` or `DELETE` copies the rows it
     /// targets (see `changeset.rs`).
     pub(crate) scope_hook: Option<crate::changeset::ScopeHook>,
+    /// While a capture draws the sample of a sampled sign-off (see `sampling.rs`).
+    pub(crate) sample_hook: Option<crate::sampling::SampleHook>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -159,7 +161,7 @@ impl Workbook {
         sheets.set_table_cells(storage::table_cells(&conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
         let layouts = storage::meta_get(&conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
         sheets.set_layouts(layouts, storage::revision(&conn)?);
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;

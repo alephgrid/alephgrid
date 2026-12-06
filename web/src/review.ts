@@ -10,6 +10,7 @@ import { api } from "./api";
 import { readOnly } from "./roles";
 import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
+import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { personName, shortDay, shortStamp as stamp } from "./format";
 import type { ExposureLine, Premise, TableChange } from "./protocol";
 import { icon } from "./icons";
@@ -272,12 +273,16 @@ function approveBlocked(cs: ChangesetView): string | null {
   return null;
 }
 
-/** The sign-off sheet: read the sentence, then sign (the passkey prompt follows when needed). */
-function signOff(cs: ChangesetView): Promise<boolean> {
+/** The sign-off sheet: read the sentence, then sign (the passkey prompt follows when needed).
+ *  `fullReview`: the sampled check asks the approver to confirm they checked every row. */
+function signOff(cs: ChangesetView, fullReview = false): Promise<boolean> {
   return new Promise((resolve) => {
-    const sign = el("button", { class: "btn btn-primary", type: "button" }, "Sign and apply");
+    const sign = el("button", { class: "btn btn-primary", type: "button", disabled: fullReview }, "Sign and apply");
     const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
     const checks = cs.checks ?? [];
+    const ev = cs.sample?.evaluation;
+    const attest = el("input", { type: "checkbox" }) as HTMLInputElement;
+    attest.addEventListener("change", () => { sign.disabled = !attest.checked; });
     const dialog = el("div", { class: "dialog signoff", "aria-label": "Sign off this change" },
       el("p", { class: "eyebrow" }, "Sign-off"),
       el("p", { class: "signoff-sentence" }, sentence(cs)),
@@ -286,7 +291,9 @@ function signOff(cs: ChangesetView): Promise<boolean> {
         checks.length ? el("dt", {}, "checks") : null, checks.length ? el("dd", {}, `${checks.filter((c) => c.ok).length} of ${checks.length} pass`) : null,
         ...(cs.figures ?? []).filter((f) => f.before !== undefined && f.after !== undefined).flatMap((f) => [el("dt", {}, f.name), el("dd", {}, showAmount(f.unit, f.after! - f.before!, true))]),
         cs.premises?.length ? el("dt", {}, "evidence") : null, cs.premises?.length ? el("dd", {}, `${cs.premises.length} read${cs.premises.length === 1 ? "" : "s"}, checked again as it applies`) : null,
+        ev ? el("dt", {}, "sample") : null, ev ? el("dd", {}, `${ev.wrong} of ${ev.sampled} wrong · bound ${(ev.upper * 100).toFixed(2)}%`) : null,
         el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`)),
+      fullReview ? el("label", { class: "pick-item rv-margin-note" }, attest, "The sample alone does not support approval. I checked every row of this change, not only the sample.") : null,
       el("p", { class: "muted" }, "Your decision is recorded in the receipt ledger with your name. If you have a passkey, your browser asks for it next."),
       el("div", { class: "dialog-actions" }, cancel, sign));
     const modal = openModal(dialog, () => { modal.close(); resolve(false); });
@@ -330,7 +337,10 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
     const blocked = approveBlocked(cs);
     if (blocked) { toast(`${blocked}; it cannot be approved. Request changes instead.`, "info"); return; }
     if (cs.policy?.rule?.action === "block") { toast(`The rule “${cs.policy.rule.name}” refuses this change; reject it instead.`, "info"); return; }
-    if (await signOff(cs)) await decide(() => changesetApi.decideSigned(workbook, id, true), "Applied and signed");
+    const sampled = sampleBlocks(cs);
+    if (sampled) { toast(sampled, "info"); return; }
+    const full = needsFullReview(cs);
+    if (await signOff(cs, full)) await decide(() => changesetApi.decideSigned(workbook, id, true, undefined, full), "Applied and signed");
   };
   const requestChanges = async () => {
     if (cs.state !== "pending" && cs.state !== "stale") return;
@@ -375,7 +385,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("section", { class: "rv-diff", "aria-label": "The change" },
           movesStrip(cs),
           t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), diffstat(t), el("span", { class: "mono muted" }, counts(t))) : null,
-          t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows.")),
+          t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows."),
+          sampleSection(cs, !viewOnly, (s) => { cs = { ...cs, sample: s }; draw(); })),
         side),
       el("footer", { class: `rv-bar${pending ? "" : " decided"}` },
         el("span", { class: "rv-sentence" }, outcome(cs)),
@@ -383,8 +394,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
           !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
-          !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null,
-            title: approveBlocked(cs) ?? undefined }, approveLabel(cs)) : null)));
+          !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null || sampleBlocks(cs) !== null,
+            title: approveBlocked(cs) ?? sampleBlocks(cs) ?? undefined }, approveLabel(cs)) : null)));
   };
   /** The keys that do something here: deciding only while it waits, tables only when there are several. */
   const keyHints = (): HTMLElement | null => {

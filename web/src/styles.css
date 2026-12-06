@@ -1139,6 +1139,31 @@ dialog progress, .dialog progress { width: 100%; }
 .rl-new { display: inline-block; text-decoration: none; background: var(--diff-mod-bg); padding: 0 4px; margin: 0 -4px; border-radius: 2px; }
 .rl-more, .rl-empty { font-size: 12px; margin: 12px 0; }
 
+/* Sampled check (docs/GOVERNED_SCALE_PLAN.md F1): sampled rows in the redline's marks, each with a verdict. */
+.sample { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
+.sample .eyebrow { margin: 0; }
+.sample-lede { margin: 0; font-size: 13px; max-width: 72ch; }
+.sample-progress { width: 100%; max-width: 480px; height: 4px; accent-color: var(--seal); }
+.sample-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
+.sample-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; align-items: center; gap: 4px 12px; min-height: 40px; padding: 4px 12px 4px 0; border-bottom: 1px solid var(--grid-line); font-size: 12px; }
+.sample-row:last-child { border-bottom: 0; }
+.sample-gutter { align-self: stretch; display: flex; align-items: center; justify-content: center; color: var(--muted); font-weight: 600; border-right: 1px solid var(--grid-line); }
+.rl-mod-row .sample-gutter { color: var(--diff-mod); box-shadow: inset 3px 0 0 var(--diff-mod-mark); }
+.rl-add-row .sample-gutter { color: var(--diff-add); box-shadow: inset 3px 0 0 var(--diff-add); }
+.rl-del-row .sample-gutter { color: var(--diff-del); box-shadow: inset 3px 0 0 var(--diff-del); }
+.sample-what { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; min-width: 0; overflow-wrap: anywhere; }
+.sample-cell { display: inline-flex; align-items: baseline; gap: 4px; }
+.sample-cell .rl-old { display: inline; margin-right: 4px; }
+.sample-band { font-size: 11px; }
+.sample-actions { display: flex; gap: 4px; }
+.sample-on-pass { border-color: var(--seal); color: var(--seal); }
+.sample-on-fail { border-color: var(--diff-del); color: var(--diff-del); }
+.sample-correct { background: var(--canvas); }
+.sample-wrong { background: var(--diff-del-bg); }
+.sample-reason { grid-column: 2 / -1; }
+.sample-verdict p { margin: 0 0 8px; font-size: 13px; max-width: 72ch; }
+.sample-warn { color: var(--warn); }
+
 .signoff { max-width: 520px; }
 .signoff .signoff-sentence { font: 20px/1.45 var(--font-serif); margin: 0; color: var(--text); }
 .signoff .eyebrow { margin: 0; }

@@ -137,6 +137,11 @@ person the agent acts for unless an owner allows self-approval.
   checks, or more than its row ceiling, 1,000 by default), or `block` (refused). No match: one
   person decides. Saving rules needs a recent sign-in and leaves a receipt with each rule's
   digest; an automatic approval's receipt names the rule and its digest.
+* **Sampled check** (a `require` rule's option): above a row count, the change is approved after
+  a person marks each row of a random sample correct or wrong. The seed is made after the change
+  was proposed and committed in the receipt ledger first; agents never see the sample. The marks
+  decide: approval, a full review the approver confirms, or rejection. The decision receipt holds
+  the seed, the rows and the math (docs/GOVERNED_SCALE_PLAN.md F1).
 * **Tie-out checks** (editors) and **period locks** (people who decide, recent sign-in), per
   workbook under *Checks and locks…*: checks must pass for a change to apply; locked periods
   cannot be changed by anyone until the lock is removed. Locks leave receipts with a proof.

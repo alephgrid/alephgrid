@@ -130,3 +130,47 @@ fn period_locks_refuse_changes_that_touch_locked_rows() {
     t.wb.unlock_period(&lock.id).unwrap().unwrap();
     assert!(t.wb.period_locks().unwrap().iter().all(|l| l.id != lock.id));
 }
+
+fn record(t: &mut TempWb, s: &str) -> crate::Changeset {
+    let op = sql(s);
+    let effect = t.wb.preview_change("agent:test", &op, 50).unwrap();
+    let n = NewChangeset { op: &op, title: s, rationale: "", proposer: "agent:test", run: None, taint: &[], supersedes: None, operation_id: None };
+    t.wb.create_changeset(n, &effect).unwrap()
+}
+
+/// Sampled sign-off (docs/GOVERNED_SCALE_PLAN.md F1): the seed draws the same rows again,
+/// strata get their share, and nothing is written.
+#[test]
+fn a_seed_draws_the_same_stratified_sample_again() {
+    use crate::sampling::SamplePlan;
+    let mut t = setup();
+    let cs = record(&mut t, "UPDATE t SET amount = amount + 1 WHERE id >= 20");
+    let before = t.wb.run_query("SELECT sum(amount) AS s FROM t", &[], 10).unwrap().rows[0][0].clone();
+    let plan = |seed: &str| SamplePlan { size: 30, seed: seed.into(), strata_column: Some("AMOUNT".into()), bands: 3 };
+    let a = t.wb.draw_sample(&cs.id, &plan("one")).unwrap();
+    let again = t.wb.draw_sample(&cs.id, &plan("one")).unwrap();
+    let other = t.wb.draw_sample(&cs.id, &plan("two")).unwrap();
+    assert_eq!(a, again, "the same seed draws the same rows");
+    assert_ne!(a.rows, other.rows, "another seed draws other rows");
+    assert_eq!(a.population, cs.effect.tables[0].updated);
+    assert_eq!(a.effect_digest, cs.effect.digest);
+    assert_eq!(a.strata_column.as_deref(), Some("amount"));
+    // Three bands of updated rows, each at least at the plan's rate.
+    assert_eq!(a.strata.len(), 3);
+    for s in &a.strata {
+        assert!(s.take * a.population >= 30 * s.rows, "{s:?}");
+        assert_eq!(a.rows.iter().filter(|r| r.band == s.band).count() as u64, s.take);
+    }
+    assert!(a.rows.iter().all(|r| r.kind == "update" && r.before.is_some() && r.after.is_some()));
+    // Nothing was written, and the changeset is still pending.
+    assert_eq!(t.wb.run_query("SELECT sum(amount) AS s FROM t", &[], 10).unwrap().rows[0][0], before);
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "pending");
+    // A small change is checked whole.
+    let small = record(&mut t, "DELETE FROM t WHERE id IN (10, 11, 12)");
+    let whole = t.wb.draw_sample(&small.id, &plan("one")).unwrap();
+    assert_eq!((whole.population, whole.rows.len()), (3, 3));
+    assert!(whole.rows.iter().all(|r| r.kind == "delete" && r.before.is_some() && r.after.is_none()));
+    // Once the data moves, the sample is refused: the change would go stale.
+    t.wb.sql_change("UPDATE t SET amount = 0 WHERE id = 25", &[]).unwrap();
+    assert!(t.wb.draw_sample(&cs.id, &plan("one")).is_err());
+}

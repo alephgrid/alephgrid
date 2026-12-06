@@ -16,6 +16,7 @@ pub mod ledger;
 pub mod policy;
 pub mod premises;
 pub mod runs;
+pub mod sampling;
 pub mod scopes;
 pub mod warehouse;
 pub mod plane;

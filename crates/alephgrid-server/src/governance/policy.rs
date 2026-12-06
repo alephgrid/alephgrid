@@ -104,6 +104,52 @@ pub struct PolicyRule {
     #[ts(optional, type = "number")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_rows: Option<u64>,
+    /// `require`: sampled sign-off. Above a row count, a person checks a random sample of the
+    /// changed rows before approving ([`super::sampling`]).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample: Option<SampleRule>,
+}
+
+/// How a `require` rule samples large changes (docs/GOVERNED_SCALE_PLAN.md F1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SampleRule {
+    /// The error rate a reviewer can live with, as a fraction (0.02 is 2%; 0.001 to 0.2).
+    pub tolerable_rate: f64,
+    /// How sure the result must be, as a fraction (0.95 is 95%; 0.8 to 0.999).
+    pub confidence: f64,
+    /// Sample changes of at least this many rows (default 1,000); smaller ones are reviewed
+    /// as usual.
+    #[ts(optional, type = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rows: Option<u64>,
+    /// A column the sample is stratified on: bands of a numeric column (amounts), or the
+    /// common values of a text column.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strata_column: Option<String>,
+    /// Bands of a numeric strata column (2 to 10, default 4).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bands: Option<u32>,
+}
+
+/// Default row count above which a sampling rule samples.
+pub const SAMPLE_MIN_ROWS: u64 = 1_000;
+
+impl SampleRule {
+    pub fn min_rows(&self) -> u64 {
+        self.min_rows.unwrap_or(SAMPLE_MIN_ROWS).max(1)
+    }
+
+    pub fn bands(&self) -> u32 {
+        self.bands.unwrap_or(4).clamp(2, 10)
+    }
+
+    /// Rows the plan asks for (see `alephgrid_core::sampling::sample_size`).
+    pub fn planned(&self) -> u64 {
+        alephgrid_core::sampling::sample_size(self.tolerable_rate, self.confidence)
+    }
 }
 
 impl PolicyRule {
@@ -259,7 +305,7 @@ impl Route {
     /// As the review page and agents read it.
     pub fn view(&self, approvals: &[Approval]) -> Value {
         json!({
-            "rule": self.rule.as_ref().map(|r| json!({ "id": r.id, "name": r.name, "action": r.action, "approvals": r.approvals, "role": r.role, "max_rows": r.max_rows, "digest": r.digest() })),
+            "rule": self.rule.as_ref().map(|r| json!({ "id": r.id, "name": r.name, "action": r.action, "approvals": r.approvals, "role": r.role, "max_rows": r.max_rows, "sample": r.sample, "digest": r.digest() })),
             "needed": self.needed(),
             "approvals": approvals,
             "skipped": self.skipped,
@@ -314,6 +360,24 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
         }
         match r.action {
             RuleAction::Require => {
+                if let Some(sm) = &mut r.sample {
+                    if !(0.001..=0.2).contains(&sm.tolerable_rate) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: a tolerable error rate is between 0.1% and 20%")));
+                    }
+                    if !(0.8..=0.999).contains(&sm.confidence) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: a confidence is between 80% and 99.9%")));
+                    }
+                    if sm.min_rows == Some(0) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: sample changes of at least 1 row")));
+                    }
+                    if sm.bands.is_some_and(|b| !(2..=10).contains(&b)) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: a numeric column is split into 2 to 10 bands")));
+                    }
+                    sm.strata_column = sm.strata_column.take().map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+                    if sm.strata_column.as_ref().is_some_and(|c| c.chars().count() > 100) {
+                        bail!(crate::auth::bad_request(format!("rule {n}: name a strata column of at most 100 characters")));
+                    }
+                }
                 let k = r.approvals.unwrap_or(1);
                 if !(1..=MAX_APPROVALS).contains(&k) {
                     bail!(crate::auth::bad_request(format!("rule {n}: ask for 1 to {MAX_APPROVALS} approvals")));
@@ -332,11 +396,13 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
                 }
                 r.approvals = None;
                 r.role = None;
+                r.sample = None;
             }
             RuleAction::Block => {
                 r.approvals = None;
                 r.role = None;
                 r.max_rows = None;
+                r.sample = None;
             }
         }
         if r.id.is_empty() || !r.id.bytes().all(|b| b.is_ascii_alphanumeric()) || r.id.len() > 32 {
@@ -505,7 +571,7 @@ mod tests {
     }
 
     fn rule(name: &str, action: RuleAction, when: RuleMatch) -> PolicyRule {
-        PolicyRule { id: name.into(), name: name.into(), when, action, approvals: None, role: None, max_rows: None }
+        PolicyRule { id: name.into(), name: name.into(), when, action, approvals: None, role: None, max_rows: None, sample: None }
     }
 
     #[test]

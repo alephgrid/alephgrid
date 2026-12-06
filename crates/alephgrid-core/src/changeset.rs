@@ -614,6 +614,15 @@ impl Workbook {
                     return Err(anyhow::Error::new(ScopeEscaped(real)));
                 }
             }
+            if self.sample_hook.is_some() {
+                // A sampled sign-off draws its rows from exactly this effect (sampling.rs).
+                let ins_id = match (snap.scope, &snap.before) {
+                    (Scope::Full, Some(p)) => format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {})", ident(p)),
+                    (Scope::New, _) => format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur}"),
+                    _ => format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id),
+                };
+                crate::sampling::sample_in_capture(&self.conn, &mut self.sample_hook, &real, &ins_id, &upd_a, &upd_b, &del)?;
+            }
             let changed_columns = if updated > 0 { self.changed_columns(&real, x, &upd_a, &upd_b)? } else { vec![] };
             let e = TableEffect {
                 table: real.clone(),

@@ -6,12 +6,12 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
-import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertRefusal, RuleAction, SpaceRole } from "./protocol";
+import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
 export type ChangesetPolicy = {
   /** The rule that applies now; null: one person decides. */
-  rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; digest: string } | null;
+  rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; sample?: SampleRule | null; digest: string } | null;
   needed: number;
   approvals: (Approval & { name?: string | null })[];
   /** Rules that matched but did not apply, and why. */
@@ -23,6 +23,22 @@ type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
   sample_inserted: Record<string, unknown>[]; sample_updated_before: Record<string, unknown>[];
   sample_updated_after: Record<string, unknown>[]; sample_deleted: Record<string, unknown>[];
+};
+
+/** One row of a sampled check, with its mark (people see these while it is pending). */
+export type SampleRowView = {
+  kind: string; band: string; id: number; before?: Record<string, unknown> | null; after?: Record<string, unknown> | null;
+  verdict?: "correct" | "wrong" | null; reason?: string | null; by?: string | null;
+};
+
+/** The sampled check of a change (docs/GOVERNED_SCALE_PLAN.md F1). `drawn` false: the rule asks for one, none was drawn yet. */
+export type SampleView = {
+  required: true; drawn: boolean; planned: number; terms: SampleRule;
+  table?: string; population?: number; sampled?: number; strata?: Stratum[]; strata_column?: string | null;
+  commitment?: string; commit_receipt?: number | null; population_digest?: string; digest?: string;
+  evaluation?: SampleEvaluation; rows?: SampleRowView[];
+  /** Revealed once the change is decided. */
+  seed?: string;
 };
 
 export type ChangesetView = {
@@ -40,6 +56,8 @@ export type ChangesetView = {
   figures?: FigureImpact[];
   /** What this change does to its agent's exposure budgets now. */
   exposure?: ExposureLine[];
+  /** The sampled check, when the rule asks for one. */
+  sample?: SampleView;
   /** A sentence for the person who just acted (an approval recorded, say). */
   note?: string;
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
@@ -85,17 +103,23 @@ export const changesetApi = {
   },
   list: (wb: string, state?: string) => http<ChangesetView[]>("GET", `/api/workbooks/${seg(wb)}/changesets${state ? `?state=${encodeURIComponent(state)}` : ""}`),
   get: (wb: string, id: string) => http<ChangesetView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}`),
-  decide: (wb: string, id: string, approve: boolean, comment?: string, assertion?: PasskeyAssertion) =>
-    http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/decide`, { approve, comment, assertion }),
-  /** Decide; when you have a passkey, the server asks for it and the decision is signed with it. */
-  decideSigned: async (wb: string, id: string, approve: boolean, comment?: string): Promise<ChangesetView> => {
+  decide: (wb: string, id: string, approve: boolean, comment?: string, assertion?: PasskeyAssertion, fullReview?: boolean) =>
+    http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/decide`, { approve, comment, assertion, full_review: fullReview || undefined }),
+  /** Decide; when you have a passkey, the server asks for it and the decision is signed with it.
+   *  `fullReview`: the person confirms they checked every row (a sampled check may ask for it). */
+  decideSigned: async (wb: string, id: string, approve: boolean, comment?: string, fullReview?: boolean): Promise<ChangesetView> => {
     try {
-      return await changesetApi.decide(wb, id, approve, comment);
+      return await changesetApi.decide(wb, id, approve, comment, undefined, fullReview);
     } catch (e) {
       if (!needsPasskey(e)) throw e;
-      return await changesetApi.decide(wb, id, approve, comment, await signDecision(wb, id, approve));
+      return await changesetApi.decide(wb, id, approve, comment, await signDecision(wb, id, approve), fullReview);
     }
   },
+  /** Draw the sample of a sampled check (when the rule asks for one and none was drawn). */
+  drawSample: (wb: string, id: string) => http<SampleView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/sample`),
+  /** Mark sampled rows correct or wrong (`clear` takes a mark back). */
+  markSample: (wb: string, id: string, marks: { kind: string; id: number; verdict: "correct" | "wrong" | "clear"; reason?: string }[]) =>
+    http<SampleView>("PUT", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/sample`, { marks }),
   revert: (wb: string, id: string) => http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`),
 };
 
