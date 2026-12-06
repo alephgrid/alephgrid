@@ -302,6 +302,8 @@ pub fn redacted_config(c: &Config) -> Value {
         "outbox_pause_bytes": c.outbox_pause_bytes,
         "outbox_max_bytes": c.outbox_max_bytes,
         "sheet_copy_rows": c.sheet_copy_rows,
+        // Outbound TLS key exchange, in order of preference (tls.rs).
+        "outbound_tls_groups": crate::tls::key_exchange_groups(),
     })
 }
 

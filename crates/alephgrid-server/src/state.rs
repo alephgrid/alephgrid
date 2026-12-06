@@ -1350,6 +1350,7 @@ pub fn fault_at(point: &'static str, path: &Path) -> Result<()> {
 
 impl AppState {
     pub fn new(config: Config) -> Result<Shared> {
+        crate::tls::install();
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         let control = config.data_dir.join(".control");

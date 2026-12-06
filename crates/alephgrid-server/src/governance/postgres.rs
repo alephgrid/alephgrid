@@ -232,8 +232,8 @@ fn tls_config(ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
     if roots.is_empty() {
         bail!("there is no certificate authority to check the source's certificate against");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
+    // aws-lc-rs, offering the hybrid post-quantum key exchange first (tls.rs).
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
     Ok(Arc::new(config))
 }
 

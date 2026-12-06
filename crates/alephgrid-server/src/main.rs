@@ -542,6 +542,8 @@ fn init_logging(format: LogFormat) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Outbound TLS: aws-lc-rs, hybrid post-quantum key exchange first (tls.rs).
+    alephgrid_server::tls::install();
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => return mcp_command().await,
         Some("health") => return health_command().await,

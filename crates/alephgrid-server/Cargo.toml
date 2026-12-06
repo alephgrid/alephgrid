@@ -58,7 +58,7 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # talks to Postgres. A pure-Rust client over rustls (ring provider, the one already in the tree).
 tokio-postgres = { version = "=0.7.18", default-features = false }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["tls12"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 rustls-native-certs = "=0.8.5"
 rustls-pki-types = { version = "=1.15.1", features = ["std"] }
 bytes = "1"
