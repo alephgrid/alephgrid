@@ -5,7 +5,7 @@ Apache-2.0 ([LICENSE](LICENSE)). The `alephgrid` binary, its container image and
 packages include the software below. Where a component offers a choice of licences, the
 column *Used under* names the one Alephgrid uses.
 
-## Rust crates (334)
+## Rust crates (335)
 
 | Crate | Version | Licence | Used under | Texts |
 |---|---|---|---|---|
@@ -263,6 +263,7 @@ column *Used under* names the one Alephgrid uses.
 | simple_asn1 | 0.6.4 | ISC | ISC | [11bb06406998](#11bb06406998) |
 | siphasher | 1.0.4 | MIT OR Apache-2.0 | MIT | [21a2121221d2](#21a2121221d2), [24e26e8fb783](#24e26e8fb783) |
 | slab | 0.4.12 | MIT | MIT | [12c7116c4425](#12c7116c4425) |
+| slh-dsa | 0.2.0 | Apache-2.0 OR MIT | MIT | [e860e9eebcdd](#e860e9eebcdd) |
 | smallvec | 1.16.4 | MIT OR Apache-2.0 | MIT | [7f194ae45c25](#7f194ae45c25) |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | MIT | [84e1bbfebd74](#84e1bbfebd74) |
 | spin | 0.9.9 | MIT | MIT | [6ac8711fb340](#6ac8711fb340) |
@@ -7149,6 +7150,39 @@ Used by: slab 0.4.12.
 
 ````text
 Copyright (c) 2019 Carl Lerche
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
+<a id="e860e9eebcdd"></a>
+### e860e9eebcdd
+
+Used by: slh-dsa 0.2.0.
+
+````text
+Copyright (c) 2024-2026 Trail of Bits, RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
