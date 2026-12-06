@@ -4,7 +4,7 @@
 
 import { downloadFile, http, seg } from "./api";
 import { bytes, shortDay, shortStamp } from "./format";
-import type { AuditEvent, BackupListing, BackupStatus, ControlsReport, ResourceUsage, SpaceUsage, Verified } from "./protocol";
+import type { AuditEvent, BackupListing, BackupStatus, CheckpointRow, ControlsReport, Outcome, ResourceUsage, SpaceUsage, Verified } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
 type Backup = BackupListing;
@@ -18,7 +18,43 @@ function table(caption: string, head: string[], rows: (string | Node)[][]): HTML
     el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((c) => el("td", {}, c))))));
 }
 
-const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Usage and limits", "Audit log", "Controls", "Single sign-on", "Realms"] as const;
+const SECTIONS = ["Overview", "Workbooks and memory", "Sessions", "Backups", "Receipt log", "Usage and limits", "Audit log", "Controls", "Single sign-on", "Realms"] as const;
+
+/** `GET /api/admin/log`: the receipt log, witnesses, anchors, keys and self-verification. */
+interface LogStatus {
+  origin: string; size: number; published_size: number | null; witness_quorum: number; checkpoint_seconds: number; seal_minutes: number;
+  latest: CheckpointRow | null; sealed: { size: number; at_ms: number } | null;
+  keys: { receipts: string; receipts_pq: string; checkpoints: string; evidence: string; root: string; verifier_key: string };
+  witnesses: { name: string; url: string; size: number; last_ok_ms: number | null; last_error: string | null }[];
+  anchors: { tsa: string | null; ots_calendars: string[]; recent: { size: number; kind: string; service: string; state: string; at_ms: number }[] };
+  verification: { health: string; every_seconds: number | null; last: Outcome | null };
+}
+
+/** The receipt log: what an outsider can check, and whether the server's own check passes. */
+function logSection(s: LogStatus, verify: () => Promise<void>): HTMLElement[] {
+  const v = s.verification.last;
+  const chip = (state: string) => el("span", { class: `state-chip ${state === "ok" || state === "stamped" || state === "bitcoin" ? "state-applied" : state === "failed" ? "state-failed" : "state-stale"}` }, state);
+  const button = el("button", { class: "btn btn-primary", type: "button" }, "Verify now");
+  button.addEventListener("click", async () => { button.disabled = true; button.textContent = "Verifying…"; try { await verify(); } finally { button.disabled = false; button.textContent = "Verify now"; } });
+  return [
+    el("p", { class: "dialog-lede" }, "Every receipt is a leaf of a Merkle tree. Signed checkpoints of it go to the witnesses you run and, sealed, to public time-stamp services; anyone holding one can check later that history was only added to. The server checks its own record on a schedule."),
+    el("dl", { class: "admin-facts" },
+      el("dt", {}, "Log"), el("dd", { class: "mono" }, s.origin),
+      el("dt", {}, "Receipts in the log"), el("dd", {}, s.size.toLocaleString()),
+      el("dt", {}, "Newest checkpoint"), el("dd", {}, s.latest ? `${s.latest.size.toLocaleString()} receipts, ${shortStamp(s.latest.at_ms)}${s.latest.sealed ? ", sealed" : ""}` : "none yet"),
+      el("dt", {}, "Published"), el("dd", {}, s.published_size === null ? (s.witness_quorum ? `none yet: waiting for ${s.witness_quorum} witness cosignature(s)` : "none yet") : `${s.published_size.toLocaleString()} receipts${s.witness_quorum ? `, cosigned by at least ${s.witness_quorum} witness(es)` : ""}`),
+      el("dt", {}, "Sealed"), el("dd", {}, s.sealed ? `${s.sealed.size.toLocaleString()} receipts, ${shortStamp(s.sealed.at_ms)} (every ${s.seal_minutes} min: ML-DSA-65 and SLH-DSA too)` : "none yet"),
+      el("dt", {}, "Self-verification"), el("dd", {}, chip(s.verification.health), " ",
+        v ? `${v.full ? "full" : "since the last run"}, ${shortStamp(v.at_ms)}: ${v.receipts.toLocaleString()} receipt(s), ${v.checkpoints} checkpoint(s), ${v.signatures} signature(s), ${v.anchors} anchor(s)` : s.verification.every_seconds ? "not run yet" : "off (--verify-every)"),
+      el("dt", {}, "Log key"), el("dd", { class: "mono", title: "Give this to witnesses and auditors (also at /.well-known/alephgrid/log.pub)" }, s.keys.verifier_key),
+      el("dt", {}, "Signing keys"), el("dd", { class: "mono" }, `receipts ${s.keys.receipts} · checkpoints ${s.keys.checkpoints} · evidence ${s.keys.evidence} · root ${s.keys.root}`)),
+    v && (v.problems.length || v.warnings.length) ? el("div", { class: v.problems.length ? "dialog-error" : "muted", role: v.problems.length ? "alert" : "status" },
+      ...v.problems.map((p) => el("p", {}, p)), ...v.warnings.map((w) => el("p", { class: "muted" }, w))) : el("span"),
+    el("div", { class: "dialog-actions admin-actions" }, button),
+    table("Witnesses", ["Witness", "Seen", "Last cosigned", "Problem"], s.witnesses.map((w) => [w.name, w.size.toLocaleString(), w.last_ok_ms ? shortStamp(w.last_ok_ms) : "never", w.last_error ?? ""])),
+    table("Public anchors", ["Checkpoint", "Kind", "Service", "State", "When"], s.anchors.recent.map((a) => [a.size.toLocaleString(), a.kind === "ots" ? "OpenTimestamps" : "RFC 3161", a.service, chip(a.state), shortStamp(a.at_ms)])),
+  ];
+}
 
 /** A time for people, or a dash. */
 function when(ms: number | null | undefined): string {
@@ -235,6 +271,17 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
         backupFacts(status),
         el("div", { class: "dialog-actions admin-actions" }, make),
         table("Backups", ["Made", "Workbooks", "Size", "Check", ""], rows));
+      break;
+    }
+    case "Receipt log": {
+      const s = await http<LogStatus>("GET", "/api/admin/log");
+      body.replaceChildren(...logSection(s, async () => {
+        try {
+          const o = await http<Outcome>("POST", "/api/admin/log/verify");
+          toast(o.ok ? "Everything checks out" : `${o.problems.length} problem(s) found`, o.ok ? "success" : "error");
+          await render(section, body);
+        } catch (e) { toastError(e, body); }
+      }));
       break;
     }
     case "Controls": {

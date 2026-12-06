@@ -61,6 +61,7 @@ const HELP: &[(&str, &str, &str)] = &[
     ("alephgrid_backup_seconds", "histogram", "Time an online backup took."),
     ("alephgrid_token_cache_total", "counter", "Agent token checks answered by the verified cache (hit) or the store (miss)."),
     ("alephgrid_hook_decisions_total", "counter", "Gateway hook answers, by decision (allow, deny, pending)."),
+    ("alephgrid_ledger_verifications_total", "counter", "Self-verifications of the receipts, log, signatures and anchors, by result (ok, failed)."),
 ];
 
 /// Changeset events counted in `alephgrid_changesets_total`.
@@ -179,6 +180,9 @@ impl Metrics {
             }
         }
         m.histogram("alephgrid_backup_seconds", &[]);
+        for r in ["ok", "failed"] {
+            m.add("alephgrid_ledger_verifications_total", &[("result", r)], 0);
+        }
         m
     }
 
@@ -343,6 +347,20 @@ pub fn gauges(state: &Shared) -> Vec<Gauge> {
         help: "Scheduled backups: off, ok, failed or stale (one of them is 1).",
         values: ["off", "ok", "failed", "stale"].iter().map(|s| (vec![("state", *s)], b(ready.backups == *s))).collect(),
     });
+    // Self-verification of the receipts (docs/SECURITY.md, "Self-verification").
+    g.push(Gauge {
+        name: "alephgrid_ledger_verification_state",
+        help: "Self-verification of the receipts: off, pending, ok, failed or stale (one of them is 1).",
+        values: ["off", "pending", "ok", "failed", "stale"].iter().map(|s| (vec![("state", *s)], b(ready.ledger == *s))).collect(),
+    });
+    let last = crate::governance::selfcheck::last(state);
+    g.push(gauge("alephgrid_ledger_verification_ok", "1 when the last self-verification found nothing wrong.", b(last.as_ref().is_some_and(|o| o.ok))));
+    g.push(gauge("alephgrid_ledger_verified_receipts", "The newest receipt the last self-verification reached.", last.as_ref().map(|o| o.head as f64).unwrap_or(0.0)));
+    g.push(gauge(
+        "alephgrid_ledger_last_verification_timestamp_seconds",
+        "When the last self-verification that found nothing wrong ended (Unix time; 0: none).",
+        last.and_then(|o| o.last_ok_ms).unwrap_or(0) as f64 / 1000.0,
+    ));
     g
 }
 
