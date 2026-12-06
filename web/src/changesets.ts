@@ -44,6 +44,8 @@ export type ChangesetView = {
 export type InboxItem = {
   changeset: string; workbook: string; title: string; agent: string; created_at: number;
   effect: { table: string; inserted: number; updated: number; deleted: number; created: boolean }[]; taint: string[]; review_link: string;
+  /** People who approved it so far (a rule may ask for several). */
+  approvals?: number;
 };
 
 /** One changeset's outcome in a batch approval. `not_decided`: the batch stopped before it. */

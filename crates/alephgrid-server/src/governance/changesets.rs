@@ -221,7 +221,16 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
     // How it is approved: the rule that applies and the approvals so far (B3).
     if cs.state == "pending" {
         let (s, sp, w) = (state.clone(), conn.space_id.clone(), workbook.to_string());
-        if let Ok(Ok(pv)) = tokio::task::spawn_blocking(move || routes::policy_view(&s, &sp, &w, &cs)).await {
+        if let Ok(Ok(mut pv)) = tokio::task::spawn_blocking(move || routes::policy_view(&s, &sp, &w, &cs)).await {
+            // Agents see how many people approved and with which role, not who.
+            if let Some(list) = pv["approvals"].as_array_mut() {
+                for a in list.iter_mut() {
+                    if let Some(o) = a.as_object_mut() {
+                        o.remove("name");
+                        o.remove("approver");
+                    }
+                }
+            }
             v["policy"] = pv;
         }
     }
@@ -756,6 +765,7 @@ pub mod routes {
         Ok(Json(
             crate::http::blocking(move || {
                 let mut out = Vec::new();
+                let mut keys = Vec::new();
                 for c in state.auth.store.agents()? {
                     for prop in state.auth.store.proposals(&c.id)? {
                         if prop.kind != "changeset" || prop.status != "pending" {
@@ -764,12 +774,18 @@ pub mod routes {
                         if state.require_workbook(&p, &prop.workbook, Cap::Decide).is_err() {
                             continue;
                         }
+                        keys.push((prop.workbook.clone(), prop.id.clone()));
                         out.push(json!({
                             "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
                             "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
                             "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
                         }));
                     }
+                }
+                // Approvals so far, for changesets a rule asks several people to approve.
+                let counts = super::policy::approval_counts(&state.auth.store, &keys)?;
+                for (v, k) in out.iter_mut().zip(keys.iter()) {
+                    v["approvals"] = json!(counts.get(k).copied().unwrap_or(0));
                 }
                 Ok(json!(out))
             })

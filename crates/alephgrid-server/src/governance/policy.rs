@@ -403,6 +403,21 @@ pub fn approve(store: &Store, workbook: &str, changeset: &str, a: &Approval) -> 
     })
 }
 
+/// How many people approved each of `changesets` (`(workbook, changeset)`), for the inbox.
+pub fn approval_counts(store: &Store, changesets: &[(String, String)]) -> Result<std::collections::HashMap<(String, String), usize>> {
+    store.txn(|c| {
+        let mut out = std::collections::HashMap::new();
+        let mut s = c.prepare("SELECT count(DISTINCT approver) FROM changeset_approvals WHERE workbook = ? AND changeset = ?")?;
+        for (w, cs) in changesets {
+            let n: i64 = s.query_row(params![w, cs], |r| r.get(0))?;
+            if n > 0 {
+                out.insert((w.clone(), cs.clone()), n as usize);
+            }
+        }
+        Ok(out)
+    })
+}
+
 /// Approvals of a changeset's effect `digest`, oldest first.
 pub fn approvals(store: &Store, workbook: &str, changeset: &str, digest: &str) -> Result<Vec<Approval>> {
     store.txn(|c| {

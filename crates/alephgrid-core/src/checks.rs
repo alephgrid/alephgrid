@@ -171,16 +171,21 @@ impl Workbook {
         Ok(true)
     }
 
-    /// Run every check on the committed data (what the checks say now).
+    /// Run every check on the committed data (what the checks say now). Each runs on its own,
+    /// so one that errs does not stop the others.
     pub fn run_checks(&self) -> Result<Vec<CheckResult>> {
         let checks = self.checks()?;
-        self.db().snapshot(|| Ok(self.eval_checks(&checks)))
+        Ok(self.eval_all(&checks, false))
     }
 
-    /// Run `checks` in the transaction in progress (or the caller's snapshot). A check that
-    /// errs or times out fails; the checks after it are not run, because the engine takes the
-    /// whole transaction back after an error.
+    /// Run `checks` in the change's transaction. A check that errs or times out fails; the
+    /// checks after it are not run, because the engine takes the whole transaction back after
+    /// an error.
     pub(crate) fn eval_checks(&self, checks: &[Check]) -> Vec<CheckResult> {
+        self.eval_all(checks, true)
+    }
+
+    fn eval_all(&self, checks: &[Check], stop_on_error: bool) -> Vec<CheckResult> {
         let mut out = Vec::with_capacity(checks.len());
         let mut stopped = false;
         for c in checks {
@@ -192,7 +197,7 @@ impl Workbook {
             match ran {
                 Ok((ok, message)) => out.push(CheckResult { name: c.name.clone(), ok, message, error: None }),
                 Err(e) => {
-                    stopped = true;
+                    stopped = stop_on_error;
                     let error = if timed_out { format!("stopped after {} seconds", CHECK_TIME.as_secs()) } else { format!("{e:#}") };
                     out.push(CheckResult { name: c.name.clone(), ok: false, message: None, error: Some(error) });
                 }

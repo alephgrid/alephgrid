@@ -298,7 +298,8 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
       el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
       el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", ")),
       diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
-      i.taint?.length ? el("span", { class: "flag-taint", title: "The agent read text that could carry instructions" }, "look closely") : el("span", {}),
+      i.taint?.length ? el("span", { class: "flag-taint", title: "The agent read text that could carry instructions" }, "look closely")
+        : i.approvals ? el("span", { class: "check-mark check-pass", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", {}),
       el("span", { class: "muted inbox-age" }, ago(i.created_at)));
     return { item: el("div", { class: "inbox-item", role: "listitem" }, box, link), link };
   });
