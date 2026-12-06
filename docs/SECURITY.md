@@ -247,6 +247,13 @@ providers, observability and recovery tools. What holds:
   tables, kinds and size of what it proposes; they never add a scope, a workbook or an action
   beyond `propose`. Limits that depend on the change's effect are checked on a rolled-back
   preview before anything is recorded.
+* **Outside agent identities are verified, then mapped.** Token exchange accepts a JWT only
+  from an issuer a space owner trusts, with an asymmetric signature by a key the issuer
+  publishes (fetched from the address the owner configured, checked as above, cached for an
+  hour, fetched again at most once a minute), the configured audience, and a valid expiry. A
+  mapping must name a claim that identifies the agent; claims are compared exactly. The token
+  issued never outlives the subject token and is receipted with the outside identity. An
+  identity that maps into two spaces is refused rather than guessed.
 
 ## Evidence packs
 

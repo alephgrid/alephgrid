@@ -210,6 +210,59 @@ The answer is `{"decision": "allow"}`, `{"decision": "deny", "message": "…"}`,
 Gateways that can only allow or deny (no callout with a message) can still send agents here:
 deny direct writes in the gateway's policy, and give agents Alephgrid's MCP server for changes.
 
+## Agent identities from your identity provider
+
+An agent that already has an identity at your identity provider (a directory's agent identities,
+a workforce identity provider, an agent identity service, or any OAuth or OpenID issuer) does
+not need a secret from Alephgrid. It exchanges its token for an Alephgrid agent token.
+
+1. Under **Integrations… → Trust an issuer**, give the issuer URL (exactly the `iss` of its
+   tokens) and the audience its tokens carry for this server (default this server's `/mcp`; for
+   a directory, the application ID URI or client id you registered for Alephgrid). The keys are
+   found through the issuer's OpenID or OAuth metadata, or at the keys URL you give.
+2. **Map an identity**: one or two claims and their values (for example `sub`, `oid`, `azp`,
+   `client_id` or `appid`; every claim must match; a list claim must hold the value) and the
+   agent connection it stands for, existing or new. That connection's scopes, workbooks, column
+   label and budgets apply, and it acts for the owner who made it.
+3. The agent asks for a token:
+
+```sh
+curl -s https://grid.example.com/oauth/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$IDP_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:jwt \
+  -d resource=https://grid.example.com/mcp
+```
+
+```json
+{ "access_token": "ago_…", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "token_type": "Bearer", "expires_in": 3600, "scope": "read propose" }
+```
+
+The server checks the token's signature against the issuer's keys (RS, PS, ES and EdDSA
+algorithms; never a shared secret), its issuer, audience, expiry and not-before, and finds the
+one mapping that matches. If the identity maps to agents in more than one space, the exchange is
+refused: ask the issuer for a token whose audience names one. The Alephgrid token lives at most
+as long as the subject token and never more than an hour.
+
+- `subject_token_type` may be `…:jwt`, `…:access_token`, `…:id_token` or `…:id-jag` (an
+  identity assertion grant); the token must be a JWT.
+- `actor_token` and `actor_token_type`: the agent's own identity when it acts for someone else
+  (delegation). It must verify under an issuer the same space trusts. Without it, an `act`
+  claim in the subject token is kept.
+- A `DPoP` proof binds the token to the agent's key; `scope` and `authorization_details` narrow
+  it.
+- Every exchange is audited (`agent_token_exchanged`) and receipted (`token_exchange`): the
+  connection, the issuer, the subject, the actor and the client. So receipts of
+  `agent:<connection>` can be traced to the outside identity that acted.
+- Stopping trust in an issuer, or removing a mapping, ends the tokens exchanged through it at
+  once.
+
+For a directory's agent identities, register Alephgrid as an application, give the agent
+identity access to it, and map its object id (`oid`) or its `sub`. For a workforce identity
+provider's authorization server, use that server's issuer and audience and map `sub` or `cid`.
+For an agent identity service, use its issuer and map the agent's `sub`.
+
 ## Standards for agent authority
 
 - **A changeset as `authorization_details`** (RFC 9396): changesets carry one

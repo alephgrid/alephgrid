@@ -47,6 +47,11 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/spaces/{id}/hooks", "integrations", "Make a gateway hook and its agent connection (owners, recent sign-in; secret shown once)", "session", "write"),
     ("PUT", "/api/spaces/{id}/hooks/{hook}", "integrations", "Replace a gateway hook's rules (owners, recent sign-in)", "session", "write"),
     ("DELETE", "/api/spaces/{id}/hooks/{hook}", "integrations", "Revoke a gateway hook and its connection", "session", "write"),
+    ("GET", "/api/spaces/{id}/issuers", "integrations", "Identity issuers a space trusts for agent tokens, with their mappings (owners)", "session", "read"),
+    ("POST", "/api/spaces/{id}/issuers", "integrations", "Trust an identity issuer (owners, recent sign-in; keys found by discovery)", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/issuers/{issuer}", "integrations", "Stop trusting an issuer; tokens exchanged through it end", "session", "write"),
+    ("POST", "/api/spaces/{id}/issuers/{issuer}/mappings", "integrations", "Map an outside identity (claims) to an agent connection (owners, recent sign-in)", "session", "write"),
+    ("DELETE", "/api/spaces/{id}/issuers/{issuer}/mappings/{mapping}", "integrations", "Remove a mapping; tokens it got end", "session", "write"),
     ("POST", "/api/spaces/{id}/lake", "spaces", "Create", "session", "write"),
     ("DELETE", "/api/spaces/{id}/lake/{conn}", "spaces", "Revoke", "session", "write"),
     ("POST", "/api/spaces/{id}/lake/{conn}/test", "spaces", "Test", "session", "write"),
@@ -332,7 +337,7 @@ pub fn document(base: &str) -> Value {
                     "type": "oauth2",
                     "flows": {
                         "authorizationCode": { "authorizationUrl": format!("{base}/oauth/authorize"), "tokenUrl": format!("{base}/oauth/token"), "scopes": { "read": "Read workbooks and lake data", "propose": "Propose changes for a person to decide" } },
-                        "clientCredentials": { "tokenUrl": format!("{base}/oauth/token"), "scopes": { "read": "Read", "propose": "Propose" } }
+                        "clientCredentials": { "tokenUrl": format!("{base}/oauth/token"), "scopes": { "read": "Read", "propose": "Propose" }, "x-also": "urn:ietf:params:oauth:grant-type:token-exchange (RFC 8693) for agent identities from trusted issuers" }
                     }
                 }
             },

@@ -1969,6 +1969,18 @@ url?: string,
  */
 cursor: number, created_by: string, created_at: number, last_attempt?: number, last_error?: string, failures: number, last_pulled?: number, };
 
+export type IssuerMapping = { id: string, 
+/**
+ * Claim name and the value it must have (for a list claim: a value it must hold).
+ */
+claims: Record<string, string>, connection_id: string, connection_name: string, };
+
+export type TrustedIssuer = { id: string, space_id: string, name: string, issuer: string, 
+/**
+ * The audience its tokens must carry for this server.
+ */
+audience: string, jwks_uri: string, mappings: Array<IssuerMapping>, created_by: string, created_at: number, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

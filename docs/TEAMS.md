@@ -343,6 +343,11 @@ the audit log.
   become changesets. Each hook makes its own agent connection, acting for the owner who made it;
   revoking the hook revokes the connection. Audit: `gateway_hook_created`, `gateway_hook_changed`,
   `gateway_hook_revoked`, and `agent_hook_call` for each call.
+- **Trusted issuers** (`/api/spaces/{id}/issuers`): identity providers whose agent tokens can
+  be exchanged for agent tokens here, and which outside identities map to which agent
+  connections. A new connection made for a mapping is of kind `external` and acts for the owner
+  who made it. Audit: `issuer_trusted`, `issuer_untrusted`, `issuer_mapping_added`,
+  `issuer_mapping_removed`, `agent_token_exchanged`.
 - **Receipt feeds** (`/api/receipt-feeds`): a space's receipts, pulled with a token or pushed
   to a URL, for backup and recovery tools. Space owners make feeds of their space (the same
   receipts its evidence packs hold); instance admins can make one of every receipt. Audit:

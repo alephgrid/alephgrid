@@ -374,6 +374,13 @@ Rules the server checks: `aud` is the server's address as one string; `exp` at m
 after `iat`; each `jti` once; the algorithm is the one fixed by the key type. Revoking the
 connection revokes the key and its tokens. To change keys, make a new grant and revoke the old.
 
+### Agents with an identity elsewhere
+
+An agent that has a token from your identity provider exchanges it at `/oauth/token`
+(`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, RFC 8693) once a space owner
+trusts the issuer and maps the agent's identity to a connection. Setup and the request:
+[INTEGRATIONS.md](INTEGRATIONS.md#agent-identities-from-your-identity-provider).
+
 ### DPoP-bound tokens
 
 Any client may send a `DPoP` proof (RFC 9449) to `/oauth/token`; its tokens are then bound to

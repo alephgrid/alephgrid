@@ -1,9 +1,10 @@
 // Integrations of a space (docs/INTEGRATIONS.md): gateway hooks that turn an agent's writes
 // into changesets before a tool runs. Owners set them up here; secrets are shown once.
 
-import { http, seg, type SpaceListing } from "./api";
+import { api, http, seg, type SpaceListing } from "./api";
+import type { AgentConnection } from "./types";
 import { withStepUp } from "./agents";
-import type { GatewayHook, HookAuth, HookRules, ReceiptFeed } from "./protocol";
+import type { GatewayHook, HookAuth, HookRules, ReceiptFeed, TrustedIssuer } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
 import { shortStamp } from "./format";
 
@@ -19,6 +20,12 @@ export const integrationsApi = {
   createFeed: (body: { name: string; space?: string; url?: string; from?: string }) =>
     http<{ feed: ReceiptFeed; token: string; signing_secret?: string }>("POST", "/api/receipt-feeds", body),
   revokeFeed: (id: string) => http<void>("DELETE", `/api/receipt-feeds/${seg(id)}`),
+  issuers: (space: string) => http<TrustedIssuer[]>("GET", `/api/spaces/${seg(space)}/issuers`),
+  trustIssuer: (space: string, body: { name: string; issuer: string; audience?: string; jwks_uri?: string }) => http<TrustedIssuer>("POST", `/api/spaces/${seg(space)}/issuers`, body),
+  untrustIssuer: (space: string, id: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/issuers/${seg(id)}`),
+  addMapping: (space: string, id: string, body: { claims: Record<string, string>; connection?: string; new?: { name: string; scopes?: string[]; workbooks?: string[]; days?: number } }) =>
+    http<TrustedIssuer>("POST", `/api/spaces/${seg(space)}/issuers/${seg(id)}/mappings`, body),
+  removeMapping: (space: string, id: string, mapping: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/issuers/${seg(id)}/mappings/${seg(mapping)}`),
 };
 
 /** Gateways a hook speaks for, with how each one authenticates. */
@@ -196,14 +203,100 @@ async function feedsSection(space: SpaceListing, into: HTMLElement): Promise<voi
   await draw();
 }
 
+// ---------------------------------------------------------------- trusted issuers (item 17)
+
+async function trustIssuer(space: SpaceListing, done: () => void): Promise<void> {
+  await formDialog("Trust an identity issuer", [
+    { name: "name", label: "Name", placeholder: "e.g. Company directory" },
+    { name: "issuer", label: "Issuer URL", mono: true, placeholder: "https://login.example.com/tenant/v2.0",
+      hint: "Exactly the iss of its tokens. Its keys are found through its OpenID or OAuth metadata." },
+    { name: "audience", label: "Audience its tokens carry for this server", mono: true, placeholder: `${location.origin}/mcp`,
+      hint: "Blank: this server's /mcp. For a directory, the application ID URI or client id you registered." },
+    { name: "jwks", label: "Keys URL (only if it has no metadata)", mono: true, placeholder: "https://…/keys" },
+  ], "Trust", async (v) => {
+    if (!v.name.trim() || !v.issuer.trim()) return "Give a name and the issuer URL.";
+    try {
+      await withStepUp(() => integrationsApi.trustIssuer(space.id, { name: v.name.trim(), issuer: v.issuer.trim(), audience: v.audience.trim() || undefined, jwks_uri: v.jwks.trim() || undefined }));
+      toast("Issuer trusted", "success");
+      done();
+      return null;
+    } catch (e) { return (e as Error).message; }
+  });
+}
+
+async function mapIdentity(space: SpaceListing, t: TrustedIssuer, workbooks: { id: string; name: string }[], done: () => void): Promise<void> {
+  const agents = (await api.agents().catch(() => [] as AgentConnection[])).filter((c) => c.space_id === space.id && !c.revoked_at);
+  await formDialog(`Map an identity from “${t.name}”`, [
+    { name: "claim", label: "Claim", value: "sub", hint: "A claim that names the agent: sub, oid, azp, client_id, appid…" },
+    { name: "value", label: "Value", mono: true },
+    { name: "claim2", label: "Second claim (optional)", placeholder: "e.g. tid" },
+    { name: "value2", label: "Its value", mono: true },
+    { name: "connection", label: "Agent connection", type: "select", value: "new", options: [{ value: "new", label: "A new connection…" }, ...agents.map((c) => ({ value: c.id, label: c.name }))] },
+    { name: "name", label: "New connection: name", placeholder: "e.g. Invoice agent" },
+    { name: "scopes", label: "New connection: may", type: "select", value: "read propose", options: [{ value: "read", label: "Read" }, { value: "read propose", label: "Read and propose changes" }] },
+    { name: "workbook", label: "New connection: workbooks", type: "select", value: "", options: [{ value: "", label: "Every workbook of the space" }, ...workbooks.map((w) => ({ value: w.id, label: w.name }))] },
+    { name: "days", label: "New connection: days it lasts", type: "number", value: "90" },
+  ], "Map", async (v) => {
+    const claims: Record<string, string> = {};
+    if (v.claim.trim() && v.value.trim()) claims[v.claim.trim()] = v.value.trim();
+    if (v.claim2.trim() && v.value2.trim()) claims[v.claim2.trim()] = v.value2.trim();
+    if (!Object.keys(claims).length) return "Name at least one claim and its value.";
+    const body = v.connection === "new"
+      ? { claims, new: { name: v.name.trim(), scopes: v.scopes.split(" "), workbooks: v.workbook ? [v.workbook] : undefined, days: Math.floor(Number(v.days) || 90) } }
+      : { claims, connection: v.connection };
+    if (v.connection === "new" && !v.name.trim()) return "Name the new connection.";
+    try {
+      await withStepUp(() => integrationsApi.addMapping(space.id, t.id, body));
+      toast("Identity mapped", "success");
+      done();
+      return null;
+    } catch (e) { return (e as Error).message; }
+  });
+}
+
+async function issuersSection(space: SpaceListing, workbooks: { id: string; name: string }[], into: HTMLElement): Promise<void> {
+  const draw = async () => {
+    const list = await integrationsApi.issuers(space.id);
+    const redraw = () => { draw().catch((e) => toastError(e, into)); };
+    const add = el("button", { class: "btn btn-primary", type: "button" }, "Trust an issuer…");
+    add.addEventListener("click", () => trustIssuer(space, redraw));
+    into.replaceChildren(
+      el("h3", {}, "Agent identities from other issuers"),
+      el("p", { class: "muted" }, "An agent that already has a token from your identity provider exchanges it for an Alephgrid token (OAuth token exchange). Map its identity to an agent connection: the connection's scopes, labels and budgets apply."),
+      list.length ? el("ul", { class: "agent-list" }, ...list.map((t) => {
+        const map = el("button", { class: "btn btn-small", type: "button" }, "Map an identity…");
+        map.addEventListener("click", () => mapIdentity(space, t, workbooks, redraw));
+        const remove = el("button", { class: "btn btn-small btn-danger", type: "button" }, "Stop trusting");
+        remove.addEventListener("click", async () => {
+          if (await confirmDialog(`Stop trusting “${t.name}”?`, "Tokens agents got through it stop working at once. Their connections stay until you revoke them.", "Stop trusting", () => integrationsApi.untrustIssuer(space.id, t.id))) redraw();
+        });
+        return el("li", { class: "agent-row" },
+          el("div", { class: "agent-main" },
+            el("strong", {}, t.name), el("div", { class: "muted mono" }, t.issuer), el("div", { class: "muted" }, `Audience ${t.audience}`),
+            t.mappings.length ? el("ul", { class: "check-list" }, ...t.mappings.map((m) => {
+              const del = el("button", { class: "btn btn-small", type: "button" }, "Remove");
+              del.addEventListener("click", async () => {
+                if (await confirmDialog("Remove this mapping?", "Tokens it got stop working at once.", "Remove", () => integrationsApi.removeMapping(space.id, t.id, m.id))) redraw();
+              });
+              return el("li", { class: "check-line" }, el("span", { class: "mono" }, Object.entries(m.claims).map(([k, x]) => `${k} = ${x}`).join(", ")), el("span", {}, ` → ${m.connection_name}`), del);
+            })) : el("p", { class: "muted" }, "No identities mapped yet.")),
+          el("div", { class: "agent-actions" }, map, remove));
+      })) : el("p", { class: "muted" }, "No trusted issuers yet."),
+      el("div", { class: "dialog-actions share-actions" }, add));
+  };
+  await draw();
+}
+
 /** "Integrations…" in a space's menu (owners). */
 export function integrationsDialog(space: SpaceListing, workbooks: { id: string; name: string }[]): void {
   panelDialog("Integrations", async (body) => {
     const hooks = el("section", { "aria-label": "Gateway hooks" });
     const feeds = el("section", { "aria-label": "Receipt feeds" });
-    body.replaceChildren(hooks, feeds);
+    const issuers = el("section", { "aria-label": "Agent identities from other issuers" });
+    body.replaceChildren(hooks, issuers, feeds);
     await Promise.all([
       hooksSection(space, workbooks, hooks).catch((e) => toastError(e, hooks)),
+      issuersSection(space, workbooks, issuers).catch((e) => toastError(e, issuers)),
       feedsSection(space, feeds).catch((e) => toastError(e, feeds)),
     ]);
   }, { lede: `How agents and the tools around them work with “${space.name}”.` });

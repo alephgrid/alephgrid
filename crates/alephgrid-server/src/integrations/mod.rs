@@ -10,6 +10,7 @@ pub mod authz;
 pub mod feed;
 pub mod hooks;
 pub mod httpsig;
+pub mod issuers;
 pub mod net;
 pub mod otel;
 
@@ -27,6 +28,13 @@ CREATE TABLE IF NOT EXISTS receipt_feeds(
     last_attempt BIGINT, last_error VARCHAR, failures BIGINT NOT NULL DEFAULT 0, next_attempt BIGINT, last_pulled BIGINT,
     lease_until BIGINT, lease_node VARCHAR);
 ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS authorization_details VARCHAR;
+CREATE TABLE IF NOT EXISTS trusted_issuers(
+    id VARCHAR PRIMARY KEY, space_id VARCHAR NOT NULL, name VARCHAR NOT NULL, issuer VARCHAR NOT NULL, audience VARCHAR NOT NULL,
+    jwks_uri VARCHAR NOT NULL, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT);
+CREATE TABLE IF NOT EXISTS issuer_mappings(
+    id VARCHAR PRIMARY KEY, issuer_id VARCHAR NOT NULL, position BIGINT NOT NULL, claims VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
+    created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT);
+ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS subject VARCHAR;
 ";
 
 /// What the operator configured for integrations (server flags).

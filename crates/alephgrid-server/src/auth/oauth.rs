@@ -71,7 +71,7 @@ pub async fn as_metadata(State(state): State<Shared>) -> ApiResult<Json<Value>> 
         "token_endpoint": format!("{b}/oauth/token"),
         "revocation_endpoint": format!("{b}/oauth/revoke"),
         "response_types_supported": ["code"],
-        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"],
+        "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials", crate::integrations::issuers::GRANT],
         "code_challenge_methods_supported": ["S256"],
         // `private_key_jwt` for headless key clients only (EA.15).
         "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
@@ -343,6 +343,13 @@ pub struct TokenForm {
     client_assertion: Option<String>,
     /// RFC 9396: what the token may propose (narrows it).
     authorization_details: Option<String>,
+    // Token exchange (RFC 8693).
+    subject_token: Option<String>,
+    subject_token_type: Option<String>,
+    actor_token: Option<String>,
+    actor_token_type: Option<String>,
+    requested_token_type: Option<String>,
+    audience: Option<String>,
 }
 
 fn token_error(err: &str, desc: &str) -> Response {
@@ -379,6 +386,10 @@ fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[
 
 /// `POST /oauth/token` (form-encoded). A `DPoP` proof header binds the tokens issued.
 pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): Form<TokenForm>) -> Response {
+    // An agent identity from another issuer, exchanged for an agent token (RFC 8693).
+    if f.grant_type == crate::integrations::issuers::GRANT {
+        return exchange(state, headers, f).await;
+    }
     let s = state.clone();
     let out = crate::http::blocking(move || -> Result<std::result::Result<Value, (&'static str, String)>> {
         // An optional DPoP proof for this request (RFC 9449 §5).
@@ -495,6 +506,41 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
         Ok(Ok(v)) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
         Ok(Err((e, d))) => token_error(e, &d),
         Err(e) => e.into_response(),
+    }
+}
+
+/// The token exchange grant: an optional DPoP proof binds the token issued.
+async fn exchange(state: Shared, headers: HeaderMap, f: TokenForm) -> Response {
+    let (s, h) = (state.clone(), headers.clone());
+    let jkt = tokio::task::spawn_blocking(move || -> std::result::Result<Option<String>, String> {
+        match super::dpop::proof_header(&h)? {
+            None => Ok(None),
+            Some(proof) => {
+                let url = format!("{}/oauth/token", base(&s).map_err(|e| format!("{e:#}"))?);
+                super::dpop::check(&s, proof, "POST", &url, None).map(Some)
+            }
+        }
+    })
+    .await;
+    let jkt = match jkt {
+        Ok(Ok(j)) => j,
+        Ok(Err(why)) => return token_error("invalid_dpop_proof", &why),
+        Err(e) => return token_error("server_error", &e.to_string()),
+    };
+    let x = crate::integrations::issuers::Exchange {
+        subject_token: f.subject_token,
+        subject_token_type: f.subject_token_type,
+        actor_token: f.actor_token,
+        actor_token_type: f.actor_token_type,
+        requested_token_type: f.requested_token_type,
+        resource: f.resource,
+        audience: f.audience,
+        scope: f.scope,
+        authorization_details: f.authorization_details,
+    };
+    match crate::integrations::issuers::exchange(&state, x, jkt).await {
+        Ok(v) => (StatusCode::OK, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response(),
+        Err((e, d)) => token_error(e, &d),
     }
 }
 
