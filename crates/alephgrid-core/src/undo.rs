@@ -247,7 +247,7 @@ impl Workbook {
         self.mutating(if redo { "redo" } else { "undo" }, None, |wb| wb.undo_in_txn(revision, redo))
     }
 
-    fn undo_in_txn(&mut self, revision: Option<u64>, redo: bool) -> Result<Option<UndoOutcome>> {
+    pub(crate) fn undo_in_txn(&mut self, revision: Option<u64>, redo: bool) -> Result<Option<UndoOutcome>> {
         let actor = match &self.txn_actor {
             Some(a) => format!("actor = {}", lit(a)),
             None => "actor IS NULL".to_string(),

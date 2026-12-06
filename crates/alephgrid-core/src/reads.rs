@@ -54,6 +54,12 @@ impl Graph {
         seen
     }
 
+    /// [`Graph::tables_reached`] for other modules (premise pins name every table a read
+    /// depends on).
+    pub(crate) fn reach(&self, table: &str) -> std::collections::HashSet<String> {
+        self.tables_reached(table)
+    }
+
     /// `table` and every table its formula columns read, directly or through other tables.
     fn tables_reached(&self, table: &str) -> std::collections::HashSet<String> {
         let mut reached = std::collections::HashSet::from([table.to_string()]);

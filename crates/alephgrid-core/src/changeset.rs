@@ -148,6 +148,18 @@ pub struct Effect {
     /// (`checks.rs`). Not part of the digest; an apply goes through only when all pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<crate::checks::CheckResult>,
+    /// The agent reads the change relied on, with their latest checks (`premises.rs`). Set by
+    /// the server at proposal; not part of the digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub premises: Vec<crate::premises::Premise>,
+    /// The workbook's key figures before and after the change (`figures.rs`), computed at
+    /// proposal; not part of the digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub figures: Vec<crate::figures::FigureImpact>,
+    /// What exposure budgets' valuations gave for the change (`figures.rs`), computed at
+    /// proposal on exactly the rows the digest covers; not part of the digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub valuations: Vec<crate::figures::ValuationResult>,
 }
 
 impl Effect {
@@ -331,16 +343,19 @@ impl Workbook {
         keep: impl FnOnce(&Effect) -> bool,
         on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
     ) -> Result<(Effect, Option<Committed>)> {
-        self.capture(m, op, sample, true, keep, on_keep)
+        self.capture(m, op, sample, true, None, keep, on_keep)
     }
 
     /// [`Self::capture_change`]; `allow_scoped` false copies whole tables from the start.
+    /// `measures`: also compute key figures and valuations (previews at proposal only).
+    #[allow(clippy::too_many_arguments)]
     fn capture(
         &mut self,
         m: Mutation,
         op: &ChangeOp,
         sample: usize,
         allow_scoped: bool,
+        measures: Option<&crate::figures::Measures>,
         keep: impl FnOnce(&Effect) -> bool,
         on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
     ) -> Result<(Effect, Option<Committed>)> {
@@ -364,12 +379,24 @@ impl Workbook {
                 });
                 // On an error the transaction is taken back, copies included, and the error
                 // stays the change's own.
-                let mut effect = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
-                wb.drop_snapshots(&snaps)?;
+                let (mut effect, diffs) = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
+                // Valuations read the copies; a measured preview always rolls back, which
+                // drops them.
+                if measures.is_none() {
+                    wb.drop_snapshots(&snaps)?;
+                }
                 // Tie-out checks see the changed data before anything is kept. They run last:
                 // a check that errs takes the transaction down with it.
                 let checks = wb.checks()?;
                 effect.checks = wb.eval_checks(&checks);
+                // Measures come after the checks, so a measure that fails never hides a
+                // check's result. Valuations first: budgets are enforced on them.
+                if let Some(ms) = measures {
+                    let healthy = effect.checks.iter().all(|c| c.error.is_none());
+                    effect.valuations = wb.eval_valuations(&diffs, &ms.valuations, healthy);
+                    let healthy = healthy && effect.valuations.iter().all(|v| v.error.is_none());
+                    effect.figures = wb.figures_after(&ms.figures, healthy);
+                }
                 let kept = (keep.take().ok_or_else(|| anyhow!("the capture ran twice"))?)(&effect);
                 if kept {
                     let rev = wb.txn_revision;
@@ -398,11 +425,23 @@ impl Workbook {
         Ok(self.capture_change(m, op, sample, |_| false, |_, _, _| Ok(()))?.0)
     }
 
+    /// [`Self::preview_change`] for a proposal: the effect with the workbook's key figures
+    /// before and after the change, and `valuations` over its diff (docs/GOVERNED_SCALE_PLAN.md
+    /// F2, F3). Figures are computed before the change on this connection, outside the
+    /// transaction (one that runs out of time is reported as too expensive and not computed
+    /// again), and after it inside the transaction. Nothing is written.
+    pub fn preview_change_measured(&mut self, actor: &str, op: &ChangeOp, sample: usize, valuations: &[crate::figures::Valuation]) -> Result<Effect> {
+        let figures = self.figures_before()?;
+        let measures = crate::figures::Measures { figures, valuations: valuations.to_vec() };
+        let m = Mutation { id: None, op: "preview_change", actor: Some(actor), summary: "preview".into() };
+        Ok(self.capture(m, op, sample, true, Some(&measures), |_| false, |_, _, _| Ok(()))?.0)
+    }
+
     /// [`Self::preview_change`] with whole-table copies (the method scoped captures must equal).
     #[cfg(test)]
     pub(crate) fn preview_change_full(&mut self, actor: &str, op: &ChangeOp, sample: usize) -> Result<Effect> {
         let m = Mutation { id: None, op: "preview_change", actor: Some(actor), summary: "preview".into() };
-        Ok(self.capture(m, op, sample, false, |_| false, |_, _, _| Ok(()))?.0)
+        Ok(self.capture(m, op, sample, false, None, |_| false, |_, _, _| Ok(()))?.0)
     }
 
     /// User tables, plus the internal tables a changeset may change.
@@ -493,10 +532,11 @@ impl Workbook {
         Ok(())
     }
 
-    fn effect_of(&mut self, snaps: &[Snap], sample: usize, base_revision: u64) -> Result<Effect> {
+    fn effect_of(&mut self, snaps: &[Snap], sample: usize, base_revision: u64) -> Result<(Effect, Vec<crate::figures::DiffSource>)> {
         let existing = self.changeable_tables()?;
         let mut effects = Vec::new();
         let mut parts = Vec::new();
+        let mut diffs = Vec::new();
         for snap in snaps {
             let t = &snap.table;
             let Some(real) = existing.iter().find(|e| e.eq_ignore_ascii_case(t)).cloned() else {
@@ -508,9 +548,12 @@ impl Workbook {
             // Who and when differ between preview and apply by design; they are not the effect.
             let x = if real == "_rf_descriptions" { ", updated_at, author" } else { "" };
             let none = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE false");
+            // Inserted rows with their ids, for valuations over the diff.
+            let ins_id: String;
             let (ins, del, upd_a, upd_b) = match (snap.scope, &snap.before) {
                 (Scope::Full, Some(p)) => {
                     let p = ident(p);
+                    ins_id = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})");
                     (
                         format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} NOT IN (SELECT {ID} FROM {p})"),
                         format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
@@ -519,11 +562,18 @@ impl Workbook {
                         format!("SELECT * EXCLUDE ({ORD}{x}) FROM {p} WHERE {ID} IN (SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}{x}) FROM {p})) ORDER BY {ID}"),
                     )
                 }
-                (Scope::New, _) => (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur}"), none.clone(), none.clone(), none.clone()),
+                (Scope::New, _) => {
+                    ins_id = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur}");
+                    (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur}"), none.clone(), none.clone(), none.clone())
+                }
                 // Ids are never reused and every new row takes one at or above the counter, so
                 // these are exactly the rows not in the table before.
-                (Scope::Append, _) => (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id), none.clone(), none.clone(), none.clone()),
+                (Scope::Append, _) => {
+                    ins_id = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id);
+                    (format!("SELECT * EXCLUDE ({ID}, {ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id), none.clone(), none.clone(), none.clone())
+                }
                 (Scope::Rows, Some(b)) => {
+                    ins_id = format!("SELECT * EXCLUDE ({ORD}{x}) FROM {cur} WHERE {ID} >= {}", snap.next_id);
                     // The targeted rows as they are now: the same queries as a whole-table copy,
                     // restricted to the only rows the change can have touched.
                     let a = format!("{b}_after");
@@ -580,10 +630,13 @@ impl Workbook {
             };
             parts.push(format!("{real}|{}|{}|{}|{}|{}", columns.join(";"), digest(&ins)?, digest(&del)?, digest(&upd_a)?, digest(&upd_b)?));
             effects.push(e);
+            if !real.starts_with("_rf_") {
+                diffs.push(crate::figures::DiffSource { table: real.clone(), old: format!("({upd_b}) UNION ALL ({del})"), new: format!("({upd_a}) UNION ALL ({ins_id})") });
+            }
         }
         let joined = parts.join("\n");
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
-        Ok(Effect { tables: effects, digest, base_revision, checks: vec![] })
+        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![] }, diffs))
     }
 
     /// Columns whose values differ between the updated rows after (`after`) and before

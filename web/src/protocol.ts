@@ -1230,6 +1230,211 @@ export type LockVerification = { lock: PeriodLock,
  */
 intact: boolean, rows_now: number, digest_now: string, };
 
+export type PremiseTable = { table: string, data_rev: number, };
+
+export type TableChange = { table: string, revision: number, 
+/**
+ * Who made the change (`user:…`, `local`, `policy:…`), when known.
+ */
+actor?: string, 
+/**
+ * The history operation (`apply_changeset`, `sql_change`, `edit_cells`, …).
+ */
+op: string, at_ms: number, 
+/**
+ * The changeset that made it, when one did.
+ */
+changeset?: string, title?: string, 
+/**
+ * Who proposed that changeset (`agent:<connection>`).
+ */
+proposer?: string, };
+
+export type PremiseCheck = { 
+/**
+ * `holds`, `moved`, or `unchecked` (it could not run again in time; counts as moved).
+ */
+status: string, 
+/**
+ * The workbook revision it was checked at.
+ */
+revision: number, at_ms: number, 
+/**
+ * Rows the read returns now (when it ran again).
+ */
+rows?: number, 
+/**
+ * For a premise with a tolerance: the largest relative move of its numbers (0.18 = 18%).
+ */
+change?: number, 
+/**
+ * Why, in a sentence.
+ */
+reason: string, 
+/**
+ * What changed the tables it read since the read (newest first, a few).
+ */
+changes: Array<TableChange>, };
+
+export type Premise = { id: string, 
+/**
+ * The read: `run_query`, `run_saved_query`, `preview_table`, `read_sheet`, `run_analysis`.
+ */
+tool: string, 
+/**
+ * What was read, for people: normalized SQL, `table` with its view, or `sheet!range`.
+ */
+what: string, 
+/**
+ * Tables it read (with formula lookups) and their data revisions at the read.
+ */
+tables: Array<PremiseTable>, 
+/**
+ * Columns it returned (names only).
+ */
+columns: Array<string>, 
+/**
+ * The workbook revision it read.
+ */
+revision: number, 
+/**
+ * Rows it returned.
+ */
+rows: number, 
+/**
+ * It matched more rows than it kept: it is pinned by its tables' revisions only (any
+ * change to them counts as a move).
+ */
+coarse: boolean, 
+/**
+ * Keyed digest of the masked result (the server's key; never values).
+ */
+digest: string, 
+/**
+ * The connection's highest column label at the read: it runs again under the same masks.
+ */
+label: Label, 
+/**
+ * Hash of the masks in force at the read ("" when nothing was masked).
+ */
+masking: string, 
+/**
+ * A relative tolerance the agent gave (0.02 = 2%): the premise holds while each number of
+ * its one-row result moves by at most this much.
+ */
+tolerance?: number, 
+/**
+ * The request as the server runs it again (its own form).
+ */
+request: unknown, at_ms: number, 
+/**
+ * The latest check of this premise against the data.
+ */
+check?: PremiseCheck, };
+
+export type FigureSource = "query" | "cell";
+
+export type KeyFigure = { id: string, name: string, source: FigureSource, 
+/**
+ * The saved query's id (`query` figures).
+ */
+query: string, 
+/**
+ * The cell, `Sheet!A1` (`cell` figures).
+ */
+cell: string, 
+/**
+ * How to show it: a symbol such as `$` goes before the number, a word such as `units`
+ * after it.
+ */
+unit: string, note: string, author: string, updated_at: number, };
+
+export type FigureImpact = { figure: string, name: string, unit: string, before?: number, after?: number, 
+/**
+ * Why it has no value (an error, or too expensive to compute).
+ */
+error?: string, };
+
+export type FigureValue = { figure: string, name: string, unit: string, value?: number, error?: string, };
+
+export type KeyAmount = { key: string, amount: number, };
+
+export type ValuationResult = { id: string, 
+/**
+ * The aggregate; for a per-key valuation, the largest key's amount by size.
+ */
+amount?: number, 
+/**
+ * Per key, largest first (at most [`MAX_KEYS`]).
+ */
+keys?: Array<KeyAmount>, 
+/**
+ * Keys the change touched in all.
+ */
+keys_total: number, error?: string, };
+
+export type RevertRefusal = { revision: number, reason: string, };
+
+export type ExposureKind = "total" | "per_key" | "figure";
+
+export type Direction = "increase" | "decrease" | "both";
+
+export type ExposureAction = "refuse" | "block_approval";
+
+export type ExposureBudget = { 
+/**
+ * Given by the server when first saved.
+ */
+id: string, name: string, workbook: string, kind: ExposureKind, 
+/**
+ * `total` and `per_key`: the table whose changes are valued.
+ */
+table: string, 
+/**
+ * `total`: an aggregate over `old` and `new` rows; `per_key`: a row expression.
+ */
+expr: string, 
+/**
+ * `per_key`: the stored column the expression is summed by.
+ */
+key?: string, 
+/**
+ * `figure`: the key figure's id.
+ */
+figure: string, direction: Direction, limit: number, window_days: number, action: ExposureAction, 
+/**
+ * How to show amounts (`$`, `units`, `%`…).
+ */
+unit: string, };
+
+export type ExposureLine = { budget: string, name: string, unit: string, kind: ExposureKind, direction: Direction, action: ExposureAction, limit: number, window_days: number, 
+/**
+ * What this change uses (per key: of the key closest to its limit).
+ */
+amount?: number, 
+/**
+ * Used by the connection's other pending and applied changes in the window.
+ */
+used_before: number, used_after: number, 
+/**
+ * Past the limit with this change (or its value could not be computed).
+ */
+over: boolean, key?: string, error?: string, };
+
+export type BudgetUsage = { budget: ExposureBudget, 
+/**
+ * Used in the window (per key: the key that used most).
+ */
+used: number, 
+/**
+ * Changes counted in the window.
+ */
+changesets: number, 
+/**
+ * Per key: the keys that used most, largest first (a few).
+ */
+keys: Array<KeyAmount>, };
+
 export type RuleAction = "auto_approve" | "require" | "block";
 
 export type RuleMatch = { 

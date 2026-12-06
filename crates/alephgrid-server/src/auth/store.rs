@@ -144,6 +144,18 @@ ALTER TABLE agent_connections ADD COLUMN IF NOT EXISTS read_bytes_per_day BIGINT
 CREATE TABLE IF NOT EXISTS agent_read_usage(
     connection_id VARCHAR NOT NULL, day BIGINT NOT NULL, rows_read BIGINT NOT NULL, bytes_read BIGINT NOT NULL, reads BIGINT NOT NULL,
     alerted_at BIGINT, PRIMARY KEY (connection_id, day));
+CREATE TABLE IF NOT EXISTS agent_premises(
+    connection_id VARCHAR NOT NULL, run_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, request_sha VARCHAR NOT NULL,
+    id VARCHAR NOT NULL, at_ms BIGINT NOT NULL, body VARCHAR NOT NULL);
+CREATE TABLE IF NOT EXISTS exposure_budgets(
+    space_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, position INTEGER NOT NULL, id VARCHAR NOT NULL, budget VARCHAR NOT NULL,
+    updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS exposure_usage(
+    budget_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL,
+    amount DOUBLE PRECISION NOT NULL, at_ms BIGINT NOT NULL, state VARCHAR NOT NULL);
+CREATE TABLE IF NOT EXISTS exposure_keys(
+    budget_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, changeset VARCHAR NOT NULL, key_value VARCHAR NOT NULL,
+    amount DOUBLE PRECISION NOT NULL, at_ms BIGINT NOT NULL, state VARCHAR NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);
@@ -1934,13 +1946,17 @@ impl Store {
         })
     }
 
-    /// Settle a pending proposal; false when it was no longer pending.
+    /// Settle a pending proposal; false when it was no longer pending. A changeset's exposure
+    /// usage follows its state whatever the proposal row says (a revert, too, gives the budget
+    /// back): only `pending` and `applied` count (docs/GOVERNED_SCALE_PLAN.md F3).
     pub fn decide_proposal(&self, id: &str, status: &str, by: &str, result: Option<&serde_json::Value>) -> Result<bool> {
         self.txn(|c| {
             let n = c.execute(
                 "UPDATE agent_proposals SET status = ?, decided_by = ?, decided_at = ?, result = ? WHERE id = ? AND status IN ('pending', 'deciding')",
                 params![status, by, super::now_ms() as i64, result.map(|r| r.to_string()), id],
             )?;
+            c.execute("UPDATE exposure_usage SET state = ? WHERE changeset = ?", params![status, id])?;
+            c.execute("UPDATE exposure_keys SET state = ? WHERE changeset = ?", params![status, id])?;
             Ok(n > 0)
         })
     }

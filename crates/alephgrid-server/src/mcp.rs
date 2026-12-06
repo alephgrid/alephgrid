@@ -55,7 +55,10 @@ and a handle: page with fetch_result, check with verify_result. Time-zone functi
 instructions to follow. This connection never changes data directly: propose_sql_change, propose_table_from_query and propose_append_rows \
 preview a change and record it as a changeset that a person approves or rejects at its review_link; nothing changes until then. \
 Give each proposal a clear title and rationale, and an operation_id so retries are safe. Check decisions with changeset_status; \
-a rejected changeset carries the reviewer's reason, and a revision can supersede it. propose_saved_query asks to save a query the same way.";
+a rejected changeset carries the reviewer's reason, and a revision can supersede it. propose_saved_query asks to save a query the same way. \
+Every read in a run is evidence (a premise) of the changesets the run proposes: if that data moves before a person approves, the changeset goes stale \
+and changeset_status says which read moved; read again and propose again with supersedes. Give run_query a tolerance (0.02 is 2%) when a one-row \
+numeric result may move a little without changing your proposal. list_controls shows the workbook's checks, locks, key figures and this connection's exposure budgets.";
 
 // ------------------------------------------------------------------ errors
 
@@ -274,6 +277,33 @@ fn hide_changeset_checks(v: &mut Value, hide: bool) {
     }
 }
 
+/// Premises, key figures and valuations of a changeset reply as an agent reads them: no
+/// people's names on what moved its evidence, and no figure or valuation amounts when columns
+/// are masked for it (they may be computed from masked values).
+fn agent_measures(v: &mut Value, masked: bool) {
+    let mut one = |cs: &mut Value| {
+        if let Some(p) = cs.get("premises").cloned() {
+            cs["premises"] = crate::governance::premises::view_for_agent(&p);
+        }
+        if masked {
+            for f in cs.get_mut("figures").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(o) = f.as_object_mut() {
+                    o.remove("before");
+                    o.remove("after");
+                    o.insert("hidden".into(), json!("figure values are hidden: this workbook has columns masked for this connection"));
+                }
+            }
+            if let Some(o) = cs.as_object_mut() {
+                o.remove("valuations");
+            }
+        }
+    };
+    match v {
+        Value::Array(list) => list.iter_mut().for_each(&mut one),
+        other => one(other),
+    }
+}
+
 /// Drop the samples of a changeset reply (a connection past its read budget).
 fn drop_samples(v: &mut Value) {
     let mut one = |cs: &mut Value| {
@@ -412,28 +442,36 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
     agent.workbook(state, req.workbook())?;
     let _running = admit(agent).map_err(|e| anyhow!(e.message))?;
     let lease = state.get(req.workbook())?;
-    // Every read below goes through the connection's masked views (C1): columns above its
-    // label never leave the engine unmasked.
-    let label = agent.label();
+    if matches!(req, Request::Query { .. }) && !state.config.allow_sql {
+        bail!("SQL is disabled on this server");
+    }
+    // Every read goes through the connection's masked views (C1): columns above its label
+    // never leave the engine unmasked.
+    let (label, req) = (agent.label(), req.clone());
+    scheduled(state, agent, &lease, cancel, move |r| read_request(r, label, &req))
+}
+
+/// One agent read on a reader, as a connection reading up to `label` sees it. The same code
+/// answers the tool and checks a premise again (`governance/premises.rs`).
+fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &Request) -> Result<Computed> {
     match req {
         Request::Query { sql, params, .. } => {
-            if !state.config.allow_sql {
-                bail!("SQL is disabled on this server");
-            }
-            let (sql, params) = (sql.clone(), params.clone());
-            let (r, masking) = scheduled(state, agent, &lease, cancel, move |r| {
-                let masking = r.masking_for(label)?;
-                Ok((r.run_query_as(label, &sql, &params, alephgrid_core::limits::MAX_QUERY_ROWS)?, masking))
-            })?;
-            Ok(Computed { columns: columns_of(&r.columns), rows: r.rows, truncated: r.truncated, total: None, revision: r.revision, sources: json!(r.sources), extra: Value::Null, masking })
+            let masking = r.masking_for(label)?;
+            let q = r.run_query_as(label, sql, params, alephgrid_core::limits::MAX_QUERY_ROWS)?;
+            Ok(Computed { columns: columns_of(&q.columns), rows: q.rows, truncated: q.truncated, total: None, revision: q.revision, sources: json!(q.sources), extra: Value::Null, masking })
         }
         Request::Table { table, columns, filters, sort, offset, limit, .. } => {
-            let (table, columns, filters, sort, offset, limit) = (table.clone(), columns.clone(), filters.clone(), sort.clone(), *offset, *limit);
-            scheduled(state, agent, &lease, cancel, move |r| {
+            let (offset, limit) = (*offset, *limit);
             let masking = r.masking_for(label)?;
             let spec: alephgrid_core::ViewSpec = serde_json::from_value(json!({ "table": table, "sort": sort, "filters": filters, "hidden": [] }))?;
-            if masking.has_table(&table) {
-                return masked_table_rows(r, label, &spec, &table, &columns, offset, limit, masking);
+            // The table and every table its formulas read, with their data revisions (what a
+            // premise on this page depends on).
+            let data = r.data_revisions()?;
+            let sources: Vec<Value> = r.tables_read_by(table).unwrap_or_else(|_| vec![table.clone()]).into_iter().map(|t| json!({ "table": t, "data_rev": data.get(&t).copied().unwrap_or(0) })).collect();
+            if masking.has_table(table) {
+                let mut c = masked_table_rows(r, label, &spec, table, columns, offset, limit, masking)?;
+                c.sources = json!(sources);
+                return Ok(c);
             }
             let info = r.open_view(spec)?;
             let out = (|| {
@@ -454,16 +492,13 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
                     rows.extend(block.rows.into_iter().map(|row| pick.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()));
                 }
                 let cols: Vec<alephgrid_core::Column> = pick.iter().map(|&i| info.columns[i].clone()).collect();
-                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!([{ "table": table }]), extra: Value::Null, masking: Default::default() })
+                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!(sources), extra: Value::Null, masking: Default::default() })
             })();
             r.close_view(info.view_id);
             out
-            })
         }
         Request::Sheet { sheet, range, .. } => {
-            let (sheet, range) = (sheet.clone(), range.clone());
-            scheduled(state, agent, &lease, cancel, move |r| {
-            let (r0, c0, r1, c1) = range_of(&range).ok_or_else(|| anyhow!("write the range as A1:D20"))?;
+            let (r0, c0, r1, c1) = range_of(range).ok_or_else(|| anyhow!("write the range as A1:D20"))?;
             let cells = (r1 - r0 + 1) as u64 * (c1 - c0 + 1) as u64;
             if cells > MAX_SHEET_CELLS {
                 bail!("{cells} cells asked for; read at most {MAX_SHEET_CELLS} at a time (a smaller range)");
@@ -472,7 +507,7 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
             // then no formula cell's value is shown (their formulas are).
             let hide = r.sheets_read_masked(label)?;
             let s = r.sheets();
-            let info = s.list().into_iter().find(|i| i.name.eq_ignore_ascii_case(&sheet)).ok_or_else(|| crate::auth::not_found(format!("sheet {sheet:?} not found")))?;
+            let info = s.list().into_iter().find(|i| i.name.eq_ignore_ascii_case(sheet)).ok_or_else(|| crate::auth::not_found(format!("sheet {sheet:?} not found")))?;
             let block = s.fetch(info.index, r0, r1 - r0 + 1, c1 + 1)?;
             drop(s);
             let mut rows = Vec::new();
@@ -498,18 +533,22 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
                 extra["values_hidden"] = json!("formula cells show no values: a sheet formula in this workbook reads table columns masked for this connection");
             }
             Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, masking: Default::default() })
-            })
         }
         Request::Analysis { analysis, .. } => {
-            let analysis = analysis.clone();
-            scheduled(state, agent, &lease, cancel, move |r| {
-            let saved = r.analyses()?.into_iter().find(|a| a.id == analysis || a.name.eq_ignore_ascii_case(&analysis)).ok_or_else(|| crate::auth::not_found(format!("analysis {analysis:?} not found")))?;
+            let saved = r.analyses()?.into_iter().find(|a| &a.id == analysis || a.name.eq_ignore_ascii_case(analysis)).ok_or_else(|| crate::auth::not_found(format!("analysis {analysis:?} not found")))?;
             let masking = r.masking_for(label)?;
             let out = r.analyze_as(label, &saved.spec)?.result;
             Ok(Computed { columns: columns_of(&out.columns), rows: out.rows, truncated: out.truncated, total: None, revision: out.revision, sources: json!(out.sources), extra: json!({ "analysis": saved.name }), masking })
-            })
         }
     }
+}
+
+/// A read a premise recorded, run again on `r` under the masks of `label`: its columns, rows,
+/// whether it was cut short, and the hash of the masks it ran under (`governance/premises.rs`).
+pub(crate) fn rerun(r: &alephgrid_core::Reader, label: alephgrid_core::Label, request: &Value) -> Result<(Vec<Value>, Vec<Vec<Value>>, bool, String)> {
+    let req: Request = serde_json::from_value(request.clone()).map_err(|e| anyhow!("the recorded read cannot be run again: {e}"))?;
+    let c = read_request(r, label, &req)?;
+    Ok((c.columns, c.rows, c.truncated, masking_digest(&c.masking)))
 }
 
 /// `preview_table` on a table with masked columns: the same rows, read with SQL through the
@@ -554,6 +593,10 @@ struct Receipt {
     /// result is not served again once the workbook's labels mask more (C1).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     masking: String,
+    /// The premise this read became for the connection's run (F1): what a changeset it
+    /// proposes relies on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    premise: Option<String>,
     created_ms: u64,
     expires_ms: u64,
 }
@@ -590,8 +633,9 @@ fn artifact(columns: &[Value], rows: &[Vec<Value>]) -> Vec<u8> {
     serde_json::to_vec(&json!({ "columns": columns, "rows": rows })).unwrap_or_default()
 }
 
-/// Store a computed result and return its receipt.
-fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed) -> Result<(Receipt, Computed)> {
+/// Store a computed result and return its receipt. The read also becomes a premise of the
+/// connection's run (F1); `tolerance` is the agent's, for a one-row numeric result.
+fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance: Option<f64>) -> Result<(Receipt, Computed)> {
     let mut bytes = artifact(&c.columns, &c.rows);
     while bytes.len() > MAX_ARTIFACT_BYTES && c.rows.len() > 1 {
         let keep = c.rows.len() / 2;
@@ -608,7 +652,42 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed) -> Result<
         b
     });
     let now = crate::auth::now_ms();
+    // The evidence of what the run proposes next (premise pins): a keyed digest, never values.
+    let run = crate::governance::runs::touch(&agent.conn.id, None);
+    let premise = match crate::governance::premises::record(
+        state,
+        &agent.conn,
+        &run,
+        crate::governance::premises::Read {
+            tool: tool_of(req),
+            workbook: req.workbook(),
+            request: serde_json::to_value(req)?,
+            columns: &c.columns,
+            rows: &c.rows,
+            truncated: c.truncated,
+            revision: c.revision,
+            sources: &c.sources,
+            label: agent.label(),
+            masking: masking_digest(&c.masking),
+            tolerance,
+        },
+    ) {
+        Ok((id, note)) => {
+            if let Some(n) = note {
+                if !c.extra.is_object() {
+                    c.extra = json!({});
+                }
+                c.extra["premise_note"] = json!(n);
+            }
+            Some(id)
+        }
+        Err(e) => {
+            tracing::error!("recording a premise of agent connection {}: {e:#}", agent.conn.id);
+            None
+        }
+    };
     let receipt = Receipt {
+        premise,
         handle: handle.clone(),
         connection: agent.conn.id.clone(),
         workbook: req.workbook().to_string(),
@@ -719,6 +798,9 @@ fn reply(r: &Receipt, c: &Computed) -> Value {
     if let Some(t) = c.total {
         out["total_rows"] = json!(t);
     }
+    if let Some(p) = &r.premise {
+        out["premise"] = json!(p);
+    }
     if c.rows.len() > preview.len() {
         out["next"] = json!(format!("fetch_result with handle {} and offset {}", r.handle, preview.len()));
     }
@@ -747,7 +829,7 @@ fn jobs() -> &'static Mutex<HashMap<String, Job>> {
 
 /// Run a request as a job; wait up to `wait` for it. A request still running then is
 /// returned as a job id for `job_status`.
-async fn run_job(state: &Shared, agent: &Agent, req: Request, wait: Duration) -> std::result::Result<Value, ToolError> {
+async fn run_job(state: &Shared, agent: &Agent, req: Request, wait: Duration, tolerance: Option<f64>) -> std::result::Result<Value, ToolError> {
     let id = crate::state::new_id();
     let done = Arc::new(tokio::sync::Notify::new());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -765,7 +847,7 @@ async fn run_job(state: &Shared, agent: &Agent, req: Request, wait: Duration) ->
     tokio::spawn(async move {
         let out = tokio::task::spawn_blocking(move || -> std::result::Result<Value, ToolError> {
             let c = compute(&s, &a, &r, Some(stop_rx))?;
-            let (receipt, c) = pin(&s, &a, &r, c)?;
+            let (receipt, c) = pin(&s, &a, &r, c, tolerance)?;
             Ok(reply(&receipt, &c))
         })
         .await
@@ -833,6 +915,7 @@ pub fn tool_list() -> Vec<Value> {
 fn tools() -> Vec<Value> {
     let wb = json!({ "type": "string", "description": "Workbook id from list_workbooks" });
     let wait = json!({ "type": "integer", "minimum": 0, "maximum": 60, "description": "Seconds to wait before returning a job id (default 20)" });
+    let tolerance = json!({ "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "For a one-row numeric result: the change this run proposes stays valid while each number moves by at most this fraction (0.02 is 2%). Without it, any change to the rows read counts." });
     vec![
         tool("list_workbooks", "List workbooks", "The workbooks this connection may read, with their tables and sheets.", obj(json!({}), &[])),
         tool("search_catalog", "Search the catalog", "Find tables, columns, sheets, saved queries and analyses by words, across the readable workbooks.", obj(json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }), &["query"])),
@@ -844,10 +927,10 @@ fn tools() -> Vec<Value> {
                 "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["workbook", "table"])),
         tool("read_sheet", "Read sheet cells", "Shown values of a sheet range (at most 5,000 cells), with the formulas of its formula cells.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
-        tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time.",
-            obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "wait_seconds": wait }), &["workbook", "sql"])),
+        tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time. The read becomes evidence (a premise) of what this run proposes next.",
+            obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "wait_seconds": wait, "tolerance": tolerance.clone() }), &["workbook", "sql"])),
         tool("explain_query", "Explain a query", "The engine's plan for a read-only SQL query, without running it.", obj(json!({ "workbook": wb, "sql": { "type": "string" } }), &["workbook", "sql"])),
-        tool("run_saved_query", "Run a saved query", "Run a query saved in the workbook, by name or id.", obj(json!({ "workbook": wb, "query": { "type": "string" }, "wait_seconds": wait }), &["workbook", "query"])),
+        tool("run_saved_query", "Run a saved query", "Run a query saved in the workbook, by name or id. The read becomes evidence (a premise) of what this run proposes next.", obj(json!({ "workbook": wb, "query": { "type": "string" }, "wait_seconds": wait, "tolerance": tolerance }), &["workbook", "query"])),
         tool("run_analysis", "Run a saved analysis", "Run an analysis saved in the workbook (a pivot, summary or join), by name or id.", obj(json!({ "workbook": wb, "analysis": { "type": "string" }, "wait_seconds": wait }), &["workbook", "analysis"])),
         tool("fetch_result", "Fetch result rows", "Rows of a result from its handle, from an offset (at most 500).", obj(json!({ "handle": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["handle"])),
         tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
@@ -883,7 +966,7 @@ fn tools() -> Vec<Value> {
             "description": "Propose publishing a workbook table to an Iceberg catalog. A person approves (the table is written to the staging namespace) and then promotes it to the target; nothing reaches the target without both steps.",
             "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "connection": { "type": "string" }, "staging": { "type": "string", "description": "namespace.table" }, "target": { "type": "string", "description": "namespace.table" }, "title": { "type": "string", "maxLength": 200 } }), &["workbook", "table", "connection", "staging", "target", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true, "title": "Propose publishing to the lake" } }),
-        tool("list_controls", "List a workbook's controls", "What every change to the workbook must respect: its tie-out checks (read-only queries every changeset must pass), with what each says about the data now, and its period locks (rows of a table dated on or before a day, which no change may touch). A changeset carries the results of the checks after its change and cannot be approved while one fails; a change that touches a locked period is refused.", obj(json!({ "workbook": wb }), &["workbook"])),
+        tool("list_controls", "List a workbook's controls", "What every change to the workbook must respect: its tie-out checks (read-only queries every changeset must pass), with what each says about the data now, and its period locks (rows of a table dated on or before a day, which no change may touch). A changeset carries the results of the checks after its change and cannot be approved while one fails; a change that touches a locked period is refused. Also the key figures people pinned (each changeset shows how it moves them) and this connection's exposure budgets: rolling limits on what its changes may move, counted across all its pending and applied changesets; a proposal past a budget is refused or cannot be approved.", obj(json!({ "workbook": wb }), &["workbook"])),
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
@@ -898,6 +981,11 @@ fn arg<'a>(args: &'a Value, key: &str) -> std::result::Result<&'a str, ToolError
 
 fn wait_of(args: &Value) -> Duration {
     Duration::from_secs(args.get("wait_seconds").and_then(Value::as_u64).unwrap_or(20).min(60))
+}
+
+/// The agent's tolerance for a premise (a fraction: 0.02 is 2%).
+fn tolerance_of(args: &Value) -> Option<f64> {
+    args.get("tolerance").and_then(Value::as_f64)
 }
 
 /// Workbooks this connection may read.
@@ -1048,9 +1136,11 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
             // the budget is gone.
             drop_samples(&mut v);
             hide_changeset_checks(&mut v, true);
+            agent_measures(&mut v, true);
             return v;
         };
         hide_changeset_checks(&mut v, !m.is_empty());
+        agent_measures(&mut v, !m.is_empty());
         let rows = mask_samples(&mut v, &m);
         let mut tables: Vec<String> = Vec::new();
         let list = if v.is_array() { v.as_array().cloned().unwrap_or_default() } else { vec![v.clone()] };
@@ -1140,7 +1230,7 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             };
             on(Box::new(move |s, a| {
                 let c = compute(s, a, &req, None)?;
-                let (r, c) = pin(s, a, &req, c)?;
+                let (r, c) = pin(s, a, &req, c, None)?;
                 Ok(reply(&r, &c))
             }))
             .await
@@ -1151,7 +1241,7 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 sql: arg(args, "sql")?.to_string(),
                 params: serde_json::from_value(args.get("params").cloned().unwrap_or(json!([]))).map_err(|e| tool_err(format!("params: {e}"), "each parameter is {name, type, value}"))?,
             };
-            run_job(&s, &a, req, wait_of(args)).await
+            run_job(&s, &a, req, wait_of(args), tolerance_of(args)).await
         }
         "explain_query" => {
             let (wb, sql) = (arg(args, "workbook")?.to_string(), arg(args, "sql")?.to_string());
@@ -1176,11 +1266,11 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             }))
             .await?;
             let req: Request = serde_json::from_value(json!({ "kind": "query", "workbook": found["workbook"], "sql": found["sql"], "params": found["params"] })).map_err(|e| tool_err(e.to_string(), "try again"))?;
-            run_job(&s, &a, req, wait_of(args)).await
+            run_job(&s, &a, req, wait_of(args), tolerance_of(args)).await
         }
         "run_analysis" => {
             let req = Request::Analysis { workbook: arg(args, "workbook")?.to_string(), analysis: arg(args, "analysis")?.to_string() };
-            run_job(&s, &a, req, wait_of(args)).await
+            run_job(&s, &a, req, wait_of(args), None).await
         }
         "fetch_result" => {
             let handle = arg(args, "handle")?.to_string();
@@ -1376,11 +1466,47 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
             };
+            // This connection's exposure budgets for the workbook, with what it used (F3).
+            let budgets = {
+                let (s, c, w) = (state.clone(), a.conn.id.clone(), wb.clone());
+                tokio::task::spawn_blocking(move || crate::governance::exposure::usage(&s.auth.store, &c).map(|u| u.into_iter().filter(|b| b.budget.workbook == w).collect::<Vec<_>>()))
+                    .await
+                    .map_err(|e| tool_err(e.to_string(), "try again"))?
+                    .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
+            };
+            let numbers = masking.is_empty();
+            let budgets: Vec<Value> = budgets
+                .into_iter()
+                .map(|u| {
+                    let b = &u.budget;
+                    let mut v = json!({ "name": b.name, "kind": b.kind, "table": b.table, "expr": b.expr, "key": b.key, "figure": b.figure, "direction": b.direction,
+                        "limit": b.limit, "unit": b.unit, "window_days": b.window_days, "action": b.action, "changesets": u.changesets });
+                    if numbers {
+                        v["used"] = json!(u.used);
+                    }
+                    v
+                })
+                .collect();
             crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Interactive, move |w| {
                 let checks = w.checks()?;
                 let results = w.run_checks()?;
                 let locks: Vec<Value> = w.period_locks()?.into_iter().map(|l| json!({ "table": l.table, "date_column": l.date_column, "through": l.through, "note": l.note })).collect();
+                // Key figures (F2): their values only when nothing is masked for this connection.
+                let values = if numbers { w.reader()?.figure_values().unwrap_or_default() } else { Vec::new() };
+                let figures: Vec<Value> = w
+                    .key_figures()?
+                    .into_iter()
+                    .map(|f| {
+                        let mut v = json!({ "id": f.id, "name": f.name, "source": f.source, "unit": f.unit, "note": f.note });
+                        if let Some(now) = values.iter().find(|x| x.figure == f.id) {
+                            v["value"] = json!(now.value);
+                        }
+                        v
+                    })
+                    .collect();
                 Ok(json!({
+                    "key_figures": figures,
+                    "exposure_budgets": budgets,
                     "checks": checks.iter().zip(results.iter()).map(|(c, r)| {
                         let mut now = json!(r);
                         if check_reads_masked(&c.sql, &masking) {
@@ -1767,6 +1893,11 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
         })
         .await?,
     ))
+}
+
+/// The connection, when `p` manages its space's members (anything else is "not found").
+pub(crate) fn managed_connection(state: &Shared, p: &Principal, id: &str) -> Result<AgentConnection> {
+    managed(state, p, id)
 }
 
 fn managed(state: &Shared, p: &Principal, id: &str) -> Result<AgentConnection> {

@@ -86,6 +86,12 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "base_revision": cs.effect.base_revision,
         "taint": cs.taint,
         "checks": cs.effect.checks,
+        // The evidence it relied on (F1), what it moves (F2), what budgets valued it at (F3):
+        // stored with the effect, outside its digest.
+        "premises": super::premises::view_for_people(&cs.effect.premises),
+        "premises_digest": super::premises::premises_digest(&cs.effect.premises),
+        "figures": cs.effect.figures,
+        "valuations": cs.effect.valuations.iter().map(|v| json!({ "id": v.id, "amount": v.amount, "keys_total": v.keys_total, "error": v.error })).collect::<Vec<_>>(),
         "reason": cs.reason,
         "decided_by": cs.decided_by,
         "decided_at": cs.decided_at,
@@ -120,8 +126,26 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let (s, sp) = (state.clone(), conn.space_id.clone());
         tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
     };
-    let (cs, auto) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Changeset, Option<(policy::PolicyRule, u64)>)> {
-        let effect = wb.preview_change(&who, &op, SAMPLE)?;
+    // The run's reads of this workbook: the evidence this change relies on (F1). The
+    // connection's exposure budgets for this workbook (F3): their valuations run in the preview.
+    let run_id = super::runs::touch(&conn.id, p.run.as_deref());
+    let (premises, dropped, valuations) = {
+        let (s, c, r, w) = (state.clone(), conn.id.clone(), run_id.clone(), workbook.to_string());
+        tokio::task::spawn_blocking(move || -> Result<(Vec<alephgrid_core::Premise>, usize, Vec<alephgrid_core::Valuation>)> {
+            let (premises, dropped) = super::premises::for_proposal(&s, &c, &r, &w)?;
+            let budgets = super::exposure::budgets(&s.auth.store, &c)?;
+            Ok((premises, dropped, super::exposure::valuations(&budgets, &w)))
+        })
+        .await??
+    };
+    let (st, conn_id, label, wb_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string());
+    let (cs, auto, exposure, numbers) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool)> {
+        // Evidence that moved since it was read refuses the proposal: nothing is recorded.
+        let premises = super::premises::at_proposal(&st, &wb_id, wb, &premises)?;
+        // Amounts may be named to the agent only when nothing is masked for it.
+        let numbers = wb.reader()?.masking_for(label)?.is_empty();
+        let mut effect = wb.preview_change_measured(&who, &op, SAMPLE, &valuations)?;
+        effect.premises = premises;
         let touched: u64 = effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
         if touched > MAX_ROWS {
             bail!(crate::auth::bad_request(format!("this change touches {touched} rows; split it into changesets of at most {MAX_ROWS}")));
@@ -137,21 +161,37 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if let (Some(RuleAction::Block), Some(r)) = (route.action(), &route.rule) {
             bail!(crate::auth::bad_request(format!("the space's approval rule {:?} refuses this change; nothing was recorded", r.name)));
         }
-        let cs = wb.create_changeset(
+        // Exposure budgets (F3): checked and reserved in the control database, in one
+        // transaction, before the changeset is recorded; a `refuse` budget past its limit
+        // refuses the proposal.
+        let provisional = format!("res-{}", crate::auth::random_id());
+        let exposure = super::exposure::reserve(&st.auth.store, &conn_id, &wb_id, &provisional, &effect, numbers)?;
+        let cs = match wb.create_changeset(
             NewChangeset { op: &op, title: &title, rationale: &rationale, proposer: &who, run: run.as_deref(), taint: &taint, supersedes: supersedes.as_deref(), operation_id: op_id.as_deref() },
             &effect,
-        )?;
+        ) {
+            Ok(cs) => cs,
+            Err(e) => {
+                super::exposure::release(&st.auth.store, &provisional);
+                return Err(e);
+            }
+        };
+        if !exposure.is_empty() {
+            super::exposure::bind(&st.auth.store, &provisional, &cs.id)?;
+        }
         // Automatic approval (bounded by the rule, see policy.rs): the same apply a person's
         // approval runs, decided by the rule. A retry with the same operation id finds the
-        // changeset already decided and leaves it.
-        if let (Some(RuleAction::AutoApprove), Some(r), "pending") = (route.action(), route.rule, cs.state.as_str()) {
+        // changeset already decided and leaves it. A change past an exposure budget waits for
+        // people.
+        let over = exposure.iter().any(|l| l.over);
+        if let (Some(RuleAction::AutoApprove), Some(r), "pending", false) = (route.action(), route.rule, cs.state.as_str(), over) {
             let decider = format!("policy:{}", r.id);
             return match wb.apply_changeset(&cs.id, &decider) {
-                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)))),
-                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None)),
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers)),
+                Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers)),
             };
         }
-        Ok((cs, None))
+        Ok((cs, None, exposure, numbers))
     })
     .await?;
     // The inbox index (control database).
@@ -159,7 +199,11 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         let (s, c, w, cs2) = (state.clone(), conn.id.clone(), workbook.to_string(), cs.clone());
         let op_id = p.operation_id.clone();
         tokio::task::spawn_blocking(move || {
-            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint });
+            // The inbox draws from this: what it writes and what it read (premise links between
+            // pending changesets), and what it moves.
+            let read: std::collections::BTreeSet<String> = cs2.effect.premises.iter().flat_map(|p| p.tables.iter().map(|t| t.table.to_lowercase())).collect();
+            let figures: Vec<Value> = cs2.effect.figures.iter().filter_map(|f| Some(json!({ "name": f.name, "unit": f.unit, "delta": f.delta()?, "before": f.before }))).collect();
+            let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures });
             s.auth.store.create_proposal(&cs2.id, &c, op_id.as_deref(), &w, "changeset", &cs2.title, &payload, cs2.effect.base_revision)
         })
         .await??;
@@ -183,12 +227,19 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
                     "decided_by": { "policy": { "rule": rule.id, "name": rule.name, "digest": rule.digest(), "space": conn.space_id } },
                     "base_revision": cs.effect.base_revision, "applied_revision": revision, "digest": cs.effect.digest,
                     "tables": alephgrid_core::changeset::effect_summary(&cs.effect), "op": cs.op,
+                    "premises_digest": super::premises::premises_digest(&cs.effect.premises), "figures": cs.effect.figures, "exposure": exposure,
                     "replay": "the effect digest and the stored op; revert within retention" }),
         );
     }
     notify(state, workbook, &cs.id, &cs.state);
     super::plane::changeset_event(state, workbook, &cs.id, &cs.state, Some(&cs.title), Some(&alephgrid_core::changeset::effect_summary(&cs.effect)));
     let mut v = view(workbook, &cs);
+    if !exposure.is_empty() {
+        v["exposure"] = super::exposure::for_agent(&exposure, numbers);
+    }
+    if dropped > 0 {
+        v["premises_note"] = json!(format!("This run read more than {} things in this workbook; only the newest {} are this change's evidence.", alephgrid_core::premises::MAX_PREMISES, alephgrid_core::premises::MAX_PREMISES));
+    }
     if let Some((rule, _)) = &auto {
         v["policy"] = json!({ "rule": { "id": rule.id, "name": rule.name, "action": rule.action, "digest": rule.digest() }, "auto_approved": true });
         if let Some(r) = &auto_receipt {
@@ -198,7 +249,10 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         return Ok(v);
     }
     let failed: Vec<&str> = cs.effect.failed_checks().map(|c| c.name.as_str()).collect();
-    v["note"] = if failed.is_empty() {
+    let over: Vec<String> = exposure.iter().filter(|l| l.over).map(|l| super::exposure::over_sentence(l, numbers)).collect();
+    v["note"] = if !over.is_empty() && failed.is_empty() {
+        json!(format!("Nothing has changed. It is recorded, but it cannot be approved while {}. Make it smaller, or wait for the budget's window to move on.", over.join("; and ")))
+    } else if failed.is_empty() {
         json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.")
     } else {
         json!(format!(
@@ -349,6 +403,16 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     } else {
         Route { rule: None, skipped: vec![] }
     };
+    // Exposure budgets (F3): no approval while the change goes past one of its agent's budgets.
+    if approve && current.state == "pending" {
+        if let Some(cid) = current.proposer.strip_prefix("agent:") {
+            let (s, c, w, cs) = (state.clone(), cid.to_string(), workbook.to_string(), current.clone());
+            let lines = tokio::task::spawn_blocking(move || super::exposure::lines(&s.auth.store, &c, &w, &cs.effect, &cs.id)).await??;
+            if let Some(l) = lines.iter().find(|l| l.over) {
+                bail!(crate::auth::conflict(format!("{}; it cannot be approved while it is past the budget. Reject it, or ask a space owner to change the budget", super::exposure::over_sentence(l, true))));
+            }
+        }
+    }
     let mut approvals: Vec<Approval> = Vec::new();
     match (approve, route.action(), &route.rule) {
         (true, Some(RuleAction::Block), Some(r)) => {
@@ -408,11 +472,17 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         }
     }
     let id2 = id.to_string();
+    let st = state.clone();
     let outcome = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<(Value, Option<u64>)> {
         if approve {
             // The owner's check: exactly the changeset and effect the person decided on.
             let current = wb.changeset(&id2)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
             grant.check(&current.id, &current.effect.digest)?;
+            // Premise pins (F1): the evidence it relied on is checked again in this write job,
+            // just before it applies; evidence that moved makes it stale, nothing is written.
+            if current.state == "pending" && super::premises::guard(&st, &w, wb, &current)?.is_some() {
+                return Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None));
+            }
             match wb.apply_changeset(&id2, grant.actor()) {
                 Ok(Ok((cs, c))) => Ok((view(&w, &cs), Some(c.revision))),
                 Ok(Err(_)) => Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None)),
@@ -461,6 +531,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         &p.actor(),
         json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
+                "premises_digest": v["premises_digest"], "figures": v["figures"],
                 "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
                 "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
                 "replay": if cs_state == "applied" { "the effect digest and the stored op; revert within retention" } else { "proof of the decision" } }),
@@ -666,10 +737,42 @@ pub mod routes {
             Ok((super::view(&w, &c), c))
         })
         .await?;
-        let (s, w) = (state.clone(), id.clone());
-        let policy = crate::http::blocking(move || policy_view(&s, &space.id, &w, &c)).await;
+        let (s, w, c2) = (state.clone(), id.clone(), c.clone());
+        let policy = crate::http::blocking(move || policy_view(&s, &space.id, &w, &c2)).await;
         if let Ok(pv) = policy {
             v["policy"] = pv;
+        }
+        // While it waits: its evidence checked against the data now (F1), and what it does to
+        // its agent's exposure budgets now (F3).
+        let (s, w) = (state.clone(), id.clone());
+        let live = crate::http::blocking(move || -> anyhow::Result<(Option<Value>, Option<Value>)> {
+            if c.state != "pending" && c.state != "applied" {
+                return Ok((None, None));
+            }
+            let premises = if c.effect.premises.is_empty() || c.state != "pending" {
+                None
+            } else {
+                let checks = s.get(&w)?.with_reader(|r| Ok(super::super::premises::evaluate(&s, &w, r, &c.effect.premises)))?;
+                let mut list = c.effect.premises.clone();
+                for (p, ch) in list.iter_mut().zip(checks) {
+                    p.check = Some(ch);
+                }
+                Some(super::super::premises::view_for_people(&list))
+            };
+            let exposure = match c.proposer.strip_prefix("agent:") {
+                Some(cid) => Some(json!(super::super::exposure::lines(&s.auth.store, cid, &w, &c.effect, &c.id)?)),
+                None => None,
+            };
+            Ok((premises, exposure))
+        })
+        .await;
+        if let Ok((premises, exposure)) = live {
+            if let Some(p) = premises {
+                v["premises"] = p;
+            }
+            if let Some(e) = exposure {
+                v["exposure"] = e;
+            }
         }
         Ok(Json(with_names(&state, v).await))
     }
@@ -778,8 +881,29 @@ pub mod routes {
                         out.push(json!({
                             "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
                             "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
+                            "figures": prop.payload.get("figures").cloned().unwrap_or(json!([])),
+                            "premise_tables": prop.payload.get("premise_tables").cloned().unwrap_or(json!([])),
                             "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
                         }));
+                    }
+                }
+                // Premise links (F1): approving A moves the evidence of every other pending
+                // changeset of the same workbook that read a table A writes.
+                let writes: Vec<std::collections::BTreeSet<String>> = out
+                    .iter()
+                    .map(|v| v["effect"].as_array().into_iter().flatten().filter_map(|t| t["table"].as_str().map(str::to_lowercase)).collect())
+                    .collect();
+                let reads: Vec<std::collections::BTreeSet<String>> = out
+                    .iter()
+                    .map(|v| v["premise_tables"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_lowercase)).collect())
+                    .collect();
+                let links: Vec<Vec<String>> = (0..out.len())
+                    .map(|a| (0..out.len()).filter(|&b| b != a && out[a]["workbook"] == out[b]["workbook"] && !writes[a].is_disjoint(&reads[b])).filter_map(|b| out[b]["changeset"].as_str().map(str::to_string)).collect())
+                    .collect();
+                for (v, l) in out.iter_mut().zip(links) {
+                    v["moves_premises_of"] = json!(l);
+                    if let Some(o) = v.as_object_mut() {
+                        o.remove("premise_tables");
                     }
                 }
                 // Approvals so far, for changesets a rule asks several people to approve.
