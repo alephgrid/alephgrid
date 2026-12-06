@@ -549,6 +549,22 @@ E1, live reads (`governance/postgres.rs`, `governance/sources.rs`,
   (deletes are invisible to it); otherwise it is taken back and the table read whole. Without a
   key the rows are replaced. Like refreshing a materialized table, a refresh keeps no undo
   copies and period locks do not stop it.
+- **Drift** (writes that skipped the ledger): the workbook keeps the source's rows as the last
+  read saw them, one MD5 per key and link (`_rf_source_rows`, made by the first read, no storage
+  format change; written when a table is linked and by every refresh). A refresh compares what
+  it reads with that baseline, not with the copy, so people's own edits to the copy are never
+  taken for changes at the source. Rows whose hash moved, keys that appeared and (on whole
+  reads) keys that went, minus rows that equal what one of the ledger's own write-backs or
+  reverts left there in the last day (`_rf_writebacks`, cast as the read was), are drift: who
+  changed them and when is unknown, which rows is known. The refresh's outcome and its `read`
+  receipt carry `drift` (counts and up to 100 keys); a refresh that finds any sets the link's
+  flag (`source_links.drift`, shown as "changed at source" in the explorer and as a note with
+  the keys in *Linked tables…* until an editor dismisses it with
+  `DELETE …/sources/{link}/drift`), writes a `source_drift` audit event naming the rows, logs a
+  warning and posts `source.drift` (counts only) to `--notify-webhook` when one is set. Links
+  made before this have no baseline; detection starts with their next whole read. Set-based:
+  hashes and anti-joins in the engine, cost O(rows read). Not done: change data capture from the
+  source's log, which would also name the writer and the time.
 - Schedule (`PUT …/sources/{link}/schedule {every_minutes}`, 5 to 10,080, editors): the server
   task wakes every 30 seconds, claims a due link with a conditional update in the control
   database (`source_links.next_refresh_at`, so two nodes never run the same one) and refreshes it

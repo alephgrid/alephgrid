@@ -85,6 +85,31 @@ pub struct LinkControl {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub isolation: Option<String>,
+    /// The last refresh found rows that changed at the source without a write-back of the
+    /// ledger (until a person dismisses it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub drift: Option<DriftReport>,
+}
+
+/// Rows that changed at the source outside the ledger, as the last refresh that found them
+/// reported it: who and when are unknown, which rows are known.
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct DriftReport {
+    /// When the refresh found it.
+    #[ts(type = "number")]
+    pub at: u64,
+    /// `full` or `incremental` (an incremental read cannot see deletes).
+    pub mode: String,
+    #[ts(type = "number")]
+    pub updated: u64,
+    #[ts(type = "number")]
+    pub inserted: u64,
+    #[ts(type = "number")]
+    pub deleted: u64,
+    pub keys: Vec<alephgrid_core::sources::DriftKey>,
+    /// Who ran the refresh (`schedule` for the scheduler).
+    pub by: String,
 }
 
 /// [`LinkControl::isolation`] for SERIALIZABLE write-backs.
@@ -119,10 +144,11 @@ fn control_row(r: &duckdb::Row) -> duckdb::Result<LinkControl> {
         last_error: r.get(7)?,
         reconcile: r.get(8)?,
         isolation: r.get(9)?,
+        drift: r.get::<_, Option<String>>(10)?.and_then(|d| serde_json::from_str(&d).ok()),
     })
 }
 
-const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile, isolation";
+const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile, isolation, drift";
 
 pub fn control(store: &crate::auth::Store, workbook: &str, link: &str) -> Result<LinkControl> {
     store.txn(|c| {
@@ -308,6 +334,32 @@ pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, ac
     Ok(v)
 }
 
+/// Flag rows that changed at the source outside the ledger (drift): on the link (shown in the
+/// explorer and *Linked tables…* until dismissed), as a `source_drift` audit event naming the
+/// rows, and to the notification webhook (counts only).
+pub(crate) async fn record_drift(state: &Shared, workbook: &str, link: &SourceLink, conn: &LakeConnection, report: &DriftReport) {
+    let (s, w, l, body) = (state.clone(), workbook.to_string(), link.id.clone(), serde_json::to_string(report).unwrap_or_default());
+    let detail = json!({ "link": link.id, "table": link.table, "source": format!("{}: {}", conn.name, link.qualified()), "mode": report.mode,
+                         "updated": report.updated, "inserted": report.inserted, "deleted": report.deleted, "keys": report.keys,
+                         "note": "changed at the source without a write-back of the ledger; who and when are unknown" });
+    let (space, actor, d2) = (conn.space_id.clone(), report.by.clone(), detail.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = s.auth.store.txn(|c| {
+            c.execute("UPDATE source_links SET drift = ? WHERE workbook = ? AND link_id = ?", params![body, w, l])?;
+            Ok(())
+        });
+        let _ = s.auth.store.audit(&crate::auth::store::Audit { actor: &actor, action: "source_drift", org_id: None, space_id: Some(&space), workbook: Some(&w), denied: false, detail: d2 });
+    })
+    .await;
+    tracing::warn!(workbook, link = %link.id, source = %link.qualified(), "rows changed at the source without a write-back of the ledger: {} updated, {} added, {} deleted", report.updated, report.inserted, report.deleted);
+    super::plane::source_event(
+        state,
+        "source.drift",
+        workbook,
+        json!({ "link": link.id, "table": link.table, "updated": report.updated, "inserted": report.inserted, "deleted": report.deleted, "mode": report.mode }),
+    );
+}
+
 /// The source evidence of a read (see `targets::SourceEvidence`): where the source was when it
 /// was read and how many rows it had.
 pub(crate) fn read_evidence(target: &str, connection: &str, object: &str, snapshot: Option<&str>, rows: u64) -> Value {
@@ -396,6 +448,12 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
         drop_scratch(&file);
         match merged {
             Ok((out, revision)) => {
+                // Rows that changed at the source without a write-back of the ledger: flagged
+                // on the link, in the audit log and to the notification webhook.
+                if let Some(d) = out.drift.as_ref().filter(|d| d.total() > 0) {
+                    let report = DriftReport { at: crate::auth::now_ms(), mode: mode.to_string(), updated: d.updated, inserted: d.inserted, deleted: d.deleted, keys: d.keys.clone(), by: actor.to_string() };
+                    record_drift(state, workbook, link, conn, &report).await;
+                }
                 let changed = out.inserted + out.updated + out.deleted > 0;
                 if changed {
                     if let Ok(h) = state.get(workbook) {
@@ -406,6 +464,7 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
                 let body = json!({ "action": "source_refreshed", "table": out.table, "link": link.id, "mode": mode, "inserted": out.inserted, "updated": out.updated, "deleted": out.deleted,
                                    "source_ref": { "connection": conn.id, "kind": "postgres", "source": link.qualified(), "snapshot": read.snapshot, "rows": read.source_rows, "read": read.rows },
                                    "source_evidence": read_evidence("postgres", &conn.id, &link.qualified(), Some(read.snapshot.as_str()), read.source_rows),
+                                   "drift": out.drift,
                                    "revision": revision, "replay": "a Postgres read is pinned by its snapshot marker and row count; the source has no time travel" });
                 let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
                 // Every read a person asked for, and every read that changed rows, is receipted.
@@ -836,6 +895,26 @@ pub mod routes {
         .await?;
         state.auth.record(&p, "source_schedule_set", &space, &id, json!({ "link": link, "every_minutes": b.every_minutes }));
         Ok(Json(json!(control)))
+    }
+
+    /// `DELETE /api/workbooks/{id}/sources/{link}/drift`: dismiss the flag that rows changed at
+    /// the source outside the ledger, once a person looked into it (editors, people; audited).
+    pub async fn dismiss_drift(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
+        let space = allowed(&state, &p, &id, Cap::Edit).await?;
+        person(&p, "dismiss a drift flag")?;
+        let (s, w, l) = (state.clone(), id.clone(), link.clone());
+        let found = blocking(move || {
+            s.auth.store.txn(|c| {
+                let n = c.execute("UPDATE source_links SET drift = NULL WHERE workbook = ? AND link_id = ? AND drift IS NOT NULL", duckdb::params![w, l])?;
+                Ok(n > 0)
+            })
+        })
+        .await?;
+        if !found {
+            return Err(crate::auth::not_found("no drift flag on this linked table").into());
+        }
+        state.auth.record(&p, "source_drift_dismissed", &space, &id, json!({ "link": link }));
+        Ok(StatusCode::NO_CONTENT)
     }
 
     /// `DELETE /api/workbooks/{id}/sources/{link}`: forget the link; the table stays as it is

@@ -29,6 +29,8 @@ export const sourcesApi = {
     http<{ source: string; guarantee?: string; receipt?: Receipt }>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`, { enabled, isolation }),
   schedule: (wb: string, link: string, every_minutes: number | null) => http<unknown>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/schedule`, { every_minutes }),
   unlink: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}`),
+  /** Dismiss the flag that rows changed at the source outside the ledger. */
+  dismissDrift: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/drift`),
 };
 
 const KIND_LABEL: Record<string, string> = {
@@ -37,6 +39,17 @@ const KIND_LABEL: Record<string, string> = {
 
 /** Kinds whose linked tables are cell ranges with a header row. */
 const SHEETS = new Set(["google_sheets", "excel_online"]);
+
+/** Rows changed at the source outside the ledger, in a sentence: "3 rows changed, 1 went". */
+export function driftText(t: LinkedTable): string | null {
+  const d = t.control.drift;
+  if (!d) return null;
+  const parts: string[] = [];
+  if (d.updated) parts.push(`${formatCount(d.updated)} row${d.updated === 1 ? "" : "s"} changed`);
+  if (d.inserted) parts.push(`${formatCount(d.inserted)} added`);
+  if (d.deleted) parts.push(`${formatCount(d.deleted)} deleted`);
+  return parts.join(", ");
+}
 
 /** "3 min ago", "2 h ago", or the day. */
 export function ago(ms: number): string {
@@ -50,6 +63,7 @@ export function ago(ms: number): string {
 /** Freshness in a few words: "read 3 min ago" (with a warning when the last refresh failed). */
 export function freshness(t: LinkedTable): string {
   const read = `read ${ago(t.link.refreshed_at)}`;
+  if (t.control.drift) return `${read} · changed at the source outside the ledger`;
   if (t.control.reconcile) return `${read} · catching up with the source`;
   if (t.control.last_error) return `${read} · last refresh failed`;
   return read;
@@ -118,12 +132,13 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
     actions.push(act("Refresh", async () => {
       const r = await sourcesApi.refresh(workbook, t.link.id);
       const o = r.outcome;
-      toast(`${o.table}: ${o.mode} read, +${o.inserted} ~${o.updated} −${o.deleted}`, "success");
+      toast(`${o.table}: ${o.mode} read, +${o.inserted} ~${o.updated} −${o.deleted}${driftedText(o)}`, o.drift && driftTotal(o) ? "info" : "success");
     }, "Read the source again; only changed rows when it can"));
     if (t.link.kind === "postgres") {
       actions.push(act("Read whole", async () => {
         const r = await sourcesApi.refresh(workbook, t.link.id, true);
-        toast(`${r.outcome.table}: read whole, +${r.outcome.inserted} ~${r.outcome.updated} −${r.outcome.deleted}`, "success");
+        const o = r.outcome;
+        toast(`${o.table}: read whole, +${o.inserted} ~${o.updated} −${o.deleted}${driftedText(o)}`, o.drift && driftTotal(o) ? "info" : "success");
       }));
     }
     actions.push(act("Schedule…", async () => {
@@ -177,7 +192,24 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
     t.control.writeback ? el("p", { class: "muted check-detail" }, `Guarantee: ${t.guarantee}.`) : null,
     t.control.last_error ? el("p", { class: "check-detail rv-margin-note" }, `The last refresh failed: ${t.control.last_error}`) : null,
     t.control.reconcile ? el("p", { class: "check-detail rv-margin-note" }, "A change reached the source but not this workbook; the next refresh brings it in.") : null,
+    driftNote(workbook, t, editor, redraw, near),
     actions.length ? el("div", { class: "agent-actions" }, ...actions) : null);
+}
+
+/** Rows that changed at the source without a write-back of the ledger (drift): which rows,
+ *  when it was found, and who and when are unknown. Editors dismiss it once they looked. */
+function driftNote(workbook: string, t: LinkedTable, editor: boolean, redraw: () => Promise<void>, near: HTMLElement): HTMLElement | null {
+  const d = t.control.drift;
+  if (!d) return null;
+  const keys = d.keys.slice(0, 12).map((k) => `${k.key} (${k.kind})`).join(", ");
+  const more = d.updated + d.inserted + d.deleted > 12 ? ", …" : "";
+  return el("div", { class: "check-detail rv-margin-note", role: "note" },
+    el("p", {}, el("strong", {}, "Changed at the source outside the ledger: "), `${driftText(t)}. Found by the ${d.mode} read ${ago(d.at)}${d.by === "schedule" ? " (scheduled)" : ""}. Who changed them and when is not known; no receipt covers them.`),
+    keys ? el("p", { class: "mono muted" }, `${keys}${more}`) : null,
+    d.mode === "incremental" ? el("p", { class: "muted" }, "Reads of changed rows cannot see deleted rows; Read whole checks those too.") : null,
+    editor ? el("div", { class: "agent-actions" }, el("button", { class: "btn btn-small", type: "button", onclick: async () => {
+      try { await sourcesApi.dismissDrift(workbook, t.link.id); toast("Dismissed; the audit log keeps the finding", "success"); await redraw(); } catch (e) { toastError(e, near); }
+    } }, "Dismiss")) : null);
 }
 
 /** "Linked tables…": every linked table of the workbook. `editor`: may refresh, schedule and

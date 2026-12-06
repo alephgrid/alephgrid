@@ -54,6 +54,39 @@ fn a_full_refresh_merges_by_key_and_keeps_row_ids() {
 }
 
 #[test]
+fn a_refresh_flags_rows_that_changed_at_the_source_without_the_ledger() {
+    let (mut t, id) = linked();
+    // A person's own edit of the copy is not a change at the source.
+    t.wb.sql_change("UPDATE orders SET status = 'local' WHERE id = 4", &[]).unwrap();
+    // The ledger wrote row 2 back to the source; what the source returned is kept.
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|rows| Ok(SourceWrite { record: json!({ "transaction": "1" }), images: Some(rows.clone()) })))
+        .unwrap()
+        .expect("applied");
+    // At the source now: row 2 as the ledger left it, row 5 changed by someone else, row 7
+    // gone, row 500 new, row 4 as it was.
+    let file = parquet(
+        &t,
+        "drift.parquet",
+        "SELECT i::BIGINT AS id, CASE WHEN i = 2 THEN 'held' WHEN i = 5 THEN 'other' WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount
+         FROM (SELECT * FROM range(1, 101) UNION ALL SELECT 500) r(i) WHERE i <> 7",
+    );
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("40:41:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let d = out.drift.expect("compared with the source as the last read saw it");
+    assert_eq!((d.updated, d.inserted, d.deleted), (1, 1, 1), "{d:?}");
+    let has = |k: &str, kind: &str| d.keys.iter().any(|x| x.key == k && x.kind == kind);
+    assert!(has("id=5", "updated") && has("id=500", "inserted") && has("id=7", "deleted"), "{d:?}");
+    // Reading the same again finds nothing new.
+    let again = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("41:42:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    assert_eq!(again.drift.map(|d| d.total()), Some(0));
+    // An incremental read sees changed rows only, never deletes.
+    let delta = parquet(&t, "delta2.parquet", "SELECT 9::BIGINT AS id, 'moved' AS status, 13.50::DECIMAL(12,2) AS amount");
+    let inc = t.wb.refresh_source(&id, &delta, RefreshFacts { mode: "incremental", snapshot: Some("42:43:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let d = inc.drift.unwrap();
+    assert_eq!((d.updated, d.deleted), (1, 0));
+}
+
+#[test]
 fn an_incremental_refresh_that_misses_deletes_is_taken_back() {
     let (mut t, id) = linked();
     // Only changed rows come in; the source says it has 99 rows (one was deleted), the merge

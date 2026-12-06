@@ -611,6 +611,11 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
     .await;
     drop_scratch(&file);
     let (out, revision) = merged?;
+    // Rows that changed at the source without a write-back of the ledger (sources.rs).
+    if let Some(d) = out.drift.as_ref().filter(|d| d.total() > 0) {
+        let report = super::sources::DriftReport { at: crate::auth::now_ms(), mode: "full".into(), updated: d.updated, inserted: d.inserted, deleted: d.deleted, keys: d.keys.clone(), by: actor.to_string() };
+        super::sources::record_drift(state, workbook, link, conn, &report).await;
+    }
     let changed = out.inserted + out.updated + out.deleted > 0;
     if changed {
         if let Ok(h) = state.get(workbook) {
@@ -621,6 +626,7 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
     let body = json!({ "action": "source_refreshed", "table": out.table, "link": link.id, "mode": "full", "inserted": out.inserted, "updated": out.updated, "deleted": out.deleted,
                        "source_ref": { "connection": conn.id, "kind": kind, "source": link.qualified(), "snapshot": read.snapshot, "rows": read.source_rows, "read": read.rows },
                        "source_evidence": super::sources::read_evidence(&kind, &conn.id, &link.qualified(), Some(read.snapshot.as_str()), read.source_rows),
+                       "drift": out.drift,
                        "revision": revision, "replay": read.replay });
     let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
     if changed || actor != "schedule" {

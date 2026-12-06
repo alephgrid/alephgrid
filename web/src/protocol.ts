@@ -1447,7 +1447,34 @@ export type RefreshOutcome = { table: string, mode: string, inserted: number, up
 /**
  * Rows in the table after it.
  */
-rows: number, };
+rows: number, 
+/**
+ * Rows that changed at the source since the last read without a write-back of the ledger
+ * (drift); `None` when there was nothing to compare with (the first read with a baseline,
+ * or a source without a key).
+ */
+drift?: Drift, };
+
+export type Drift = { 
+/**
+ * Rows whose values changed at the source.
+ */
+updated: number, 
+/**
+ * Rows that appeared at the source.
+ */
+inserted: number, 
+/**
+ * Rows that went at the source (seen by whole reads only).
+ */
+deleted: number, 
+/**
+ * Up to [`DRIFT_KEYS_SHOWN`] of them, as people read a key (`id=17`, `(region=EU, id=17)`),
+ * each with how it changed (`updated`, `inserted`, `deleted`).
+ */
+keys: Array<DriftKey>, };
+
+export type DriftKey = { key: string, kind: string, };
 
 export type LinkControl = { 
 /**
@@ -1471,7 +1498,26 @@ reconcile: boolean,
  * (the default: locked `FOR SHARE` and compared with the copy) or `serializable` (the
  * source's serializable isolation, which also catches rows that appeared).
  */
-isolation?: string, };
+isolation?: string, 
+/**
+ * The last refresh found rows that changed at the source without a write-back of the
+ * ledger (until a person dismisses it).
+ */
+drift?: DriftReport, };
+
+export type DriftReport = { 
+/**
+ * When the refresh found it.
+ */
+at: number, 
+/**
+ * `full` or `incremental` (an incremental read cannot see deletes).
+ */
+mode: string, updated: number, inserted: number, deleted: number, keys: Array<DriftKey>, 
+/**
+ * Who ran the refresh (`schedule` for the scheduler).
+ */
+by: string, };
 
 export type LinkedTable = { link: SourceLink, control: LinkControl, 
 /**

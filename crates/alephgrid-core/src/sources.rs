@@ -159,7 +159,50 @@ pub struct RefreshOutcome {
     /// Rows in the table after it.
     #[ts(type = "number")]
     pub rows: u64,
+    /// Rows that changed at the source since the last read without a write-back of the ledger
+    /// (drift); `None` when there was nothing to compare with (the first read with a baseline,
+    /// or a source without a key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub drift: Option<Drift>,
 }
+
+/// Rows that changed at the source since the last read, by a writer other than the ledger:
+/// who and when are unknown, which rows are known (by key).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct Drift {
+    /// Rows whose values changed at the source.
+    #[ts(type = "number")]
+    pub updated: u64,
+    /// Rows that appeared at the source.
+    #[ts(type = "number")]
+    pub inserted: u64,
+    /// Rows that went at the source (seen by whole reads only).
+    #[ts(type = "number")]
+    pub deleted: u64,
+    /// Up to [`DRIFT_KEYS_SHOWN`] of them, as people read a key (`id=17`, `(region=EU, id=17)`),
+    /// each with how it changed (`updated`, `inserted`, `deleted`).
+    pub keys: Vec<DriftKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DriftKey {
+    pub key: String,
+    pub kind: String,
+}
+
+impl Drift {
+    pub fn total(&self) -> u64 {
+        self.updated + self.inserted + self.deleted
+    }
+}
+
+/// Drifted keys a refresh names.
+pub const DRIFT_KEYS_SHOWN: usize = 100;
+
+/// How far back write-backs of the ledger count as explaining a change at the source: a
+/// refresh's read may have started before a write-back it did not see committed.
+const LEDGER_WINDOW_MS: u64 = 24 * 3600 * 1000;
 
 /// An incremental merge left the table with another row count than the source has (rows were
 /// deleted at the source, which reading changed rows cannot see). Nothing was kept; read the
@@ -418,8 +461,178 @@ pub(crate) fn rename_column(conn: &Connection, table: &str, from: &str, to: &str
 /// A dropped table takes its link with it.
 pub(crate) fn forget_table(conn: &Connection, table: &str) -> Result<()> {
     if exists(conn)? {
+        for l in links(conn)?.into_iter().filter(|l| l.table.eq_ignore_ascii_case(table)) {
+            if baseline_exists(conn, &l.id)? {
+                conn.execute("DELETE FROM _rf_source_rows WHERE link = ?", params![l.id])?;
+            }
+        }
         conn.execute("DELETE FROM _rf_sources WHERE lower(table_name) = lower(?)", params![table])?;
     }
+    Ok(())
+}
+
+// ------------------------------------------------------------------ drift
+
+/// The source's rows as the last read saw them: one hash per key and link (made by the first
+/// read, no storage format change). `k` is the key's values as text, joined by U+001F; `h` an
+/// MD5 over every linked column's text (NULL told apart from any text). A refresh compares what
+/// it reads with this, not with the copy, so people's own edits to the copy are never taken for
+/// changes at the source.
+const BASELINE_DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_source_rows (link VARCHAR NOT NULL, k VARCHAR NOT NULL, h VARCHAR NOT NULL)";
+
+const SEP: char = '\u{1f}';
+
+fn key_expr(alias: &str, key: &[&str]) -> String {
+    format!("concat_ws(chr(31), {})", key.iter().map(|k| format!("CAST({alias}.{} AS VARCHAR)", ident(k))).collect::<Vec<_>>().join(", "))
+}
+
+fn hash_expr(alias: &str, columns: &[String]) -> String {
+    format!("md5(concat_ws(chr(31), {}))", columns.iter().map(|c| format!("coalesce('v' || CAST({alias}.{} AS VARCHAR), 'n')", ident(c))).collect::<Vec<_>>().join(", "))
+}
+
+fn baseline_exists(conn: &Connection, link: &str) -> Result<bool> {
+    let exists = conn.query_row(
+        "SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_rf_source_rows'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    Ok(exists && conn.query_row("SELECT count(*) > 0 FROM (SELECT 1 FROM _rf_source_rows WHERE link = ? LIMIT 1)", params![link], |r| r.get::<_, bool>(0))?)
+}
+
+/// Replace the link's baseline with the rows of `relation` (columns named as the table's).
+fn rebuild_baseline(conn: &Connection, link: &SourceLink, relation: &str) -> Result<()> {
+    let key: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> = link.columns.iter().map(|c| c.name.clone()).collect();
+    conn.execute_batch(BASELINE_DDL)?;
+    conn.execute("DELETE FROM _rf_source_rows WHERE link = ?", params![link.id])?;
+    conn.execute(&format!("INSERT INTO _rf_source_rows SELECT ?, {}, {} FROM {relation} x", key_expr("x", &key), hash_expr("x", &names)), params![link.id])?;
+    Ok(())
+}
+
+/// One key as people read it, from its baseline text: `id=17` or `(region=EU, id=17)`.
+fn key_label(link: &SourceLink, k: &str) -> String {
+    let names: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.source.as_str()).collect();
+    let parts: Vec<String> = names.iter().zip(k.split(SEP)).map(|(n, v)| format!("{n}={v}")).collect();
+    if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(", ")) }
+}
+
+/// The rows the ledger's own write-backs left at the source for `link` lately (from
+/// `_rf_writebacks`): their images as the source returned them, and the keys they deleted.
+fn ledger_images(conn: &Connection, link: &SourceLink, since: u64) -> Result<(Vec<Vec<Option<String>>>, Vec<Vec<Option<String>>>)> {
+    let (mut kept, mut gone) = (Vec::new(), Vec::new());
+    if !writebacks_exist(conn)? {
+        return Ok((kept, gone));
+    }
+    let mut s = conn.prepare("SELECT rows FROM _rf_writebacks WHERE at >= ? AND rows IS NOT NULL")?;
+    let docs: Vec<String> = s.query_map(params![since as i64], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<Vec<_>>>()?;
+    for d in docs {
+        let Some(rows) = serde_json::from_str::<serde_json::Value>(&d).ok().and_then(|v| WritebackRows::from_json(&v)) else { continue };
+        if !rows.table.eq_ignore_ascii_case(&link.table) || rows.columns.len() != link.columns.len() {
+            continue;
+        }
+        for r in rows.rows {
+            match r.kind {
+                RowKind::Delete => gone.push(r.before),
+                _ => kept.push(r.after),
+            }
+        }
+    }
+    Ok((kept, gone))
+}
+
+/// What changed at the source since the baseline without a write-back of the ledger, comparing
+/// the incoming read (`incoming`, typed as the table) with the baseline. `full`: the read has
+/// every row, so missing keys went at the source. `None` without a key or a baseline.
+fn drift_of(conn: &Connection, link: &SourceLink, incoming: &str, types: &[String], full: bool) -> Result<Option<Drift>> {
+    let key: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect();
+    if key.is_empty() || !baseline_exists(conn, &link.id)? {
+        return Ok(None);
+    }
+    let names: Vec<String> = link.columns.iter().map(|c| c.name.clone()).collect();
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE _rf_drift_in AS SELECT {} AS k, {} AS h FROM {incoming} x;",
+        key_expr("x", &key),
+        hash_expr("x", &names)
+    ))?;
+    // What the ledger itself left at the source: those rows are expected, not drift.
+    let (kept, gone) = ledger_images(conn, link, link.refreshed_at.saturating_sub(LEDGER_WINDOW_MS))?;
+    let cols: Vec<String> = (0..names.len()).map(|i| format!("c{i} VARCHAR")).collect();
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE _rf_drift_kept ({c}); CREATE OR REPLACE TEMP TABLE _rf_drift_gone ({c});",
+        c = cols.join(", ")
+    ))?;
+    for (table, rows) in [("_rf_drift_kept", &kept), ("_rf_drift_gone", &gone)] {
+        if rows.is_empty() {
+            continue;
+        }
+        let marks = vec!["?"; names.len()].join(", ");
+        let mut ins = conn.prepare(&format!("INSERT INTO temp.{table} VALUES ({marks})"))?;
+        for r in rows {
+            let vals: Vec<Option<String>> = (0..names.len()).map(|i| r.get(i).cloned().flatten()).collect();
+            ins.execute(duckdb::params_from_iter(vals.iter()))?;
+        }
+    }
+    // The ledger's images are the source's text: cast them as the read was.
+    let typed = |t: &str| -> String {
+        let casts: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("TRY_CAST(c{i} AS {}) AS {}", types.get(i).map(String::as_str).unwrap_or("VARCHAR"), ident(n))).collect();
+        format!("(SELECT {} FROM temp.{t})", casts.join(", "))
+    };
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE _rf_drift_expected AS SELECT {} AS k, {} AS h FROM {} x;
+         CREATE OR REPLACE TEMP TABLE _rf_drift_deleted AS SELECT {} AS k FROM {} x;",
+        key_expr("x", &key),
+        hash_expr("x", &names),
+        typed("_rf_drift_kept"),
+        key_expr("x", &key),
+        typed("_rf_drift_gone"),
+    ))?;
+    let expected = "NOT EXISTS (SELECT 1 FROM temp._rf_drift_expected e WHERE e.k = n.k AND e.h = n.h)";
+    let updated = format!("SELECT n.k FROM temp._rf_drift_in n JOIN _rf_source_rows b ON b.link = ? AND b.k = n.k WHERE b.h <> n.h AND {expected}");
+    let inserted = format!("SELECT n.k FROM temp._rf_drift_in n WHERE NOT EXISTS (SELECT 1 FROM _rf_source_rows b WHERE b.link = ? AND b.k = n.k) AND {expected}");
+    let deleted = "SELECT b.k FROM _rf_source_rows b WHERE b.link = ? AND NOT EXISTS (SELECT 1 FROM temp._rf_drift_in n WHERE n.k = b.k)
+                   AND NOT EXISTS (SELECT 1 FROM temp._rf_drift_deleted d WHERE d.k = b.k)";
+    let count = |q: &str| -> Result<u64> { Ok(conn.query_row(&format!("SELECT count(*) FROM ({q})"), params![link.id], |r| r.get::<_, i64>(0))? as u64) };
+    let sample = |q: &str, n: usize| -> Result<Vec<String>> {
+        let mut s = conn.prepare(&format!("SELECT k FROM ({q}) ORDER BY k LIMIT {n}"))?;
+        let r = s.query_map(params![link.id], |r| r.get::<_, String>(0))?;
+        Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
+    };
+    let mut d = Drift { updated: count(&updated)?, inserted: count(&inserted)?, deleted: if full { count(deleted)? } else { 0 }, keys: vec![] };
+    for (q, kind, on) in [(updated.as_str(), "updated", true), (inserted.as_str(), "inserted", true), (deleted, "deleted", full)] {
+        let room = DRIFT_KEYS_SHOWN.saturating_sub(d.keys.len());
+        if !on || room == 0 {
+            continue;
+        }
+        d.keys.extend(sample(q, room)?.into_iter().map(|k| DriftKey { key: key_label(link, &k), kind: kind.into() }));
+    }
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp._rf_drift_in; DROP TABLE IF EXISTS temp._rf_drift_kept; DROP TABLE IF EXISTS temp._rf_drift_gone;
+         DROP TABLE IF EXISTS temp._rf_drift_expected; DROP TABLE IF EXISTS temp._rf_drift_deleted;",
+    )?;
+    Ok(Some(d))
+}
+
+/// Bring the baseline up to the read just merged: a whole read replaces it, a read of changed
+/// rows replaces their keys.
+fn update_baseline(conn: &Connection, link: &SourceLink, incoming: &str, full: bool) -> Result<()> {
+    let key: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect();
+    if key.is_empty() {
+        return Ok(());
+    }
+    if full {
+        return rebuild_baseline(conn, link, incoming);
+    }
+    if !baseline_exists(conn, &link.id)? {
+        // A read of changed rows cannot make a first baseline, and the copy may hold people's
+        // own edits: drift detection starts with the next whole read.
+        return Ok(());
+    }
+    let names: Vec<String> = link.columns.iter().map(|c| c.name.clone()).collect();
+    conn.execute(&format!("DELETE FROM _rf_source_rows WHERE link = ? AND k IN (SELECT {} FROM {incoming} x)", key_expr("x", &key)), params![link.id])?;
+    conn.execute(&format!("INSERT INTO _rf_source_rows SELECT ?, {}, {} FROM {incoming} x", key_expr("x", &key), hash_expr("x", &names)), params![link.id])?;
     Ok(())
 }
 
@@ -495,6 +708,8 @@ impl Workbook {
                 )?;
                 let info = wb.table_info(&info.name)?;
                 let saved = links(&wb.conn)?.into_iter().find(|l| l.id == id).ok_or_else(|| anyhow!("the link vanished"))?;
+                // The source as this read saw it: what later refreshes compare with (drift).
+                rebuild_baseline(&wb.conn, &saved, &format!("main.{}", ident(&info.name)))?;
                 Ok((info, saved))
             })
         })
@@ -508,6 +723,9 @@ impl Workbook {
         self.acting_as(by, |wb| {
             wb.mutating("unlink_source", None, |wb| {
                 wb.conn.execute("DELETE FROM _rf_sources WHERE id = ?", params![id])?;
+                if baseline_exists(&wb.conn, id)? {
+                    wb.conn.execute("DELETE FROM _rf_source_rows WHERE link = ?", params![id])?;
+                }
                 Ok(true)
             })
         })
@@ -571,6 +789,10 @@ impl Workbook {
                 let casts: Vec<String> = file_cols.iter().zip(&names).map(|(f, n)| format!("CAST({} AS {}) AS {}", ident(f), type_of(n), ident(n))).collect();
                 wb.conn.execute_batch(&format!("CREATE OR REPLACE TEMP TABLE {INCOMING} AS SELECT {} FROM ({select});", casts.join(", ")))?;
                 let inc = format!("temp.{INCOMING}");
+                // Drift: what changed at the source since the last read without a write-back of
+                // the ledger, against the baseline (before the copy is merged).
+                let types: Vec<String> = names.iter().map(|n| type_of(n)).collect();
+                let drift = drift_of(&wb.conn, &link, &inc, &types, !incremental)?;
                 let meta = storage::table_meta(&wb.conn, &table)?;
                 let (mut updated, mut deleted) = (0u64, 0u64);
                 if key.is_empty() {
@@ -604,6 +826,7 @@ impl Workbook {
                     ),
                     [],
                 )? as u64;
+                update_baseline(&wb.conn, &link, &inc, !incremental)?;
                 wb.conn.execute_batch(&format!("DROP TABLE {inc};"))?;
                 let rows: u64 = wb.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))? as u64;
                 if incremental && rows != expect {
@@ -621,7 +844,7 @@ impl Workbook {
                     "UPDATE _rf_sources SET snapshot = ?, high_water = ?, source_rows = ?, refreshed_at = ?, refreshed_by = ?, refresh_mode = ? WHERE id = ?",
                     params![snapshot, keep_high, expect as i64, storage::now_ms() as i64, by, mode, id],
                 )?;
-                Ok(RefreshOutcome { table: table.clone(), mode: mode.clone(), inserted, updated, deleted, rows })
+                Ok(RefreshOutcome { table: table.clone(), mode: mode.clone(), inserted, updated, deleted, rows, drift })
             })
         })
     }

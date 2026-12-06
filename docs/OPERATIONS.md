@@ -574,7 +574,9 @@ PostgreSQL database. Without `--control-db`, nodes share revocations only.
 ### Notifications and receipt anchoring
 
 - `--notify-webhook URL` posts an event when an agent proposes a change and when a person
-  decides: ids, state, title, row counts and the review link, never rows. Each carries an
+  decides: ids, state, title, row counts and the review link, never rows. It also posts
+  `source.drift` when a refresh finds rows of a linked table that changed at the source without
+  a write-back of the ledger (counts only). Each carries an
   `Alephgrid-Ticket` header (audience = the URL, scope `notify`, `body_sha256` of the body);
   check it with the server's `/.well-known/alephgrid/keys.json`.
 - `--anchor-url URL` posts the receipt chain's head (sequence number and hash, signed with the
@@ -689,6 +691,12 @@ When something goes wrong:
   again.
 - **A refresh fails with "the columns … changed"**: the table's shape changed in Postgres. Link
   it again (as a new table), then drop the old one.
+- **"Changed at the source outside the ledger"** (explorer, *Linked tables…*): a refresh found
+  rows that changed in Postgres since the last read without a write-back of this server. Who
+  and when are not known; the note lists the keys, and the audit log has a `source_drift` event
+  with them. With `--notify-webhook` set, a `source.drift` event is posted (counts only). Look
+  into it in Postgres (its logs, or the application that writes the table), then *Dismiss*.
+  Reads of changed rows cannot see deleted rows; *Read whole* checks those too.
 - **"written to the source … but the workbook could not record it"**: Postgres has the change,
   the workbook does not. The server logs it at error level (`write-back committed at the source
   but the workbook could not record it`), records `writeback_unreconciled` in the audit log and

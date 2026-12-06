@@ -71,6 +71,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("POST", "/api/workbooks/{id}/sources/{link}/refresh", "workbooks", "Read a linked table again and merge it by key", "session", "write"),
     ("PUT", "/api/workbooks/{id}/sources/{link}/writeback", "workbooks", "Turn write-back to the source on or off (owners; receipt)", "session", "decide"),
     ("PUT", "/api/workbooks/{id}/sources/{link}/schedule", "workbooks", "Schedule refreshes of a linked table", "session", "write"),
+    ("DELETE", "/api/workbooks/{id}/sources/{link}/drift", "workbooks", "Dismiss the flag that rows changed at the source outside the ledger", "session", "write"),
     ("GET", "/api/orgs", "orgs", "List orgs", "session", "read"),
     ("POST", "/api/orgs", "orgs", "Create org", "session", "write"),
     ("PATCH", "/api/orgs/{id}", "orgs", "Rename org", "session", "write"),

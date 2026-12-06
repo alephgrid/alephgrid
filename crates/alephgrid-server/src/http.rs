@@ -259,6 +259,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/sources/{link}/refresh", post(crate::governance::sources::routes::refresh))
         .route("/api/workbooks/{id}/sources/{link}/writeback", axum::routing::put(crate::governance::sources::routes::writeback))
         .route("/api/workbooks/{id}/sources/{link}/schedule", axum::routing::put(crate::governance::sources::routes::schedule))
+        .route("/api/workbooks/{id}/sources/{link}/drift", axum::routing::delete(crate::governance::sources::routes::dismiss_drift))
         .route("/api/orgs", get(crate::auth::routes::list_orgs).post(crate::auth::routes::create_org))
         .route("/api/orgs/{id}", patch(crate::auth::routes::rename_org))
         .route("/api/orgs/{id}/members", get(crate::auth::routes::org_members))

@@ -62,6 +62,16 @@ pub fn ledger_event(state: &Shared, kind: &str, detail: Value) {
     send(state, &url, "ledger", event);
 }
 
+/// Send an event about a linked table (`source.drift`: rows changed at its source without a
+/// write-back of the ledger) to the notification webhook, if one is set (fire and forget).
+/// Counts and ids only, never rows or keys.
+pub fn source_event(state: &Shared, kind: &str, workbook: &str, detail: Value) {
+    let Some(url) = state.config.notify_webhook.clone() else { return };
+    let base = state.auth.config.public_url.clone().unwrap_or_default();
+    let event = json!({ "type": kind, "workbook": workbook, "detail": detail, "workbook_url": format!("{base}/w/{workbook}"), "at_ms": crate::auth::now_ms() });
+    send(state, &url, &format!("workbook:{workbook}"), event);
+}
+
 /// Post `event` with a `notify` ticket for `subject` (fire and forget).
 fn send(state: &Shared, url: &str, subject: &str, event: Value) {
     let Some(tickets) = state.auth.tickets.as_ref() else { return };

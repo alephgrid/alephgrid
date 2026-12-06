@@ -922,7 +922,9 @@ export class WorkbookScreen {
     this.explorerEl.replaceChildren(...[
       section("Tables", this.tables.map((t) => {
         const linked = this.linked.get(t.name);
-        return item("table", t.name, linked ? `${formatCompact(t.row_count)} · linked` : `${formatCompact(t.row_count)} rows`, a?.kind === "table" && a.name === t.name, () => void this.openTable(t.name),
+        // Drift: rows changed at the source outside the ledger since the last read.
+        const meta = linked ? `${formatCompact(t.row_count)} · linked${linked.control.drift ? " · changed at source" : ""}` : `${formatCompact(t.row_count)} rows`;
+        return item("table", t.name, meta, a?.kind === "table" && a.name === t.name, () => void this.openTable(t.name),
           `${t.name} · ${formatCount(t.row_count)} rows · ${t.column_count} columns${linked ? ` · linked to ${linked.link.schema}.${linked.link.source_table}, ${freshness(linked)}` : ""}`);
       }), "Import a file to add a table.", ["Add a table from a file", () => this.fileInput.click()]),
       section("Sheets", this.sheets.map((sh) => item("sheet", sh.name, "", a?.kind === "sheet" && a.index === sh.index,

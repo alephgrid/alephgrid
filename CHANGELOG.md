@@ -143,6 +143,11 @@ feature included.
 
 ### Data where it lives
 
+- **Drift detection on linked tables.** A refresh compares what it reads with the source as the
+  last read saw it and flags rows that changed there without a write-back of the ledger: which
+  rows, never who or when. The explorer marks the table, *Linked tables…* lists the keys until
+  an editor dismisses it, the audit log records `source_drift`, and `--notify-webhook` gets a
+  `source.drift` event.
 - **Linked Postgres tables.** Space owners add Postgres connections (structured fields, TLS
   verified by default, private addresses only with `--allow-private-lake-endpoints`). Editors
   link a table or view into a workbook; the server reads it by primary key and refreshes it,
