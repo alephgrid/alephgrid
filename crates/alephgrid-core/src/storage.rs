@@ -26,6 +26,9 @@
 //! * **8** (7.09): `_rf_undo`, how to take back recent table changes, with copies of the
 //!   rows each one touched in hidden `_rf_undo_<revision>_b` / `_a` tables (see `undo.rs`).
 //!
+//! * **11** (docs/GOVERNED_SCALE_PLAN.md track B): `_rf_checks`, tie-out checks every
+//!   changeset must pass; `_rf_period_locks`, periods of a table that no change may touch.
+//!
 //! Opening an older file keeps a copy of it (`<file>.v<N>.bak`) and migrates it in one
 //! transaction. There is no downgrade: the copy is the only way back. Opening a file
 //! written by a newer format is refused.
@@ -39,7 +42,7 @@ use crate::faults;
 use crate::sql::{ident, lit};
 
 /// The format this build writes.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
 /// Spacing of `_rf_ord` values for rows written in order, leaving room for inserts.
 pub const ORD_GAP: i64 = 1 << 20;
 /// History entries kept; a mutation id older than this many revisions can be applied again.
@@ -310,9 +313,20 @@ CREATE TABLE IF NOT EXISTS _rf_descriptions(
     description VARCHAR NOT NULL, source VARCHAR NOT NULL, author VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
 ";
 
+/// Format 11: workbook controls of governed changes (crate::checks, crate::locks). No primary
+/// keys (see [`V2_SCHEMA`]).
+const V11_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_checks(
+    id VARCHAR NOT NULL, name VARCHAR NOT NULL, sql VARCHAR NOT NULL, description VARCHAR NOT NULL DEFAULT '',
+    author VARCHAR NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_period_locks(
+    id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, date_column VARCHAR NOT NULL, through DATE NOT NULL,
+    rows BIGINT NOT NULL, digest VARCHAR NOT NULL, note VARCHAR NOT NULL DEFAULT '', author VARCHAR NOT NULL, created_at BIGINT NOT NULL);
+";
+
 fn create_fresh(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
-        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA}
+        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA} {V11_SCHEMA}
          ALTER TABLE _rf_tables ADD COLUMN data_rev BIGINT NOT NULL DEFAULT 0;
          INSERT INTO _rf_meta VALUES ('format', '{FORMAT}'), ('revision', '0');
          COMMIT;"
@@ -359,6 +373,10 @@ fn migrate(conn: &Connection, from: u32) -> Result<()> {
         if from < 10 {
             conn.execute_batch(V10_SCHEMA)?;
             meta_set(conn, "format", "10")?;
+        }
+        if from < 11 {
+            conn.execute_batch(V11_SCHEMA)?;
+            meta_set(conn, "format", "11")?;
         }
         faults::check("migrate")?;
         Ok(())

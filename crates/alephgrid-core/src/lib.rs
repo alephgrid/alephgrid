@@ -14,6 +14,7 @@ pub mod analysis;
 pub use analysis::*;
 pub mod catalog;
 pub mod changeset;
+pub mod checks;
 pub mod descriptions;
 pub mod regions;
 pub mod faults;
@@ -43,6 +44,7 @@ mod workbook;
 
 pub use model::*;
 pub use changeset::{ChangeOp, Changeset, Effect, NewChangeset, TableEffect};
+pub use checks::{Check, CheckResult};
 pub use descriptions::Description;
 pub use regions::{Region, RegionPage, RegionRelation};
 pub use comments::CellComment;

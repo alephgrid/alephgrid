@@ -14,6 +14,7 @@ import { functionCompletion, functionPanel, type FunctionPanel } from "./functio
 import { api, HttpError, isRuntimeFailure, Rpc, RpcError } from "./api";
 import { importFile } from "./importer";
 import { historyDialog } from "./history";
+import { controlsDialog } from "./controls";
 import { computeDialog, pausedText, profileLabel, waitForCompute } from "./compute";
 
 import { cellKey, FETCH_LIMIT, RowCache, SheetCache } from "./cache";
@@ -279,6 +280,7 @@ export class WorkbookScreen {
     shortcuts: () => { shortcutHelp(this.commands); },
     history: () => historyDialog(this.rpc, () => void this.resync()),
     compute: () => computeDialog(this.meta.id),
+    controls: () => controlsDialog(this.meta.id, this.role !== "viewer"),
   };
 
   /** The caller's role in the workbook's space: a viewer is offered no changes (U.04a). */
@@ -2394,6 +2396,7 @@ export class WorkbookScreen {
       shortcuts: this.act.shortcuts,
       history: this.act.history,
       compute: this.act.compute,
+      controls: this.act.controls,
       find: (replace) => this.openFind(replace),
       toggleStyle: (key) => void this.applyStyle({ [key]: !(this.sheetCache.style(this.grid.active.r, this.grid.active.c)?.[key] ?? false) }),
     }));

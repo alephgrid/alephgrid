@@ -140,6 +140,17 @@ pub struct Effect {
     /// The workbook revision the effect was computed against.
     #[ts(type = "number")]
     pub base_revision: u64,
+    /// The workbook's tie-out checks, run after the change inside its transaction
+    /// (`checks.rs`). Not part of the digest; an apply goes through only when all pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<crate::checks::CheckResult>,
+}
+
+impl Effect {
+    /// The checks that do not pass.
+    pub fn failed_checks(&self) -> impl Iterator<Item = &crate::checks::CheckResult> {
+        self.checks.iter().filter(|c| !c.ok)
+    }
 }
 
 /// A changeset as stored.
@@ -349,8 +360,12 @@ impl Workbook {
                 });
                 // On an error the transaction is taken back, copies included, and the error
                 // stays the change's own.
-                let effect = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
+                let mut effect = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
                 wb.drop_snapshots(&snaps)?;
+                // Tie-out checks see the changed data before anything is kept. They run last:
+                // a check that errs takes the transaction down with it.
+                let checks = wb.checks()?;
+                effect.checks = wb.eval_checks(&checks);
                 let kept = (keep.take().ok_or_else(|| anyhow!("the capture ran twice"))?)(&effect);
                 if kept {
                     let rev = wb.txn_revision;
@@ -562,7 +577,7 @@ impl Workbook {
         }
         let joined = parts.join("\n");
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
-        Ok(Effect { tables: effects, digest, base_revision })
+        Ok(Effect { tables: effects, digest, base_revision, checks: vec![] })
     }
 
     fn columns_of(&self, table: &str) -> Result<Vec<String>> {
@@ -644,7 +659,7 @@ impl Workbook {
         let m = Mutation { id: None, op: "apply_changeset", actor: Some(approver), summary };
         let cid = cs.id.clone();
         let who = approver.to_string();
-        let ran = self.capture_change(m, &cs.op, 50, |e| e.digest == reviewed, move |wb, _e, rev| {
+        let ran = self.capture_change(m, &cs.op, 50, |e| e.digest == reviewed && e.failed_checks().next().is_none(), move |wb, _e, rev| {
             let n = wb.conn.execute(
                 "UPDATE _rf_changesets SET state = 'applied', decided_by = ?, decided_at = ?, applied_revision = ? WHERE id = ? AND state = 'pending'",
                 params![who, storage::now_ms() as i64, rev as i64, cid],
@@ -683,8 +698,21 @@ impl Workbook {
     }
 }
 
-/// Why an apply found a different effect than the reviewed one.
+/// Why an apply found a different effect than the reviewed one, or a check that fails.
 fn stale_reason(reviewed: &Effect, now: &Effect) -> String {
+    if reviewed.digest == now.digest {
+        let failed: Vec<String> = now
+            .failed_checks()
+            .map(|c| match (&c.error, &c.message) {
+                (Some(e), _) => format!("{:?} could not run ({e})", c.name),
+                (None, Some(m)) => format!("{:?} fails: {m}", c.name),
+                (None, None) => format!("{:?} fails", c.name),
+            })
+            .collect();
+        if !failed.is_empty() {
+            return format!("nothing was written: with this change, the check {}. Fix the data or the check, then propose it again", failed.join("; the check "));
+        }
+    }
     let mut why = Vec::new();
     for (a, b) in reviewed.tables.iter().zip(now.tables.iter()) {
         if (a.inserted, a.updated, a.deleted) != (b.inserted, b.updated, b.deleted) {

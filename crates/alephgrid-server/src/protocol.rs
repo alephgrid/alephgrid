@@ -209,6 +209,7 @@ pub fn bindings() -> String {
         Capability, RuntimeSpec, IsolationClass, ProviderKind, ComputeProfile, ComputePolicy, ProfileChoice, SpaceProfiles, AllocationState, ComputeState, FailureKind, RuntimeFailure,
         Reservation, Transition, RuntimeAllocation, OwnershipAssignment, RuntimeStatus, RuntimeAction, RuntimeRequest,
         HostBudget, AllocationUsage, ResourceUsage, BackupEntry, BackupManifest,
+        alephgrid_core::Check, alephgrid_core::CheckResult,
     );
     out.push_str("\n/** Result type of each operation. */\nexport interface Results {\n");
     for (op, ty) in RESULTS {

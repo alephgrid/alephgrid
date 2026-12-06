@@ -62,6 +62,22 @@ change, before commit:
 Checks go through the same SQL policy as people's queries and have a time limit. Their cost is
 whatever aggregate the owner wrote; DuckDB runs it.
 
+*Built.* Checks live in `_rf_checks` (storage format 11; `crates/alephgrid-core/src/checks.rs`).
+A check returns at least one row with a boolean `ok` and, optionally, `message`; it passes when
+every row says `ok`. Saving one checks its shape (policy, no parameters, a boolean `ok`). The
+capture runs every check after the change and before anything is kept, each stopped after 10
+seconds; a check that errs or times out fails, and the checks after it are marked "not run"
+(the engine takes the transaction back after an error). Results are stored with the effect
+(`effect.checks`, not part of the digest). Apply keeps the change only when the digest matches
+and every check passes; otherwise the changeset goes `stale`, and the reason names the check.
+
+- People: `GET/POST /api/workbooks/{id}/checks`, `PUT/DELETE /api/workbooks/{id}/checks/{check}`
+  (editors, people only, audited, in the workbook history), `POST /api/workbooks/{id}/checks/run`
+  (what the checks say now). In the workbook: *Checks and locks…* in the command palette. The
+  review page lists the results; Approve is disabled while one fails.
+- Agents: the changeset (`propose_*`, `changeset_status`) carries `checks`, and the proposal's
+  note says when one fails. `list_checks` (read scope) shows the checks and what they say now.
+
 **B2. Period locks (F22).** A lock is `(table, date column, through date)`. Inside the change's
 transaction, the engine counts rows in the snapshot (before) and in the changed rows (after)
 whose date is on or before the lock. Any count above zero refuses the change. Counting runs

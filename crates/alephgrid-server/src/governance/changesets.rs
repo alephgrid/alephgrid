@@ -47,7 +47,7 @@ async fn lease(state: &Shared, workbook: &str) -> Result<crate::state::Lease> {
     tokio::task::spawn_blocking(move || s.get(&w)).await.map_err(|e| anyhow!("{e}"))?
 }
 
-async fn on_workbook<T: Send + 'static>(state: &Shared, workbook: &str, class: Class, f: impl FnOnce(&mut alephgrid_core::Workbook) -> Result<T> + Send + 'static) -> Result<T> {
+pub(crate) async fn on_workbook<T: Send + 'static>(state: &Shared, workbook: &str, class: Class, f: impl FnOnce(&mut alephgrid_core::Workbook) -> Result<T> + Send + 'static) -> Result<T> {
     let h = lease(state, workbook).await?;
     h.run(crate::http::http_job(class, state), None, None, Work::Write(Box::new(f))).await
 }
@@ -75,6 +75,7 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "digest": cs.effect.digest,
         "base_revision": cs.effect.base_revision,
         "taint": cs.taint,
+        "checks": cs.effect.checks,
         "reason": cs.reason,
         "decided_by": cs.decided_by,
         "decided_at": cs.decided_at,
@@ -132,7 +133,15 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     notify(state, workbook, &cs.id, &cs.state);
     super::plane::changeset_event(state, workbook, &cs.id, &cs.state, Some(&cs.title), Some(&alephgrid_core::changeset::effect_summary(&cs.effect)));
     let mut v = view(workbook, &cs);
-    v["note"] = json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.");
+    let failed: Vec<&str> = cs.effect.failed_checks().map(|c| c.name.as_str()).collect();
+    v["note"] = if failed.is_empty() {
+        json!("Nothing has changed. A person reviews this changeset at review_link and approves or rejects it; check with changeset_status.")
+    } else {
+        json!(format!(
+            "Nothing has changed. With this change the workbook's checks {} fail (see checks), so it cannot be approved as it is. Fix the change and propose it again with supersedes.",
+            failed.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ")
+        ))
+    };
     Ok(v)
 }
 

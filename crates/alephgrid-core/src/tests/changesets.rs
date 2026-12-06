@@ -70,3 +70,35 @@ fn a_scoped_preview_applies_with_the_same_digest() {
         }
     }
 }
+
+#[test]
+fn checks_run_after_the_change_and_gate_the_apply() {
+    let mut t = setup();
+    let north = "SELECT sum(amount) < 100000 AS ok, 'north is ' || sum(amount) AS message FROM t WHERE region = 'north'";
+    let check = t.wb.save_check(None, "North total", north, "", "user:owner").unwrap();
+    assert!(t.wb.run_checks().unwrap().iter().all(|r| r.ok));
+    // A check has a boolean ok column and takes no parameters; names are unique.
+    assert!(t.wb.save_check(None, "No ok", "SELECT 1 AS x", "", "user:owner").is_err());
+    assert!(t.wb.save_check(None, "Param", "SELECT amount > $limit AS ok FROM t", "", "user:owner").is_err());
+    assert!(t.wb.save_check(None, "north total", "SELECT true AS ok", "", "user:owner").is_err());
+
+    // The check sees the changed data, inside the change's transaction.
+    let breaks = t.wb.preview_change("agent:test", &sql("UPDATE t SET amount = amount + 100000 WHERE id = 0"), 50).unwrap();
+    assert_eq!(breaks.checks.len(), 1);
+    assert!(!breaks.checks[0].ok);
+    assert!(breaks.checks[0].message.as_deref().is_some_and(|m| m.starts_with("north is ")));
+
+    // Passing at proposal, failing at apply (the check changed): nothing is written.
+    let op = sql("UPDATE t SET note = 'checked' WHERE id = 1");
+    let effect = t.wb.preview_change("agent:test", &op, 50).unwrap();
+    assert!(effect.checks.iter().all(|c| c.ok));
+    let n = NewChangeset { op: &op, title: "note", rationale: "", proposer: "agent:test", run: None, taint: &[], supersedes: None, operation_id: None };
+    let cs = t.wb.create_changeset(n, &effect).unwrap();
+    t.wb.save_check(Some(&check.id), "North total", "SELECT false AS ok, 'the period is closed' AS message", "", "user:owner").unwrap();
+    match t.wb.apply_changeset(&cs.id, "user:approver").unwrap() {
+        Ok(_) => panic!("applied although a check fails"),
+        Err(reason) => assert!(reason.contains("the period is closed"), "{reason}"),
+    }
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "stale");
+    assert_eq!(t.wb.run_query("SELECT count(*) AS n FROM t WHERE note = 'checked'", &[], 10).unwrap().rows[0][0], json!(0));
+}

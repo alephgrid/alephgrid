@@ -1092,5 +1092,19 @@ kbd { font-family: ui-monospace, monospace; font-size: 11px; padding: 1px 5px; b
 .flag-taint { font: 500 11px var(--font-mono); color: var(--warn); }
 .inbox-empty { padding: 32px; border: 1px dashed var(--border-strong); background: var(--bg); }
 .inbox-empty p { margin: 0 0 4px; }
+
+/* Workbook controls: tie-out checks and period locks, as ledger lines. */
+.check-list, .control-list { list-style: none; margin: 0; padding: 0; }
+.check-line { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; padding: 4px 0; font-size: 12.5px; border-bottom: 1px solid var(--grid-line); }
+.check-line:last-child { border-bottom: 0; }
+.check-detail { grid-column: 2; font-size: 12px; margin: 2px 0 0; }
+.check-mark { font: 500 11px/1.6 var(--font-mono); text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); white-space: nowrap; }
+.check-pass { color: var(--seal); }
+.check-fail { color: var(--diff-del); }
+.control-row { display: flex; gap: 12px; align-items: flex-start; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid var(--grid-line); }
+.control-row:last-child { border-bottom: 0; }
+.control-main { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; }
+.control-main .rv-sql { flex-basis: 100%; }
+.control-actions { display: flex; gap: 6px; flex-shrink: 0; }
 @media (max-width: 900px) { .rv-body { grid-template-columns: 1fr; } .rv-tables, .rv-side { border: 0; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }

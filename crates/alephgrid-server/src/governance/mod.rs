@@ -3,6 +3,7 @@
 
 pub mod broker;
 pub mod changesets;
+pub mod controls;
 pub mod grant;
 pub mod lake;
 pub mod publish;

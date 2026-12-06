@@ -6,6 +6,7 @@
 
 import { http, seg } from "./api";
 import { needsPasskey, signDecision, type PasskeyAssertion } from "./passkeys";
+import type { Check, CheckResult } from "./protocol";
 
 type TableEffect = {
   table: string; created: boolean; inserted: number; updated: number; deleted: number; columns: string[];
@@ -17,6 +18,8 @@ export type ChangesetView = {
   changeset: string; workbook: string; state: string; title: string; rationale: string; proposer: string;
   op: { kind: string; sql?: string; name?: string; table?: string; columns?: string[]; rows?: unknown[][] };
   samples: TableEffect[]; digest: string; base_revision: number; taint: string[]; reason?: string | null;
+  /** The workbook's tie-out checks after this change (it cannot be approved while one fails). */
+  checks?: CheckResult[];
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
@@ -44,4 +47,13 @@ export const changesetApi = {
     }
   },
   revert: (wb: string, id: string) => http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`),
+};
+
+/** Tie-out checks of a workbook (read-only queries every changeset must pass). */
+export const checksApi = {
+  list: (wb: string) => http<Check[]>("GET", `/api/workbooks/${seg(wb)}/checks`),
+  add: (wb: string, c: { name: string; sql: string; description: string }) => http<Check>("POST", `/api/workbooks/${seg(wb)}/checks`, c),
+  update: (wb: string, id: string, c: { name: string; sql: string; description: string }) => http<Check>("PUT", `/api/workbooks/${seg(wb)}/checks/${seg(id)}`, c),
+  remove: (wb: string, id: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/checks/${seg(id)}`),
+  run: (wb: string) => http<CheckResult[]>("POST", `/api/workbooks/${seg(wb)}/checks/run`),
 };

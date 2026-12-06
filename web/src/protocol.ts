@@ -1142,6 +1142,26 @@ export type BackupManifest = { format: number, created_at_ms: number, server_ver
  */
 control_sha256?: string, workbooks: Array<BackupEntry>, };
 
+export type Check = { id: string, name: string, 
+/**
+ * A read-only query returning a boolean column `ok` and, optionally, `message`.
+ */
+sql: string, description: string, 
+/**
+ * Who last saved it.
+ */
+author: string, updated_at: number, };
+
+export type CheckResult = { name: string, ok: boolean, 
+/**
+ * The check's own message (of the first failing row, else of the first row).
+ */
+message?: string, 
+/**
+ * Why the check could not run (an error, the time limit); it then fails.
+ */
+error?: string, };
+
 /** Result type of each operation. */
 export interface Results {
   analyze: AnalysisResult;

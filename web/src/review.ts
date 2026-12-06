@@ -7,6 +7,7 @@
 
 import { withStepUp } from "./agents";
 import { changesetApi, type ChangesetView, type InboxItem } from "./changesets";
+import { checkLine } from "./controls";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
 type Navigate = (path: string) => void;
@@ -126,7 +127,12 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       draw();
     } catch (e) { toastError(e, page); }
   };
-  const approve = async () => { if (cs.state === "pending" && (await signOff(cs))) await decide(() => changesetApi.decideSigned(workbook, id, true), "Applied and signed"); };
+  const failing = () => (cs.checks ?? []).filter((c) => !c.ok);
+  const approve = async () => {
+    if (cs.state !== "pending") return;
+    if (failing().length) { toast("A tie-out check fails with this change; it cannot be approved. Request changes instead.", "info"); return; }
+    if (await signOff(cs)) await decide(() => changesetApi.decideSigned(workbook, id, true), "Applied and signed");
+  };
   const requestChanges = async () => {
     if (cs.state !== "pending" && cs.state !== "stale") return;
     const v = await formDialog("Request changes", [{ name: "comment", label: "What should the agent change?", type: "textarea" }], "Send to the agent", async (vals) => (vals.comment.trim() ? null : "Say what to change, so the agent can revise it"));
@@ -143,6 +149,10 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
       cs.taint.length ? el("section", { class: "rv-margin-note", role: "note" }, el("p", { class: "eyebrow" }, "Look closely"),
         el("p", {}, "While preparing this, the agent read text that could carry instructions to it: ", cs.taint.join("; "), ".")) : null,
+      cs.checks?.length ? el("section", { class: failing().length ? "rv-margin-note" : "", "aria-label": "Tie-out checks" },
+        el("p", { class: "eyebrow" }, `Checks · ${cs.checks.length - failing().length} of ${cs.checks.length} pass`),
+        el("ul", { class: "check-list" }, ...cs.checks.map(checkLine)),
+        failing().length && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null,
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
       cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
       el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),
@@ -167,7 +177,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("span", { class: "rv-sentence" }, sentence(cs)),
         cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert }, "Revert") : null,
         pending || cs.state === "stale" ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
-        pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve }, "Approve…") : null));
+        pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: failing().length > 0,
+          title: failing().length ? "A tie-out check fails with this change" : undefined }, "Approve…") : null));
   };
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }

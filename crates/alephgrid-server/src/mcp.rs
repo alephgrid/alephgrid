@@ -696,6 +696,7 @@ fn tools() -> Vec<Value> {
             "description": "Propose publishing a workbook table to an Iceberg catalog. A person approves (the table is written to the staging namespace) and then promotes it to the target; nothing reaches the target without both steps.",
             "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "connection": { "type": "string" }, "staging": { "type": "string", "description": "namespace.table" }, "target": { "type": "string", "description": "namespace.table" }, "title": { "type": "string", "maxLength": 200 } }), &["workbook", "table", "connection", "staging", "target", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true, "title": "Propose publishing to the lake" } }),
+        tool("list_checks", "List tie-out checks", "The workbook's tie-out checks (read-only queries every changeset must pass), with what each says about the data now. A changeset carries the results of the checks after its change; it cannot be approved while one fails.", obj(json!({ "workbook": wb }), &["workbook"])),
         tool("changeset_status", "Changeset status", "State of a changeset this connection proposed (pending, applied, rejected with the reviewer's reason, stale, withdrawn, reverted), with its effect.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
         tool("list_changesets", "List changesets", "Changesets this connection proposed in a workbook, newest first; optionally only one state.", obj(json!({ "workbook": wb, "state": { "type": "string" } }), &["workbook"])),
         tool("withdraw_changeset", "Withdraw a changeset", "Take back a pending or stale changeset this connection proposed.", obj(json!({ "workbook": wb, "changeset": { "type": "string" } }), &["workbook", "changeset"])),
@@ -1039,6 +1040,17 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 taint: crate::governance::runs::taint_of(&a.conn.id),
             };
             crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the proposal and try again"))
+        }
+        "list_checks" => {
+            let wb = arg(args, "workbook")?.to_string();
+            a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
+            crate::governance::changesets::on_workbook(state, &wb, crate::sched::Class::Interactive, |w| {
+                let checks = w.checks()?;
+                let results = w.run_checks()?;
+                Ok(json!({ "checks": checks.iter().zip(results.iter()).map(|(c, r)| json!({ "name": c.name, "sql": c.sql, "description": c.description, "now": r })).collect::<Vec<_>>() }))
+            })
+            .await
+            .map_err(|e| tool_err(format!("{e:#}"), "try again"))
         }
         "changeset_status" => {
             let wb = arg(args, "workbook")?.to_string();
