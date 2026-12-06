@@ -253,7 +253,9 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   again (a new read of the same request replaces the old one) and propose again with
   `supersedes`. Give `run_query` or `run_saved_query` a `tolerance` (a fraction: 0.02 is 2%)
   when a one-row numeric result may move a little without changing the proposal. Runs live in
-  memory on one node; in a cluster, give tool calls a `run` label so a run spans nodes.
+  memory on one node; in a cluster, give tool calls a `run` label so a run spans nodes. Each
+  changeset records its run (the label, or the session's run id), and a person can revert a
+  whole run at once, newest change first.
 - Key figures: people pin the numbers that matter (a saved query or a sheet cell). Each
   proposal returns `figures`, each figure before and after the change. With columns masked for
   the connection, the values are left out.

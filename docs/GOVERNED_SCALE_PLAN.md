@@ -696,6 +696,18 @@ E2, governed write-back:
   the first 20 conflicts. Keys are matched as text between the source and the copy. The source's
   dry run checks the first 1,000 rows; a move beyond them is caught by the conditional writes,
   which then refuse.
+- **Revert a whole agent run.** Every changeset now records its run: the agent's `run` label,
+  or the session's run id (one idle window of a connection), in the changeset and in the inbox
+  index. `POST /api/runs/revert/plan {connection, run}` lists the run's applied changesets in
+  the workbooks the person may decide on, newest first, each with its three-way revert plan
+  (conflicts and untouched rows), and a digest over the list. `POST /api/runs/revert
+  {connection, run, digest}` (people who decide, recent sign-in) recomputes the list and refuses
+  if its digest is not the one the person saw, then reverts each changeset newest first through
+  the single revert path (its own intent, source write-back and receipt) and stops at the first
+  one with a conflict or a refusal, saying which; the older ones stay applied. A `decision`
+  receipt (`run_reverted`) lists every changeset and its outcome. The review page of an applied
+  change from a run offers *Revert this run…*. The inbox index keeps a connection's newest 200
+  proposals, so a run is found among those.
 - People: the review page says "This writes to *connection: schema.table* on approval" (or that
   the change touches only the workbook's copy, which the next refresh replaces), the sign-off
   sheet and its sentence say it again, inbox rows and the batch sign-off name the source, and

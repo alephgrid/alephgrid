@@ -46,6 +46,8 @@ export type SampleView = {
 
 export type ChangesetView = {
   changeset: string; workbook: string; state: string; title: string; rationale: string; proposer: string;
+  /** The agent run it came from (a run label, or the session's run id). */
+  run?: string | null;
   op: { kind: string; sql?: string; name?: string; table?: string; columns?: string[]; rows?: unknown[][] };
   samples: TableEffect[]; digest: string; base_revision: number; taint: string[]; reason?: string | null;
   /** The workbook's tie-out checks after this change (it cannot be approved while one fails). */
@@ -175,10 +177,27 @@ export const changesetApi = {
     http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`, planDigest ? { plan_digest: planDigest } : undefined),
   /** The three-way revert plan: which rows can be taken back, and the cells later work changed since. */
   revertPlan: (wb: string, id: string) => http<RevertPlanView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert-plan`),
+  /** The applied changes of an agent run, newest first, each with its revert plan. */
+  runPlan: (connection: string, run: string) => http<RunPlan>("POST", "/api/runs/revert/plan", { connection, run }),
+  /** Revert a whole run as one reviewed operation: newest first, stopping at the first conflict. */
+  revertRun: (connection: string, run: string, digest: string) => http<RunOutcome>("POST", "/api/runs/revert", { connection, run, digest }),
 };
 
 /** A three-way revert plan, and whether the change was written to a source (its conflicts there are listed too). */
 export type RevertPlanView = { plan: RevertPlan; source?: string | null };
+
+/** One applied change of a run, newest first. */
+export type RunItem = {
+  workbook: string; changeset: string; title: string; decided_at?: number | null; tables: string[]; conflicts: number; untouched: number; source?: string | null;
+  /** Why it cannot be taken back at all (no longer kept for undo, its table gone). */
+  refusal?: string | null;
+};
+export type RunPlan = { connection: string; agent?: string | null; run: string; items: RunItem[]; digest: string };
+export type RunOutcome = {
+  results: { workbook: string; changeset: string; title?: string; state: string; reason?: string | null; receipt?: { seq: number } | null }[];
+  stopped: { workbook: string; changeset: string; title?: string; reason: string } | null;
+  receipt?: { seq: number; hash: string; kid: string };
+};
 
 /** Tie-out checks of a workbook (read-only queries every changeset must pass). */
 export const checksApi = {

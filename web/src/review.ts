@@ -9,7 +9,7 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type RevertPlanView, type SourceEvidence, type SourceWrite } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type RevertPlanView, type RunPlan, type SourceEvidence, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
@@ -477,6 +477,50 @@ function revertPlanDialog(cs: ChangesetView, view: RevertPlanView): Promise<bool
   });
 }
 
+/** "Revert this agent run…": every applied change of the run, newest first, as one reviewed
+ *  operation that stops at the first conflict. */
+async function runRevertDialog(cs: ChangesetView, navigate: Navigate): Promise<void> {
+  const connection = cs.proposer.replace(/^agent:/, "");
+  let plan: RunPlan;
+  try { plan = await changesetApi.runPlan(connection, cs.run!); } catch (e) { toastError(e); return; }
+  if (!plan.items.length) { toast("Nothing of this run is applied any more.", "info"); return; }
+  const ok = await new Promise<boolean>((resolve) => {
+    const blocked = plan.items.findIndex((i) => i.conflicts > 0 || !!i.refusal);
+    const go = el("button", { class: "btn btn-primary", type: "button" }, `Revert ${plan.items.length} change${plan.items.length === 1 ? "" : "s"}, newest first`);
+    const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
+    const dialog = el("div", { class: "dialog wide signoff", "aria-label": "Revert this agent run" },
+      el("p", { class: "eyebrow" }, `Revert run · ${plan.agent ?? connection}`),
+      el("p", { class: "signoff-sentence" }, `Take back the ${plan.items.length} applied change${plan.items.length === 1 ? "" : "s"} of run ${plan.run}, newest first, each as its own reviewed revert with its own receipt.`),
+      el("ol", { class: "batch-list" }, ...plan.items.map((i) => el("li", {},
+        el("strong", {}, i.title), el("span", { class: "muted mono" }, ` · ${i.tables.join(", ")}${i.decided_at ? ` · applied ${stamp(i.decided_at)}` : ""}`),
+        i.source ? el("span", { class: "flag-taint" }, ` writes to ${i.source}`) : null,
+        i.refusal ? el("span", { class: "check-mark check-fail" }, ` ✗ ${i.refusal}`)
+          : i.conflicts ? el("span", { class: "check-mark check-fail" }, ` ✗ ${i.conflicts} row${i.conflicts === 1 ? "" : "s"} touched since`) : el("span", { class: "check-mark check-pass" }, " ✓ untouched")))),
+      blocked >= 0 ? el("p", { class: "rv-margin-note" }, `“${plan.items[blocked].title}” cannot be taken back cleanly. The run revert stops there; revert that change on its own page (where its untouched rows can still be reverted), then the older ones.`) : null,
+      el("p", { class: "muted" }, "It stops at the first change that cannot be taken back cleanly and says which; the older ones stay applied."),
+      el("div", { class: "dialog-actions" }, cancel, go));
+    const modal = openModal(dialog, () => { modal.close(); resolve(false); });
+    go.addEventListener("click", () => { modal.close(); resolve(true); });
+    cancel.addEventListener("click", () => { modal.close(); resolve(false); });
+    cancel.focus();
+  });
+  if (!ok) return;
+  try {
+    const out = await withStepUp(() => changesetApi.revertRun(connection, plan.run, plan.digest));
+    const done = out.results.filter((r) => r.state === "reverted").length;
+    const report = el("div", { class: "dialog wide", "aria-label": "Run revert" },
+      el("h2", {}, out.stopped ? "Stopped before the end" : `Reverted ${done} change${done === 1 ? "" : "s"}`),
+      out.stopped ? el("p", { class: "rv-margin-note" }, `It stopped at “${out.stopped.title ?? out.stopped.changeset}”: ${out.stopped.reason}`) : null,
+      el("ul", { class: "check-list" }, ...out.results.map((r) => el("li", { class: "check-line" },
+        el("span", { class: `check-mark ${r.state === "reverted" ? "check-pass" : r.state === "not_reverted" ? "" : "check-fail"}` }, r.state === "reverted" ? "✓ reverted" : r.state === "not_reverted" ? "not reverted" : `✗ ${r.state}`),
+        el("a", { href: `/review/${encodeURIComponent(r.workbook)}/${encodeURIComponent(r.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); modal.close(); navigate(`/review/${encodeURIComponent(r.workbook)}/${encodeURIComponent(r.changeset)}`); } }, r.title ?? r.changeset),
+        r.receipt ? el("span", { class: "muted mono" }, ` · receipt #${r.receipt.seq}`) : null))),
+      out.receipt ? el("p", { class: "muted" }, `The run revert itself is receipt #${out.receipt.seq}.`) : null,
+      el("div", { class: "dialog-actions" }, el("button", { class: "btn btn-primary", type: "button", onclick: () => modal.close() }, "Done")));
+    const modal = openModal(report, () => modal.close());
+  } catch (e) { toastError(e); }
+}
+
 /** The approve button's words: the Nth approval applies, the ones before it are recorded. */
 function approveLabel(cs: ChangesetView): string {
   const p = cs.policy;
@@ -579,6 +623,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("span", { class: "rv-sentence" }, outcome(cs)),
         el("span", { class: "rv-bar-actions" },
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
+          !viewOnly && cs.state === "applied" && cs.run ? el("button", { class: "btn btn-ghost", type: "button", onclick: () => void runRevertDialog(cs, navigate),
+            title: "Take back every applied change of this agent run, newest first" }, "Revert this run…") : null,
           !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert, disabled: cs.in_flight !== undefined,
             title: cs.in_flight ? "A revert or approval of this change is running or its outcome is not known yet" : cs.writeback?.written?.status === "applied" ? "Takes the change back at the source first, only where each row still holds what the change wrote, then here." : undefined }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,

@@ -79,6 +79,8 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "title": cs.title,
         "rationale": cs.rationale,
         "proposer": cs.proposer,
+        // The agent run it belongs to (a label, or the session's run id).
+        "run": cs.run,
         "op": cs.op,
         "effect": alephgrid_core::changeset::effect_summary(&cs.effect),
         "samples": cs.effect.tables,
@@ -135,7 +137,10 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     }
     let proposer = proposer_of(conn);
     let op = p.op.clone();
-    let (title, rationale, op_id, supersedes, run, taint) = (p.title.trim().to_string(), p.rationale.clone(), p.operation_id.clone(), p.supersedes.clone(), p.run.clone(), p.taint.clone());
+    // The run it belongs to: the agent's label, or the session's run id, so a person can revert
+    // a whole run (`revert_run`).
+    let run_label = Some(super::runs::touch(&conn.id, p.run.as_deref()));
+    let (title, rationale, op_id, supersedes, run, taint) = (p.title.trim().to_string(), p.rationale.clone(), p.operation_id.clone(), p.supersedes.clone(), run_label, p.taint.clone());
     let who = proposer.clone();
     // The space's approval rules (control database), asked once the effect is known.
     let rules = {
@@ -269,7 +274,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             let read: std::collections::BTreeSet<String> = cs2.effect.premises.iter().flat_map(|p| p.tables.iter().map(|t| t.table.to_lowercase())).collect();
             let figures: Vec<Value> = cs2.effect.figures.iter().filter_map(|f| Some(json!({ "name": f.name, "unit": f.unit, "delta": f.delta()?, "before": f.before }))).collect();
             let payload = json!({ "changeset": cs2.id, "effect": alephgrid_core::changeset::effect_summary(&cs2.effect), "taint": cs2.taint, "premise_tables": read, "figures": figures, "supersedes": cs2.supersedes,
-                                   "writes_to": wt.as_ref().map(|w| w.0.clone()), "source_digest": wt.as_ref().map(|w| w.1.clone()) });
+                                   "writes_to": wt.as_ref().map(|w| w.0.clone()), "source_digest": wt.as_ref().map(|w| w.1.clone()), "run": cs2.run });
             s.auth.store.create_proposal(&cs2.id, &c, op_id.as_deref(), &w, "changeset", &cs2.title, &payload, cs2.effect.base_revision)
         })
         .await??;
@@ -943,8 +948,186 @@ pub async fn revert_with(state: &Shared, p: &Principal, workbook: &str, id: &str
     Ok(v)
 }
 
+// ------------------------------------------------------------------ reverting a whole run
+
+/// One applied changeset of a run, newest first.
+struct RunItem {
+    workbook: String,
+    changeset: String,
+    title: String,
+    digest: String,
+    decided_at: Option<u64>,
+    tables: Vec<String>,
+    source: Option<String>,
+    plan: Option<alephgrid_core::RevertPlan>,
+    /// Why no plan could be made (the change can no longer be undone, its table is gone).
+    refusal: Option<String>,
+}
+
+/// The applied changesets of agent connection `connection`'s run `run` (its label, or the
+/// session's run id), in the workbooks `p` may decide on, newest first, each with its
+/// three-way revert plan. Found through the inbox index (a connection's newest 200 proposals);
+/// the workbook's own record decides what is applied.
+async fn run_items(state: &Shared, p: &Principal, connection: &str, run: &str) -> Result<(Vec<RunItem>, Option<String>)> {
+    let (s, c, r, pp) = (state.clone(), connection.to_string(), run.to_string(), p.clone());
+    let (found, agent) = tokio::task::spawn_blocking(move || -> Result<(Vec<(String, String)>, Option<String>)> {
+        let agent = s.auth.store.agent(&c)?.map(|(a, _)| a.name);
+        let mut out = Vec::new();
+        for prop in s.auth.store.proposals(&c)? {
+            if prop.kind != "changeset" || prop.status != "applied" || prop.payload["run"].as_str() != Some(r.as_str()) {
+                continue;
+            }
+            // Workbooks the person cannot decide on are left out, as if they did not exist.
+            if s.require_workbook(&pp, &prop.workbook, Cap::Decide).is_err() {
+                continue;
+            }
+            out.push((prop.workbook.clone(), prop.id.clone()));
+        }
+        Ok((out, agent))
+    })
+    .await??;
+    let mut items = Vec::new();
+    for (w, id) in found {
+        let (st, w2, id2, r2) = (state.clone(), w.clone(), id.clone(), run.to_string());
+        let rt = tokio::runtime::Handle::current();
+        let item = on_workbook(state, &w, Class::Interactive, move |wb| -> Result<Option<RunItem>> {
+            let Some(cs) = wb.changeset(&id2)? else { return Ok(None) };
+            if cs.state != "applied" || cs.run.as_deref() != Some(r2.as_str()) {
+                return Ok(None);
+            }
+            let tables = cs.effect.tables.iter().map(|t| t.table.clone()).collect();
+            let (plan, source, refusal) = match super::writeback::revert_plan(&st, &rt, &w2, wb, &id2) {
+                Ok((plan, source)) => (Some(plan), source, None),
+                Err(e) => (None, None, Some(crate::http::sentence(&crate::http::ApiError::from(e).1))),
+            };
+            Ok(Some(RunItem { workbook: w2, changeset: cs.id, title: cs.title, digest: cs.effect.digest, decided_at: cs.decided_at, tables, source, plan, refusal }))
+        })
+        .await;
+        match item {
+            Ok(Some(i)) => items.push(i),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("run revert: workbook {w} skipped: {e:#}"),
+        }
+    }
+    items.sort_by(|a, b| b.decided_at.cmp(&a.decided_at).then(b.changeset.cmp(&a.changeset)));
+    Ok((items, agent))
+}
+
+/// What a run revert's person signs off on: one line per changeset, newest first.
+fn run_digest(connection: &str, run: &str, items: &[RunItem]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut lines = vec![format!("{connection}|{run}")];
+    lines.extend(items.iter().map(|i| format!("{}|{}|{}|{}", i.workbook, i.changeset, i.digest, i.plan.as_ref().map(|p| p.digest.as_str()).unwrap_or("-"))));
+    alephgrid_auth::hex(&Sha256::digest(lines.join("\n").as_bytes()))
+}
+
+fn run_view(connection: &str, agent: Option<&str>, run: &str, items: &[RunItem]) -> Value {
+    json!({
+        "connection": connection, "agent": agent, "run": run, "digest": run_digest(connection, run, items),
+        "items": items.iter().map(|i| json!({
+            "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "decided_at": i.decided_at, "tables": i.tables, "source": i.source,
+            "conflicts": i.plan.as_ref().map(|p| p.conflicted).unwrap_or(0), "untouched": i.plan.as_ref().map(|p| p.untouched).unwrap_or(0), "refusal": i.refusal,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// The plan of reverting a whole agent run (a person who decides): its applied changesets,
+/// newest first, with what would conflict.
+pub async fn run_plan(state: &Shared, p: &Principal, connection: &str, run: &str) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
+    }
+    let (items, agent) = run_items(state, p, connection, run).await?;
+    Ok(run_view(connection, agent.as_deref(), run, &items))
+}
+
+/// Revert a whole agent run as one reviewed operation: the list the person saw (`digest`), each
+/// changeset reverted newest first through the single revert path (its own intent, source
+/// write-back and receipt), stopping at the first one with a conflict or a refusal. A
+/// `decision` receipt records the run revert and every outcome.
+pub async fn revert_run(state: &Shared, p: &Principal, connection: &str, run: &str, digest: &str) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
+    }
+    {
+        let (s, pp) = (state.clone(), p.clone());
+        tokio::task::spawn_blocking(move || s.auth.require_recent_auth(&pp, "revert an agent run")).await??;
+    }
+    let (items, _) = run_items(state, p, connection, run).await?;
+    if items.is_empty() {
+        bail!(crate::auth::not_found("nothing of this run is applied in a workbook you decide on"));
+    }
+    if run_digest(connection, run, &items) != digest {
+        bail!(crate::auth::conflict("the run changed since you looked at it (a change was applied, reverted or touched since); nothing was reverted. Look at it again"));
+    }
+    let mut results = Vec::new();
+    let mut stopped: Option<Value> = None;
+    for i in &items {
+        if stopped.is_some() {
+            results.push(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "state": "not_reverted" }));
+            continue;
+        }
+        let conflict = match (&i.plan, &i.refusal) {
+            (_, Some(why)) => Some(why.clone()),
+            (Some(p), None) if p.conflicted > 0 => Some(format!(
+                "later work changed {} cells in {} of its rows; revert it on its own page, where its untouched rows can still be taken back",
+                p.conflicts_total, p.conflicted
+            )),
+            _ => None,
+        };
+        if let Some(reason) = conflict {
+            results.push(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "state": "conflicts", "reason": reason }));
+            stopped = Some(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "reason": reason }));
+            continue;
+        }
+        match revert(state, p, &i.workbook, &i.changeset).await {
+            Ok(v) => results.push(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "state": v["state"], "receipt": v["revert_receipt"] })),
+            Err(e) => {
+                let reason = crate::http::sentence(&crate::http::ApiError::from(e).1);
+                results.push(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "state": "refused", "reason": reason }));
+                stopped = Some(json!({ "workbook": i.workbook, "changeset": i.changeset, "title": i.title, "reason": reason }));
+            }
+        }
+    }
+    let space = {
+        let (s, w) = (state.clone(), items[0].workbook.clone());
+        tokio::task::spawn_blocking(move || s.workbook_space(&w)).await?.ok()
+    };
+    let mut v = json!({ "results": results, "stopped": stopped });
+    if let Some(r) = state.auth.receipt(
+        "decision",
+        space.as_deref(),
+        None,
+        &p.actor(),
+        json!({ "action": "run_reverted", "connection": connection, "run": run, "digest": digest, "results": v["results"], "stopped": v["stopped"],
+                "replay": "each changeset's own revert receipt; this one records the run revert a person signed off on" }),
+    ) {
+        v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
+    }
+    Ok(v)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_run_revert_signs_the_list_newest_first_with_each_plan() {
+        let item = |id: &str, plan: Option<&str>| super::RunItem {
+            workbook: "w".into(),
+            changeset: id.into(),
+            title: id.into(),
+            digest: format!("d-{id}"),
+            decided_at: None,
+            tables: vec![],
+            source: None,
+            plan: plan.map(|d| alephgrid_core::RevertPlan { table: "t".into(), revision: 1, rows: 1, untouched: 1, conflicted: 0, conflicts: vec![], conflicts_total: 0, digest: d.into() }),
+            refusal: None,
+        };
+        let a = super::run_digest("c", "r", &[item("2", Some("p2")), item("1", Some("p1"))]);
+        assert_ne!(a, super::run_digest("c", "r", &[item("1", Some("p1")), item("2", Some("p2"))]), "the order is signed");
+        assert_ne!(a, super::run_digest("c", "r", &[item("2", Some("other")), item("1", Some("p1"))]), "each plan is signed");
+        assert_ne!(a, super::run_digest("c", "other run", &[item("2", Some("p2")), item("1", Some("p1"))]));
+    }
+
     #[test]
     fn a_batch_signs_every_changeset_and_its_digest_in_order() {
         let list = |d2: &str| vec![("w".to_string(), "c1".to_string(), "d1".to_string()), ("w".to_string(), "c2".to_string(), d2.to_string())];
@@ -1190,6 +1373,27 @@ pub mod routes {
         let digest = body.and_then(|b| b.0.plan_digest).filter(|d| !d.is_empty());
         let v = super::revert_with(&state, &p, &id, &cs, digest).await?;
         Ok(Json(with_names(&state, v).await))
+    }
+
+    #[derive(Deserialize)]
+    pub struct RunBody {
+        connection: String,
+        run: String,
+        #[serde(default)]
+        digest: Option<String>,
+    }
+
+    /// `POST /api/runs/revert/plan {connection, run}`: the applied changesets of an agent run,
+    /// newest first, with what reverting each would conflict with.
+    pub async fn run_plan(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<RunBody>) -> ApiResult<Json<Value>> {
+        Ok(Json(super::run_plan(&state, &p, &b.connection, &b.run).await?))
+    }
+
+    /// `POST /api/runs/revert {connection, run, digest}`: revert the run as one reviewed
+    /// operation, newest first, stopping at the first conflict.
+    pub async fn revert_run(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<RunBody>) -> ApiResult<Json<Value>> {
+        let digest = b.digest.unwrap_or_default();
+        Ok(Json(super::revert_run(&state, &p, &b.connection, &b.run, &digest).await?))
     }
 
     /// `GET /api/workbooks/{id}/changesets/{changeset}/revert-plan`: what reverting it would

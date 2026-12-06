@@ -51,6 +51,10 @@ feature included.
 
 ### Agents propose, people decide
 
+- **Revert a whole agent run.** *Revert this run…* on the review page lists every applied
+  change of the agent's run (its label, or its session), newest first, with what would conflict,
+  and reverts them as one reviewed operation: newest first, each with its own receipt, stopping
+  at the first conflict. A receipt records the run revert.
 - **Revert by three-way merge.** When later work touched some rows a change wrote, Revert no
   longer refuses outright: the review page lists the conflicts per cell (before, what the change
   wrote, now) and offers to revert only the untouched rows, at the source first for a
