@@ -10,6 +10,8 @@ import { rulesDialog } from "./policy";
 import { el, openModal, toast, toastError } from "./ui";
 
 const ROLE: Record<string, string> = { viewer: "can view", auditor: "can view and export evidence", editor: "can edit", owner: "owns the space" };
+/** The same roles, said to the person themselves ("You own the space"). */
+const YOU: Record<string, string> = { ...ROLE, owner: "own the space" };
 
 export async function shareDialog(workbook: { id: string; name: string; space: string }, history: () => void): Promise<void> {
   let me: Me | null = null, space: SpaceListing | undefined;
@@ -27,7 +29,7 @@ export async function shareDialog(workbook: { id: string; name: string; space: s
   const close = el("button", { class: "btn", type: "button" }, "Done");
   const dialog = el("div", { class: "dialog share-dialog" },
     el("h2", {}, `Share “${workbook.name}”`),
-    el("p", { class: "dialog-lede" }, space ? `It belongs to the space “${space.name}”: everyone with a role there can open it, as that role allows. You ${ROLE[space.role] ?? space.role}.` : "It belongs to a space you can open."),
+    el("p", { class: "dialog-lede" }, space ? `It belongs to the space “${space.name}”: everyone with a role there can open it, as that role allows. You ${YOU[space.role] ?? space.role}.` : "It belongs to a space you can open."),
     el("div", { class: "share-link" }, linkBox, copy),
     who, actions, el("div", { class: "dialog-actions" }, close));
   const modal = openModal(dialog, () => modal.close());
@@ -36,7 +38,7 @@ export async function shareDialog(workbook: { id: string; name: string; space: s
 
   if (me?.kind === "local") {
     who.append(el("p", { class: "notice", role: "note" },
-      "This server runs without sign-in, so only this computer can open the link. To work with others, run it with --auth accounts and invite them; agents can connect read-only below."));
+      "This server runs without sign-in, so only this computer can open the link. To work with others, run it with --auth accounts and invite them. Agents can connect below; they read and propose changes for you to sign off."));
   } else if (space) {
     try {
       const members = await api.spaceMembers(space.id);
@@ -74,7 +76,7 @@ export function spaceSettingsDialog(space: SpaceListing, me: Me | null, workbook
   const local = me?.kind === "local";
   const dialog = el("div", { class: "dialog wide space-settings" },
     el("h2", {}, `Settings of “${space.name}”`),
-    section("Members", local ? "This server runs without sign-in: only this computer opens its workbooks. Run with --auth accounts to add people." : `People and groups with a role here; you ${ROLE[space.role] ?? space.role}.`,
+    section("Members", local ? "This server runs without sign-in: only this computer opens its workbooks. Run with --auth accounts to add people." : `People and groups with a role here; you ${YOU[space.role] ?? space.role}.`,
       local ? null : el("button", { class: "btn", type: "button", onclick: () => { modal.close(); open.members(); } }, owner ? "Manage members…" : "Who has access…")),
     section("Agents", "MCP connections that let AI agents read the workbooks here and propose changes for a person to sign off.",
       owner ? el("button", { class: "btn", type: "button", onclick: () => { modal.close(); agentsDialog(space, workbooks); } }, "Agent connections…") : null),
