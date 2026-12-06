@@ -139,6 +139,7 @@ const OPENS: Record<string, Outcome> = {
   "Format table…": "dialog", "Conditional colour…": "dialog", "Allowed values…": "dialog", "Rules on this sheet…": "dialog",
   "Filter…": "dialog", "Analyze…": "analyze", "Dashboards…": "dialog", "Data tools…": "dialog",
   "SQL workspace": "sql", "Functions…": "functions", "Change history…": "dialog", "Compute and size…": "dialog",
+  "Evidence pack…": "dialog",
   "Command palette": "dialog", "Formula help": "dialog", "Keyboard shortcuts": "dialog",
 };
 const CHANGES = new Set(["New sheet", "Sheet", "Demo data: 1M rows", "Bold", "Italic", "Underline", "Number: 1,234.56", "Percent: 12.35%",

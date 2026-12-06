@@ -217,7 +217,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
       el("span", { role: "cell", class: "agent-actions" },
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
-        c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
+        c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Limits of ${c.name}`, title: `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Revoke ${c.name}`, onclick: async () => {
           if (!(await confirmDialog(`Revoke “${c.name}”?`, "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
           await render();

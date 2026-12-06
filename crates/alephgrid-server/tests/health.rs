@@ -281,11 +281,12 @@ async fn metrics_follow_workbook_lifecycle_events_with_bounded_labels() {
         ("tool", &tools),
         ("event", &["proposed", "applied", "rejected", "stale", "withdrawn", "reverted", "other"]),
         ("reason", &["incompatible", "capacity", "quota", "owned_elsewhere", "startup_failed", "cancelled", "lost", "deleted", "evicted", "requested", "shutdown", "restarting"]),
-        ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off"]),
+        ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off", "ok", "failed", "stale"]),
         ("class", &["interactive", "bulk"]),
         ("lane", &["read", "write"]),
         ("outcome", &["ok", "failed", "cancelled", "deadline_exceeded", "rejected", "refused"]),
         ("result", &["ok", "failed", "hit", "miss"]),
+        ("trigger", &["schedule", "manual"]),
         ("version", &[env!("CARGO_PKG_VERSION")]),
         ("le", &["0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60", "300", "900", "3600", "+Inf"]),
     ];

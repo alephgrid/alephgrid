@@ -131,6 +131,8 @@ async function showWorkbook(id: string): Promise<void> {
   const ready = await waitForCompute(id, app, () => navigate(homeUrl()), () => location.pathname === here);
   if (!ready || location.pathname !== here) return;
   const { workbook, role } = await api.get(id);
+  // The person may have gone back while the workbook loaded: never draw it over another page.
+  if (location.pathname !== here) return;
   document.title = `${workbook.name} · Alephgrid`;
   const screen = new WorkbookScreen(workbook, () => navigate(homeUrl()), role);
   current = screen;
