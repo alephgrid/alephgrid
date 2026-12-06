@@ -9,10 +9,14 @@
 //! * `keys/receipts.pub.json`: the public keys that verify them (Ed25519 and ML-DSA-65).
 //! * `changesets/<workbook>.json`: changesets created or decided in the period, as stored,
 //!   with their effects, redline samples and any check results recorded on them.
-//! * `decisions.json`: agent proposals and their decisions, and the audit events of decisions.
+//! * `decisions.json`: agent proposals and their decisions, approvals under approval rules
+//!   (`changeset_approvals`), and the audit events of decisions.
 //! * `history/<workbook>.json`, `audit.jsonl`, `members.json`, `people.json`, `agents.json`.
-//! * `checks_and_locks/<workbook>/<table>.json` and `policy/<table>.json`: check results, lock
-//!   proofs and policy versions, when the workbook or control database keeps such tables.
+//! * `checks_and_locks/<workbook>/`: the workbook's `_rf_checks` and `_rf_period_locks` (with
+//!   each lock's proof), and `verified_now.json`: every lock verified and every check run when
+//!   the pack is made. Check results at proposal and apply are in `effect.checks`.
+//! * `policy/approval_rules.json`: the space's approval rules in force now and when the period
+//!   began, and each change in it (from their receipts); other per-space policy tables too.
 //! * `manifest.json` (every file with its SHA-256) and `manifest.sig.json` (the receipt key's
 //!   signature over the manifest's SHA-256), `README.md` and `verify_receipts.py`.
 //!
@@ -115,12 +119,20 @@ async fn pack(state: Shared, p: Principal, scope: Scope, from: u64, to: u64) -> 
                 let (s, w) = (state.clone(), id.clone());
                 blocking(move || s.get(&w)).await?
             };
-            h.run(crate::http::http_job(crate::sched::Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| r.evidence(from, to, LIMIT))))
+            let ev = h
+                .run(crate::http::http_job(crate::sched::Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| r.evidence(from, to, LIMIT))))
                 .await
-                .map_err(crate::http::ApiError::from)
+                .map_err(crate::http::ApiError::from)?;
+            // Period locks, each verified now against its proof, and what the checks say now
+            // (track B). Best effort: a failure is written into the pack, not raised.
+            let controls = h
+                .run(crate::http::http_job(crate::sched::Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| Ok(workbook_controls(wb)))))
+                .await
+                .unwrap_or_else(|e| json!({ "error": format!("{e:#}") }));
+            Ok::<_, crate::http::ApiError>((ev, controls))
         };
         match read.await {
-            Ok(ev) => per.push((id.clone(), name.clone(), ev)),
+            Ok((ev, controls)) => per.push((id.clone(), name.clone(), ev, controls)),
             Err(e) if scope.whole_space => unread.push(format!("workbook {id} ({name}) could not be read and is left out: {}", e.1)),
             Err(e) => return Err(e),
         }
@@ -142,6 +154,27 @@ async fn pack(state: Shared, p: Principal, scope: Scope, from: u64, to: u64) -> 
         }
     }
     Ok(res)
+}
+
+/// A workbook's period locks, each with a verification run now (do the locked rows still
+/// match the proof taken when the period was locked?), and its checks run now.
+fn workbook_controls(wb: &mut alephgrid_core::Workbook) -> Value {
+    let locks = match wb.period_locks() {
+        Ok(locks) => locks
+            .into_iter()
+            .map(|l| match wb.verify_period_lock(&l.id) {
+                Ok(Some(v)) => json!({ "lock": l, "verification": v }),
+                Ok(None) => json!({ "lock": l, "verification": null }),
+                Err(e) => json!({ "lock": l, "verification_error": format!("{e:#}") }),
+            })
+            .collect::<Vec<_>>(),
+        Err(e) => return json!({ "error": format!("{e:#}") }),
+    };
+    let checks = match wb.run_checks() {
+        Ok(r) => json!(r),
+        Err(e) => json!({ "error": format!("{e:#}") }),
+    };
+    json!({ "verified_at_ms": crate::auth::now_ms(), "locks": locks, "checks_now": checks })
 }
 
 struct Built {
@@ -262,6 +295,50 @@ fn audit_events(state: &Shared, scope: &Scope, from: u64, to: u64) -> Result<Vec
     })
 }
 
+/// Approvals recorded under `require` rules for the scope's workbooks in the period, oldest
+/// first. Empty when there are none (or the control database has no such table).
+fn approvals(state: &Shared, ids: &BTreeSet<String>, from: u64, to: u64) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let list = ids.iter().map(|i| alephgrid_core::sql::lit(i)).collect::<Vec<_>>().join(", ");
+    let rows = state.auth.store.txn(|c| {
+        let mut s = c.prepare(&format!(
+            "SELECT workbook, changeset, approver, role, digest, rule_id, at_ms FROM changeset_approvals
+             WHERE workbook IN ({list}) AND at_ms BETWEEN ? AND ? ORDER BY at_ms, changeset, approver LIMIT ?"
+        ))?;
+        let rows = s.query_map(duckdb::params![from as i64, to as i64, LIMIT as i64], |r| {
+            Ok(json!({ "workbook": r.get::<_, String>(0)?, "changeset": r.get::<_, String>(1)?, "approver": r.get::<_, String>(2)?, "role": r.get::<_, String>(3)?,
+                "digest": r.get::<_, String>(4)?, "rule": r.get::<_, Option<String>>(5)?, "at_ms": r.get::<_, i64>(6)? }))
+        })?;
+        Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+    });
+    Ok(rows.unwrap_or_default())
+}
+
+/// The space's approval rules as they stood when the period began (the newest change before
+/// it, or null: the default) and every change in the period, from the receipts their changes
+/// left (`policy_rules_changed`, with each rule and the digest of the list).
+fn policy_versions(state: &Shared, space: &str, from: u64, to: u64) -> Result<(Value, Vec<Value>)> {
+    let read = |sql: &str, params: &[&dyn duckdb::ToSql]| -> Result<Vec<Value>> {
+        state.auth.store.txn(|c| {
+            let mut s = c.prepare(sql)?;
+            let rows = s.query_map(params, |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (seq, at, actor, body) = row?;
+                let b: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                out.push(json!({ "receipt_seq": seq, "at_ms": at, "actor": actor, "digest": b["digest"], "previous_digest": b["previous_digest"], "rules": b["rules"] }));
+            }
+            Ok(out)
+        })
+    };
+    let filter = "space_id = ? AND workbook IS NULL AND contains(body, '\"action\":\"policy_rules_changed\"')";
+    let before = read(&format!("SELECT seq, at_ms, actor, body FROM receipts WHERE {filter} AND at_ms < ? ORDER BY seq DESC LIMIT 1"), &[&space, &(from as i64)])?;
+    let during = read(&format!("SELECT seq, at_ms, actor, body FROM receipts WHERE {filter} AND at_ms BETWEEN ? AND ? ORDER BY seq LIMIT 1000"), &[&space, &(from as i64), &(to as i64)])?;
+    Ok((before.into_iter().next().unwrap_or(Value::Null), during))
+}
+
 /// Tables of the control database about policy, checks or locks that are kept per space
 /// (they have a `space_id` column), with this space's rows. Columns that could hold a secret
 /// are left out. Nothing when there are none.
@@ -274,7 +351,7 @@ fn policy_tables(state: &Shared, space: &str) -> Vec<(String, Vec<Value>)> {
                 "SELECT DISTINCT t.table_name FROM duckdb_tables() t JOIN duckdb_columns() c
                    ON c.database_name = t.database_name AND c.schema_name = t.schema_name AND c.table_name = t.table_name
                  WHERE NOT t.temporary AND c.column_name = 'space_id'
-                   AND (contains(t.table_name, 'polic') OR contains(t.table_name, 'check') OR contains(t.table_name, 'lock'))
+                   AND (contains(t.table_name, 'polic') OR contains(t.table_name, 'check') OR contains(t.table_name, 'lock')) AND t.table_name NOT IN ('policy_rules', 'changeset_approvals')
                  ORDER BY t.table_name",
             )?;
             let rows = s.query_map([], |r| r.get::<_, String>(0))?;
@@ -310,7 +387,7 @@ fn write_pack(
     scope: &Scope,
     from: u64,
     to: u64,
-    per: Vec<(String, String, alephgrid_core::evidence::WorkbookEvidence)>,
+    per: Vec<(String, String, alephgrid_core::evidence::WorkbookEvidence, Value)>,
     mut notes: Vec<String>,
 ) -> Result<Built> {
     let store = &state.auth.store;
@@ -352,7 +429,10 @@ fn write_pack(
                         if r.seq > last {
                             break 'outer;
                         }
-                        let mine = r.workbook.as_deref().is_some_and(|wb| ids.contains(wb)) || (scope.whole_space && r.space_id.as_deref() == Some(scope.space.id.as_str()));
+                        // The scope's workbooks, and the space's own receipts (approval rule
+                        // changes, space-level reads), which govern every workbook in it.
+                        let of_space = r.space_id.as_deref() == Some(scope.space.id.as_str());
+                        let mine = r.workbook.as_deref().is_some_and(|wb| ids.contains(wb)) || (of_space && (scope.whole_space || r.workbook.is_none()));
                         let entry = if mine {
                             full += 1;
                             names.note(&r.actor);
@@ -383,7 +463,7 @@ fn write_pack(
         let mut workbooks = Vec::new();
         let mut changeset_count = 0usize;
         let mut applied_without_receipt = 0usize;
-        for (id, name, ev) in &per {
+        for (id, name, ev, controls) in &per {
             for c in &ev.changesets {
                 names.note_value(&c["proposer"]);
                 names.note_value(&c["decided_by"]);
@@ -410,13 +490,17 @@ fn write_pack(
             for (table, rows) in &ev.records {
                 w.add_json(&format!("checks_and_locks/{id}/{table}.json"), &json!({ "workbook": id, "table": table, "rows": rows }))?;
             }
+            w.add_json(&format!("checks_and_locks/{id}/verified_now.json"), &json!({ "workbook": id, "name": name, "controls": controls }))?;
+            if controls["locks"].as_array().is_some_and(|l| l.iter().any(|v| v["verification"]["intact"] == false)) {
+                notes.push(format!("workbook {id}: a locked period's rows no longer match their proof; see checks_and_locks/{id}/verified_now.json"));
+            }
             if ev.truncated {
                 notes.push(format!("workbook {id}: a list stopped at {LIMIT} items; choose a shorter period for all of them"));
             }
             workbooks.push(json!({ "id": id, "name": name, "revision": ev.revision, "changesets": ev.changesets.len(), "changes": ev.history.len(),
                 "record_tables": ev.records.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>() }));
         }
-        if per.iter().all(|(_, _, ev)| ev.records.is_empty()) {
+        if per.iter().all(|(_, _, ev, _)| ev.records.is_empty()) {
             notes.push("no workbook keeps check or lock tables; check results recorded on changesets are in changesets/".into());
         }
         if applied_without_receipt > 0 {
@@ -447,7 +531,12 @@ fn write_pack(
             names.note(&e.actor);
         }
         let decisions: Vec<&crate::auth::store::AuditEvent> = audit.iter().filter(|e| is_decision(&e.action)).collect();
-        w.add_json("decisions.json", &json!({ "proposals": proposals, "audit": decisions }))?;
+        // Approvals under `require` rules (track B3), each bound to the effect digest approved.
+        let approvals = approvals(state, &ids, from, to)?;
+        for a in &approvals {
+            names.note_value(&a["approver"]);
+        }
+        w.add_json("decisions.json", &json!({ "proposals": proposals, "approvals": approvals, "audit": decisions }))?;
         w.add_streamed("audit.jsonl", |out| {
             for e in &audit {
                 serde_json::to_writer(&mut *out, e)?;
@@ -456,7 +545,19 @@ fn write_pack(
             Ok(())
         })?;
 
-        // Policy tables, when the control database keeps them per space.
+        // The approval policy: the rules in force now, the version in force when the period
+        // began, and every change in it (each change is also a receipt in the chain).
+        let now = crate::governance::policy::rules(store, &scope.space.id)?;
+        let (at_start, changes) = policy_versions(state, &scope.space.id, from, to)?;
+        for c in &changes {
+            names.note_value(&c["actor"]);
+        }
+        w.add_json(
+            "policy/approval_rules.json",
+            &json!({ "space": scope.space.id, "in_force_now": now, "in_force_at_start": at_start, "changes_in_period": changes,
+                "note": "No rules means the default: one person with the space's deciding role decides, and not the person the agent acts for unless the space allows it." }),
+        )?;
+        // Other policy tables, when the control database keeps them per space.
         let policy = policy_tables(state, &scope.space.id);
         for (table, rows) in &policy {
             w.add_json(&format!("policy/{table}.json"), &json!({ "space": scope.space.id, "table": table, "rows": rows }))?;
@@ -558,9 +659,10 @@ This archive is the evidence for {what}, from {} to {} (UTC).
 | `keys/receipts.pub.json` | The public receipt keys: Ed25519 (`public_key`) and ML-DSA-65 (`pq.public_key`) |
 | `receipts/chain.jsonl` | Every receipt written in the period, in order. Receipts of this scope are in full; others are stubs with only their number, `prev`, `hash` and Ed25519 signature |
 | `changesets/<workbook>.json` | Changesets created or decided in the period, as stored: the operation, the effect with redline samples (rows added, changed before and after, deleted), state, who decided and when, and any check results |
-| `decisions.json` | Agent proposals and their decisions, and the audit events of decisions |
+| `decisions.json` | Agent proposals and their decisions, approvals given under approval rules (each bound to the effect digest approved), and the audit events of decisions |
 | `history/<workbook>.json` | Every committed change in the period: revision, who, what (the workbook keeps its newest 10,000) |
-| `checks_and_locks/…`, `policy/…` | Check results, period locks and lock proofs, and approval policy, when the workbook or server keeps them |
+| `checks_and_locks/<workbook>/…` | The workbook's checks (`_rf_checks`) and period locks with their proofs (`_rf_period_locks`), and `verified_now.json`: each lock verified when the pack was made (do the locked rows still match the proof?) and what each check says now. Check results at proposal and apply are in each changeset's `effect.checks` |
+| `policy/approval_rules.json` | The space's approval rules in force now and when the period began, and every change in the period, with digests |
 | `audit.jsonl` | The audit log of this scope in the period |
 | `members.json`, `people.json`, `agents.json` | Who had which role when the pack was made; the people and agents the pack names |
 | `verify_receipts.py` | A checker that needs only Python 3 (and the `cryptography` package for signatures) |
@@ -589,7 +691,10 @@ has none), but it is linked and signed, so nothing can be dropped from or slippe
    `hash` of the line before.
 
 An applied changeset has a `change` receipt whose body names it (`changeset`), with its effect
-digest (`digest`), the revisions and who decided. Compare them with `changesets/`.
+digest (`digest`), the revisions and who decided. Compare them with `changesets/`. Locking or
+unlocking a period, and changing the approval rules, leave `decision` receipts: a lock's receipt
+holds its proof (the digest over the locked rows), which `verified_now.json` recomputes. The
+server answers the same check at `GET /api/workbooks/<workbook>/locks/<lock>/verify`.
 "#,
         ledger::chrono_like(from),
         ledger::chrono_like(to)

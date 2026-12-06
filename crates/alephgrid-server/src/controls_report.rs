@@ -39,10 +39,10 @@ const DEFAULT_DAYS: u64 = 90;
 const MAX_EVENTS: i64 = 10_000;
 
 /// Audit actions that change configuration: who may do what, credentials, keys, sign-in,
-/// provisioning and backups (prefixes).
+/// provisioning, approval rules, checks and period locks, and backups (prefixes).
 pub const CONFIG_ACTIONS: &[&str] = &[
     "space_", "organization_", "invitation_", "token_", "agent_connection_", "key_", "sso_", "scim_", "realm_", "lake_connection_", "backup_", "user_",
-    "instance_admin_", "password_reset", "oauth_consent", "org_moved",
+    "instance_admin_", "password_reset", "oauth_consent", "org_moved", "policy_", "check_", "period_",
 ];
 
 /// The report sections a CSV can hold.
@@ -58,6 +58,9 @@ pub struct ControlSpace {
     pub publish_role: SpaceRole,
     pub allow_self_approval: bool,
     pub workbooks: u32,
+    /// Approval rules in force (track B3) and the digest over them; no rules: one person decides.
+    pub policy_rules: u32,
+    pub policy_digest: String,
 }
 
 /// One role someone holds in a space, and how.
@@ -240,6 +243,7 @@ pub fn report(state: &Shared, org: Option<&str>, from: u64, to: u64) -> Result<C
     let mut members = Vec::new();
     let mut out_spaces = Vec::new();
     for s in &spaces {
+        let policy = crate::governance::policy::rules(store, &s.id)?;
         out_spaces.push(ControlSpace {
             id: s.id.clone(),
             name: s.name.clone(),
@@ -249,6 +253,8 @@ pub fn report(state: &Shared, org: Option<&str>, from: u64, to: u64) -> Result<C
             publish_role: s.publish_role,
             allow_self_approval: s.allow_self_approval,
             workbooks: listings.iter().filter(|l| l.meta.space == s.id).count() as u32,
+            policy_rules: policy.rules.len() as u32,
+            policy_digest: policy.digest,
         });
         let row = |kind: &str, principal: &str, role: SpaceRole, via: &str, u: Option<&crate::auth::User>| ControlMember {
             org_id: s.org_id.clone(),
@@ -372,8 +378,16 @@ fn opt(s: &Option<String>) -> String {
 pub fn csv(r: &ControlsReport, section: &str) -> Result<String> {
     let (head, rows): (&[&str], Vec<Vec<String>>) = match section {
         "spaces" => (
-            &["space_id", "space", "org_id", "organization", "decide_role", "publish_role", "allow_self_approval", "workbooks"],
-            r.spaces.iter().map(|s| vec![s.id.clone(), s.name.clone(), s.org_id.clone(), s.org_name.clone(), s.decide_role.as_str().into(), s.publish_role.as_str().into(), s.allow_self_approval.to_string(), s.workbooks.to_string()]).collect(),
+            &["space_id", "space", "org_id", "organization", "decide_role", "publish_role", "allow_self_approval", "workbooks", "policy_rules", "policy_digest"],
+            r.spaces
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.id.clone(), s.name.clone(), s.org_id.clone(), s.org_name.clone(), s.decide_role.as_str().into(), s.publish_role.as_str().into(),
+                        s.allow_self_approval.to_string(), s.workbooks.to_string(), s.policy_rules.to_string(), s.policy_digest.clone(),
+                    ]
+                })
+                .collect(),
         ),
         "members" => (
             &["space_id", "space", "kind", "principal", "email", "name", "role", "via", "disabled", "last_login"],

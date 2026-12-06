@@ -637,11 +637,11 @@ formula?: string, };
 
 export type Imported = { "kind": "table", table: TableInfo, } | { "kind": "sheets", sheets: Array<SheetInfo>, warnings: Array<string>, };
 
-export type SpaceRole = "viewer" | "editor" | "owner";
+export type SpaceRole = "viewer" | "auditor" | "editor" | "owner";
 
 export type OrgRole = "member" | "admin";
 
-export type Cap = "view" | "query" | "export" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute" | "decide";
+export type Cap = "view" | "query" | "export" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute" | "decide" | "audit";
 
 export type AuthMode = "local" | "accounts";
 
@@ -1297,6 +1297,128 @@ approver: string, role: SpaceRole,
  * The effect digest the person approved.
  */
 digest: string, rule?: string, at_ms: number, };
+
+export type BackupListing = { name: string, created_at_ms: number, workbooks: number, bytes: number, };
+
+export type BackupStatus = { 
+/**
+ * Seconds between scheduled backups (`--backup-every`); absent: only on request.
+ */
+every_seconds?: number, 
+/**
+ * Newest backups kept (`--backup-keep`).
+ */
+keep: number, 
+/**
+ * Whether backups go to a directory set with `--backup-dir`.
+ */
+custom_dir: boolean, 
+/**
+ * `schedule` or `manual`.
+ */
+last_trigger?: string, last_attempt_ms?: number, last_success_ms?: number, 
+/**
+ * The newest backup this server made (`backup-<ms>`).
+ */
+last_name?: string, last_duration_ms?: number, 
+/**
+ * Why the last attempt failed (cleared by the next success).
+ */
+last_error?: string, 
+/**
+ * Attempts that failed in a row.
+ */
+consecutive_failures: number, 
+/**
+ * When the next scheduled backup is due.
+ */
+next_due_ms?: number, };
+
+export type Verified = { name: string, format: number, created_at_ms: number, workbooks: number, bytes: number, 
+/**
+ * Whether the backup holds the keys, sealed under a passphrase.
+ */
+keys: boolean, 
+/**
+ * Whether each workbook was also opened (`--deep`).
+ */
+deep: boolean, 
+/**
+ * Empty when the backup is complete and unchanged.
+ */
+problems: Array<string>, };
+
+export type ControlSpace = { id: string, name: string, org_id: string, org_name: string, decide_role: SpaceRole, publish_role: SpaceRole, allow_self_approval: boolean, workbooks: number, 
+/**
+ * Approval rules in force (track B3) and the digest over them; no rules: one person decides.
+ */
+policy_rules: number, policy_digest: string, };
+
+export type ControlMember = { org_id: string, space_id: string, space_name: string, 
+/**
+ * `user` or `group`.
+ */
+kind: string, 
+/**
+ * A user id or a group name.
+ */
+principal: string, email?: string, name?: string, role: SpaceRole, 
+/**
+ * `space grant`, `group grant`, `organization admin` or `instance admin`.
+ */
+via: string, disabled: boolean, last_login?: number, };
+
+export type ControlAgent = { id: string, name: string, space_id: string, space_name: string, 
+/**
+ * `pat`, `oauth` or `key`.
+ */
+kind: string, scopes: Array<string>, 
+/**
+ * Workbooks it may read; absent: every workbook of the space.
+ */
+workbooks?: Array<string>, created_by: string, 
+/**
+ * The email of the person it acts for.
+ */
+on_behalf_of?: string, created_at: number, expires_at: number, last_used?: number, revoked_at?: number, 
+/**
+ * `active`, `expired`, `revoked` or `suspended`.
+ */
+status: string, };
+
+export type ControlToken = { id: string, name: string, space_id: string, space_name: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, last_used?: number, revoked_at?: number, 
+/**
+ * `active`, `expired` or `revoked`.
+ */
+status: string, };
+
+export type ControlBackups = { 
+/**
+ * The schedule and the last attempt (instance admins).
+ */
+status?: BackupStatus, 
+/**
+ * Complete backups in the backup directory, newest first.
+ */
+on_disk: Array<BackupListing>, 
+/**
+ * `backup_created`, `backup_failed` and `backup_deleted` events of the period, newest first.
+ */
+history: Array<AuditEvent>, };
+
+export type ControlsReport = { generated_at_ms: number, server_version: string, 
+/**
+ * The organization it covers; absent: the whole server.
+ */
+org?: string, 
+/**
+ * The period of `configuration_changes` and backup history.
+ */
+from_ms: number, to_ms: number, spaces: Array<ControlSpace>, members: Array<ControlMember>, agent_connections: Array<ControlAgent>, service_tokens: Array<ControlToken>, 
+/**
+ * Newest first.
+ */
+configuration_changes: Array<AuditEvent>, backups: ControlBackups, };
 
 /** Result type of each operation. */
 export interface Results {

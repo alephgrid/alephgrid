@@ -138,19 +138,22 @@ Evidence pack, or with `GET /api/workbooks/{id}/evidence?from=MS&to=MS` and
 | --- | --- |
 | `receipts/chain.jsonl` | every receipt written in the period, in order |
 | `keys/receipts.pub.json` | the public receipt keys (Ed25519 and ML-DSA-65) |
-| `changesets/<workbook>.json` | changesets created or decided in the period, as stored: the operation, the effect with redline samples, taint, state, who decided and when, and check results recorded on them |
-| `decisions.json` | agent proposals and their decisions, and the audit events of decisions |
+| `changesets/<workbook>.json` | changesets created or decided in the period, as stored: the operation, the effect with redline samples and tie-out check results (`effect.checks`), taint, state, who decided and when |
+| `decisions.json` | agent proposals and their decisions, approvals given under approval rules (`changeset_approvals`, each bound to the effect digest approved), and the audit events of decisions |
 | `history/<workbook>.json` | committed changes in the period with their actors (the workbook keeps the newest 10,000) |
-| `checks_and_locks/<workbook>/<table>.json` | the workbook's own check and lock tables (`_rf_*check*`, `_rf_*lock*`), when it has them |
-| `policy/<table>.json` | per-space policy, check or lock tables of the control database, when they exist (columns that could hold a secret are left out) |
+| `checks_and_locks/<workbook>/` | the workbook's checks (`_rf_checks`) and period locks with their proofs (`_rf_period_locks`), and `verified_now.json`: every lock verified and every check run when the pack was made |
+| `policy/approval_rules.json` | the space's approval rules in force now and when the period began, and each change in the period with its digests (from the changes' receipts) |
+| `policy/<table>.json` | other per-space policy, check or lock tables of the control database, when they exist (columns that could hold a secret are left out) |
 | `audit.jsonl`, `members.json`, `people.json`, `agents.json` | the scope's audit log in the period; roles when the pack was made; the people and agents it names |
 | `manifest.json`, `manifest.sig.json` | every file with its SHA-256; the receipt key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256 |
 | `README.md`, `verify_receipts.py` | how to verify it, and a checker that needs only Python 3 |
 
 What it shows and withholds:
 
-- Receipts of the scope (its workbooks, and for a space its space-level receipts) are in full.
-  Every other receipt of the period is a stub: its number, `prev`, `hash` and Ed25519
+- Receipts of the scope are in full: its workbooks' receipts, and the space's own receipts
+  (approval rule changes and other space-level entries), which govern every workbook in it. Lock
+  proofs are `decision` receipts of the workbook. Every other receipt of the period is a stub:
+  its number, `prev`, `hash` and Ed25519
   signature, nothing else. Stubs keep the chain checkable (no receipt can be dropped from or
   added to the period unnoticed) without showing other workbooks' activity.
 - A period whose chain holds more than 500,000 receipts is refused; lists stop at 100,000 items
@@ -178,11 +181,11 @@ and `to` set the period of the changes (default 90 days).
 
 | Section | What |
 | --- | --- |
-| `spaces` | each space, its organization, who decides on agent proposals and who publishes, whether self-approval is allowed, its workbooks |
+| `spaces` | each space, its organization, who decides on agent proposals and who publishes, whether self-approval is allowed, its workbooks, the number of approval rules and their digest |
 | `members` | every role in every space and how it is held: a direct grant, a group grant, organization admin or instance admin; with email, disabled and last sign-in |
 | `agents` | agent connections: scopes, workbooks, the person each acts for, created, last used, expiry, state (active, expired, revoked, suspended) |
 | `tokens` | service tokens: role, who made them, created, last used, expiry, state |
-| `changes` | configuration changes from the audit log: roles, spaces, invitations, tokens, agent connections, keys, single sign-on, provisioning, lake connections, users, backups |
+| `changes` | configuration changes from the audit log: roles, spaces, invitations, tokens, agent connections, keys, single sign-on, provisioning, lake connections, users, approval rules, checks, period locks, backups |
 | `backups` | the schedule and the last attempt, the backups on disk, and backup events of the period |
 
 CSV cells that a spreadsheet would run as a formula start with `'`. Reading the report is

@@ -284,7 +284,7 @@ export class WorkbookScreen {
     shortcuts: () => { shortcutHelp(this.commands); },
     history: () => historyDialog(this.rpc, () => void this.resync()),
     compute: () => computeDialog(this.meta.id),
-    controls: () => controlsDialog(this.meta.id, this.role !== "viewer", async () => (await this.rpc.call("tables", {})).map((t) => t.name)),
+    controls: () => controlsDialog(this.meta.id, !readOnly(this.role), async () => (await this.rpc.call("tables", {})).map((t) => t.name)),
   };
 
   /** The caller's role in the workbook's space: a viewer is offered no changes (U.04a). */

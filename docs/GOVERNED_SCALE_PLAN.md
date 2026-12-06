@@ -228,22 +228,27 @@ with last use, configuration changes and backup history, as CSV and JSON.
   Operations: [OPERATIONS.md](OPERATIONS.md#install), [Backups](OPERATIONS.md#backups).
 - D2: the space role `auditor` (between viewer and editor) and the capability `audit` (owners
   and auditors only). Evidence packs per workbook or space and period: the receipt chain of the
-  period with out-of-scope receipts as signed stubs, the keys, changesets with redlines,
-  decisions, history, audit events, members, and check, lock and policy tables when they exist,
-  with a signed manifest, a README and a Python checker. `alephgrid evidence verify` checks a
-  pack. Roles: [TEAMS.md](TEAMS.md#roles); packs: [SECURITY.md](SECURITY.md#evidence-packs).
-- D3: `GET /api/admin/controls` and `/api/orgs/{id}/controls`, JSON or CSV per section;
-  Administration → Controls. [SECURITY.md](SECURITY.md#controls-report).
+  period with out-of-scope receipts as signed stubs, the keys, changesets with redlines and
+  their check results (`effect.checks`), decisions and approvals (`changeset_approvals`), the
+  approval rules in force at the start, now and each change (`policy_rules`, from its
+  receipts), `_rf_checks` and `_rf_period_locks` with every lock verified and every check run
+  at export, history, audit events and members, with a signed manifest, a README and a Python
+  checker. `alephgrid evidence verify` checks a pack. Roles: [TEAMS.md](TEAMS.md#roles); packs:
+  [SECURITY.md](SECURITY.md#evidence-packs). Auditors cannot be the deciding, publishing or
+  approving role of a rule.
+- D3: `GET /api/admin/controls` and `/api/orgs/{id}/controls`, JSON or CSV per section, with
+  each space's approval rules and their digest; rule, check and lock changes count as
+  configuration changes. Administration → Controls. [SECURITY.md](SECURITY.md#controls-report).
 
-Scale: the pack reads one workbook at a time on a reader connection; its chain segment is
-bounded (500,000 receipts) and lists stop at 100,000 items, so the cost follows the period, not
-the size of the tables. Check and lock tables from tracks A and B are picked up by name
-(`_rf_*check*`, `_rf_*lock*` in a workbook; per-space `*polic*`, `*check*`, `*lock*` tables
-with a `space_id` in the control database) and changesets are exported as stored, so columns
-those tracks add (check results) travel without changes here. Lock proofs written as receipts
-are in the chain. Not done yet: a pack signed by a key other than the receipt key, scheduled
-backups of realms other than `default`, and pushing backups off the host (copy them with any
-file tool; `backup verify` checks the copies).
+Scale: the pack reads one workbook at a time on a reader connection (verifying locks costs what
+`GET …/locks/{id}/verify` costs: one pass over the locked rows); its chain segment is bounded
+(500,000 receipts) and lists stop at 100,000 items, so the cost follows the period, not the size
+of the tables. Changesets are exported as stored, so columns later tracks add travel without
+changes here; other workbook tables named `_rf_*check*` or `_rf_*lock*`, and per-space
+`*polic*`, `*check*` or `*lock*` tables with a `space_id` in the control database, are picked up
+by name. Not done yet: a pack signed by a key other than the receipt key, scheduled backups of
+realms other than `default`, and pushing backups off the host (copy them with any file tool;
+`backup verify` checks the copies).
 
 ## Track E: connect to where the data lives (F06, F08)
 

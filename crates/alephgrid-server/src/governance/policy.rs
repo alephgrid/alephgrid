@@ -318,7 +318,7 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
                 if !(1..=MAX_APPROVALS).contains(&k) {
                     bail!(crate::auth::bad_request(format!("rule {n}: ask for 1 to {MAX_APPROVALS} approvals")));
                 }
-                if r.role == Some(SpaceRole::Viewer) {
+                if r.role.is_some_and(SpaceRole::read_only) {
                     bail!(crate::auth::bad_request(format!("rule {n}: approvers are at least editors")));
                 }
                 r.max_rows = None;

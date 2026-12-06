@@ -98,8 +98,10 @@ setting: each of those needs editor or owner, and every HTTP route and WebSocket
 checks it. Workbooks of spaces where they have no role stay "not found". Roles rank viewer,
 auditor, editor, owner, and a person's highest grant wins, so someone who is both an auditor
 (directly) and an editor (through a group) is an editor and does not export evidence; keep
-auditors out of the groups that edit. The deciding and publishing roles cannot be auditor or
-viewer, and a service token cannot be an auditor.
+auditors out of the groups that edit. The deciding and publishing roles, and the role an
+approval rule requires, cannot be auditor or viewer, and a service token cannot be an auditor.
+An auditor sees checks, period locks and approval rules, may run the checks and verify a lock,
+and finds all of them in an evidence pack; changing them needs editor or owner.
 
 Rules:
 

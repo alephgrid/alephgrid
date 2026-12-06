@@ -15,7 +15,7 @@ use alephgrid_core::reports::{Calculated, ChartKind, Dashboard, DashboardResult,
 use ts_rs::{Config, TS};
 
 use crate::backup::{BackupEntry, BackupListing, BackupManifest, BackupStatus, Verified};
-use crate::controls::{ControlAgent, ControlBackups, ControlMember, ControlSpace, ControlToken, ControlsReport};
+use crate::controls_report::{ControlAgent, ControlBackups, ControlMember, ControlSpace, ControlToken, ControlsReport};
 use crate::http::{ImportRequest, JobStatus, ProfileChoice, RuntimeAction, RuntimeRequest, UploadCreated};
 use crate::runtime::budget::{AllocationUsage, HostBudget, ResourceUsage};
 use crate::runtime::controller::RuntimeStatus;
