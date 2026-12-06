@@ -680,3 +680,88 @@ async fn labels_mask_agent_reads_and_budgets_stop_them() {
     assert_eq!(usage["exhausted"], true, "{usage}");
     assert!(usage["alerted_at"].is_number(), "one alert for the day: {usage}");
 }
+
+/// Track F (docs/GOVERNED_SCALE_PLAN.md): what an agent read is the evidence of what it
+/// proposes, and a change approved after that data moved goes stale and says so; a key figure
+/// shows what a change moves, explained by writer and recomputed without agents; an exposure
+/// budget refuses a proposal past its limit, counting the agent's other changes, and a
+/// withdrawn change gives its share back.
+#[tokio::test(flavor = "multi_thread")]
+async fn evidence_figures_and_exposure_govern_agent_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let mut ws = server.ws(&a).await;
+    // A key figure: the total amount, 10 × (0 + 1 + … + 249) = 311,250.
+    ws.ok("save_query", json!({ "name": "Total", "sql": "SELECT sum(amount) AS total FROM orders" })).await;
+    let (status, fig) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/figures"), Some(json!({ "name": "Total amount", "source": "query", "query": "Total", "unit": "$" }))).await;
+    assert_eq!(status, 200, "{fig}");
+    let fid = fig["id"].as_str().unwrap().to_string();
+    let (_, figs) = server.get(&format!("/api/workbooks/{a}/figures")).await;
+    assert_eq!(figs["figures"][0]["value"], json!(311250.0), "{figs}");
+
+    // The agent reads, then proposes: the changeset carries the read and the figure's move.
+    let read = mcp.tool("run_query", json!({ "workbook": a, "sql": "SELECT sum(amount) AS east FROM orders WHERE region = 'east'", "run": "task-1" })).await;
+    assert!(read["premise"].is_string(), "{read}");
+    let p = mcp.tool("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = amount + 1 WHERE id = 1", "title": "Bump one order", "run": "task-1" })).await;
+    let cs = p["changeset"].as_str().unwrap().to_string();
+    assert_eq!(p["premises"].as_array().unwrap().len(), 1, "{p}");
+    assert!(p["premises"][0].get("request").is_none() && p["premises"][0].get("sealed").is_none(), "{p}");
+    assert_eq!(p["figures"][0]["before"], json!(311250.0), "{p}");
+    assert_eq!(p["figures"][0]["after"], json!(311251.0), "{p}");
+
+    // A person changes an east order: the evidence moved, so approving writes nothing.
+    ws.ok("sql_change", json!({ "sql": "UPDATE orders SET amount = amount + 5 WHERE id = 0" })).await;
+    let (_, view) = server.get(&format!("/api/workbooks/{a}/changesets/{cs}")).await;
+    assert_eq!(view["premises"][0]["check"]["status"], "moved", "{view}");
+    let (status, decided) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/changesets/{cs}/decide"), Some(json!({ "approve": true }))).await;
+    assert_eq!(status, 200, "{decided}");
+    assert_eq!(decided["state"], "stale", "{decided}");
+    assert!(decided["reason"].as_str().unwrap().contains("evidence"), "{decided}");
+    let st = mcp.tool("changeset_status", json!({ "workbook": a, "changeset": cs })).await;
+    let change = &st["premises"][0]["check"]["changes"][0];
+    assert!(change.get("actor").is_none() && change.get("changeset").is_none(), "agents see no people and no other changeset: {st}");
+    // A proposal whose evidence moved since it was read is refused.
+    mcp.tool("run_query", json!({ "workbook": a, "sql": "SELECT count(*) AS n FROM orders WHERE amount > 100", "run": "task-3" })).await;
+    ws.ok("sql_change", json!({ "sql": "UPDATE orders SET amount = 0 WHERE id = 200" })).await;
+    let e = mcp.tool_error("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = amount + 1 WHERE id = 3", "title": "Late", "run": "task-3" })).await;
+    assert!(e.contains("evidence"), "{e}");
+
+    // An exposure budget: at most 30 added to amount per week, across changesets.
+    let (_, agents) = server.get("/api/agents").await;
+    let cid = agents.as_array().unwrap().iter().find(|c| c["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    let budget = |expr: &str| json!({ "budgets": [{ "name": "Amount added", "workbook": a, "kind": "total", "table": "orders", "expr": expr,
+        "direction": "increase", "limit": 30, "window_days": 7, "action": "refuse", "unit": "$" }] });
+    let (status, _) = server.send(reqwest::Method::PUT, &format!("/api/agents/{cid}/exposure"), Some(budget("sum(amount)) FROM orders --"))).await;
+    assert_eq!(status, 400, "an expression that leaves its parentheses is refused");
+    let (status, set) = server.send(reqwest::Method::PUT, &format!("/api/agents/{cid}/exposure"), Some(budget("sum(coalesce(new.amount, 0) - coalesce(old.amount, 0))"))).await;
+    assert_eq!(status, 200, "{set}");
+    let first = mcp.tool("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = amount + 20 WHERE id = 2", "title": "Add 20", "run": "task-2" })).await;
+    assert_eq!(first["exposure"][0]["used_after"], json!(20.0), "{first}");
+    // A second change of 20 would make 40 of 30: refused, nothing recorded.
+    let e = mcp.tool_error("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = amount + 20 WHERE id = 4", "title": "Add 20 more", "run": "task-2" })).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    // Withdrawing the first gives its share back.
+    mcp.tool("withdraw_changeset", json!({ "workbook": a, "changeset": first["changeset"] })).await;
+    let second = mcp.tool("propose_sql_change", json!({ "workbook": a, "sql": "UPDATE orders SET amount = amount + 20 WHERE id = 4", "title": "Add 20 more", "run": "task-2" })).await;
+    let (_, usage) = server.get(&format!("/api/agents/{cid}/exposure")).await;
+    assert_eq!(usage["budgets"][0]["used"], json!(20.0), "{usage}");
+
+    // Approved, the agent's change is 20 of the total's move; the person's edits (+5 on id 0,
+    // and id 200 from 2,000 to 0) are theirs.
+    let id2 = second["changeset"].as_str().unwrap().to_string();
+    let (status, applied) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/changesets/{id2}/decide"), Some(json!({ "approve": true }))).await;
+    assert_eq!((status, applied["state"].as_str()), (200, Some("applied")), "{applied}");
+    let (status, off) = server.get(&format!("/api/workbooks/{a}/figures/ai-off")).await;
+    assert_eq!(status, 200, "{off}");
+    assert_eq!(off["figures"][0]["difference"], json!(20.0), "{off}");
+    let (status, ex) = server.get(&format!("/api/workbooks/{a}/figures/{fid}/explain")).await;
+    assert_eq!(status, 200, "{ex}");
+    assert_eq!(ex["move"], json!(20.0 + 5.0 - 2000.0), "{ex}");
+    let agent = ex["buckets"].as_array().unwrap().iter().find(|b| b["kind"] == "agent").unwrap().clone();
+    assert_eq!(agent["share"], json!(20.0), "{ex}");
+    // Nothing the views computed was written.
+    let (_, figs) = server.get(&format!("/api/workbooks/{a}/figures")).await;
+    assert_eq!(figs["figures"][0]["value"], json!(311250.0 + 20.0 + 5.0 - 2000.0), "{figs}");
+    server.stop().await;
+}
