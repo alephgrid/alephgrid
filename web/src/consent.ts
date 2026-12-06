@@ -2,7 +2,7 @@
 // client) asks to act for you. You see who asks, where it sends you back, the space, the
 // scopes, and that it can never approve changes. Always shown; nothing is remembered.
 
-import { api, http } from "./api";
+import { api, http, seg } from "./api";
 import { el } from "./ui";
 
 type RequestInfo = { client: string; client_id: string; redirect_host: string; scopes: string[]; verified: boolean };
@@ -10,7 +10,7 @@ type RequestInfo = { client: string; client_id: string; redirect_host: string; s
 export async function consentPage(app: HTMLElement, request: string): Promise<void> {
   let info: RequestInfo;
   try {
-    info = await http<RequestInfo>("GET", `/api/oauth/requests/${encodeURIComponent(request)}`);
+    info = await http<RequestInfo>("GET", `/api/oauth/requests/${seg(request)}`);
   } catch (e) {
     app.replaceChildren(el("div", { class: "auth-page" }, el("h1", {}, "Connect an agent"), el("p", { class: "dialog-error" }, (e as Error).message)));
     return;

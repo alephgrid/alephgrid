@@ -2,7 +2,7 @@
 // SQL), its resources and the open workbooks, live sessions, backups, usage and limits per
 // space, and the audit log. Standalone use stays simple: one dialog, opened from the hub.
 
-import { downloadFile, http } from "./api";
+import { downloadFile, http, seg } from "./api";
 import { bytes, shortDay, shortStamp } from "./format";
 import type { AuditEvent, BackupListing, BackupStatus, ControlsReport, ResourceUsage, SpaceUsage, Verified } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
@@ -161,7 +161,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
           const toggle = el("button", { class: "btn btn-small", type: "button" }, r.disabled_at ? "Enable" : "Disable");
           toggle.addEventListener("click", async () => {
             if (!r.disabled_at && !(await confirmDialog(`Disable ${r.slug}?`, "Nobody can reach the realm until it is enabled again. Its data stays.", "Disable"))) return;
-            try { await http("POST", `/api/admin/realms/${encodeURIComponent(r.slug)}/state`, { enabled: !!r.disabled_at }); await draw(); } catch (e) { toastError(e); }
+            try { await http("POST", `/api/admin/realms/${seg(r.slug)}/state`, { enabled: !!r.disabled_at }); await draw(); } catch (e) { toastError(e); }
           });
           const state = r.disabled_at ? "disabled" : r.needs_setup ? "waiting for its first admin" : r.open ? "open" : "not open (see the server log)";
           return [r.name ?? r.slug, r.issuer, state, toggle] as (string | Node)[];
@@ -216,7 +216,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
         check.addEventListener("click", async () => {
           check.disabled = true;
           try {
-            const v = await http<Verified>("GET", `/api/admin/backups/${encodeURIComponent(b.name)}/verify`);
+            const v = await http<Verified>("GET", `/api/admin/backups/${seg(b.name)}/verify`);
             state.className = v.problems.length ? "state-chip state-failed" : "state-chip state-applied";
             state.textContent = v.problems.length ? "damaged" : "verified";
             state.title = v.problems.join("\n") || "Every checksum matches the manifest";
@@ -225,7 +225,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
         const del = el("button", { class: "btn btn-small", type: "button", "aria-label": `Delete backup ${b.name}` }, "Delete");
         del.addEventListener("click", async () => {
           if (!(await confirmDialog(`Delete backup ${b.name}?`, "The copy is removed from the server's disk.", "Delete",
-            () => http("DELETE", `/api/admin/backups/${encodeURIComponent(b.name)}`)))) return;
+            () => http("DELETE", `/api/admin/backups/${seg(b.name)}`)))) return;
           await render(section, body);
         });
         return [shortStamp(b.created_at_ms), String(b.workbooks), bytes(b.bytes), state, el("span", { class: "admin-row-actions" }, check, del)];
