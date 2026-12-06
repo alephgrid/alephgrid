@@ -1020,7 +1020,12 @@ pub fn handle(data_dir: &Path, id: &str) -> Result<Handle> {
         bail!(crate::auth::not_found("no such handle"));
     }
     let text = std::fs::read(handles_dir(data_dir).join(format!("{id}.json"))).map_err(|_| crate::auth::not_found("no such handle"))?;
-    Ok(serde_json::from_slice(&text)?)
+    let h: Handle = serde_json::from_slice(&text)?;
+    // Callers build paths from the handle's id: it must be the file's own name (SEC.02).
+    if h.id != id {
+        bail!(crate::auth::not_found("no such handle"));
+    }
+    Ok(h)
 }
 
 /// `alephgrid extensions install [--dir DIR]`: install the lakehouse extensions (httpfs, aws,
@@ -1208,5 +1213,28 @@ mod network_tests {
         // Names in the database and user fields are plain.
         let bad: Result<LakeConfig, _> = serde_json::from_value(serde_json::json!({ "kind": "postgres", "host": "db.example.com", "database": "app; DROP", "user": "r" }));
         assert!(bad.unwrap().validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    /// SEC.02: a handle file whose id is not its own name is "not found", so no path is ever
+    /// built from an id read out of a file.
+    #[test]
+    fn a_handle_file_must_name_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(handles_dir(dir.path())).unwrap();
+        let write = |name: &str, id: &str| {
+            let h = Handle { id: id.into(), connection: "c".into(), space_id: "s".into(), source_ref: serde_json::json!({}), sql: String::new(), rows: 0, columns: vec![], created_by: "t".into(), created_at: 0 };
+            std::fs::write(handles_dir(dir.path()).join(format!("{name}.json")), serde_json::to_vec(&h).unwrap()).unwrap();
+        };
+        write("0123456789abcdef", "0123456789abcdef");
+        assert_eq!(handle(dir.path(), "0123456789abcdef").unwrap().id, "0123456789abcdef");
+        for hostile in ["../../canary", "/tmp/elsewhere", "fedcba9876543210"] {
+            write("00000000000000aa", hostile);
+            assert!(handle(dir.path(), "00000000000000aa").is_err(), "{hostile}");
+        }
     }
 }

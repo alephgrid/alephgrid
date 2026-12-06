@@ -113,6 +113,11 @@ impl Realms {
             bail!("realms need --auth with people signing in, not local mode");
         }
         let base = root.auth.public_url.as_deref().ok_or_else(|| anyhow!("realms need --public-url"))?;
+        // The slug names a directory and comes from the control database, which can come from
+        // an archive: never build a path from one that is not a plain name (SEC.02).
+        if !valid_slug(slug) {
+            bail!("realm {slug:?} has a name that is not valid; it is not opened");
+        }
         let dir = realm_dir(&self.root, slug);
         std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
         // In a cluster, a realm's nodes sign their messages with this node's ticket key, which
@@ -605,6 +610,24 @@ mod tests {
         assert!(!valid_slug("default"));
         assert!(!valid_slug("api"));
         assert!(!valid_slug("a_b"));
+    }
+
+    /// SEC.02: a realm row whose slug is not a plain name (a crafted control database from an
+    /// archive) is not opened, and nothing is created outside the data directory.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_realm_with_a_hostile_slug_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::state::Config::new(dir.path().join("data"));
+        config.auth.mode = crate::auth::AuthMode::Accounts;
+        config.auth.public_url = Some("https://grid.example.com".into());
+        let root = AppState::new(config).unwrap();
+        let realms = Realms { root, web_dir: None, live: RwLock::new(HashMap::new()) };
+        for slug in ["../../escaped", "/tmp/alephgrid-escaped-realm", "Acme"] {
+            let err = realms.open(slug).err().expect("a hostile slug is refused");
+            assert!(err.to_string().contains("not valid"), "{err:#}");
+        }
+        assert!(!dir.path().join("escaped").exists());
+        assert!(!std::path::Path::new("/tmp/alephgrid-escaped-realm").exists());
     }
 
     #[test]
