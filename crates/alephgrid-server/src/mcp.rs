@@ -58,7 +58,9 @@ Give each proposal a clear title and rationale, and an operation_id so retries a
 a rejected changeset carries the reviewer's reason, and a revision can supersede it. propose_saved_query asks to save a query the same way. \
 Every read in a run is evidence (a premise) of the changesets the run proposes: if that data moves before a person approves, the changeset goes stale \
 and changeset_status says which read moved; read again and propose again with supersedes. Give run_query a tolerance (0.02 is 2%) when a one-row \
-numeric result may move a little without changing your proposal. list_controls shows the workbook's checks, locks, key figures and this connection's exposure budgets.";
+numeric result may move a little without changing your proposal. Every read also commits to exactly which rows it returned (a read proof, by row id, \
+no values): a changeset carries the Merkle root of its run's reads, a reviewer sees which rows it changes that the run never read, and some spaces \
+refuse such changes. Cite the rows a change relies on with because ({table, ids}). list_controls shows the workbook's checks, locks, key figures and this connection's exposure budgets.";
 
 // ------------------------------------------------------------------ errors
 
@@ -379,6 +381,9 @@ struct Computed {
     extra: Value,
     /// The columns masked for this connection when the result was read.
     masking: alephgrid_core::Masking,
+    /// The rows the read returned, per table, by `_rf_id` (read proof; filled by
+    /// [`compute_inner`], not when a premise runs a read again).
+    reads: Vec<alephgrid_core::readproof::TableRead>,
 }
 
 fn columns_of(cols: &[alephgrid_core::Column]) -> Vec<Value> {
@@ -460,7 +465,7 @@ fn compute(state: &Shared, agent: &Agent, req: &Request, cancel: Option<tokio::s
     let c = compute_inner(state, agent, req, cancel)?;
     // Taint (E3.8): free text the agent read may carry instructions to it.
     if c.rows.iter().any(|row| row.iter().any(|v| v.as_str().is_some_and(|s| s.chars().any(char::is_whitespace)))) {
-        crate::governance::runs::mark(&agent.conn.id, format!("read free text from workbook {}", req.workbook()));
+        crate::governance::runs::mark(&state.auth.store, &agent.conn.id, format!("read free text from workbook {}", req.workbook()));
     }
     Ok(c)
 }
@@ -475,7 +480,17 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
     // Every read goes through the connection's masked views (C1): columns above its label
     // never leave the engine unmasked.
     let (label, req) = (agent.label(), req.clone());
-    scheduled(state, agent, &lease, cancel, move |r| read_request(r, label, &req))
+    scheduled(state, agent, &lease, cancel, move |r| {
+        let mut c = read_request(r, label, &req)?;
+        // Which rows it returned, by id (read proof): a query is narrowed by its parse tree;
+        // an analysis counts its tables whole; a sheet reads no table rows.
+        match &req {
+            Request::Query { sql, params, .. } => c.reads = r.rows_read_by_query(label, sql, params, c.rows.len(), c.revision),
+            Request::Analysis { .. } => c.reads = tables_of(&c.sources).iter().map(|t| alephgrid_core::readproof::TableRead::whole(t)).collect(),
+            _ => {}
+        }
+        Ok(c)
+    })
 }
 
 /// One agent read on a reader, as a connection reading up to `label` sees it. The same code
@@ -485,7 +500,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
         Request::Query { sql, params, .. } => {
             let masking = r.masking_for(label)?;
             let q = r.run_query_as(label, sql, params, alephgrid_core::limits::MAX_QUERY_ROWS)?;
-            Ok(Computed { columns: columns_of(&q.columns), rows: q.rows, truncated: q.truncated, total: None, revision: q.revision, sources: json!(q.sources), extra: Value::Null, masking })
+            Ok(Computed { columns: columns_of(&q.columns), rows: q.rows, truncated: q.truncated, total: None, revision: q.revision, sources: json!(q.sources), extra: Value::Null, masking, reads: vec![] })
         }
         Request::Table { table, columns, filters, sort, offset, limit, .. } => {
             let (offset, limit) = (*offset, *limit);
@@ -508,6 +523,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
                     columns.iter().map(|n| info.columns.iter().position(|c| &c.name == n).ok_or_else(|| crate::auth::not_found(format!("column {n:?} not found in {table}")))).collect::<Result<_, _>>()?
                 };
                 let mut rows = Vec::new();
+                let mut ids = Vec::new();
                 let mut at = offset;
                 let end = offset.saturating_add(limit).min(info.row_count);
                 while at < end {
@@ -516,10 +532,14 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
                         break;
                     }
                     at += block.rows.len() as u64;
+                    ids.extend(block.ids.iter().copied());
                     rows.extend(block.rows.into_iter().map(|row| pick.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect::<Vec<_>>()));
                 }
                 let cols: Vec<alephgrid_core::Column> = pick.iter().map(|&i| info.columns[i].clone()).collect();
-                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!(sources), extra: Value::Null, masking: Default::default() })
+                // The page's rows by id; tables its formulas look up count whole (read proof).
+                let mut reads = vec![alephgrid_core::readproof::TableRead::rows(table, ids)];
+                reads.extend(sources.iter().filter_map(|s| s["table"].as_str()).filter(|t| !t.eq_ignore_ascii_case(table)).map(alephgrid_core::readproof::TableRead::whole));
+                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!(sources), extra: Value::Null, masking: Default::default(), reads })
             })();
             r.close_view(info.view_id);
             out
@@ -559,13 +579,13 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             if hide {
                 extra["values_hidden"] = json!("formula cells show no values: a sheet formula in this workbook reads table columns masked for this connection");
             }
-            Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, masking: Default::default() })
+            Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, masking: Default::default(), reads: vec![] })
         }
         Request::Analysis { analysis, .. } => {
             let saved = r.analyses()?.into_iter().find(|a| &a.id == analysis || a.name.eq_ignore_ascii_case(analysis)).ok_or_else(|| crate::auth::not_found(format!("analysis {analysis:?} not found")))?;
             let masking = r.masking_for(label)?;
             let out = r.analyze_as(label, &saved.spec)?.result;
-            Ok(Computed { columns: columns_of(&out.columns), rows: out.rows, truncated: out.truncated, total: None, revision: out.revision, sources: json!(out.sources), extra: json!({ "analysis": saved.name }), masking })
+            Ok(Computed { columns: columns_of(&out.columns), rows: out.rows, truncated: out.truncated, total: None, revision: out.revision, sources: json!(out.sources), extra: json!({ "analysis": saved.name }), masking, reads: vec![] })
         }
     }
 }
@@ -595,7 +615,10 @@ fn masked_table_rows(r: &alephgrid_core::Reader, label: alephgrid_core::Label, s
     let shown = page.rows.len() as u64;
     let rows: Vec<Vec<Value>> = page.rows.into_iter().map(|row| pick.iter().map(|&i| row.get(i).cloned().unwrap_or(Value::Null)).collect()).collect();
     let cols: Vec<alephgrid_core::Column> = pick.iter().map(|&i| page.columns[i].clone()).collect();
-    Ok(Computed { columns: columns_of(&cols), truncated: offset + shown < total, total: Some(total), rows, revision: page.revision, sources: json!([{ "table": table }]), extra: Value::Null, masking })
+    // The page's rows by id, through the same masked views (read proof).
+    let sql = format!("{select}{order}\nLIMIT {limit} OFFSET {offset}");
+    let reads = r.rows_read_by_query(label, &sql, &[], shown as usize, page.revision);
+    Ok(Computed { columns: columns_of(&cols), truncated: offset + shown < total, total: Some(total), rows, revision: page.revision, sources: json!([{ "table": table }]), extra: Value::Null, masking, reads })
 }
 
 // ------------------------------------------------- results and receipts (M.10)
@@ -680,7 +703,20 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
     });
     let now = crate::auth::now_ms();
     // The evidence of what the run proposes next (premise pins): a keyed digest, never values.
-    let run = crate::governance::runs::touch(&agent.conn.id, None);
+    let run = crate::governance::runs::touch(&state.auth.store, &agent.conn.id, None);
+    // The read proof: the rows this read returned, by id, as the next leaf of the run. Only
+    // the rows kept in the result reached the agent.
+    for t in c.reads.iter_mut() {
+        t.keep_first(c.rows.len());
+    }
+    let request_sha = hex(&Sha256::digest(serde_json::to_vec(req)?));
+    let read_leaf = match crate::governance::readproof::record(&state.auth.store, &agent.conn.id, &run, req.workbook(), tool_of(req), &request_sha, c.revision, &c.sources, &c.reads) {
+        Ok(l) => Some(l),
+        Err(e) => {
+            tracing::error!("recording the read proof of agent connection {}: {e:#}", agent.conn.id);
+            None
+        }
+    };
     let premise = match crate::governance::premises::record(
         state,
         &agent.conn,
@@ -755,7 +791,9 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
         space.as_deref(),
         Some(req.workbook()),
         &format!("agent:{}", agent.conn.id),
-        json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": crate::governance::runs::touch(&agent.conn.id, None), "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources, "replay": "recomputable while the revision is current; proof of what was returned afterwards" }),
+        json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": run, "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources,
+                "read_leaf": read_leaf.as_ref().map(|l| json!({ "seq": l.seq, "hash": alephgrid_core::readproof::hex(&l.hash()), "tables": l.tables })),
+                "replay": "recomputable while the revision is current; proof of what was returned afterwards" }),
     ) {
         // The tool call's span names the receipt (OpenTelemetry, when export is on).
         crate::integrations::otel::note_read_receipt(&handle, r.seq, &r.hash);
@@ -946,6 +984,7 @@ fn tools() -> Vec<Value> {
     let wb = json!({ "type": "string", "description": "Workbook id from list_workbooks" });
     let wait = json!({ "type": "integer", "minimum": 0, "maximum": 60, "description": "Seconds to wait before returning a job id (default 20)" });
     let tolerance = json!({ "type": "number", "exclusiveMinimum": 0, "maximum": 1, "description": "For a one-row numeric result: the change this run proposes stays valid while each number moves by at most this fraction (0.02 is 2%). Without it, any change to the rows read counts." });
+    let because = json!({ "type": "array", "maxItems": 50, "description": "The rows this change relies on, as {table, ids}: row ids (_rf_id) your run read. Checked against the run's read proof; citing a row the run never read refuses the proposal.", "items": { "type": "object", "properties": { "table": { "type": "string" }, "ids": { "type": "array", "items": { "type": "integer" } } }, "required": ["table", "ids"] } });
     vec![
         tool("list_workbooks", "List workbooks", "The workbooks this connection may read, with their tables and sheets.", obj(json!({}), &[])),
         tool("search_catalog", "Search the catalog", "Find tables, columns, sheets, saved queries and analyses by words, across the readable workbooks.", obj(json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }), &["query"])),
@@ -971,15 +1010,15 @@ fn tools() -> Vec<Value> {
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose a saved query" } }),
         json!({ "name": "propose_sql_change", "title": "Propose a data change",
             "description": "Propose an INSERT, UPDATE or DELETE on a workbook table. It is previewed now (the real change, rolled back) and applied only when a person approves it at review_link; nothing changes until then. Returns the changeset with rows inserted, updated and deleted, samples and taint.",
-            "inputSchema": obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" } }), &["workbook", "sql", "title"]),
+            "inputSchema": obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" }, "because": because.clone() }), &["workbook", "sql", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose a data change" } }),
         json!({ "name": "propose_table_from_query", "title": "Propose a new table",
             "description": "Propose a new table from a read-only query. The result is previewed now (schema, row count, sample rows) and the table is created only when a person approves.",
-            "inputSchema": obj(json!({ "workbook": wb, "name": { "type": "string" }, "sql": { "type": "string" }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" } }), &["workbook", "name", "sql", "title"]),
+            "inputSchema": obj(json!({ "workbook": wb, "name": { "type": "string" }, "sql": { "type": "string" }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" }, "because": because.clone() }), &["workbook", "name", "sql", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose a new table" } }),
         json!({ "name": "propose_append_rows", "title": "Propose new rows",
             "description": "Propose appending up to 5,000 rows of values to a table, by column name. Previewed now, appended only when a person approves.",
-            "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "columns": { "type": "array", "items": { "type": "string" } }, "rows": { "type": "array", "maxItems": 5000, "items": { "type": "array" } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" } }), &["workbook", "table", "columns", "rows", "title"]),
+            "inputSchema": obj(json!({ "workbook": wb, "table": { "type": "string" }, "columns": { "type": "array", "items": { "type": "string" } }, "rows": { "type": "array", "maxItems": 5000, "items": { "type": "array" } }, "title": { "type": "string", "maxLength": 200 }, "rationale": { "type": "string", "maxLength": 4000 }, "operation_id": { "type": "string", "maxLength": 64 }, "supersedes": { "type": "string" }, "run": { "type": "string" }, "because": because.clone() }), &["workbook", "table", "columns", "rows", "title"]),
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false, "title": "Propose new rows" } }),
         json!({ "name": "propose_descriptions", "title": "Propose descriptions",
             "description": "Propose table and column descriptions (the semantic context agents read in describe_workbook). Applied with source agent only when a person approves.",
@@ -1197,7 +1236,11 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
 }
 
 async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::result::Result<Value, ToolError> {
-    crate::governance::runs::touch(&agent.conn.id, args.get("run").and_then(Value::as_str));
+    {
+        // The run (control database, shared by every node).
+        let (s, c, l) = (state.clone(), agent.conn.id.clone(), args.get("run").and_then(Value::as_str).map(str::to_string));
+        let _ = tokio::task::spawn_blocking(move || crate::governance::runs::touch(&s.auth.store, &c, l.as_deref())).await;
+    }
     // The connection's scopes open tools (EA.4.3); anything not on the list is refused.
     match crate::governance::scopes::tool_scope(name) {
         Some(scope) if agent.conn.has_scope(scope) => {}
@@ -1424,6 +1467,16 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 let summary = json!({ "effect": alephgrid_core::changeset::effect_summary(&effect) });
                 crate::integrations::authz::check_after(Some(d), &wb, &kind, &summary).map_err(|e| tool_err(e, "propose a smaller change, or ask for a token that covers it"))?;
             }
+            // The rows it relied on (read proof): checked against what its run read.
+            let because: Vec<crate::governance::readproof::Cite> = serde_json::from_value(args.get("because").cloned().unwrap_or(json!([])))
+                .map_err(|e| tool_err(format!("because: {e}"), "a list of {table, ids: [row ids]}; describe_workbook and preview_table show row ids as _rf_id"))?;
+            if because.iter().map(|c| c.ids.len()).sum::<usize>() > crate::governance::readproof::MAX_CITED {
+                return Err(tool_err(format!("cite at most {} rows", crate::governance::readproof::MAX_CITED), "cite the rows that decided the change"));
+            }
+            let taint = {
+                let (s, c) = (state.clone(), a.conn.id.clone());
+                tokio::task::spawn_blocking(move || crate::governance::runs::taint_of(&s.auth.store, &c)).await.unwrap_or_default()
+            };
             let p = crate::governance::changesets::Proposal {
                 op,
                 title: text("title").unwrap_or_default(),
@@ -1431,7 +1484,8 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 operation_id: text("operation_id"),
                 supersedes: text("supersedes"),
                 run: text("run"),
-                taint: crate::governance::runs::taint_of(&a.conn.id),
+                taint,
+                because,
             };
             let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the change and propose it again"))?;
             if let Err(why) = crate::integrations::authz::check_after(details.as_deref(), &wb, &kind, &v) {
@@ -1469,7 +1523,8 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 .await
                 .map_err(|e| tool_err(format!("{e:#}"), "fix the query (SELECT … FROM src) or the source"))?;
             if rows.iter().any(|r| r.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.contains(' '))))) {
-                crate::governance::runs::mark(&a.conn.id, format!("read free text from lake connection {}", conn.name));
+                let (s, c, why) = (state.clone(), a.conn.id.clone(), format!("read free text from lake connection {}", conn.name));
+                let _ = tokio::task::spawn_blocking(move || crate::governance::runs::mark(&s.auth.store, &c, why)).await;
             }
             state.auth.receipt("read", Some(&conn.space_id), None, &format!("agent:{}", a.conn.id), json!({ "handle": h.id, "connection": conn.id, "on_behalf_of": a.conn.on_behalf_of, "source_ref": h.source_ref, "sql": h.sql, "rows": h.rows, "replay": "lake time travel while the snapshot exists" }));
             let out = json!({ "handle": h.id, "rows": h.rows, "columns": h.columns, "source_ref": h.source_ref, "preview": rows });
@@ -1514,6 +1569,10 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 std::fs::copy(crate::governance::lake::handles_dir(&state.config.data_dir).join(format!("{}.parquet", h.id)), &target).map_err(|e| tool_err(e.to_string(), "query_lake again"))?;
             }
             let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
+            let taint = {
+                let (s, c) = (state.clone(), a.conn.id.clone());
+                tokio::task::spawn_blocking(move || crate::governance::runs::taint_of(&s.auth.store, &c)).await.unwrap_or_default()
+            };
             let p = crate::governance::changesets::Proposal {
                 op: alephgrid_core::ChangeOp::ImportFile { path: target.to_string_lossy().to_string(), name: arg(args, "name")?.trim().to_string(), source: h.source_ref.clone() },
                 title: text("title").unwrap_or_default(),
@@ -1521,7 +1580,8 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                 operation_id: text("operation_id"),
                 supersedes: None,
                 run: None,
-                taint: crate::governance::runs::taint_of(&a.conn.id),
+                taint,
+                because: vec![],
             };
             let v = crate::governance::changesets::propose(state, &a.conn, &wb, p).await.map_err(|e| tool_err(format!("{e:#}"), "fix the proposal and try again"))?;
             Ok(changesets_for_agent(state, &a, &wb, "propose", v).await)
@@ -2064,7 +2124,7 @@ pub async fn trust(State(state): State<Shared>, Extension(p): Extension<Principa
         blocking(move || {
             let c = managed(&state, &p, &id)?;
             let pol = crate::governance::trust::policy(&state.auth.store, &c.space_id)?;
-            let records = crate::governance::trust::records_of(&state.auth.store, &format!("agent:{id}"), pol.min_outcomes)?;
+            let records = crate::governance::trust::records_of(&state.auth.store, &format!("agent:{id}"), pol.min_outcomes, pol.half_life_days)?;
             let (kept, decided) = records.iter().fold((0u64, 0u64), |(k, d), t| (k + t.kept, d + t.decided));
             Ok(json!({ "records": records, "kept": kept, "decided": decided, "rate": (decided > 0).then(|| kept as f64 / decided as f64), "min_outcomes": pol.min_outcomes, "window_days": pol.window_days }))
         })

@@ -24,6 +24,7 @@ pub mod ledger;
 pub mod policy;
 pub mod postgres;
 pub mod premises;
+pub mod readproof;
 pub mod runs;
 pub mod sampling;
 pub mod scopes;

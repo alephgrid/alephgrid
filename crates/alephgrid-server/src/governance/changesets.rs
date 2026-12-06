@@ -46,6 +46,19 @@ pub struct Proposal {
     pub supersedes: Option<String>,
     pub run: Option<String>,
     pub taint: Vec<String>,
+    /// Rows the agent says the change relies on (read proof, checked against its run's reads).
+    pub because: Vec<super::readproof::Cite>,
+}
+
+/// The facts the space's rules read for `cs` now (blocking): the proposer's records, and its
+/// evidence checked again against the data when a rule asks whether it moved.
+pub(crate) fn facts_now(state: &Shared, space: &str, workbook: &str, cs: &Changeset, rules: &[policy::PolicyRule]) -> Result<Facts> {
+    let mut f = policy::facts_for(&state.auth.store, space, workbook, cs, rules)?;
+    if cs.state == "pending" && !cs.effect.premises.is_empty() && rules.iter().any(|r| r.when.premise_moved.is_some()) {
+        let checks = state.get(workbook)?.with_reader(|r| Ok(super::premises::evaluate(state, workbook, r, &cs.effect.premises)))?;
+        f = f.with_premise_checks(&checks);
+    }
+    Ok(f)
 }
 
 fn proposer_of(conn: &AgentConnection) -> String {
@@ -94,6 +107,9 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "premises_digest": super::premises::premises_digest(&cs.effect.premises),
         "figures": cs.effect.figures,
         "valuations": cs.effect.valuations.iter().map(|v| json!({ "id": v.id, "amount": v.amount, "keys_total": v.keys_total, "error": v.error })).collect::<Vec<_>>(),
+        // What its run read (read proof): the Merkle root, what the reads covered, rows it
+        // touches that no read returned, and the rows it cited. No values.
+        "reads": super::readproof::summary(cs.effect.reads.as_ref()),
         "reason": cs.reason,
         "decided_by": cs.decided_by,
         "decided_at": cs.decided_at,
@@ -148,26 +164,34 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules
     };
     let rules_after = rules.clone();
+    let space_id = conn.space_id.clone();
     // Earned trust (G2): the space's guard, with the workbook's latest outcomes counted first.
     super::trust::drain(state, &conn.space_id, workbook).await;
     let trust_policy = {
         let (s, sp) = (state.clone(), conn.space_id.clone());
         tokio::task::spawn_blocking(move || super::trust::policy(&s.auth.store, &sp)).await??
     };
-    // The run's reads of this workbook: the evidence this change relies on (F1). The
-    // connection's exposure budgets for this workbook (F3): their valuations run in the preview.
-    let run_id = super::runs::touch(&conn.id, p.run.as_deref());
-    let (premises, dropped, valuations) = {
-        let (s, c, r, w) = (state.clone(), conn.id.clone(), run_id.clone(), workbook.to_string());
-        tokio::task::spawn_blocking(move || -> Result<(Vec<alephgrid_core::Premise>, usize, Vec<alephgrid_core::Valuation>)> {
+    // The run's reads of this workbook: the evidence this change relies on (F1) and the rows
+    // it read (read proof, H1). The connection's exposure budgets for this workbook (F3):
+    // their valuations run in the preview.
+    let (run_id, premises, dropped, valuations, reads) = {
+        let (s, c, l, w) = (state.clone(), conn.id.clone(), p.run.clone(), workbook.to_string());
+        type Loaded = (String, Vec<alephgrid_core::Premise>, usize, Vec<alephgrid_core::Valuation>, super::readproof::RunReads);
+        tokio::task::spawn_blocking(move || -> Result<Loaded> {
+            let r = super::runs::touch(&s.auth.store, &c, l.as_deref());
             let (premises, dropped) = super::premises::for_proposal(&s, &c, &r, &w)?;
             let budgets = super::exposure::budgets(&s.auth.store, &c)?;
-            Ok((premises, dropped, super::exposure::valuations(&budgets, &w)))
+            let reads = super::readproof::for_proposal(&s.auth.store, &c, &r, &w)?;
+            Ok((r, premises, dropped, super::exposure::valuations(&budgets, &w), reads))
         })
         .await??
     };
+    // Rows the agent cites must be rows its run read.
+    let cited = super::readproof::cite(&reads.scope, &p.because);
+    super::readproof::refuse_unread_citations(&cited)?;
+    let _ = &run_id;
     let (st, conn_id, label, wb_id, sp_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string(), conn.space_id.clone());
-    type Proposed = (Changeset, Option<(policy::PolicyRule, u64)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>, Option<String>);
+    type Proposed = (Changeset, Option<(policy::PolicyRule, u64, Value)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>, Option<String>);
     let (cs, auto, exposure, numbers, superseded, contested, writes_to, auto_attempt) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
         // A revision supersedes a changeset of the same connection; any other is not found.
         let prev = match supersedes.as_deref() {
@@ -184,7 +208,11 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if let Some(w) = &writeback {
             wb.set_writeback_capture(Some(w.link.writeback_spec(w.max_rows())));
         }
+        // The read proof: its root joins the digest inputs, and the capture names rows the
+        // change touches that the run never read.
+        wb.set_read_scope(Some(reads.scope.clone()));
         let previewed = wb.preview_change_measured(&who, &op, SAMPLE, &valuations);
+        wb.set_read_scope(None);
         // The digest of exactly the rows it would write there (targets.rs): the apply writes
         // only rows with this digest.
         let source_digest = wb.take_writeback_rows().map(|r| super::targets::rows_digest(&r));
@@ -195,6 +223,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             None => e,
         })?;
         effect.premises = premises;
+        effect.reads = Some(reads.proof(effect.reads.take(), cited.clone()));
         let touched: u64 = effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
         if touched > MAX_ROWS {
             bail!(crate::auth::bad_request(format!("this change touches {touched} rows; split it into changesets of at most {MAX_ROWS}")));
@@ -206,10 +235,15 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             id: String::new(), op: op.clone(), title: title.clone(), rationale: rationale.clone(), proposer: who.clone(), run: run.clone(), effect: effect.clone(),
             taint: taint.clone(), state: "pending".into(), reason: None, decided_by: None, decided_at: None, applied_revision: None, supersedes: None, operation_id: None, created_at: 0,
         };
-        let route = policy::route(&rules, &Facts::of(&draft));
+        let facts = policy::facts_for(&st.auth.store, &space_id, &wb_id, &draft, &rules)?;
+        let route = policy::route(&rules, &facts);
         if let (Some(RuleAction::Block), Some(r)) = (route.action(), &route.rule) {
-            bail!(crate::auth::bad_request(format!("the space's approval rule {:?} refuses this change; nothing was recorded", r.name)));
+            let unread = effect.reads.as_ref().map(|p| p.unread_count()).unwrap_or(0);
+            let why = if r.when.unread_rows == Some(true) && unread > 0 { format!(" (it changes {unread} row{} this run never read)", if unread == 1 { "" } else { "s" }) } else { String::new() };
+            bail!(crate::auth::bad_request(format!("the space's approval rule {:?} refuses this change{why}; nothing was recorded", r.name)));
         }
+        // What an automatic approval relied on: the rule's bar and the records that met it.
+        let relied = json!({ "trust": route.rule.as_ref().and_then(|r| r.trust.clone()), "records": facts.records });
         // The overwrite guard: refuse here, or say what a reviewer sees as contested.
         let contested = super::trust::guard(&st.auth.store, &trust_policy, &wb_id, &who, &effect.overwrites)?;
         let superseded = prev.filter(|c| matches!(c.state.as_str(), "pending" | "stale"));
@@ -249,7 +283,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
                 return Ok((cs, None, exposure, numbers, superseded, contested, writes_to, None));
             }
             return match wb.apply_changeset(&cs.id, &decider) {
-                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision)), exposure, numbers, superseded, contested, writes_to, attempt)),
+                Ok(Ok((applied, c))) => Ok((applied, Some((r, c.revision, relied)), exposure, numbers, superseded, contested, writes_to, attempt)),
                 Ok(Err(_)) | Err(_) => Ok((wb.changeset(&cs.id)?.ok_or_else(|| anyhow!("changeset vanished"))?, None, exposure, numbers, superseded, contested, writes_to, attempt)),
             };
         }
@@ -288,7 +322,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     if cs.state == "applied" {
         super::trust::label_changeset(state, &conn.space_id, workbook, &cs, "approved");
     }
-    if let Some((rule, revision)) = &auto {
+    if let Some((rule, revision, relied)) = &auto {
         if let Ok(h) = state.get(workbook) {
             let _ = h.events.send(crate::ws::Event::TablesChanged { origin: 0, revision: *revision });
         }
@@ -299,9 +333,12 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             &format!("policy:{}", rule.id),
             json!({ "changeset": cs.id, "state": cs.state, "proposer": proposer, "auto_approved": true,
                     "decided_by": { "policy": { "rule": rule.id, "name": rule.name, "digest": rule.digest(), "space": conn.space_id } },
+                    // Approved in advance for an agent that earned it: the bar and its records.
+                    "earned_trust": relied,
                     "base_revision": cs.effect.base_revision, "applied_revision": revision, "digest": cs.effect.digest,
                     "tables": alephgrid_core::changeset::effect_summary(&cs.effect), "op": cs.op,
                     "premises_digest": super::premises::premises_digest(&cs.effect.premises), "figures": cs.effect.figures, "exposure": exposure,
+                    "read_root": cs.effect.reads.as_ref().map(|r| r.root.clone()), "reads": cs.effect.reads.as_ref().map(|r| r.leaves.len()),
                     "replay": "the effect digest and the stored op; revert within retention" }),
         );
     }
@@ -318,7 +355,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     if dropped > 0 {
         v["premises_note"] = json!(format!("This run read more than {} things in this workbook; only the newest {} are this change's evidence.", alephgrid_core::premises::MAX_PREMISES, alephgrid_core::premises::MAX_PREMISES));
     }
-    if let Some((rule, _)) = &auto {
+    if let Some((rule, _, _)) = &auto {
         v["policy"] = json!({ "rule": { "id": rule.id, "name": rule.name, "action": rule.action, "digest": rule.digest() }, "auto_approved": true });
         if let Some(r) = &auto_receipt {
             v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
@@ -328,7 +365,11 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     }
     // Sampled sign-off (G1): the effect digest is fixed now, so the seed is made, committed to
     // in the ledger, and the sample drawn. The agent learns only its size.
-    let route = policy::route(&rules_after, &Facts::of(&cs));
+    let route = {
+        let (s, sp, w, c, rl) = (state.clone(), conn.space_id.clone(), workbook.to_string(), cs.clone(), rules_after.clone());
+        let f = tokio::task::spawn_blocking(move || policy::facts_for(&s.auth.store, &sp, &w, &c, &rl)).await??;
+        policy::route(&rules_after, &f)
+    };
     if let (Some(terms), Some(rule), "pending") = (super::sampling::required(&route, &cs), route.rule.clone(), cs.state.as_str()) {
         match super::sampling::ensure(state, &conn.space_id, workbook, &cs, &rule, &terms).await {
             Ok(rec) => v["sample"] = super::sampling::agent_view(rec.draw.rows.len() as u64),
@@ -349,6 +390,13 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             "Nothing has changed. With this change the workbook's checks {} fail (see checks), so it cannot be approved as it is. Fix the change and propose it again with supersedes.",
             failed.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>().join(", ")
         )
+    };
+    // Rows it changes that its run never read (read proof): the reviewer sees them.
+    let unread = cs.effect.reads.as_ref().map(|r| r.unread_count()).unwrap_or(0);
+    let note = if unread > 0 {
+        format!("{note} It updates or deletes {unread} row{} this run never read; a reviewer sees which (reads.unread), and some spaces refuse such changes.", if unread == 1 { "" } else { "s" })
+    } else {
+        note
     };
     let note = match writes_to.as_ref().map(|w| &w.0) {
         Some(w) => {
@@ -392,9 +440,14 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
             }
             v["policy"] = pv;
         }
-        let (s, sp) = (state.clone(), conn.space_id.clone());
-        if let Ok(Ok(rules)) = tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await {
-            if let Some(terms) = super::sampling::required(&policy::route(&rules.rules, &Facts::of(&cs)), &cs) {
+        let (s, sp, w, c) = (state.clone(), conn.space_id.clone(), workbook.to_string(), cs.clone());
+        if let Ok(Ok(route)) = tokio::task::spawn_blocking(move || -> Result<Route> {
+            let rules = policy::rules(&s.auth.store, &sp)?.rules;
+            Ok(policy::route(&rules, &policy::facts_for(&s.auth.store, &sp, &w, &c, &rules)?))
+        })
+        .await
+        {
+            if let Some(terms) = super::sampling::required(&route, &cs) {
                 v["sample"] = super::sampling::agent_view(terms.planned());
             }
         }
@@ -512,11 +565,16 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         })
         .await??
     };
-    // The space's approval rules (B3), on the facts the changeset carries.
+    // The space's approval rules (B3), on the facts the changeset carries, its evidence
+    // checked again now when a rule asks whether it moved.
     let route = if approve {
-        let (s, sp) = (state.clone(), space.id.clone());
-        let rules = tokio::task::spawn_blocking(move || policy::rules(&s.auth.store, &sp)).await??.rules;
-        policy::route(&rules, &Facts::of(&current))
+        let (s, sp, w, c) = (state.clone(), space.id.clone(), workbook.to_string(), current.clone());
+        tokio::task::spawn_blocking(move || -> Result<Route> {
+            let rules = policy::rules(&s.auth.store, &sp)?.rules;
+            let f = facts_now(&s, &sp, &w, &c, &rules)?;
+            Ok(policy::route(&rules, &f))
+        })
+        .await??
     } else {
         Route { rule: None, skipped: vec![] }
     };
@@ -549,6 +607,17 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             if current.state != "pending" {
                 bail!(crate::auth::conflict(format!("this changeset is already {}; only a pending one can be approved", current.state)));
             }
+            // Read proof (H1): the rule refuses a change to rows its agent never read.
+            if r.require_read == Some(true) {
+                match current.effect.reads.as_ref() {
+                    None => bail!(crate::auth::conflict(format!("the space's rule {:?} approves only changes to rows the agent read, and this change has no read proof; reject it and ask the agent to propose it again", r.name))),
+                    Some(p) if p.unread_count() > 0 => {
+                        let which = p.unread.iter().map(|u| format!("{} rows of {}", u.rows, u.table)).collect::<Vec<_>>().join(", ");
+                        bail!(crate::auth::conflict(format!("the space's rule {:?} approves only changes to rows the agent read; this change touches {which} its run never read. Reject it, or ask the agent to read those rows and propose again", r.name)));
+                    }
+                    Some(_) => {}
+                }
+            }
             if super::sampling::required(&route, &current).is_some() {
                 let (s, w2, c2) = (state.clone(), workbook.to_string(), id.to_string());
                 let rec = tokio::task::spawn_blocking(move || super::sampling::load(&s.auth.store, &w2, &c2)).await??;
@@ -568,6 +637,13 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             }
             if approvals.len() < needed {
                 // Recorded; nothing applies until the Nth approval.
+                let (s, sp, w2, c2, a2, pr) = (state.clone(), space.id.clone(), workbook.to_string(), current.clone(), actor.clone(), proposer.clone());
+                let sampled = sample_block.is_some();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let rows = c2.effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
+                    super::trust::record_decision(&s.auth.store, &super::trust::Decision { space: &sp, workbook: &w2, changeset: &c2.id, approver: &a2, decision: "approved", proposer: &pr, rows, created_at: c2.created_at, sampled });
+                })
+                .await;
                 let mut v = view(workbook, &current);
                 v["policy"] = route.view(&approvals);
                 state.auth.record(p, "changeset_approval_recorded", &space, workbook, json!({ "changeset": id, "rule": r.id, "approvals": approvals.len(), "needed": needed, "digest": current.effect.digest }));
@@ -674,6 +750,17 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         "rejected" => super::trust::label_changeset(state, &space.id, workbook, &current, "rejected"),
         _ => {}
     }
+    // Approver scorecards: the person's decision, whatever happens to the change later.
+    if matches!(cs_state.as_str(), "applied" | "rejected") {
+        let (s, sp, w2, c2, a2, pr, st2) = (state.clone(), space.id.clone(), workbook.to_string(), current.clone(), actor.clone(), proposer.clone(), cs_state.clone());
+        let sampled = sample_block.is_some();
+        let _ = tokio::task::spawn_blocking(move || {
+            let rows = c2.effect.tables.iter().map(|t| t.inserted + t.updated + t.deleted).sum();
+            let decision = if st2 == "applied" { "approved" } else { "rejected" };
+            super::trust::record_decision(&s.auth.store, &super::trust::Decision { space: &sp, workbook: &w2, changeset: &c2.id, approver: &a2, decision, proposer: &pr, rows, created_at: c2.created_at, sampled });
+        })
+        .await;
+    }
     let action = match cs_state.as_str() {
         "applied" => "changeset_applied",
         "stale" => "changeset_stale",
@@ -697,6 +784,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
                 "premises_digest": v["premises_digest"], "figures": v["figures"],
+                // The read proof's root (I1): which rows the agent read, committed.
+                "read_root": v["reads"]["root"], "reads": v["reads"]["reads"], "unread_rows": v["reads"]["unread"],
                 // Written back to a linked table's source (E2): its transaction id there, and the
                 // source's own commit evidence in the shape every target shares.
                 "source": if v["writeback"].is_null() { Value::Null } else { v["writeback"].clone() },
@@ -910,6 +999,11 @@ pub async fn revert_with(state: &Shared, p: &Principal, workbook: &str, id: &str
     };
     let new_state = reverted.state.clone();
     super::trust::label_changeset(state, &space.id, workbook, &reverted, "reverted");
+    {
+        // Approver scorecards: an approved change that was taken back.
+        let (s, w, i) = (state.clone(), workbook.to_string(), id.to_string());
+        let _ = tokio::task::spawn_blocking(move || super::trust::later(&s.auth.store, &w, &i, "reverted")).await;
+    }
     let (s, i, a, st2) = (state.clone(), id.to_string(), p.actor(), new_state.clone());
     let _ = tokio::task::spawn_blocking(move || s.auth.store.resettle_proposal(&i, &st2, &a, None)).await;
     if let Ok(h) = state.get(workbook) {
@@ -1271,7 +1365,8 @@ pub mod routes {
         }
         if c.state == "pending" {
             let rules = super::policy::rules(&state.auth.store, space)?.rules;
-            if let Some(t) = super::super::sampling::required(&super::policy::route(&rules, &super::Facts::of(c)), c) {
+            let f = super::policy::facts_for(&state.auth.store, space, workbook, c, &rules)?;
+            if let Some(t) = super::super::sampling::required(&super::policy::route(&rules, &f), c) {
                 return Ok(super::super::sampling::pending_view(&t));
             }
         }
@@ -1281,7 +1376,7 @@ pub mod routes {
     /// The rule that applies to `c` now, the approvals so far, with approvers' names.
     pub(crate) fn policy_view(state: &Shared, space: &str, workbook: &str, c: &alephgrid_core::Changeset) -> anyhow::Result<Value> {
         let rules = super::policy::rules(&state.auth.store, space)?.rules;
-        let route = super::policy::route(&rules, &super::Facts::of(c));
+        let route = super::policy::route(&rules, &super::facts_now(state, space, workbook, c, &rules)?);
         let approvals = super::policy::approvals(&state.auth.store, workbook, &c.id, &c.effect.digest)?;
         let mut v = route.view(&approvals);
         if let Some(list) = v["approvals"].as_array_mut() {

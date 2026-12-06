@@ -164,6 +164,11 @@ pub struct Effect {
     /// overwrite guard compares their records, `provenance.rs`). Not part of the digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overwrites: Vec<crate::provenance::Overwritten>,
+    /// The read proof of the agent's run (`readproof.rs`): which rows it read, committed by a
+    /// Merkle root. The root is part of the digest inputs; the rest is not.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<crate::readproof::ReadProof>,
 }
 
 impl Effect {
@@ -385,6 +390,22 @@ impl Workbook {
                 // On an error the transaction is taken back, copies included, and the error
                 // stays the change's own.
                 let (mut effect, diffs) = out.and_then(|_| wb.effect_of(&snaps, sample, base_revision))?;
+                // Rows the change touches that no read of its run returned (read proof).
+                if let Some(scope) = wb.read_scope.clone() {
+                    let mut unread = Vec::new();
+                    if scope.coverage.is_some() {
+                        for (snap, t) in snaps.iter().zip(effect.tables.iter()) {
+                            if t.updated + t.deleted == 0 || t.table.starts_with("_rf_") {
+                                continue;
+                            }
+                            let (upd_b, del) = wb.touched_queries(snap, &t.table)?;
+                            if let Some(u) = crate::readproof::unread_in_capture(&wb.conn, &scope, &t.table, &upd_b, &del)? {
+                                unread.push(u);
+                            }
+                        }
+                    }
+                    effect.reads = Some(crate::readproof::ReadProof { root: scope.root.clone(), unread, ..Default::default() });
+                }
                 effect.overwrites = wb.overwrites.take().unwrap_or_default();
                 // Valuations read the copies; a measured preview always rolls back, which
                 // drops them.
@@ -654,9 +675,45 @@ impl Workbook {
                 diffs.push(crate::figures::DiffSource { table: real.clone(), old: format!("({upd_b}) UNION ALL ({del})"), new: format!("({upd_a}) UNION ALL ({ins_id})") });
             }
         }
-        let joined = parts.join("\n");
+        let mut joined = parts.join("\n");
+        // The read proof's root joins the digest inputs: approving the digest approves what the
+        // agent read (readproof.rs). Without one, digests are as before.
+        if let Some(scope) = &self.read_scope {
+            joined.push_str(&format!("\nreads|{}", scope.root));
+        }
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
-        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![], overwrites: vec![] }, diffs))
+        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![], overwrites: vec![], reads: None }, diffs))
+    }
+
+    /// The updated rows before the change and the deleted rows of one captured target, each
+    /// with `_rf_id` (read proof: which rows it touched).
+    fn touched_queries(&self, snap: &Snap, real: &str) -> Result<(String, String)> {
+        let cur = format!("main.{}", ident(real));
+        let none = format!("SELECT {ID} FROM {cur} WHERE false");
+        Ok(match (snap.scope, &snap.before) {
+            (Scope::Full, Some(p)) => {
+                let p = ident(p);
+                (
+                    format!("SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {cur} WHERE {ID} IN (SELECT {ID} FROM {p}) EXCEPT SELECT * EXCLUDE ({ORD}) FROM {p})"),
+                    format!("SELECT {ID} FROM {p} WHERE {ID} NOT IN (SELECT {ID} FROM {cur})"),
+                )
+            }
+            (Scope::Rows, Some(b)) => {
+                let a = ident(&format!("{b}_after"));
+                let b = ident(b);
+                (
+                    format!("SELECT {ID} FROM (SELECT * EXCLUDE ({ORD}) FROM {a} EXCEPT SELECT * EXCLUDE ({ORD}) FROM {b})"),
+                    format!("SELECT {ID} FROM {b} WHERE {ID} NOT IN (SELECT {ID} FROM {a})"),
+                )
+            }
+            _ => (none.clone(), none),
+        })
+    }
+
+    /// Set (or clear) the read proof of the next capture: its root joins the digest inputs,
+    /// and with coverage the capture names the rows the change touches that were never read.
+    pub fn set_read_scope(&mut self, scope: Option<crate::readproof::ReadScope>) {
+        self.read_scope = scope;
     }
 
     /// Columns whose values differ between the updated rows after (`after`) and before
@@ -799,6 +856,8 @@ impl Workbook {
         let who = approver.to_string();
         // The cells it sets are the proposing agent's, by this changeset (provenance.rs).
         self.txn_writer = Some((cs.proposer.clone(), Some(cs.id.clone())));
+        // The digest was computed with the read proof's root: so is this one.
+        self.read_scope = cs.effect.reads.as_ref().map(|r| crate::readproof::ReadScope { root: r.root.clone(), coverage: None });
         let (spec, commit) = match writeback {
             Some((spec, commit)) => (Some(spec), Some(commit)),
             None => (None, None),
@@ -826,6 +885,7 @@ impl Workbook {
             Ok(())
         });
         self.txn_writer = None;
+        self.read_scope = None;
         self.set_writeback_capture(None);
         match ran {
             Ok((_, Some(c))) => Ok(Ok((self.changeset(id)?.context("changeset vanished")?, c, source.unwrap_or(Value::Null)))),

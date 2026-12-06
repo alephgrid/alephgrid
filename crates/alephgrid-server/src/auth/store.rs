@@ -200,6 +200,21 @@ CREATE TABLE IF NOT EXISTS source_writebacks(
     link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, source_table VARCHAR NOT NULL, actor VARCHAR NOT NULL,
     rows_digest VARCHAR, source_txid VARCHAR, status VARCHAR NOT NULL, outcome VARCHAR, detail VARCHAR,
     started_at BIGINT NOT NULL, settled_at BIGINT);
+ALTER TABLE trust_policy ADD COLUMN IF NOT EXISTS half_life_days BIGINT DEFAULT 0;
+CREATE TABLE IF NOT EXISTS agent_runs(
+    connection_id VARCHAR PRIMARY KEY, run_id VARCHAR NOT NULL, last_ms BIGINT NOT NULL, started_ms BIGINT,
+    taint VARCHAR NOT NULL DEFAULT '[]');
+CREATE TABLE IF NOT EXISTS agent_reads(
+    connection_id VARCHAR NOT NULL, run_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, seq BIGINT NOT NULL,
+    at_ms BIGINT NOT NULL, leaf VARCHAR NOT NULL, leaf_hash VARCHAR NOT NULL, bitmaps VARCHAR NOT NULL);
+CREATE TABLE IF NOT EXISTS approver_decisions(
+    space_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, approver VARCHAR NOT NULL,
+    decision VARCHAR NOT NULL, proposer VARCHAR NOT NULL, rows BIGINT NOT NULL, created_at BIGINT NOT NULL,
+    decided_at BIGINT NOT NULL, sampled BOOLEAN NOT NULL DEFAULT false, later VARCHAR);
+CREATE TABLE IF NOT EXISTS lake_labels(
+    connection_id VARCHAR NOT NULL, column_name VARCHAR NOT NULL, label VARCHAR NOT NULL, mask VARCHAR NOT NULL,
+    updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (connection_id, column_name));
+ALTER TABLE exposure_usage ADD COLUMN IF NOT EXISTS person VARCHAR;
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);

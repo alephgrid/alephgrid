@@ -166,6 +166,7 @@ pub async fn sample(State(state): State<Shared>, Extension(p): Extension<Princip
         supersedes: None,
         run: None,
         taint: vec![],
+        because: vec![],
     };
     let proposed = crate::governance::changesets::propose(&state, &conn, &wb, proposal).await;
     // Whatever happened, the connection is done: revoke it so nothing can use it.

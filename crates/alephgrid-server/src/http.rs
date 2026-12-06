@@ -247,6 +247,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/approval-requests", get(crate::integrations::approvals::mine))
         .route("/api/approval-requests/{id}", get(crate::integrations::approvals::one))
         .route("/api/approval-requests/{id}/decline", post(crate::integrations::approvals::decline))
+        .route("/api/spaces/{id}/approvers", get(crate::governance::trust::routes::approvers))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
         .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
@@ -359,6 +360,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/changesets/{changeset}/revert-plan", get(crate::governance::changesets::routes::revert_plan))
         .route("/api/workbooks/{id}/changesets/{changeset}/receipt", get(crate::governance::tlog::routes::changeset_receipt))
         .route("/api/workbooks/{id}/changesets/{changeset}/sample", post(crate::governance::sampling::routes::draw).put(crate::governance::sampling::routes::marks))
+        .route("/api/workbooks/{id}/changesets/{changeset}/reads", get(crate::governance::readproof::route))
+        .route("/api/workbooks/{id}/changesets/{changeset}/sample/expand", post(crate::governance::sampling::routes::expand))
         .route("/ws/{id}", get(websocket));
     // Single sign-on saved by an instance admin (EA.14.2), per server or per realm.
     let api = api.route("/api/admin/sso", get(crate::auth::oidc::admin::get).put(crate::auth::oidc::admin::put).delete(crate::auth::oidc::admin::delete));

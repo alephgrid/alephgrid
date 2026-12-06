@@ -290,7 +290,7 @@ impl Reader {
     }
 
     /// A read context that binds every table to the views of an agent reading up to `max`.
-    fn agent_db(&self, max: Label) -> Db<'_> {
+    pub(crate) fn agent_db(&self, max: Label) -> Db<'_> {
         let mut db = self.db();
         db.agent = Some(max);
         db

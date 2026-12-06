@@ -67,6 +67,10 @@ pub struct Workbook {
     /// While a capture runs for a change written back to a linked table's source: the rows
     /// it writes there (see `sources.rs`).
     pub(crate) writeback_hook: Option<crate::sources::WritebackHook>,
+    /// The read proof of the change being captured (readproof.rs): its root joins the digest
+    /// inputs, and with coverage the capture names rows the change touches but no read
+    /// returned.
+    pub(crate) read_scope: Option<crate::readproof::ReadScope>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -169,7 +173,7 @@ impl Workbook {
         sheets.set_table_cells(storage::table_cells(&conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
         let layouts = storage::meta_get(&conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
         sheets.set_layouts(layouts, storage::revision(&conn)?);
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
