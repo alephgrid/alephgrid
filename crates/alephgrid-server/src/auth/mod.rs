@@ -1008,6 +1008,12 @@ impl Auth {
         let ledger = self.ledger.as_ref()?;
         match ledger.append(&self.store, kind, space, workbook, actor, &body) {
             Ok(r) => {
+                // A sign-off gets a checkpoint at once, so its inclusion proof exists now.
+                if kind == "change" {
+                    if let Err(e) = crate::governance::tlog::checkpoint(&self.store, ledger, false) {
+                        tracing::warn!("making a checkpoint after receipt {}: {e:#}", r.seq);
+                    }
+                }
                 // Spans and receipt feeds learn of it (never blocks).
                 crate::integrations::receipt_appended(&r);
                 Some(r)

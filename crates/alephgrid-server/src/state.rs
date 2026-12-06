@@ -938,6 +938,23 @@ pub struct Config {
     pub notify_webhook: Option<String>,
     /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
     pub anchor_url: Option<String>,
+    /// The receipt log (docs/SECURITY.md, "Receipt log"): its origin (`--log-origin`; None:
+    /// from the public address), how often a checkpoint is made while receipts arrive
+    /// (`--checkpoint-seconds`; zero: only at sign-off) and how often one is sealed with the
+    /// long-term signatures (`--seal-minutes`).
+    pub log_origin: Option<String>,
+    pub checkpoint_every: Duration,
+    pub seal_every: Duration,
+    /// Witnesses that cosign checkpoints (`--witness`), and how many cosignatures a checkpoint
+    /// needs before it is published (`--witness-quorum`).
+    pub witnesses: Vec<crate::governance::witness::WitnessConfig>,
+    pub witness_quorum: usize,
+    /// Public anchors of sealed checkpoints, hash only (`--tsa-url`, `--ots-calendar`).
+    pub tsa_url: Option<String>,
+    pub ots_calendars: Vec<String>,
+    /// How often the server checks its own receipts, log, signatures and anchors
+    /// (`--verify-every`; None: never).
+    pub verify_every: Option<Duration>,
     /// Rows an agent connection's reads may return per day, unless an owner set its own
     /// (`--agent-read-rows-per-day`); 0: no limit.
     pub agent_read_rows_per_day: u64,
@@ -1034,6 +1051,14 @@ impl Config {
             control_schema: self.control_db.as_ref().map(|_| format!("realm_{}", slug.replace('-', "_"))),
             notify_webhook: None,
             anchor_url: None,
+            log_origin: None,
+            checkpoint_every: self.checkpoint_every,
+            seal_every: self.seal_every,
+            witnesses: Vec::new(),
+            witness_quorum: 0,
+            tsa_url: None,
+            ots_calendars: Vec::new(),
+            verify_every: self.verify_every,
             agent_read_rows_per_day: self.agent_read_rows_per_day,
             agent_read_bytes_per_day: self.agent_read_bytes_per_day,
             quota: self.quota,
@@ -1077,6 +1102,14 @@ impl Config {
             control_schema: None,
             notify_webhook: None,
             anchor_url: None,
+            log_origin: None,
+            checkpoint_every: Duration::from_secs(60),
+            seal_every: Duration::from_secs(3600),
+            witnesses: Vec::new(),
+            witness_quorum: 0,
+            tsa_url: None,
+            ots_calendars: Vec::new(),
+            verify_every: Some(Duration::from_secs(3600)),
             agent_read_rows_per_day: DEFAULT_AGENT_READ_ROWS,
             agent_read_bytes_per_day: DEFAULT_AGENT_READ_BYTES,
             quota: crate::quota::QuotaLimits::default(),
@@ -1394,7 +1427,17 @@ impl AppState {
         let backup_status = crate::backup::BackupStatus::new(&config);
         migrate_to_spaces(&config.data_dir, &store)?;
         let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
-        let ledger = crate::governance::ledger::Ledger::open(&control)?;
+        // A key rotation that stopped half way is finished (or undone) before the keys load.
+        crate::governance::signing::finish_pending(&control, &auth.store)?;
+        let mut ledger = crate::governance::ledger::Ledger::open(&control)?;
+        let fallback = ledger.origin().to_string();
+        ledger.set_origin(crate::governance::tlog::resolve_origin(&auth.store, config.log_origin.as_deref(), config.auth.public_url.as_deref(), &fallback)?);
+        ledger.set_previous(crate::governance::signing::previous(&auth.store)?);
+        // The receipt log covers every receipt, including those written before it existed.
+        let covered = crate::governance::tlog::catch_up(&auth.store)?;
+        if covered > 0 {
+            tracing::info!("the receipt log now covers {covered} earlier receipt(s)");
+        }
         // Cover receipts written before post-quantum signatures existed (EA.14.7).
         if let Some(r) = ledger.anchor_history(&auth.store)? {
             tracing::info!("receipt history up to entry {} is now covered by an ML-DSA signature (entry {})", r.seq.saturating_sub(1), r.seq);

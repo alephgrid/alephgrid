@@ -1122,6 +1122,9 @@ dialog progress, .dialog progress { width: 100%; }
 .receipt-sentence { margin: 0; font: 14px/1.5 var(--font-serif); }
 .receipt .rv-facts { padding-top: 12px; border-top: 1px dashed var(--border-strong); }
 .receipt-note { margin: 0; font-size: 12px; color: var(--muted); }
+.receipt-proof { display: flex; flex-direction: column; gap: 8px; padding-top: 12px; border-top: 1px dashed var(--border-strong); }
+.receipt-proof-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.receipt-note.admin-warning { color: var(--danger, #b42318); }
 .receipt.reverted .receipt-title { color: var(--muted); }
 .receipt.reverted .seal-mark { border-color: var(--muted); }
 /* A compact stub where space is short (evidence pack result). */

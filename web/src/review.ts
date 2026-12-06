@@ -6,7 +6,8 @@
 // when the person has one. An applied change shows its receipt stub.
 
 import { withStepUp } from "./agents";
-import { api } from "./api";
+import { api, downloadFile, seg } from "./api";
+import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
 import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem } from "./changesets";
 import { checkLine } from "./controls";
@@ -137,7 +138,34 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `${cs.writeback.kind && cs.writeback.kind !== "postgres" ? "commit" : "transaction"} ${cs.writeback.written.transaction ?? "?"}`) : null),
     cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${(cs.writeback.written.method ?? "").replace("_", " ")}): +${cs.writeback.written.inserted ?? 0} ~${cs.writeback.written.updated ?? 0} −${cs.writeback.written.deleted ?? 0}${cs.writeback.written.evidence ? `; evidence: ${cs.writeback.written.evidence}` : ""}.`) : null,
     cs.writeback?.reverted ? el("p", { class: "receipt-note" }, `Taken back at the source in transaction ${cs.writeback.reverted.transaction ?? "?"}.`) : null,
-    cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
+    cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."),
+    cs.receipt ? proofActions(cs) : null);
+}
+
+/** Download the receipt's proof (it is in a signed, witnessed log) and say what this browser
+ *  checked of the log itself. */
+function proofActions(cs: ChangesetView): HTMLElement {
+  const status = el("p", { class: "receipt-note", role: "status" }, "Checking the receipt log…");
+  const download = (which: "change" | "revert", seq: number) => el("button", { type: "button", class: "btn btn-small",
+    onclick: async (e: Event) => {
+      const b = e.currentTarget as HTMLButtonElement;
+      b.disabled = true;
+      try {
+        await downloadFile(`/api/workbooks/${seg(cs.workbook)}/changesets/${seg(cs.changeset)}/receipt?which=${which}`, `alephgrid-receipt-${seq}.json`);
+        toast("Proof downloaded: check it any time with alephgrid receipts verify-proof", "success");
+      } catch (err) { toastError(err); } finally { b.disabled = false; }
+    } }, which === "change" ? "Download proof" : "Download revert proof");
+  checkLog().then((r) => {
+    if (!r) { status.textContent = "The server publishes no checkpoint yet."; return; }
+    status.textContent = r.text;
+    status.classList.toggle("admin-warning", !r.ok);
+  }).catch(() => { status.textContent = "The receipt log could not be checked from this browser."; });
+  return el("div", { class: "receipt-proof" },
+    el("p", { class: "receipt-note" }, "The proof shows this receipt is in the server's signed receipt log. Keep it: it checks offline, without this server."),
+    el("div", { class: "receipt-proof-actions" },
+      cs.receipt ? download("change", cs.receipt.seq) : null,
+      cs.revert_receipt ? download("revert", cs.revert_receipt.seq) : null),
+    status);
 }
 
 /** The change in short, under the redline: rows, the columns it sets, the checks and how it is
