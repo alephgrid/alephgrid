@@ -12,7 +12,7 @@ export interface WorkbookActions {
   palette(): void; shortcuts(): void; history(): void; compute(): void;
   /** Tie-out checks and period locks of the workbook. */
   controls(): void;
-  /** Linked tables: read from a Postgres source, refreshed, written back (track E). */
+  /** Linked tables: read from a database, warehouse, Salesforce or spreadsheet, refreshed, written back (track E). */
   sources(): void;
   find(replace: boolean): void;
   /** Toggle bold, italic or underline on the selected sheet cells. */

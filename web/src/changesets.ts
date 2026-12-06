@@ -69,6 +69,8 @@ export type ChangesetView = {
    *  (`writes`), in a sentence (`note`), and what was written there once applied. */
   writeback?: {
     source?: string; table?: string; writes?: boolean; link?: string; note?: string;
+    /** The kind of source (`postgres`, `snowflake`, …) and what writing to it promises. */
+    kind?: string; guarantee?: string;
     written?: SourceWrite;
     /** The compensating change that took it back at the source. */
     reverted?: SourceWrite;

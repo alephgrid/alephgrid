@@ -293,7 +293,7 @@ export class WorkbookScreen {
     history: () => historyDialog(this.rpc, () => void this.resync()),
     compute: () => computeDialog(this.meta.id),
     controls: () => controlsDialog(this.meta.id, !readOnly(this.role), async () => (await this.rpc.call("tables", {})).map((t) => t.name)),
-    // Linked tables (track E): tables read from a Postgres source.
+    // Linked tables (track E): tables read from a database, warehouse, Salesforce or spreadsheet.
     sources: () => linkedTablesDialog(this.meta.id, !readOnly(this.role), this.role === "owner", (name) => void this.loadItems().then(() => this.openTable(name))),
     linkTable: () => void linkTableDialog(this.meta.id, (name) => void this.loadItems().then(() => this.openTable(name))),
   };
@@ -690,7 +690,7 @@ export class WorkbookScreen {
       ["File", () => [
         { label: "New sheet", action: () => this.createSheet() },
         { label: "Import file…", hint: "CSV · Parquet · JSON · XLSX", action: act.importFile },
-        { label: "Link a Postgres table…", hint: "Read from a source, refresh", disabled: readOnly(this.role) && "Your role cannot add tables", action: act.linkTable },
+        { label: "Link a table…", hint: "Read from a source, refresh", disabled: readOnly(this.role) && "Your role cannot add tables", action: act.linkTable },
         { label: "Linked tables…", action: act.sources },
         "sep",
         ...this.exportItems().map((i): MenuItem => i === "sep" ? i : { ...i, label: `Export ${i.label}` }),
@@ -3293,7 +3293,7 @@ export class WorkbookScreen {
     showMenu([
       { label: "New sheet", hint: "Excel formulas", action: () => this.createSheet() },
       { label: "Import file…", hint: "CSV · Parquet · JSON · XLSX", action: () => this.fileInput.click() },
-      { label: "Link a Postgres table…", disabled: readOnly(this.role) && "Your role cannot add tables", action: () => this.act.linkTable() },
+      { label: "Link a table…", disabled: readOnly(this.role) && "Your role cannot add tables", action: () => this.act.linkTable() },
       { label: "From SQL query…", disabled: !this.allowSql && "SQL is off on this server", action: () => this.sqlPanel() },
       "sep",
       { label: "Demo data: 1M rows", action: () => this.createDemo(1_000_000) },

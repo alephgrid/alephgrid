@@ -134,7 +134,7 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       cs.revert_receipt ? el("dt", {}, "reverted") : null, cs.revert_receipt ? el("dd", { title: cs.revert_receipt.hash }, `#${cs.revert_receipt.seq} · ${cs.revert_receipt.hash.slice(0, 12)}…`) : null,
       el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
       el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`),
-      cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `transaction ${cs.writeback.written.transaction ?? "?"}`) : null),
+      cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `${cs.writeback.kind && cs.writeback.kind !== "postgres" ? "commit" : "transaction"} ${cs.writeback.written.transaction ?? "?"}`) : null),
     cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${(cs.writeback.written.method ?? "").replace("_", " ")}): +${cs.writeback.written.inserted ?? 0} ~${cs.writeback.written.updated ?? 0} −${cs.writeback.written.deleted ?? 0}${cs.writeback.written.evidence ? `; evidence: ${cs.writeback.written.evidence}` : ""}.`) : null,
     cs.writeback?.reverted ? el("p", { class: "receipt-note" }, `Taken back at the source in transaction ${cs.writeback.reverted.transaction ?? "?"}.`) : null,
     cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
@@ -184,7 +184,8 @@ function sentence(cs: ChangesetView): string {
   const what = total ? `${total.toLocaleString()} row change${total === 1 ? "" : "s"}` : "this change";
   const left = cs.state === "pending" ? missing(cs.policy) : 0;
   const source = writesTo(cs);
-  const there = source ? ` This writes to ${source} on approval, before this workbook.` : "";
+  const promise = cs.writeback?.guarantee ? ` Guarantee: ${cs.writeback.guarantee}.` : "";
+  const there = source ? ` This writes to ${source} on approval, before this workbook.${promise}` : "";
   if (left > 0) return `Approve ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}. It applies after ${left} more approval${left === 1 ? "" : "s"}.${there}`;
   return `Apply ${what} to ${tables}, from revision ${cs.base_revision}, proposed by ${who(cs)}.${there}`;
 }
@@ -203,7 +204,7 @@ function writebackSection(cs: ChangesetView): HTMLElement | null {
   return el("section", { class: loud ? "rv-margin-note" : "", role: loud ? "note" : undefined, "aria-label": "Source" },
     el("p", { class: "eyebrow" }, w.written ? "Written to the source" : w.writes ? "Writes to the source" : "Linked table"),
     el("p", {}, w.note),
-    writesTo(cs) ? el("p", { class: "muted check-detail" }, "Each row is written only if it is still as this preview saw it; if any moved, nothing is written there or here and the change goes stale.") : null);
+    writesTo(cs) ? el("p", { class: "muted check-detail" }, "Each row is written only if it is still as this preview saw it; if any moved, nothing is written there or here and the change goes stale. What that holds to depends on the source, as the guarantee above says.") : null);
 }
 
 /** The approval rule that applies, and who has approved so far. */
