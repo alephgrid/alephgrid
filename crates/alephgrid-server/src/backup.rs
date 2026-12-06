@@ -86,8 +86,15 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(crate::runtime::hex(&h.finalize()))
 }
 
+/// A connection to a workbook file, to read its format and revision, with the engine locked
+/// down before anything in the file is read (SEC.01): the file may come from an archive or a
+/// data directory someone else could write to.
+fn open_db(path: &Path) -> Result<duckdb::Connection> {
+    alephgrid_core::storage::connect_locked(path, &alephgrid_core::storage::Lockdown::default())
+}
+
 fn entry(meta: &WorkbookMeta, db: &Path, revision: u64) -> Result<BackupEntry> {
-    let conn = duckdb::Connection::open(db)?;
+    let conn = open_db(db)?;
     let storage_format = alephgrid_core::storage::format_of(&conn)?;
     drop(conn);
     Ok(BackupEntry {
@@ -181,7 +188,7 @@ pub fn backup_offline_keyed(data_dir: &Path, dest: &Path, key: &alephgrid_auth::
             std::fs::create_dir_all(&dir)?;
             let db = dir.join(DB_FILE);
             let revision = {
-                let conn = duckdb::Connection::open(src.join(DB_FILE))?;
+                let conn = open_db(&src.join(DB_FILE))?;
                 conn.execute_batch("CHECKPOINT;")?;
                 let rev = if alephgrid_core::storage::format_of(&conn)? >= 2 { alephgrid_core::storage::revision(&conn)? } else { 0 };
                 drop(conn);
@@ -802,6 +809,30 @@ pub fn command(args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod schedule_tests {
     use super::*;
+
+    /// SEC.01: a backup reads a workbook file's format and revision with the engine locked
+    /// down, so a view stored in the file cannot read host files and SQL cannot turn access
+    /// back on. What a backup needs (the format, a checkpoint) still works.
+    #[test]
+    fn backups_open_workbook_files_locked_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let canary = dir.path().join("canary.txt");
+        std::fs::write(&canary, "SECRET-CANARY").unwrap();
+        let db = dir.path().join(DB_FILE);
+        {
+            let c = duckdb::Connection::open(&db).unwrap();
+            c.execute_batch(&format!("CREATE VIEW peek AS SELECT content FROM read_text({});", alephgrid_core::sql::lit(&canary.to_string_lossy()))).unwrap();
+            // Control: on a plain connection the view does read the file.
+            let s: String = c.query_row("SELECT content FROM peek", [], |r| r.get(0)).unwrap();
+            assert_eq!(s, "SECRET-CANARY");
+        }
+        let conn = open_db(&db).unwrap();
+        let err = conn.query_row("SELECT content FROM peek", [], |r| r.get::<_, String>(0)).unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("disabled") || err.to_lowercase().contains("permission"), "{err}");
+        assert!(conn.execute_batch("SET enable_external_access = true").is_err());
+        assert_eq!(alephgrid_core::storage::format_of(&conn).unwrap(), 0);
+        conn.execute_batch("CHECKPOINT;").unwrap();
+    }
 
     #[test]
     fn intervals_parse_with_units_and_refuse_less_than_a_minute() {
