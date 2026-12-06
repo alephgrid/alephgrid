@@ -331,7 +331,7 @@ function renderHome(): void {
     if (readOnly(sp.role)) item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, sp.role === "auditor" ? "auditor" : "view only"));
     item.addEventListener("contextmenu", (e) => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
     item.append(el("span", { class: "nav-more", role: "button", tabindex: "0", "aria-label": `${sp.name} options`, title: "Options",
-      onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, "⋯"));
+      onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, icon("more", 16)));
     return item;
   });
 
@@ -392,7 +392,7 @@ function renderHome(): void {
     if (!items.length) {
       list.replaceChildren(el("div", { class: "wb-empty" },
         home.query ? `No workbooks match “${home.query}”. ` : home.scope === "starred" ? "Star a workbook to pin it here."
-          : "No workbooks here yet. Drop a file on this page to start.",
+          : "No workbooks here yet. Open a file or start a new workbook.",
         home.query ? el("button", { class: "btn btn-small", type: "button", onclick: () => { home.query = ""; renderHome(); } }, "Clear search") : null));
       return;
     }
@@ -409,7 +409,7 @@ function renderHome(): void {
           el("span", { role: "cell", class: "cell-center" },
             el("button", { class: `star${w.starred ? " on" : ""}`, title: readOnly(w.role) ? "View only" : w.starred ? "Unstar" : "Star", disabled: readOnly(w.role),
               "aria-label": w.starred ? `Unstar ${w.name}` : `Star ${w.name}`, "aria-pressed": w.starred ? "true" : "false",
-              onclick: () => toggleStar(w) }, w.starred ? "★" : "☆")),
+              onclick: () => toggleStar(w) }, icon("star", 16))),
           el("a", { role: "cell", class: "wb-name", href: `/w/${seg(w.id)}`, onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/w/${seg(w.id)}`); } },
             el("span", { class: "wb-icon" }, icon(w.summary?.tables ? "table" : "sheet")),
             el("strong", {}, w.name),
@@ -447,10 +447,10 @@ function renderHome(): void {
     cards.hidden = recent.length < 2;
     cards.replaceChildren(...recent.map((w) => el("a", { class: "wb-card", href: `/w/${seg(w.id)}`, title: `Open ${w.name}`,
       onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/w/${seg(w.id)}`); } },
-      el("span", { class: "wb-card-preview", "aria-hidden": "true" }, icon(w.summary?.tables ? "table" : "sheet", 20)),
-      el("span", { class: "wb-card-name" }, w.name, w.starred ? el("span", { class: "wb-card-star", "aria-label": "starred" }, icon("star", 13)) : null),
-      el("span", { class: "wb-card-meta" }, spaceName(w.space) ?? describeContents(w)),
-      el("span", { class: "wb-card-meta" }, icon("clock", 12), relativeTime(w.opened_at)))));
+      el("span", { class: "wb-card-preview", "aria-hidden": "true" }, icon(w.summary?.tables ? "table" : "sheet", 16)),
+      el("span", { class: "wb-card-name" }, w.name, w.starred ? el("span", { class: "wb-card-star", "aria-label": "starred" }, icon("star", 12)) : null),
+      el("span", { class: "wb-card-meta" }, describeContents(w)),
+      el("span", { class: "wb-card-meta" }, `Opened ${relativeTime(w.opened_at)}`, spaceName(w.space) && home.spaces.length > 1 ? ` · ${spaceName(w.space)}` : ""))));
   }
   renderCards();
 
@@ -467,6 +467,7 @@ function renderHome(): void {
         el("button", { class: "btn btn-primary", onclick: newWorkbook }, icon("plus"), "New workbook")]
       : [];
 
+  const startPanel = el("section", { class: "home-start", "aria-label": "Get started", hidden: true });
   const main = el("main", { class: "home-main" },
     el("div", { class: "home-top" },
       el("label", { class: "search-box" }, icon("search", 15), search),
@@ -474,12 +475,8 @@ function renderHome(): void {
       home.me && (home.me.kind === "user" || home.me.kind === "local") ? reviewButton() : null,
       home.me ? accountButton(home.me, navigate) : null,
     ),
-    // U.03a: an empty account gets one short line and a sample, not a marketing banner.
-    home.workbooks.length === 0 && home.scope !== "trash"
-      ? el("section", { class: "home-welcome", "aria-label": "Get started" },
-        el("p", {}, "Open a CSV, Parquet, JSON or Excel file of any size, or start a blank workbook. Files stay on this server."),
-        el("button", { class: "btn", onclick: () => createDemo(10_000_000) }, "Try sample data (10M rows)"))
-      : null,
+    // U.03a: a first run shows the way from data to a signed change, not a marketing banner.
+    startPanel,
     el("div", { class: "home-head" },
       el("div", {},
         el("h2", {}, scopeTitle(home.scope)),
@@ -497,6 +494,7 @@ function renderHome(): void {
   );
 
   const page = el("div", { class: "home-layout" }, sidebar, main);
+  void fillStartPanel(startPanel, () => fileInput.click());
   page.addEventListener("dragover", (e) => { e.preventDefault(); page.classList.add("dropping"); });
   page.addEventListener("dragleave", (e) => { if (e.target === page) page.classList.remove("dropping"); });
   page.addEventListener("drop", (e) => {
@@ -563,7 +561,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
       { label: owner ? "Members…" : "Who has access…", action: () => membersDialog(sp, () => {}) },
       ...(owner ? [{ label: "Service tokens…", action: () => tokensDialog(sp) }] : []));
   }
-  if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP, read-only", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) },
+  if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP · read and propose", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) },
     { label: "Lake connections…", hint: "Iceberg, S3, warehouses", action: () => lakeDialog(sp) });
   if (canAudit(sp.role)) items.push({ label: "Evidence pack…", hint: "receipts, changesets, decisions", action: () => evidenceDialog({ kind: "space", id: sp.id, name: sp.name }) });
   {
@@ -665,6 +663,51 @@ async function openFile(file: File): Promise<void> {
     ? `${formatCount(result.table.row_count)} rows imported`
     : `${result.sheets.length} sheet(s) imported`, "success");
   navigate(`/w/${seg(wb.id)}`);
+}
+
+const START_HIDDEN = "alephgrid-start-hidden";
+
+/**
+ * The first run on the hub, as three steps: bring in data, connect an agent, review its first
+ * change. Shown while the library is empty, and afterwards until an agent is connected to a
+ * space this person owns (Hide puts it away for good in this browser).
+ */
+async function fillStartPanel(panel: HTMLElement, pickFile: () => void): Promise<void> {
+  if (home.scope === "trash" || home.me?.kind === "token") return;
+  const empty = home.workbooks.length === 0;
+  let hidden = false;
+  try { hidden = localStorage.getItem(START_HIDDEN) === "1"; } catch { /* storage off: show it */ }
+  const owned = home.spaces.filter((s) => s.role === "owner");
+  const space = owned.find((s) => s.id === home.scope) ?? owned[0];
+  // An error reading connections counts as connected: never nag on a guess.
+  const connected = space && !(empty && hidden)
+    ? await api.agents().then((list) => list.some((c) => !c.revoked_at && owned.some((s) => s.id === c.space_id)), () => true)
+    : false;
+  if (!empty && (hidden || !space || connected)) return;
+  const step = (n: number, done: boolean, title: string, text: string, ...actions: (HTMLElement | null)[]) =>
+    el("li", { class: `start-step${done ? " done" : ""}` },
+      el("span", { class: "start-num", "aria-hidden": "true" }, done ? "✓" : String(n)),
+      el("span", { class: "start-text" }, el("strong", {}, title, done ? el("span", { class: "sr-only" }, " (done)") : null), el("span", {}, text)),
+      el("span", { class: "start-actions" }, ...actions));
+  const canAdd = writableSpaces().length > 0;
+  const hide = empty ? null : el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => {
+    try { localStorage.setItem(START_HIDDEN, "1"); } catch { /* */ }
+    panel.hidden = true;
+  } }, "Hide");
+  panel.replaceChildren(
+    el("div", { class: "home-start-head" }, el("h3", {}, "Get started"), hide),
+    el("ol", {},
+      step(1, !empty, "Bring in data", "Open a CSV, Parquet, JSON or Excel file of any size, or start with sample data. Files stay on this server.",
+        canAdd && empty ? el("button", { class: "btn btn-small", type: "button", onclick: pickFile }, "Choose a file…") : null,
+        canAdd && empty ? el("button", { class: "btn btn-small", type: "button", onclick: () => createDemo(10_000_000) }, "Try sample data (10M rows)") : null),
+      step(2, connected, "Connect an agent", space
+        ? `Give an MCP client such as Claude access to the workbooks in “${space.name}”. It reads them and proposes changes; it never writes.`
+        : "A space owner connects agents. Ask one to connect yours.",
+        space && !connected ? el("button", { class: "btn btn-small", type: "button",
+          onclick: () => agentsDialog(space, home.workbooks.filter((w) => w.space === space.id).map((w) => ({ id: w.id, name: w.name }))) }, "Agent connections…") : null),
+      step(3, false, "Review its first change", "Each change an agent proposes waits in Review as a redline. Signing it off applies it and records a receipt; until then nothing is written.",
+        el("button", { class: "btn btn-small", type: "button", onclick: () => navigate("/review") }, "Open review"))));
+  panel.hidden = false;
 }
 
 async function createDemo(rows: number): Promise<void> {

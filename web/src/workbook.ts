@@ -36,6 +36,7 @@ import { closeMenu, confirmDialog, disabledFor, el, formDialog, openModal, refus
 import { sheetList, type SheetListItem } from "./sheetlist";
 import { canAudit, forViewer, readOnly, VIEW_ONLY } from "./roles";
 import { evidenceDialog } from "./evidence";
+import { agentTile } from "./review";
 import { brandMark, icon, type IconName } from "./icons";
 import { dockPanel } from "./dock";
 import { closeFilterPopup, filterPopup } from "./filterpopup";
@@ -1070,7 +1071,8 @@ export class WorkbookScreen {
       chip = { el: node, timer: 0 };
       this.agentChips.set(agent, chip);
     }
-    chip.el.textContent = `🤖 ${agent}: ${tool.replace(/_/g, " ")}${ok ? "" : " (refused)"}`;
+    // Agents get their monogram tile, never a robot.
+    chip.el.replaceChildren(agentTile(agent), `${agent}: ${tool.replace(/_/g, " ")}${ok ? "" : " (refused)"}`);
     chip.el.title = `Agent “${agent}” is working on this workbook through MCP`;
     window.clearTimeout(chip.timer);
     chip.timer = window.setTimeout(() => { chip!.el.remove(); this.agentChips.delete(agent); }, 60_000);
@@ -1112,19 +1114,19 @@ export class WorkbookScreen {
     const done = () => { store("alephgrid-welcome-done", "1"); strip.remove(); };
     const kbd = (k: string) => el("kbd", {}, k);
     const tips = [
-      el("li", {}, "Filter a column by its values: its header's ", el("strong", {}, "▾"), " or ", kbd("Alt"), "+", kbd("↓")),
-      el("li", {}, "Find anywhere in a table: ", kbd("⌘F")),
-      el("li", {}, "Summarize with no code: ", el("strong", {}, "Analyze"), " in the toolbar"),
-      el("li", {}, "Every command: ", kbd("⌘K"), "; all shortcuts: ", kbd("⌘/")),
+      el("li", {}, "Filter a column: its header ", icon("chevron", 12), " or ", kbd("Alt"), kbd("↓")),
+      el("li", {}, "Find in a whole table: ", kbd("⌘F")),
+      el("li", {}, "Summarize without code: ", el("strong", {}, "Analyze")),
+      el("li", {}, "Every command: ", kbd("⌘K")),
     ];
     // Shown only when the server allows SQL; added once the configuration is known.
-    const sqlTip = el("li", { hidden: true }, "Query with SQL: ", el("strong", {}, "SQL"), " opens under the grid");
+    const sqlTip = el("li", { hidden: true }, "Query with ", el("strong", {}, "SQL"), " under the grid");
     tips.push(this.needsSql(sqlTip));
     const strip: HTMLElement = el("section", { class: "welcome-strip", "aria-label": "Getting started" },
-      el("div", {}, el("strong", {}, "Welcome to Alephgrid. "), el("span", {}, "A few things to try:"), el("ul", {}, ...tips)),
+      el("div", {}, el("span", { class: "welcome-title" }, "Tips for this workbook"), el("ul", {}, ...tips)),
       el("div", { class: "welcome-actions" },
-        el("button", { class: "btn btn-ghost", onclick: () => shortcutHelp(this.commands) }, "Keyboard shortcuts"),
-        el("button", { class: "btn", onclick: done }, "Got it")));
+        el("button", { class: "btn btn-ghost btn-small", onclick: () => shortcutHelp(this.commands) }, "Keyboard shortcuts"),
+        el("button", { class: "btn btn-small", onclick: done }, "Got it")));
     return strip;
   }
 
