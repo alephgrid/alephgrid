@@ -3013,7 +3013,7 @@ export class WorkbookScreen {
     }
     const table = this.active?.kind === "table" ? this.active.name : "";
     const current = labelOf(this.labels, table, col.name);
-    const editor = this.role !== "viewer";
+    const editor = !readOnly(this.role);
     items.push(
       "sep",
       { label: "Column summary", action: () => this.columnSummary(col) },
