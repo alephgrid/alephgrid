@@ -602,6 +602,22 @@ keeps it fresh, and can write approved changes back
 
    Write-back needs a primary key on the table. Large changes use a temporary table, so the
    write role needs `TEMPORARY` on the database (granted to `PUBLIC` by default).
+
+   Recommended: a marker table. Each write-back adds one row to it in the same transaction as
+   the change, so a second attempt for the same change is refused (applied at most once), and
+   after a crash the server can always tell whether a write committed. Without it the server
+   asks Postgres for the transaction's status, which Postgres forgets after a while.
+
+   ```sql
+   CREATE SCHEMA alephgrid;
+   CREATE TABLE alephgrid.applied (
+     workbook text NOT NULL, changeset text NOT NULL, attempt text NOT NULL,
+     digest text NOT NULL, xid text NOT NULL, at timestamptz NOT NULL DEFAULT now(),
+     PRIMARY KEY (workbook, changeset));
+   GRANT USAGE ON SCHEMA alephgrid TO alephgrid_write, alephgrid_read;
+   GRANT SELECT, INSERT ON alephgrid.applied TO alephgrid_write;
+   GRANT SELECT ON alephgrid.applied TO alephgrid_read;
+   ```
 2. **Add the connection** (space owner): space menu → *Lake connections…* → *Add connection* →
    Postgres. Give the host (a host name or IP address only), port, database, the read user and
    password, and optionally the write user and password. TLS is on and the server's certificate
@@ -635,6 +651,18 @@ When something goes wrong:
   changeset stays `failed` and is not applied again.
 - **The source cannot be reached at approval**: nothing is written and the change stays
   pending; approve it again later.
+- **The server stopped during a write-back.** Every write-back has an intent row in the
+  control database (`source_writebacks`) written before Postgres is touched, with the
+  Postgres transaction id recorded before `COMMIT`. Within about ten minutes of a start, the
+  reconciler settles open intents: if the marker row or the transaction status says it
+  committed, the change is recorded in the workbook (once); if not, the intent is closed and the
+  change stays pending. Each settlement is a receipt from `reconciler`. If Postgres no longer
+  knows the status and there is no marker table, the table is read whole from Postgres and the
+  server logs an error naming the transaction; check it in Postgres by hand.
+- **Revert of a written-back change** takes it back in Postgres first, only where each row still
+  holds what the change wrote; if any row changed since, nothing is reverted and the reason says
+  which. The rows a write-back left are kept in the workbook's directory
+  (`writebacks/<changeset>.json`); without that file a revert is refused.
 
 To try it locally:
 

@@ -11,9 +11,19 @@
 //!   digest of the rows ([`rows_digest`]) and which of them moved.
 //! * [`ChangeTarget::apply`]: write the rows in one unit of work, each only if its
 //!   before-image still holds (optimistic concurrency against what was reviewed), all or
-//!   nothing; returns the target's own commit id ([`TargetCommit`]).
-//! * [`ChangeTarget::revert`]: take an applied change back with a compensating change: the
-//!   [`inverse`] rows, each conditional on the after-image the apply left.
+//!   nothing, and together with an idempotency marker when the target allows one; returns
+//!   the target's own commit id and the rows as the target holds them now ([`TargetCommit`]).
+//!   Before it commits, it hands its commit id to the ledger ([`Intent::record`]), so no
+//!   source change ever exists that the ledger cannot name.
+//! * [`ChangeTarget::revert`]: take an applied change back with a compensating change through
+//!   the same path: the [`inverse`] rows, each written only where every cell still equals the
+//!   value the apply left.
+//! * [`ChangeTarget::applied`] and [`ChangeTarget::status`]: what the reconciler asks after a
+//!   crash: does the target hold this changeset's marker, and did this commit id commit.
+//!
+//! The ledger side of one write is an intent (outbox) row in the control database, written
+//! before the target is touched and settled after (`sources.rs`). That makes every write
+//! applied at most once and either receipted or settled by the reconciler.
 //!
 //! The rows are [`WritebackRows`]: every changed row by key with its before- and after-image
 //! as text, produced by the preview of the operation (today the workbook's capture,
@@ -51,6 +61,17 @@ pub struct TargetPreview {
     pub checked: usize,
 }
 
+/// Whether a commit id the ledger recorded committed at the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitStatus {
+    Committed,
+    Aborted,
+    InProgress,
+    /// The target no longer knows (its status was discarded).
+    Unknown,
+}
+
 /// What an apply or a revert committed at the target.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TargetCommit {
@@ -62,18 +83,56 @@ pub struct TargetCommit {
     pub inserted: u64,
     pub updated: u64,
     pub deleted: u64,
-    /// How it was written (`row_by_row`, `temp_table`, …).
+    /// How it was written (`row_by_row`, `temp_table`, `already_applied`, …).
     pub method: String,
-    /// [`rows_digest`] of the rows written.
+    /// [`rows_digest`] of the rows written (the reviewed rows).
     pub digest: String,
+    /// The digest of the rows as the target returned them after the change (its own text).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_digest: Option<String>,
+    /// An idempotency marker was committed with the change.
+    pub marker: bool,
+    /// A log position at or after the commit (Postgres: the WAL position right after it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_position: Option<String>,
+    /// Per row of the input, the row as the target holds it after the change, in the target's
+    /// own text (for a delete: the row as it was deleted). `None` when not returned.
+    #[serde(skip)]
+    pub images: Vec<Option<Vec<Option<String>>>>,
 }
 
 impl TargetCommit {
     /// As receipts and the review page show it.
     pub fn to_value(&self, table: &str) -> Value {
         serde_json::json!({ "transaction": self.id, "committed_at": self.at, "inserted": self.inserted, "updated": self.updated, "deleted": self.deleted,
-                            "method": self.method, "rows_digest": self.digest, "table": table })
+                            "method": self.method, "rows_digest": self.digest, "returned_digest": self.returned_digest, "marker": self.marker,
+                            "log_position": self.log_position, "table": table,
+                            "evidence": if self.marker { "marker row and transaction id" } else { "transaction id" } })
     }
+}
+
+/// The connection went while the target committed: the commit id (recorded in the ledger
+/// before) may or may not have committed. The intent stays open and the reconciler settles
+/// it by asking the target ([`ChangeTarget::status`], [`ChangeTarget::applied`]).
+#[derive(Debug)]
+pub struct InDoubt(pub String);
+
+impl std::fmt::Display for InDoubt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "in doubt: transaction {} may have committed at the source", self.0)
+    }
+}
+
+impl std::error::Error for InDoubt {}
+
+/// The ledger's side of one write: which changeset and attempt it is, and where the target
+/// reports its commit id before it commits. An error from `record` makes the target roll
+/// back: nothing commits there that the ledger has not named.
+pub struct Intent<'a> {
+    pub workbook: &'a str,
+    pub changeset: &'a str,
+    pub attempt: &'a str,
+    pub record: &'a mut dyn FnMut(&str) -> Result<()>,
 }
 
 /// Where approved changes are written. One implementation per kind of system of record;
@@ -89,14 +148,22 @@ pub trait ChangeTarget {
     /// Check `rows` against the target without writing: their digest and which moved.
     async fn preview(&mut self, rows: &WritebackRows) -> Result<TargetPreview>;
 
-    /// Write `rows`, each only if its before-image still holds, all or nothing. With
-    /// `reviewed`, the rows must have that digest (what a person reviewed), or nothing is
-    /// written ([`SourceMoved`]).
-    async fn apply(&mut self, rows: &WritebackRows, reviewed: Option<&str>) -> Result<TargetCommit>;
+    /// The commit id under which the target holds this changeset's idempotency marker, if it
+    /// keeps markers and holds one.
+    async fn applied(&mut self, workbook: &str, changeset: &str) -> Result<Option<String>>;
 
-    /// Take back `applied` (the rows an apply wrote) with a compensating change.
-    async fn revert(&mut self, applied: &WritebackRows) -> Result<TargetCommit> {
-        self.apply(&inverse(applied), None).await
+    /// Whether `commit_id` committed.
+    async fn status(&mut self, commit_id: &str) -> Result<CommitStatus>;
+
+    /// Write `rows`, each only if its before-image still holds, all or nothing, with a marker
+    /// for `intent` where the target allows one. With `reviewed`, the rows must have that
+    /// digest (what a person reviewed), or nothing is written ([`SourceMoved`]).
+    async fn apply(&mut self, rows: &WritebackRows, reviewed: Option<&str>, intent: &mut Intent<'_>) -> Result<TargetCommit>;
+
+    /// Take back `applied` (the rows an apply wrote, as [`target_images`] gives them) with a
+    /// compensating change through the same path.
+    async fn revert(&mut self, applied: &WritebackRows, intent: &mut Intent<'_>) -> Result<TargetCommit> {
+        self.apply(&inverse(applied), None, intent).await
     }
 }
 
@@ -134,9 +201,26 @@ pub fn rows_digest(rows: &WritebackRows) -> String {
     alephgrid_auth::hex(&h.finalize())
 }
 
+/// The rows as the target holds them after an apply: each after-image replaced by the image
+/// the target returned (with its defaults and its own text), each delete's before-image by
+/// the row as it was deleted. What a revert must find to take the change back.
+pub fn target_images(rows: &WritebackRows, commit: &TargetCommit) -> WritebackRows {
+    let mut out = rows.clone();
+    for (r, image) in out.rows.iter_mut().zip(commit.images.iter()) {
+        if let Some(img) = image {
+            match r.kind {
+                RowKind::Delete => r.before = img.clone(),
+                _ => r.after = img.clone(),
+            }
+        }
+    }
+    out
+}
+
 /// The compensating change of `rows`: inserts become deletes of the inserted rows, deletes
 /// become inserts of the deleted rows, updates go back from after to before. Applied with the
-/// usual conditions, it takes the change back only where nothing else touched those rows.
+/// usual conditions, it takes the change back only where every cell still holds the value the
+/// change left.
 pub fn inverse(rows: &WritebackRows) -> WritebackRows {
     let back = rows
         .rows
@@ -193,6 +277,30 @@ mod tests {
         assert_eq!(back.rows[1], RowChange { kind: RowKind::Delete, before: vec![s("2"), None], after: vec![] });
         assert_eq!(back.rows[2], RowChange { kind: RowKind::Update, before: vec![s("1"), s("b")], after: vec![s("1"), s("a")] });
         assert_eq!(inverse(&back), r);
+    }
+
+    #[test]
+    fn a_revert_starts_from_what_the_target_returned() {
+        let r = rows();
+        let commit = TargetCommit {
+            id: "7".into(),
+            at: None,
+            inserted: 1,
+            updated: 1,
+            deleted: 1,
+            method: "row_by_row".into(),
+            digest: rows_digest(&r),
+            returned_digest: None,
+            marker: false,
+            log_position: None,
+            // The insert's NULL was the source's default; the delete returned its row.
+            images: vec![Some(vec![s("1"), s("b")]), Some(vec![s("2"), s("dflt")]), Some(vec![s("3"), s("c ")])],
+        };
+        let held = target_images(&r, &commit);
+        assert_eq!(held.rows[1].after, vec![s("2"), s("dflt")]);
+        assert_eq!(held.rows[2].before, vec![s("3"), s("c ")]);
+        let back = inverse(&held);
+        assert_eq!(back.rows[1], RowChange { kind: RowKind::Delete, before: vec![s("2"), s("dflt")], after: vec![] });
     }
 
     #[test]

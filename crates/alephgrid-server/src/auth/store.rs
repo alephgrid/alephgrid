@@ -179,9 +179,10 @@ CREATE TABLE IF NOT EXISTS source_links(
     refresh_minutes BIGINT, next_refresh_at BIGINT, last_refresh_at BIGINT, last_full_at BIGINT, last_error VARCHAR,
     reconcile BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (workbook, link_id));
 CREATE TABLE IF NOT EXISTS source_writebacks(
-    workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL,
-    source_table VARCHAR NOT NULL, source_txid VARCHAR, inserted BIGINT NOT NULL, updated BIGINT NOT NULL, deleted BIGINT NOT NULL,
-    method VARCHAR NOT NULL, status VARCHAR NOT NULL, detail VARCHAR, at_ms BIGINT NOT NULL);
+    attempt VARCHAR PRIMARY KEY, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL,
+    link_id VARCHAR NOT NULL, connection_id VARCHAR NOT NULL, space_id VARCHAR NOT NULL, source_table VARCHAR NOT NULL, actor VARCHAR NOT NULL,
+    rows_digest VARCHAR, source_txid VARCHAR, status VARCHAR NOT NULL, outcome VARCHAR, detail VARCHAR,
+    started_at BIGINT NOT NULL, settled_at BIGINT);
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);

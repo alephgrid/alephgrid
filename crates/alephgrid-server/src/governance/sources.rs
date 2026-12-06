@@ -14,10 +14,11 @@
 //!   proposal against the source's rules (keys never change, new rows have a key, at most
 //!   [`WRITEBACK_MAX_ROWS`] rows), never approved automatically by a rule, and on approval
 //!   written to the source first, in one source transaction, each row conditional on its
-//!   before-image; then the workbook commits ([`apply`]). The source transaction id goes into
-//!   the `change` receipt. The write credential is opened only on this path; agents and the
-//!   web never see it, and a changeset written back cannot be reverted here (the source would
-//!   keep it).
+//!   before-image; then the workbook commits (`writeback.rs`: an intent in the control
+//!   database first, a marker and the transaction id at the source, a reconciler for crashes).
+//!   The source transaction id goes into the `change` receipt. The write credential is opened
+//!   only for writing; agents and the web never see it. A revert is a compensating change
+//!   through the same path.
 //!
 //! Governance facts that must agree across a cluster live in the control database
 //! (`source_links`: write-back on or off, the schedule, the last refresh and its error;
@@ -29,8 +30,8 @@ use duckdb::{params, OptionalExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use alephgrid_core::sources::{NeedsFullRefresh, NewLink, RefreshFacts, SourceCommitted, WritebackRows};
-use alephgrid_core::{ChangeOp, Changeset, Committed, SourceLink, Workbook};
+use alephgrid_core::sources::{NeedsFullRefresh, NewLink, RefreshFacts};
+use alephgrid_core::{ChangeOp, SourceLink, Workbook};
 
 use super::lake::{self, LakeConfig, LakeConnection};
 use super::postgres::{self, Since};
@@ -146,55 +147,10 @@ fn record_refresh(store: &crate::auth::Store, workbook: &str, link: &str, full: 
     })
 }
 
-/// The write-back recorded for a changeset, if it was written to its source.
-pub fn writeback_record(store: &crate::auth::Store, workbook: &str, changeset: &str) -> Result<Option<Value>> {
-    store.txn(|c| {
-        Ok(c.query_row(
-            "SELECT source_table, source_txid, inserted, updated, deleted, method, status, detail, at_ms, connection_id FROM source_writebacks WHERE workbook = ? AND changeset = ? ORDER BY at_ms DESC LIMIT 1",
-            params![workbook, changeset],
-            |r| {
-                Ok(json!({ "table": r.get::<_, String>(0)?, "transaction": r.get::<_, Option<String>>(1)?, "inserted": r.get::<_, i64>(2)?, "updated": r.get::<_, i64>(3)?,
-                           "deleted": r.get::<_, i64>(4)?, "method": r.get::<_, String>(5)?, "status": r.get::<_, String>(6)?, "detail": r.get::<_, Option<String>>(7)?,
-                           "at_ms": r.get::<_, i64>(8)?, "connection": r.get::<_, String>(9)? }))
-            },
-        )
-        .optional()?)
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn record_writeback(store: &crate::auth::Store, workbook: &str, changeset: &str, link: &SourceLink, out: &Value, status: &str, detail: Option<&str>) -> Result<()> {
-    let n = |k: &str| out[k].as_i64().unwrap_or(0);
-    store.txn(|c| {
-        c.execute(
-            "INSERT INTO source_writebacks (workbook, changeset, link_id, connection_id, source_table, source_txid, inserted, updated, deleted, method, status, detail, at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![
-                workbook,
-                changeset,
-                link.id,
-                link.connection,
-                link.qualified(),
-                out["transaction"].as_str(),
-                n("inserted"),
-                n("updated"),
-                n("deleted"),
-                out["method"].as_str().unwrap_or(""),
-                status,
-                detail,
-                crate::auth::now_ms() as i64
-            ],
-        )?;
-        if status == "unreconciled" {
-            c.execute("UPDATE source_links SET reconcile = true, next_refresh_at = ? WHERE workbook = ? AND link_id = ?", params![crate::auth::now_ms() as i64, workbook, link.id])?;
-        }
-        Ok(())
-    })
-}
-
 // ------------------------------------------------------------------ connections
 
 /// The connection of a link, if it still exists in the workbook's space.
-fn connection_of(state: &Shared, space: &str, id: &str) -> Result<LakeConnection> {
+pub(crate) fn connection_of(state: &Shared, space: &str, id: &str) -> Result<LakeConnection> {
     lake::get(&state.auth.store, id)?.filter(|c| c.space_id == space && c.config.is_postgres()).ok_or_else(|| crate::auth::not_found("the link's connection is gone (revoked, or in another space)"))
 }
 
@@ -462,108 +418,6 @@ pub fn refusal(e: &anyhow::Error) -> Option<String> {
     e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::sources::WritebackRefused>()).map(|r| crate::http::sentence(&r.0))
 }
 
-/// Apply a changeset (inside the workbook's write job): written back to its source first when
-/// its target writes back, else the ordinary apply. `rt`: the server's runtime, to talk to the
-/// source from this blocking job.
-#[allow(clippy::type_complexity)]
-pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &mut Workbook, id: &str, actor: &str) -> Result<std::result::Result<(Changeset, Committed, Option<Value>), String>> {
-    let cs = wb.changeset(id)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-    let Some(w) = (if cs.state == "pending" { writeback_for(state, workbook, wb, &cs.op)? } else { None }) else {
-        return Ok(wb.apply_changeset(id, actor)?.map(|(c, k)| (c, k, None)));
-    };
-    let user = match &w.connection.config {
-        LakeConfig::Postgres { write_user: Some(u), .. } => u.clone(),
-        _ => bail!(crate::auth::conflict("the connection has no write user")),
-    };
-    // The write credential, opened for this apply only.
-    let secret = lake::write_secret(&state.auth.store, &w.connection.id)?.ok_or_else(|| crate::auth::conflict("the connection has no write credential"))?;
-    let local_types: Vec<String> = {
-        let cols = wb.columns(&w.link.table)?;
-        w.link.columns.iter().map(|c| cols.iter().find(|x| x.name == c.name).map(|x| x.sql_type.clone()).unwrap_or_else(|| "VARCHAR".into())).collect()
-    };
-    let spec = w.link.writeback_spec(WRITEBACK_MAX_ROWS);
-    // The digest of the rows the proposal's preview collected: what the person reviewed.
-    let reviewed: Option<String> =
-        state.auth.store.proposal(id).ok().flatten().filter(|p| p.workbook == workbook).and_then(|p| p.payload["source_digest"].as_str().filter(|d| !d.is_empty()).map(str::to_string));
-    let (table, handle) = (w.link.qualified(), rt.clone());
-    let mut target = postgres::PostgresTarget::new(w.connection.config.clone(), user, secret.secret.clone(), w.link.clone(), local_types);
-    let commit = Box::new(move |rows: &WritebackRows| -> Result<Value> {
-        use super::targets::ChangeTarget;
-        let done = handle.block_on(target.apply(rows, reviewed.as_deref()))?;
-        Ok(done.to_value(&table))
-    });
-    match wb.apply_changeset_writeback(id, actor, spec, commit) {
-        Ok(Ok((c, k, out))) => {
-            if let Err(e) = record_writeback(&state.auth.store, workbook, id, &w.link, &out, "applied", None) {
-                tracing::error!("recording the write-back of changeset {id} to {}: {e:#}", w.link.qualified());
-            }
-            let mut out = out;
-            out["source"] = json!(w.writes_to());
-            out["connection"] = json!(w.connection.id);
-            Ok(Ok((c, k, Some(out))))
-        }
-        Ok(Err(reason)) => Ok(Err(reason)),
-        Err(e) => {
-            if let Some(sc) = e.chain().find_map(|c| c.downcast_ref::<SourceCommitted>()) {
-                // Loud: the source has the change, the workbook does not.
-                tracing::error!(
-                    workbook,
-                    changeset = id,
-                    source = %w.link.qualified(),
-                    transaction = sc.source["transaction"].as_str().unwrap_or(""),
-                    "write-back committed at the source but the workbook could not record it: {}; the next refresh reconciles",
-                    sc.error
-                );
-                let _ = record_writeback(&state.auth.store, workbook, id, &w.link, &sc.source, "unreconciled", Some(&sc.error));
-                let detail = json!({ "changeset": id, "source": w.link.qualified(), "transaction": sc.source["transaction"], "error": sc.error });
-                let _ = state.auth.store.audit(&crate::auth::store::Audit { actor: actor, action: "writeback_unreconciled", org_id: None, space_id: Some(&w.connection.space_id), workbook: Some(workbook), denied: false, detail: detail.clone() });
-                state.auth.receipt("change", Some(&w.connection.space_id), Some(workbook), actor, json!({ "changeset": id, "state": "failed", "writeback": "unreconciled", "source": sc.source, "error": sc.error,
-                    "replay": "the source committed this change; the workbook did not. The next refresh brings the source's rows in." }));
-            }
-            Err(e)
-        }
-    }
-}
-
-/// What the review page says about where a change goes: "This writes to <source> on
-/// approval", or that it changes only the workbook's copy of a linked table.
-pub fn review_view(state: &Shared, workbook: &str, link: Option<&SourceLink>, cs: &Changeset) -> Result<Value> {
-    let recorded = writeback_record(&state.auth.store, workbook, &cs.id)?;
-    let Some(link) = link else {
-        return Ok(recorded.map(|r| json!({ "written": r })).unwrap_or(Value::Null));
-    };
-    let ctl = control(&state.auth.store, workbook, &link.id)?;
-    let space = state.workbook_space(workbook)?;
-    let conn = lake::get(&state.auth.store, &link.connection)?.filter(|c| c.space_id == space);
-    let source = format!("{}: {}", conn.as_ref().map(|c| c.name.as_str()).unwrap_or("a revoked connection"), link.qualified());
-    let mut v = json!({ "source": source, "table": link.table, "writes": ctl.writeback, "link": link.id });
-    v["note"] = json!(match (cs.state.as_str(), ctl.writeback, &recorded) {
-        (_, _, Some(r)) if r["status"] == "applied" => format!("Written to {source} in source transaction {}.", r["transaction"].as_str().unwrap_or("?")),
-        (_, _, Some(r)) if r["status"] == "unreconciled" => format!("Written to {source} in source transaction {}, but the workbook could not record it; the next refresh brings it in.", r["transaction"].as_str().unwrap_or("?")),
-        ("pending", true, _) => format!("This writes to {source} on approval."),
-        ("pending", false, _) => format!("This changes the workbook's copy of {source} only; the next refresh replaces it with the source's rows."),
-        _ => String::new(),
-    });
-    if let Some(r) = recorded {
-        v["written"] = r;
-    }
-    Ok(v)
-}
-
-/// A changeset written to its source is not reverted here: the source would keep the change.
-pub fn refuse_revert(state: &Shared, workbook: &str, changeset: &str) -> Result<()> {
-    if let Some(r) = writeback_record(&state.auth.store, workbook, changeset)? {
-        if r["status"] == "applied" {
-            bail!(crate::auth::conflict(format!(
-                "this change was written to {} in source transaction {}; reverting it here would not take it back there. Propose the opposite change instead",
-                r["table"].as_str().unwrap_or("its source"),
-                r["transaction"].as_str().unwrap_or("?")
-            )));
-        }
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------ the schedule
 
 /// Run scheduled refreshes until shutdown: every 30 seconds, each due link (and each link a
@@ -580,6 +434,8 @@ pub fn start_schedule(state: &Shared) -> tokio::task::JoinHandle<()> {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
+            // Write-backs a crash left open are settled first (writeback.rs).
+            super::writeback::settle(&s).await;
             let st = s.clone();
             let due = match tokio::task::spawn_blocking(move || due(&st.auth.store, crate::auth::now_ms())).await {
                 Ok(Ok(d)) => d,

@@ -171,6 +171,22 @@ fn an_unreachable_source_leaves_the_change_pending() {
 }
 
 #[test]
+fn a_written_back_change_is_reverted_at_the_source_first_or_not_at_all() {
+    let (mut t, id) = linked();
+    let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");
+    t.wb.apply_changeset_writeback(&cs.id, "user:approver", spec(&t, &id), Box::new(|_| Ok(json!({ "transaction": "10" })))).unwrap().expect("applied");
+    // The source moved since: nothing is taken back, here or there.
+    let err = t.wb.revert_changeset_writeback(&cs.id, "user:approver", Box::new(|| Err(anyhow::Error::new(SourceMoved("row id=2 changed at the source".into()))))).unwrap_err();
+    assert!(err.downcast_ref::<SourceMoved>().is_some());
+    assert_eq!(t.wb.changeset(&cs.id).unwrap().unwrap().state, "applied");
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("held"));
+    // The compensating change commits at the source, then the workbook takes it back too.
+    let (reverted, source) = t.wb.revert_changeset_writeback(&cs.id, "user:approver", Box::new(|| Ok(json!({ "transaction": "11" })))).unwrap();
+    assert_eq!((reverted.state.as_str(), source["transaction"].as_str()), ("reverted", Some("11")));
+    assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 2", &[], 1).unwrap().rows[0][0], json!("open"));
+}
+
+#[test]
 fn a_workbook_commit_that_fails_after_the_source_committed_is_reported_loudly() {
     let (mut t, id) = linked();
     let cs = propose(&mut t, "UPDATE orders SET status = 'held' WHERE id = 2");

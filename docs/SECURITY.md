@@ -162,10 +162,15 @@ server's network surface. What holds:
   query it, never see a credential, and never cause a write: a write-back happens only when a
   person approves a changeset (never through an automatic approval rule), each row conditional on
   the before-image the person reviewed, with the source transaction id in the receipt.
-* **Failure modes.** A row that moved rolls the source transaction back and writes nothing
-  anywhere. If the source commits and the workbook does not, the server records it (error log,
-  audit event, receipt) and refreshes the table from the source. A changeset written back cannot
-  be reverted in the workbook alone.
+* **Failure modes.** No source change happens without a ledger record first: an intent row is
+  committed in the control database before the source is touched, and the source transaction
+  id is recorded on it before `COMMIT`. A row that moved rolls the source transaction back and
+  writes nothing anywhere. If the source commits and the workbook does not, the server records
+  it (error log, audit event, receipt) and refreshes the table from the source. A crash leaves
+  an open intent that the reconciler settles by asking the source (the marker row in
+  `alephgrid.applied`, or the transaction's status), so a change is applied at most once and is
+  either receipted or settled. A revert is a compensating change through the same path, taken
+  back only where each row still holds what the change wrote.
 * **Not covered**: DNS answers are checked per connection, not pinned across connections;
   labels are not carried from the source; a write role with more rights than the linked tables
   can be used by nobody but the server, yet still holds those rights.

@@ -69,7 +69,9 @@ export type ChangesetView = {
    *  (`writes`), in a sentence (`note`), and what was written there once applied. */
   writeback?: {
     source?: string; table?: string; writes?: boolean; link?: string; note?: string;
-    written?: { table: string; transaction: string | null; inserted: number; updated: number; deleted: number; method: string; status: string; at_ms: number };
+    written?: SourceWrite;
+    /** The compensating change that took it back at the source. */
+    reverted?: SourceWrite;
   };
   decided_by?: string | null; decided_at?: number | null; applied_revision?: number | null; created_at: number;
   review_link: string; receipt?: { seq: number; hash: string; kid: string };
@@ -77,6 +79,12 @@ export type ChangesetView = {
   revert_receipt?: { seq: number; hash: string; kid: string };
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
   proposer_name?: string | null; decided_by_name?: string | null;
+};
+
+/** A write to a linked table's source, as the ledger settled it. */
+export type SourceWrite = {
+  table: string; transaction: string | null; inserted?: number; updated?: number; deleted?: number; method?: string; status: string;
+  at_ms?: number | null; rows_digest?: string; returned_digest?: string | null; marker?: boolean; log_position?: string | null; evidence?: string; recovered?: boolean;
 };
 
 export type InboxItem = {

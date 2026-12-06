@@ -567,7 +567,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
                 return Ok((view(&w, &wb.changeset(&id2)?.ok_or_else(|| anyhow!("changeset vanished"))?), None));
             }
             // A linked table with write-back on: the source first, then the workbook (E2).
-            match super::sources::apply(&st, &rt, &w, wb, &id2, grant.actor()) {
+            match super::writeback::apply(&st, &rt, &w, wb, &id2, grant.actor()) {
                 Ok(Ok((cs, c, source))) => {
                     let mut v = view(&w, &cs);
                     if let Some(s) = source {
@@ -778,18 +778,17 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     if !p.is_person() {
         bail!(crate::auth::forbidden("revert changesets: only a signed-in person can"));
     }
-    let (s, pp, w, i) = (state.clone(), p.clone(), workbook.to_string(), id.to_string());
-    let space = tokio::task::spawn_blocking(move || -> Result<crate::auth::Space> {
-        let sp = s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)?;
-        // Written to a linked table's source (E2): the source would keep it.
-        super::sources::refuse_revert(&s, &w, &i)?;
-        Ok(sp)
-    })
-    .await??;
-    let (id2, a, w) = (id.to_string(), p.actor(), workbook.to_string());
-    let (v, reverted) = on_workbook(state, workbook, Class::Bulk, move |wb| {
+    let (s, pp, w) = (state.clone(), p.clone(), workbook.to_string());
+    let space = tokio::task::spawn_blocking(move || s.require_workbook(&pp, &w, Cap::Decide).map(|(sp, _)| sp)).await??;
+    let (id2, a, w, st) = (id.to_string(), p.actor(), workbook.to_string(), state.clone());
+    let rt = tokio::runtime::Handle::current();
+    let (v, reverted, source) = on_workbook(state, workbook, Class::Bulk, move |wb| {
+        // Written to a linked table's source (E2): a compensating change there first.
+        if let Some((cs, source)) = super::writeback::revert(&st, &rt, &w, wb, &id2, &a)? {
+            return Ok((view(&w, &cs), cs, Some(source)));
+        }
         let cs = wb.revert_changeset(&id2, &a)?;
-        Ok((view(&w, &cs), cs))
+        Ok((view(&w, &cs), cs, None))
     })
     .await?;
     super::trust::label_changeset(state, &space.id, workbook, &reverted, "reverted");
@@ -800,7 +799,17 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
     }
     notify(state, workbook, id, "reverted");
     state.auth.record(p, "changeset_reverted", &space, workbook, json!({ "changeset": id }));
-    state.auth.receipt("decision", Some(&space.id), Some(workbook), &p.actor(), json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"] }));
+    state.auth.receipt(
+        "decision",
+        Some(&space.id),
+        Some(workbook),
+        &p.actor(),
+        json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source }),
+    );
+    let mut v = v;
+    if let Some(s) = source {
+        v["writeback_revert"] = s;
+    }
     Ok(v)
 }
 
@@ -858,7 +867,7 @@ pub mod routes {
         .await?;
         // A linked table (E2): whether approving writes to its source, or what was written.
         let (s, w, c2) = (state.clone(), id.clone(), c.clone());
-        if let Ok(wv) = crate::http::blocking(move || super::super::sources::review_view(&s, &w, link.as_ref(), &c2)).await {
+        if let Ok(wv) = crate::http::blocking(move || super::super::writeback::review_view(&s, &w, link.as_ref(), &c2)).await {
             if !wv.is_null() {
                 v["writeback"] = wv;
             }

@@ -135,7 +135,8 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
       el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`),
       cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `transaction ${cs.writeback.written.transaction ?? "?"}`) : null),
-    cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${cs.writeback.written.method.replace("_", " ")}): +${cs.writeback.written.inserted} ~${cs.writeback.written.updated} −${cs.writeback.written.deleted}.`) : null,
+    cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${(cs.writeback.written.method ?? "").replace("_", " ")}): +${cs.writeback.written.inserted ?? 0} ~${cs.writeback.written.updated ?? 0} −${cs.writeback.written.deleted ?? 0}${cs.writeback.written.evidence ? `; evidence: ${cs.writeback.written.evidence}` : ""}.`) : null,
+    cs.writeback?.reverted ? el("p", { class: "receipt-note" }, `Taken back at the source in transaction ${cs.writeback.reverted.transaction ?? "?"}.`) : null,
     cs.receipt ? null : el("p", { class: "receipt-note" }, "Evidence packs for this period include its receipt."));
 }
 
@@ -450,8 +451,8 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         el("span", { class: "rv-sentence" }, outcome(cs)),
         el("span", { class: "rv-bar-actions" },
           viewOnly ? el("span", { class: "muted" }, role === "auditor" ? "Auditors read changes; they do not decide them." : "View only: you cannot decide on changes here.") : null,
-          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert, disabled: cs.writeback?.written?.status === "applied",
-            title: cs.writeback?.written?.status === "applied" ? "It was written to its source; reverting here would not take it back there. Propose the opposite change instead." : undefined }, "Revert") : null,
+          !viewOnly && cs.state === "applied" ? el("button", { class: "btn", type: "button", onclick: revert,
+            title: cs.writeback?.written?.status === "applied" ? "Takes the change back at the source first, only where each row still holds what the change wrote, then here." : undefined }, "Revert") : null,
           !viewOnly && (pending || cs.state === "stale") ? el("button", { class: "btn", type: "button", onclick: requestChanges }, "Request changes…") : null,
           !viewOnly && pending ? el("button", { class: "btn btn-primary", type: "button", onclick: approve, disabled: approveBlocked(cs) !== null || sampleBlocks(cs) !== null,
             title: approveBlocked(cs) ?? sampleBlocks(cs) ?? undefined }, approveLabel(cs)) : null)));

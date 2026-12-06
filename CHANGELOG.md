@@ -15,7 +15,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **Write-back of approved changes.** With write-back on for a linked table (owners), an
   approved changeset is written to Postgres first, in one transaction, each row only if it is
   still as the review saw it; then the workbook commits. The receipt names the source
-  transaction. A separate write credential is used only for this.
+  transaction. A separate write credential is used only for this. Each write-back has an
+  intent recorded before the source is touched; with an optional marker table it is applied at
+  most once, a reconciler settles writes a crash interrupted, and Revert takes a change back at
+  the source first.
 - **Scheduled backups.** `--backup-every 6h` makes an online backup on an interval into
   `--backup-dir` (default `.backups` in the data directory) and keeps the newest
   `--backup-keep` (default 5). Administration, `/readyz`, the metrics and the audit log show

@@ -574,45 +574,86 @@ E2, governed write-back:
   100,000 rows. The digest of those rows is kept with the proposal (`source_digest`). An
   automatic approval rule never applies such a change; the agent is told it writes to the
   source on approval.
-- Apply (`governance/sources.rs` `apply`, the one path every approval and batch approval
-  takes): inside the workbook's write job and transaction, the change runs again and its effect
-  must equal the reviewed one, every check must pass and the changeset is marked applied. Only
-  then is the write credential opened and the source written, in one source transaction
-  (`lock_timeout` 10 s): up to 500 updated and deleted rows one statement each,
-  `UPDATE t SET c = $1 WHERE key = $k AND col IS NOT DISTINCT FROM $before …` over every
-  column (`DELETE` likewise); larger changes are loaded into a temporary table with `COPY`, their
-  rows locked (`FOR UPDATE`), checked in one pass, and applied with one `UPDATE … FROM` and one
-  `DELETE … USING`. New rows go in many per statement, leaving NULLs to the source's defaults.
-  Any row that moved (a count that differs from the review, a key already taken, a unique
-  violation) rolls the source back; the changeset goes stale with the keys that moved, and
-  nothing is written there or here. The rows must also have the reviewed digest. Then the source
-  commits, and then the workbook. The `change` receipt carries `source`: the source transaction
-  id (`txid_current()`), its commit time, the rows written, the method and the rows' digest;
-  `source_writebacks` in the control database keeps the same.
+- Apply (`governance/writeback.rs` `apply`, the one path every approval and batch approval
+  takes). There is no atomic commit across the control database, the workbook file and the
+  source, and no two-phase commit (most targets have no prepare phase, and Postgres advises
+  applications against it). Every write follows one order instead, an outbox:
+  1. **Intent.** A row in `source_writebacks` (status `intent`: attempt id, changeset, kind,
+     who, the reviewed rows' digest) commits in the control database before the source is
+     touched.
+  2. **Workbook transaction.** The change runs again; its effect must equal the reviewed one,
+     every check must pass, and the changeset is marked applied. Nothing is committed yet.
+  3. **Source transaction** (READ COMMITTED; `lock_timeout` 10 s, `statement_timeout` 300 s):
+     the idempotency marker first, when the owner made `alephgrid.applied` (a second attempt
+     for the same changeset fails on its key: exactly once); then the rows that change are
+     locked in primary-key order (`FOR NO KEY UPDATE` for updates, which does not block
+     foreign-key checks, `FOR UPDATE` for deletes), so two writers never wait on each other in a
+     circle; then the conditional writes, each with its whole before-image
+     (`UPDATE t SET c = $1 WHERE key = $k AND col IS NOT DISTINCT FROM $before …` over every
+     column, so a change to any cell of the row, not only the changed ones, counts as moved;
+     `DELETE` likewise), up to 500 rows one statement each, larger changes loaded into a
+     temporary table with `COPY` and applied with one `UPDATE … FROM` and one `DELETE … USING`.
+     New rows go in many per statement, leaving NULLs to the source's defaults. Every write has
+     `RETURNING`, so the receipt and a later revert have the rows exactly as the source holds
+     them (defaults and triggers included). At READ COMMITTED a conditional write re-checks its
+     WHERE against the newest committed row after waiting for a concurrent writer, so the rows
+     it writes are sound; rows the change only read are guarded by premise pins (F1), so the
+     apply does not run at SERIALIZABLE. A serialization failure or deadlock runs the whole
+     transaction again, at most three times. Any row that moved (a count that differs from the
+     review, a key already taken, a unique violation) rolls the source back; the changeset goes
+     stale with the keys that moved, and nothing is written there or here. The rows must also
+     have the reviewed digest. Before `COMMIT`, the source transaction id (`txid_current()`) is
+     recorded on the intent; if that fails, the source rolls back. Then `COMMIT`.
+  4. **Workbook commit, then settle.** The workbook commits and the intent is settled
+     `applied`. The `change` receipt carries `source`: the transaction id, its commit time, the
+     rows written, the method, the reviewed rows' digest, the digest of the rows the source
+     returned, whether a marker was written, the WAL position right after the commit, and which
+     evidence the ledger holds (`marker row and transaction id`, or `transaction id`).
 - If the source commits and the workbook's commit then fails, the changeset is marked `failed`
-  with a reason that says the source has the change, the server logs it at error level, writes
-  an audit event (`writeback_unreconciled`), a `change` receipt with the source transaction, and
-  marks the link to reconcile: the scheduler refreshes it at once (a whole read), which brings
-  the source's rows into the workbook. A source that cannot be reached or a lock held elsewhere
-  leaves the changeset pending, so a person can approve it again.
-- A changeset written back is not reverted in the workbook (the source would keep it); the
-  review page says so and the server refuses. The change target interface below has a
-  compensating revert; wiring it to Revert is left for later (it needs the written rows kept).
+  with a reason that says the source has the change, the intent is settled `unreconciled`, the
+  server logs it at error level, writes an audit event (`writeback_unreconciled`) and a `change`
+  receipt with the source transaction, and marks the link to reconcile: the scheduler reads the
+  table whole at once, which brings the source's rows into the workbook. A source that cannot
+  be reached or a lock held elsewhere leaves the changeset pending, so a person can approve it
+  again. A connection lost while `COMMIT` was in flight leaves the intent open (in doubt).
+- The reconciler (`writeback.rs` `settle`, run with the refresh schedule every 30 seconds, so
+  also right after a start) settles every intent open for more than ten minutes, asking the
+  source with the read credential: the marker is there, or `txid_status` says the transaction
+  committed → the change is recorded in the workbook now, exactly once (the apply finds the
+  committed attempt and does not write the source again; if the workbook's copy moved
+  meanwhile, the table is read whole from the source instead); it aborted, or no transaction id
+  was ever recorded (it is recorded before `COMMIT`) → the intent is closed and the changeset
+  stays pending; still in progress → wait; the source no longer knows (its status was
+  discarded) → the table is read whole and the case is logged as an error. Every settlement is
+  a `decision` receipt from `reconciler`. With the marker table the answer never expires; with
+  the transaction id alone, reconcile within the source's status horizon (minutes to days).
+- Revert of a written-back change is a compensating change through the same pipeline: an intent
+  (kind `revert`, its own marker key `<changeset>:revert`), the inverse rows built from what the
+  source returned at apply (kept in the workbook's directory, `writebacks/<changeset>.json`),
+  each row taken back only where every cell still holds what the change left, at the source
+  first, then the workbook's own undo in the same workbook transaction
+  (`Workbook::revert_changeset_writeback`). If a row moved at the source, nothing is reverted,
+  there or here. The revert receipt names the source transaction.
 - People: the review page says "This writes to *connection: schema.table* on approval" (or that
   the change touches only the workbook's copy, which the next refresh replaces), the sign-off
   sheet and its sentence say it again, inbox rows and the batch sign-off name the source, and
-  the receipt card shows the source transaction.
+  the receipt card shows the source transaction, the evidence and, after a revert, the
+  transaction that took it back.
 - Tests: `alephgrid-core` `tests/sources.rs` (merge by key, ids kept, an incremental merge that
-  misses deletes taken back, renames, the capture's rows, the source's rules, and the four apply
-  outcomes: applied, stale, pending, committed at the source only); the server's
-  `governance::postgres::tests` (type names checked before they reach SQL, type mapping, every
-  statement's text, the plan, COPY escaping, how incremental reads are chosen) and
-  `governance::targets::tests` (digest, inverse); and an end-to-end test against a real Postgres,
-  run when `ALEPHGRID_TEST_POSTGRES_URL` is set.
+  misses deletes taken back, renames, the capture's rows, the source's rules, the four apply
+  outcomes: applied, stale, pending, committed at the source only, and a revert that the source
+  refuses or takes); the server's `governance::postgres::tests` (type names checked before they
+  reach SQL, type mapping, every statement's text including locks and `RETURNING`, the plan,
+  COPY escaping, how incremental reads are chosen), `governance::targets::tests` (digest,
+  inverse, a revert built from the source's own rows) and `governance::writeback::tests`; and an
+  end-to-end test against a real Postgres, run when `ALEPHGRID_TEST_POSTGRES_URL` is set
+  (conditional write, moved row, commit status, preview, revert, digest check, the marker
+  refusing a second attempt, a temporary-table change).
 - Not done: write-back from people's own cell edits (they change the copy only), conflict
   resolution beyond "stale, propose again", sheets reading linked tables live, Postgres
-  connections on behalf of a person, and moving `source_links` with a space to another realm
-  (write-back is then off and the schedule gone until set again).
+  connections on behalf of a person, `RETURNING old.*` on Postgres 18 (the conditional WHERE
+  already proves the before-image), and moving `source_links` and `source_writebacks` with a
+  space to another realm (write-back is then off and the schedule gone until set again).
 
 ### Change targets
 
@@ -623,32 +664,51 @@ depend on what holds the data. Postgres is the first implementation (`PostgresTa
 - `describe()`: columns with types and key, and a snapshot marker (where the target is now).
 - `preview(rows)`: check reviewed rows against the target without writing: the rows' digest
   (`rows_digest`, the same on every target) and which rows moved.
-- `apply(rows, reviewed_digest)`: write the rows in one unit of work, each only if its
-  before-image still holds, all or nothing, refusing rows whose digest is not the reviewed one;
-  returns the target's commit id, its time, the counts and the method (`TargetCommit`).
-- `revert(applied)`: a compensating change, the `inverse` rows (inserts deleted, deletes
-  inserted, updates taken back), each conditional on the after-image the apply left.
+- `apply(rows, reviewed_digest, intent)`: write the rows in one unit of work, each only if its
+  before-image still holds, all or nothing, with an idempotency marker where the target allows
+  one, refusing rows whose digest is not the reviewed one. Before it commits, it hands its own
+  commit id to the ledger (`Intent::record`); a failure there rolls it back. Returns the commit
+  id, its time, the counts, the method, the evidence and the rows as the target holds them now
+  (`TargetCommit`).
+- `revert(applied, intent)`: a compensating change through the same path, the `inverse` rows
+  (inserts deleted, deletes inserted, updates taken back) built from the rows the target
+  returned, each conditional on every cell still holding the value the apply left.
+- `applied(changeset)` and `status(commit_id)`: what the reconciler asks after a crash: does the
+  target hold this changeset's marker, did this commit commit.
 
 A target sees rows, never the operation: every changed row by key, before- and after-image as
 text (`WritebackRows`). Errors keep one meaning everywhere: `SourceMoved` makes the changeset
-stale, `SourceUnavailable` leaves it pending, anything else fails it; `SourceCommitted` is the
-one case where the target and the workbook disagree, recorded loudly and reconciled.
+stale, `SourceUnavailable` leaves it pending, `InDoubt` leaves the intent for the reconciler,
+anything else fails it; `SourceCommitted` is the one case where the target and the workbook
+disagree, recorded loudly and reconciled. The claim this supports, and no more: every source
+change has a durable intent written first, is applied at most once, is applied only if the
+reviewed rows are unchanged, and is either receipted or settled by the reconciler.
 
 How the next targets map to it:
 
 - **The workbook itself**: today's path, unchanged. `describe` is the table and its data
   revision; `preview` is the capture; `apply` is `apply_changeset` (digest check, then commit);
-  `revert` is the undo rules.
+  `revert` is the undo rules. The local path has the same shape as a remote one: approvals,
+  budgets, receipts and the inbox live in the control database, and a DuckDB transaction writes
+  one database, so the control database and a workbook file cannot commit together. The
+  changeset's own state commits with the data in the workbook (`_rf_changesets`, invariant 3), so
+  the workbook says by itself whether a change landed; what can be lost in a crash between the
+  two commits is the control side (the inbox entry's state, the receipt). The same intent,
+  marker and reconciler pattern applies: the workbook row is the marker, and a reconciler that
+  compares open intents with `_rf_changesets` would settle them. Not built yet for the local
+  path.
 - **Warehouses** (Snowflake, BigQuery, Databricks): `describe` from the information schema and
   the table's version (a time-travel id or snapshot id); `apply` loads the rows into a staging
   table and runs one `MERGE` whose `ON` matches the key and every before-image, inside one
   transaction where the engine has them (a multi-statement transaction, or a single `MERGE`
-  checked by its affected-row count); the commit id is the query or job id.
+  checked by its affected-row count), with a marker row in the same transaction; the commit id
+  is the query or job id, and `status` asks the engine's job history.
 - **SaaS record stores** (Salesforce and the like): `describe` from the object's metadata, the
   snapshot marker from `SystemModstamp`; `apply` checks each record's modstamp and fields against
   the before-image, then writes with the store's batch or composite API, all or none where it
   offers that; the commit id is the job or request id. Where the store cannot write all or
-  nothing, the target says so in `describe` and the review page warns before approval.
+  nothing, or keep a marker, the target says so in `describe` and the review page warns before
+  approval.
 
 ## Later
 

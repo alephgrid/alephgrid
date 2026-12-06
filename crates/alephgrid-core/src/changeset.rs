@@ -855,6 +855,44 @@ impl Workbook {
         }
     }
 
+    /// [`Self::revert_changeset`] for a change that was written back to its source: the same
+    /// undo inside one workbook transaction, then `commit` takes the change back at the source
+    /// (a compensating change, each row only where it still holds what the change left) and
+    /// commits there, then the workbook commits. An error from `commit` takes everything back
+    /// (the changeset stays applied); a workbook commit that fails after the source committed
+    /// is [`crate::sources::SourceCommitted`].
+    pub fn revert_changeset_writeback(&mut self, id: &str, by: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<(Changeset, Value)> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        let rev = match (cs.state.as_str(), cs.applied_revision) {
+            ("applied", Some(r)) => r,
+            (s, _) => bail!("this changeset is {s}; only an applied one can be reverted"),
+        };
+        let m = Mutation { id: None, op: "revert_changeset", actor: Some(by), summary: format!("revert changeset {:?} proposed by {}", cs.title, cs.proposer) };
+        let (who, cid) = (by.to_string(), cs.id.clone());
+        let mut source: Option<Value> = None;
+        let slot = &mut source;
+        let ran = self.mutate(m, None, move |wb| {
+            wb.undo_in_txn(Some(rev), false)?.ok_or_else(|| anyhow!("this change can no longer be undone"))?;
+            let n = wb.conn.execute(
+                "UPDATE _rf_changesets SET state = 'reverted', decided_by = ?, decided_at = ?, reason = NULL WHERE id = ? AND state = 'applied'",
+                params![who, storage::now_ms() as i64, cid],
+            )?;
+            if n == 0 {
+                bail!("someone else changed this changeset");
+            }
+            // Last: once the source commits, all that is left is the workbook's own commit.
+            *slot = Some(commit()?);
+            Ok(Value::Null)
+        });
+        match ran {
+            Ok(_) => Ok((self.changeset(id)?.context("changeset vanished")?, source.unwrap_or(Value::Null))),
+            Err(e) => match source {
+                Some(v) => Err(anyhow::Error::new(crate::sources::SourceCommitted { source: v, error: format!("{e:#}") })),
+                None => Err(e),
+            },
+        }
+    }
+
     /// Take back an applied changeset through the table undo rules (refused when later work
     /// touched the same rows).
     pub fn revert_changeset(&mut self, id: &str, by: &str) -> Result<Changeset> {
