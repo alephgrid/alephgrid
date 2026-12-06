@@ -495,6 +495,161 @@ load keys and values into a source temp table and apply with one `UPDATE ... FRO
 credential is held by the server and used only by the apply path. The receipt records the
 source transaction id.
 
+**Track E as built (December 2026).** Tests are written and compile; none has run yet (see
+the test phase). Changes from the plan, and why:
+
+- Live reads are **linked tables**, not external tables the engine queries. The engine never
+  reaches the network, so the server reads the source and the workbook keeps a copy that is
+  refreshed. Filters and sorts run on that copy, at the engine's speed, and agents read it like
+  any table, so masking, read budgets and premise pins apply without new code. The cost is
+  freshness: it shows everywhere the table does.
+- The client is in the server, not DuckDB's Postgres scanner: a pure-Rust client
+  (`tokio-postgres` over rustls with the ring provider, versions pinned), so the TCP connection
+  goes to an address the server checked, TLS is verified, and only SQL the server builds is
+  ever sent.
+
+E1, live reads (`governance/postgres.rs`, `governance/sources.rs`,
+`alephgrid_core::sources`):
+
+- Connection: a lake connection of kind `postgres` (space owners, people only): `host`, `port`,
+  `database`, `user`, `sslmode` (`verify-full`, the default, or `disable`), an optional
+  `ca_cert` (PEM), and the read password sealed like every lake secret. Never a URI: the host
+  field takes a host name or an IP address and nothing else. Private, loopback and link-local
+  addresses are refused at creation and again before every connection unless the server runs
+  with `--allow-private-lake-endpoints`; `sslmode disable` needs that flag too. The host is
+  resolved once per connection, every address checked, and the TCP connection made to the
+  checked address, so DNS cannot move it in between. Each session sets `search_path` to
+  `pg_catalog`, UTC, a statement timeout (120 s), a lock timeout (10 s) and, for reads,
+  `default_transaction_read_only`. `query_lake` refuses Postgres connections: agents never send
+  SQL to a source. `browse_lake` and `POST …/lake/{conn}/test` list the tables and views the
+  read credential may select.
+- Link (`POST /api/workbooks/{id}/sources {connection, schema, table, name?, updated_column?}`,
+  editors, people only): the server describes the table (columns, `format_type` types, primary
+  key from `pg_index`), reads it in one `REPEATABLE READ READ ONLY` transaction (snapshot marker
+  from `pg_current_snapshot()`, or `txid_current_snapshot()` before Postgres 13; the row count;
+  then pages of 5,000 rows ordered by the key, `WHERE (k) > (last k)`; a view without a key
+  through a cursor in the same snapshot), every value as the source's own text, into
+  newline-delimited JSON and then Parquet (types mapped: integers, `real`, `double precision`,
+  `numeric(p,s)` up to 38 digits, `boolean`, `date`, `timestamp`, `timestamptz`, `time`, `uuid`;
+  everything else, and any column with a value its type cannot hold, stays as the source's
+  text). At most 10,000,000 rows. The workbook imports the file as a new table and records the
+  link in `_rf_sources` (made by the first link; no storage format change): connection, source
+  table, columns with source types and key, snapshot marker, source row count, when and by whom.
+  A `read` receipt pins the source, snapshot and row count. The link follows renamed tables and
+  columns and goes with a dropped table.
+- Refresh (`POST /api/workbooks/{id}/sources/{link}/refresh {full?}`, editors, people): the
+  source's columns must still match the link (else: link it again). With a key, only changed
+  rows are read when possible: by the owner's updated-at column (`>=` the last read's largest
+  value, and a whole read at least once a day, for rows a late commit dated earlier), else by
+  `xmin` against the last snapshot (Postgres 13 and later, tables only, fewer than 2^31
+  transactions since), else whole. The workbook merges by key in one change
+  (`Workbook::refresh_source`): rows that differ are updated, new keys added, and a whole read
+  deletes keys the source no longer has. Rows that did not change keep their ids, so pending
+  changesets on them stay valid. An incremental merge must leave exactly the source's row count
+  (deletes are invisible to it); otherwise it is taken back and the table read whole. Without a
+  key the rows are replaced. Like refreshing a materialized table, a refresh keeps no undo
+  copies and period locks do not stop it.
+- Schedule (`PUT …/sources/{link}/schedule {every_minutes}`, 5 to 10,080, editors): the server
+  task wakes every 30 seconds, claims a due link with a conditional update in the control
+  database (`source_links.next_refresh_at`, so two nodes never run the same one) and refreshes it
+  as a bulk job on the workbook's write lane (`sched.rs`). A node that does not hold the workbook
+  gives the claim back. Scheduled reads that change nothing leave no receipt.
+- Freshness: `GET /api/workbooks/{id}/sources` lists each link with its control facts (schedule,
+  last refresh, last error). The explorer marks linked tables and the footer shows "Linked · read
+  3 min ago" for the open one; *Linked tables…* (File menu, command palette) refreshes,
+  schedules, unlinks and, for owners, turns write-back on.
+
+E2, governed write-back:
+
+- Owners turn it on per linked table (`PUT …/sources/{link}/writeback {enabled}`: space owners,
+  people only, recent sign-in, a `decision` receipt). Turning it on checks the source now: a
+  table, not a view, with the same columns and primary key, type names the server will cast to,
+  and a write credential that signs in. The write credential is a second user with its own
+  password (`write_user` in the connection, the password sealed under a purpose of its own in
+  `lake_connections.write_secret`), set at creation or with
+  `PUT /api/spaces/{id}/lake/{conn}/write-credential`; listings say only whether one is set.
+- Proposal: when the target writes back, the preview also collects every row the change writes,
+  by key, with its before- and after-image as text (`WritebackRows`). The source's rules refuse
+  it at once, with nothing recorded: a key column changed, a new row without a key, more than
+  100,000 rows. The digest of those rows is kept with the proposal (`source_digest`). An
+  automatic approval rule never applies such a change; the agent is told it writes to the
+  source on approval.
+- Apply (`governance/sources.rs` `apply`, the one path every approval and batch approval
+  takes): inside the workbook's write job and transaction, the change runs again and its effect
+  must equal the reviewed one, every check must pass and the changeset is marked applied. Only
+  then is the write credential opened and the source written, in one source transaction
+  (`lock_timeout` 10 s): up to 500 updated and deleted rows one statement each,
+  `UPDATE t SET c = $1 WHERE key = $k AND col IS NOT DISTINCT FROM $before …` over every
+  column (`DELETE` likewise); larger changes are loaded into a temporary table with `COPY`, their
+  rows locked (`FOR UPDATE`), checked in one pass, and applied with one `UPDATE … FROM` and one
+  `DELETE … USING`. New rows go in many per statement, leaving NULLs to the source's defaults.
+  Any row that moved (a count that differs from the review, a key already taken, a unique
+  violation) rolls the source back; the changeset goes stale with the keys that moved, and
+  nothing is written there or here. The rows must also have the reviewed digest. Then the source
+  commits, and then the workbook. The `change` receipt carries `source`: the source transaction
+  id (`txid_current()`), its commit time, the rows written, the method and the rows' digest;
+  `source_writebacks` in the control database keeps the same.
+- If the source commits and the workbook's commit then fails, the changeset is marked `failed`
+  with a reason that says the source has the change, the server logs it at error level, writes
+  an audit event (`writeback_unreconciled`), a `change` receipt with the source transaction, and
+  marks the link to reconcile: the scheduler refreshes it at once (a whole read), which brings
+  the source's rows into the workbook. A source that cannot be reached or a lock held elsewhere
+  leaves the changeset pending, so a person can approve it again.
+- A changeset written back is not reverted in the workbook (the source would keep it); the
+  review page says so and the server refuses. The change target interface below has a
+  compensating revert; wiring it to Revert is left for later (it needs the written rows kept).
+- People: the review page says "This writes to *connection: schema.table* on approval" (or that
+  the change touches only the workbook's copy, which the next refresh replaces), the sign-off
+  sheet and its sentence say it again, inbox rows and the batch sign-off name the source, and
+  the receipt card shows the source transaction.
+- Tests: `alephgrid-core` `tests/sources.rs` (merge by key, ids kept, an incremental merge that
+  misses deletes taken back, renames, the capture's rows, the source's rules, and the four apply
+  outcomes: applied, stale, pending, committed at the source only); the server's
+  `governance::postgres::tests` (type names checked before they reach SQL, type mapping, every
+  statement's text, the plan, COPY escaping, how incremental reads are chosen) and
+  `governance::targets::tests` (digest, inverse); and an end-to-end test against a real Postgres,
+  run when `ALEPHGRID_TEST_POSTGRES_URL` is set.
+- Not done: write-back from people's own cell edits (they change the copy only), conflict
+  resolution beyond "stale, propose again", sheets reading linked tables live, Postgres
+  connections on behalf of a person, and moving `source_links` with a space to another realm
+  (write-back is then off and the schedule gone until set again).
+
+### Change targets
+
+Where an approved change is written is one small interface
+(`governance/targets.rs`, `ChangeTarget`), so the ledger, the review and the receipts do not
+depend on what holds the data. Postgres is the first implementation (`PostgresTarget`).
+
+- `describe()`: columns with types and key, and a snapshot marker (where the target is now).
+- `preview(rows)`: check reviewed rows against the target without writing: the rows' digest
+  (`rows_digest`, the same on every target) and which rows moved.
+- `apply(rows, reviewed_digest)`: write the rows in one unit of work, each only if its
+  before-image still holds, all or nothing, refusing rows whose digest is not the reviewed one;
+  returns the target's commit id, its time, the counts and the method (`TargetCommit`).
+- `revert(applied)`: a compensating change, the `inverse` rows (inserts deleted, deletes
+  inserted, updates taken back), each conditional on the after-image the apply left.
+
+A target sees rows, never the operation: every changed row by key, before- and after-image as
+text (`WritebackRows`). Errors keep one meaning everywhere: `SourceMoved` makes the changeset
+stale, `SourceUnavailable` leaves it pending, anything else fails it; `SourceCommitted` is the
+one case where the target and the workbook disagree, recorded loudly and reconciled.
+
+How the next targets map to it:
+
+- **The workbook itself**: today's path, unchanged. `describe` is the table and its data
+  revision; `preview` is the capture; `apply` is `apply_changeset` (digest check, then commit);
+  `revert` is the undo rules.
+- **Warehouses** (Snowflake, BigQuery, Databricks): `describe` from the information schema and
+  the table's version (a time-travel id or snapshot id); `apply` loads the rows into a staging
+  table and runs one `MERGE` whose `ON` matches the key and every before-image, inside one
+  transaction where the engine has them (a multi-statement transaction, or a single `MERGE`
+  checked by its affected-row count); the commit id is the query or job id.
+- **SaaS record stores** (Salesforce and the like): `describe` from the object's metadata, the
+  snapshot marker from `SystemModstamp`; `apply` checks each record's modstamp and fields against
+  the before-image, then writes with the store's batch or composite API, all or none where it
+  offers that; the commit id is the job or request id. Where the store cannot write all or
+  nothing, the target says so in `describe` and the review page warns before approval.
+
 ## Later
 
 Excel round trip with live formulas (F09), approval notifications by email or chat (F24),
@@ -503,6 +658,6 @@ untrusted-input marking in review (F19), credential lifecycle policy (F17), line
 ## Order
 
 1. Tracks A+B (one stream: they share the change path), C and D in parallel.
-2. Merge, then track E.
+2. Merge, then track E (built: see "Track E as built").
 3. Test phase: unit, integration and browser tests for every track, then a load test of the
    change path on a 100-million-row table.

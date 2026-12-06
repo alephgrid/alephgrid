@@ -5,7 +5,7 @@ Apache-2.0 ([LICENSE](LICENSE)). The `alephgrid` binary, its container image and
 packages include the software below. Where a component offers a choice of licences, the
 column *Used under* names the one Alephgrid uses.
 
-## Rust crates (308)
+## Rust crates (334)
 
 | Crate | Version | Licence | Used under | Texts |
 |---|---|---|---|---|
@@ -33,6 +33,7 @@ column *Used under* names the one Alephgrid uses.
 | arrow-select | 60.0.0 | Apache-2.0 | Apache-2.0 | [283ea6cc2997](#283ea6cc2997), [5018b4040991](#5018b4040991) |
 | arrow-string | 60.0.0 | Apache-2.0 | Apache-2.0 | [283ea6cc2997](#283ea6cc2997), [5018b4040991](#5018b4040991) |
 | async-compression | 0.4.51 | MIT OR Apache-2.0 | MIT | [252ec08febbf](#252ec08febbf) |
+| async-trait | 0.1.92 | MIT OR Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | atoi | 3.1.1 | MIT | MIT | [60ae21e45c3d](#60ae21e45c3d) |
 | atomic-waker | 1.1.2 | Apache-2.0 OR MIT | MIT | [30fefc3a7d6a](#30fefc3a7d6a), [20746cc8a2fd](#20746cc8a2fd) |
 | axum | 0.8.9 | MIT | MIT | [ea495feff089](#ea495feff089) |
@@ -49,6 +50,7 @@ column *Used under* names the one Alephgrid uses.
 | block-buffer | 0.12.1 | MIT OR Apache-2.0 | MIT | [775a3e20a9af](#775a3e20a9af) |
 | bumpalo | 3.20.3 | MIT OR Apache-2.0 | MIT | [5662394bebb1](#5662394bebb1) |
 | bytemuck | 1.25.2 | Zlib OR Apache-2.0 OR MIT | MIT | [dfbd1c2a36dc](#dfbd1c2a36dc) |
+| byteorder | 1.5.1 | Unlicense OR MIT | MIT | [154c1af2b38e](#154c1af2b38e), [65314a6c9668](#65314a6c9668) |
 | bytes | 1.12.1 | MIT | MIT | [51f778ffff2c](#51f778ffff2c) |
 | cast | 0.3.0 | MIT OR Apache-2.0 | MIT | [29ff9a98c414](#29ff9a98c414) |
 | cfg-if | 1.0.5 | MIT OR Apache-2.0 | MIT | [84e1bbfebd74](#84e1bbfebd74) |
@@ -59,6 +61,7 @@ column *Used under* names the one Alephgrid uses.
 | clap_builder | 4.6.7 | MIT OR Apache-2.0 | MIT | [4498464c2864](#4498464c2864) |
 | clap_derive | 4.6.7 | MIT OR Apache-2.0 | MIT | [4498464c2864](#4498464c2864) |
 | clap_lex | 1.1.1 | MIT OR Apache-2.0 | MIT | [4498464c2864](#4498464c2864) |
+| cmov | 0.5.4 | Apache-2.0 OR MIT | MIT | [a1aa15c3898d](#a1aa15c3898d) |
 | colorchoice | 1.0.5 | MIT OR Apache-2.0 | MIT | [4498464c2864](#4498464c2864) |
 | comfy-table | 8.0.1 | MIT | MIT | [0bb833f81dfe](#0bb833f81dfe) |
 | compression-codecs | 0.4.46 | MIT OR Apache-2.0 | MIT | [252ec08febbf](#252ec08febbf) |
@@ -76,10 +79,12 @@ column *Used under* names the one Alephgrid uses.
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | MIT | [dec912e37f88](#dec912e37f88) |
 | csv | 1.4.0 | Unlicense/MIT | MIT | [154c1af2b38e](#154c1af2b38e), [65314a6c9668](#65314a6c9668) |
 | csv-core | 0.1.13 | Unlicense/MIT | MIT | [154c1af2b38e](#154c1af2b38e), [65314a6c9668](#65314a6c9668) |
+| ctutils | 0.4.8 | Apache-2.0 OR MIT | MIT | [44924708b169](#44924708b169) |
 | curve25519-dalek | 4.1.3 | BSD-3-Clause | BSD-3-Clause | [82771e440a23](#82771e440a23) |
 | curve25519-dalek-derive | 0.1.1 | MIT/Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | data-encoding | 2.11.1 | MIT | MIT | [9db9de9edfd0](#9db9de9edfd0) |
 | der | 0.7.10 | Apache-2.0 OR MIT | MIT | [6b118915d98a](#6b118915d98a) |
+| der | 0.8.3 | Apache-2.0 OR MIT | MIT | [ea753cf1e3ec](#ea753cf1e3ec) |
 | deranged | 0.5.9 | MIT OR Apache-2.0 | MIT | [1b66e3be6894](#1b66e3be6894) |
 | digest | 0.10.7 | MIT OR Apache-2.0 | MIT | [9c5127ab88e8](#9c5127ab88e8) |
 | digest | 0.11.3 | MIT OR Apache-2.0 | MIT | [c8d7f4fd612a](#c8d7f4fd612a) |
@@ -92,6 +97,7 @@ column *Used under* names the one Alephgrid uses.
 | elliptic-curve | 0.13.8 | Apache-2.0 OR MIT | MIT | [ea3358adfd41](#ea3358adfd41) |
 | equivalent | 1.0.3 | Apache-2.0 OR MIT | MIT | [4428cd87371a](#4428cd87371a) |
 | errno | 0.3.14 | MIT OR Apache-2.0 | MIT | [7f91c2a4eddb](#7f91c2a4eddb) |
+| fallible-iterator | 0.2.0 | MIT/Apache-2.0 | MIT | [2ff0b8901359](#2ff0b8901359) |
 | fallible-iterator | 0.3.0 | MIT/Apache-2.0 | MIT | [2ff0b8901359](#2ff0b8901359) |
 | fallible-streaming-iterator | 0.1.9 | MIT/Apache-2.0 | MIT | [dfc632cd74cc](#dfc632cd74cc) |
 | ff | 0.13.1 | MIT/Apache-2.0 | MIT | [a241ea2c0d63](#a241ea2c0d63) |
@@ -118,6 +124,7 @@ column *Used under* names the one Alephgrid uses.
 | heck | 0.5.0 | MIT OR Apache-2.0 | MIT | [033a9383ff21](#033a9383ff21) |
 | hkdf | 0.12.4 | MIT OR Apache-2.0 | MIT | [2ab57d98da83](#2ab57d98da83) |
 | hmac | 0.12.1 | MIT OR Apache-2.0 | MIT | [9c5127ab88e8](#9c5127ab88e8) |
+| hmac | 0.13.0 | MIT OR Apache-2.0 | MIT | [9c5127ab88e8](#9c5127ab88e8) |
 | http | 1.5.0 | MIT OR Apache-2.0 | MIT | [f47894ff9c86](#f47894ff9c86) |
 | http-body | 1.1.0 | MIT | MIT | [57f841bc9767](#57f841bc9767) |
 | http-body-util | 0.1.5 | MIT | MIT | [57f841bc9767](#57f841bc9767) |
@@ -146,6 +153,7 @@ column *Used under* names the one Alephgrid uses.
 | itertools | 0.15.0 | MIT OR Apache-2.0 | MIT | [fdd1c2117bcf](#fdd1c2117bcf) |
 | itoa | 1.0.18 | MIT OR Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | jsonwebtoken | 10.4.0 | MIT | MIT | [3a738a7fc361](#3a738a7fc361) |
+| keccak | 0.2.2 | Apache-2.0 OR MIT | MIT | [836ed921bbad](#836ed921bbad) |
 | lazy_static | 1.5.1 | MIT OR Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | lexical-core | 1.0.6 | MIT/Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a), [b13e29f71daa](#b13e29f71daa) |
 | lexical-parse-float | 1.0.6 | MIT/Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a), [b13e29f71daa](#b13e29f71daa) |
@@ -162,11 +170,14 @@ column *Used under* names the one Alephgrid uses.
 | lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib | MIT | [c9cf4d18fd9d](#c9cf4d18fd9d) |
 | matchers | 0.2.0 | MIT | MIT | [2aca90f05dbb](#2aca90f05dbb) |
 | matchit | 0.8.4 | MIT AND BSD-3-Clause | MIT AND BSD-3-Clause | [805009861c8c](#805009861c8c), [2f77e11b6c26](#2f77e11b6c26) |
+| md-5 | 0.11.0 | MIT OR Apache-2.0 | MIT | [535a6aa345e8](#535a6aa345e8) |
 | memchr | 2.8.3 | Unlicense OR MIT | MIT | [154c1af2b38e](#154c1af2b38e), [65314a6c9668](#65314a6c9668) |
 | mime | 0.3.17 | MIT OR Apache-2.0 | MIT | [a302dc760d97](#a302dc760d97) |
 | mime_guess | 2.0.5 | MIT | MIT | [e3c1a4eb6fce](#e3c1a4eb6fce) |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | MIT | [ac9859ce4e9a](#ac9859ce4e9a), [7427abc63036](#7427abc63036) |
 | mio | 1.2.4 | MIT | MIT | [c804065b0956](#c804065b0956) |
+| ml-dsa | 0.1.2 | Apache-2.0 OR MIT | MIT | [d61ccc906880](#d61ccc906880) |
+| module-lattice | 0.2.4 | Apache-2.0 OR MIT | MIT | [18a3f513c015](#18a3f513c015) |
 | nu-ansi-term | 0.50.3 | MIT | MIT | [b03a9c03f816](#b03a9c03f816) |
 | num-bigint | 0.4.8 | MIT OR Apache-2.0 | MIT | [14435fbcd271](#14435fbcd271) |
 | num-bigint | 0.5.1 | MIT OR Apache-2.0 | MIT | [14435fbcd271](#14435fbcd271) |
@@ -187,10 +198,15 @@ column *Used under* names the one Alephgrid uses.
 | pem-rfc7468 | 0.7.0 | Apache-2.0 OR MIT | MIT | [053bd8529634](#053bd8529634) |
 | percent-encoding | 2.3.2 | MIT OR Apache-2.0 | MIT | [7a8093fb4a93](#7a8093fb4a93) |
 | phf | 0.12.1 | MIT | MIT | [ec5d7c323662](#ec5d7c323662) |
+| phf | 0.13.1 | MIT | MIT | [ec5d7c323662](#ec5d7c323662) |
 | phf_shared | 0.12.1 | MIT | MIT | [ec5d7c323662](#ec5d7c323662) |
+| phf_shared | 0.13.1 | MIT | MIT | [ec5d7c323662](#ec5d7c323662) |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | pkcs1 | 0.7.5 | Apache-2.0 OR MIT | MIT | [07ce2f16212b](#07ce2f16212b) |
 | pkcs8 | 0.10.2 | Apache-2.0 OR MIT | MIT | [6b118915d98a](#6b118915d98a) |
+| pkcs8 | 0.11.0 | Apache-2.0 OR MIT | MIT | [ea753cf1e3ec](#ea753cf1e3ec) |
+| postgres-protocol | 0.6.13 | MIT OR Apache-2.0 | MIT | [9dc3255fe20f](#9dc3255fe20f) |
+| postgres-types | 0.2.15 | MIT OR Apache-2.0 | MIT | [9dc3255fe20f](#9dc3255fe20f) |
 | potential_utf | 0.1.6 | Unicode-3.0 | Unicode-3.0 | [cde87abe221f](#cde87abe221f) |
 | powerfmt | 0.2.1 | MIT OR Apache-2.0 | MIT | [6e972f314e81](#6e972f314e81) |
 | ppv-lite86 | 0.2.21 | MIT OR Apache-2.0 | MIT | [b2a541f10560](#b2a541f10560) |
@@ -238,9 +254,11 @@ column *Used under* names the one Alephgrid uses.
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | MIT | [4031faf6212e](#4031faf6212e) |
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | MIT | [4031faf6212e](#4031faf6212e) |
 | sha2 | 0.11.1 | MIT OR Apache-2.0 | MIT | [535a6aa345e8](#535a6aa345e8) |
+| shake | 0.1.0 | MIT OR Apache-2.0 | MIT | [fab426eeec7a](#fab426eeec7a) |
 | sharded-slab | 0.1.7 | MIT | MIT | [23c3dce12b90](#23c3dce12b90) |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | MIT | [aaac889d0a4a](#aaac889d0a4a) |
 | signature | 2.2.0 | Apache-2.0 OR MIT | MIT | [7d9f551458e8](#7d9f551458e8) |
+| signature | 3.0.0 | Apache-2.0 OR MIT | MIT | [44280199f723](#44280199f723) |
 | simd-adler32 | 0.3.10 | MIT | MIT | [627eff66d6c4](#627eff66d6c4) |
 | simple_asn1 | 0.6.4 | ISC | ISC | [11bb06406998](#11bb06406998) |
 | siphasher | 1.0.4 | MIT OR Apache-2.0 | MIT | [21a2121221d2](#21a2121221d2), [24e26e8fb783](#24e26e8fb783) |
@@ -249,8 +267,11 @@ column *Used under* names the one Alephgrid uses.
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | MIT | [84e1bbfebd74](#84e1bbfebd74) |
 | spin | 0.9.9 | MIT | MIT | [6ac8711fb340](#6ac8711fb340) |
 | spki | 0.7.3 | Apache-2.0 OR MIT | MIT | [07ce2f16212b](#07ce2f16212b) |
+| spki | 0.8.1 | Apache-2.0 OR MIT | MIT | [d9479c49b689](#d9479c49b689) |
+| sponge-cursor | 0.1.0 | MIT OR Apache-2.0 | MIT | [fab426eeec7a](#fab426eeec7a) |
 | stable_deref_trait | 1.2.1 | MIT OR Apache-2.0 | MIT | [5e05b024f653](#5e05b024f653) |
 | statrs | 0.19.1 | MIT | MIT | [933b616e48f7](#933b616e48f7) |
+| stringprep | 0.1.5 | MIT/Apache-2.0 | MIT | [c881b8347510](#c881b8347510) |
 | strsim | 0.11.1 | MIT | MIT | [8fd8980cab89](#8fd8980cab89) |
 | strum | 0.27.2 | MIT | MIT | [26da0e99dd33](#26da0e99dd33) |
 | strum_macros | 0.27.2 | MIT | MIT | [26da0e99dd33](#26da0e99dd33) |
@@ -271,6 +292,7 @@ column *Used under* names the one Alephgrid uses.
 | tinyvec | 1.13.3 | Zlib OR Apache-2.0 OR MIT | MIT | [bccaa8b6c09f](#bccaa8b6c09f) |
 | tokio | 1.54.1 | MIT | MIT | [3e1bef82aa0d](#3e1bef82aa0d) |
 | tokio-macros | 2.7.2 | MIT | MIT | [c0fdcda1a4ff](#c0fdcda1a4ff) |
+| tokio-postgres | 0.7.18 | MIT OR Apache-2.0 | MIT | [9dc3255fe20f](#9dc3255fe20f) |
 | tokio-rustls | 0.26.6 | MIT OR Apache-2.0 | MIT | [1b0258c48739](#1b0258c48739) |
 | tokio-tungstenite | 0.29.0 | MIT | MIT | [5c07409e7457](#5c07409e7457) |
 | tokio-util | 0.7.20 | MIT | MIT | [3e1bef82aa0d](#3e1bef82aa0d) |
@@ -291,7 +313,10 @@ column *Used under* names the one Alephgrid uses.
 | typed-path | 0.13.0 | MIT OR Apache-2.0 | MIT | [30fefc3a7d6a](#30fefc3a7d6a) |
 | typenum | 1.20.1 | MIT OR Apache-2.0 | MIT | [87ebb37988ef](#87ebb37988ef), [db11fec99467](#db11fec99467) |
 | unicase | 2.10.0 | MIT OR Apache-2.0 | MIT | [05f344491a7d](#05f344491a7d) |
+| unicode-bidi | 0.3.18 | MIT OR Apache-2.0 | MIT | [033a9383ff21](#033a9383ff21), [7c7940368dc9](#7c7940368dc9) |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | [30fefc3a7d6a](#30fefc3a7d6a), [361d79129578](#361d79129578) |
+| unicode-normalization | 0.1.26 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | [033a9383ff21](#033a9383ff21), [361d79129578](#361d79129578), [20cec30ad778](#20cec30ad778) |
+| unicode-properties | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | MIT AND Unicode-3.0 | [033a9383ff21](#033a9383ff21), [8fa201617d2c](#8fa201617d2c), [20cec30ad778](#20cec30ad778) |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | MIT | [033a9383ff21](#033a9383ff21), [20cec30ad778](#20cec30ad778) |
 | unicode-width | 0.2.2 | MIT OR Apache-2.0 | MIT | [033a9383ff21](#033a9383ff21), [20cec30ad778](#20cec30ad778) |
 | untrusted | 0.9.0 | ISC | ISC | [a1fff3442978](#a1fff3442978) |
@@ -301,6 +326,7 @@ column *Used under* names the one Alephgrid uses.
 | walkdir | 2.5.0 | Unlicense/MIT | MIT | [154c1af2b38e](#154c1af2b38e), [65314a6c9668](#65314a6c9668) |
 | want | 0.3.2 | MIT | MIT | [f7dfffe03f9f](#f7dfffe03f9f) |
 | webpki-roots | 1.0.11 | CDLA-Permissive-2.0 | CDLA-Permissive-2.0 | [d30183ec6610](#d30183ec6610) |
+| whoami | 2.1.3 | Apache-2.0 OR BSL-1.0 OR MIT | MIT | [1847e0e06981](#1847e0e06981) |
 | writeable | 0.6.4 | Unicode-3.0 | Unicode-3.0 | [cde87abe221f](#cde87abe221f) |
 | yoke | 0.8.4 | Unicode-3.0 | Unicode-3.0 | [cde87abe221f](#cde87abe221f) |
 | yoke-derive | 0.8.4 | Unicode-3.0 | Unicode-3.0 | [cde87abe221f](#cde87abe221f) |
@@ -384,7 +410,7 @@ The Apache Software Foundation (http://www.apache.org/).
 <a id="30fefc3a7d6a"></a>
 ### 30fefc3a7d6a
 
-Used by: adler2 2.0.1, anyhow 1.0.104, atomic-waker 1.1.2, curve25519-dalek-derive 0.1.1, displaydoc 0.2.7, glam 0.34.1, group 0.13.0, itoa 1.0.18, lazy_static 1.5.1, lexical-core 1.0.6, lexical-parse-float 1.0.6, lexical-parse-integer 1.0.6, lexical-util 1.0.7, lexical-write-float 1.0.6, lexical-write-integer 1.0.6, once_cell 1.21.4, pin-project-lite 0.2.17, proc-macro2 1.0.107, quote 1.0.47, rsa 0.9.10, rustc-hash 2.1.3, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, serde_path_to_error 0.1.20, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, typed-path 0.13.0, unicode-ident 1.0.27, zmij 1.0.23.
+Used by: adler2 2.0.1, anyhow 1.0.104, async-trait 0.1.92, atomic-waker 1.1.2, curve25519-dalek-derive 0.1.1, displaydoc 0.2.7, glam 0.34.1, group 0.13.0, itoa 1.0.18, lazy_static 1.5.1, lexical-core 1.0.6, lexical-parse-float 1.0.6, lexical-parse-integer 1.0.6, lexical-util 1.0.7, lexical-write-float 1.0.6, lexical-write-integer 1.0.6, once_cell 1.21.4, pin-project-lite 0.2.17, proc-macro2 1.0.107, quote 1.0.47, rsa 0.9.10, rustc-hash 2.1.3, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json 1.0.154, serde_path_to_error 0.1.20, syn 2.0.119, syn 3.0.9, thiserror 2.0.21, thiserror-impl 2.0.21, typed-path 0.13.0, unicode-ident 1.0.27, zmij 1.0.23.
 
 ````text
 Permission is hereby granted, free of charge, to any
@@ -448,7 +474,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="154c1af2b38e"></a>
 ### 154c1af2b38e
 
-Used by: aho-corasick 1.1.5, csv 1.4.0, csv-core 0.1.13, memchr 2.8.3, termcolor 1.4.1, walkdir 2.5.0.
+Used by: aho-corasick 1.1.5, byteorder 1.5.1, csv 1.4.0, csv-core 0.1.13, memchr 2.8.3, termcolor 1.4.1, walkdir 2.5.0.
 
 ````text
 The MIT License (MIT)
@@ -477,7 +503,7 @@ THE SOFTWARE.
 <a id="65314a6c9668"></a>
 ### 65314a6c9668
 
-Used by: aho-corasick 1.1.5, csv 1.4.0, csv-core 0.1.13, memchr 2.8.3, same-file 1.0.6, termcolor 1.4.1, walkdir 2.5.0.
+Used by: aho-corasick 1.1.5, byteorder 1.5.1, csv 1.4.0, csv-core 0.1.13, memchr 2.8.3, same-file 1.0.6, termcolor 1.4.1, walkdir 2.5.0.
 
 ````text
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -1957,6 +1983,39 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ````
 
+<a id="a1aa15c3898d"></a>
+### a1aa15c3898d
+
+Used by: cmov 0.5.4, hybrid-array 0.4.15.
+
+````text
+Copyright (c) 2022-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
 <a id="0bb833f81dfe"></a>
 ### 0bb833f81dfe
 
@@ -1989,7 +2048,7 @@ SOFTWARE.
 <a id="ea753cf1e3ec"></a>
 ### ea753cf1e3ec
 
-Used by: const-oid 0.10.2, cpufeatures 0.3.1.
+Used by: const-oid 0.10.2, cpufeatures 0.3.1, der 0.8.3, pkcs8 0.11.0.
 
 ````text
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -2275,6 +2334,39 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
+<a id="44924708b169"></a>
+### 44924708b169
+
+Used by: ctutils 0.4.8.
+
+````text
+Copyright (c) 2025-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
 <a id="82771e440a23"></a>
 ### 82771e440a23
 
@@ -2441,7 +2533,7 @@ SOFTWARE.
 <a id="9c5127ab88e8"></a>
 ### 9c5127ab88e8
 
-Used by: digest 0.10.7, hmac 0.12.1.
+Used by: digest 0.10.7, hmac 0.12.1, hmac 0.13.0.
 
 ````text
 Copyright (c) 2017 Artyom Pavlov
@@ -3349,7 +3441,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="2ff0b8901359"></a>
 ### 2ff0b8901359
 
-Used by: fallible-iterator 0.3.0.
+Used by: fallible-iterator 0.2.0, fallible-iterator 0.3.0.
 
 ````text
 Copyright (c) 2015 The rust-openssl-verify Developers
@@ -3712,7 +3804,7 @@ conditions.
 <a id="1847e0e06981"></a>
 ### 1847e0e06981
 
-Used by: half 2.7.1.
+Used by: half 2.7.1, whoami 2.1.3.
 
 ````text
 MIT License
@@ -3773,7 +3865,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="033a9383ff21"></a>
 ### 033a9383ff21
 
-Used by: heck 0.5.0, unicode-segmentation 1.13.3, unicode-width 0.2.2.
+Used by: heck 0.5.0, unicode-bidi 0.3.18, unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, unicode-width 0.2.2.
 
 ````text
 Copyright (c) 2015 The Rust Project Developers
@@ -3984,39 +4076,6 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
-````
-
-<a id="a1aa15c3898d"></a>
-### a1aa15c3898d
-
-Used by: hybrid-array 0.4.15.
-
-````text
-Copyright (c) 2022-2026 The RustCrypto Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 ````
 
 <a id="05f344491a7d"></a>
@@ -4419,6 +4478,39 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+````
+
+<a id="836ed921bbad"></a>
+### 836ed921bbad
+
+Used by: keccak 0.2.2, zeroize 1.9.1.
+
+````text
+Copyright (c) 2018-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ````
 
 <a id="b13e29f71daa"></a>
@@ -5307,6 +5399,42 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
+<a id="535a6aa345e8"></a>
+### 535a6aa345e8
+
+Used by: md-5 0.11.0, sha2 0.11.1.
+
+````text
+Copyright (c) 2016-2026 The RustCrypto Project Developers
+Copyright (c) 2016 Artyom Pavlov
+Copyright (c) 2009-2013 Mozilla Foundation
+Copyright (c) 2006-2009 Graydon Hoare
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
 <a id="a302dc760d97"></a>
 ### a302dc760d97
 
@@ -5453,6 +5581,66 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+````
+
+<a id="d61ccc906880"></a>
+### d61ccc906880
+
+Used by: ml-dsa 0.1.2.
+
+````text
+Copyright (c) 2024-2026 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
+<a id="18a3f513c015"></a>
+### 18a3f513c015
+
+Used by: module-lattice 0.2.4.
+
+````text
+Copyright (c) 2024-2026 RustCrypto Developers
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ````
 
 <a id="b03a9c03f816"></a>
@@ -5610,7 +5798,7 @@ SOFTWARE.
 <a id="ec5d7c323662"></a>
 ### ec5d7c323662
 
-Used by: phf 0.12.1, phf_shared 0.12.1.
+Used by: phf 0.12.1, phf 0.13.1, phf_shared 0.12.1, phf_shared 0.13.1.
 
 ````text
 The MIT License (MIT)
@@ -5666,6 +5854,35 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+````
+
+<a id="9dc3255fe20f"></a>
+### 9dc3255fe20f
+
+Used by: postgres-protocol 0.6.13, postgres-types 0.2.15, tokio-postgres 0.7.18.
+
+````text
+The MIT License (MIT)
+
+Copyright (c) 2016 Steven Fackler
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ````
 
 <a id="6e972f314e81"></a>
@@ -6709,16 +6926,13 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ````
 
-<a id="535a6aa345e8"></a>
-### 535a6aa345e8
+<a id="fab426eeec7a"></a>
+### fab426eeec7a
 
-Used by: sha2 0.11.1.
+Used by: shake 0.1.0, sponge-cursor 0.1.0.
 
 ````text
-Copyright (c) 2016-2026 The RustCrypto Project Developers
-Copyright (c) 2016 Artyom Pavlov
-Copyright (c) 2009-2013 Mozilla Foundation
-Copyright (c) 2006-2009 Graydon Hoare
+Copyright (c) 2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6779,6 +6993,39 @@ Used by: signal-hook-registry 1.4.8.
 
 ````text
 Copyright (c) 2017 tokio-jsonrpc developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
+<a id="44280199f723"></a>
+### 44280199f723
+
+Used by: signature 3.0.0.
+
+````text
+Copyright (c) 2018-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -6990,6 +7237,39 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ````
 
+<a id="d9479c49b689"></a>
+### d9479c49b689
+
+Used by: spki 0.8.1.
+
+````text
+Copyright (c) 2021-2026 The RustCrypto Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+````
+
 <a id="5e05b024f653"></a>
 ### 5e05b024f653
 
@@ -7032,6 +7312,33 @@ Used by: statrs 0.19.1.
 MIT License
 
 Copyright (c) 2016 Michael Ma
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+````
+
+<a id="c881b8347510"></a>
+### c881b8347510
+
+Used by: stringprep 0.1.5.
+
+````text
+Copyright (c) 2017 The rust-stringprep Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -7854,10 +8161,26 @@ Used by: typenum 1.20.1.
 MIT OR Apache-2.0
 ````
 
+<a id="7c7940368dc9"></a>
+### 7c7940368dc9
+
+Used by: unicode-bidi 0.3.18.
+
+````text
+This project is copyright 2015, The Servo Project Developers (given in the
+file AUTHORS).
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+http://opensource.org/licenses/MIT>, at your option. All files in the project
+carrying such notice may not be copied, modified, or distributed except
+according to those terms.
+````
+
 <a id="361d79129578"></a>
 ### 361d79129578
 
-Used by: unicode-ident 1.0.27.
+Used by: unicode-ident 1.0.27, unicode-normalization 0.1.26.
 
 ````text
 UNICODE LICENSE V3
@@ -7904,7 +8227,7 @@ authorization of the copyright holder.
 <a id="20cec30ad778"></a>
 ### 20cec30ad778
 
-Used by: unicode-segmentation 1.13.3, unicode-width 0.2.2.
+Used by: unicode-normalization 0.1.26, unicode-properties 0.1.5, unicode-segmentation 1.13.3, unicode-width 0.2.2.
 
 ````text
 Licensed under the Apache License, Version 2.0
@@ -7914,6 +8237,53 @@ license <LICENSE-MIT or http://opensource.org/licenses/MIT>,
 at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
+````
+
+<a id="8fa201617d2c"></a>
+### 8fa201617d2c
+
+Used by: unicode-properties 0.1.5.
+
+````text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE DATA
+FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
 ````
 
 <a id="a1fff3442978"></a>
@@ -8180,39 +8550,6 @@ Used by: zerocopy 0.8.63, zerocopy-derive 0.8.63.
 
 ````text
 Copyright 2023 The Fuchsia Authors
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-````
-
-<a id="836ed921bbad"></a>
-### 836ed921bbad
-
-Used by: zeroize 1.9.1.
-
-````text
-Copyright (c) 2018-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

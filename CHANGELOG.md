@@ -8,6 +8,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Added
 
+- **Linked Postgres tables.** Space owners add Postgres connections (structured fields, TLS
+  checked by default, private addresses only with `--allow-private-lake-endpoints`). Editors
+  link a table or view into a workbook; the server reads it by primary key, refreshes it (only
+  changed rows when it can) on request or on a schedule, and shows when it was read.
+- **Write-back of approved changes.** With write-back on for a linked table (owners), an
+  approved changeset is written to Postgres first, in one transaction, each row only if it is
+  still as the review saw it; then the workbook commits. The receipt names the source
+  transaction. A separate write credential is used only for this.
 - **Scheduled backups.** `--backup-every 6h` makes an online backup on an interval into
   `--backup-dir` (default `.backups` in the data directory) and keeps the newest
   `--backup-keep` (default 5). Administration, `/readyz`, the metrics and the audit log show

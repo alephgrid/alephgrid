@@ -126,6 +126,50 @@ depend on the agent's cooperation:
   formula columns are folded to NULL before they are computed, which keeps this out of reach in
   practice.
 
+## Linked sources and write-back
+
+Linked Postgres tables ([GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), track E) widen the
+server's network surface. What holds:
+
+* **The engine stays offline.** Workbook engines never connect anywhere. The server reads the
+  source into a Parquet file in the workbook's own upload directory and the engine imports that
+  file, as it does any upload.
+* **No URLs from input.** A connection is structured fields: a host (a host name or an IP
+  address, checked character by character), a port, a database and user names. No URI, query
+  string or option map is accepted.
+* **Network checks.** The host is resolved once per connection and every address checked:
+  private, loopback, link-local (cloud metadata) and unique-local addresses are refused unless
+  the operator starts the server with `--allow-private-lake-endpoints`. The TCP connection goes
+  to the checked address, so a DNS answer cannot change between the check and the connection.
+  TLS is required by default (`verify-full`): rustls checks the certificate chain against the
+  system's roots, or only against the CA the owner gave, and the host name. Plain connections
+  (`sslmode disable`) need the same operator flag.
+* **Only the server's SQL.** Agents and people never send SQL to a source: `query_lake` refuses
+  Postgres connections. The server's statements quote every identifier, pass every value as a
+  parameter, and use a source type name in a cast only after a strict check (words, quoted names,
+  one `(digits)` group, `[]`; nothing that ends a cast, starts a comment or a string). Each
+  session sets `search_path` to `pg_catalog` so an object in a user schema cannot stand in for a
+  built-in, and time limits.
+* **Two credentials.** The read password and the write password are sealed under the server's
+  `enc` key with different purposes, so one can never be opened as the other. Neither appears in
+  replies, logs, receipts or the browser; listings say only whether each is set. Setting the
+  write credential needs a space owner with a recent sign-in. The write credential is opened in
+  one place: the apply of an approved changeset (and the owner's *Test* and turning write-back
+  on, which only sign in). Give the read user `SELECT` only and the write user only the tables
+  that may be written.
+* **What agents reach.** Agents read linked tables as workbook tables, under their labels,
+  masks and read budgets; they can list a Postgres connection's tables (`browse_lake`) but never
+  query it, never see a credential, and never cause a write: a write-back happens only when a
+  person approves a changeset (never through an automatic approval rule), each row conditional on
+  the before-image the person reviewed, with the source transaction id in the receipt.
+* **Failure modes.** A row that moved rolls the source transaction back and writes nothing
+  anywhere. If the source commits and the workbook does not, the server records it (error log,
+  audit event, receipt) and refreshes the table from the source. A changeset written back cannot
+  be reverted in the workbook alone.
+* **Not covered**: DNS answers are checked per connection, not pinned across connections;
+  labels are not carried from the source; a write role with more rights than the linked tables
+  can be used by nobody but the server, yet still holds those rights.
+
 ## Evidence packs
 
 An evidence pack is what an auditor needs to check, outside Alephgrid, what changed in a

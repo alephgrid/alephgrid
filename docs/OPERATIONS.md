@@ -581,6 +581,71 @@ PostgreSQL database. Without `--control-db`, nodes share revocations only.
   receipt key) every `--anchor-minutes` (10) when it moved. Whoever keeps those heads can
   later show that history before them was not rewritten.
 
+## Linked Postgres tables
+
+People link a table or view of a Postgres database into a workbook; the server reads it and
+keeps it fresh, and can write approved changes back
+([GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), track E).
+
+1. **Make two roles in Postgres.** One reads, one writes; the write role is optional and used
+   only to write approved changes back.
+
+   ```sql
+   CREATE ROLE alephgrid_read LOGIN PASSWORD '…';
+   GRANT USAGE ON SCHEMA sales TO alephgrid_read;
+   GRANT SELECT ON sales.orders, sales.customers TO alephgrid_read;
+
+   CREATE ROLE alephgrid_write LOGIN PASSWORD '…';
+   GRANT USAGE ON SCHEMA sales TO alephgrid_write;
+   GRANT SELECT, INSERT, UPDATE, DELETE ON sales.orders TO alephgrid_write;
+   ```
+
+   Write-back needs a primary key on the table. Large changes use a temporary table, so the
+   write role needs `TEMPORARY` on the database (granted to `PUBLIC` by default).
+2. **Add the connection** (space owner): space menu → *Lake connections…* → *Add connection* →
+   Postgres. Give the host (a host name or IP address only), port, database, the read user and
+   password, and optionally the write user and password. TLS is on and the server's certificate
+   is checked against the system's certificate authorities; paste the provider's CA (PEM) when
+   it uses its own (some managed services do). *Test* lists what the read user may select and
+   says whether the write credential signs in. *Write credential…* sets, replaces or removes it.
+3. **Link a table** (editors): in a workbook, File → *Link a Postgres table…*. Name an
+   updated-at column if the table has one: refreshes then read only changed rows. Without one,
+   a table on Postgres 13 or later is read incrementally by transaction id, else whole.
+4. **Keep it fresh**: *Linked tables…* → *Schedule…* (every 5 minutes to every 7 days), or
+   *Refresh* by hand. Failures show in the dialog and in the footer badge.
+5. **Write-back** (space owners): *Linked tables…* → *Turn on write-back…*. From then on an
+   approved change to the table is written to Postgres first.
+
+Network: private, loopback and link-local addresses are refused unless the server runs with
+`--allow-private-lake-endpoints` (needed for a database on the same host or a private
+network, and for `sslmode disable`). For a database in a private network, prefer giving the
+server that flag together with egress rules that let it reach only that database.
+
+When something goes wrong:
+
+- **"The source moved since this change was reviewed"**: rows changed in Postgres after the
+  last refresh. Nothing was written. Refresh the table; the agent proposes again.
+- **A refresh fails with "the columns … changed"**: the table's shape changed in Postgres. Link
+  it again (as a new table), then drop the old one.
+- **"written to the source … but the workbook could not record it"**: Postgres has the change,
+  the workbook does not. The server logs it at error level (`write-back committed at the source
+  but the workbook could not record it`), records `writeback_unreconciled` in the audit log and
+  a `change` receipt with the source transaction id, and refreshes the table within a minute,
+  which brings Postgres's rows in. Check that the refresh ran (*Linked tables…*); the
+  changeset stays `failed` and is not applied again.
+- **The source cannot be reached at approval**: nothing is written and the change stays
+  pending; approve it again later.
+
+To try it locally:
+
+```sh
+docker run --rm -d --name pg -e POSTGRES_PASSWORD=secret -p 127.0.0.1:5432:5432 postgres:16
+alephgrid --allow-private-lake-endpoints   # 127.0.0.1 is a loopback address
+```
+
+Then add a Postgres connection with host `127.0.0.1`, user `postgres`, password `secret`,
+`sslmode` `disable` (the container has no certificate), and the same user as the write user.
+
 ## Limits
 
 - One process and one machine. Workbooks are distributed only in a cluster deployment (not part

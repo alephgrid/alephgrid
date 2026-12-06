@@ -299,6 +299,18 @@ permissions are the last line. With `on_behalf_of`, Athena runs under the person
 15-minute AWS credentials and Databricks under a token from Databricks token federation, both
 from this server's workload identity token.
 
+### Linked Postgres tables
+
+A **Postgres** connection is not queried by agents: `query_lake` refuses it and `browse_lake`
+only lists its tables. People link a table into a workbook (docs/GOVERNED_SCALE_PLAN.md, track
+E) and agents read it like any table, with `run_query`, `preview_table` and the rest, under the
+same labels, budgets and premise pins. When a space owner turned write-back on for the table, a
+proposal that changes it says so (`writes_to` and the note): on approval the change is written
+to the source first, each row only if it is still as the preview saw it, and the receipt names
+the source transaction. Such a proposal is refused at once if it changes a key column, adds a
+row without a key, or writes more than 100,000 rows; an automatic approval rule never applies
+it.
+
 ## Getting started and remote clients
 
 - Local, one command: `alephgrid mcp --serve ./data` (stdio; the review page is printed to stderr).
