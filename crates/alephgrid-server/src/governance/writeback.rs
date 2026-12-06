@@ -36,7 +36,7 @@ use super::connectors::AnyTarget;
 use super::lake;
 use super::postgres::ReadRequest;
 use super::sources::{self, Writeback};
-use super::targets::{inverse, rows_digest, target_images, ChangeTarget, CommitStatus, InDoubt, Intent};
+use super::targets::{inverse, rows_digest, target_images, ChangeTarget, CommitStatus, InDoubt, Intent, SourceEvidence};
 use crate::sched::Class;
 use crate::state::Shared;
 
@@ -238,6 +238,31 @@ async fn already(state: &Shared, target: &mut AnyTarget, workbook: &str, changes
     Ok(None)
 }
 
+/// The source evidence of a write an earlier attempt committed (found by its marker or its
+/// transaction status): the commit id and how the ledger knows; the commit time and log
+/// position were not seen by this attempt.
+fn recovered_evidence(target: &AnyTarget, connection: &str, object: &str, workbook: &str, marker: &str, found: &Value) -> Value {
+    let id = found["transaction"].as_str().unwrap_or("").to_string();
+    let mut details = target.evidence_details();
+    if !details.is_object() {
+        details = json!({});
+    }
+    details["recovered"] = json!(true);
+    SourceEvidence {
+        target: target.kind().to_string(),
+        connection: connection.to_string(),
+        object: object.to_string(),
+        commit_id: Some(id.clone()).filter(|s| !s.is_empty()),
+        committed_at: None,
+        log_position: None,
+        snapshot: None,
+        evidence: found["evidence"].as_str().unwrap_or("transaction status").to_string(),
+        check: target.evidence_check(workbook, marker, &id),
+        details,
+    }
+    .to_value()
+}
+
 /// The write target of a link, with the write credential (opened here, for this write only):
 /// Postgres, or a kind of `connectors.rs`.
 fn write_target(state: &Shared, wb: &Workbook, w: &Writeback) -> Result<AnyTarget> {
@@ -264,6 +289,7 @@ fn source_committed(state: &Shared, workbook: &str, changeset: &str, actor: &str
         Some(workbook),
         actor,
         json!({ "changeset": changeset, "writeback": "unreconciled", "kind": kind, "attempt": attempt, "source": sc.source, "error": sc.error,
+                "source_evidence": sc.source["source_evidence"],
                 "replay": "the source committed this; the workbook did not. The next refresh brings the source's rows in." }),
     );
 }
@@ -295,19 +321,22 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
     let attempt = crate::auth::random_id();
     begin(state, &attempt, workbook, id, "apply", &w, actor, reviewed.as_deref())?;
     let premises = cs.effect.premises.len();
-    let (st, att, wbid, csid, table, handle) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone());
+    let (st, att, wbid, csid, table, handle, conn_id) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone(), w.connection.id.clone());
     let commit = Box::new(move |rows: &WritebackRows| -> Result<SourceWrite> {
         handle.block_on(async {
             // Exactly once: the source may hold this change already. The rows it left there
             // were not returned to this attempt; the reviewed rows stand in for them, so a
             // revert takes back only rows that still hold exactly what was reviewed.
-            if let Some(v) = already(&st, &mut target, &wbid, &csid, "apply", &att).await? {
+            if let Some(mut v) = already(&st, &mut target, &wbid, &csid, "apply", &att).await? {
+                v["source_evidence"] = recovered_evidence(&target, &conn_id, &table, &wbid, &csid, &v);
                 return Ok(SourceWrite { record: v, images: Some(rows.clone()) });
             }
             let mut rec = |x: &str| record_txid(&st, &att, x);
             let mut intent = Intent { workbook: &wbid, changeset: &csid, attempt: &att, record: &mut rec };
             let done = target.apply(rows, reviewed.as_deref(), &mut intent).await?;
             let mut record = done.to_value(&table);
+            // The source's own commit evidence, so an auditor can check the source directly.
+            record["source_evidence"] = SourceEvidence::of_commit(target.kind(), &conn_id, &table, &done, target.evidence_details(), target.evidence_check(&wbid, &csid, &done.id)).to_value();
             // Which guards ran (docs/GOVERNED_SCALE_PLAN.md E2): the effect digest, the
             // whole-row compare-and-set, the rows read checked at the source, the marker.
             record["guards"] = json!({
@@ -370,18 +399,21 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
     let mut target = write_target(state, wb, &w)?;
     let attempt = crate::auth::random_id();
     begin(state, &attempt, workbook, id, "revert", &w, actor, Some(&rows_digest(&inverse(&rows))))?;
-    let (st, att, wbid, csid, table, handle) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone());
+    let (st, att, wbid, csid, table, handle, conn_id) = (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), w.link.qualified(), rt.clone(), w.connection.id.clone());
     let commit = Box::new(move || -> Result<SourceWrite> {
         handle.block_on(async {
-            if let Some(v) = already(&st, &mut target, &wbid, &csid, "revert", &att).await? {
+            let key = marker_key(&csid, "revert");
+            if let Some(mut v) = already(&st, &mut target, &wbid, &csid, "revert", &att).await? {
+                v["source_evidence"] = recovered_evidence(&target, &conn_id, &table, &wbid, &key, &v);
                 return Ok(SourceWrite { record: v, images: None });
             }
-            let key = marker_key(&csid, "revert");
             let mut rec = |x: &str| record_txid(&st, &att, x);
             let mut intent = Intent { workbook: &wbid, changeset: &key, attempt: &att, record: &mut rec };
             let back = inverse(&rows);
             let done = target.revert(&rows, &mut intent).await?;
-            Ok(SourceWrite { record: done.to_value(&table), images: Some(target_images(&back, &done)) })
+            let mut record = done.to_value(&table);
+            record["source_evidence"] = SourceEvidence::of_commit(target.kind(), &conn_id, &table, &done, target.evidence_details(), target.evidence_check(&wbid, &key, &done.id)).to_value();
+            Ok(SourceWrite { record, images: Some(target_images(&back, &done)) })
         })
     });
     match wb.revert_changeset_writeback(id, actor, commit) {
@@ -459,16 +491,29 @@ struct OpenIntent {
     space: String,
     actor: String,
     txid: Option<String>,
+    /// The source table (`schema.table`).
+    table: String,
 }
 
 fn stale_intents(state: &Shared, before: u64) -> Result<Vec<OpenIntent>> {
     state.auth.store.txn(|c| {
         let mut s = c.prepare(
-            "SELECT attempt, workbook, changeset, kind, link_id, connection_id, space_id, actor, source_txid FROM source_writebacks
+            "SELECT attempt, workbook, changeset, kind, link_id, connection_id, space_id, actor, source_txid, source_table FROM source_writebacks
              WHERE status = 'intent' AND started_at < ? ORDER BY started_at LIMIT 20",
         )?;
         let r = s.query_map(params![before as i64], |r| {
-            Ok(OpenIntent { attempt: r.get(0)?, workbook: r.get(1)?, changeset: r.get(2)?, kind: r.get(3)?, link: r.get(4)?, connection: r.get(5)?, space: r.get(6)?, actor: r.get(7)?, txid: r.get(8)? })
+            Ok(OpenIntent {
+                attempt: r.get(0)?,
+                workbook: r.get(1)?,
+                changeset: r.get(2)?,
+                kind: r.get(3)?,
+                link: r.get(4)?,
+                connection: r.get(5)?,
+                space: r.get(6)?,
+                actor: r.get(7)?,
+                txid: r.get(8)?,
+                table: r.get(9)?,
+            })
         })?;
         Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
     })
@@ -513,13 +558,31 @@ async fn ask(state: &Shared, it: &OpenIntent) -> Result<CommitStatus> {
 }
 
 fn settled_receipt(state: &Shared, it: &OpenIntent, outcome: &str, detail: Value) {
+    // What the source said, as evidence an auditor can check there.
+    let evidence = SourceEvidence {
+        target: "postgres".into(),
+        connection: it.connection.clone(),
+        object: it.table.clone(),
+        commit_id: it.txid.clone(),
+        committed_at: None,
+        log_position: None,
+        snapshot: None,
+        evidence: match outcome {
+            "aborted" => "transaction status: not committed",
+            "unknown" => "the source no longer knows",
+            _ => "marker row or transaction status: committed",
+        }
+        .into(),
+        check: it.txid.as_ref().map(|x| format!("In the source database: SELECT xid FROM alephgrid.applied WHERE workbook = '{}' AND changeset = '{}' returns {x} if it committed.", it.workbook, marker_key(&it.changeset, &it.kind))),
+        details: json!({ "recovered": true }),
+    };
     state.auth.receipt(
         "decision",
         Some(&it.space),
         Some(&it.workbook),
         "reconciler",
         json!({ "action": "writeback_settled", "attempt": it.attempt, "changeset": it.changeset, "kind": it.kind, "outcome": outcome,
-                "transaction": it.txid, "detail": detail, "recovered": true }),
+                "transaction": it.txid, "detail": detail, "recovered": true, "source_evidence": evidence.to_value() }),
     );
 }
 

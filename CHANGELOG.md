@@ -115,6 +115,10 @@ feature included.
 
 ### Receipts and evidence
 
+- **Source evidence in receipts.** Every receipt that wrote to or read from a linked table's
+  source carries `source_evidence`: the source's transaction id, its commit time, the WAL
+  position, how the ledger knows and how to check it in the source database. The fields are
+  the same for every kind of target. The review page shows them on the receipt.
 - **Receipt ledger.** Every agent read, applied change and decision is appended to a ledger in
   the control database: canonical JSON, chained by SHA-256, signed with Ed25519 and ML-DSA-65.
   The public keys are at `/.well-known/alephgrid/receipts.pub`. `alephgrid receipts verify`

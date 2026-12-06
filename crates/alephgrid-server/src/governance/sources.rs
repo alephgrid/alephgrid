@@ -298,13 +298,32 @@ pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, ac
         Some(&space.id),
         Some(workbook),
         actor,
-        json!({ "action": "source_linked", "table": info.name, "link": link.id, "source_ref": source_ref, "revision": revision, "replay": replay }),
+        json!({ "action": "source_linked", "table": info.name, "link": link.id, "source_ref": source_ref, "revision": revision, "replay": replay,
+                "source_evidence": read_evidence(&kind, &conn.id, &link.qualified(), link.snapshot.as_deref(), link.source_rows) }),
     );
     let mut v = json!({ "table": info, "link": link });
     if let Some(r) = receipt {
         v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
     }
     Ok(v)
+}
+
+/// The source evidence of a read (see `targets::SourceEvidence`): where the source was when it
+/// was read and how many rows it had.
+pub(crate) fn read_evidence(target: &str, connection: &str, object: &str, snapshot: Option<&str>, rows: u64) -> Value {
+    super::targets::SourceEvidence {
+        target: target.to_string(),
+        connection: connection.to_string(),
+        object: object.to_string(),
+        commit_id: None,
+        committed_at: None,
+        log_position: None,
+        snapshot: snapshot.map(str::to_string),
+        evidence: "snapshot marker and row count".into(),
+        check: None,
+        details: json!({ "rows": rows }),
+    }
+    .to_value()
 }
 
 /// Read a linked table again and merge it in. `full`: read every row even when changed rows
@@ -386,6 +405,7 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
                 let space = conn.space_id.clone();
                 let body = json!({ "action": "source_refreshed", "table": out.table, "link": link.id, "mode": mode, "inserted": out.inserted, "updated": out.updated, "deleted": out.deleted,
                                    "source_ref": { "connection": conn.id, "kind": "postgres", "source": link.qualified(), "snapshot": read.snapshot, "rows": read.source_rows, "read": read.rows },
+                                   "source_evidence": read_evidence("postgres", &conn.id, &link.qualified(), Some(read.snapshot.as_str()), read.source_rows),
                                    "revision": revision, "replay": "a Postgres read is pinned by its snapshot marker and row count; the source has no time travel" });
                 let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
                 // Every read a person asked for, and every read that changed rows, is receipted.

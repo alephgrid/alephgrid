@@ -9,7 +9,7 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type SourceWrite } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type SourceEvidence, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
@@ -135,7 +135,9 @@ function receiptCard(cs: ChangesetView): HTMLElement | null {
       cs.revert_receipt ? el("dt", {}, "reverted") : null, cs.revert_receipt ? el("dd", { title: cs.revert_receipt.hash }, `#${cs.revert_receipt.seq} · ${cs.revert_receipt.hash.slice(0, 12)}…`) : null,
       el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
       el("dt", {}, "revision"), el("dd", {}, `${cs.base_revision} → ${cs.applied_revision ?? "?"}`),
-      cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `${cs.writeback.kind && cs.writeback.kind !== "postgres" ? "commit" : "transaction"} ${cs.writeback.written.transaction ?? "?"}`) : null),
+      cs.writeback?.written ? el("dt", {}, "source") : null, cs.writeback?.written ? el("dd", { title: cs.writeback.written.table }, `${cs.writeback.kind && cs.writeback.kind !== "postgres" ? "commit" : "transaction"} ${cs.writeback.written.source_evidence?.commit_id ?? cs.writeback.written.transaction ?? "?"}`) : null,
+      ...evidenceFacts(cs.writeback?.written?.source_evidence)),
+    sourceCheck(cs.writeback?.written?.source_evidence),
     cs.writeback?.written ? el("p", { class: "receipt-note" }, `Written to ${cs.writeback.source ?? cs.writeback.written.table} first (${(cs.writeback.written.method ?? "").replace("_", " ")}): +${cs.writeback.written.inserted ?? 0} ~${cs.writeback.written.updated ?? 0} −${cs.writeback.written.deleted ?? 0}${cs.writeback.written.evidence ? `; evidence: ${cs.writeback.written.evidence}` : ""}.`) : null,
     guardsNote(cs.writeback?.written?.guards),
     cs.writeback?.reverted ? el("p", { class: "receipt-note" }, `Taken back at the source in transaction ${cs.writeback.reverted.transaction ?? "?"}.`) : null,
@@ -167,6 +169,22 @@ function proofActions(cs: ChangesetView): HTMLElement {
       cs.receipt ? download("change", cs.receipt.seq) : null,
       cs.revert_receipt ? download("revert", cs.revert_receipt.seq) : null),
     status);
+}
+
+/** The source's own commit evidence as receipt facts: when it committed by the source's clock, and its log position. */
+function evidenceFacts(e: SourceEvidence | undefined): HTMLElement[] {
+  if (!e) return [];
+  const out: HTMLElement[] = [];
+  if (e.committed_at) out.push(el("dt", {}, "committed"), el("dd", { title: "By the source's clock" }, e.committed_at.replace("T", " ").replace(/\.\d+Z$/, " UTC")));
+  if (e.log_position) out.push(el("dt", {}, "log position"), el("dd", { title: "The source's write-ahead log position right after the commit" }, e.log_position));
+  out.push(el("dt", {}, "evidence"), el("dd", {}, e.evidence));
+  return out;
+}
+
+/** How to check the commit at the source itself, apart from this ledger. */
+function sourceCheck(e: SourceEvidence | undefined): HTMLElement | null {
+  if (!e?.check) return null;
+  return el("details", { class: "rv-sql" }, el("summary", {}, "Check it at the source"), el("p", { class: "mono check-detail" }, e.check));
 }
 
 /** What a write-back checked of the rows the change only read, in a sentence. */

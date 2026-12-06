@@ -1618,6 +1618,21 @@ impl ChangeTarget for PostgresTarget {
         "postgres"
     }
 
+    fn evidence_details(&self) -> Value {
+        let database = match &self.config {
+            LakeConfig::Postgres { database, .. } => Some(database.clone()),
+            _ => None,
+        };
+        serde_json::json!({ "server_version": self.version, "database": database, "marker_table": "alephgrid.applied", "isolation": if self.serializable { "serializable" } else { "read committed" } })
+    }
+
+    fn evidence_check(&self, workbook: &str, changeset: &str, commit_id: &str) -> Option<String> {
+        let status = if self.version >= 130_000 { format!("pg_xact_status('{commit_id}'::xid8)") } else { format!("txid_status({commit_id})") };
+        Some(format!(
+            "In the source database: SELECT xid FROM alephgrid.applied WHERE workbook = '{workbook}' AND changeset = '{changeset}' returns {commit_id}; SELECT {status} returns committed while Postgres still keeps the status."
+        ))
+    }
+
     async fn describe(&mut self) -> Result<TargetShape> {
         let (schema, table) = (self.link.schema.clone(), self.link.source_table.clone());
         let c = self.client().await?;

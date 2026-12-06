@@ -177,6 +177,81 @@ pub trait ChangeTarget {
     async fn revert(&mut self, applied: &WritebackRows, intent: &mut Intent<'_>) -> Result<TargetCommit> {
         self.apply(&inverse(applied), None, intent).await
     }
+
+    /// Facts particular to this target that a receipt's [`SourceEvidence::details`] keeps (a
+    /// server version, a database, an account or project); nothing by default.
+    fn evidence_details(&self) -> Value {
+        Value::Null
+    }
+
+    /// How an auditor checks commit `commit_id` of `changeset` at the target itself, apart
+    /// from the ledger, in words; `None` when the target offers no such check.
+    fn evidence_check(&self, _workbook: &str, _changeset: &str, _commit_id: &str) -> Option<String> {
+        None
+    }
+}
+
+/// What a receipt keeps of a commit at (or a read of) an external target, so an auditor can
+/// check the target directly and tamper evidence rests on two systems, not one. The same fields
+/// for every target; [`SourceEvidence::details`] holds what is particular to one. Receipts that
+/// touched a target carry it as `source_evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SourceEvidence {
+    /// `postgres`, later `snowflake`, `bigquery`, `salesforce`.
+    pub target: String,
+    /// The connection it was reached through (a lake connection id).
+    pub connection: String,
+    /// What was written or read (`schema.table`, an object name).
+    pub object: String,
+    /// The target's own id of the commit: a Postgres transaction id (`xid8`), a warehouse query
+    /// or job id, a record store's request id.
+    pub commit_id: Option<String>,
+    /// When the target committed it, by its own clock (ISO 8601).
+    pub committed_at: Option<String>,
+    /// A log position at or after the commit (Postgres: the WAL position).
+    pub log_position: Option<String>,
+    /// Where a read saw the target (a snapshot marker, a table version).
+    pub snapshot: Option<String>,
+    /// How the ledger knows: `marker row and transaction id`, `transaction status`,
+    /// `snapshot marker and row count`.
+    pub evidence: String,
+    /// How to check it at the target, in words.
+    pub check: Option<String>,
+    pub details: Value,
+}
+
+impl SourceEvidence {
+    /// The evidence of a commit `c` to `object` through `connection`.
+    /// The commit's own `details` (a target's query ids, job statistics, record ids) go into
+    /// `details.commit`, and its `evidence`, when it names one, is the evidence class.
+    pub fn of_commit(target: &str, connection: &str, object: &str, c: &TargetCommit, details: Value, check: Option<String>) -> SourceEvidence {
+        let mut details = if details.is_null() { serde_json::json!({}) } else { details };
+        let mut evidence = if c.marker { "marker row and transaction id" } else { "transaction id" }.to_string();
+        if !c.details.is_null() {
+            if let Some(e) = c.details.get("evidence").and_then(Value::as_str) {
+                evidence = e.to_string();
+            }
+            if details.is_object() {
+                details["commit"] = c.details.clone();
+            }
+        }
+        SourceEvidence {
+            target: target.to_string(),
+            connection: connection.to_string(),
+            object: object.to_string(),
+            commit_id: Some(c.id.clone()),
+            committed_at: c.at.clone(),
+            log_position: c.log_position.clone(),
+            snapshot: None,
+            evidence,
+            check,
+            details,
+        }
+    }
+
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
 }
 
 /// SHA-256 over the rows in order: kind, then every value of the before- and after-image
@@ -314,6 +389,31 @@ mod tests {
         assert_eq!(held.rows[2].before, vec![s("3"), s("c ")]);
         let back = inverse(&held);
         assert_eq!(back.rows[1], RowChange { kind: RowKind::Delete, before: vec![s("2"), s("dflt")], after: vec![] });
+    }
+
+    #[test]
+    fn source_evidence_has_the_same_fields_for_every_target() {
+        let c = TargetCommit {
+            id: "4711".into(),
+            at: Some("2026-12-06T10:00:00.000Z".into()),
+            inserted: 0,
+            updated: 1,
+            deleted: 0,
+            method: "row_by_row".into(),
+            digest: "d".into(),
+            returned_digest: None,
+            marker: true,
+            log_position: Some("0/16B3748".into()),
+            images: vec![],
+            details: Value::Null,
+        };
+        let e = SourceEvidence::of_commit("postgres", "conn1", "public.orders", &c, serde_json::json!({ "server_version": 160004 }), Some("ask the source".into())).to_value();
+        assert_eq!(e["commit_id"], "4711");
+        assert_eq!(e["log_position"], "0/16B3748");
+        assert_eq!(e["evidence"], "marker row and transaction id");
+        for k in ["target", "connection", "object", "commit_id", "committed_at", "log_position", "snapshot", "evidence", "check", "details"] {
+            assert!(e.get(k).is_some(), "{k}");
+        }
     }
 
     #[test]

@@ -655,8 +655,10 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         json!({ "changeset": id, "state": cs_state, "proposer": proposer, "decided_by": decided_by, "separation": separation, "self_approved": separation == "self",
                 "base_revision": v["base_revision"], "applied_revision": revision, "digest": v["digest"], "tables": v["effect"], "op": v["op"], "reason": v["reason"],
                 "premises_digest": v["premises_digest"], "figures": v["figures"],
-                // Written back to a linked table's source (E2): its transaction id there.
+                // Written back to a linked table's source (E2): its transaction id there, and the
+                // source's own commit evidence in the shape every target shares.
                 "source": if v["writeback"].is_null() { Value::Null } else { v["writeback"].clone() },
+                "source_evidence": v["writeback"]["source_evidence"].clone(),
                 "policy": route.rule.as_ref().map(|r| json!({ "rule": r.id, "name": r.name, "action": r.action, "digest": r.digest() })),
                 "approvals": approvals.iter().map(|a| json!({ "approver": a.approver, "role": a.role, "at_ms": a.at_ms })).collect::<Vec<_>>(),
                 "sample": sample_block,
@@ -824,7 +826,8 @@ pub async fn revert(state: &Shared, p: &Principal, workbook: &str, id: &str) -> 
         Some(&space.id),
         Some(workbook),
         &p.actor(),
-        json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source }),
+        json!({ "changeset": id, "state": "reverted", "reverted_by": p.actor(), "applied_revision": v["applied_revision"], "source": source,
+                "source_evidence": source.as_ref().map(|s| s["source_evidence"].clone()) }),
     );
     let mut v = v;
     if let Some(s) = source {

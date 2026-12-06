@@ -620,6 +620,7 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
     let kind = conn.config.kind();
     let body = json!({ "action": "source_refreshed", "table": out.table, "link": link.id, "mode": "full", "inserted": out.inserted, "updated": out.updated, "deleted": out.deleted,
                        "source_ref": { "connection": conn.id, "kind": kind, "source": link.qualified(), "snapshot": read.snapshot, "rows": read.source_rows, "read": read.rows },
+                       "source_evidence": super::sources::read_evidence(&kind, &conn.id, &link.qualified(), Some(read.snapshot.as_str()), read.source_rows),
                        "revision": revision, "replay": read.replay });
     let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
     if changed || actor != "schedule" {
@@ -697,6 +698,14 @@ impl ChangeTarget for AnyTarget {
 
     async fn revert(&mut self, applied: &WritebackRows, intent: &mut Intent<'_>) -> Result<TargetCommit> {
         each!(self, t => t.revert(applied, intent).await)
+    }
+
+    fn evidence_details(&self) -> serde_json::Value {
+        each!(self, t => t.evidence_details())
+    }
+
+    fn evidence_check(&self, workbook: &str, changeset: &str, commit_id: &str) -> Option<String> {
+        each!(self, t => t.evidence_check(workbook, changeset, commit_id))
     }
 }
 

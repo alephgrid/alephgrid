@@ -87,12 +87,20 @@ export type ChangesetView = {
 export type SourceWrite = {
   table: string; transaction: string | null; inserted?: number; updated?: number; deleted?: number; method?: string; status: string;
   at_ms?: number | null; rows_digest?: string; returned_digest?: string | null; marker?: boolean; log_position?: string | null; evidence?: string; recovered?: boolean;
+  /** The source's own commit evidence, the same fields for every target (Postgres: the transaction id, its commit time and the WAL position). */
+  source_evidence?: SourceEvidence;
   /** Which guards ran: the rows the change only read, checked at the source or only in the copy. */
   guards?: {
     isolation?: string; premises_in_copy?: number;
     reads_at_source?: { table: string; source: string; rows: number; whole: boolean; held: string }[];
     reads_in_copy_only?: { table: string; source: string; why: string }[];
   };
+};
+
+/** What a receipt keeps of a commit at (or a read of) an external target, so it can be checked there. */
+export type SourceEvidence = {
+  target: string; connection: string; object: string; commit_id?: string | null; committed_at?: string | null;
+  log_position?: string | null; snapshot?: string | null; evidence: string; check?: string | null; details?: Record<string, unknown> | null;
 };
 
 export type InboxItem = {

@@ -702,6 +702,22 @@ depend on what holds the data. Postgres is the first implementation (`PostgresTa
   returned, each conditional on every cell still holding the value the apply left.
 - `applied(changeset)` and `status(commit_id)`: what the reconciler asks after a crash: does the
   target hold this changeset's marker, did this commit commit.
+- `evidence_details()` and `evidence_check(workbook, changeset, commit_id)` (defaults: none):
+  facts particular to the target and how an auditor checks a commit there.
+
+**Source evidence in receipts.** Every receipt that touched an external target carries
+`source_evidence`, one shape for all targets (`targets.rs`, `SourceEvidence`): `target`,
+`connection`, `object`, `commit_id` (Postgres: the `xid8` transaction id; later a warehouse
+query or job id, a record store's request id), `committed_at` by the target's clock,
+`log_position` (Postgres: the WAL position right after the commit), `snapshot` (reads),
+`evidence` (how the ledger knows: `marker row and transaction id`, `transaction status`,
+`snapshot marker and row count`), `check` (the query an auditor runs at the source) and
+`details` (Postgres: server version, database, marker table, isolation). It is in the `change`
+receipt of an applied write-back, the `decision` receipt of its revert, the receipt of a write
+the workbook could not record, every reconciler settlement (`recovered: true`) and the `read`
+receipts of linking and refreshing. The same record is kept in the workbook
+(`_rf_writebacks`), so the evidence travels with it. Tamper evidence then rests on two systems:
+an auditor checks the receipt against the source's own marker row and transaction status.
 
 A target sees rows, never the operation: every changed row by key, before- and after-image as
 text (`WritebackRows`). Errors keep one meaning everywhere: `SourceMoved` makes the changeset
