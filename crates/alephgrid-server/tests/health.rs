@@ -281,7 +281,9 @@ async fn metrics_follow_workbook_lifecycle_events_with_bounded_labels() {
         ("tool", &tools),
         ("event", &["proposed", "applied", "rejected", "stale", "withdrawn", "reverted", "other"]),
         ("reason", &["incompatible", "capacity", "quota", "owned_elsewhere", "startup_failed", "cancelled", "lost", "deleted", "evicted", "requested", "shutdown", "restarting"]),
-        ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off", "ok", "failed", "stale"]),
+        // Allocations, scheduled backups and receipt self-verification (`pending` until the
+        // first run ends).
+        ("state", &["requested", "starting", "running", "ready", "draining", "held", "released", "off", "pending", "ok", "failed", "stale"]),
         ("class", &["interactive", "bulk"]),
         ("lane", &["read", "write"]),
         ("outcome", &["ok", "failed", "cancelled", "deadline_exceeded", "rejected", "refused"]),
