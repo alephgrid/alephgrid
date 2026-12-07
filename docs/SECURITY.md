@@ -392,6 +392,45 @@ the browser). A log that shrank, or another root for a size it saw, is shown as 
 KEY` checks an exported ledger against a checkpoint: its first `size` receipts must rebuild the
 checkpoint's root.
 
+### Public receipt page
+
+**Copy verify link** on the receipt card gives `/verify/r/<hash>`: a page anyone with the link
+can open, without signing in. It loads its own small script, not the app. Its data comes from
+`GET /api/verify/<hash>` (governance/verify.rs).
+
+What it shows: the receipt's kind in words (applied change, revert, rejection, approval on the
+way), its time and number, what happened in one sentence, the approval rule in words with the
+rule's digest, the signer and the proposer as labels (`Person 7F3A-21C9`), the target system's
+commit evidence (its transaction or job id, commit time and log position), the checkpoint's
+witnesses and the public anchors of sealed checkpoints that hold it.
+
+What the browser checks itself (SHA-256 and Ed25519 through WebCrypto, the same steps as
+`alephgrid-auth`'s `merkle.rs` and `note.rs`, tested against a vector they make): that the log
+entry names this receipt's hash, number, time and kind; that the inclusion proof leads from that
+entry to the latest published checkpoint's root; that the checkpoint is signed with the log key;
+that the first checkpoint to hold the receipt is a prefix of the latest (the log was only
+appended to since); and each witness's cosignature. A browser without Ed25519 says it could not
+check the signatures; it never claims they passed.
+
+What it takes on the server's word: the words about the receipt come from the receipt's body,
+which the page does not get, and the log key comes from the same server (the page prints it, to
+compare with a copy held elsewhere). The proof file and `alephgrid receipts verify-proof` check
+the rest offline.
+
+What it hides: names, emails, data, values, workbook and table names, rule names, connection ids,
+hosts, users and database names. The log entry the browser hashes holds the space, workbook and
+actor as the server's random ids (`user:<16 hex>`, `agent:<id>`), never an email or a name. Labels
+are the first eight hex digits of the server's keyed hash of the actor: stable per party, not
+reversible without the server's key. An owner may turn on **Show workbook and table names on
+public receipts** for a space (`public_receipt_names`, off by default, audited as
+`space_public_receipts_changed`); then the page also names the workbook, its tables, the rule and
+the written object.
+
+What it refuses: only the full 64-hex receipt hash finds a receipt. A prefix, a number, an
+unknown or malformed hash, and a receipt that is not public (agent reads, evidence downloads,
+token exchanges, key changes) all get the same 404 `{"error":"not found"}`. Each client address
+may ask 60 times a minute (429 with `Retry-After` after that).
+
 ### Witnesses
 
 A witness is a small service the customer runs: `alephgrid witness init --dir DIR --name NAME`
