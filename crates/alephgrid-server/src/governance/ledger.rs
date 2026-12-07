@@ -83,6 +83,19 @@ pub struct Receipt {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_sig: Option<String>,
+    /// 16 random bytes (hex) that blind the space, workbook and actor in the receipt's log
+    /// leaf (`tlog::leaf_entry`, v2). Whoever holds the receipt can recompute the leaf; the
+    /// leaf alone does not show the ids. Absent on entries written before it existed (v1).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_salt: Option<String>,
+}
+
+/// A fresh `id_salt`.
+pub fn new_id_salt() -> Result<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| anyhow!("random source: {e}"))?;
+    Ok(alephgrid_auth::hex(&b))
 }
 
 /// The hash of an entry: SHA-256 of `prev`, a newline and `body`.
@@ -422,9 +435,10 @@ impl Ledger {
             let sig = alephgrid_auth::hex(&self.key.sign(hash.as_bytes()).to_bytes());
             let pq_sig = alephgrid_auth::hex(&self.pq.sign(PQ_CONTEXT, hash.as_bytes())?);
             let at = crate::auth::now_ms();
+            let id_salt = new_id_salt()?;
             c.execute(
-                "INSERT INTO receipts (seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![seq as i64, at as i64, kind, space, workbook, actor, body, prev, hash, ALG, self.kid, sig, PQ_ALG, self.pq_kid, pq_sig],
+                "INSERT INTO receipts (seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig, id_salt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![seq as i64, at as i64, kind, space, workbook, actor, body, prev, hash, ALG, self.kid, sig, PQ_ALG, self.pq_kid, pq_sig, id_salt],
             )?;
             let r = Receipt {
                 seq,
@@ -442,6 +456,7 @@ impl Ledger {
                 pq_alg: Some(PQ_ALG.into()),
                 pq_kid: Some(self.pq_kid.clone()),
                 pq_sig: Some(pq_sig),
+                id_salt: Some(id_salt),
             };
             crate::governance::tlog::append_receipt(c, &r)?;
             Ok(r)
@@ -530,7 +545,7 @@ pub fn by_hash(store: &Store, hash: &str) -> Result<Option<Receipt>> {
 
 fn select(store: &Store, filter: &str, p: &[&dyn duckdb::ToSql]) -> Result<Vec<Receipt>> {
     store.txn(|c| {
-        let mut s = c.prepare(&format!("SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig FROM receipts {filter}"))?;
+        let mut s = c.prepare(&format!("SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig, id_salt FROM receipts {filter}"))?;
         let rows = s.query_map(p, |r| {
             Ok(Receipt {
                 seq: r.get::<_, i64>(0)? as u64,
@@ -548,6 +563,7 @@ fn select(store: &Store, filter: &str, p: &[&dyn duckdb::ToSql]) -> Result<Vec<R
                 pq_alg: r.get(12)?,
                 pq_kid: r.get(13)?,
                 pq_sig: r.get(14)?,
+                id_salt: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
@@ -815,6 +831,9 @@ pub struct ChainEntry {
     /// against a checkpoint without showing what the stub says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leaf_hash: Option<String>,
+    /// A full entry's `Receipt::id_salt`, to recompute its (v2) leaf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_salt: Option<String>,
 }
 
 impl ChainEntry {
@@ -836,6 +855,7 @@ impl ChainEntry {
             pq_kid: r.pq_kid.clone(),
             pq_sig: r.pq_sig.clone(),
             leaf_hash: None,
+            id_salt: r.id_salt.clone(),
         }
     }
 
@@ -857,6 +877,7 @@ impl ChainEntry {
             pq_kid: None,
             pq_sig: None,
             leaf_hash: None,
+            id_salt: None,
         }
     }
 
@@ -871,7 +892,7 @@ impl ChainEntry {
         match (&self.body, &self.leaf_hash) {
             (Some(_), _) => {
                 let (Some(at), Some(kind), Some(actor)) = (self.at_ms, &self.kind, &self.actor) else { bail!("entry {}: a full entry without its time, kind or actor", self.seq) };
-                let entry = crate::governance::tlog::leaf_entry_of(self.seq, at, kind, self.space_id.as_deref(), self.workbook.as_deref(), actor, &self.hash);
+                let entry = crate::governance::tlog::leaf_entry_of(self.seq, at, kind, self.space_id.as_deref(), self.workbook.as_deref(), actor, &self.hash, self.id_salt.as_deref());
                 Ok(alephgrid_auth::merkle::leaf_hash(entry.as_bytes()))
             }
             (None, Some(h)) => alephgrid_auth::merkle::unhex_hash(h),

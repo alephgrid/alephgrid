@@ -27,7 +27,8 @@ export type Hello = { event: "hello"; session: number; workbook: WorkbookMeta; r
 export type PublicVerification = { receipt: PublicReceipt, 
 /**
  * The receipt's log entry, exactly the text hashed into the Merkle leaf
- * (`tlog::leaf_entry`): sequence, time, kind, opaque space, workbook and actor ids, hash.
+ * (`tlog::leaf_entry`): sequence, time, kind, hash, and the salted fingerprint of the
+ * space, workbook and actor (the salt is not sent). v1 entries name those ids.
  */
 leaf: string, 
 /**

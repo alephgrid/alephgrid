@@ -297,7 +297,16 @@ async fn the_public_receipt_page_shows_no_names_and_hides_what_is_not_public() {
     for hidden in ["Quarter close", "invoices_secret", "conn_secret", "Invoice rule", "cs_secret", "db.internal", "writer"] {
         assert!(!text.contains(hidden), "{hidden} leaked: {text}");
     }
+    // Nor internal ids, which members see in the app: the log entry carries only their salted
+    // fingerprint, and the page never gets the salt.
+    let salt = change.id_salt.clone().expect("new receipts carry an id salt");
+    for id in ["user:u1", "agent:a1", space.as_str(), wb.as_str(), salt.as_str()] {
+        assert!(!text.contains(id), "{id} leaked: {text}");
+    }
     let v: Value = serde_json::from_str(&text).unwrap();
+    let entry: Value = serde_json::from_str(v["leaf"].as_str().unwrap()).unwrap();
+    assert_eq!(entry["type"], "alephgrid-receipt/v2");
+    assert_eq!(entry["ids"], alephgrid_server::governance::tlog::leaf_ids(&salt, Some(&space), Some(&wb), "user:u1"));
     assert_eq!(v["receipt"]["kind_text"], "Applied change");
     assert_eq!(v["receipt"]["signer"]["kind"], "person");
     assert_eq!(v["receipt"]["commit"]["commit_id"], "4711");

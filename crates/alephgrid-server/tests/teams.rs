@@ -1535,6 +1535,13 @@ async fn auditors_read_and_export_evidence_but_change_nothing() {
     assert!(e.contains("permission"), "{e}");
     ws.close().await;
 
+    // Receipts in the period, so the pack's run of receipts must rebuild the log's root (their
+    // leaves are v2, with salted ids).
+    for actor in ["user:u1", "agent:a1"] {
+        let r = t.server.state.auth.receipt("change", Some(&alpha), Some(&wa), actor, json!({ "changeset": "cs_pack", "state": "applied" })).unwrap();
+        assert!(r.id_salt.is_some());
+    }
+
     // The space's pack downloads and verifies offline; a changed file is caught.
     let res = auditor
         .http
@@ -1559,6 +1566,14 @@ async fn auditors_read_and_export_evidence_but_change_nothing() {
     }
     assert!(unzipped.join("changesets").join(format!("{wa}.json")).is_file());
     assert!(!unzipped.join("changesets").join(format!("{wb}.json")).exists(), "nothing of another space");
+    // The pack's own Python checker agrees, the receipt log included (v2 leaves, salted ids).
+    if let Ok(out) = std::process::Command::new("python3").arg("verify_receipts.py").current_dir(&unzipped).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "verify_receipts.py: {text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("the log's checkpoint rebuilt from them"), "{text}");
+    } else {
+        eprintln!("skipped verify_receipts.py: python3 is not installed");
+    }
     std::fs::write(unzipped.join("decisions.json"), b"{}").unwrap();
     let tampered = alephgrid_server::governance::evidence::verify_pack(&unzipped, None).unwrap();
     assert!(tampered.problems.iter().any(|p| p.contains("decisions.json")), "{:?}", tampered.problems);

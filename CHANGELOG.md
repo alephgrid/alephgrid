@@ -142,6 +142,11 @@ feature included.
   The public keys are at `/.well-known/alephgrid/receipts.pub`. `alephgrid receipts verify`
   checks an export offline; `alephgrid receipts export` writes JSONL or OpenLineage events.
 - **Anchoring.** `--anchor-url` posts the chain's signed head every `--anchor-minutes` (10).
+- **Public receipt page.** `/verify/r/<hash>` lets anyone with the link check a change or
+  decision receipt in the browser, without signing in. The page shows no names, and no internal
+  ids either: from this version a receipt's log entry (`alephgrid-receipt/v2`) holds a salted
+  fingerprint of its space, workbook and actor, and the salt stays with the receipt. Receipts
+  written earlier keep their v1 entries, which name those ids.
 - **Evidence packs.** Owners and auditors export a workbook's or a space's receipts,
   changesets with redlines, decisions, approvals, rules, checks, locks, history and audit
   events for a period, with a signed manifest, a README and a Python checker

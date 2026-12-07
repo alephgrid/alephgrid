@@ -1522,7 +1522,7 @@ fn gather(state: &Shared, space: &Space, from: u64, to: u64, workbooks: Vec<Work
     // The space's receipts of the period.
     let receipts: Vec<Receipt> = store.txn(|c| {
         let mut s = c.prepare(
-            "SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig FROM receipts
+            "SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig, id_salt FROM receipts
              WHERE at_ms BETWEEN ? AND ? ORDER BY seq LIMIT ?",
         )?;
         let rows = s.query_map(duckdb::params![from as i64, to as i64, MAX_RECEIPTS], |r| {
@@ -1542,6 +1542,7 @@ fn gather(state: &Shared, space: &Space, from: u64, to: u64, workbooks: Vec<Work
                 pq_alg: r.get(12)?,
                 pq_kid: r.get(13)?,
                 pq_sig: r.get(14)?,
+                id_salt: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
@@ -2022,6 +2023,7 @@ mod tests {
             pq_alg: None,
             pq_kid: None,
             pq_sig: None,
+            id_salt: None,
         }
     }
 

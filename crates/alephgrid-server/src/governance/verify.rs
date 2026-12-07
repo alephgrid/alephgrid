@@ -10,7 +10,10 @@
 //! What it never sends: names, emails, data, values, connection details. Workbook names, table
 //! names and the approval rule's name only when the space's owner turned on "Show workbook and
 //! table names on public receipts" (`public_receipt_names`). People and agents appear as
-//! labels made with the server's keyed hash: stable per party, not reversible.
+//! labels made with the server's keyed hash: stable per party, not reversible. The log entry
+//! the browser hashes carries no ids either, only their salted fingerprint, and the page never
+//! gets the salt (`tlog::leaf_ids`), so knowing the server's internal ids does not help match
+//! a receipt to a person.
 //!
 //! Only the full receipt hash finds a receipt. Unknown, malformed and non-public receipts
 //! (agent reads, evidence downloads, key changes) get the same "not found". Each client may
@@ -205,7 +208,8 @@ pub struct PublicAnchor {
 pub struct PublicVerification {
     pub receipt: PublicReceipt,
     /// The receipt's log entry, exactly the text hashed into the Merkle leaf
-    /// (`tlog::leaf_entry`): sequence, time, kind, opaque space, workbook and actor ids, hash.
+    /// (`tlog::leaf_entry`): sequence, time, kind, hash, and the salted fingerprint of the
+    /// space, workbook and actor (the salt is not sent). v1 entries name those ids.
     pub leaf: String,
     /// The latest published checkpoint.
     #[ts(optional)]
@@ -470,7 +474,7 @@ mod tests {
         Receipt {
             seq: 7, at_ms: 1_700_000_000_000, kind: kind.into(), space_id: Some("s1".into()), workbook: Some("w1".into()), actor: actor.into(),
             body: body.to_string(), prev: "0".repeat(64), hash: "ab".repeat(32), alg: "ed25519".into(), kid: "k".into(), sig: String::new(),
-            pq_alg: None, pq_kid: None, pq_sig: None,
+            pq_alg: None, pq_kid: None, pq_sig: None, id_salt: None,
         }
     }
 
@@ -543,7 +547,7 @@ mod tests {
     /// made by the Rust code. `UPDATE_BINDINGS=1` writes it; otherwise it must match.
     #[test]
     fn the_browser_test_vector_matches_the_rust_code() {
-        let leaves: Vec<String> = (1..=7u64).map(|i| tlog::leaf_entry_of(i, 1_700_000_000_000 + i, "change", Some("s1"), Some("w1"), "user:u1", &fake_hash(&i.to_string()))).collect();
+        let leaves: Vec<String> = (1..=7u64).map(|i| tlog::leaf_entry_of(i, 1_700_000_000_000 + i, "change", Some("s1"), Some("w1"), "user:u1", &fake_hash(&i.to_string()), Some(&format!("{i:032x}")))).collect();
         let hashes: Vec<merkle::Hash> = leaves.iter().map(|l| merkle::leaf_hash(l.as_bytes())).collect();
         fn sub(h: &[merkle::Hash], lo: usize, hi: usize) -> merkle::Hash {
             if hi - lo == 1 {

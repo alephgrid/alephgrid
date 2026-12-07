@@ -403,8 +403,15 @@ from the component that commits the change, and linked sources carry their own c
 ### Receipt log
 
 Every receipt is a leaf of an RFC 9162 Merkle tree: the leaf is the canonical JSON of its
-envelope `{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}`
-(the chain `hash` covers the body and the link), and leaf `i` is receipt `i + 1`. The tree is
+envelope `{at_ms, hash, ids, kind, seq, type: "alephgrid-receipt/v2"}` (the chain `hash` covers
+the body and the link), and leaf `i` is receipt `i + 1`. `ids` binds the space, workbook and
+actor without showing them: the hex SHA-256 of `alephgrid-leaf-ids/v1`, a newline, the receipt's
+`id_salt` (16 random bytes, hex, kept with the receipt), a newline and the canonical JSON
+`{actor, space_id, workbook}`. Whoever holds the receipt (its proof file, an evidence pack, an
+export) holds the salt and recomputes `ids`; whoever holds only the leaf cannot test guesses of
+ids against it. Receipts written before the salt existed keep their v1 leaf, which names the ids
+directly: `{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}`.
+The tree is
 written in the receipt's own transaction, as complete subtrees (`log_nodes`), so the server
 answers inclusion and consistency proofs in a few dozen lookups whatever the size. Receipts
 from before the log are added at the next start. The hash chain stays as it was.
@@ -476,9 +483,11 @@ compare with a copy held elsewhere). The proof file and `alephgrid receipts veri
 the rest offline.
 
 What it hides: names, emails, data, values, workbook and table names, rule names, connection ids,
-hosts, users and database names. The log entry the browser hashes holds the space, workbook and
-actor as the server's random ids (`user:<16 hex>`, `agent:<id>`), never an email or a name. Labels
-are the first eight hex digits of the server's keyed hash of the actor: stable per party, not
+hosts, users and database names. The log entry the browser hashes holds neither names nor ids:
+only the salted fingerprint `ids` of the space, workbook and actor, and the page never gets the
+salt. So a member who knows the server's internal ids (`user:<16 hex>`, `agent:<id>`) still
+cannot match a public receipt to a person. Receipts from before the salt (v1 leaves) show those
+ids. Labels are the first eight hex digits of the server's keyed hash of the actor: stable per party, not
 reversible without the server's key. An owner may turn on **Show workbook and table names on
 public receipts** for a space (`public_receipt_names`, off by default, audited as
 `space_public_receipts_changed`); then the page also names the workbook, its tables, the rule and

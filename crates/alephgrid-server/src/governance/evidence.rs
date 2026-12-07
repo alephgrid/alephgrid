@@ -822,7 +822,10 @@ it) and `hash = SHA-256(prev + "\n" + body)`. `sig` is an Ed25519 signature over
 reordering or editing any receipt breaks the chain.
 
 Every receipt is also a leaf of the receipt log, an RFC 9162 Merkle tree: the leaf is the canonical
-JSON of `{{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}}`. A
+JSON of `{{at_ms, hash, ids, kind, seq, type: "alephgrid-receipt/v2"}}`, where `ids` is the hex SHA-256
+of `alephgrid-leaf-ids/v1`, a newline, the receipt's `id_salt`, a newline and the canonical JSON
+`{{actor, space_id, workbook}}`. Receipts without `id_salt` (written before it existed) have the leaf
+`{{actor, at_ms, hash, kind, seq, space_id, type: "alephgrid-receipt/v1", workbook}}`. A
 checkpoint names the tree's size and root and is signed by the checkpoint key; witnesses the
 customer runs cosign only checkpoints consistent with those they saw before. The period's leaves,
 with the hashes in `log/range.json`, rebuild the checkpoint's root: the receipts here are exactly
@@ -1051,8 +1054,14 @@ if os.path.isfile(chain):
                 full += 1
                 if hashlib.sha256((e["prev"] + "\n" + e["body"]).encode("utf-8")).hexdigest() != e["hash"]:
                     problems.append("entry %d: its contents do not match its hash" % n)
-                entry = {"actor": e.get("actor"), "at_ms": e.get("at_ms"), "hash": e["hash"], "kind": e.get("kind"), "seq": n,
-                         "space_id": e.get("space_id"), "type": "alephgrid-receipt/v1", "workbook": e.get("workbook")}
+                if e.get("id_salt") is not None:
+                    ids = json.dumps({"actor": e.get("actor"), "space_id": e.get("space_id"), "workbook": e.get("workbook")},
+                                     sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                    ids = hashlib.sha256(("alephgrid-leaf-ids/v1\n" + e["id_salt"] + "\n" + ids).encode("utf-8")).hexdigest()
+                    entry = {"at_ms": e.get("at_ms"), "hash": e["hash"], "ids": ids, "kind": e.get("kind"), "seq": n, "type": "alephgrid-receipt/v2"}
+                else:
+                    entry = {"actor": e.get("actor"), "at_ms": e.get("at_ms"), "hash": e["hash"], "kind": e.get("kind"), "seq": n,
+                             "space_id": e.get("space_id"), "type": "alephgrid-receipt/v1", "workbook": e.get("workbook")}
                 if leaves is not None: leaves.append(leaf(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")))
             elif "leaf_hash" in e and leaves is not None:
                 leaves.append(bytes.fromhex(e["leaf_hash"]))

@@ -13,8 +13,11 @@
 //!   auditor or a browser that kept a checkpoint sees any rewrite of history before it.
 //!
 //! A receipt's leaf is the canonical JSON of its envelope ([`leaf_entry`]): number, time,
-//! kind, space, workbook, actor and chain hash (which covers the body and the link). Leaf
-//! `i` is receipt `i + 1`. The tree is stored as its complete subtrees (`log_nodes`: level,
+//! kind, chain hash (which covers the body and the link) and `ids`, a salted SHA-256 of the
+//! space, workbook and actor ([`leaf_ids`]). The salt (`Receipt::id_salt`) stays with the
+//! receipt, so the receipt's holders recompute the leaf, and a public leaf does not let anyone
+//! test guesses of internal ids. Receipts from before the salt keep their v1 leaf, which names
+//! the ids. Leaf `i` is receipt `i + 1`. The tree is stored as its complete subtrees (`log_nodes`: level,
 //! index, hash), written in the receipt's own transaction, so the levels 0, 8, 16, ... are the
 //! C2SP tiles served at `/log/tile/…` and every proof is a few dozen lookups.
 
@@ -33,16 +36,40 @@ use crate::state::Shared;
 
 /// Leaves per tile (C2SP tlog-tiles: tiles of height 8).
 pub const TILE_WIDTH: u64 = 256;
-/// What a leaf entry says it is.
-pub const LEAF_TYPE: &str = "alephgrid-receipt/v1";
+/// What a leaf entry says it is: v2 (salted ids) for receipts with an `id_salt`.
+pub const LEAF_TYPE: &str = "alephgrid-receipt/v2";
+/// Receipts written before `id_salt` existed: the ids in the clear.
+pub const LEAF_TYPE_V1: &str = "alephgrid-receipt/v1";
+/// The domain of [`leaf_ids`].
+const IDS_DOMAIN: &str = "alephgrid-leaf-ids/v1";
 
 /// The leaf entry of a receipt: canonical JSON (keys sorted, no spaces) of its envelope.
 pub fn leaf_entry(r: &Receipt) -> String {
-    leaf_entry_of(r.seq, r.at_ms, &r.kind, r.space_id.as_deref(), r.workbook.as_deref(), &r.actor, &r.hash)
+    leaf_entry_of(r.seq, r.at_ms, &r.kind, r.space_id.as_deref(), r.workbook.as_deref(), &r.actor, &r.hash, r.id_salt.as_deref())
 }
 
-pub fn leaf_entry_of(seq: u64, at_ms: u64, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, hash: &str) -> String {
-    json!({ "actor": actor, "at_ms": at_ms, "hash": hash, "kind": kind, "seq": seq, "space_id": space, "type": LEAF_TYPE, "workbook": workbook }).to_string()
+/// v2 with `id_salt`, v1 without.
+#[allow(clippy::too_many_arguments)]
+pub fn leaf_entry_of(seq: u64, at_ms: u64, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, hash: &str, id_salt: Option<&str>) -> String {
+    match id_salt {
+        Some(salt) => json!({ "at_ms": at_ms, "hash": hash, "ids": leaf_ids(salt, space, workbook, actor), "kind": kind, "seq": seq, "type": LEAF_TYPE }).to_string(),
+        None => json!({ "actor": actor, "at_ms": at_ms, "hash": hash, "kind": kind, "seq": seq, "space_id": space, "type": LEAF_TYPE_V1, "workbook": workbook }).to_string(),
+    }
+}
+
+/// The salted fingerprint of a receipt's space, workbook and actor: hex SHA-256 of
+/// `alephgrid-leaf-ids/v1`, a newline, the salt, a newline and the canonical JSON
+/// `{actor, space_id, workbook}`.
+pub fn leaf_ids(salt: &str, space: Option<&str>, workbook: Option<&str>, actor: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let ids = json!({ "actor": actor, "space_id": space, "workbook": workbook }).to_string();
+    let mut h = Sha256::new();
+    h.update(IDS_DOMAIN.as_bytes());
+    h.update(b"\n");
+    h.update(salt.as_bytes());
+    h.update(b"\n");
+    h.update(ids.as_bytes());
+    alephgrid_auth::hex(&h.finalize())
 }
 
 /// The tree's size: leaves written (receipts covered).
@@ -84,17 +111,17 @@ fn append_leaf(c: &Connection, index: u64, leaf: Hash) -> Result<()> {
 
 /// Add receipts `(from, to]` (by number) to the tree, in order.
 fn catch_up_range(c: &Connection, from: u64, to: u64) -> Result<u64> {
-    let mut s = c.prepare("SELECT seq, at_ms, kind, space_id, workbook, actor, hash FROM receipts WHERE seq > ? AND seq <= ? ORDER BY seq")?;
+    let mut s = c.prepare("SELECT seq, at_ms, kind, space_id, workbook, actor, hash, id_salt FROM receipts WHERE seq > ? AND seq <= ? ORDER BY seq")?;
     let rows = s.query_map(params![from as i64, to as i64], |r| {
-        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?))
+        Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?))
     })?;
     let mut expected = from + 1;
     for row in rows {
-        let (seq, at, kind, space, wb, actor, hash) = row?;
+        let (seq, at, kind, space, wb, actor, hash, salt) = row?;
         if seq != expected {
             bail!("receipt {expected} is missing: the chain has a gap, so the log cannot cover it");
         }
-        append_leaf(c, seq - 1, merkle::leaf_hash(leaf_entry_of(seq, at, &kind, space.as_deref(), wb.as_deref(), &actor, &hash).as_bytes()))?;
+        append_leaf(c, seq - 1, merkle::leaf_hash(leaf_entry_of(seq, at, &kind, space.as_deref(), wb.as_deref(), &actor, &hash, salt.as_deref()).as_bytes()))?;
         expected += 1;
     }
     Ok(expected - from - 1)
@@ -884,6 +911,26 @@ fn extend_status(state: &Shared, v: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v2_leaves_hide_the_ids_and_v1_leaves_stay_as_written() {
+        // v1: the text earlier versions hashed, byte for byte, so old trees still verify.
+        let v1 = leaf_entry_of(3, 1_700_000_000_000, "change", Some("sp1"), Some("wb1"), "user:u1", "ab", None);
+        assert_eq!(v1, r#"{"actor":"user:u1","at_ms":1700000000000,"hash":"ab","kind":"change","seq":3,"space_id":"sp1","type":"alephgrid-receipt/v1","workbook":"wb1"}"#);
+        // v2: no ids, only their fingerprint under the salt.
+        let salt = "00112233445566778899aabbccddeeff";
+        let v2 = leaf_entry_of(3, 1_700_000_000_000, "change", Some("sp1"), Some("wb1"), "user:u1", "ab", Some(salt));
+        for id in ["user:u1", "sp1", "wb1", salt] {
+            assert!(!v2.contains(id), "{id} in {v2}");
+        }
+        let ids = leaf_ids(salt, Some("sp1"), Some("wb1"), "user:u1");
+        assert_eq!(v2, format!(r#"{{"at_ms":1700000000000,"hash":"ab","ids":"{ids}","kind":"change","seq":3,"type":"alephgrid-receipt/v2"}}"#));
+        // Each id, and the salt, changes the fingerprint.
+        assert_ne!(ids, leaf_ids(salt, Some("sp1"), Some("wb1"), "user:u2"));
+        assert_ne!(ids, leaf_ids(salt, Some("sp2"), Some("wb1"), "user:u1"));
+        assert_ne!(ids, leaf_ids(salt, Some("sp1"), None, "user:u1"));
+        assert_ne!(ids, leaf_ids("ffeeddccbbaa99887766554433221100", Some("sp1"), Some("wb1"), "user:u1"));
+    }
 
     #[test]
     fn tile_paths_parse_as_c2sp_writes_them() {

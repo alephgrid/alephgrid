@@ -164,7 +164,9 @@ async function run(): Promise<void> {
       v.log_key ? h("p", {}, "The log key also comes from this server. Compare it with a copy you hold: ", h("span", { class: "vr-mono" }, v.log_key.verifier_key)) : null,
       h("p", {}, "To check without this server, ask for the proof file and run ", h("span", { class: "vr-mono" }, "alephgrid receipts verify-proof"), ".")),
     h("details", {}, h("summary", {}, "The log entry this browser hashed"),
-      h("p", { class: "vr-muted" }, "It holds random ids for the space, the workbook and the signer, never names."),
+      h("p", { class: "vr-muted" }, entry.ids !== undefined
+        ? "It holds a salted fingerprint of the space, the workbook and the signer: no names and no ids. The salt stays with the receipt's holders."
+        : "It holds random ids for the space, the workbook and the signer, never names."),
       h("pre", { class: "vr-mono" }, v.leaf)),
     h("p", { class: "vr-muted vr-foot" }, "Receipt ", h("span", { class: "vr-mono" }, r.hash)),
   );
