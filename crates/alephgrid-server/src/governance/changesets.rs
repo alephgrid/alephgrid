@@ -155,7 +155,11 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     let op = p.op.clone();
     // The run it belongs to: the agent's label, or the session's run id, so a person can revert
     // a whole run (`revert_run`).
-    let run_label = Some(super::runs::touch(&conn.id, p.run.as_deref()));
+    // Runs live in the control database, so the run id is the same on every node.
+    let run_label = {
+        let (s, c, l) = (state.clone(), conn.id.clone(), p.run.clone());
+        Some(tokio::task::spawn_blocking(move || super::runs::touch(&s.auth.store, &c, l.as_deref())).await?)
+    };
     let (title, rationale, op_id, supersedes, run, taint) = (p.title.trim().to_string(), p.rationale.clone(), p.operation_id.clone(), p.supersedes.clone(), run_label, p.taint.clone());
     let who = proposer.clone();
     // The space's approval rules (control database), asked once the effect is known.
@@ -175,10 +179,9 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     // it read (read proof, I1). The connection's exposure budgets for this workbook (F3):
     // their valuations run in the preview.
     let (run_id, premises, dropped, valuations, reads) = {
-        let (s, c, l, w) = (state.clone(), conn.id.clone(), p.run.clone(), workbook.to_string());
+        let (s, c, r, w) = (state.clone(), conn.id.clone(), run.clone().unwrap_or_default(), workbook.to_string());
         type Loaded = (String, Vec<alephgrid_core::Premise>, usize, Vec<alephgrid_core::Valuation>, super::readproof::RunReads);
         tokio::task::spawn_blocking(move || -> Result<Loaded> {
-            let r = super::runs::touch(&s.auth.store, &c, l.as_deref());
             let (premises, dropped) = super::premises::for_proposal(&s, &c, &r, &w)?;
             let owners = s.auth.store.agent(&c)?.map(|(a, _)| super::exposure::owners(&a)).unwrap_or_else(|| vec![c.clone()]);
             let budgets = super::exposure::budgets_of(&s.auth.store, &owners)?;
