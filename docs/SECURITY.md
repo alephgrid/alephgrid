@@ -326,6 +326,47 @@ Exporting a pack is audited (`evidence_exported`, with the manifest's digest) an
 `evidence` receipt naming that digest, so the ledger records which packs were given out. The
 response carries the receipt's number in `X-Alephgrid-Receipt`.
 
+### Assurance report
+
+The Agent Change Assurance Report is the short form of a pack: one signed HTML file, one to
+three printed pages, for a space and a period. It holds counts and ids only, never table
+names, column names or cell values. Owners and auditors make it from the space menu
+(*Assurance report…*, the current quarter by default), with
+`GET /api/spaces/{id}/assurance?from=MS&to=MS`, or from the command line:
+
+```sh
+export ALEPHGRID_SESSION=…   # your session cookie's value; single-user mode needs none on this machine
+alephgrid assurance report --space SPACE_ID --from 2026-10-01 --to 2026-12-31 --out report.html \
+  [--url http://127.0.0.1:7878] [--origin https://grid.example.com]
+alephgrid assurance verify report.html --key evidence.pub
+```
+
+Anyone else, members of the space included, gets "not found". Days are UTC and both are
+included. In order, the report gives:
+
+| Section | Where the numbers come from |
+| --- | --- |
+| Period, space, time made, evidence key ids | The request and the evidence key |
+| Agent changes | Proposed: changesets agents created in the period (each workbook's records). Applied, auto-approved, rejected, reverted, stale, withdrawn: receipts of that outcome in the period, each changeset once. Pending: changesets waiting when the report is made. The trust bar of each `auto_approve` rule |
+| Who could decide | People per role (each at their highest role, organization and instance admins as owners), groups, and the deciding role |
+| Separation of duties | Held or not, and the violations. A violation is an approval by the person the proposing agent acts for, an approval by the proposer itself, or one person giving two of the approvals a rule asks for on one changeset and effect digest. It is computed from the applying and approval receipts and `changeset_approvals`. Approvals in single-user mode cannot show separation and are counted apart |
+| Rules in force | The approval rules now (action, what they match as counts, terms, digest) and how many times they changed in the period |
+| Checks and period locks | Checks run with the period's proposals, checks run again when the report is made, and each lock verified against its proof then |
+| Exposure and sampling | Budgets, changesets that drew on them, the highest use now; each sampled sign-off of the period and its result |
+| History integrity | Log checkpoints of the period: each signature and root checked, the consistency proof from the first to the last verified when the report is made, witness cosignatures and public anchors. It says so when there are none |
+| Notable exceptions | Stale changesets, write-backs with an unknown outcome and drift flags, by id (up to five each) |
+| Verify links | Five receipts of the period's agent changes, drawn from the root of the period's last checkpoint (receipt i is SHA-256(root:i) modulo the count), so the server cannot pick them: `<public address>/verify/r/<receipt hash>` |
+
+**How it is signed.** The data is embedded as JSON in
+`<script type="application/json" id="assurance-data">`. The digest is the SHA-256 of exactly the
+text inside that element. The evidence key signs `alephgrid-assurance\n` followed by the digest
+in hex, with Ed25519 and ML-DSA-65; the signatures, key ids and public keys are in the
+`assurance-signature` element. `alephgrid assurance verify` checks the digest and both
+signatures (against `--key`, the server's `/.well-known/alephgrid/evidence.pub`, or else the key
+in the file), then draws the page again from the data and compares it byte for byte, so an
+edited number on the page fails too. Making a report is audited (`assurance_report_exported`)
+and appends an `evidence` receipt naming the digest (`X-Alephgrid-Receipt`, `X-Alephgrid-Digest`).
+
 ## Tamper evidence
 
 A hash chain signed by the server proves only that the server's story is consistent with
