@@ -20,7 +20,7 @@ fn xlsx_downloads_say_what_they_leave_out_or_replace() {
     let has = |needle: &str| notes.iter().any(|n| n.contains(needle));
     assert!(has("Report!B1: the table formula =SUM(orders[amount]) is exported as its value \"150\""), "{notes:?}");
     assert!(has("Report!A2: =SORT(A10:A12) is a dynamic array formula"), "{notes:?}");
-    assert!(has("table orders (2 rows) is not in the file"), "{notes:?}");
+    assert!(has("1 table(s) are in the file only when you include tables"), "{notes:?}");
     if let Some(f) = foreign {
         assert!(has(&format!("Report!A21: {f} is not an Excel function")), "{notes:?}");
     }
