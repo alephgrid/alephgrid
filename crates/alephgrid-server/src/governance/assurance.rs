@@ -1883,19 +1883,37 @@ pub fn day_start(s: &str) -> Result<u64> {
 }
 
 const USAGE: &str = "usage: alephgrid assurance report --space ID --from YYYY-MM-DD --to YYYY-MM-DD --out FILE [--url URL] [--origin URL]
+       alephgrid assurance report --data-dir DIR --space ID --from YYYY-MM-DD --to YYYY-MM-DD --out FILE [--origin URL] [server flags]
        alephgrid assurance verify FILE [--key EVIDENCE_PUB] [--json]
-  report: asks a running server (--url, default $ALEPHGRID_URL or http://127.0.0.1:7878) as an owner
-          or auditor of the space. Sign in with a browser and pass the session cookie's value in
-          $ALEPHGRID_SESSION; in single-user mode, $ALEPHGRID_LOCAL_SECRET or nothing on this machine.
-          Days are UTC and both are included. --origin: the public address for verify links when the
-          server has none configured.
-  verify: checks the digest, the evidence key's signatures and that the page is what its data draws.
-          --key: the server's /.well-known/alephgrid/evidence.pub (the JSON document or its hex key).";
+
+report: makes the signed Agent Change Assurance Report of a space for a period. Days are UTC and
+both are included. Making one is recorded as a receipt. There are two ways to make it.
+
+  From a running server (--url, default $ALEPHGRID_URL or http://127.0.0.1:7878).
+    You must be an owner or auditor of the space. Sign in with a browser and put the session
+    cookie's value in $ALEPHGRID_SESSION. In single-user mode, use $ALEPHGRID_LOCAL_SECRET, or
+    nothing on this machine. --origin: the public address for verify links, when the server
+    has none configured.
+
+  From a stopped server's data directory (--data-dir DIR).
+    It reads the control database and the workbooks on this machine, and signs with the
+    evidence key in DIR/.control/keys/. Give it the flags or environment the server runs with
+    (witnesses, anchors, --public-url, the master key). It refuses while a server uses DIR.
+    Verify links go to --origin, else the server's public URL, else http://127.0.0.1:<port>;
+    it prints which.
+
+verify: checks the digest, the evidence key's signatures, and that the page is what its data
+draws. --key: the server's /.well-known/alephgrid/evidence.pub (the JSON document or its hex
+key). Without it, the key inside the file is used.";
 
 pub async fn command(args: Vec<String>) -> Result<()> {
     let mut it = args.into_iter();
     let sub = it.next().ok_or_else(|| anyhow!(USAGE))?;
     let rest: Vec<String> = it.collect();
+    if matches!(sub.as_str(), "help" | "--help" | "-h") || rest.iter().any(|a| a == "--help" || a == "-h") {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let flag = |name: &str| rest.iter().position(|a| a == name).and_then(|i| rest.get(i + 1)).cloned();
     match sub.as_str() {
         "report" => {
