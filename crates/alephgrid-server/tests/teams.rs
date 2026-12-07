@@ -1567,3 +1567,41 @@ async fn auditors_read_and_export_evidence_but_change_nothing() {
     assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "evidence_exported"), "{audit}");
     t.server.stop().await;
 }
+
+/// The assurance report is for the space's owners and auditors: anyone else, members of the
+/// space included, gets "not found". It downloads as signed HTML that verifies offline, and
+/// making it leaves a receipt.
+#[tokio::test(flavor = "multi_thread")]
+async fn assurance_report_is_for_owners_and_auditors() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (alpha, beta, org) = (t.alpha.clone(), t.beta.clone(), t.org.clone());
+    let code = t.admin.invite(&org, "auditor@example.com", Some(&alpha), Some("auditor")).await;
+    let auditor = t.server.accept(&code, "auditor", PASSWORD).await;
+    let path = format!("/api/spaces/{alpha}/assurance");
+    for (who, s) in [("viewer", &t.viewer), ("editor", &t.editor)] {
+        assert_eq!(s.get(&path).await.0, 404, "a {who} gets not found");
+    }
+    assert_eq!(auditor.get(&format!("/api/spaces/{beta}/assurance")).await.0, 404, "another space is not found");
+    assert_eq!(auditor.get("/api/spaces/sp_none/assurance").await.0, 404);
+    let res = auditor
+        .http
+        .get(auditor.url(&format!("{path}?origin=https://grid.example.com")))
+        .header("Cookie", format!("alephgrid_session={}", auditor.cookie.clone().unwrap()))
+        .header("Origin", format!("http://{}", auditor.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(res.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    assert!(res.headers().contains_key("x-alephgrid-receipt"), "making it leaves a receipt");
+    let html = res.text().await.unwrap();
+    let c = alephgrid_server::governance::assurance::verify_html(&html, None).unwrap();
+    assert!(c.problems.is_empty(), "{:?}", c.problems);
+    assert_eq!((c.signatures, c.space.as_str()), (2, alpha.as_str()));
+    let (_, key) = t.owner.get("/.well-known/alephgrid/evidence.pub").await;
+    assert!(alephgrid_server::governance::assurance::verify_html(&html, Some(&key)).unwrap().problems.is_empty());
+    assert_eq!(t.owner.get(&format!("{path}?from=10&to=5")).await.0, 400);
+    t.server.stop().await;
+}
