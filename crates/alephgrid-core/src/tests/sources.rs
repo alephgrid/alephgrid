@@ -31,7 +31,7 @@ fn linked() -> (TempWb, String) {
 }
 
 fn ids_of(t: &mut TempWb, cond: &str) -> Vec<serde_json::Value> {
-    t.wb.run_query(&format!("SELECT _rf_id FROM orders WHERE {cond} ORDER BY id"), &[], 1000).unwrap().rows.into_iter().map(|r| r[0].clone()).collect()
+    t.wb.run_query(&format!("SELECT _rf_id AS rid FROM orders WHERE {cond} ORDER BY id"), &[], 1000).unwrap().rows.into_iter().map(|r| r[0].clone()).collect()
 }
 
 #[test]

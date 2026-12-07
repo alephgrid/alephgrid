@@ -181,7 +181,7 @@ fn a_seed_draws_the_same_stratified_sample_again() {
 #[test]
 fn provenance_follows_writers_and_outcomes() {
     let mut t = setup();
-    let id_of = |t: &TempWb, id: i64| -> i64 { t.wb.run_query(&format!("SELECT _rf_id FROM t WHERE id = {id}"), &[], 1).unwrap().rows[0][0].as_i64().unwrap() };
+    let id_of = |t: &TempWb, id: i64| -> i64 { t.wb.run_query(&format!("SELECT _rf_id AS rid FROM t WHERE id = {id}"), &[], 1).unwrap().rows[0][0].as_i64().unwrap() };
     let writer = |t: &TempWb, rid: i64, col: &str| t.wb.provenance_of("t", rid).unwrap().into_iter().find(|p| p.0 == col).map(|p| (p.1, p.2));
     // A person sets a cell.
     t.wb.acting_as("user:pat", |wb| wb.sql_change("UPDATE t SET region = 'west' WHERE id = 7", &[])).unwrap();
