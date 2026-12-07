@@ -106,7 +106,9 @@ feature included.
 - **Approval rules per space**, first match wins: `require` several people with a role,
   `block`, or `auto_approve` within limits (off until an owner adds a rule; never deletes,
   runs that read free text, failing checks, write-back, or more rows than its ceiling). Rule
-  changes need an owner with a recent sign-in and leave a receipt.
+  changes need an owner with a recent sign-in and leave a receipt. Rules can match amounts,
+  for example "two approvers when any payment touched is 10,000 or more": the largest value
+  of a column among the rows a change touches, valued on the reviewed rows.
 - **Sampled sign-off.** A rule can ask that a large change be approved after a person checks a
   random sample of its rows. The seed is committed in the receipt ledger after the change is
   proposed; the decision receipt reveals it with the rows, the marks and the math.

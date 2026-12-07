@@ -28,6 +28,7 @@ export function describeRule(r: PolicyRule): string {
   if (m.columns.length) when.push(`changes ${list(m.columns)}`);
   if (m.min_rows !== undefined) when.push(`at least ${m.min_rows.toLocaleString()} rows`);
   if (m.max_rows !== undefined) when.push(`at most ${m.max_rows.toLocaleString()} rows`);
+  if (m.amount) when.push(amountWords(m.amount));
   if (m.tainted !== undefined) when.push(m.tainted ? "from a tainted run" : "from an untainted run");
   if (m.agents.length) when.push(`from ${list(m.agents)}`);
   if (m.premise_moved !== undefined) when.push(m.premise_moved ? "whose evidence moved since it was read" : "whose evidence did not move");
@@ -43,6 +44,19 @@ export function describeRule(r: PolicyRule): string {
 }
 
 const pctText = (x: number) => `${Math.round(x * 1000) / 10}%`;
+
+type AmountMatch = NonNullable<PolicyRule["match"]["amount"]>;
+
+/** An amount condition in words: "with amount in payments of at least 10,000 on any row it touches". */
+function amountWords(a: AmountMatch): string {
+  const n = (x: number) => x.toLocaleString();
+  const size = a.at_least !== undefined && a.at_most !== undefined ? `between ${n(a.at_least)} and ${n(a.at_most)}`
+    : a.at_least !== undefined ? `of at least ${n(a.at_least)}` : `of at most ${n(a.at_most ?? 0)}`;
+  return `with ${a.column} in ${a.table} ${size} on any row it touches`;
+}
+
+/** A typed amount (blank: undefined; commas allowed). */
+const amount = (s: string) => (s.trim() === "" ? undefined : Number(s.replace(/[,\s_]/g, "")));
 
 /** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md G1). */
 function sampleWords(r: PolicyRule): string {
@@ -87,6 +101,10 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     { name: "columns", label: "When it changes columns", value: list(r?.match.columns ?? []), placeholder: "comma-separated" },
     { name: "min_rows", label: "At least rows", type: "number", value: r?.match.min_rows !== undefined ? String(r.match.min_rows) : "" },
     { name: "max_rows", label: "At most rows", type: "number", value: r?.match.max_rows !== undefined ? String(r.match.max_rows) : "" },
+    { name: "amount_column", label: "When an amount is (table.column)", value: r?.match.amount ? `${r.match.amount.table}.${r.match.amount.column}` : "", placeholder: "e.g. payments.amount; blank: any",
+      hint: "The largest value of the column, ignoring sign, among the rows the change adds, changes or deletes." },
+    { name: "amount_least", label: "Amount at least", value: r?.match.amount?.at_least !== undefined ? String(r.match.amount.at_least) : "", placeholder: "e.g. 10000" },
+    { name: "amount_most", label: "Amount at most", value: r?.match.amount?.at_most !== undefined ? String(r.match.amount.at_most) : "", placeholder: "blank: no limit" },
     { name: "tainted", label: "Tainted runs", type: "select", value: r?.match.tainted === undefined ? "" : String(r.match.tainted), options: [
       { value: "", label: "any" }, { value: "true", label: "only tainted" }, { value: "false", label: "only untainted" }] },
     { name: "agents", label: "From agent connections", value: list(r?.match.agents ?? []), placeholder: "connection ids, comma-separated" },
@@ -107,10 +125,22 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     const stages = num(vals.sample_stages);
     if (sampled && stages !== undefined && (stages < 1 || stages > 4)) return "A sample grows in 1 to 4 stages";
     const tri = (v: string) => (v === "" ? undefined : v === "true");
+    let amountMatch: AmountMatch | undefined;
+    const col = vals.amount_column.trim();
+    const least = amount(vals.amount_least), most = amount(vals.amount_most);
+    if (col || least !== undefined || most !== undefined) {
+      const dot = col.lastIndexOf(".");
+      if (dot <= 0 || dot === col.length - 1) return "Name the amount as table.column, e.g. payments.amount";
+      if (least === undefined && most === undefined) return "Give a least or a most amount";
+      if ([least, most].some((x) => x !== undefined && !(Number.isFinite(x) && x >= 0))) return "Amounts are sizes: zero or more";
+      if (least !== undefined && most !== undefined && least > most) return "The least amount is more than the most";
+      amountMatch = { table: col.slice(0, dot).trim(), column: col.slice(dot + 1).trim(), at_least: least, at_most: most };
+    }
     out = {
       id: r?.id ?? "", name: vals.name.trim(), action,
       match: { tables: split(vals.tables), kinds: split(vals.kinds), columns: split(vals.columns), agents: split(vals.agents),
-        min_rows: num(vals.min_rows), max_rows: num(vals.max_rows), tainted: tri(vals.tainted), premise_moved: tri(vals.premise_moved), unread_rows: tri(vals.unread_rows) },
+        min_rows: num(vals.min_rows), max_rows: num(vals.max_rows), tainted: tri(vals.tainted), premise_moved: tri(vals.premise_moved), unread_rows: tri(vals.unread_rows),
+        amount: amountMatch },
       approvals: action === "require" ? num(vals.approvals) ?? 1 : undefined,
       role: action === "require" && vals.role ? (vals.role as PolicyRule["role"]) : undefined,
       max_rows: action === "auto_approve" ? num(vals.auto_rows) : undefined,

@@ -1836,6 +1836,16 @@ unread_rows?: boolean,
  */
 amount?: AmountMatch, };
 
+export type AmountMatch = { table: string, column: string, 
+/**
+ * It holds when the largest amount is at least this.
+ */
+at_least?: number, 
+/**
+ * It holds when the largest amount is at most this.
+ */
+at_most?: number, };
+
 export type PolicyRule = { 
 /**
  * Given by the server when the rule is first saved.

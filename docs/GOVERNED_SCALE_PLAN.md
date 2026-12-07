@@ -145,7 +145,13 @@ is O(rules) on metadata, never on rows.
 `changeset_approvals` in the control database. A rule matches on `tables`, `kinds` (`insert`,
 `update`, `delete`, `create`, `descriptions`), `min_rows`/`max_rows`, `columns` (columns whose
 values an update sets: `changed_columns`, computed with the effect, not part of the digest),
-`tainted` and `agents` (connection ids). An `auto_approve` rule whose bounds fail (deletes,
+`tainted`, `agents` (connection ids) and `amount` (`table`, `column`, `at_least`, `at_most`:
+the largest absolute value of the column among the rows the change adds, changes before or
+after, or deletes). Amounts are valued at proposal on exactly the rows the digest covers,
+through the same valuations as exposure budgets (F3), so rules still read no rows. An amount
+that could not be valued (a missing or non-numeric column, a rule added after the proposal)
+satisfies `at_least` and fails `at_most`: a stricter rule still applies and a looser one does
+not. An `auto_approve` rule whose bounds fail (deletes,
 taint, a failing check, more rows than its ceiling, at most 100,000) does not apply; the next
 rule is asked, and the review page says why it was skipped. Period locks refuse such a change
 before any rule is asked.

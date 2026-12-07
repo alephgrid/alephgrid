@@ -768,6 +768,50 @@ async fn evidence_figures_and_exposure_govern_agent_changes() {
     server.stop().await;
 }
 
+/// Approval rules that match amounts: the largest amount among the rows a change touches is
+/// valued at proposal, so "two people for orders of 2,000 or more" routes each change by size,
+/// before or after it. A rule naming a column that is not there still applies (fail safe).
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_rules_route_agent_changes_by_amount() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let space = server.state.workbook_space(&a).unwrap();
+    let rules = |column: &str| json!({ "rules": [{ "name": "Two for big orders", "action": "require", "approvals": 2,
+        "match": { "amount": { "table": "orders", "column": column, "at_least": 2000 } } }] });
+    let (status, saved) = server.send(reqwest::Method::PUT, &format!("/api/spaces/{space}/policy"), Some(rules("amount"))).await;
+    assert_eq!(status, 200, "{saved}");
+    let (status, _) = server.send(reqwest::Method::PUT, &format!("/api/spaces/{space}/policy"),
+        Some(json!({ "rules": [{ "name": "x", "action": "require", "match": { "amount": { "table": "orders", "column": "amount" } } }] }))).await;
+    assert_eq!(status, 400, "an amount condition gives a bound");
+
+    let big = Some("Two for big orders".to_string());
+    let mut propose = async |sql: &str| -> (Option<String>, Option<u64>, Value) {
+        let p = mcp.tool("propose_sql_change", json!({ "workbook": a, "sql": sql, "title": "A change" })).await;
+        let st = mcp.tool("changeset_status", json!({ "workbook": a, "changeset": p["changeset"] })).await;
+        (st["policy"]["rule"]["name"].as_str().map(String::from), st["policy"]["needed"].as_u64(), p)
+    };
+    // Order 240 is 2,400: two people, though the change does not touch its amount.
+    let (rule, needed, p) = propose("UPDATE orders SET region = 'north' WHERE id = 240").await;
+    assert_eq!((rule, needed), (big.clone(), Some(2)), "{p}");
+    // Order 5 is 50: the default, one person.
+    let (rule, needed, p) = propose("UPDATE orders SET region = 'north' WHERE id = 5").await;
+    assert_eq!((rule, needed), (None, Some(1)), "{p}");
+    // From 10 to 5,000: the amount after counts.
+    let (rule, needed, p) = propose("UPDATE orders SET amount = 5000 WHERE id = 1").await;
+    assert_eq!((rule, needed), (big.clone(), Some(2)), "{p}");
+    // A new row of -3,000: sizes ignore the sign; the amount is kept with the change.
+    let (rule, needed, p) = propose("INSERT INTO orders VALUES (900, 'east', -3000)").await;
+    assert_eq!((rule, needed), (big.clone(), Some(2)), "{p}");
+    assert!(p["valuations"].as_array().unwrap().iter().any(|v| v["id"] == "amount:orders:amount" && v["amount"] == json!(3000.0)), "{p}");
+
+    // A rule naming a column that is not there cannot be valued: it still applies.
+    server.send(reqwest::Method::PUT, &format!("/api/spaces/{space}/policy"), Some(rules("no_such_column"))).await;
+    let (rule, needed, p) = propose("UPDATE orders SET region = 'north' WHERE id = 7").await;
+    assert_eq!((rule, needed), (big, Some(2)), "{p}");
+    server.stop().await;
+}
+
 /// SEC.10: with SQL disabled, an agent reaches no SQL through a proposal or a lake query, a
 /// SQL changeset proposed while SQL was on cannot be approved, and people cannot add a SQL
 /// check or an exposure budget written as an expression. Proposals that are not SQL stay.

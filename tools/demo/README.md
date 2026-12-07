@@ -208,8 +208,8 @@ rm -rf <dir>
 - **Extra people.** There are four people where two would do. Sam must not approve the
   agent's work, and the two-approver rule needs two other people. Rui shows the auditor role.
 - **The payment rule.** "Two approvers for new payments" applies to every new payment, not
-  only large ones. Approval rules match tables, kinds of change, columns, row counts and
-  agents; they cannot match an amount.
+  only large ones. Rules can also match an amount (for example, payments of 10,000 or more);
+  the seed keeps the simpler rule so its counts stay as listed.
 - **The trust rule.** It is set up so that exactly one change meets its bar: the agent's
   twelfth approved due-date correction comes before its last one, and it makes no other
   due-date changes. Earned trust is real (records from approved, rejected and reverted
