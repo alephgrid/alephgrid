@@ -172,7 +172,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || super::trust::policy(&s.auth.store, &sp)).await??
     };
     // The run's reads of this workbook: the evidence this change relies on (F1) and the rows
-    // it read (read proof, H1). The connection's exposure budgets for this workbook (F3):
+    // it read (read proof, I1). The connection's exposure budgets for this workbook (F3):
     // their valuations run in the preview.
     let (run_id, premises, dropped, valuations, reads) = {
         let (s, c, l, w) = (state.clone(), conn.id.clone(), p.run.clone(), workbook.to_string());
@@ -614,7 +614,7 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             if current.state != "pending" {
                 bail!(crate::auth::conflict(format!("this changeset is already {}; only a pending one can be approved", current.state)));
             }
-            // Read proof (H1): the rule refuses a change to rows its agent never read.
+            // Read proof (I1): the rule refuses a change to rows its agent never read.
             if r.require_read == Some(true) {
                 match current.effect.reads.as_ref() {
                     None => bail!(crate::auth::conflict(format!("the space's rule {:?} approves only changes to rows the agent read, and this change has no read proof; reject it and ask the agent to propose it again", r.name))),

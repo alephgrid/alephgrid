@@ -1,4 +1,4 @@
-//! Read proof (docs/GOVERNED_SCALE_PLAN.md H1): a commitment to exactly which rows an agent
+//! Read proof (docs/GOVERNED_SCALE_PLAN.md I1): a commitment to exactly which rows an agent
 //! read in a run, bound to what it proposes.
 //!
 //! Every read an agent makes becomes a leaf: the tool, the SHA-256 of the request, the

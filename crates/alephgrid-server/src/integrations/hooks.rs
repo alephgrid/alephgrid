@@ -719,6 +719,11 @@ async fn propose(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, cal
         rationale.push_str(&format!("; trace {}", one(t)));
     }
     rationale.push_str(". The tool did not run.");
+    // Runs live in the control database (shared by every node).
+    let taint = {
+        let (s, c) = (state.clone(), conn.id.clone());
+        tokio::task::spawn_blocking(move || crate::governance::runs::taint_of(&s.auth.store, &c)).await.unwrap_or_default()
+    };
     let p = crate::governance::changesets::Proposal {
         op,
         title,
@@ -726,7 +731,8 @@ async fn propose(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, cal
         operation_id: Some(operation_id(&hook.id, call)),
         supersedes: None,
         run: call.trace.as_deref().map(|t| super::one_line(t, 64)),
-        taint: crate::governance::runs::taint_of(&conn.id),
+        taint,
+        because: vec![],
     };
     crate::governance::changesets::propose(state, conn, &workbook, p).await
 }
