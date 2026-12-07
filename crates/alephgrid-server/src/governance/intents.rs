@@ -118,7 +118,7 @@ pub fn mark_unknown(state: &Shared, attempt: &str, detail: &str) {
 /// lost while it committed, or the job ended without saying how (a panic). Every other error
 /// of an apply means nothing was committed (the workbook's transaction was rolled back).
 pub fn ambiguous(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<super::targets::InDoubt>().is_some()) || format!("{e}").starts_with("internal error")
+    super::targets::in_doubt(e).is_some() || format!("{e}").starts_with("internal error")
 }
 
 /// What an attempt whose job failed with `e` settles as: `unknown` when the outcome is

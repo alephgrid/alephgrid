@@ -137,6 +137,13 @@ impl std::fmt::Display for InDoubt {
 
 impl std::error::Error for InDoubt {}
 
+/// The [`InDoubt`] in `e`, if any. It is attached with `.context(InDoubt(..))`, which
+/// [`anyhow::Error::chain`] does not show as itself (the chain holds the context wrapper and
+/// then its source), so look it up with anyhow's own downcast too.
+pub fn in_doubt(e: &anyhow::Error) -> Option<&InDoubt> {
+    e.downcast_ref::<InDoubt>().or_else(|| e.chain().find_map(|c| c.downcast_ref::<InDoubt>()))
+}
+
 /// The ledger's side of one write: which changeset and attempt it is, and where the target
 /// reports its commit id before it commits. An error from `record` makes the target roll
 /// back: nothing commits there that the ledger has not named.

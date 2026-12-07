@@ -36,7 +36,7 @@ use super::connectors::AnyTarget;
 use super::lake;
 use super::postgres::ReadRequest;
 use super::sources::{self, Writeback};
-use super::targets::{inverse, rows_digest, target_images, ChangeTarget, CommitStatus, InDoubt, Intent, SourceEvidence};
+use super::targets::{in_doubt, inverse, rows_digest, target_images, ChangeTarget, CommitStatus, Intent, SourceEvidence};
 use crate::sched::Class;
 use crate::state::Shared;
 
@@ -373,7 +373,7 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
         Err(e) => {
             if let Some(sc) = e.chain().find_map(|c| c.downcast_ref::<SourceCommitted>()) {
                 source_committed(state, workbook, id, actor, &attempt, &w, sc, "apply");
-            } else if let Some(d) = e.chain().find_map(|c| c.downcast_ref::<InDoubt>()) {
+            } else if let Some(d) = in_doubt(&e) {
                 // Outcome unknown: the source may or may not have committed. The changeset says
                 // so and cannot be approved again (nothing is ever sent twice automatically);
                 // the reconciler asks the source and settles it.
@@ -444,7 +444,7 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
                 source_committed(state, workbook, id, actor, &attempt, &w, sc, "revert");
                 return Err(e);
             }
-            if e.chain().any(|c| c.downcast_ref::<InDoubt>().is_some()) {
+            if in_doubt(&e).is_some() {
                 tracing::warn!(workbook, changeset = id, attempt = %attempt, "write-back revert in doubt: {e:#}; the reconciler settles it");
                 return Err(e);
             }
@@ -552,7 +552,7 @@ pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &st
                 source_committed(state, workbook, id, actor, &attempt, &x.w, sc, "revert");
                 return Err(e);
             }
-            if e.chain().any(|c| c.downcast_ref::<InDoubt>().is_some()) {
+            if in_doubt(&e).is_some() {
                 tracing::warn!(workbook, changeset = id, attempt = %attempt, "write-back revert in doubt: {e:#}; the reconciler settles it");
                 return Err(e);
             }
