@@ -685,7 +685,7 @@ pub async fn list_spaces(State(state): State<Shared>, Extension(p): Extension<Pr
                 .auth
                 .visible_spaces(&p)?
                 .into_iter()
-                .map(|(s, r)| json!({ "id": s.id, "name": s.name, "org_id": s.org_id, "org_name": orgs.get(&s.org_id), "created_at": s.created_at, "role": r, "publish_role": s.publish_role, "python": s.python }))
+                .map(|(s, r)| json!({ "id": s.id, "name": s.name, "org_id": s.org_id, "org_name": orgs.get(&s.org_id), "created_at": s.created_at, "role": r, "publish_role": s.publish_role, "python": s.python, "public_receipt_names": s.public_receipt_names }))
                 .collect::<Vec<_>>())
         })
         .await?,
@@ -744,6 +744,9 @@ pub struct SpacePatch {
     /// Whether the person an agent acts for may approve its proposals (owners).
     #[serde(default)]
     allow_self_approval: Option<bool>,
+    /// Whether the public receipt page names workbooks, tables and approval rules (owners).
+    #[serde(default)]
+    public_receipt_names: Option<bool>,
 }
 
 /// Rename a space, or change who may publish in it (owners).
@@ -773,6 +776,14 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 state.auth.store.set_space_decisions(&id, b.decide_role, b.allow_self_approval)?;
                 state.auth.bump();
                 state.auth.audit(&p, "space_decisions_changed", Some(&space.org_id), Some(&id), None, json!({ "decide_role": b.decide_role, "allow_self_approval": b.allow_self_approval }));
+            }
+            if let Some(on) = b.public_receipt_names {
+                if !p.is_person() {
+                    return Err(forbidden("change what public receipts show with a token"));
+                }
+                state.auth.store.set_space_public_receipt_names(&id, on)?;
+                state.auth.bump();
+                state.auth.audit(&p, "space_public_receipts_changed", Some(&space.org_id), Some(&id), None, json!({ "public_receipt_names": on }));
             }
             if let Some(allowed) = b.python {
                 state.auth.require_org_admin(&p, &space.org_id)?;

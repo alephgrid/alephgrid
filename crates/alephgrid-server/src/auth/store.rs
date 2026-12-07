@@ -93,6 +93,7 @@ UPDATE agent_connections SET on_behalf_of = substr(created_by, 6) WHERE on_behal
 CREATE TABLE IF NOT EXISTS signin_throttle(key VARCHAR PRIMARY KEY, failures INTEGER NOT NULL, window_start BIGINT NOT NULL);
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS decide_role VARCHAR DEFAULT 'owner';
 ALTER TABLE spaces ADD COLUMN IF NOT EXISTS allow_self_approval BOOLEAN DEFAULT false;
+ALTER TABLE spaces ADD COLUMN IF NOT EXISTS public_receipt_names BOOLEAN DEFAULT false;
 CREATE TABLE IF NOT EXISTS receipts(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, kind VARCHAR NOT NULL, space_id VARCHAR, workbook VARCHAR,
     actor VARCHAR NOT NULL, body VARCHAR NOT NULL, prev VARCHAR NOT NULL, hash VARCHAR NOT NULL,
@@ -245,6 +246,9 @@ pub struct Space {
     /// Whether the person an agent acts for may approve that agent's proposals (off by
     /// default: separation of duties; owners turn it on, audited).
     pub allow_self_approval: bool,
+    /// Whether the public receipt page (`/verify/r/<hash>`) names the workbook, its tables
+    /// and the approval rule (off by default; owners turn it on, audited).
+    pub public_receipt_names: bool,
 }
 
 impl Space {
@@ -269,6 +273,7 @@ fn space_row(r: &duckdb::Row) -> duckdb::Result<Space> {
         python: r.get::<_, Option<bool>>(5)?.unwrap_or(true),
         decide_role: r.get::<_, Option<String>>(6)?.and_then(|s| SpaceRole::parse(&s)).unwrap_or(SpaceRole::Owner),
         allow_self_approval: r.get::<_, Option<bool>>(7)?.unwrap_or(false),
+        public_receipt_names: r.get::<_, Option<bool>>(8)?.unwrap_or(false),
     })
 }
 
@@ -1169,7 +1174,7 @@ impl Store {
         if n > 0 {
             bail!("a space named {name:?} already exists");
         }
-        let s = Space { id: id.to_string(), org_id: org.to_string(), name: name.to_string(), created_at: now_ms(), publish_role: SpaceRole::Editor, python: true, decide_role: SpaceRole::Owner, allow_self_approval: false };
+        let s = Space { id: id.to_string(), org_id: org.to_string(), name: name.to_string(), created_at: now_ms(), publish_role: SpaceRole::Editor, python: true, decide_role: SpaceRole::Owner, allow_self_approval: false, public_receipt_names: false };
         c.execute("INSERT INTO spaces (id, org_id, name, created_at, publish_role, python) VALUES (?, ?, ?, ?, 'editor', true)", params![s.id, s.org_id, s.name, s.created_at as i64])?;
         Ok(s)
     }
@@ -1179,12 +1184,12 @@ impl Store {
     }
 
     pub fn space_in(c: &Connection, id: &str) -> Result<Option<Space>> {
-        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval FROM spaces WHERE id = ? AND org_id IN (SELECT id FROM orgs WHERE realm_id = 'default')", params![id], space_row).optional()?)
+        Ok(c.query_row("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval, public_receipt_names FROM spaces WHERE id = ? AND org_id IN (SELECT id FROM orgs WHERE realm_id = 'default')", params![id], space_row).optional()?)
     }
 
     pub fn spaces(&self) -> Result<Vec<Space>> {
         self.read(|c| {
-            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval FROM spaces WHERE org_id IN (SELECT id FROM orgs WHERE realm_id = 'default') ORDER BY lower(name), id")?;
+            let mut s = c.prepare("SELECT id, org_id, name, created_at, publish_role, python, decide_role, allow_self_approval, public_receipt_names FROM spaces WHERE org_id IN (SELECT id FROM orgs WHERE realm_id = 'default') ORDER BY lower(name), id")?;
             let rows = s.query_map([], space_row)?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })
@@ -1223,6 +1228,14 @@ impl Store {
             if let Some(a) = allow_self_approval {
                 c.execute("UPDATE spaces SET allow_self_approval = ? WHERE id = ?", params![a, id])?;
             }
+            Ok(())
+        })
+    }
+
+    /// Whether the public receipt page names the space's workbooks, tables and rules.
+    pub fn set_space_public_receipt_names(&self, id: &str, on: bool) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE spaces SET public_receipt_names = ? WHERE id = ?", params![on, id])?;
             Ok(())
         })
     }
