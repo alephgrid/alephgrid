@@ -270,8 +270,19 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   finds a failing check writes nothing. Revise the change and propose it again with `supersedes`.
 - Approval rules: a space may route changes. Some need several people (`changeset_status`
   shows `policy`: the rule, approvals needed and so far), some are refused at proposal, and
-  small, safe ones may apply at once (`auto_approve`; never deletes, tainted runs or failing
+  small, safe ones may apply at once (`auto_approve`) when this connection's earned record on
+  every column the change touches meets the rule's bar (never deletes, tainted runs or failing
   checks). A proposal applied by a rule returns state `applied` with `policy.auto_approved`.
+- Read proof: every read (`run_query`, `run_saved_query`, `preview_table`, `run_analysis`)
+  commits to exactly which rows it returned, by row id and never by value, as a leaf of the
+  run's Merkle tree. A changeset's `reads` carries the root, what the reads covered, and
+  `unread`: rows the change updates or deletes that the run never read. The propose tools take
+  `because: [{table, ids}]`, the rows the change relies on; citing a row the run never read
+  refuses the proposal. A space may refuse changes to rows the agent never read. Runs live in
+  the control database, so a run is the same on every node of a cluster.
+- Masking reaches lake connections and sheets: `query_lake` reads labelled columns through
+  their masks, and `read_sheet` shows labelled ranges (values pasted from labelled columns, for
+  example) through theirs.
 - Sampled checks: a rule may ask that a large change be approved after a person checks a random
   sample of its rows. The proposal and `changeset_status` then carry `sample` with the number of
   rows a person checks. The sample is drawn from a seed made after the proposal was recorded, and

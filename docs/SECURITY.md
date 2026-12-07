@@ -151,6 +151,11 @@ server's network surface. What holds:
   TLS is required by default (`verify-full`): rustls checks the certificate chain against the
   system's roots, or only against the CA the owner gave, and the host name. Plain connections
   (`sslmode disable`) need the same operator flag.
+* **Post-quantum key exchange.** Every outbound TLS connection (sources, warehouses, sign-in
+  providers, webhooks, cluster peers, backup copies) uses the aws-lc-rs provider, which offers
+  the hybrid group X25519MLKEM768 (RFC 10024) first and X25519 after it, so a recorded session
+  with a peer that supports it cannot be read later by a quantum computer. Certificates are
+  checked as before. The diagnostics bundle lists the groups offered (`outbound_tls_groups`).
 * **Only the server's SQL.** Agents and people never send SQL to a source: `query_lake` refuses
   Postgres connections. The server's statements quote every identifier, pass every value as a
   parameter, and use a source type name in a cast only after a strict check (words, quoted names,

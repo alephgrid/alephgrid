@@ -33,7 +33,11 @@ CI runs on CircleCI only when asked (`tools/ci.sh`). Open pull requests against 
 ## Rules that the code enforces (keep them)
 
 - Agents never commit changes. MCP tools are read or propose; a change is a changeset that a
-  person approves (`governance/changesets.rs`). Service tokens only read.
+  person approves (`governance/changesets.rs`), or that an owner approved in advance, within
+  limits, for agents that earned it: an `auto_approve` rule names the track record (kept rate
+  and least outcomes) an agent must have on every column the change touches, and never covers
+  deletes, tainted runs, failing checks or more rows than its ceiling (`governance/policy.rs`).
+  Service tokens only read.
 - Every operation is authorized in `ops.rs` (capabilities and risk); every WebSocket op is
   listed in `ws::required_caps` with no catch-all.
 - Stored secrets are keyed hashes (`Store::hash`), never plain SHA-256.

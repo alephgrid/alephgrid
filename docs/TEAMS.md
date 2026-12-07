@@ -137,10 +137,18 @@ person the agent acts for unless an owner allows self-approval.
   first rule that matches a change (its tables, kinds of change, row count, changed columns,
   taint, proposing agent) decides: `require` N approvals from different people of at least a role
   (never the person the agent acts for; the change applies on the Nth, and the review page shows
-  the approvals so far), `auto_approve` (applies at proposal; never deletes, tainted runs, failing
-  checks, or more than its row ceiling, 1,000 by default), or `block` (refused). No match: one
-  person decides. Saving rules needs a recent sign-in and leaves a receipt with each rule's
-  digest; an automatic approval's receipt names the rule and its digest.
+  the approvals so far), `auto_approve` (approval in advance for agents that earned it: the rule
+  names a kept rate and a least number of outcomes the agent's record must meet on every column
+  the change touches; never deletes, tainted runs, failing checks, or more than its row ceiling,
+  1,000 by default), or `block` (refused). Rules can also match evidence that moved since the
+  agent read it, and changes to rows the agent never read (read proof); a `require` rule can
+  refuse those. No match: one person decides. Saving rules needs a recent sign-in and leaves a
+  receipt with each rule's digest; an automatic approval's receipt names the rule, its digest,
+  the bar and the records it relied on.
+* **Approver scorecards** (owners and auditors, *Settings → Approver scorecards…*,
+  `GET /api/spaces/{id}/approvers`): per person who decides, the changes they decided, how often
+  what they approved held (not reverted, not overwritten by a person within the window), how
+  often they checked a sample first, and how many approvals came within a minute.
 * **Sampled check** (a `require` rule's option): above a row count, the change is approved after
   a person marks each row of a random sample correct or wrong. The seed is made after the change
   was proposed and committed in the receipt ledger first; agents never see the sample. The marks

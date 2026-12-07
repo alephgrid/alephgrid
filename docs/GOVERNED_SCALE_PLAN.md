@@ -109,9 +109,16 @@ revert check both copies. The cost is a count over the rows the change touches. 
 policy refusal (`not_allowed`) that names the table, the day and how many rows: a proposal is
 refused, an apply fails and writes nothing. The date column is a date, a timestamp without time
 zone, or text written `YYYY-MM-DD`; rows without a date are not locked. If the column is
-removed, changes to the table are refused until the lock is replaced. Not covered (they do not
-record undo copies): find and replace, data transforms, refreshing a materialized table, table
-cells that follow sheet values, and schema changes. Verify shows a change made through them.
+removed, changes to the table are refused until the lock is replaced.
+
+Paths without undo copies are covered too (December 2026): find and replace applies as an SQL
+change and its undo is checked against the rows it restores; refreshing a materialized or linked
+table must leave the locked rows' values as they were (compared by values: a refresh gives rows
+new ids), else it is refused and nothing changes; a transform writes a new table and may not
+replace one with locked rows; while a lock holds rows, stored columns cannot be added, removed
+or retyped and the table cannot be dropped, while renaming a column or the table is allowed and
+the lock follows. New locks record a values-only proof (`v2:`), so a rename keeps it. Still not
+covered: table cells that follow sheet values; Verify shows a change made through them.
 
 - People: `GET/POST /api/workbooks/{id}/locks`, `DELETE /api/workbooks/{id}/locks/{lock}` (people
   who decide, recent sign-in; each writes a `decision` receipt with the table, day, row count and
@@ -142,6 +149,18 @@ values an update sets: `changed_columns`, computed with the effect, not part of 
 taint, a failing check, more rows than its ceiling, at most 100,000) does not apply; the next
 rule is asked, and the review page says why it was skipped. Period locks refuse such a change
 before any rule is asked.
+
+*Owner's decision (December 2026): approval in advance only for agents that earned it.* An
+`auto_approve` rule stays off by default and must name a track record (`trust`: `min_rate`, 0.5
+to 1, and `min_outcomes`, 1 to 1,000). It applies only when the proposing agent's earned record
+(G2, with decay when the space sets a half-life) meets the bar on every column the change
+touches (`*` for rows added or deleted); otherwise it is skipped with the reason ("kept 91% of
+the time, below the rule's 98%") and the next rule decides. A stored rule without a bar approves
+nothing; one cannot be saved without it. The `change` receipt holds `earned_trust`: the bar and
+the records that met it. Rules also match `premise_moved` (the evidence moved since the read:
+a premise no longer holds, or its tables changed even where its rows still hold; checked again
+at the decision) and `unread_rows` (read proof, I1), and a `require` rule may set
+`require_read`: approval is refused while the change touches rows its agent never read.
 
 - Proposal: `block` refuses it and records nothing. `auto_approve` records the changeset, then
   applies it through the same `apply_changeset` as a person (actor `policy:<rule id>`); the
@@ -198,9 +217,16 @@ reads and sends an alert through the notify webhook.
   they are returned. Audit actions: `agent_read`, `agent_read_budget_exhausted`,
   `column_labels_set`, `agent_connection_changed`. Webhook event:
   `agent.read_budget_exhausted`.
-- Left for later: labels on lake sources and on sheet cells; masking for service tokens; a
-  per-space default label for new connections; a broadcast so other open grids redraw label tags
-  at once (they do on the next table open).
+- Lake sources and sheets (December 2026): owners label a lake connection's columns
+  (`lake_labels`, `GET/PUT /api/spaces/{id}/lake/{conn}/labels`); an agent's `query_lake` reads
+  `src` through a view that masks the columns above its label (the raw view is unreachable).
+  Sheet ranges carry labels (`_rf_sheet_labels`): cells pasted from labelled table columns take
+  the highest label, a labelled range copied elsewhere carries it, people label ranges
+  (`PUT /api/workbooks/{id}/sheet-labels`), and `read_sheet` masks them, hiding formula values
+  while any range is masked for the agent.
+- Left for later: masking for service tokens; a per-space default label for new connections; a
+  broadcast so other open grids redraw label tags at once (they do on the next table open);
+  labels on sheet values copied from tables by `table_to_sheet` and sheets made from queries.
 
 ## Track D: running it and proving it (F29, F21, F30)
 
@@ -246,9 +272,13 @@ Scale: the pack reads one workbook at a time on a reader connection (verifying l
 of the tables. Changesets are exported as stored, so columns later tracks add travel without
 changes here; other workbook tables named `_rf_*check*` or `_rf_*lock*`, and per-space
 `*polic*`, `*check*` or `*lock*` tables with a `space_id` in the control database, are picked up
-by name. Since track H, packs are signed by the evidence key, apart from the receipt key. Not
-done yet: scheduled backups of realms other than `default`, and pushing backups off the host
-(copy them with any file tool; `backup verify` checks the copies).
+by name. Since track H, packs are signed by the evidence key, apart from the receipt key. Packs
+also hold `policy/exposure_usage.json` (every budget of the space, of its connections and of the
+people they act for, what each used, and every usage row by changeset) and
+`policy/trust_and_approvers.json` (trust settings and approver scorecards). Backups are copied
+off the host to an S3-compatible bucket when configured (`offsite.rs`,
+[OPERATIONS.md](OPERATIONS.md#backups)). Not done yet: scheduled backups of realms other than
+`default`.
 
 ## Track F: evidence, key figures and exposure (December 2026)
 
@@ -289,9 +319,9 @@ earlier one; a run keeps at most 200, for 7 days.
 - Agents: `changeset_status` carries `premises` with their checks. What moved the data shows
   as the table, the revision and whether a changeset did it, never a person or another
   agent's changeset. The stale `reason` names the read the same way.
-- Not done: the `premise_moved` fact for approval rules, ordering batch approvals by premise
-  links, a conformance scenario in the governed-changes spec, and attributing sheet edits that
-  moved a `read_sheet` premise (it is re-read, but the edit is not named).
+- The `premise_moved` fact for approval rules is built (B3). Not done: ordering batch approvals
+  by premise links, a conformance scenario in the governed-changes spec, and attributing sheet
+  edits that moved a `read_sheet` premise (it is re-read, but the edit is not named).
 
 **F2. Key figures and the AI-off view (N12).** *Built.* People who decide pin key figures per
 workbook: a saved query without parameters (the first value of its first row) or a sheet cell
@@ -363,9 +393,12 @@ run on the table before they are saved (`Reader::check_valuation`).
   used by the agent's other changes, $161k with this one").
 - Agents: proposals return `exposure`; `list_controls` lists the budgets and use. Amounts are
   left out when the workbook has columns masked for the connection.
-- Not done: budgets per model family or per person acted for, approval rules that require
-  more approvers past a budget (today: refuse or block), and budget use in evidence packs
-  (changesets carry `effect.valuations`, so packs have the values but not the usage).
+- Budgets per person acted for (December 2026): an owner gives budgets to a person (owner key
+  `person:<user>`, `GET/PUT /api/spaces/{id}/people/{user}/exposure`); every change of every
+  connection acting for them counts, reserved with the connection's own budgets (a refusal by
+  one gives back the other's reservation). Evidence packs hold the usage (D2).
+- Not done: budgets per model family, and approval rules that require more approvers past a
+  budget (today: refuse or block).
 
 Masking holds throughout: premises are rerun under the masks they were read with and store
 only keyed digests; figure values and exposure amounts are not shown to an agent with masked
@@ -426,8 +459,18 @@ values are ever shown: every sampled row is a real row of the change.
 - Tests: `alephgrid-core` `sampling::tests` (plan size, bounds, decisions) and
   `tests/changesets.rs` (`a_seed_draws_the_same_stratified_sample_again`); the server gate in
   `governance::sampling::tests`.
-- Left for later: weighting by amount (monetary-unit sampling), expanding a sample in steps, and
-  splitting the rows marked wrong into their own changeset.
+- Monetary-unit sampling (`method: amount`, `amount_column`): rows are drawn in proportion to the
+  absolute amount (after the change; before it for deletes). Rows at or above the sampling
+  interval (total / n) are always checked; the rest by the smallest keys `-ln(u)/amount`, with u
+  from the first 8 bytes of `sha256(seed:kind:id)`. A wrong row counts its whole amount; the bound
+  is the wrong certain amount plus the Poisson upper limit for k wrong rows in n, times the rest's
+  share. Plan: the smallest n with `-ln(1 - c)/n <= p` (150 for 2% at 95%). Rows without an
+  amount are never drawn and are counted apart.
+- Sequential sampling (`stages`, 1 to 4): when the marks leave the result open, a person draws
+  the next look (`POST …/sample/expand`): the same seed and keys, so earlier rows and marks stay
+  (an amount sample keeps its first threshold). Look s is evaluated at `1 - (1 - c)/s`
+  (Bonferroni), so the overall risk stays at most `1 - c`. A `sample` receipt records each look.
+- Left for later: splitting the rows marked wrong into their own changeset.
 
 **G2. Earned trust and the overwrite guard (N09).** Every writer (an agent connection, a
 person, a sync) earns a record per column from what happened to what it wrote. An owner can let
@@ -473,8 +516,48 @@ the column is refused or flagged.
 - A revision may supersede only a changeset of the same connection; another id is "not found".
 - Tests: `alephgrid-core` `tests/changesets.rs` (`provenance_follows_writers_and_outcomes`), the
   rate and comparison in `governance::trust::tests`.
-- Left for later: time decay of old outcomes, imported outcome tables (appeal results), approver
-  scorecards, a per-cell badge in the redline, and rule conditions on a writer's record.
+- Decay (December 2026): owners set a half-life per space (`half_life_days`, 0 to 3,650; 0 is
+  off, the default). The rate decisions use weighs each outcome by `0.5^(age / half-life)`,
+  computed from the labels' times when a record is read; whether a record is established still
+  counts outcomes whole.
+- Approver scorecards: every person's decision is kept (`approver_decisions`) with what happened
+  later to an approved change (reverted, overwritten within the window); `GET
+  /api/spaces/{id}/approvers` (owners, auditors) and evidence packs.
+- Rule conditions on a writer's record: `auto_approve` rules (B3).
+- Left for later: imported outcome tables (appeal results), and a per-cell badge in the redline.
+
+## Track I: what an agent read (N03, December 2026)
+
+**I1. Read proof.** *Built.* Every changeset commits to exactly which rows its agent read in its
+run, and approval covers the commitment.
+
+- Leaves (`alephgrid_core::readproof`, `governance/readproof.rs`): every pinned read
+  (`run_query`, `run_saved_query`, `preview_table`, `run_analysis`) records a leaf in the control
+  database (`agent_reads`): the tool, the request's SHA-256, the revision, and per table the
+  coverage, the row count and the SHA-256 of a roaring bitmap of the returned `_rf_id`s. Row ids
+  only: masked values never enter it, in clear or otherwise. Bitmaps are kept 30 days.
+- Which rows: a table page's ids; a query's parse tree gets each base table's `_rf_id` added to
+  its select list (`rows` coverage, as many rows as the agent was given; a result the server cut
+  shorter keeps the first rows' ids), or, with aggregates, `DISTINCT` or `GROUP BY`, the ids of
+  rows its joins and `WHERE` pass (`filter`); CTEs, subqueries in `FROM`, set operations, table
+  functions, tables a subquery reads, reads of more than 1,000,000 rows, and analyses count their
+  tables whole (`table`, honest and coarse). The rewrite runs under the same masked views as the
+  read, in a snapshot; when the workbook moved since the read, its tables count whole.
+- Root: the run's newest 200 reads of the workbook form an RFC 9162-shaped Merkle tree (leaf
+  `SHA-256(0x00 || leaf)`, node `SHA-256(0x01 || left || right)`). The root joins the effect
+  digest's inputs (`reads|<root>`), so an approval, a passkey signature and an apply all cover
+  it; the apply and a sample draw recompute the digest with it.
+- Proposal: the capture names rows the change updates or deletes that no read returned
+  (`effect.reads.unread`, count and up to 20 ids per table). `because: [{table, ids}]` cites
+  rows the change relies on; a cited row the run never read refuses the proposal.
+- Rules: `match.unread_rows` (true or false) and `require_read` on `require` rules (B3).
+- Receipts carry `read_root`, the number of reads and the unread rows; read receipts carry each
+  leaf's hash. `GET /api/workbooks/{id}/changesets/{cs}/reads` returns the leaves, whether the
+  root recomputes, each leaf's inclusion proof, and the row ids while kept.
+- Runs live in the control database (`agent_runs`), so a run id, its taint and its reads are the
+  same on every node of a cluster.
+- Not done: proof of rows read through sheets and lake handles, and an offline checker for the
+  inclusion proofs in the evidence pack's Python checker.
 
 ## Track E: connect to where the data lives (F06, F08)
 
@@ -901,7 +984,8 @@ verify` does it), drift detection for writes that skip the ledger.
 
 ## Later
 
-Excel round trip with live formulas (F09), approval notifications by email or chat (F24),
+Excel round trip with live formulas (F09) is built: [SPREADSHEET_FEATURES.md](SPREADSHEET_FEATURES.md#excel-round-trip).
+Approval notifications by email or chat (F24),
 untrusted-input marking in review (F19), credential lifecycle policy (F17), lineage (F05).
 
 ## Order

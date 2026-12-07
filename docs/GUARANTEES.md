@@ -44,12 +44,17 @@ services (see "Built, not yet tested" below). HubSpot is planned.
   passkey signs each decision with it; the receipt holds the signature over the workbook, the
   changeset, the effect digest and the decision.
 - An owner can approve in advance, within limits, for agents that have earned it. An
-  `auto_approve` approval rule is off until an owner adds one. It never applies to deletes,
-  to runs that read free text, to changes that fail a check, to changes above its row ceiling
-  (1,000 by default, at most 100,000), or to changes written back to an external source. Its
-  receipt names the rule and the rule's digest, and a person can revert what it applied.
-  Today the owner names the agents a rule covers; tying the rule to an agent's track record on
-  the columns it changes is being built.
+  `auto_approve` approval rule is off until an owner adds one, and it must name a track
+  record: a kept rate and a least number of decided outcomes, which the proposing agent's
+  earned record must meet on every column the change touches (with decay, when the space
+  sets a half-life). An agent below it goes to the next rule. The rule never applies to
+  deletes, to runs that read free text, to changes that fail a check, to changes above its
+  row ceiling (1,000 by default, at most 100,000), to changes past an exposure budget, or to
+  changes written back to an external source. Its receipt names the rule, the rule's digest,
+  the bar and the records that met it, and a person can revert what it applied.
+- Every changeset carries a read proof: a Merkle root over which rows its agent's run read,
+  by row id, with no values. The root is part of the digest a person approves; a rule can
+  refuse a change to rows the agent never read.
 - Approval rules can also ask for several people, or for a person to check a random sample of
   a large change before approving it. See [MCP.md](MCP.md) and
   [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), tracks B and G.

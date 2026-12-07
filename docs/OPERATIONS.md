@@ -286,6 +286,25 @@ disk. They go to `--backup-dir` (`ALEPHGRID_BACKUP_DIR`; default `<data dir>/.ba
 after each new one. `GET /api/admin/backups` lists them. Put `--backup-dir` on another disk
 or volume: a backup on the data's disk does not survive the disk.
 
+**Copies off the host.** With an S3-compatible bucket configured, every online backup is copied
+there after it is made (server configuration only; nothing in a request names a bucket):
+
+```bash
+export ALEPHGRID_BACKUP_S3_ACCESS_KEY_ID=…  ALEPHGRID_BACKUP_S3_SECRET_ACCESS_KEY=…
+alephgrid --backup-every 6h \
+  --backup-s3-endpoint https://s3.eu-west-1.amazonaws.com --backup-s3-bucket acme-backups \
+  --backup-s3-prefix alephgrid --backup-s3-region eu-west-1      # --backup-s3-virtual-hosted for bucket.host/key
+```
+
+Each file goes up with one signed `PUT` (AWS Signature V4) to `<prefix>/backup-<time>/<path>`,
+carrying its SHA-256 so the store refuses a changed body; the manifest goes last, so a copy with
+a manifest is complete. The endpoint must use HTTPS (plain HTTP only with
+`--allow-private-lake-endpoints`, for a local test store). A file over 5 GiB is not copied and
+the copy fails with that reason. Administration → Backups shows the last copy (`offsite`), the
+metrics count `alephgrid_backup_copies_total`, and the audit log has `backup_copied` and
+`backup_copy_failed`. The bucket's own retention keeps old copies: the server never deletes
+there. To restore, download a copy and run `alephgrid backup verify` on it first.
+
 Every attempt is recorded: Administration → Backups shows the schedule, the last attempt and
 why it failed (also `GET /api/admin/backups/status`); `/readyz` reports `backups` (`failed` or
 `stale` make it `degraded`); the metrics have `alephgrid_backups_total`,

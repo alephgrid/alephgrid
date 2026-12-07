@@ -70,8 +70,37 @@ task); **Partial** names what is missing; **Planned** and **Not planned** are no
 | --- | --- | --- |
 | Tabs: add, rename, duplicate, reorder, colour, hide | Shipped | S.07 |
 | XLSX import / export with a compatibility report | Shipped | F.13; charts and some styles are reported, not exported |
+| Excel round trip with live formulas | Shipped | Sheets keep formulas and formats; tables can go as sheets and come back as tables. See [Excel round trip](#excel-round-trip) |
 | CSV, Parquet import | Shipped | |
 | Live collaboration and a change history; table changes can be taken back | Shipped | [COLLABORATION.md](COLLABORATION.md) |
 | Printing and page setup | Not planned | Export to XLSX and print from there |
 | Macros / VBA | Not planned | Custom functions cover the calculation use |
 | Pivot tables inside the grid (Excel layout) | Not planned for v1 | Pivots live in the Analyze pane |
+
+### Excel round trip
+
+*File → Download as Excel* writes the sheets with their formulas and formats, as far as the
+sheet engine can write them. Choose *Sheets and tables* to add every table as a sheet of its own
+(`GET /api/workbooks/{id}/export.xlsx?tables=1`):
+
+- a header row with the column names, then the rows in the grid's order, up to 500,000 cells per
+  table and 1,500,000 in all; a larger table keeps its first rows, and the notes say how many;
+- a calculated column written as a spreadsheet formula that reads only its own row
+  (`=[@price] * [@qty]`) is a live Excel formula on every row (`=B2*C2`);
+- a hidden sheet `_alephgrid` records which sheets were tables and each calculated column's
+  formula.
+
+Importing such a file here makes those sheets tables again, with their calculated columns'
+formulas, and removes the record sheet. Sheets come back with their formulas either way.
+
+What does not round-trip, said plainly:
+
+- Tables larger than the export limit are cut to their first rows.
+- Calculated columns written in SQL, and spreadsheet formulas that look up other tables or whole
+  columns, are values in Excel; they come back as formulas only when the file is imported here.
+- Table cells (sheet cells holding a table formula) and Python functions are values in Excel.
+- Charts, conditional colors and allowed values of sheets, comments, column labels, period
+  locks, checks, history and receipts stay in the workbook; they are not in the file.
+- Row ids are not exported: a table imported back is a new table with new row ids, so pending
+  changesets and history refer to the original table.
+- A dynamic array formula spills in Excel 365 and 2021; older versions show one value.
