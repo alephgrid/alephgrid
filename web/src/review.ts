@@ -30,17 +30,6 @@ export function agentTile(name: string): HTMLElement {
   return el("span", { class: `agent-tile agent-hue-${h % 6}`, "aria-hidden": "true" }, letters);
 }
 
-/** GitHub-style diffstat: five segments shared by added, changed and deleted rows. */
-function diffstat(t: { inserted: number; updated: number; deleted: number }): HTMLElement {
-  const total = t.inserted + t.updated + t.deleted;
-  const share = (n: number) => (total ? Math.round((n / total) * 5) : 0);
-  let add = share(t.inserted), mod = share(t.updated), del = share(t.deleted);
-  while (add + mod + del > 5) { if (mod) mod--; else if (add) add--; else del--; }
-  const cells = [...Array(add).fill("add"), ...Array(mod).fill("mod"), ...Array(del).fill("del")];
-  while (cells.length < 5) cells.push("none");
-  return el("span", { class: "diffstat", "aria-hidden": "true" }, ...cells.map((k) => el("i", { class: `ds-${k}` })));
-}
-
 function counts(t: { inserted: number; updated: number; deleted: number; created?: boolean }): string {
   const parts: string[] = [];
   if (t.created) parts.push("new table");
@@ -49,6 +38,43 @@ function counts(t: { inserted: number; updated: number; deleted: number; created
   if (t.deleted) parts.push(`−${t.deleted.toLocaleString()}`);
   return parts.join(" ") || "no rows";
 }
+
+/** Counts in words: "1 added · 3 changed". */
+function countsWords(t: { inserted: number; updated: number; deleted: number; created?: boolean }): string {
+  const parts: string[] = [];
+  if (t.created) parts.push("new table");
+  if (t.inserted) parts.push(`${t.inserted.toLocaleString()} added`);
+  if (t.updated) parts.push(`${t.updated.toLocaleString()} changed`);
+  if (t.deleted) parts.push(`${t.deleted.toLocaleString()} deleted`);
+  return parts.join(" · ") || "no rows";
+}
+
+const rowsWord = (n: number) => `${n.toLocaleString()} row${n === 1 ? "" : "s"}`;
+const listWords = (xs: string[]) => (xs.length <= 1 ? xs.join("") : `${xs.slice(0, -1).join(", ")} and ${xs[xs.length - 1]}`);
+
+/** What one table's change does, as a clause: "adds 1 row to payments". */
+function effectClause(t: { table: string; inserted: number; updated: number; deleted: number; created?: boolean; changed_columns?: string[] }): string {
+  const bits: string[] = [];
+  if (t.created) bits.push(`creates the table ${t.table}${t.inserted ? ` with ${rowsWord(t.inserted)}` : ""}`);
+  else if (t.inserted) bits.push(`adds ${rowsWord(t.inserted)} to ${t.table}`);
+  if (t.updated) {
+    const cols = t.changed_columns ?? [];
+    bits.push(`changes ${cols.length && cols.length <= 4 ? `${listWords(cols)} on ` : ""}${rowsWord(t.updated)} of ${t.table}`);
+  }
+  if (t.deleted) bits.push(`deletes ${rowsWord(t.deleted)} from ${t.table}`);
+  return listWords(bits);
+}
+
+/** The change in one plain sentence, made from its counted effect (no model wrote it). */
+export function effectSentence(tables: { table: string; inserted: number; updated: number; deleted: number; created?: boolean; changed_columns?: string[] }[]): string {
+  const clauses = tables.map(effectClause).filter(Boolean);
+  if (!clauses.length) return "Touches no table rows.";
+  const s = clauses.join("; ");
+  return `${s[0].toUpperCase()}${s.slice(1)}.`;
+}
+
+/** Numeric column types read right-aligned, like a ledger. */
+const NUMERIC = /^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|FLOAT|DOUBLE|REAL|DECIMAL|NUMERIC)/i;
 
 function text(v: unknown): string {
   if (v === null || v === undefined) return "";
@@ -68,7 +94,9 @@ function redline(t: Effect): HTMLElement {
   const sampleCols = [t.sample_inserted[0], t.sample_updated_after[0], t.sample_deleted[0]].find(Boolean);
   // `columns` are "name: TYPE"; the sample rows are keyed by name.
   const cols = (t.columns.length ? t.columns.map((c) => c.split(": ")[0]) : Object.keys(sampleCols ?? {})).filter((c) => c !== "_rf_id" && c !== "_rf_ord");
-  const head = el("tr", {}, el("th", { class: "rl-gutter", scope: "col" }, el("span", { class: "sr-only" }, "Change")), ...cols.map((c) => el("th", { scope: "col" }, c)));
+  const numeric = new Set(t.columns.filter((c) => NUMERIC.test(c.split(": ")[1] ?? "")).map((c) => c.split(": ")[0]));
+  const num = (c: string) => (numeric.has(c) ? "rl-num" : undefined);
+  const head = el("tr", {}, el("th", { class: "rl-gutter", scope: "col" }, el("span", { class: "sr-only" }, "Change")), ...cols.map((c) => el("th", { scope: "col", class: num(c) }, c)));
   const rows: HTMLElement[] = [];
   // Pair each changed row with its old values by row id (position only as a fallback).
   const byId = new Map(t.sample_updated_before.map((r) => [JSON.stringify(r._rf_id), r]));
@@ -77,12 +105,12 @@ function redline(t: Effect): HTMLElement {
     rows.push(el("tr", { class: "rl-mod" }, el("td", { class: "rl-gutter", "aria-label": "changed" }, "~"), ...cols.map((c) => {
       const changed = JSON.stringify(before[c]) !== JSON.stringify(after[c]);
       return changed
-        ? el("td", { class: "rl-cell-mod" }, el("del", { class: "rl-old" }, text(before[c])), el("ins", { class: "rl-new" }, text(after[c])))
-        : el("td", {}, text(after[c]));
+        ? el("td", { class: `rl-cell-mod${numeric.has(c) ? " rl-num" : ""}` }, el("del", { class: "rl-old" }, text(before[c])), el("ins", { class: "rl-new" }, text(after[c])))
+        : el("td", { class: num(c) }, text(after[c]));
     })));
   });
-  for (const r of t.sample_inserted) rows.push(el("tr", { class: "rl-add" }, el("td", { class: "rl-gutter", "aria-label": "added" }, "+"), ...cols.map((c) => el("td", {}, text(r[c])))));
-  for (const r of t.sample_deleted) rows.push(el("tr", { class: "rl-del" }, el("td", { class: "rl-gutter", "aria-label": "deleted" }, "−"), ...cols.map((c) => el("td", {}, el("del", {}, text(r[c]))))));
+  for (const r of t.sample_inserted) rows.push(el("tr", { class: "rl-add" }, el("td", { class: "rl-gutter", "aria-label": "added" }, "+"), ...cols.map((c) => el("td", { class: num(c) }, text(r[c])))));
+  for (const r of t.sample_deleted) rows.push(el("tr", { class: "rl-del" }, el("td", { class: "rl-gutter", "aria-label": "deleted" }, "−"), ...cols.map((c) => el("td", { class: num(c) }, el("del", {}, text(r[c]))))));
   const shown = t.sample_inserted.length + t.sample_updated_after.length + t.sample_deleted.length;
   const total = t.inserted + t.updated + t.deleted;
   return el("div", { class: "rl" },
@@ -214,37 +242,6 @@ function guardsNote(g: SourceWrite["guards"]): HTMLElement | null {
   const parts = [held.length ? `The rows it was computed from were checked at the source, ${how}: ${held.join(", ")}.` : "It read no other rows of this source."];
   if (copyOnly.length) parts.push(`Checked only in this workbook's copy: ${copyOnly.join("; ")}.`);
   return el("p", { class: "receipt-note" }, parts.join(" "));
-}
-
-/** The change in short, under the redline: rows, the columns it sets, the checks and how it is
- *  approved. A small redline leaves room; this fills it with what a reviewer weighs. */
-function changeSummary(cs: ChangesetView): HTMLElement | null {
-  if (!cs.samples.length) return null;
-  const checks = cs.checks ?? [];
-  const passing = checks.filter((c) => c.ok).length;
-  const columns = (t: Effect) => {
-    const set = t.changed_columns ?? [];
-    const parts: string[] = [];
-    if (set.length) parts.push(set.join(", "));
-    if (t.created) parts.push("a new table");
-    else if (t.inserted) parts.push("every column of new rows");
-    if (t.deleted) parts.push("whole rows deleted");
-    return parts.join("; ") || "none";
-  };
-  const rule = cs.policy?.rule;
-  const approval = !cs.policy ? null : !rule ? "one person who decides" : rule.action === "require"
-    ? `${cs.policy.needed} approval${cs.policy.needed === 1 ? "" : "s"} (rule “${rule.name}”)${cs.sample ? ", after a sampled check" : ""}`
-    : rule.action === "block" ? `refused by rule “${rule.name}”` : `automatic (rule “${rule.name}”)`;
-  return el("section", { class: "rv-summary", "aria-label": "The change in short" },
-    el("p", { class: "eyebrow" }, "In short"),
-    el("dl", { class: "rv-facts" },
-      ...cs.samples.flatMap((t) => [
-        el("dt", {}, cs.samples.length > 1 ? t.table : "rows"), el("dd", { class: "mono" }, `${counts(t)}${cs.samples.length > 1 ? "" : ` in ${t.table}`}`),
-        el("dt", {}, cs.samples.length > 1 ? "sets" : "columns"), el("dd", {}, columns(t)),
-      ]),
-      el("dt", {}, "checks"), el("dd", {}, checks.length ? `${passing} of ${checks.length} pass` : "none set for this workbook"),
-      approval && cs.state === "pending" ? el("dt", {}, "approval") : null, approval && cs.state === "pending" ? el("dd", {}, approval) : null,
-      cs.taint.length ? el("dt", {}, "inputs") : null, cs.taint.length ? el("dd", {}, "the agent read text that could carry instructions") : null));
 }
 
 /** Approvals still missing before a `require` rule applies the change (0: this one applies it). */
@@ -624,49 +621,110 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
     if (!view.plan.conflicts_total) { await decide(() => changesetApi.revert(workbook, id), "Reverted"); return; }
     if (await revertPlanDialog(cs, view)) await decide(() => changesetApi.revert(workbook, id, view.plan.digest), "Reverted the untouched rows; the conflicts stay as they are");
   };
+  // Folds a reviewer opened stay open across redraws.
+  const opened = new Set<string>();
+  type Mark = "ok" | "warn" | "info";
+  /** One control as a one-line row that opens to its detail. A warning starts open. */
+  const fold = (id: string, mark: Mark, label: string, summary: string, body: HTMLElement | null): HTMLElement | null => {
+    if (!body) return null;
+    const d = el("details", { class: `rv-fold rv-fold-${mark}`, "data-fold": id },
+      el("summary", {},
+        el("span", { class: "rv-fold-mark", "aria-hidden": "true" }, mark === "ok" ? "✓" : mark === "warn" ? "!" : ""),
+        el("span", { class: "rv-fold-label" }, label),
+        el("span", { class: "rv-fold-sum" }, summary)),
+      body);
+    d.open = mark === "warn" || opened.has(id);
+    d.addEventListener("toggle", () => { if (d.open) opened.add(id); else opened.delete(id); });
+    return d;
+  };
   const draw = () => {
     const t = cs.samples[current];
     const pending = cs.state === "pending";
     const tables = el("nav", { class: "rv-tables", "aria-label": "Tables this change touches" },
       ...cs.samples.map((s, i) => el("button", { class: `rv-table${i === current ? " active" : ""}`, type: "button", "aria-current": i === current ? "true" : "false",
-        onclick: () => { current = i; draw(); } }, el("span", { class: "mono rv-table-name" }, s.table), diffstat(s), el("span", { class: "rv-counts mono" }, counts(s)))));
+        onclick: () => { current = i; draw(); } }, el("span", { class: "mono rv-table-name" }, s.table), el("span", { class: "rv-counts" }, countsWords(s)))));
+
+    // What each control says, in a few words: the chips under the title and the folds beside the redline.
+    const checks = cs.checks ?? [];
+    const failed = failing().length;
+    const moved = movedPremises(cs).length;
+    const reads = cs.premises?.length ?? 0;
+    const unread = cs.reads ? cs.reads.unread.reduce((n, u) => n + u.rows, 0) : 0;
+    const over = (cs.exposure ?? []).filter((l) => l.over).length;
+    const rule = cs.policy?.rule;
+    const approvalWords = !cs.policy ? "" : !rule ? "one person decides"
+      : rule.action === "require" ? `${cs.policy.approvals.length} of ${cs.policy.needed} approvals`
+      : rule.action === "block" ? "refused by a rule" : "approved by a rule";
+    const record = cs.trust?.proposer ?? [];
+    const unproven = record.filter((r) => !r.established).length;
+    const controls: { id: string; mark: Mark; label: string; summary: string; body: HTMLElement | null }[] = [
+      { id: "approval", mark: rule?.action === "block" ? "warn" : "info", label: "Approval", summary: approvalWords, body: pending ? policySection(cs) : null },
+      { id: "checks", mark: failed ? "warn" : "ok", label: "Checks", summary: failed ? `${failed} of ${checks.length} fail` : `${checks.length} of ${checks.length} pass`,
+        body: checks.length ? el("section", { "aria-label": "Tie-out checks" },
+          el("ul", { class: "check-list" }, ...checks.map(checkLine)),
+          failed && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null },
+      { id: "exposure", mark: over ? "warn" : "ok", label: "Budgets", summary: over ? `${over} past budget` : "within budget", body: exposureSection(cs) },
+      { id: "evidence", mark: moved ? "warn" : "ok", label: "Evidence", summary: moved ? `${moved} of ${reads} moved since it was read` : `${reads} read${reads === 1 ? "" : "s"}, still as the agent saw ${reads === 1 ? "it" : "them"}`, body: evidenceSection(cs, navigate) },
+      { id: "reads", mark: unread && pending ? "warn" : unread ? "info" : "ok", label: "Rows read", summary: unread ? `${rowsWord(unread)} changed without being read` : "the agent read what it changes", body: readsSection(cs) },
+      { id: "record", mark: "info", label: "Track record", summary: !record.length ? "" : unproven === record.length ? "new on these columns" : unproven ? "partly new on these columns" : "established on these columns", body: trustSection(cs.trust, who(cs)) },
+      { id: "proof", mark: "info", label: "Proof", summary: "the operation and its fingerprints",
+        body: el("section", { "aria-label": "Proof" },
+          el("dl", { class: "rv-facts mono" },
+            el("dt", {}, "changeset"), el("dd", {}, cs.changeset),
+            el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
+            el("dt", {}, "base"), el("dd", {}, `revision ${cs.base_revision}`)),
+          cs.op.sql ? el("pre", { class: "mono rv-op" }, cs.op.sql) : null) },
+    ];
+    const live = controls.filter((c) => c.body);
+    const openFold = (id: string) => {
+      const d = page.querySelector<HTMLDetailsElement>(`details[data-fold="${id}"]`);
+      if (!d) return;
+      d.open = true;
+      d.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      d.querySelector<HTMLElement>("summary")?.focus();
+    };
+    // Under the title: how it is approved, then only what needs a look; one calm line when nothing does.
+    const chip = (c: { id: string; mark: Mark }, words: string) => el("button", { type: "button", role: "listitem", class: `rv-chip rv-chip-${c.mark}`, onclick: () => openFold(c.id), title: "Show the detail" },
+      c.mark === "info" ? null : el("span", { class: "rv-fold-mark", "aria-hidden": "true" }, c.mark === "ok" ? "✓" : "!"), el("span", {}, words));
+    const warns = live.filter((c) => c.mark === "warn");
+    const fine = live.filter((c) => c.mark === "ok");
+    const approval = live.find((c) => c.id === "approval" && c.mark !== "warn");
+    const chips = el("div", { class: "rv-chips", role: "list", "aria-label": "Controls at a glance" },
+      approval ? chip(approval, `Needs ${approval.summary.replace(/^(\d+) of (\d+) approvals$/, (_m, have, need) => (have === "0" ? `${need} approvals` : `${Number(need) - Number(have)} more approval${Number(need) - Number(have) === 1 ? "" : "s"}`)).replace("one person decides", "one approval")}`) : null,
+      ...warns.map((c) => chip(c, `${c.label}: ${c.summary}`)),
+      !warns.length && fine.length ? el("span", { role: "listitem", class: "rv-chip rv-chip-ok rv-chip-static" }, el("span", { class: "rv-fold-mark", "aria-hidden": "true" }, "✓"),
+        el("span", {}, `${listWords(fine.map((c, i) => (i ? c.label.toLowerCase() : c.label)))} in order`)) : null);
+
+    // What needs a person's eye before deciding, in words; nothing here when all is in order.
+    const notes: (HTMLElement | null)[] = [
+      cs.reason ? el("p", {}, cs.reason) : null,
+      cs.taint.length ? el("p", {}, "While preparing this, the agent read text that could carry instructions to it: ", cs.taint.join("; "), ". Read the rows closely.") : null,
+      rule?.action === "block" && pending ? el("p", {}, `The rule “${rule.name}” refuses this change. It cannot be approved.`) : null,
+    ];
+    const attention = notes.some(Boolean) ? el("section", { class: "rv-attention", role: "note", "aria-label": "Look closely" }, el("p", { class: "eyebrow" }, "Look closely"), ...notes) : null;
+
     const side = el("aside", { class: "rv-side", "aria-label": "About this change" },
       inFlightSection(cs),
       receiptCard(cs),
       writebackSection(cs),
-      cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
-      cs.taint.length ? el("section", { class: "rv-margin-note", role: "note" }, el("p", { class: "eyebrow" }, "Look closely"),
-        el("p", {}, "While preparing this, the agent read text that could carry instructions to it: ", cs.taint.join("; "), ".")) : null,
-      cs.checks?.length ? el("section", { class: failing().length ? "rv-margin-note" : "", "aria-label": "Tie-out checks" },
-        el("p", { class: "eyebrow" }, `Checks · ${cs.checks.length - failing().length} of ${cs.checks.length} pass`),
-        el("ul", { class: "check-list" }, ...cs.checks.map(checkLine)),
-        failing().length && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null,
-      exposureSection(cs),
-      evidenceSection(cs, navigate),
-      readsSection(cs),
-      pending ? policySection(cs) : null,
-      trustSection(cs.trust, who(cs)),
-      cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,
-      cs.op.sql ? el("details", { class: "rv-sql" }, el("summary", {}, "The operation"), el("pre", { class: "mono" }, cs.op.sql)) : null,
-      cs.state === "applied" || cs.state === "reverted" ? null : el("section", {}, el("p", { class: "eyebrow" }, "Evidence"),
-        el("dl", { class: "rv-facts mono" },
-          el("dt", {}, "effect"), el("dd", { title: cs.digest }, `${cs.digest.slice(0, 12)}…`),
-          el("dt", {}, "base"), el("dd", {}, `revision ${cs.base_revision}`))),
+      cs.rationale ? el("section", {}, el("p", { class: "eyebrow" }, "Why, in the agent's words"), el("blockquote", { class: "rv-rationale" }, cs.rationale)) : null,
+      el("div", { class: "rv-folds" }, ...live.map((c) => fold(c.id, c.mark, c.label, c.summary, c.body))),
       keyHints());
     page.replaceChildren(
       el("header", { class: "rv-head" },
         el("a", { class: "rv-back", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, icon("arrowLeft", 14), "Review"),
-        el("p", { class: "eyebrow" }, "Changeset ", el("span", { class: "mono" }, cs.changeset), ` · proposed ${stamp(cs.created_at)}`),
+        el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`), el("span", { class: "rv-when" }, stamp(cs.created_at)),
+          el("span", { class: `state-chip state-${cs.state}` }, cs.state === "unknown" ? "outcome unknown" : cs.state.replace("_", " "))),
         el("h1", { class: "rv-title" }, cs.title),
-        el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`),
-          el("span", { class: `state-chip state-${cs.state}` }, cs.state === "unknown" ? "outcome unknown" : cs.state.replace("_", " ")))),
+        el("p", { class: "rv-lede" }, effectSentence(cs.samples)),
+        chips),
       // One table: its name and counts sit above the redline instead of in a column of their own.
       el("div", { class: `rv-body${cs.samples.length > 1 ? "" : " single"}` }, cs.samples.length > 1 ? tables : null,
         el("section", { class: "rv-diff", "aria-label": "The change" },
+          attention,
           movesStrip(cs),
-          t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), diffstat(t), el("span", { class: "mono muted" }, counts(t))) : null,
+          t && cs.samples.length === 1 ? el("p", { class: "rv-caption" }, el("span", { class: "mono" }, t.table), el("span", { class: "muted" }, countsWords(t))) : null,
           t ? redline(t) : el("p", { class: "muted" }, "This change touches no table rows."),
-          changeSummary(cs),
           sampleSection(cs, !viewOnly, (s) => { cs = { ...cs, sample: s }; draw(); })),
         side),
       el("footer", { class: `rv-bar${pending ? "" : " decided"}` },
@@ -713,9 +771,9 @@ function inboxNotes(i: InboxItem): HTMLElement[] {
   const out: HTMLElement[] = [];
   const top = [...(i.figures ?? [])].sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta))[0];
   if (top && top.delta !== 0) out.push(el("span", { class: `inbox-move ${top.delta > 0 ? "fig-up" : "fig-down"}`, title: (i.figures ?? []).map(moveText).join("; ") }, moveText(top)));
-  if (i.writes_to) out.push(el("span", { class: "inbox-link", title: "Approving writes this change to its source first" }, `writes to ${i.writes_to}`));
+  if (i.writes_to) out.push(el("span", { class: "inbox-link inbox-writes", title: "Approving writes this change to its source first" }, `writes to ${i.writes_to}`));
   const n = i.moves_premises_of?.length ?? 0;
-  if (n) out.push(el("span", { class: "inbox-link", title: "Approving this changes data that other pending changes relied on; they will go stale" }, `moves the evidence of ${n} pending change${n === 1 ? "" : "s"}`));
+  if (n) out.push(el("span", { class: "inbox-link", title: "Approving this changes data that other waiting changes relied on. They go stale and their agents propose again." }, `approving it makes ${n} other waiting change${n === 1 ? "" : "s"} stale`));
   return out;
 }
 
@@ -770,27 +828,27 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
   const open = (i: InboxItem) => navigate(`/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`);
   const chosen = new Set<string>();
   const keyOf = (i: InboxItem) => `${i.workbook}/${i.changeset}`;
-  const approveSelected = el("button", { class: "btn btn-primary", type: "button", disabled: true }, "Approve selected…");
+  const approveSelected = el("button", { class: "btn btn-primary", type: "button", disabled: true, hidden: true }, "Approve selected…");
   const selectAll = el("input", { type: "checkbox", "aria-label": "Select every change" }) as HTMLInputElement;
   const boxes: HTMLInputElement[] = [];
   const refresh = () => {
     approveSelected.disabled = chosen.size === 0;
+    approveSelected.hidden = chosen.size === 0;
     approveSelected.textContent = chosen.size ? `Approve ${chosen.size} selected…` : "Approve selected…";
     selectAll.checked = items.length > 0 && chosen.size === items.length;
     selectAll.indeterminate = chosen.size > 0 && chosen.size < items.length;
   };
   const sorted = items.sort((a, b) => b.created_at - a.created_at);
   const rows = sorted.map((i) => {
-    const total = totalOf(i);
     const box = el("input", { type: "checkbox", class: "inbox-pick", "aria-label": `Select “${i.title}”`, disabled: i.outcome_unknown === true,
       title: i.outcome_unknown ? "An approval of this change is running or its outcome is not known yet" : undefined }) as HTMLInputElement;
     box.addEventListener("change", () => { if (box.checked) chosen.add(keyOf(i)); else chosen.delete(keyOf(i)); refresh(); });
     boxes.push(box);
     const link = el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`, onclick: (e: MouseEvent) => { e.preventDefault(); open(i); } },
       agentTile(i.agent),
-      el("span", { class: "inbox-title" }, el("strong", {}, i.title), el("span", { class: "muted" }, ` · ${i.agent}`)),
-      el("span", { class: "mono muted inbox-where" }, i.effect.map((t) => t.table).join(", "), ...inboxNotes(i)),
-      diffstat(total), el("span", { class: "mono inbox-counts" }, counts(total)),
+      el("span", { class: "inbox-body" },
+        el("span", { class: "inbox-title" }, el("strong", {}, i.title)),
+        el("span", { class: "inbox-what muted" }, el("span", {}, `${i.agent} · ${effectSentence(i.effect).replace(/\.$/, "")}`), ...inboxNotes(i))),
       i.outcome_unknown ? el("span", { class: "inbox-unknown inbox-flag", title: "It is never sent again automatically; the server settles it within minutes" }, "Outcome unknown")
         : i.taint?.length ? el("span", { class: "flag-taint inbox-flag", title: "The agent read text that could carry instructions" }, "Look closely")
         : i.approvals ? el("span", { class: "check-mark check-pass inbox-flag", title: "A rule asks several people to approve it" }, `${i.approvals} approved`) : el("span", { class: "inbox-flag" }),
@@ -818,7 +876,7 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
       el("p", { class: "muted" }, "Agents propose; nothing changes until a person signs off here.")),
     el("section", { "aria-label": "Needs your review" },
       el("div", { class: "inbox-toolbar" },
-        rows.length ? el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, `Needs your review · ${items.length}`)) : el("h2", { class: "eyebrow" }, `Needs your review · ${items.length}`),
+        rows.length ? el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, `Waiting for you · ${items.length}`)) : el("h2", { class: "eyebrow" }, "Waiting for you · 0"),
         rows.length ? approveSelected : null),
       rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => r.item))
         : el("div", { class: "inbox-empty" },
