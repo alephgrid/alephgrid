@@ -78,7 +78,8 @@ test("an agent proposes, a person signs off, the change applies with a receipt a
   expect(await paid()).toBe(2);
 
   // An applied change can be reverted, as a new change.
-  await page.getByRole("button", { name: "Revert" }).click();
+  // Exact: the change belongs to an agent run, so "Revert this run…" is offered beside it.
+  await page.getByRole("button", { name: "Revert", exact: true }).click();
   await expect(page.locator(".state-chip")).toHaveText("reverted");
   expect(await paid()).toBe(0);
 
