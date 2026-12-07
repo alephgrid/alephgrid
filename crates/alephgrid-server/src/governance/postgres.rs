@@ -77,7 +77,9 @@ pub fn qualified(schema: &str, table: &str) -> String {
 
 /// Whether a type name from the source's catalog (`format_type`) is safe to put in a cast:
 /// words, quoted names without quotes inside, dots, one `(digits[,digits])` group and `[]`.
-/// Nothing that could end the cast, start a comment or a string, or add an operator.
+/// Nothing that could end the cast, start a comment or a string, or add an operator. A word
+/// never directly follows another word, a quoted name or a group: `"a""b"` is one name with a
+/// quote inside.
 pub fn safe_type(t: &str) -> bool {
     if t.is_empty() || t.len() > 160 {
         return false;
@@ -86,13 +88,19 @@ pub fn safe_type(t: &str) -> bool {
     let mut i = 0;
     let mut groups = 0;
     let mut words = 0;
+    // The last thing read was a word, a quoted name, a group or `[]`, with nothing after it.
+    let mut joined = false;
     while i < b.len() {
         let c = b[i];
+        if (c.is_ascii_alphabetic() || c == b'_' || c == b'"') && joined {
+            return false;
+        }
         if c.is_ascii_alphabetic() || c == b'_' {
             words += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
+            joined = true;
         } else if c == b'"' {
             words += 1;
             i += 1;
@@ -107,8 +115,10 @@ pub fn safe_type(t: &str) -> bool {
                 return false;
             }
             i += 1;
+            joined = true;
         } else if c == b' ' || c == b'.' {
             i += 1;
+            joined = false;
         } else if c == b'(' {
             groups += 1;
             if groups > 1 {
@@ -123,11 +133,13 @@ pub fn safe_type(t: &str) -> bool {
                 return false;
             }
             i += 1;
+            joined = true;
         } else if c == b'[' {
             if i + 1 >= b.len() || b[i + 1] != b']' {
                 return false;
             }
             i += 2;
+            joined = true;
         } else {
             return false;
         }
