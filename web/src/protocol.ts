@@ -939,7 +939,16 @@ export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" }
 /**
  * Layouts (see `SheetInfo::layout`) of the target sheet and of `from_sheet`.
  */
-layout?: number, source_layout?: number, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
+layout?: number, source_layout?: number, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, 
+/**
+ * The highest label of the table columns the cells were copied from (the pasted area
+ * is labelled with it, so agents read it masked; `sheetlabels.rs`).
+ */
+label?: Label, mask?: Mask, 
+/**
+ * Where they came from (`orders.ssn`), for the label's note.
+ */
+source?: string, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
 /**
  * The layout of `from_sheet` when it is another sheet.
  */
@@ -1635,7 +1644,11 @@ used_before: number, used_after: number,
 /**
  * Past the limit with this change (or its value could not be computed).
  */
-over: boolean, key?: string, error?: string, };
+over: boolean, key?: string, error?: string, 
+/**
+ * A budget of the person the agent acts for (every connection acting for them counts).
+ */
+person?: string, };
 
 export type BudgetUsage = { budget: ExposureBudget, 
 /**
@@ -1682,7 +1695,19 @@ tainted?: boolean,
 /**
  * Proposed by one of these agent connections (ids).
  */
-agents: Array<string>, };
+agents: Array<string>, 
+/**
+ * Only changes whose evidence moved since the agent read it (`true`: a premise no longer
+ * holds, or the tables under it changed even where its rows or numbers still hold), or
+ * only changes whose evidence did not move (`false`). Checked against the data at the time
+ * of the decision (docs/GOVERNED_SCALE_PLAN.md F1).
+ */
+premise_moved?: boolean, 
+/**
+ * Only changes that touch rows the agent never read in its run (`true`), or only changes
+ * to rows it read (`false`), by its read proof (`readproof.rs`). Rows it adds do not count.
+ */
+unread_rows?: boolean, };
 
 export type PolicyRule = { 
 /**
@@ -1706,7 +1731,17 @@ max_rows?: number,
  * `require`: sampled sign-off. Above a row count, a person checks a random sample of the
  * changed rows before approving ([`super::sampling`]).
  */
-sample?: SampleRule, };
+sample?: SampleRule, 
+/**
+ * `auto_approve`: the record an agent must have earned on each column the change writes
+ * (required: without it the rule approves nothing).
+ */
+trust?: TrustBar, 
+/**
+ * `require`: refuse approval of a change that touches rows the agent never read in its
+ * run (read proof, `readproof.rs`). Rows it adds do not count.
+ */
+require_read?: boolean, };
 
 export type SpacePolicy = { rules: Array<PolicyRule>, 
 /**
@@ -1746,7 +1781,23 @@ strata_column?: string,
 /**
  * Bands of a numeric strata column (2 to 10, default 4).
  */
-bands?: number, };
+bands?: number, 
+/**
+ * `rows` (default): every changed row is as likely to be drawn. `amount`: monetary-unit
+ * sampling, a row is drawn in proportion to the size of an amount column
+ * (`amount_column`), and the tolerable rate is a share of the total amount.
+ */
+method?: SampleMethod, 
+/**
+ * The amount column of monetary-unit sampling (its absolute value after the change;
+ * before it for deletes).
+ */
+amount_column?: string, 
+/**
+ * Sequential sampling: when the rows marked wrong leave the result open, a person may
+ * draw more rows, in at most this many stages in all (1 to 4; default 1, no expansion).
+ */
+stages?: number, };
 
 export type Guard = "off" | "flag" | "refuse";
 
@@ -1758,7 +1809,12 @@ window_days: number,
 /**
  * Outcomes before a record counts (1 to 1,000).
  */
-min_outcomes: number, updated_by?: string, updated_at?: number, };
+min_outcomes: number, 
+/**
+ * Older outcomes count less: an outcome this many days old counts half (0: no decay; at
+ * most 3,650).
+ */
+half_life_days: number, updated_by?: string, updated_at?: number, };
 
 export type Trust = { writer: string, workbook: string, table: string, 
 /**
@@ -1780,13 +1836,137 @@ rate?: number,
 /**
  * At least the space's minimum of outcomes.
  */
-established: boolean, };
+established: boolean, 
+/**
+ * The rate with older outcomes weighted down by the space's half-life (when it has one).
+ */
+weighted_rate?: number, 
+/**
+ * The half-life the weighted rate used, in days.
+ */
+half_life_days?: number, };
 
 export type Overwritten = { table: string, column: string, 
 /**
  * `agent:<connection>`, `user:<id>`, `local` or another actor.
  */
 writer: string, cells: number, };
+
+export type TrustBar = { 
+/**
+ * The least kept rate, as a fraction (0.95 is 95%; 0.5 to 1).
+ */
+min_rate: number, 
+/**
+ * The least number of decided outcomes on the column (1 to 1,000).
+ */
+min_outcomes: number, };
+
+export type SampleMethod = "rows" | "amount";
+
+export type Scorecard = { approver: string, name?: string, decided: number, approved: number, rejected: number, 
+/**
+ * Approved, then reverted.
+ */
+reverted_after: number, 
+/**
+ * Approved, then overwritten by a person within the window.
+ */
+overwritten_after: number, 
+/**
+ * Approved with a sampled check done first.
+ */
+sampled: number, 
+/**
+ * Approved within a minute of being proposed.
+ */
+quick: number, 
+/**
+ * Rows the approved changes touched.
+ */
+rows_approved: number, 
+/**
+ * Median seconds from proposal to decision.
+ */
+median_seconds?: number, 
+/**
+ * (approved − reverted − overwritten) / approved, when anything was approved.
+ */
+held_rate?: number, last_at: number, };
+
+export type Coverage = "rows" | "filter" | "table";
+
+export type LeafTable = { table: string, data_rev: number, coverage: Coverage, 
+/**
+ * Row ids in the bitmap (0 for `table` coverage).
+ */
+rows: number, 
+/**
+ * SHA-256 of the bitmap's portable bytes ("" for `table` coverage).
+ */
+bitmap_sha256: string, };
+
+export type ReadLeaf = { 
+/**
+ * Order of the read in the run.
+ */
+seq: number, tool: string, 
+/**
+ * SHA-256 of the request as the server recorded it.
+ */
+request_sha256: string, revision: number, tables: Array<LeafTable>, at_ms: number, };
+
+export type UnreadRows = { table: string, rows: number, 
+/**
+ * Up to [`MAX_NAMED`] of their ids.
+ */
+ids: number[], };
+
+export type CitedRows = { table: string, ids: number[], 
+/**
+ * The cited ids no read of the run returned.
+ */
+unread: number[], };
+
+export type CoveredTable = { table: string, 
+/**
+ * Some read counted the table whole.
+ */
+whole: boolean, 
+/**
+ * Distinct rows read (when not whole).
+ */
+rows: number, };
+
+export type ReadProof = { 
+/**
+ * Merkle root (hex) over the leaves.
+ */
+root: string, 
+/**
+ * The run the reads belong to.
+ */
+run: string, 
+/**
+ * The leaves, in order: anyone can recompute the root from them.
+ */
+leaves: Array<ReadLeaf>, 
+/**
+ * Older reads of the run left out (only the newest are committed).
+ */
+dropped: number, 
+/**
+ * What the reads covered, per table.
+ */
+tables: Array<CoveredTable>, 
+/**
+ * Rows the change updates or deletes that the agent never read, per table.
+ */
+unread: Array<UnreadRows>, 
+/**
+ * Rows the agent cited.
+ */
+because: Array<CitedRows>, };
 
 export type Stratum = { 
 /**
@@ -1810,7 +1990,15 @@ before?: Record<string, unknown>,
 /**
  * The row after the change (updates and new rows).
  */
-after?: Record<string, unknown>, };
+after?: Record<string, unknown>, 
+/**
+ * Monetary-unit sampling: the row's amount (absolute value).
+ */
+amount?: number, 
+/**
+ * Monetary-unit sampling: drawn for certain (its amount is at least the interval).
+ */
+certain?: boolean, };
 
 export type SampleDraw = { table: string, 
 /**
@@ -1829,7 +2017,31 @@ strata_column?: string,
 /**
  * The effect digest of the change the sample was drawn from.
  */
-effect_digest: string, };
+effect_digest: string, 
+/**
+ * `rows` (attribute sampling) or `amount` (monetary-unit sampling).
+ */
+method: string, 
+/**
+ * Monetary-unit sampling: the total amount of the changed rows.
+ */
+amount_total?: number, 
+/**
+ * Monetary-unit sampling: the amount of the rows drawn for certain.
+ */
+certain_total?: number, 
+/**
+ * Monetary-unit sampling: the threshold for certain rows.
+ */
+certain_above?: number, 
+/**
+ * Monetary-unit sampling: changed rows without an amount (never drawn).
+ */
+zero_amount_rows: number, 
+/**
+ * Which look this is (1 for the first draw; more after expansions).
+ */
+stage: number, };
 
 export type SampleDecision = "incomplete" | "accept" | "full_review" | "reject";
 
@@ -1902,7 +2114,17 @@ consecutive_failures: number,
 /**
  * When the next scheduled backup is due.
  */
-next_due_ms?: number, };
+next_due_ms?: number, 
+/**
+ * Copies off the host (`--backup-s3-*`; `offsite.rs`), when configured.
+ */
+offsite?: OffsiteStatus, };
+
+export type OffsiteStatus = { 
+/**
+ * `s3://bucket/prefix` (no keys).
+ */
+target: string, last_name?: string, last_success_ms?: number, last_bytes?: number, last_error?: string, };
 
 export type Verified = { name: string, format: number, created_at_ms: number, workbooks: number, bytes: number, 
 /**

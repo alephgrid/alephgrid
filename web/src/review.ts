@@ -358,7 +358,7 @@ function readsSection(cs: ChangesetView): HTMLElement | null {
       const p = await changesetApi.reads(cs.workbook, cs.changeset);
       proof.append(
         el("p", { class: `check-detail ${p.verified ? "" : "check-fail"}` }, p.verified ? "The root recomputes from the leaves below." : (p.note ?? "The root does not recompute from the leaves.")),
-        p.method ? el("p", { class: "muted check-detail" }, p.method) : null,
+        el("p", { class: "muted check-detail" }, p.method ?? ""),
         el("ol", { class: "check-list mono" }, ...(p.leaves ?? []).map((l) => el("li", { class: "check-detail" },
           `#${l.seq} ${l.tool} at revision ${l.revision} · leaf ${l.leaf_hash.slice(0, 12)}… · `,
           l.tables.map((t) => `${t.table} ${t.coverage === "table" ? "whole" : `${t.rows} rows${t.ids ? ` (${t.ids.slice(0, 12).join(", ")}${t.ids.length > 12 ? ", …" : ""})` : ""}`}`).join("; ")))));

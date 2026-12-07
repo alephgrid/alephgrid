@@ -222,7 +222,7 @@ pub fn bindings() -> String {
         crate::governance::policy::TrustBar, crate::governance::policy::SampleMethod, crate::governance::trust::Scorecard,
         alephgrid_core::readproof::Coverage, alephgrid_core::readproof::LeafTable, alephgrid_core::readproof::ReadLeaf, alephgrid_core::readproof::UnreadRows, alephgrid_core::readproof::CitedRows, alephgrid_core::readproof::CoveredTable, alephgrid_core::readproof::ReadProof,
         alephgrid_core::sampling::Stratum, alephgrid_core::sampling::SampledRow, alephgrid_core::sampling::SampleDraw, alephgrid_core::sampling::SampleDecision, alephgrid_core::sampling::SampleEvaluation,
-        BackupListing, BackupStatus, Verified, crate::backup::BackupFile,
+        BackupListing, BackupStatus, crate::offsite::OffsiteStatus, Verified, crate::backup::BackupFile,
         crate::governance::tlog::CheckpointRow, crate::governance::tlog::Cosignature, crate::governance::selfcheck::Outcome,
         ControlSpace, ControlMember, ControlAgent, ControlToken, ControlBackups, ControlsReport,
         crate::integrations::hooks::HookRuleKind, crate::integrations::hooks::HookRule, crate::integrations::hooks::HookRules, crate::integrations::hooks::HookAuth, crate::integrations::hooks::GatewayHook,
