@@ -1605,3 +1605,38 @@ async fn assurance_report_is_for_owners_and_auditors() {
     assert_eq!(t.owner.get(&format!("{path}?from=10&to=5")).await.0, 400);
     t.server.stop().await;
 }
+
+/// `alephgrid assurance report --data-dir`: the same report from a stopped server's data
+/// directory, signed with the same evidence key, and recorded. While the server runs, it is
+/// refused and nothing is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn assurance_report_from_a_stopped_servers_data_directory() {
+    use alephgrid_server::governance::assurance;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let alpha = t.alpha.clone();
+    let (_, key) = t.owner.get("/.well-known/alephgrid/evidence.pub").await;
+    let config = || {
+        let mut c = alephgrid_server::state::Config::new(dir.path());
+        c.auth.mode = alephgrid_server::auth::AuthMode::Accounts;
+        c.memory_budget = Some(1 << 30);
+        c.threads = Some(2);
+        c.temp_budget = Some(4 << 30);
+        c.disk_reserve = 0;
+        c
+    };
+    let (from, to) = (0, 4_000_000_000_000);
+    let e = assurance::report_offline(config(), &alpha, from, to, None).await.err().expect("refused while the server runs");
+    assert!(format!("{e:#}").contains("a server is running"), "{e:#}");
+    t.server.stop().await;
+
+    let e = assurance::report_offline(config(), "sp_none", from, to, None).await.err().expect("an unknown space");
+    assert!(format!("{e:#}").contains("not found"), "{e:#}");
+    let made = assurance::report_offline(config(), &alpha, from, to, Some("https://grid.example.com".into())).await.unwrap();
+    assert!(made.receipt.is_some(), "making it leaves a receipt");
+    let c = assurance::verify_html(&made.html, Some(&key)).unwrap();
+    assert!(c.problems.is_empty(), "{:?}", c.problems);
+    assert_eq!((c.signatures, c.space.as_str(), c.self_keyed), (2, alpha.as_str(), false));
+    assert!(made.html.contains("Witnesses: not configured.") && made.html.contains("Anchors: not configured."));
+    assert!(!made.html.contains("href=\"/verify/r/"), "links carry the given origin");
+}

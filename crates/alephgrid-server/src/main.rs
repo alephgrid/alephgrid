@@ -551,6 +551,46 @@ struct DiagnoseCli {
     out: Option<PathBuf>,
 }
 
+/// `alephgrid assurance report --data-dir DIR --space ID --from DAY --to DAY --out FILE`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "alephgrid assurance report --data-dir",
+    about = "Make the Agent Change Assurance Report of a space from a stopped server's data directory, signed with its evidence key. Give it the flags and environment the server runs with (witnesses, anchors, public URL, master key). While a server uses the directory, it refuses: ask that server with --url instead."
+)]
+struct AssuranceOfflineCli {
+    #[command(flatten)]
+    server: Cli,
+    /// The space's id.
+    #[arg(long, value_name = "ID")]
+    space: String,
+    /// The first day of the period, YYYY-MM-DD (UTC).
+    #[arg(long, value_name = "DAY")]
+    from: String,
+    /// The last day of the period, YYYY-MM-DD (UTC), included.
+    #[arg(long, value_name = "DAY")]
+    to: String,
+    /// Write the report here.
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    /// The public address for verify links. Default: --public-url, else
+    /// http://127.0.0.1:<port>.
+    #[arg(long, value_name = "URL")]
+    origin: Option<String>,
+}
+
+async fn assurance_offline_command(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--url" || a.starts_with("--url=")) {
+        anyhow::bail!("--data-dir reads a stopped server's data directory and --url asks a running server: give one of them");
+    }
+    let cli = AssuranceOfflineCli::parse_from(std::iter::once("alephgrid assurance report".to_string()).chain(args.iter().cloned()));
+    if let Some(extra) = cli.server.files.first() {
+        anyhow::bail!("unexpected argument {}", extra.display());
+    }
+    let config = build_config(&cli.server)?;
+    let offline = alephgrid_server::governance::assurance::Offline { space: cli.space, from: cli.from, to: cli.to, out: cli.out, origin: cli.origin, port: cli.server.port };
+    alephgrid_server::governance::assurance::offline_command(config, offline).await
+}
+
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum LogFormat {
     Text,
@@ -592,7 +632,13 @@ async fn main() -> Result<()> {
         }
         Some("assurance") => {
             init_logging(LogFormat::Text);
-            return alephgrid_server::governance::assurance::command(std::env::args().skip(2).collect()).await;
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            // `report --data-dir DIR`: from a stopped server's data directory, with the
+            // configuration the server's flags and environment give; else from a running one.
+            if args.first().map(String::as_str) == Some("report") && args.iter().any(|a| a == "--data-dir" || a.starts_with("--data-dir=")) {
+                return assurance_offline_command(&args[1..]).await;
+            }
+            return alephgrid_server::governance::assurance::command(args).await;
         }
         Some("witness") => {
             init_logging(LogFormat::Text);

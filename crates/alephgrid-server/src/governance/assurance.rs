@@ -6,7 +6,9 @@
 //!
 //! `GET /api/spaces/{id}/assurance?from=MS&to=MS` (owners and auditors of the space; anyone
 //! else gets "not found") returns the HTML as an attachment. `alephgrid assurance report`
-//! fetches it from a running server; `alephgrid assurance verify` checks it offline.
+//! fetches it from a running server, or with `--data-dir` makes it from a stopped server's
+//! data directory with the same code ([`report_offline`]); `alephgrid assurance verify`
+//! checks it offline.
 //!
 //! Signing. The report's data is embedded as JSON in
 //! `<script type="application/json" id="assurance-data">`. The digest is the SHA-256 (hex) of
@@ -1643,8 +1645,10 @@ pub struct Made {
     pub receipt: Option<u64>,
 }
 
-/// Make, sign and record the report of `space` over `from..=to`.
-pub async fn make(state: &Shared, p: &Principal, space: Space, from: u64, to: u64, origin: Option<String>) -> Result<Made> {
+/// Make, sign and record the report of `space` over `from..=to`. `offline`: made from a
+/// stopped server's data directory ([`report_offline`]), which the audit event and the
+/// receipt say.
+pub async fn make(state: &Shared, p: &Principal, space: Space, from: u64, to: u64, origin: Option<String>, offline: bool) -> Result<Made> {
     let ids: Vec<String> = {
         let (s, sp) = (state.clone(), space.id.clone());
         tokio::task::spawn_blocking(move || -> Result<Vec<String>> { Ok(s.list()?.into_iter().filter(|l| l.meta.space == sp).map(|l| l.meta.id).collect()) }).await??
@@ -1670,9 +1674,14 @@ pub async fn make(state: &Shared, p: &Principal, space: Space, from: u64, to: u6
         let data = build(&inputs);
         let l = s.auth.ledger.as_ref().ok_or_else(|| anyhow!("this server has no evidence key"))?;
         let (html, digest) = sign_and_render(&data, l)?;
-        let detail = json!({ "from_ms": from, "to_ms": to, "sha256": digest, "changesets_applied": data.changes.applied, "violations": data.separation.violations });
+        let mut detail = json!({ "from_ms": from, "to_ms": to, "sha256": digest, "changesets_applied": data.changes.applied, "violations": data.separation.violations });
+        let mut body = json!({ "report": "assurance", "sha256": digest, "from_ms": from, "to_ms": to });
+        if offline {
+            detail["from_data_directory"] = json!(true);
+            body["from_data_directory"] = json!(true);
+        }
         s.auth.audit(&pp, "assurance_report_exported", Some(&space.org_id), Some(&space.id), None, detail);
-        let receipt = s.auth.receipt("evidence", Some(&space.id), None, &pp.actor(), json!({ "report": "assurance", "sha256": digest, "from_ms": from, "to_ms": to })).map(|r| r.seq);
+        let receipt = s.auth.receipt("evidence", Some(&space.id), None, &pp.actor(), body).map(|r| r.seq);
         let filename = format!("alephgrid-assurance-{}-{}-to-{}.html", space.id, day(from), day(to));
         Ok(Made { html, digest, filename, receipt })
     })
@@ -1719,7 +1728,7 @@ pub async fn space_report(State(state): State<Shared>, Extension(p): Extension<P
     .await?;
     let configured = state.auth.config.public_url.as_deref().and_then(clean_origin);
     let origin = configured.or_else(|| q.origin.as_deref().and_then(clean_origin));
-    let made = make(&state, &p, space, from, to, origin).await.map_err(crate::http::ApiError::from)?;
+    let made = make(&state, &p, space, from, to, origin, false).await.map_err(crate::http::ApiError::from)?;
     let mut res = (StatusCode::OK, made.html).into_response();
     let h = res.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -1736,6 +1745,109 @@ pub async fn space_report(State(state): State<Shared>, Extension(p): Extension<P
         }
     }
     Ok(res)
+}
+
+// ---------------------------------------------------------------------------------------------
+// From a stopped server's data directory.
+
+/// What `alephgrid assurance report --data-dir` was asked for (main.rs parses it, with the
+/// server's own flags).
+#[derive(Debug, Clone)]
+pub struct Offline {
+    pub space: String,
+    /// The first and last day, `YYYY-MM-DD` (UTC), both included.
+    pub from: String,
+    pub to: String,
+    pub out: PathBuf,
+    pub origin: Option<String>,
+    /// The server's port, for the default address of verify links.
+    pub port: u16,
+}
+
+/// Where an offline report's verify links point, and why: `--origin`, else the configured
+/// public URL, else this machine's address on the server's port.
+pub fn offline_origin(given: Option<&str>, public_url: Option<&str>, port: u16) -> Result<(String, &'static str)> {
+    if let Some(o) = given {
+        return Ok((clean_origin(o).ok_or_else(|| anyhow!("--origin must be an http(s) address"))?, "given with --origin"));
+    }
+    Ok(match public_url.and_then(clean_origin) {
+        Some(u) => (u, "the server's public URL (--public-url)"),
+        None => (format!("http://127.0.0.1:{port}"), "no public URL is configured, so this machine's address on the server's port; pass --origin to change it"),
+    })
+}
+
+/// Whether a server holds the data directory's lock (state.rs takes it at start). Waits a
+/// moment, as a starting server does, for one that is still exiting.
+fn server_running(control: &std::path::Path) -> Result<bool> {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(control.join("controller.lock"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match f.try_lock() {
+            // Closing the file on return lets the lock go again.
+            Ok(()) => return Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(true),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+}
+
+/// The report of `space` over `from..=to` from a stopped server's data directory. It opens the
+/// directory as the server does at start ([`crate::state::AppState::new`]: the control
+/// database, the keys in `.control/keys/`, the workbooks), makes, signs and records the report
+/// with the same code as the route, then drains and closes everything. Refused while a server
+/// uses the directory, and for a control database in PostgreSQL, which other nodes may use.
+pub async fn report_offline(config: crate::state::Config, space: &str, from: u64, to: u64, origin: Option<String>) -> Result<Made> {
+    let data = config.data_dir.clone();
+    let control = data.join(".control");
+    if config.control_db.is_some() {
+        bail!("this server keeps its control database in PostgreSQL (--control-db), which other nodes may be using; ask a running server instead (--url)");
+    }
+    if !control.join("control.duckdb").is_file() {
+        bail!("{} is not an Alephgrid data directory: it has no .control/control.duckdb", data.display());
+    }
+    let c = control.clone();
+    if tokio::task::spawn_blocking(move || server_running(&c)).await?? {
+        bail!("a server is running on {}; stop it first, or ask it for the report with --url (and ALEPHGRID_SESSION)", data.display());
+    }
+    let state = tokio::task::spawn_blocking(move || crate::state::AppState::new(config)).await??;
+    let made = async {
+        let (s, id) = (state.clone(), space.to_string());
+        let found = tokio::task::spawn_blocking(move || s.auth.store.space(&id)).await??;
+        let sp = found.ok_or_else(|| anyhow!("space {space} not found in {}", data.display()))?;
+        make(&state, &Principal::Local, sp, from, to, origin, true).await
+    }
+    .await;
+    // Drain and close every workbook and the audit log, as the server does when it stops.
+    let s = state.clone();
+    tokio::task::spawn_blocking(move || s.checkpoint_all()).await?;
+    made
+}
+
+/// `alephgrid assurance report --data-dir DIR …`: main.rs builds `config` from the server's
+/// flags and environment, as `alephgrid diagnose` does.
+pub async fn offline_command(config: crate::state::Config, o: Offline) -> Result<()> {
+    let from = day_start(&o.from)?;
+    let to = day_start(&o.to)? + DAY_MS - 1;
+    if from > to {
+        bail!("the period starts after it ends");
+    }
+    let (origin, why) = offline_origin(o.origin.as_deref(), config.auth.public_url.as_deref(), o.port)?;
+    let data = config.data_dir.clone();
+    let made = report_offline(config, &o.space, from, to, Some(origin.clone())).await?;
+    let checked = verify_html(&made.html, None)?;
+    if !checked.problems.is_empty() {
+        bail!("the report does not check: {}", checked.problems.join("; "));
+    }
+    std::fs::write(&o.out, &made.html).with_context(|| format!("writing {}", o.out.display()))?;
+    println!("wrote {} ({} bytes) from the data directory {}", o.out.display(), made.html.len(), data.display());
+    println!("verify links point to {origin}: {why}");
+    println!("digest sha256:{}", made.digest);
+    println!("signed by {} and {}", checked.kid, checked.pq_kid);
+    if let Some(r) = made.receipt {
+        println!("recorded as receipt #{r}");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2133,6 +2245,10 @@ mod tests {
         assert_eq!(clean_origin("https://grid.example.com/").as_deref(), Some("https://grid.example.com"));
         assert_eq!(clean_origin("javascript:alert(1)"), None);
         assert_eq!(clean_origin("https://a.example/\"><script>"), None);
+        assert_eq!(offline_origin(Some("https://a.example/"), Some("https://b.example"), 7878).unwrap().0, "https://a.example");
+        assert_eq!(offline_origin(None, Some("https://b.example"), 7878).unwrap().0, "https://b.example");
+        assert_eq!(offline_origin(None, None, 9000).unwrap().0, "http://127.0.0.1:9000");
+        assert!(offline_origin(Some("ftp://x"), None, 7878).is_err());
         assert_eq!(draw("seed", 3, 5).len(), 3);
         assert_eq!(draw("seed", 0, 5), Vec::<usize>::new());
     }

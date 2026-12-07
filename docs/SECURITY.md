@@ -341,7 +341,22 @@ alephgrid assurance report --space SPACE_ID --from 2026-10-01 --to 2026-12-31 --
 alephgrid assurance verify report.html --key evidence.pub
 ```
 
-Anyone else, members of the space included, gets "not found". Days are UTC and both are
+With the server stopped, the same report comes from its data directory:
+
+```sh
+alephgrid assurance report --data-dir ./alephgrid-data --space SPACE_ID \
+  --from 2026-10-01 --to 2026-12-31 --out report.html [--origin https://grid.example.com]
+```
+
+It opens the control database, the keys in `.control/keys/` and the workbooks as the server
+does at start, makes the report with the same code as the route, signs it with the same
+evidence key and records it the same way (the audit event and the receipt say
+`from_data_directory`). Give it the flags or environment the server runs with: witnesses,
+anchors, `--public-url`, the master key. It refuses while a server uses the directory, and
+for a control database in PostgreSQL. Verify links go to `--origin`, else the server's public
+URL, else `http://127.0.0.1:<port>`; it prints which.
+
+From the server, anyone but the space's owners and auditors, members included, gets "not found". Days are UTC and both are
 included. In order, the report gives:
 
 | Section | Where the numbers come from |
