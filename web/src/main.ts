@@ -21,7 +21,7 @@ import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
 import { canAudit, readOnly } from "./roles";
-import { evidenceDialog } from "./evidence";
+import { assuranceDialog, evidenceDialog } from "./evidence";
 import { startTour, tour } from "./tour";
 import "./toursteps";
 
@@ -598,7 +598,8 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
   if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP · read and propose", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) },
     { label: "Lake connections…", hint: "Iceberg, S3, warehouses", action: () => lakeDialog(sp) },
     { label: "Integrations…", hint: "gateways, identities, approvals, feeds", action: () => integrationsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) });
-  if (canAudit(sp.role)) items.push({ label: "Evidence pack…", hint: "receipts, changesets, decisions", action: () => evidenceDialog({ kind: "space", id: sp.id, name: sp.name }) });
+  if (canAudit(sp.role)) items.push({ label: "Evidence pack…", hint: "receipts, changesets, decisions", action: () => evidenceDialog({ kind: "space", id: sp.id, name: sp.name }) },
+    { label: "Assurance report…", hint: "signed summary for a period", action: () => assuranceDialog({ id: sp.id, name: sp.name }) });
   {
     const admin = !!home.me && home.me.kind !== "local" && isOrgAdmin(home.me, sp.org_id);
     items.push({ label: "Settings…", action: () => spaceSettingsDialog(sp, home.me ?? null,

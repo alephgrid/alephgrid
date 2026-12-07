@@ -92,3 +92,86 @@ export function evidenceDialog(scope: EvidenceScope): void {
   });
   download.focus();
 }
+
+/** The start of a `YYYY-MM-DD` day in UTC, in ms (assurance reports use UTC days). */
+function utcDay(day: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  return m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+
+/** `YYYY-MM-DD` of a time in UTC. */
+function utcIso(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+const REPORT_CONTENTS: [string, string][] = [
+  ["Agent changes", "proposed, applied, rejected, reverted and auto-approved, with the trust bar"],
+  ["Who could decide", "people per role, and whether separation of duties held"],
+  ["Controls", "approval rules, checks, period locks, exposure budgets and sampled sign-off"],
+  ["History integrity", "log checkpoints and their consistency proof, witnesses and public anchors"],
+  ["Exceptions and links", "stale changes, unknown outcomes, drift, and receipts to verify"],
+];
+
+/**
+ * The Agent Change Assurance Report dialog for a space (docs/SECURITY.md, "Assurance report"):
+ * a period, by default the current quarter in UTC, and one signed HTML file to download.
+ */
+export function assuranceDialog(space: { id: string; name: string }): void {
+  const now = new Date();
+  const q = Math.floor(now.getUTCMonth() / 3) * 3;
+  const quarterStart = Date.UTC(now.getUTCFullYear(), q, 1);
+  const quarterEnd = Date.UTC(now.getUTCFullYear(), q + 3, 1) - DAY;
+  const lastStart = Date.UTC(now.getUTCFullYear(), q - 3, 1);
+  const from = el("input", { type: "date", value: utcIso(quarterStart), "aria-label": "From" }) as HTMLInputElement;
+  const to = el("input", { type: "date", value: utcIso(quarterEnd), "aria-label": "To" }) as HTMLInputElement;
+  const preset = (label: string, start: number, end: number) => el("button", { type: "button", class: "btn btn-small", onclick: () => { from.value = utcIso(start); to.value = utcIso(end); } }, label);
+  const error = el("div", { class: "dialog-error", role: "alert" });
+  const result = el("div", { class: "evidence-result", hidden: true });
+  const download = el("button", { type: "button", class: "btn btn-primary" }, "Download report");
+  const close = el("button", { type: "button", class: "btn" }, "Close");
+  const dialog = el("div", { class: "dialog evidence-dialog", "data-errors": true },
+    el("p", { class: "eyebrow" }, "Space · assurance"),
+    el("h2", { class: "evidence-title" }, `Assurance report for “${space.name}”`),
+    el("p", {}, "A signed document of record: what agents changed in the period and the controls around it. It holds counts and ids, not data."),
+    el("fieldset", { class: "evidence-period" },
+      el("legend", {}, "Period (UTC days)"),
+      el("div", { class: "evidence-dates" },
+        el("label", { class: "field" }, el("span", {}, "From"), from),
+        el("label", { class: "field" }, el("span", {}, "To"), to)),
+      el("div", { class: "evidence-presets" },
+        preset("This quarter", quarterStart, quarterEnd), preset("Last quarter", lastStart, quarterStart - DAY),
+        preset("This year", Date.UTC(now.getUTCFullYear(), 0, 1), Date.UTC(now.getUTCFullYear(), 11, 31)))),
+    el("dl", { class: "evidence-contents" }, ...REPORT_CONTENTS.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)])),
+    error, result,
+    el("div", { class: "dialog-actions" }, close, download));
+  const modal = openModal(dialog, () => modal.close());
+  close.addEventListener("click", () => modal.close());
+  download.addEventListener("click", async () => {
+    error.textContent = "";
+    const start = utcDay(from.value), endDay = utcDay(to.value);
+    if (start === null || endDay === null) { error.textContent = "Choose both days."; return; }
+    const end = endDay + DAY - 1;
+    if (start > end) { error.textContent = "The period starts after it ends."; return; }
+    download.disabled = true;
+    download.textContent = "Preparing…";
+    try {
+      const origin = encodeURIComponent(window.location.origin);
+      const headers = await downloadFile(`/api/spaces/${seg(space.id)}/assurance?from=${start}&to=${end}&origin=${origin}`, `alephgrid-assurance-${space.id}.html`);
+      const receipt = headers.get("x-alephgrid-receipt");
+      const digest = headers.get("x-alephgrid-digest");
+      result.hidden = false;
+      result.replaceChildren(el("div", { class: "receipt-stub", role: "status" },
+        el("span", { class: "seal-mark", "aria-hidden": "true" }),
+        el("span", {}, receipt ? `Signed and recorded as receipt #${receipt}.` : "Signed."),
+        digest ? el("span", { class: "mono", title: digest }, ` Digest ${digest.slice(0, 16)}…`) : null,
+        el("span", { class: "muted" }, " Check it with alephgrid assurance verify.")));
+      toast("Assurance report downloaded", "success");
+    } catch (e) {
+      toastError(e, dialog);
+    } finally {
+      download.disabled = false;
+      download.textContent = "Download report";
+    }
+  });
+  download.focus();
+}
