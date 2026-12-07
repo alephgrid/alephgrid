@@ -689,15 +689,18 @@ pub fn build(i: &Inputs) -> ReportData {
     };
 
     // Receipts to verify: drawn from the root of the period's last checkpoint, among the
-    // space's changeset receipts that checkpoint covers (else all of the space's receipts).
-    let covered = |r: &&Receipt| i.integrity.last.as_ref().is_some_and(|c| r.seq <= c.size);
-    let about_change = |r: &&Receipt| serde_json::from_str::<Value>(&r.body).ok().is_some_and(|b| b["changeset"].is_string());
-    let mut population: Vec<&Receipt> = i.receipts.iter().filter(covered).filter(about_change).collect();
+    // receipts the public page serves (changes and decisions; never reads, outcomes or
+    // evidence downloads): those about a changeset that checkpoint covers, else any it covers,
+    // else any of the period.
+    let public: Vec<&Receipt> = i.receipts.iter().filter(|r| crate::governance::verify::PUBLIC_KINDS.contains(&r.kind.as_str())).collect();
+    let covered = |r: &&&Receipt| i.integrity.last.as_ref().is_some_and(|c| r.seq <= c.size);
+    let about_change = |r: &&&Receipt| serde_json::from_str::<Value>(&r.body).ok().is_some_and(|b| b["changeset"].is_string());
+    let mut population: Vec<&Receipt> = public.iter().filter(covered).filter(about_change).copied().collect();
     if population.is_empty() {
-        population = i.receipts.iter().filter(covered).collect();
+        population = public.iter().filter(covered).copied().collect();
     }
     if population.is_empty() {
-        population = i.receipts.iter().collect();
+        population = public.clone();
     }
     let (seed_from, seed) = match (&i.integrity.last, i.receipts.last()) {
         (Some(c), _) => ("checkpoint root", c.root.clone()),
@@ -1148,7 +1151,7 @@ pub fn render(d: &ReportData, data_text: &str, sig_text: &str) -> Result<String>
             _ => "the hash of the period's last receipt (no checkpoint in the period)",
         };
         h.push_str(&format!(
-            "<p class=\"note\">{} of {} receipt(s), drawn from {how}: receipt i is number SHA-256(seed:i) modulo the count, in order of the log. The server cannot choose them. Seed {}.</p>",
+            "<p class=\"note\">{} of {} receipt(s) of changes and decisions, the kinds the public receipt page shows, drawn from {how}: receipt i is number SHA-256(seed:i) modulo the count, in order of the log. The server cannot choose them. Seed {}.</p>",
             num(v.links.len() as u64),
             num(v.population),
             mono(&v.seed)
@@ -1936,6 +1939,28 @@ mod tests {
         assert_eq!(d.verify.links.len(), LINKS);
         assert!(d.verify.links.iter().all(|l| l.url == format!("https://grid.example.com/verify/r/{}", l.hash) && l.seq <= 5));
         assert_eq!(build(&fixture()).verify, d.verify, "the sample is deterministic");
+    }
+
+    /// The links point only at receipts the public page serves: an agent's read, an outcome
+    /// label or an evidence download would answer "not found" there.
+    #[test]
+    fn verify_links_name_only_receipts_the_public_page_serves() {
+        let mut i = fixture();
+        i.receipts = (1..=12)
+            .map(|seq| match seq % 4 {
+                0 => receipt(seq, "decision", "wb_1", "user:bob", json!({ "changeset": format!("cs_{seq}"), "state": "rejected" })),
+                1 => receipt(seq, "outcome", "wb_1", "server", json!({ "action": "outcomes_labelled", "changeset": format!("cs_{seq}") })),
+                2 => receipt(seq, "read", "wb_1", "agent:ac_1", json!({ "handle": "h", "rows": 3 })),
+                _ => receipt(seq, "evidence", "wb_1", "user:dan", json!({ "report": "assurance" })),
+            })
+            .collect();
+        i.integrity.last = Some(CheckpointRef { size: 12, root: "cd".repeat(32), at_ms: FROM });
+        let v = build(&i).verify;
+        assert_eq!((v.population, v.links.len()), (3, 3));
+        assert!(v.links.iter().all(|l| l.seq % 4 == 0 && l.url == format!("https://grid.example.com/verify/r/{}", l.hash)), "{:?}", v.links);
+        // With no change or decision at all, there is nothing to link.
+        i.receipts.retain(|r| r.kind != "decision");
+        assert!(build(&i).verify.links.is_empty());
     }
 
     #[test]

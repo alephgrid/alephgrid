@@ -355,7 +355,7 @@ included. In order, the report gives:
 | Exposure and sampling | Budgets, changesets that drew on them, the highest use now; each sampled sign-off of the period and its result |
 | History integrity | Log checkpoints of the period: each signature and root checked, the consistency proof from the first to the last verified when the report is made, witness cosignatures and public anchors. It says so when there are none |
 | Notable exceptions | Stale changesets, write-backs with an unknown outcome and drift flags, by id (up to five each) |
-| Verify links | Five receipts of the period's agent changes, drawn from the root of the period's last checkpoint (receipt i is SHA-256(root:i) modulo the count), so the server cannot pick them: `<public address>/verify/r/<receipt hash>` |
+| Verify links | Five receipts of the period's changes and decisions, the kinds the public receipt page shows (never reads, outcome labels or evidence downloads), drawn from the root of the period's last checkpoint (receipt i is SHA-256(root:i) modulo the count), so the server cannot pick them: `<public address>/verify/r/<receipt hash>` |
 
 **How it is signed.** The data is embedded as JSON in
 `<script type="application/json" id="assurance-data">`. The digest is the SHA-256 of exactly the
