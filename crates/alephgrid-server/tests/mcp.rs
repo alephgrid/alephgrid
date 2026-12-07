@@ -101,10 +101,12 @@ async fn agents_read_only_their_workbooks_with_pinned_results() {
     for want in ["list_workbooks", "describe_workbook", "search_catalog", "preview_table", "read_sheet", "run_query", "fetch_result", "verify_result", "job_status", "cancel_job"] {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
-    // Every tool only reads, except the propose tools, and none of them can destroy data:
-    // a proposal is applied only when a person approves it.
+    // Every tool only reads, except the propose tools and request_approval (it sends a person
+    // a notice; nothing is approved by asking), and none of them can destroy data: a proposal
+    // is applied only when a person approves it.
     for t in tools["result"]["tools"].as_array().unwrap() {
-        let proposes = t["name"].as_str().unwrap().starts_with("propose_");
+        let name = t["name"].as_str().unwrap();
+        let proposes = name.starts_with("propose_") || name == "request_approval";
         assert_eq!(t["annotations"]["readOnlyHint"], !proposes, "{t}");
         // destructiveHint only means something on a tool that is not read-only (MCP spec).
         if proposes {
