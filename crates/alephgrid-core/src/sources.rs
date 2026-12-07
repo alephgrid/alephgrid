@@ -312,9 +312,11 @@ pub struct SourceWrite {
     pub images: Option<WritebackRows>,
 }
 
-/// Made by the first write-back, like `_rf_sources` (no storage format change).
+/// Made by the first write-back, like `_rf_sources` (no storage format change). An earlier
+/// version named the time column `at`, which DuckDB reserves, so that table was never made and
+/// no workbook needs a migration.
 const WRITEBACKS_DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_writebacks (
-    changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL, at BIGINT NOT NULL, record VARCHAR NOT NULL, rows VARCHAR)";
+    changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL, at_ms BIGINT NOT NULL, record VARCHAR NOT NULL, rows VARCHAR)";
 
 fn writebacks_exist(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
@@ -526,7 +528,7 @@ fn ledger_images(conn: &Connection, link: &SourceLink, since: u64) -> Result<(Ve
     if !writebacks_exist(conn)? {
         return Ok((kept, gone));
     }
-    let mut s = conn.prepare("SELECT rows FROM _rf_writebacks WHERE at >= ? AND rows IS NOT NULL")?;
+    let mut s = conn.prepare("SELECT rows FROM _rf_writebacks WHERE at_ms >= ? AND rows IS NOT NULL")?;
     let docs: Vec<String> = s.query_map(params![since as i64], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<Vec<_>>>()?;
     for d in docs {
         let Some(rows) = serde_json::from_str::<serde_json::Value>(&d).ok().and_then(|v| WritebackRows::from_json(&v)) else { continue };
@@ -930,7 +932,7 @@ impl Workbook {
         self.conn.execute("DELETE FROM _rf_writebacks WHERE changeset = ? AND kind = ?", params![changeset, kind])?;
         let rows = write.images.as_ref().map(|r| r.to_json().to_string());
         self.conn.execute(
-            "INSERT INTO _rf_writebacks (changeset, kind, at, record, rows) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO _rf_writebacks (changeset, kind, at_ms, record, rows) VALUES (?, ?, ?, ?, ?)",
             params![changeset, kind, storage::now_ms() as i64, write.record.to_string(), rows],
         )?;
         Ok(())
@@ -944,7 +946,7 @@ impl Workbook {
         }
         let found: Option<(String, Option<String>)> = self
             .conn
-            .query_row("SELECT record, rows FROM _rf_writebacks WHERE changeset = ? AND kind = ? ORDER BY at DESC LIMIT 1", params![changeset, kind], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT record, rows FROM _rf_writebacks WHERE changeset = ? AND kind = ? ORDER BY at_ms DESC LIMIT 1", params![changeset, kind], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         Ok(found.map(|(record, rows)| {
             let record = serde_json::from_str(&record).unwrap_or(serde_json::Value::Null);
