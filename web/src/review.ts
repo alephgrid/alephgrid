@@ -340,6 +340,39 @@ function evidenceSection(cs: ChangesetView, navigate: Navigate): HTMLElement | n
     cs.premises_digest ? el("p", { class: "muted mono check-detail", title: cs.premises_digest }, `evidence ${cs.premises_digest.slice(0, 12)}…`) : null);
 }
 
+/** What the agent read (read proof): the commitment, what it covered, rows the change touches
+ *  that no read returned, and the rows it cited; the leaves and row ids one click away. */
+function readsSection(cs: ChangesetView): HTMLElement | null {
+  const r = cs.reads;
+  if (!r) return null;
+  const unread = r.unread.reduce((n, u) => n + u.rows, 0);
+  const pending = cs.state === "pending";
+  const covered = r.tables.map((t) => el("li", { class: "check-line" },
+    el("span", { class: "check-mark" }, t.whole ? "whole" : t.rows.toLocaleString()),
+    el("span", {}, t.whole ? `${t.table}: a read counted the table whole (a query that could not be narrowed to rows)` : `${t.table}: ${t.rows.toLocaleString()} row${t.rows === 1 ? "" : "s"} read`)));
+  const proof = el("details", { class: "rv-sql" }, el("summary", {}, "The proof"));
+  proof.addEventListener("toggle", async () => {
+    if (!proof.open || proof.dataset.loaded) return;
+    proof.dataset.loaded = "1";
+    try {
+      const p = await changesetApi.reads(cs.workbook, cs.changeset);
+      proof.append(
+        el("p", { class: `check-detail ${p.verified ? "" : "check-fail"}` }, p.verified ? "The root recomputes from the leaves below." : (p.note ?? "The root does not recompute from the leaves.")),
+        p.method ? el("p", { class: "muted check-detail" }, p.method) : null,
+        el("ol", { class: "check-list mono" }, ...(p.leaves ?? []).map((l) => el("li", { class: "check-detail" },
+          `#${l.seq} ${l.tool} at revision ${l.revision} · leaf ${l.leaf_hash.slice(0, 12)}… · `,
+          l.tables.map((t) => `${t.table} ${t.coverage === "table" ? "whole" : `${t.rows} rows${t.ids ? ` (${t.ids.slice(0, 12).join(", ")}${t.ids.length > 12 ? ", …" : ""})` : ""}`}`).join("; ")))));
+    } catch (e) { toastError(e, proof); }
+  });
+  return el("section", { class: unread && pending ? "rv-margin-note" : "", "aria-label": "What the agent read" },
+    el("p", { class: "eyebrow" }, `What the agent read · ${r.reads} read${r.reads === 1 ? "" : "s"}${unread ? ` · ${unread.toLocaleString()} changed row${unread === 1 ? "" : "s"} never read` : ""}`),
+    covered.length ? el("ul", { class: "check-list" }, ...covered) : el("p", { class: "muted" }, "The agent read nothing in this workbook during its run."),
+    unread ? el("p", {}, `This change updates or deletes rows its agent never read: `, r.unread.map((u) => `${u.rows.toLocaleString()} of ${u.table} (ids ${u.ids.slice(0, 8).join(", ")}${u.rows > u.ids.length ? ", …" : ""})`).join("; "), ".") : null,
+    r.because.length ? el("p", { class: "check-detail" }, "It cites: ", r.because.map((b) => `${b.table} ${b.ids.slice(0, 10).join(", ")}${b.ids.length > 10 ? ", …" : ""}`).join("; "), r.because.some((b) => b.unread.length) ? " (some never read)" : " (every one read)") : null,
+    el("p", { class: "muted mono check-detail", title: r.root }, `read root ${r.root.slice(0, 12)}…${r.dropped ? ` · ${r.dropped} older reads left out` : ""}`),
+    proof);
+}
+
 /** The key figures this change moves, as a strip above the redline. */
 function movesStrip(cs: ChangesetView): HTMLElement | null {
   const list = cs.figures ?? [];
@@ -594,6 +627,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
         failing().length && pending ? el("p", {}, "It cannot be approved while a check fails. Request changes so the agent revises it.") : null) : null,
       exposureSection(cs),
       evidenceSection(cs, navigate),
+      readsSection(cs),
       pending ? policySection(cs) : null,
       trustSection(cs.trust, who(cs)),
       cs.reason ? el("section", { class: cs.state === "stale" ? "rv-margin-note" : "" }, el("p", { class: "eyebrow" }, "Note"), el("p", {}, cs.reason)) : null,

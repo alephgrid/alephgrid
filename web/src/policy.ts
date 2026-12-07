@@ -30,20 +30,30 @@ export function describeRule(r: PolicyRule): string {
   if (m.max_rows !== undefined) when.push(`at most ${m.max_rows.toLocaleString()} rows`);
   if (m.tainted !== undefined) when.push(m.tainted ? "from a tainted run" : "from an untainted run");
   if (m.agents.length) when.push(`from ${list(m.agents)}`);
+  if (m.premise_moved !== undefined) when.push(m.premise_moved ? "whose evidence moved since it was read" : "whose evidence did not move");
+  if (m.unread_rows !== undefined) when.push(m.unread_rows ? "that changes rows its agent never read" : "that changes only rows its agent read");
   const cond = when.length ? `When a change ${when.join(", ")}` : "Any change";
   switch (r.action) {
-    case "auto_approve": return `${cond}: applies at once, decided by this rule (up to ${(r.max_rows ?? 1000).toLocaleString()} rows; never deletes, tainted runs or failing checks).`;
-    case "require": return `${cond}: needs ${r.approvals ?? 1} approval${(r.approvals ?? 1) === 1 ? "" : "s"} from different ${r.role ? `${r.role}s` : "people who decide"}, never the person the agent acts for.${sampleWords(r)}`;
+    case "auto_approve": return r.trust
+      ? `${cond}: applies at once for an agent whose changes to every column it touches were kept at least ${pctText(r.trust.min_rate)} of the time over at least ${r.trust.min_outcomes} decided changes (up to ${(r.max_rows ?? 1000).toLocaleString()} rows; never deletes, tainted runs or failing checks). Other agents go to the next rule.`
+      : `${cond}: approves nothing until it names the track record an agent must have earned.`;
+    case "require": return `${cond}: needs ${r.approvals ?? 1} approval${(r.approvals ?? 1) === 1 ? "" : "s"} from different ${r.role ? `${r.role}s` : "people who decide"}, never the person the agent acts for.${r.require_read ? " Refused when it changes rows its agent never read." : ""}${sampleWords(r)}`;
     default: return `${cond}: refused.`;
   }
 }
+
+const pctText = (x: number) => `${Math.round(x * 1000) / 10}%`;
 
 /** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md G1). */
 function sampleWords(r: PolicyRule): string {
   const sm = r.sample;
   if (!sm) return "";
   const pct = (x: number) => `${Math.round(x * 1000) / 10}%`;
-  return ` From ${(sm.min_rows ?? 1000).toLocaleString()} rows, approval follows a check of a random sample: at most ${pct(sm.tolerable_rate)} wrong, at ${pct(sm.confidence)} confidence${sm.strata_column ? `, stratified by ${sm.strata_column}` : ""}.`;
+  const how = sm.method === "amount"
+    ? `rows drawn in proportion to ${sm.amount_column ?? "their amount"}, at most ${pct(sm.tolerable_rate)} of the amount misstated`
+    : `at most ${pct(sm.tolerable_rate)} wrong${sm.strata_column ? `, stratified by ${sm.strata_column}` : ""}`;
+  const stages = (sm.stages ?? 1) > 1 ? `; more rows may be drawn in up to ${sm.stages} stages` : "";
+  return ` From ${(sm.min_rows ?? 1000).toLocaleString()} rows, approval follows a check of a random sample: ${how}, at ${pct(sm.confidence)} confidence${stages}.`;
 }
 
 /** A percentage typed by a person, as a fraction (blank: undefined). */
@@ -60,11 +70,18 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     { name: "role", label: "Approvers are at least (require)", type: "select", value: r?.role ?? "", options: [
       { value: "", label: "the space's deciding role" }, { value: "editor", label: "editor" }, { value: "owner", label: "owner" }] },
     { name: "auto_rows", label: "Most rows (approve automatically)", type: "number", value: r?.max_rows !== undefined ? String(r.max_rows) : "", placeholder: "1000" },
+    { name: "trust_rate", label: "Agent's changes kept at least, % (approve automatically)", type: "number", value: r?.trust ? String(Math.round(r.trust.min_rate * 1000) / 10) : "98",
+      hint: "Per column the change touches, from the agent's earned record. Below it, the next rule decides." },
+    { name: "trust_outcomes", label: "Over at least this many decided changes (approve automatically)", type: "number", value: r?.trust ? String(r.trust.min_outcomes) : "50" },
+    { name: "require_read", label: "Changes to rows the agent never read (require)", type: "select", value: r?.require_read ? "refuse" : "", options: [
+      { value: "", label: "may be approved" }, { value: "refuse", label: "are refused (read proof)" }] },
     { name: "sample_rows", label: "Check a random sample from rows (require)", type: "number", value: r?.sample ? String(r.sample.min_rows ?? 1000) : "", placeholder: "blank: no sample" },
     { name: "sample_rate", label: "Tolerable wrong rows, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.tolerable_rate * 1000) / 10) : "2" },
     { name: "sample_confidence", label: "Confidence, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.confidence * 1000) / 10) : "95" },
     { name: "sample_column", label: "Stratify the sample by column", value: r?.sample?.strata_column ?? "", placeholder: "e.g. amount; blank: none" },
     { name: "sample_bands", label: "Bands of a numeric column (sample)", type: "number", value: r?.sample?.bands !== undefined ? String(r.sample.bands) : "", placeholder: "4" },
+    { name: "sample_amount", label: "Draw by amount: the amount column (monetary-unit sampling)", value: r?.sample?.method === "amount" ? r.sample.amount_column ?? "" : "", placeholder: "blank: every row as likely" },
+    { name: "sample_stages", label: "Stages a sample may grow in (sample)", type: "number", value: r?.sample?.stages !== undefined ? String(r.sample.stages) : "1", hint: "Above 1: when the marks leave the result open, a reviewer can draw more rows." },
     { name: "tables", label: "When it touches tables", value: list(r?.match.tables ?? []), placeholder: "comma-separated; empty: any" },
     { name: "kinds", label: "When it does", value: list(r?.match.kinds ?? []), placeholder: "insert, update, delete, create, descriptions" },
     { name: "columns", label: "When it changes columns", value: list(r?.match.columns ?? []), placeholder: "comma-separated" },
@@ -73,6 +90,10 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     { name: "tainted", label: "Tainted runs", type: "select", value: r?.match.tainted === undefined ? "" : String(r.match.tainted), options: [
       { value: "", label: "any" }, { value: "true", label: "only tainted" }, { value: "false", label: "only untainted" }] },
     { name: "agents", label: "From agent connections", value: list(r?.match.agents ?? []), placeholder: "connection ids, comma-separated" },
+    { name: "premise_moved", label: "Evidence the agent read", type: "select", value: r?.match.premise_moved === undefined ? "" : String(r.match.premise_moved), options: [
+      { value: "", label: "any" }, { value: "true", label: "only when it moved since the read" }, { value: "false", label: "only when it did not move" }] },
+    { name: "unread_rows", label: "Rows the agent read", type: "select", value: r?.match.unread_rows === undefined ? "" : String(r.match.unread_rows), options: [
+      { value: "", label: "any" }, { value: "true", label: "only changes to rows it never read" }, { value: "false", label: "only changes to rows it read" }] },
   ], r ? "Keep" : "Add", (vals) => {
     if (!vals.name.trim()) return "Give the rule a name";
     const action = vals.action as PolicyRule["action"];
@@ -80,15 +101,24 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     const rate = fraction(vals.sample_rate), confidence = fraction(vals.sample_confidence);
     if (sampled && (rate === undefined || !(rate >= 0.001 && rate <= 0.2))) return "A tolerable share of wrong rows is between 0.1% and 20%";
     if (sampled && (confidence === undefined || !(confidence >= 0.8 && confidence <= 0.999))) return "A confidence is between 80% and 99.9%";
+    const minRate = fraction(vals.trust_rate), minOutcomes = num(vals.trust_outcomes);
+    if (action === "auto_approve" && (minRate === undefined || !(minRate >= 0.5 && minRate <= 1))) return "An automatic approval names a kept rate between 50% and 100%";
+    if (action === "auto_approve" && (minOutcomes === undefined || minOutcomes < 1 || minOutcomes > 1000)) return "An automatic approval names 1 to 1,000 decided changes";
+    const stages = num(vals.sample_stages);
+    if (sampled && stages !== undefined && (stages < 1 || stages > 4)) return "A sample grows in 1 to 4 stages";
+    const tri = (v: string) => (v === "" ? undefined : v === "true");
     out = {
       id: r?.id ?? "", name: vals.name.trim(), action,
       match: { tables: split(vals.tables), kinds: split(vals.kinds), columns: split(vals.columns), agents: split(vals.agents),
-        min_rows: num(vals.min_rows), max_rows: num(vals.max_rows), tainted: vals.tainted === "" ? undefined : vals.tainted === "true" },
+        min_rows: num(vals.min_rows), max_rows: num(vals.max_rows), tainted: tri(vals.tainted), premise_moved: tri(vals.premise_moved), unread_rows: tri(vals.unread_rows) },
       approvals: action === "require" ? num(vals.approvals) ?? 1 : undefined,
       role: action === "require" && vals.role ? (vals.role as PolicyRule["role"]) : undefined,
       max_rows: action === "auto_approve" ? num(vals.auto_rows) : undefined,
+      trust: action === "auto_approve" ? { min_rate: minRate as number, min_outcomes: minOutcomes as number } : undefined,
+      require_read: action === "require" && vals.require_read === "refuse" ? true : undefined,
       sample: sampled ? { tolerable_rate: rate as number, confidence: confidence as number, min_rows: num(vals.sample_rows),
-        strata_column: vals.sample_column.trim() || undefined, bands: num(vals.sample_bands) } : undefined,
+        strata_column: vals.sample_column.trim() || undefined, bands: num(vals.sample_bands),
+        method: vals.sample_amount.trim() ? "amount" : undefined, amount_column: vals.sample_amount.trim() || undefined, stages } : undefined,
     };
     return null;
   });
@@ -127,7 +157,7 @@ export function rulesDialog(space: SpaceListing): void {
         draw();
       });
       body.replaceChildren(
-        el("p", { class: "dialog-lede" }, "The first rule that matches a change an agent proposes decides how it is approved. With no match, one person who decides approves it, and never the person the agent acts for unless the space allows it."),
+        el("p", { class: "dialog-lede" }, "The first rule that matches a change an agent proposes decides how it is approved. With no match, one person who decides approves it, and never the person the agent acts for unless the space allows it. An automatic approval is an approval in advance, within limits, for agents that earned it: it names the track record an agent must have on every column it changes."),
         rows.length ? el("ol", { class: "control-list" }, ...rows) : el("p", { class: "muted" }, owner ? "No rules yet, so one person decides every change. Add a rule to ask for two people, approve small changes automatically, or refuse some." : "No rules: one person decides every change."),
         el("p", { class: "muted mono check-detail" }, `policy ${saved.digest.slice(0, 12)}…`),
         ...(owner ? [el("div", { class: "dialog-actions share-actions" },

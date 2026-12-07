@@ -43,7 +43,8 @@ function sampleRow(r: SampleRowView, canMark: boolean, mark: (r: SampleRowView, 
   }, v === "correct" ? "Correct" : "Wrong…");
   return el("li", { class: `sample-row rl-${r.kind === "update" ? "mod" : r.kind === "insert" ? "add" : "del"}-row${verdict ? ` sample-${verdict}` : ""}` },
     el("span", { class: "sample-gutter mono", "aria-label": r.kind }, gutter),
-    el("span", { class: "sample-what mono" }, el("span", { class: "muted" }, `#${r.id}`), ...cells, r.band !== "all" ? el("span", { class: "muted sample-band" }, r.band) : null),
+    el("span", { class: "sample-what mono" }, el("span", { class: "muted" }, `#${r.id}`), ...cells, r.band !== "all" ? el("span", { class: "muted sample-band" }, r.band) : null,
+      r.amount !== undefined && r.amount !== null ? el("span", { class: "muted sample-band" }, `${r.amount.toLocaleString()}${r.certain ? " · always checked" : ""}`) : null),
     canMark ? el("span", { class: "sample-actions" }, pick("correct"), pick("wrong"))
       : el("span", { class: `check-mark ${verdict === "correct" ? "check-pass" : verdict === "wrong" ? "check-fail" : ""}` }, verdict === "correct" ? "✓ correct" : verdict === "wrong" ? "✗ wrong" : "not checked"),
     r.reason ? el("span", { class: "muted check-detail sample-reason" }, r.reason) : null);
@@ -100,6 +101,13 @@ export function sampleSection(cs: ChangesetView, canMark: boolean, onChange: (ne
     try { onChange(await changesetApi.markSample(cs.workbook, cs.changeset, [{ kind: r.kind, id: r.id, verdict, reason }])); } catch (e) { toastError(e); }
   };
   const strata = (s.strata ?? []).filter((x) => x.take > 0);
+  const byAmount = s.method === "amount";
+  // Sequential sampling: the marks leave the result open and the rule allows another look.
+  const expand = live && s.expand_to ? el("button", { class: "btn", type: "button", onclick: async (e: MouseEvent) => {
+    const b = e.currentTarget as HTMLButtonElement;
+    b.disabled = true;
+    try { onChange(await changesetApi.expandSample(cs.workbook, cs.changeset)); } catch (err) { b.disabled = false; toastError(err, b); }
+  } }, `Draw more rows (${s.expand_to.toLocaleString()} in all)…`) : null;
   return el("section", { class: "sample", "aria-label": "Sampled check" },
     el("p", { class: "eyebrow" }, `Sampled check · ${marked} of ${rows.length || s.sampled} checked`),
     el("p", { class: "sample-lede" },
@@ -109,8 +117,12 @@ export function sampleSection(cs: ChangesetView, canMark: boolean, onChange: (ne
     el("progress", { class: "sample-progress", max: rows.length || 1, value: marked, "aria-label": "Rows checked" }),
     rows.length ? el("ol", { class: "sample-list" }, ...rows.map((r) => sampleRow(r, live, mark))) : el("p", { class: "muted" }, "People who can open this workbook see the sampled rows."),
     verdictBox(s),
+    (s.stages ?? 1) > 1 ? el("p", { class: "muted check-detail" }, `Look ${s.stage ?? 1} of at most ${s.stages}. Each look is judged at a stricter confidence, so drawing more rows does not lower the bar.`) : null,
+    expand,
     el("details", { class: "rv-sql" }, el("summary", {}, "How the rows were picked"),
-      el("p", { class: "muted check-detail" }, `Each row's key is sha256(seed:kind:row id); in each stratum the rows with the smallest keys are picked, each stratum at least at the plan's rate. Tolerable error ${pct(s.terms.tolerable_rate)} at ${pct(s.terms.confidence)} confidence${s.strata_column ? `, strata by ${s.strata_column}` : ""}.`),
+      el("p", { class: "muted check-detail" }, byAmount
+        ? `Rows are drawn in proportion to ${s.terms.amount_column ?? "their amount"}: rows of at least ${s.certain_above !== undefined && s.certain_above !== null ? s.certain_above.toLocaleString() : "the interval"} are always checked, the rest by the key -ln(u)/amount with u from sha256(seed:kind:row id). The tolerable rate (${pct(s.terms.tolerable_rate)}) is a share of the total amount${s.amount_total ? ` (${s.amount_total.toLocaleString()})` : ""}, at ${pct(s.terms.confidence)} confidence.${s.zero_amount_rows ? ` ${s.zero_amount_rows} changed row(s) have no amount and are never drawn: check them apart.` : ""}`
+        : `Each row's key is sha256(seed:kind:row id); in each stratum the rows with the smallest keys are picked, each stratum at least at the plan's rate. Tolerable error ${pct(s.terms.tolerable_rate)} at ${pct(s.terms.confidence)} confidence${s.strata_column ? `, strata by ${s.strata_column}` : ""}.`),
       strata.length ? el("ul", { class: "check-list" }, ...strata.map((x) => el("li", { class: "check-line" },
         el("span", { class: "check-mark" }, `${x.take} of ${x.rows.toLocaleString()}`),
         el("span", {}, `${x.kind} · ${x.band}${x.low !== undefined && x.high !== undefined ? ` (${cell(x.low)} to ${cell(x.high)})` : ""}`)))) : null,

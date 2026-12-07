@@ -7,12 +7,12 @@
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
 import type { TrustView } from "./trust";
-import type { Approval, BudgetUsage, Check, CheckResult, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum } from "./protocol";
+import type { Approval, BudgetUsage, Check, CheckResult, CitedRows, CoveredTable, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum, TrustBar, UnreadRows } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
 export type ChangesetPolicy = {
   /** The rule that applies now; null: one person decides. */
-  rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; sample?: SampleRule | null; digest: string } | null;
+  rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; sample?: SampleRule | null; trust?: TrustBar | null; require_read?: boolean | null; digest: string } | null;
   needed: number;
   approvals: (Approval & { name?: string | null })[];
   /** Rules that matched but did not apply, and why. */
@@ -32,6 +32,8 @@ type TableEffect = {
 export type SampleRowView = {
   kind: string; band: string; id: number; before?: Record<string, unknown> | null; after?: Record<string, unknown> | null;
   verdict?: "correct" | "wrong" | null; reason?: string | null; by?: string | null;
+  /** Monetary-unit sampling: the row's amount, and whether it was drawn for certain. */
+  amount?: number | null; certain?: boolean;
 };
 
 /** The sampled check of a change (docs/GOVERNED_SCALE_PLAN.md G1). `drawn` false: the rule asks for one, none was drawn yet. */
@@ -42,6 +44,17 @@ export type SampleView = {
   evaluation?: SampleEvaluation; rows?: SampleRowView[];
   /** Revealed once the change is decided. */
   seed?: string;
+  /** `rows` or `amount` (monetary-unit sampling), with the amount drawn by and the threshold. */
+  method?: string; amount_total?: number | null; certain_above?: number | null; zero_amount_rows?: number;
+  /** Sequential sampling: this look, the most the rule allows, and how many rows the next would hold. */
+  stage?: number; stages?: number; expand_to?: number | null;
+};
+
+/** What the agent's run read (read proof): the Merkle root of its reads, what they covered,
+ *  rows the change touches that no read returned, and the rows it cited. No values. */
+export type ReadsView = {
+  root: string; run: string; reads: number; dropped: number;
+  tables: CoveredTable[]; unread: UnreadRows[]; because: CitedRows[];
 };
 
 export type ChangesetView = {
@@ -65,6 +78,8 @@ export type ChangesetView = {
   sample?: SampleView;
   /** The proposer's earned record on what it writes, and the records of the writers it overwrites. */
   trust?: TrustView;
+  /** The read proof of the agent's run (null: proposed without one). */
+  reads?: ReadsView | null;
   /** A sentence for the person who just acted (an approval recorded, say). */
   note?: string;
   /** A change to a linked table (track E): whether approving writes it to the table's source
@@ -86,6 +101,13 @@ export type ChangesetView = {
   in_flight?: InFlight;
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
   proposer_name?: string | null; decided_by_name?: string | null;
+};
+
+/** `GET …/reads`: the read proof for people. */
+export type ReadProofView = {
+  root: string | null; recomputed_root?: string; verified?: boolean; run?: string; dropped?: number; note?: string; method?: string;
+  leaves?: { seq: number; tool: string; request_sha256: string; revision: number; at_ms: number; leaf_hash: string; inclusion_proof: string[];
+    tables: { table: string; coverage: string; rows: number; data_rev: number; bitmap_sha256: string; ids: number[] | null }[] }[];
 };
 
 /** A write to a linked table's source, as the ledger settled it. */
@@ -172,6 +194,10 @@ export const changesetApi = {
   /** Mark sampled rows correct or wrong (`clear` takes a mark back). */
   markSample: (wb: string, id: string, marks: { kind: string; id: number; verdict: "correct" | "wrong" | "clear"; reason?: string }[]) =>
     http<SampleView>("PUT", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/sample`, { marks }),
+  /** Draw the next look of a sequential sample (same seed, more rows). */
+  expandSample: (wb: string, id: string) => http<SampleView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/sample/expand`),
+  /** The full read proof: every leaf, its inclusion proof, and the row ids read while kept. */
+  reads: (wb: string, id: string) => http<ReadProofView>("GET", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/reads`),
   /** `planDigest`: revert only the rows later work left untouched, exactly as in that plan. */
   revert: (wb: string, id: string, planDigest?: string) =>
     http<ChangesetView>("POST", `/api/workbooks/${seg(wb)}/changesets/${seg(id)}/revert`, planDigest ? { plan_digest: planDigest } : undefined),

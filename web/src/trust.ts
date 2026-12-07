@@ -6,7 +6,7 @@
 
 import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
-import type { Guard, Trust, TrustPolicy } from "./protocol";
+import type { Guard, Scorecard, Trust, TrustPolicy } from "./protocol";
 import { el, formDialog, openModal, panelDialog, refusal, toast, toastError } from "./ui";
 
 /** A writer's record against what it would overwrite, as the review page reads it. */
@@ -21,19 +21,24 @@ export type AgentRecord = { records: Trust[]; kept: number; decided: number; rat
 
 export const trustApi = {
   space: (id: string) => http<TrustPolicy>("GET", `/api/spaces/${seg(id)}/trust`),
-  setSpace: (id: string, p: { guard: Guard; window_days: number; min_outcomes: number }) =>
+  setSpace: (id: string, p: { guard: Guard; window_days: number; min_outcomes: number; half_life_days: number }) =>
     http<TrustPolicy & { receipt?: { seq: number; hash: string; kid: string } }>("PUT", `/api/spaces/${seg(id)}/trust`, p),
   agent: (id: string) => http<AgentRecord>("GET", `/api/agents/${seg(id)}/trust`),
+  approvers: (id: string, days = 90) => http<{ days: number; approvers: Scorecard[] }>("GET", `/api/spaces/${seg(id)}/approvers?days=${days}`),
 };
 
 const pct = (r: number) => `${Math.round(r * 100)}%`;
 /** `status`, or "rows" for added and deleted rows. */
 const colName = (c: string) => (c === "*" ? "rows" : c);
 
+/** The rate decisions use: weighted by age when the space decays outcomes. */
+const rateOf = (t: Trust) => t.weighted_rate ?? t.rate ?? 0;
+
 /** A record in one short phrase: "kept 97% of 34", or that there is none yet. */
 export function recordPhrase(t: Trust): string {
   if (!t.decided) return "no record yet";
-  return `kept ${pct(t.rate ?? 0)} of ${t.decided.toLocaleString()}${t.established ? "" : " (too few to count)"}`;
+  const weighted = t.weighted_rate !== undefined && t.weighted_rate !== null ? ` (${pct(t.weighted_rate)} with older outcomes counting less)` : "";
+  return `kept ${pct(t.rate ?? 0)} of ${t.decided.toLocaleString()}${weighted}${t.established ? "" : " (too few to count)"}`;
 }
 
 /** The review page's track record: the agent's record on what it writes, and what it overwrites. */
@@ -42,7 +47,7 @@ export function trustSection(t: TrustView | undefined, agent: string): HTMLEleme
   const lines = t.proposer.map((r) => {
     const what = r.column === "*" ? `added or deleted rows of ${r.table}` : `${r.column}`;
     return el("li", { class: "check-line" },
-      el("span", { class: `check-mark ${r.established && (r.rate ?? 0) >= 0.9 ? "check-pass" : ""}` }, r.decided ? pct(r.rate ?? 0) : "new"),
+      el("span", { class: `check-mark ${r.established && rateOf(r) >= 0.9 ? "check-pass" : ""}` }, r.decided ? pct(rateOf(r)) : "new"),
       el("span", {}, r.decided
         ? `This agent's changes to ${what} were kept ${pct(r.rate ?? 0)} of the time (${r.kept.toLocaleString()} of ${r.decided.toLocaleString()}).`
         : `This agent has no record on ${what} yet.`),
@@ -114,14 +119,18 @@ export function trustDialog(space: SpaceListing): void {
     const draw = () => {
       const change = el("button", { class: "btn btn-primary", type: "button" }, "Change…");
       change.addEventListener("click", async () => {
-        let next: { guard: Guard; window_days: number; min_outcomes: number } | null = null;
+        let next: { guard: Guard; window_days: number; min_outcomes: number; half_life_days: number } | null = null;
         const v = await formDialog("Overwrite guard", [
           { name: "guard", label: "When a change overwrites better-kept values", type: "select", value: p.guard, options: [
             { value: "off", label: "Do nothing" }, { value: "flag", label: "Flag it as contested" }, { value: "refuse", label: "Refuse it" }] },
           { name: "window", label: "A person's overwrite counts within days", type: "number", value: String(p.window_days) },
           { name: "min", label: "Outcomes before a record counts", type: "number", value: String(p.min_outcomes) },
+          { name: "half_life", label: "Older outcomes count half after days", type: "number", value: String(p.half_life_days ?? 0),
+            hint: "0: every outcome counts the same. With 180, a record follows what a writer did in the last months more than what it did a year ago." },
         ], "Save", async (vals) => {
-          next = { guard: vals.guard as Guard, window_days: Math.floor(Number(vals.window)), min_outcomes: Math.floor(Number(vals.min)) };
+          const half = Math.floor(Number(vals.half_life || "0"));
+          if (!(half >= 0 && half <= 3650)) return "A half-life is 0 to 3,650 days";
+          next = { guard: vals.guard as Guard, window_days: Math.floor(Number(vals.window)), min_outcomes: Math.floor(Number(vals.min)), half_life_days: half };
           return await refusal(async () => {
             const res = await withStepUp(() => trustApi.setSpace(space.id, next!));
             p = res;
@@ -133,9 +142,40 @@ export function trustDialog(space: SpaceListing): void {
       body.replaceChildren(
         el("p", { class: "dialog-lede" }, "Each writer earns a record per column from what happened to what it wrote: kept, rejected, reverted, or overwritten by a person soon after. The guard compares records when an agent's change would overwrite a value someone else set."),
         el("p", {}, el("strong", {}, GUARD_WORDS[p.guard])),
-        el("p", { class: "muted" }, `A person's overwrite within ${p.window_days} days counts against the earlier writer. A record counts from ${p.min_outcomes} outcomes; a writer without one counts as below any writer with one.`),
+        el("p", { class: "muted" }, `A person's overwrite within ${p.window_days} days counts against the earlier writer. A record counts from ${p.min_outcomes} outcomes; a writer without one counts as below any writer with one.`
+          + (p.half_life_days ? ` An outcome ${p.half_life_days} days old counts half.` : " Every outcome counts the same, however old.")),
         ...(owner ? [el("div", { class: "dialog-actions share-actions" }, change)] : []));
     };
     try { draw(); } catch (e) { toastError(e, body); }
   }, { lede: `What agents in “${space.name}” may overwrite.` });
+}
+
+/** "Approver scorecards…": for owners and auditors, whether sign-offs are a control or a stamp. */
+export function scorecardsDialog(space: SpaceListing): void {
+  panelDialog("Approver scorecards", async (body) => {
+    const draw = async (days: number) => {
+      const r = await trustApi.approvers(space.id, days);
+      const pick = el("select", { "aria-label": "Period" }, ...[30, 90, 365].map((d) => el("option", { value: String(d) }, `last ${d} days`))) as HTMLSelectElement;
+      pick.value = String(r.days);
+      pick.addEventListener("change", () => void draw(Number(pick.value)).catch((e) => toastError(e, body)));
+      const rows = r.approvers.map((s) => el("tr", {},
+        el("td", {}, s.name ?? s.approver.replace(/^user:/, "")),
+        el("td", { class: "mono" }, String(s.decided)),
+        el("td", { class: "mono" }, `${s.approved} / ${s.rejected}`),
+        el("td", { class: `mono ${s.held_rate !== undefined && s.held_rate !== null && s.held_rate < 0.9 ? "check-fail" : ""}` },
+          s.held_rate !== undefined && s.held_rate !== null ? `${pct(s.held_rate)} (${s.reverted_after} reverted, ${s.overwritten_after} overwritten)` : "—"),
+        el("td", { class: "mono" }, s.approved ? `${s.sampled} of ${s.approved}` : "—"),
+        el("td", { class: `mono ${s.approved && s.quick / s.approved > 0.5 ? "sample-warn" : ""}` }, s.approved ? `${s.quick} of ${s.approved}` : "—"),
+        el("td", { class: "mono" }, s.median_seconds !== undefined && s.median_seconds !== null ? `${Math.round(s.median_seconds)} s` : "—")));
+      body.replaceChildren(
+        el("p", { class: "dialog-lede" }, "Each person who decides on agents' changes: how many they decided, how often what they approved held (it was not reverted, or overwritten by a person within the window), how often they checked a sample first, and how many approvals came within a minute of the proposal."),
+        el("label", { class: "field" }, el("span", {}, "Period"), pick),
+        rows.length ? el("table", { class: "result-table" },
+          el("caption", { class: "sr-only" }, "Approver scorecards"),
+          el("thead", {}, el("tr", {}, ...["Person", "Decided", "Approved / rejected", "Approvals that held", "With a sample", "Within a minute", "Median time"].map((h) => el("th", { scope: "col" }, h)))),
+          el("tbody", {}, ...rows)) : el("p", { class: "muted" }, "No decisions in this period."),
+        el("p", { class: "muted check-detail" }, "A high share of approvals within a minute, with few samples, is what a rubber stamp looks like. Evidence packs carry these numbers for the period."));
+    };
+    await draw(90);
+  }, { lede: `How people decide on agents' changes in “${space.name}”.` });
 }
