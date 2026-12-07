@@ -483,11 +483,21 @@ pub struct BackupStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub next_due_ms: Option<u64>,
+    /// Copies off the host (`--backup-s3-*`; `offsite.rs`), when configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub offsite: Option<crate::offsite::OffsiteStatus>,
 }
 
 impl BackupStatus {
     pub fn new(config: &crate::state::Config) -> BackupStatus {
-        BackupStatus { every_seconds: config.backup_every.map(|d| d.as_secs()), keep: config.backups_kept as u64, custom_dir: config.backup_dir.is_some(), ..Default::default() }
+        BackupStatus {
+            every_seconds: config.backup_every.map(|d| d.as_secs()),
+            keep: config.backups_kept as u64,
+            custom_dir: config.backup_dir.is_some(),
+            offsite: config.backup_s3.as_ref().map(|t| crate::offsite::OffsiteStatus { target: crate::offsite::target_text(t), ..Default::default() }),
+            ..Default::default()
+        }
     }
 }
 
@@ -552,6 +562,8 @@ pub fn run_online(state: &Shared, trigger: &'static str, by: Option<&crate::auth
             alephgrid_core::storage::sync_dir(&root);
         }
         let removed = prune(&root, state.config.backups_kept)?;
+        // A copy off the host, in the background (offsite.rs).
+        crate::offsite::after_backup(state, name.clone(), dest.clone());
         Ok(Made { name, path: dest, manifest, removed })
     })();
     let elapsed = started.elapsed();

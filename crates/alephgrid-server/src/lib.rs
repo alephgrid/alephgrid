@@ -13,6 +13,7 @@ pub mod http;
 pub mod integrations;
 pub mod library;
 pub mod mcp;
+pub mod offsite;
 pub mod metrics;
 pub mod openapi;
 pub mod ops;

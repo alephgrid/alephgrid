@@ -128,7 +128,7 @@ pub struct AwsKeys {
     pub session_token: Option<zeroize::Zeroizing<String>>,
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), data).as_ref().to_vec()
 }
 
@@ -164,7 +164,7 @@ pub fn sigv4(keys: &AwsKeys, region: &str, service: &str, host: &str, target: &s
 }
 
 /// `YYYYMMDDTHHMMSSZ`.
-fn format_amz(secs: u64) -> String {
+pub(crate) fn format_amz(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;

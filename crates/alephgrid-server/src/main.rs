@@ -441,6 +441,28 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_BACKUP_KEEP", value_name = "COUNT", default_value_t = 5)]
     backup_keep: usize,
 
+    /// Copy every online backup to this S3-compatible endpoint, e.g.
+    /// https://s3.eu-west-1.amazonaws.com. Keys come from ALEPHGRID_BACKUP_S3_ACCESS_KEY_ID and
+    /// ALEPHGRID_BACKUP_S3_SECRET_ACCESS_KEY.
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_ENDPOINT", value_name = "URL", requires = "backup_s3_bucket")]
+    backup_s3_endpoint: Option<String>,
+
+    /// The bucket backups are copied to (with --backup-s3-endpoint).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_BUCKET", value_name = "BUCKET")]
+    backup_s3_bucket: Option<String>,
+
+    /// A key prefix in the bucket (default: none).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_PREFIX", value_name = "PREFIX", default_value = "")]
+    backup_s3_prefix: String,
+
+    /// The bucket's region (for signing; "auto" for stores that ignore it).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_REGION", value_name = "REGION", default_value = "us-east-1")]
+    backup_s3_region: String,
+
+    /// Address objects as bucket.host/key instead of host/bucket/key.
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_VIRTUAL_HOSTED")]
+    backup_s3_virtual_hosted: bool,
+
     /// Restore the backup in this directory into --data-dir (which must be empty), then exit.
     #[arg(long, value_name = "DIR", conflicts_with = "backup_to")]
     restore_from: Option<PathBuf>,
@@ -919,6 +941,22 @@ fn build_config(cli: &Cli) -> Result<Config> {
     }
     config.backups_kept = cli.backup_keep;
     config.backup_every = cli.backup_every;
+    config.backup_s3 = match (&cli.backup_s3_endpoint, &cli.backup_s3_bucket) {
+        (Some(endpoint), Some(bucket)) => {
+            let t = alephgrid_server::offsite::S3Target {
+                endpoint: endpoint.trim().to_string(),
+                bucket: bucket.trim().to_string(),
+                prefix: cli.backup_s3_prefix.trim().trim_matches('/').to_string(),
+                region: cli.backup_s3_region.trim().to_string(),
+                key_id: std::env::var("ALEPHGRID_BACKUP_S3_ACCESS_KEY_ID").unwrap_or_default(),
+                secret: zeroize::Zeroizing::new(std::env::var("ALEPHGRID_BACKUP_S3_SECRET_ACCESS_KEY").unwrap_or_default()),
+                virtual_hosted: cli.backup_s3_virtual_hosted,
+            };
+            t.check(cli.allow_private_lake_endpoints)?;
+            Some(t)
+        }
+        _ => None,
+    };
     config.backup_dir = match &cli.backup_dir {
         Some(d) => {
             let dir = std::path::absolute(d).with_context(|| format!("--backup-dir {}", d.display()))?;

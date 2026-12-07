@@ -1008,6 +1008,8 @@ pub struct Config {
     pub backup_dir: Option<PathBuf>,
     /// Make an online backup this often (`--backup-every`); None: only on request.
     pub backup_every: Option<Duration>,
+    /// Copy every online backup to this S3-compatible bucket (`--backup-s3-*`); None: none.
+    pub backup_s3: Option<crate::offsite::S3Target>,
     /// Default and longest time an interactive request may take (waiting included).
     pub request_timeout: Duration,
     /// Default and longest time a bulk job (import, query, sort, copy) may take.
@@ -1084,6 +1086,7 @@ impl Config {
             backup_interval: self.backup_interval,
             backup_dir: None,
             backup_every: None,
+            backup_s3: None,
             request_timeout: self.request_timeout,
             job_timeout: self.job_timeout,
             outbox_pause_bytes: self.outbox_pause_bytes,
@@ -1135,6 +1138,7 @@ impl Config {
             backup_interval: Duration::from_secs(60),
             backup_dir: None,
             backup_every: None,
+            backup_s3: None,
             request_timeout: Duration::from_secs(30),
             job_timeout: Duration::from_secs(3600),
             outbox_pause_bytes: 16 << 20,
