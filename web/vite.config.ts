@@ -26,7 +26,10 @@ export default defineConfig({
       "/ws": toServer(true),
       "/mcp": toServer(),
       "/.well-known": toServer(),
+      "/log": toServer(),
     },
   },
-  build: { outDir: "dist", emptyOutDir: true, chunkSizeWarningLimit: 1000 },
+  // Two pages: the app, and the public receipt page (/verify/r/<hash>), which loads only its
+  // own small script.
+  build: { outDir: "dist", emptyOutDir: true, chunkSizeWarningLimit: 1000, rollupOptions: { input: { main: "index.html", verify: "verify.html" } } },
 });
