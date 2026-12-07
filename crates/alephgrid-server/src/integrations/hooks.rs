@@ -456,7 +456,9 @@ fn condition(key: &serde_json::Map<String, Value>, params: &mut Vec<alephgrid_co
     Ok(parts.join(" AND "))
 }
 
-/// Rows from a tool's arguments: a list of objects, one object, or `{columns, rows}`.
+/// Rows from a tool's arguments: a list of objects, one object, or `{columns, rows}`. From
+/// objects, the columns come in the order they first appear, each object's keys in name order
+/// (a JSON object has no order, and the parsed arguments keep none).
 fn rows_of(v: &Value) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
     if let (Some(cols), Some(rows)) = (v.get("columns").and_then(Value::as_array), v.get("rows").and_then(Value::as_array)) {
         let columns: Vec<String> = cols.iter().map(|c| c.as_str().map(str::to_string).ok_or_else(|| anyhow!("columns are names"))).collect::<Result<_>>()?;
@@ -1110,8 +1112,8 @@ mod tests {
         match plan(&rules, &call("insert_orders", json!({ "table": "orders", "rows": [{ "id": 1, "a": "x" }, { "id": 2, "b": true }] }))) {
             Plan::Propose { op: alephgrid_core::ChangeOp::AppendRows { table, columns, rows }, .. } => {
                 assert_eq!(table, "orders");
-                assert_eq!(columns, vec!["id", "a", "b"]);
-                assert_eq!(rows[1], vec![json!(2), Value::Null, json!(true)]);
+                assert_eq!(columns, vec!["a", "id", "b"]);
+                assert_eq!(rows[1], vec![Value::Null, json!(2), json!(true)]);
             }
             other => panic!("{other:?}"),
         }
