@@ -206,6 +206,8 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/.well-known/alephgrid/evidence.pub", "well-known", "The key that signs evidence pack and backup manifests", "none", "read"),
     ("GET", "/.well-known/alephgrid/signing-keys.json", "well-known", "Every signing key and its use, signed by the root key (SLH-DSA), with retired keys", "none", "read"),
     ("GET", "/log/checkpoint", "log", "The published checkpoint of the receipt log (C2SP signed note with witness cosignatures)", "none", "read"),
+    ("GET", "/api/verify/{hash}", "verify", "A public receipt (changes and decisions only) in plain words, with its log entry, proofs, checkpoints, witnesses and anchors; no names unless the space shows them; 60 a minute per client", "none", "read"),
+    ("GET", "/verify/r/{hash}", "verify", "The public receipt page: checks a receipt against the log in the browser", "none", "read"),
     ("GET", "/log/tile/{*path}", "log", "A hash tile of the receipt log (C2SP tlog-tiles); entry bundles for instance admins", "none", "read"),
     ("GET", "/log/proof/inclusion", "log", "Inclusion proof of leaf index in the tree of size", "none", "read"),
     ("GET", "/log/proof/consistency", "log", "Consistency proof from the tree of old to the tree of new", "none", "read"),
