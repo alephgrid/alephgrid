@@ -190,6 +190,9 @@ TLS, single sign-on, backups and what is not ready for many tenants:
 | `--backup-every`, `--backup-dir`, `--backup-keep` | `ALEPHGRID_BACKUP_*` | no scheduled backups; `.backups` in the data directory; 5 kept |
 | `--master-key-file`, `--master-key-kms`, `--master-key-keychain`, `--master-key-command` | `ALEPHGRID_MASTER_KEY_*`, or the key itself in `ALEPHGRID_MASTER_KEY` | `.control/keys/master.key`, made at first start; back it up apart from the data |
 | `--anchor-url` | `ALEPHGRID_ANCHOR_URL` | off: where to post the receipt chain's signed head every 10 minutes |
+| `--witness`, `--witness-quorum` | `ALEPHGRID_WITNESSES`, `ALEPHGRID_WITNESS_QUORUM` | none: witnesses (`alephgrid witness`) that cosign the receipt log's checkpoints; 1 cosignature needed once one is set |
+| `--tsa-url`, `--ots-calendar` | `ALEPHGRID_TSA_URL`, `ALEPHGRID_OTS_CALENDARS` | off: public time stamps of sealed checkpoints (hash only) |
+| `--verify-every` | `ALEPHGRID_VERIFY_EVERY` | 1h: the server checks its receipts, log, signatures and anchors |
 | `--notify-webhook` | `ALEPHGRID_NOTIFY_WEBHOOK` | off: events when an agent proposes or a person decides |
 | `--agent-read-rows-per-day`, `--agent-read-bytes-per-day` | `ALEPHGRID_AGENT_READ_*` | 1,000,000 rows and 1 GB per connection per day |
 | `--allow-private-lake-endpoints` | `ALEPHGRID_ALLOW_PRIVATE_LAKE_ENDPOINTS` | off: Postgres and lake connections must be public hosts |
@@ -312,9 +315,9 @@ README screenshots are generated from the running product by
 ## Roadmap
 
 Next: the 0.2.0 release, then closing the gaps [GUARANTEES.md](docs/GUARANTEES.md) lists for
-Postgres write-back and the local path. After that, tamper evidence others can check (a Merkle
-log with checkpoints that a witness you run cosigns), and new change targets in the order
-teams using Alephgrid ask for them.
+Postgres write-back and the local path, and testing the tamper evidence others can check (a
+Merkle log of receipts with checkpoints that a witness you run cosigns, and public time
+stamps), then new change targets in the order teams using Alephgrid ask for them.
 
 ## Free to run, and how the project is paid for
 

@@ -177,39 +177,60 @@ ledger will need a "partly applied, compensation refused" state before such chan
 - **Signed decisions.** A passkey signature in a decision receipt lets anyone holding the
   passkey's registration receipt check, offline, that this person approved exactly this
   effect digest.
-- **Anchors.** With `--anchor-url`, the server posts the chain's signed head every
-  `--anchor-minutes` (10) when it moved. Whoever keeps those heads can later show that history
-  before them was not rewritten. It is off by default.
+- **The receipt log.** Every receipt is also a leaf of a Merkle tree (RFC 9162). Checkpoints
+  of the tree (its size and root) are signed with a checkpoint key of their own at every
+  sign-off and every minute while receipts arrive; one an hour is sealed with ML-DSA-65 and
+  SLH-DSA (hash-based) signatures too. Anyone can fetch the published checkpoint, the tiles and
+  proofs at `/log/…` (hashes only) and check that an older checkpoint is a prefix of a newer one.
+- **Proofs for the approver.** The review page's receipt card downloads a proof bundle: the
+  receipt, a checkpoint that includes it and the inclusion proof, checked offline with
+  `alephgrid receipts verify-proof`. The page also checks, in the browser, that the log only
+  grew since that browser last looked.
+- **Witnesses.** `alephgrid witness`, run by the customer, cosigns a checkpoint only when a
+  consistency proof shows it extends the one it cosigned before. With `--witness-quorum N` the
+  server publishes only checkpoints N witnesses cosigned.
+- **Public time stamps.** With `--tsa-url` and `--ots-calendar`, each sealed checkpoint's hash
+  (and nothing else) is time-stamped by an RFC 3161 authority and committed to Bitcoin through
+  OpenTimestamps.
+- **Keys per use.** Receipts, checkpoints and evidence packs have keys of their own; a root key
+  (SLH-DSA) signs the list at `/.well-known/alephgrid/signing-keys.json`, and every rotation is
+  itself a receipt.
+- **Self-verification.** Every hour the server checks the chain, the log, the signatures and
+  the anchors; a failure shows in `/readyz` and the metrics and goes to `--notify-webhook`.
+- **Anchors.** With `--anchor-url`, the server posts the chain's signed head and the newest
+  checkpoint every `--anchor-minutes` (10) when it moved. Whoever keeps those heads can later
+  show that history before them was not rewritten; a witness can take them too. It is off by
+  default.
 - **Evidence from the target.** A Postgres write-back receipt names the source transaction and
   WAL position, so an auditor can check the target directly. Tamper evidence then rests on two
   systems, not one.
 
+Details: [SECURITY.md](SECURITY.md#tamper-evidence).
+
 ## Tamper evidence: its limits
 
-A hash chain signed by the operator proves that the operator's story is consistent. It does
-not prove the story is true to someone who does not trust the operator.
+A hash chain signed by the operator proves that the operator's story is consistent. Checkpoints
+that others hold, and check, are what make it hold against the operator.
 
 | Threat | Caught today? |
 |---|---|
-| Accidental corruption of the ledger | Yes: the chain breaks |
-| Someone edits the database without the receipt key | Yes: signatures fail |
-| The operator, who holds the receipt key, rewrites old history | Only if signed heads were sent with `--anchor-url` to someone who keeps them and checks them. Otherwise no |
-| History cut short after the last kept head | No |
-| The operator shows different histories to different people | No. This needs a Merkle log with consistency proofs and independent witnesses (planned) |
+| Accidental corruption of the ledger | Yes: the chain breaks, and the hourly self-verification says so |
+| Someone edits the database without the keys | Yes: signatures fail |
+| The operator, who holds the keys, rewrites old history | Yes, against anyone holding an earlier checkpoint: a witness, an approver's proof bundle, a browser that saw the log, or a public time stamp. Without any of them, no |
+| History cut short after the last checkpoint someone holds | Only for receipts whose checkpoint someone holds; a sign-off gets a checkpoint at once |
+| The operator shows different histories to different people | Yes, when people rely only on checkpoints cosigned by a quorum of independent witnesses (`--witness-quorum`) |
 | A write that never went through the ledger | No receipt exists. Only drift detection could find it (planned) |
-| A forged receipt time | No: entries carry the server's clock. Trusted timestamps are planned |
+| A forged receipt time | Bounded: a sealed checkpoint's public time stamp shows its receipts existed by then. Entries still carry the server's clock |
 
 Other limits:
 
-- The receipt keys are files in the data directory (`.control/keys/receipts.key` and
-  `receipts.mldsa.key`). Anyone who can read them can sign entries. The master key can live in
-  a KMS or a keychain; the receipt keys cannot yet.
-- Evidence packs are signed with the receipt key, not a key of their own.
-- A pack or a ledger proves only what the key's holder signed. Get the public key from a
-  source you trust, and keep a copy from before any dispute.
-- Verification runs when someone runs it. Nothing checks the chain on a schedule yet.
-
-Planned, in this order: a Merkle log with signed checkpoints, an inclusion proof handed to the
-approver with every receipt, a small witness the customer runs that cosigns checkpoints,
-public timestamps that publish only a hash, separate keys for receipts, checkpoints and packs,
-and scheduled self-verification with an alert.
+- The signing keys are files in the data directory (`.control/keys/`). Anyone who can read them
+  can sign. The master key can live in a KMS or a keychain; the signing keys cannot yet, and the
+  root key is not kept offline yet.
+- A pack or a ledger proves only what the keys' holder signed. Get the keys from a source you
+  trust (`signing-keys.json`, checked against the root key), and keep a copy from before any
+  dispute.
+- Witnesses use Ed25519 cosignatures; post-quantum witness keys are not supported yet. A
+  witness you do not run yourself is only as independent as whoever runs it.
+- The time-stamp authority's certificate chain and the Bitcoin block of an OpenTimestamps proof
+  are checked with `openssl ts -verify` and `ots verify`, not inside Alephgrid.
