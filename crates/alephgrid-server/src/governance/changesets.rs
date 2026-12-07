@@ -176,17 +176,20 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || super::trust::policy(&s.auth.store, &sp)).await??
     };
     // The run's reads of this workbook: the evidence this change relies on (F1) and the rows
-    // it read (read proof, I1). The connection's exposure budgets for this workbook (F3):
-    // their valuations run in the preview.
+    // it read (read proof, I1). The connection's exposure budgets for this workbook (F3) and
+    // the amounts the space's approval rules ask about: their valuations run in the preview,
+    // the rules' last, so a rule naming a missing column cannot spoil a budget's valuation.
     let (run_id, premises, dropped, valuations, reads) = {
-        let (s, c, r, w) = (state.clone(), conn.id.clone(), run.clone().unwrap_or_default(), workbook.to_string());
+        let (s, c, r, w, sp) = (state.clone(), conn.id.clone(), run.clone().unwrap_or_default(), workbook.to_string(), conn.space_id.clone());
         type Loaded = (String, Vec<alephgrid_core::Premise>, usize, Vec<alephgrid_core::Valuation>, super::readproof::RunReads);
         tokio::task::spawn_blocking(move || -> Result<Loaded> {
             let (premises, dropped) = super::premises::for_proposal(&s, &c, &r, &w)?;
             let owners = s.auth.store.agent(&c)?.map(|(a, _)| super::exposure::owners(&a)).unwrap_or_else(|| vec![c.clone()]);
             let budgets = super::exposure::budgets_of(&s.auth.store, &owners)?;
             let reads = super::readproof::for_proposal(&s.auth.store, &c, &r, &w)?;
-            Ok((r, premises, dropped, super::exposure::valuations(&budgets, &w), reads))
+            let mut valuations = super::exposure::valuations(&budgets, &w);
+            valuations.extend(policy::amount_valuations(&policy::rules(&s.auth.store, &sp)?.rules));
+            Ok((r, premises, dropped, valuations, reads))
         })
         .await??
     };

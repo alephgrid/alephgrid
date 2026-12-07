@@ -94,6 +94,62 @@ pub struct RuleMatch {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_rows: Option<bool>,
+    /// The size of what it touches: the largest amount in a column among the rows it adds,
+    /// changes or deletes ([`AmountMatch`]).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<AmountMatch>,
+}
+
+/// A condition on amounts: the largest absolute value of `column` among the rows of `table`
+/// the change adds, changes (before or after) or deletes. It is valued at proposal on exactly
+/// the rows the reviewed digest covers, like an exposure budget, so it costs no read of rows
+/// when rules are asked. A change that touches no row of `table` has amount 0. When the amount
+/// could not be valued (the column is missing or not a number, or the rule came after the
+/// proposal), a lower bound holds and an upper bound does not: a stricter rule still applies, a
+/// looser one does not.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AmountMatch {
+    pub table: String,
+    pub column: String,
+    /// It holds when the largest amount is at least this.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_least: Option<f64>,
+    /// It holds when the largest amount is at most this.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_most: Option<f64>,
+}
+
+/// The id of amount valuations in a changeset's effect: `amount:<table>:<column>`.
+pub const AMOUNT_PREFIX: &str = "amount:";
+
+impl AmountMatch {
+    pub fn valuation_id(&self) -> String {
+        format!("{AMOUNT_PREFIX}{}:{}", self.table.to_lowercase(), self.column.to_lowercase())
+    }
+
+    /// The valuation the preview runs for it: the column is quoted, never read as SQL.
+    pub fn valuation(&self) -> alephgrid_core::Valuation {
+        let c = format!("\"{}\"", self.column.replace('"', "\"\""));
+        let side = |t: &str| format!("coalesce(abs(CAST(\"{t}\".{c} AS DOUBLE)), 0)");
+        alephgrid_core::Valuation { id: self.valuation_id(), table: self.table.clone(), expr: format!("max(greatest({}, {}))", side("old"), side("new")), key: None }
+    }
+
+    /// Whether it holds for the valued amount (None: not valued).
+    pub fn holds(&self, amount: Option<f64>) -> bool {
+        match amount {
+            Some(v) => self.at_least.is_none_or(|lo| v >= lo) && self.at_most.is_none_or(|hi| v <= hi),
+            None => self.at_most.is_none(),
+        }
+    }
+}
+
+/// The amount valuations a preview runs for a space's rules, one per table and column.
+pub fn amount_valuations(rules: &[PolicyRule]) -> Vec<alephgrid_core::Valuation> {
+    let mut seen = BTreeSet::new();
+    rules.iter().filter_map(|r| r.when.amount.as_ref()).filter(|a| seen.insert(a.valuation_id())).map(AmountMatch::valuation).collect()
 }
 
 /// The track record an `auto_approve` rule asks of the proposing agent, on every column the
@@ -281,6 +337,8 @@ pub struct Facts {
     pub premise_moved: bool,
     /// It touches rows the agent never read in its run (read proof); None: not known.
     pub unread_rows: Option<bool>,
+    /// Amounts valued at proposal (`amount:<table>:<column>`); None: the valuation failed.
+    pub amounts: Vec<(String, Option<f64>)>,
     /// The proposer's record on each column the change writes, as `auto_approve` rules read
     /// it; None until [`load_records`] read them.
     pub records: Option<Vec<super::trust::Trust>>,
@@ -325,8 +383,15 @@ impl Facts {
             checks_ok: cs.effect.failed_checks().next().is_none(),
             premise_moved: premise_moved(&cs.effect.premises),
             unread_rows: cs.effect.reads.as_ref().and_then(|r| r.unread_rows()),
+            amounts: cs.effect.valuations.iter().filter(|v| v.id.starts_with(AMOUNT_PREFIX)).map(|v| (v.id.clone(), v.amount.filter(|_| v.error.is_none()))).collect(),
             records: None,
         }
+    }
+
+    /// The amount valued for `a` at proposal, if it was.
+    pub fn amount(&self, a: &AmountMatch) -> Option<f64> {
+        let id = a.valuation_id();
+        self.amounts.iter().find(|(i, _)| *i == id).and_then(|(_, v)| *v)
     }
 
     /// The facts with the evidence checked again now (`checks`, one per premise).
@@ -390,6 +455,7 @@ fn matches(m: &RuleMatch, f: &Facts) -> bool {
         && m.premise_moved.is_none_or(|p| p == f.premise_moved)
         // Unknown (no read proof) matches neither: a rule about read rows cannot hold.
         && m.unread_rows.is_none_or(|u| f.unread_rows == Some(u))
+        && m.amount.as_ref().is_none_or(|a| a.holds(f.amount(a)))
 }
 
 fn pct(x: f64) -> String {
@@ -505,6 +571,24 @@ pub fn validate(rules: &mut [PolicyRule]) -> Result<()> {
         if let (Some(lo), Some(hi)) = (r.when.min_rows, r.when.max_rows) {
             if lo > hi {
                 bail!(crate::auth::bad_request(format!("rule {n}: its least rows are more than its most rows")));
+            }
+        }
+        if let Some(a) = &mut r.when.amount {
+            a.table = a.table.trim().to_string();
+            a.column = a.column.trim().to_string();
+            if a.table.is_empty() || a.column.is_empty() || a.table.chars().count() > 100 || a.column.chars().count() > 100 {
+                bail!(crate::auth::bad_request(format!("rule {n}: an amount condition names a table and a column (at most 100 characters each)")));
+            }
+            if a.at_least.is_none() && a.at_most.is_none() {
+                bail!(crate::auth::bad_request(format!("rule {n}: an amount condition gives a least or a most amount")));
+            }
+            if [a.at_least, a.at_most].iter().flatten().any(|v| !v.is_finite() || *v < 0.0) {
+                bail!(crate::auth::bad_request(format!("rule {n}: amounts are sizes: zero or more")));
+            }
+            if let (Some(lo), Some(hi)) = (a.at_least, a.at_most) {
+                if lo > hi {
+                    bail!(crate::auth::bad_request(format!("rule {n}: its least amount is more than its most amount")));
+                }
             }
         }
         for list in [&mut r.when.tables, &mut r.when.columns, &mut r.when.agents] {
@@ -752,7 +836,7 @@ mod tests {
     fn facts(kinds: &[&'static str], rows: u64, tainted: bool) -> Facts {
         Facts {
             tables: vec!["Ledger".into()], kinds: kinds.iter().copied().collect(), rows, columns: ["amount".to_string()].into(), tainted, agent: "c1".into(), checks_ok: true,
-            premise_moved: false, unread_rows: None, records: Some(vec![record("amount", 49, 50)]),
+            premise_moved: false, unread_rows: None, amounts: Vec::new(), records: Some(vec![record("amount", 49, 50)]),
         }
     }
 
@@ -780,6 +864,49 @@ mod tests {
         // And a rule cannot be saved without one.
         let mut bad = vec![PolicyRule { trust: None, ..rule("x", RuleAction::AutoApprove, RuleMatch::default()) }];
         assert!(validate(&mut bad).is_err());
+    }
+
+    #[test]
+    fn rules_can_match_amounts_and_fail_safe_when_not_valued() {
+        let big = AmountMatch { table: "Payments".into(), column: "amount".into(), at_least: Some(10_000.0), at_most: None };
+        let small = AmountMatch { table: "payments".into(), column: "Amount".into(), at_least: None, at_most: Some(1_000.0) };
+        assert_eq!(big.valuation_id(), small.valuation_id(), "one valuation per table and column, whatever the case");
+        let two = PolicyRule { approvals: Some(2), ..rule("two over 10k", RuleAction::Require, RuleMatch { amount: Some(big.clone()), ..Default::default() }) };
+        let auto = rule("small, automatic", RuleAction::AutoApprove, RuleMatch { amount: Some(small.clone()), ..Default::default() });
+        let rules = vec![two.clone(), auto.clone()];
+        let with = |v: Option<f64>| Facts { amounts: vec![(big.valuation_id(), v)], ..facts(&["insert"], 1, false) };
+        let name = |f: &Facts| route(&rules, f).rule.map(|r| r.name);
+        assert_eq!(name(&with(Some(25_000.0))), Some("two over 10k".into()));
+        assert_eq!(name(&with(Some(10_000.0))), Some("two over 10k".into()), "at least is inclusive");
+        assert_eq!(name(&with(Some(400.0))), Some("small, automatic".into()));
+        assert_eq!(name(&with(Some(5_000.0))), None, "between the two: the default");
+        // Not valued (the valuation failed, or the rule is newer than the proposal): the
+        // stricter rule applies, the looser one does not.
+        for f in [with(None), facts(&["insert"], 1, false)] {
+            assert_eq!(name(&f), Some("two over 10k".into()));
+            assert!(route(std::slice::from_ref(&auto), &f).rule.is_none());
+        }
+        // One valuation for both rules; the column is quoted, not read as SQL.
+        let v = amount_valuations(&rules);
+        assert_eq!(v.len(), 1);
+        let odd = AmountMatch { column: "a\"b".into(), ..big.clone() }.valuation();
+        assert!(odd.expr.contains("\"a\"\"b\""), "{}", odd.expr);
+        // Checked before saving.
+        for bad in [
+            AmountMatch { at_least: None, ..big.clone() },
+            AmountMatch { at_least: Some(-1.0), ..big.clone() },
+            AmountMatch { at_least: Some(f64::NAN), ..big.clone() },
+            AmountMatch { at_most: Some(5.0), ..big.clone() },
+            AmountMatch { column: " ".into(), ..big.clone() },
+        ] {
+            let mut list = vec![rule("x", RuleAction::Require, RuleMatch { amount: Some(bad.clone()), ..Default::default() })];
+            assert!(validate(&mut list).is_err(), "{bad:?}");
+        }
+        let mut ok = vec![two];
+        validate(&mut ok).unwrap();
+        // Rules without an amount keep their digest.
+        let plain = rule("plain", RuleAction::Block, RuleMatch { min_rows: Some(5), ..Default::default() });
+        assert!(!serde_json::to_string(&plain).unwrap().contains("amount"));
     }
 
     #[test]

@@ -1829,7 +1829,12 @@ premise_moved?: boolean,
  * Only changes that touch rows the agent never read in its run (`true`), or only changes
  * to rows it read (`false`), by its read proof (`readproof.rs`). Rows it adds do not count.
  */
-unread_rows?: boolean, };
+unread_rows?: boolean, 
+/**
+ * The size of what it touches: the largest amount in a column among the rows it adds,
+ * changes or deletes ([`AmountMatch`]).
+ */
+amount?: AmountMatch, };
 
 export type PolicyRule = { 
 /**
