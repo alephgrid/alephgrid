@@ -281,6 +281,8 @@ impl Workbook {
             let meta = storage::table_meta(&wb.conn, table)?;
             let cols: Vec<String> = data_columns.iter().map(|c| ident(&c.name)).collect();
             let aliases: Vec<String> = (0..produced.len()).map(|i| format!("_c{i}")).collect();
+            // Period locks: the locked rows' values must come back as they were (locks.rs).
+            let locked_before = wb.lock_state(table)?;
             wb.conn.execute_batch(&format!("DELETE FROM main.{t};"))?;
             let insert = format!(
                 "INSERT INTO main.{t} ({ID}, {ORD}, {cols}) SELECT {next} + _rf_n, _rf_n * {ORD_GAP}, {aliases} FROM (
@@ -295,6 +297,7 @@ impl Workbook {
             sqlpolicy::bind(&mut stmt, &rec.params)?;
             let n = stmt.raw_execute().map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 2))? as i64;
             crate::faults::check("refresh_materialized")?;
+            wb.refuse_locked_values_changed(table, &locked_before, "refreshing this table")?;
             storage::update_table(&wb.conn, table, Some(meta.next_id + n), Some(true))?;
             record_materialized(&wb.conn, table, &rec.sql, &rec.params, &q.sources, rec.query.as_deref().zip(rec.query_version))?;
             Ok(())

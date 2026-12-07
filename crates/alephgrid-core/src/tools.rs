@@ -256,6 +256,10 @@ impl Workbook {
 
     /// Apply a transform as a new table `name`; the source is not changed.
     pub fn apply_transform(&mut self, table: &str, t: &Transform, name: &str) -> Result<TableInfo> {
+        // A transform never changes its source; it may not replace a table with locked rows.
+        if crate::storage::user_tables(&self.conn)?.iter().any(|x| x.eq_ignore_ascii_case(name.trim())) {
+            self.refuse_schema_change(name.trim(), "replaced by a transform")?;
+        }
         let (sql, _) = transform_sql(&self.db(), table, t)?;
         self.create_table_from_query(name, &sql)
     }

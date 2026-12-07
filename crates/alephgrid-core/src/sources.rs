@@ -794,6 +794,8 @@ impl Workbook {
                 let types: Vec<String> = names.iter().map(|n| type_of(n)).collect();
                 let drift = drift_of(&wb.conn, &link, &inc, &types, !incremental)?;
                 let meta = storage::table_meta(&wb.conn, &table)?;
+                // Period locks: a refresh may not change the locked rows' values (locks.rs).
+                let locked_before = wb.lock_state(&table)?;
                 let (mut updated, mut deleted) = (0u64, 0u64);
                 if key.is_empty() {
                     deleted = wb.conn.execute(&format!("DELETE FROM {t}"), [])? as u64;
@@ -828,6 +830,7 @@ impl Workbook {
                 )? as u64;
                 update_baseline(&wb.conn, &link, &inc, !incremental)?;
                 wb.conn.execute_batch(&format!("DROP TABLE {inc};"))?;
+                wb.refuse_locked_values_changed(&table, &locked_before, "this refresh")?;
                 let rows: u64 = wb.conn.query_row(&format!("SELECT count(*) FROM {t}"), [], |r| r.get::<_, i64>(0))? as u64;
                 if incremental && rows != expect {
                     bail!(NeedsFullRefresh(format!(

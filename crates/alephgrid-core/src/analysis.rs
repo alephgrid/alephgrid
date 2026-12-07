@@ -447,6 +447,12 @@ impl Workbook {
                 bail!("workbook changed since replacement; undo refused to protect later edits");
             }
             replace_parts(&wb.db(), &undo.spec)?;
+            // Period locks: taking a replacement back may not touch locked rows (locks.rs).
+            let ids: Vec<i64> = undo.cells.iter().map(|(id, _)| *id).collect();
+            if !ids.is_empty() {
+                let list = crate::sql::id_list(&ids);
+                wb.refuse_locked(&undo.spec.table, &format!("SELECT * FROM main.{} WHERE {} IN ({list})", ident(&undo.spec.table), storage::ID))?;
+            }
             let sql = format!("UPDATE {} SET {}=? WHERE {}=?", ident(&undo.spec.table), ident(&undo.spec.column), storage::ID);
             let mut stmt = wb.conn.prepare(&sql)?;
             for (id, value) in &undo.cells {
