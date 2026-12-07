@@ -180,7 +180,8 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         tokio::task::spawn_blocking(move || -> Result<Loaded> {
             let r = super::runs::touch(&s.auth.store, &c, l.as_deref());
             let (premises, dropped) = super::premises::for_proposal(&s, &c, &r, &w)?;
-            let budgets = super::exposure::budgets(&s.auth.store, &c)?;
+            let owners = s.auth.store.agent(&c)?.map(|(a, _)| super::exposure::owners(&a)).unwrap_or_else(|| vec![c.clone()]);
+            let budgets = super::exposure::budgets_of(&s.auth.store, &owners)?;
             let reads = super::readproof::for_proposal(&s.auth.store, &c, &r, &w)?;
             Ok((r, premises, dropped, super::exposure::valuations(&budgets, &w), reads))
         })
@@ -190,7 +191,9 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
     let cited = super::readproof::cite(&reads.scope, &p.because);
     super::readproof::refuse_unread_citations(&cited)?;
     let _ = &run_id;
-    let (st, conn_id, label, wb_id, sp_id) = (state.clone(), conn.id.clone(), conn.max_label, workbook.to_string(), conn.space_id.clone());
+    let (st, label, wb_id, sp_id) = (state.clone(), conn.max_label, workbook.to_string(), conn.space_id.clone());
+    // Whose budgets count: the connection's and the person it acts for (F3).
+    let owners = super::exposure::owners(conn);
     type Proposed = (Changeset, Option<(policy::PolicyRule, u64, Value)>, Vec<super::exposure::ExposureLine>, bool, Option<Changeset>, Option<String>, Option<(String, String)>, Option<String>);
     let (cs, auto, exposure, numbers, superseded, contested, writes_to, auto_attempt) = on_workbook(state, workbook, Class::Bulk, move |wb| -> Result<Proposed> {
         // A revision supersedes a changeset of the same connection; any other is not found.
@@ -251,7 +254,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         // transaction, before the changeset is recorded; a `refuse` budget past its limit
         // refuses the proposal.
         let provisional = format!("res-{}", crate::auth::random_id());
-        let exposure = super::exposure::reserve(&st.auth.store, &conn_id, &wb_id, &provisional, &effect, numbers)?;
+        let exposure = super::exposure::reserve_all(&st.auth.store, &owners, &wb_id, &provisional, &effect, numbers)?;
         let cs = match wb.create_changeset(
             NewChangeset { op: &op, title: &title, rationale: &rationale, proposer: &who, run: run.as_deref(), taint: &taint, supersedes: supersedes.as_deref(), operation_id: op_id.as_deref() },
             &effect,
@@ -580,9 +583,13 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     };
     // Exposure budgets (F3): no approval while the change goes past one of its agent's budgets.
     if approve && current.state == "pending" {
-        if let Some(cid) = current.proposer.strip_prefix("agent:") {
-            let (s, c, w, cs) = (state.clone(), cid.to_string(), workbook.to_string(), current.clone());
-            let lines = tokio::task::spawn_blocking(move || super::exposure::lines(&s.auth.store, &c, &w, &cs.effect, &cs.id)).await??;
+        if current.proposer.starts_with("agent:") {
+            let (s, w, cs) = (state.clone(), workbook.to_string(), current.clone());
+            let lines = tokio::task::spawn_blocking(move || -> Result<Vec<super::exposure::ExposureLine>> {
+                let owners = super::exposure::owners_of_proposer(&s.auth.store, &cs.proposer)?;
+                super::exposure::lines_all(&s.auth.store, &owners, &w, &cs.effect, &cs.id)
+            })
+            .await??;
             if let Some(l) = lines.iter().find(|l| l.over) {
                 bail!(crate::auth::conflict(format!("{}; it cannot be approved while it is past the budget. Reject it, or ask a space owner to change the budget", super::exposure::over_sentence(l, true))));
             }
@@ -1340,7 +1347,10 @@ pub mod routes {
                 Some(super::super::premises::view_for_people(&list))
             };
             let exposure = match c.proposer.strip_prefix("agent:") {
-                Some(cid) => Some(json!(super::super::exposure::lines(&s.auth.store, cid, &w, &c.effect, &c.id)?)),
+                Some(_) => {
+                    let owners = super::super::exposure::owners_of_proposer(&s.auth.store, &c.proposer)?;
+                    Some(json!(super::super::exposure::lines_all(&s.auth.store, &owners, &w, &c.effect, &c.id)?))
+                }
                 None => None,
             };
             Ok((premises, exposure))
@@ -1752,7 +1762,7 @@ pub mod regions {
         let conn = conn.filter(|c| c.space_id == space.id).ok_or_else(|| crate::auth::not_found("connection not found"))?;
         let subject = crate::governance::broker::subject_of(&p, None);
         let pin = if snapshot.is_empty() { None } else { Some(snapshot) };
-        let (h, _) = crate::governance::lake::query(&state, &conn, Some(source), None, pin, &p.actor(), subject).await.map_err(crate::http::ApiError::from)?;
+        let (h, _) = crate::governance::lake::query(&state, &conn, Some(source), None, pin, &p.actor(), subject, None).await.map_err(crate::http::ApiError::from)?;
         let mut overlay = if r.overlay.is_object() { r.overlay.clone() } else { json!({}) };
         overlay["handle"] = json!(h.id);
         let actor = p.actor();

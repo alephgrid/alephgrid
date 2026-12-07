@@ -17,6 +17,11 @@
 //! state (`Store::decide_proposal`): rejected, withdrawn, stale, failed and reverted changes
 //! give their share back. Usage adds up what each change moves in the budget's direction; a
 //! later change the other way does not give budget back (a revert does).
+//!
+//! Budgets per person acted for: an owner can also give budgets to a person (kept under the
+//! owner key `person:<user id>`). Every change of every agent connection acting for that
+//! person counts against them, so a person with several agents cannot spread a change across
+//! them to pass a limit.
 
 use std::collections::BTreeMap;
 
@@ -141,6 +146,10 @@ pub struct ExposureLine {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// A budget of the person the agent acts for (every connection acting for them counts).
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
 }
 
 /// A budget with what the connection used of it now.
@@ -188,6 +197,68 @@ pub fn show(unit: &str, v: f64) -> String {
 }
 
 // ------------------------------------------------------------------ control database
+
+/// The owner key of a person's budgets.
+pub fn person_key(user: &str) -> String {
+    format!("person:{user}")
+}
+
+/// Whose budgets a connection's changes count against: its own, and the person it acts for.
+pub fn owners(conn: &crate::auth::store::AgentConnection) -> Vec<String> {
+    let mut out = vec![conn.id.clone()];
+    if let Some(u) = &conn.on_behalf_of {
+        out.push(person_key(u));
+    }
+    out
+}
+
+/// The budgets of every owner, in order.
+pub fn budgets_of(store: &Store, owners: &[String]) -> Result<Vec<ExposureBudget>> {
+    let mut out = Vec::new();
+    for o in owners {
+        out.extend(budgets(store, o)?);
+    }
+    Ok(out)
+}
+
+/// [`reserve`] for every owner; a refusal by one gives back what the others reserved.
+pub fn reserve_all(store: &Store, owners: &[String], workbook: &str, provisional: &str, effect: &Effect, numbers: bool) -> Result<Vec<ExposureLine>> {
+    let mut out = Vec::new();
+    for o in owners {
+        match reserve(store, o, workbook, provisional, effect, numbers) {
+            Ok(lines) => out.extend(lines.into_iter().map(|mut l| {
+                l.person = o.strip_prefix("person:").map(str::to_string);
+                l
+            })),
+            Err(e) => {
+                release(store, provisional);
+                return Err(e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// [`lines`] for every owner.
+pub fn lines_all(store: &Store, owners: &[String], workbook: &str, effect: &Effect, changeset: &str) -> Result<Vec<ExposureLine>> {
+    let mut out = Vec::new();
+    for o in owners {
+        out.extend(lines(store, o, workbook, effect, changeset)?.into_iter().map(|mut l| {
+            l.person = o.strip_prefix("person:").map(str::to_string);
+            l
+        }));
+    }
+    Ok(out)
+}
+
+/// The owners of a changeset's proposer (`agent:<id>`), read from the control database.
+pub fn owners_of_proposer(store: &Store, proposer: &str) -> Result<Vec<String>> {
+    let Some(cid) = proposer.strip_prefix("agent:") else { return Ok(vec![]) };
+    Ok(match store.agent(cid)? {
+        Some((c, _)) => owners(&c),
+        None => vec![cid.to_string()],
+    })
+}
 
 /// The budgets of a connection, in order.
 pub fn budgets(store: &Store, connection: &str) -> Result<Vec<ExposureBudget>> {
@@ -247,7 +318,7 @@ fn lines_in(c: &duckdb::Connection, connection: &str, workbook: &str, list: &[Ex
     for b in list.iter().filter(|b| b.workbook == workbook) {
         let base = ExposureLine {
             budget: b.id.clone(), name: b.name.clone(), unit: b.unit.clone(), kind: b.kind, direction: b.direction, action: b.action, limit: b.limit, window_days: b.window_days,
-            amount: None, used_before: 0.0, used_after: 0.0, over: false, key: None, error: None,
+            amount: None, used_before: 0.0, used_after: 0.0, over: false, key: None, error: None, person: None,
         };
         let since = b.window_start(now) as i64;
         let (amount, keys) = match amounts(b, effect) {
@@ -497,6 +568,28 @@ pub fn for_agent(lines: &[ExposureLine], numbers: bool) -> Value {
         .collect::<Vec<_>>())
 }
 
+/// Usage, budget by budget, of every budget in a space (evidence packs): each budget with what
+/// its owner used in its window now, and the changesets of `changesets` that counted.
+pub fn space_usage(store: &Store, space: &str) -> Result<Value> {
+    let owners: Vec<String> = store.txn(|c| {
+        let mut s = c.prepare("SELECT DISTINCT connection_id FROM exposure_budgets WHERE space_id = ? ORDER BY connection_id")?;
+        let rows = s.query_map(params![space], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+    })?;
+    let mut out = Vec::new();
+    for o in owners {
+        let rows: Vec<Value> = store.txn(|c| {
+            let mut s = c.prepare("SELECT budget_id, workbook, changeset, amount, at_ms, state FROM exposure_usage WHERE connection_id = ? ORDER BY at_ms LIMIT 100000")?;
+            let rows = s.query_map(params![o], |r| {
+                Ok(json!({ "budget": r.get::<_, String>(0)?, "workbook": r.get::<_, String>(1)?, "changeset": r.get::<_, String>(2)?, "amount": r.get::<_, f64>(3)?, "at_ms": r.get::<_, i64>(4)?, "state": r.get::<_, String>(5)? }))
+            })?;
+            Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
+        })?;
+        out.push(json!({ "owner": o, "budgets": usage(store, &o)?, "usage": rows }));
+    }
+    Ok(json!(out))
+}
+
 // ------------------------------------------------------------------ HTTP (people)
 
 pub mod routes {
@@ -506,9 +599,77 @@ pub mod routes {
     use serde_json::{json, Value};
 
     use super::ExposureBudget;
-    use crate::auth::Principal;
+    use crate::auth::{Cap, Principal};
     use crate::http::ApiResult;
     use crate::state::Shared;
+
+    /// Check budgets against their workbooks: each must be in `space`.
+    fn check_in(state: &Shared, space: &str, budget: &ExposureBudget) -> anyhow::Result<()> {
+        let ws = state.workbook_space(&budget.workbook).map_err(|_| crate::auth::not_found(format!("workbook {} not found", budget.workbook)))?;
+        if ws != space {
+            anyhow::bail!(crate::auth::not_found(format!("workbook {} not found", budget.workbook)));
+        }
+        let lease = state.get(&budget.workbook)?;
+        lease.with_reader(|r| match budget.valuation() {
+            Some(v) => r.check_valuation(&v),
+            None => {
+                if r.key_figures()?.iter().any(|f| f.id == budget.figure) {
+                    Ok(())
+                } else {
+                    anyhow::bail!("there is no key figure {} in this workbook", budget.figure)
+                }
+            }
+        })
+    }
+
+    /// `GET /api/spaces/{id}/people/{user}/exposure`: the budgets of a person agents act for,
+    /// and what all their agents used of each (people who manage the space).
+    pub async fn person_get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, user)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            crate::http::blocking(move || {
+                state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+                let key = super::person_key(&user);
+                Ok(json!({ "person": user, "budgets": super::usage(&state.auth.store, &key)? }))
+            })
+            .await?,
+        ))
+    }
+
+    /// `PUT /api/spaces/{id}/people/{user}/exposure {budgets}`: replace a person's budgets
+    /// (owners, people only, recent sign-in; a `decision` receipt). Every change of every agent
+    /// acting for them counts.
+    pub async fn person_put(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, user)): Path<(String, String)>, Json(b): Json<BudgetsBody>) -> ApiResult<Json<Value>> {
+        Ok(Json(
+            crate::http::blocking(move || {
+                let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+                crate::ops::authorize_risk(&p, crate::ops::Risk::Write, crate::ops::Mode::Commit)?;
+                if !p.is_person() {
+                    anyhow::bail!(crate::auth::forbidden("change exposure budgets: only a signed-in person can"));
+                }
+                if state.auth.store.user(&user)?.is_none() {
+                    anyhow::bail!(crate::auth::not_found("no such person"));
+                }
+                state.auth.require_recent_auth(&p, "change a person's exposure budgets")?;
+                let mut list = b.budgets;
+                // A total or per-key budget is a SQL expression someone wrote (SEC.10).
+                if !state.config.allow_sql && list.iter().any(|b| b.valuation().is_some()) {
+                    anyhow::bail!(crate::auth::bad_request("SQL is disabled on this server: a budget can follow a key figure, not an expression"));
+                }
+                super::validate(&mut list, |budget| check_in(&state, &id, budget))?;
+                let key = super::person_key(&user);
+                super::set_budgets(&state.auth.store, &id, &key, &list, &p.actor())?;
+                state.auth.audit(&p, "exposure_budgets_changed", Some(&space.org_id), Some(&id), None, json!({ "person": user, "budgets": list.len() }));
+                let body = json!({ "action": "exposure_budgets_changed", "person": user, "space": id,
+                    "budgets": list.iter().map(|b| json!({ "id": b.id, "name": b.name, "digest": b.digest(), "budget": b })).collect::<Vec<_>>() });
+                let mut v = json!({ "person": user, "budgets": super::usage(&state.auth.store, &key)? });
+                if let Some(r) = state.auth.receipt("decision", Some(&id), None, &p.actor(), body) {
+                    v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
+                }
+                Ok(v)
+            })
+            .await?,
+        ))
+    }
 
     #[derive(Deserialize)]
     pub struct BudgetsBody {
@@ -547,24 +708,8 @@ pub mod routes {
                 if !state.config.allow_sql && list.iter().any(|b| b.valuation().is_some()) {
                     anyhow::bail!(crate::auth::bad_request("SQL is disabled on this server: a budget can follow a key figure, not an expression"));
                 }
-                super::validate(&mut list, |budget| {
-                    // The workbook must be in the connection's space; anything else is "not found".
-                    let space = state.workbook_space(&budget.workbook).map_err(|_| crate::auth::not_found(format!("workbook {} not found", budget.workbook)))?;
-                    if space != c.space_id {
-                        anyhow::bail!(crate::auth::not_found(format!("workbook {} not found", budget.workbook)));
-                    }
-                    let lease = state.get(&budget.workbook)?;
-                    lease.with_reader(|r| match budget.valuation() {
-                        Some(v) => r.check_valuation(&v),
-                        None => {
-                            if r.key_figures()?.iter().any(|f| f.id == budget.figure) {
-                                Ok(())
-                            } else {
-                                anyhow::bail!("there is no key figure {} in this workbook", budget.figure)
-                            }
-                        }
-                    })
-                })?;
+                // The workbook must be in the connection's space; anything else is "not found".
+                super::validate(&mut list, |budget| check_in(&state, &c.space_id, budget))?;
                 let before = super::budgets(&state.auth.store, &c.id)?;
                 super::set_budgets(&state.auth.store, &c.space_id, &c.id, &list, &p.actor())?;
                 let org = state.auth.store.space(&c.space_id)?.map(|s| s.org_id);

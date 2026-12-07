@@ -671,6 +671,18 @@ fn write_pack(
             &json!({ "space": scope.space.id, "in_force_now": now, "in_force_at_start": at_start, "changes_in_period": changes,
                 "note": "No rules means the default: one person with the space's deciding role decides, and not the person the agent acts for unless the space allows it." }),
         )?;
+        // Exposure budgets (F3): every budget of the space's connections and of the people
+        // they act for, what each used in its window now, and every usage row by changeset.
+        let exposure = crate::governance::exposure::space_usage(store, &scope.space.id)?;
+        w.add_json(
+            "policy/exposure_usage.json",
+            &json!({ "space": scope.space.id, "owners": exposure,
+                "note": "Owner is an agent connection id, or person:<user id> for budgets of a person agents act for. A usage row counts while its changeset is pending or applied; rejected, withdrawn, stale, failed and reverted changes give their share back." }),
+        )?;
+        // Trust and approver scorecards for the period (G2).
+        let trust = crate::governance::trust::policy(store, &scope.space.id)?;
+        let cards = crate::governance::trust::scorecards(store, &scope.space.id, from)?;
+        w.add_json("policy/trust_and_approvers.json", &json!({ "space": scope.space.id, "trust_policy": trust, "approvers_since_period_start": cards }))?;
         // Other policy tables, when the control database keeps them per space.
         let policy = policy_tables(state, &scope.space.id);
         for (table, rows) in &policy {
