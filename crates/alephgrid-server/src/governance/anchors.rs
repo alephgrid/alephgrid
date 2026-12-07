@@ -851,7 +851,10 @@ mod tests {
 
     #[test]
     fn a_timestamp_request_matches_openssl() {
-        // `openssl ts -query -digest <hex> -sha256 -cert -no_nonce` for the digest below.
+        // `openssl ts -query -digest <hex> -sha256 -cert -no_nonce` for the digest below
+        // (OpenSSL 4.1). OpenSSL writes NULL parameters in the hash's AlgorithmIdentifier;
+        // RFC 3161 leaves them open and RFC 5754 has every reader accept NULL, so authorities
+        // take what the most common client sends.
         let digest: [u8; 32] = alephgrid_auth::merkle::unhex_hash("5dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff4604328").unwrap();
         assert_eq!(alephgrid_auth::hex(&tsa_request(&digest, &[])), OPENSSL_QUERY);
         let with_nonce = tsa_request(&digest, &[0x01, 0x02]);
@@ -862,7 +865,7 @@ mod tests {
         assert_eq!(generalized_time(b"19700101000000Z").unwrap(), 0);
     }
 
-    const OPENSSL_QUERY: &str = "3036020101302f300b0609608648016503040201042000000000000000000000000000000000000000000000000000000000000000000101ff";
+    const OPENSSL_QUERY: &str = "30390201013031300d0609608648016503040201050004205dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff46043280101ff";
 
     #[test]
     fn opentimestamps_proofs_round_trip_and_upgrade() {
