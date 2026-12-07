@@ -56,11 +56,14 @@ test("F.13: an XLSX download first says what it leaves out", async ({ page }) =>
   await page.getByRole("tab", { name: /Report/ }).click();
   await page.getByRole("button", { name: "Export", exact: true }).click();
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
-  const d = page.locator(".dialog", { hasText: "XLSX compatibility" });
-  await expect(d).toContainText("Report!A1: the table formula =SUM(orders[amount]) is exported as its value \"100\"");
-  await expect(d).toContainText("table orders (1 rows) is not in the file");
+  const d = page.getByRole("dialog", { name: "Download as Excel" });
+  const notes = d.getByLabel("What does not round-trip");
+  await expect.poll(() => notes.inputValue()).toContain("Report!A1: the table formula =SUM(orders[amount]) is exported as its value \"100\"");
+  await expect.poll(() => notes.inputValue()).toContain("1 table(s) are in the file only when you include tables");
+  // Sheets only: the table stays out of the file.
+  await d.getByLabel("Include").selectOption("sheets");
   const download = page.waitForEvent("download");
-  await d.getByRole("button", { name: "Download anyway" }).click();
+  await d.getByRole("button", { name: "Download", exact: true }).click();
   expect((await download).suggestedFilename()).toBe("Compat.xlsx");
   ws.close();
 });

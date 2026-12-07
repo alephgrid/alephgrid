@@ -99,14 +99,16 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await page.reload();
   await page.getByRole("tab", { name: /Sheet/ }).click();
   await expect.poll(() => shown(page, 0, 0)).toContain("125");
-  // Export: the download first says what XLSX cannot keep.
+  // Export: the download first says what does not round-trip; tables come along as sheets.
   await page.getByRole("button", { name: "Export", exact: true }).click();
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
-  const notes = page.locator(".dialog", { hasText: "XLSX compatibility" });
-  await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
-  await expect(notes).toContainText("table orders (4 rows) is not in the file");
+  const dialog = page.getByRole("dialog", { name: "Download as Excel" });
+  await expect(dialog.getByLabel("Include")).toHaveValue("tables");
+  const notes = dialog.getByLabel("What does not round-trip");
+  await expect.poll(() => notes.inputValue()).toContain('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
+  await expect.poll(() => notes.inputValue()).toContain("2 table(s) are in the file only when you include tables");
   const download = page.waitForEvent("download");
-  await notes.getByRole("button", { name: "Download anyway" }).click();
+  await dialog.getByRole("button", { name: "Download", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);
   ws.close();
 });
