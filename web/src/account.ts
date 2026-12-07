@@ -275,11 +275,18 @@ export function membersDialog(space: SpaceListing, onChange: () => void): void {
         await render(body);
       } catch (err) { error.textContent = (err as Error).message; }
     } }, kind, who, role, el("button", { type: "submit", class: "btn btn-primary" }, "Add"));
+    const publicNames = space.role === "owner" ? el("label", { class: "field-inline" },
+      el("input", { type: "checkbox", checked: !!space.public_receipt_names, onchange: async (ev: Event) => {
+        const box = ev.target as HTMLInputElement;
+        try { await api.setPublicReceiptNames(space.id, box.checked); space.public_receipt_names = box.checked; onChange(); }
+        catch (e) { box.checked = !box.checked; toastError(e, body); }
+      } }), " Show workbook and table names on public receipts",
+      el("span", { class: "muted" }, " (off: a receipt's verify link shows what happened and who signed, as labels, but no names)")) : null;
     fill(body,
       el("p", { class: "muted" }, "Organization admins are owners of every space. ",
         ...SPACE_ROLES.map((r) => el("span", { class: "role-hint" }, `${ROLE_LABEL[r]}: ${ROLE_HINT[r]}. `))),
       rows.length ? el("div", { class: "member-table", role: "table", "aria-label": "Members" }, ...rows) : el("p", {}, "No direct members yet."),
-      manage ? add : null, manage ? error : null);
+      manage ? add : null, manage ? error : null, publicNames);
   });
 }
 

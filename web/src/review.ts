@@ -169,8 +169,24 @@ function proofActions(cs: ChangesetView): HTMLElement {
     el("p", { class: "receipt-note" }, "The proof shows this receipt is in the server's signed receipt log. Keep it: it checks offline, without this server."),
     el("div", { class: "receipt-proof-actions" },
       cs.receipt ? download("change", cs.receipt.seq) : null,
-      cs.revert_receipt ? download("revert", cs.revert_receipt.seq) : null),
+      cs.revert_receipt ? download("revert", cs.revert_receipt.seq) : null,
+      cs.receipt ? verifyLink(cs.receipt.hash, "Copy verify link") : null,
+      cs.revert_receipt ? verifyLink(cs.revert_receipt.hash, "Copy revert verify link") : null),
     status);
+}
+
+/** Copy the public receipt page's address (/verify/r/<hash>): anyone with it can check the
+ *  receipt without signing in. It needs the receipt's full hash. */
+function verifyLink(hash: string | undefined, label: string): HTMLElement {
+  if (!hash || !/^[0-9a-f]{64}$/.test(hash)) {
+    return el("p", { class: "receipt-note" }, "This page does not have the receipt's full hash, so it cannot make a verify link. Download the proof instead.");
+  }
+  const url = `${location.origin}/verify/r/${hash}`;
+  return el("button", { type: "button", class: "btn btn-small", title: url,
+    onclick: async () => {
+      try { await navigator.clipboard.writeText(url); toast("Verify link copied. Anyone with it can check this receipt; it shows no names unless the space allows them.", "success"); }
+      catch { window.prompt("Copy the verify link", url); }
+    } }, label);
 }
 
 /** The source's own commit evidence as receipt facts: when it committed by the source's clock, and its log position. */

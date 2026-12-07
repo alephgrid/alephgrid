@@ -11,7 +11,7 @@ import type {
 export type AgentLimits = { max_label?: Label; read_rows_per_day?: number | null; read_bytes_per_day?: number | null };
 
 /** A space as listed for the signed-in principal. */
-export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole };
+export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole; public_receipt_names?: boolean };
 
 /** A sign-in session as the device list shows it. */
 export type SessionListing = { id: string; created_at: number; expires_at: number; auth_time: number; last_seen: number; amr: string; ua_label?: string; current: boolean };
@@ -232,6 +232,7 @@ export const api = {
   useLibraryEntry: (workbook: string, entry: string) => http<{ result: unknown; revision: number }>("POST", `/api/workbooks/${seg(workbook)}/library`, { entry }),
   shareable: (workbook: string) => http<{ queries: SavedQuery[]; views: SavedView[]; functions: WorkbookFunction[] }>("GET", `/api/workbooks/${seg(workbook)}/shareable`),
   setPublishRole: (space: string, role: SpaceRole) => http<Space>("PATCH", `/api/spaces/${seg(space)}`, { publish_role: role }),
+  setPublicReceiptNames: (space: string, on: boolean) => http<Space>("PATCH", `/api/spaces/${seg(space)}`, { public_receipt_names: on }),
   usage: (org: string) => http<SpaceUsage[]>("GET", `/api/orgs/${seg(org)}/usage`),
   setQuota: (space: string, limits: QuotaLimits) => http<SpaceUsage | null>("PUT", `/api/spaces/${seg(space)}/quota`, limits),
   setSpaceProfiles: (space: string, profiles: string[]) => http<SpaceUsage | null>("PUT", `/api/spaces/${seg(space)}/profiles`, { profiles }),
