@@ -329,6 +329,12 @@ pub enum Op {
         cells: Vec<Vec<alephgrid_core::PastedCell>>,
         #[serde(default = "default_paste_mode")] #[ts(optional, as = "Option<alephgrid_core::PasteMode>")] mode: alephgrid_core::PasteMode,
         #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64>,
+        /// The highest label of the table columns the cells were copied from (the pasted area
+        /// is labelled with it, so agents read it masked; `sheetlabels.rs`).
+        #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::Label>")] label: Option<alephgrid_core::Label>,
+        #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::Mask>")] mask: Option<alephgrid_core::Mask>,
+        /// Where they came from (`orders.ssn`), for the label's note.
+        #[serde(default)] #[ts(optional, as = "Option<String>")] source: Option<String>,
     },
     /// Cut and paste: `source` of `from_sheet` (default: `sheet`) moves to (`row`, `column`)
     /// of `sheet`; references to the moved cells follow them, also to another sheet.
@@ -799,7 +805,13 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         }
         Op::SheetRename { sheet, name, layout } => {
             expect_layout(wb, sheet, layout)?;
+            let old = wb.sheets().info(sheet)?.name;
             wb.with_sheets(|s| s.rename(sheet, &name))?;
+            // Labelled ranges follow the sheet (sheetlabels.rs).
+            let new = wb.sheets().info(sheet)?.name;
+            if old != new {
+                wb.sheet_labels_follow(&old, &new)?;
+            }
             (Value::Null, tables())
         }
         Op::SheetDelete { sheet, layout } => {
@@ -973,9 +985,20 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             expect_layout(wb, sheet, layout)?;
             expect_layout(wb, from_sheet, source_layout)?;
             let area = wb.with_sheets(|s| s.paste(from_sheet, source, sheet, (row, column), mode, transpose))?;
+            // A labelled range copied elsewhere carries its label (sheetlabels.rs).
+            if mode != alephgrid_core::PasteMode::Formats {
+                let from = wb.sheets().info(from_sheet)?.name;
+                let src = (source.row, source.column, source.row + source.rows.max(1) - 1, source.column + source.columns.max(1) - 1);
+                if let Some((label, mask)) = wb.sheet_label_of(&from, src)? {
+                    let to = wb.sheets().info(sheet)?.name;
+                    let dst = (area.row, area.column, area.row + area.rows.max(1) - 1, area.column + area.columns.max(1) - 1);
+                    let note = format!("copied from {from}!{}", alephgrid_core::sheets::column_name(source.column));
+                    wb.label_sheet_range(&to, dst, label, mask, &note, wb.actor_name().as_deref().unwrap_or("someone"), &crate::auth::random_id())?;
+                }
+            }
             (json!(area), sheet_changed(sheet))
         }
-        Op::SheetPasteCells { sheet, row, column, cells, mode, layout } => {
+        Op::SheetPasteCells { sheet, row, column, cells, mode, layout, label, mask, source } => {
             expect_layout(wb, sheet, layout)?;
             // Allowed values are checked for what is written (nothing, for formats only).
             if mode != alephgrid_core::PasteMode::Formats {
@@ -985,6 +1008,14 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
                 wb.check_sheet_inputs(sheet, &inputs)?;
             }
             let area = wb.with_sheets(|s| s.paste_cells(sheet, (row, column), &cells, mode))?;
+            // Values copied from labelled table columns keep their label here (sheetlabels.rs).
+            if let (Some(label), true) = (label.filter(|l| *l > alephgrid_core::Label::Internal), mode != alephgrid_core::PasteMode::Formats) {
+                let to = wb.sheets().info(sheet)?.name;
+                let dst = (area.row, area.column, area.row + area.rows.max(1) - 1, area.column + area.columns.max(1) - 1);
+                let note = format!("pasted from {}", source.as_deref().unwrap_or("labelled table columns").chars().take(150).collect::<String>());
+                let salt = format!("{}{}", crate::auth::random_id(), crate::auth::random_id());
+                wb.label_sheet_range(&to, dst, label, mask.unwrap_or_default(), &note, wb.actor_name().as_deref().unwrap_or("someone"), &salt)?;
+            }
             (json!(area), sheet_changed(sheet))
         }
         Op::SheetMove { sheet, source, row, column, layout, from_sheet, source_layout } => {

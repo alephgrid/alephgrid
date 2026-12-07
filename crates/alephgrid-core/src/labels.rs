@@ -167,7 +167,7 @@ impl Masking {
 }
 
 /// Key of the workbook's masking key in `_rf_meta`.
-const SALT_KEY: &str = "mask_salt";
+pub(crate) const SALT_KEY: &str = "mask_salt";
 /// Shortest masking key accepted from the caller.
 const MIN_SALT: usize = 32;
 /// Most labels set in one change.

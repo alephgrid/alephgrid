@@ -66,3 +66,59 @@ pub async fn put(State(state): State<Shared>, Extension(p): Extension<Principal>
     state.auth.record(&p, "column_labels_set", &space, &id, json!({ "labels": summary }));
     Ok(Json(labels))
 }
+
+/// `GET /api/workbooks/{id}/sheet-labels`: the labelled sheet ranges (`sheetlabels.rs`).
+pub async fn sheet_get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Vec<alephgrid_core::sheetlabels::SheetLabel>>> {
+    Ok(Json(
+        blocking(move || {
+            state.require_workbook(&p, &id, Cap::View)?;
+            state.get(&id)?.with_reader(|r| r.sheet_labels())
+        })
+        .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+pub struct SheetLabelBody {
+    sheet: String,
+    /// `A1:D20` (or one cell).
+    range: String,
+    label: alephgrid_core::Label,
+    #[serde(default)]
+    mask: alephgrid_core::Mask,
+}
+
+/// `PUT /api/workbooks/{id}/sheet-labels {sheet, range, label, mask}` (people who edit): label
+/// a sheet range; `internal` with the `null` mask clears what it covers. Returns every range.
+pub async fn sheet_put(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<SheetLabelBody>) -> ApiResult<Json<Vec<alephgrid_core::sheetlabels::SheetLabel>>> {
+    crate::ops::authorize_risk(&p, crate::ops::Risk::Write, crate::ops::Mode::Commit)?;
+    let (space, _) = {
+        let (s, pp, w) = (state.clone(), p.clone(), id.clone());
+        blocking(move || s.require_workbook(&pp, &w, Cap::Edit)).await?
+    };
+    let area = crate::mcp::range_area(&b.range).ok_or_else(|| crate::auth::bad_request("write the range as A1:D20"))?;
+    let salt = {
+        let mut x = [0u8; 32];
+        getrandom::fill(&mut x).map_err(|e| anyhow::anyhow!("random source: {e}"))?;
+        crate::runtime::hex(&x)
+    };
+    let actor = p.actor();
+    let lease = {
+        let (s, w) = (state.clone(), id.clone());
+        blocking(move || s.get(&w)).await?
+    };
+    let (sheet, label, mask) = (b.sheet.clone(), b.label, b.mask);
+    let out = lease
+        .run(
+            crate::http::http_job(crate::sched::Class::Interactive, &state),
+            None,
+            None,
+            Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
+                wb.acting_as(&actor, |wb| wb.label_sheet_range(&sheet, area, label, mask, "set by a person", &actor, &salt))?;
+                wb.sheet_labels()
+            })),
+        )
+        .await?;
+    state.auth.record(&p, "sheet_labels_set", &space, &id, json!({ "sheet": b.sheet, "range": b.range, "label": b.label, "mask": b.mask }));
+    Ok(Json(out))
+}

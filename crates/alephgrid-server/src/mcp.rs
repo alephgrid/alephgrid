@@ -404,6 +404,11 @@ fn cell_ref(s: &str) -> Option<(u32, u32)> {
     (row >= 1).then_some((row - 1, column))
 }
 
+/// `A1:D20` as (row0, col0, row1, col1), 0-based.
+pub(crate) fn range_area(s: &str) -> Option<(u32, u32, u32, u32)> {
+    range_of(s)
+}
+
 fn range_of(s: &str) -> Option<(u32, u32, u32, u32)> {
     let (a, b) = s.split_once(':').unwrap_or((s, s));
     let ((r0, c0), (r1, c1)) = (cell_ref(a)?, cell_ref(b)?);
@@ -550,9 +555,9 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             if cells > MAX_SHEET_CELLS {
                 bail!("{cells} cells asked for; read at most {MAX_SHEET_CELLS} at a time (a smaller range)");
             }
-            // A sheet formula that reads a masked column can pass its value to any cell, so
-            // then no formula cell's value is shown (their formulas are).
-            let hide = r.sheets_read_masked(label)?;
+            // A sheet formula that reads a masked column (or a masked sheet range) can pass its
+            // value to any cell, so then no formula cell's value is shown (their formulas are).
+            let hide = r.sheets_read_masked(label)? || r.sheet_ranges_masked(label)?;
             let s = r.sheets();
             let info = s.list().into_iter().find(|i| i.name.eq_ignore_ascii_case(sheet)).ok_or_else(|| crate::auth::not_found(format!("sheet {sheet:?} not found")))?;
             let block = s.fetch(info.index, r0, r1 - r0 + 1, c1 + 1)?;
@@ -574,10 +579,15 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             while rows.len() < (r1 - r0 + 1) as usize {
                 rows.push(vec![Value::Null; (c1 - c0 + 1) as usize]);
             }
+            // Labelled ranges above this connection's label show through their masks.
+            let masked_cells = r.mask_sheet_block(label, &info.name, r0, c0, &mut rows)?;
             let columns = (c0..=c1).map(|c| json!({ "name": alephgrid_core::sheets::column_name(c), "type": "shown text" })).collect();
             let mut extra = json!({ "formulas": formulas });
             if hide {
-                extra["values_hidden"] = json!("formula cells show no values: a sheet formula in this workbook reads table columns masked for this connection");
+                extra["values_hidden"] = json!("formula cells show no values: a sheet formula in this workbook reads table columns or sheet ranges masked for this connection");
+            }
+            if masked_cells {
+                extra["masked_ranges"] = json!(r.sheet_masks(label, &info.name)?.iter().map(|l| json!({ "range": l.range, "label": l.label, "mask": l.mask })).collect::<Vec<_>>());
             }
             Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, masking: Default::default(), reads: vec![] })
         }
@@ -1514,12 +1524,12 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
             let conn = conn.filter(|c| c.space_id == a.conn.space_id).ok_or_else(|| tool_err("no such lake connection", "list_lake_connections shows them"))?;
             if name == "browse_lake" {
                 let secret = { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || crate::governance::lake::secret(&s.auth.store, &c)).await.map_err(|e| tool_err(e.to_string(), "try again"))?.map_err(|e| tool_err(format!("{e:#}"), "ask a space owner to check the connection"))? };
-                let job = crate::governance::lake::ReaderJob { jti: crate::auth::random_id(), config: conn.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
+                let job = crate::governance::lake::ReaderJob { jti: crate::auth::random_id(), config: conn.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0, masks: vec![], mask_key: None };
                 let r = crate::governance::lake::run_job(&job).await.map_err(|e| tool_err(format!("{e:#}"), "check the connection with a space owner"))?;
                 return Ok(json!({ "connection": conn.id, "listing": r.listing }));
             }
             let text = |k: &str| args.get(k).and_then(Value::as_str).map(str::to_string);
-            let (h, rows) = crate::governance::lake::query(state, &conn, text("source"), text("sql"), text("snapshot"), &format!("agent:{}", a.conn.id), a.conn.on_behalf_of.as_ref().map(|u| format!("user:{u}")))
+            let (h, rows) = crate::governance::lake::query(state, &conn, text("source"), text("sql"), text("snapshot"), &format!("agent:{}", a.conn.id), a.conn.on_behalf_of.as_ref().map(|u| format!("user:{u}")), Some(a.label()))
                 .await
                 .map_err(|e| tool_err(format!("{e:#}"), "fix the query (SELECT … FROM src) or the source"))?;
             if rows.iter().any(|r| r.as_object().is_some_and(|o| o.values().any(|v| v.as_str().is_some_and(|s| s.contains(' '))))) {
@@ -1598,10 +1608,17 @@ async fn call(state: &Shared, agent: &Agent, name: &str, args: &Value) -> std::r
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
             };
-            // This connection's exposure budgets for the workbook, with what it used (F3).
+            // This connection's exposure budgets for the workbook, and those of the person it
+            // acts for, with what was used (F3).
             let budgets = {
-                let (s, c, w) = (state.clone(), a.conn.id.clone(), wb.clone());
-                tokio::task::spawn_blocking(move || crate::governance::exposure::usage(&s.auth.store, &c).map(|u| u.into_iter().filter(|b| b.budget.workbook == w).collect::<Vec<_>>()))
+                let (s, owners, w) = (state.clone(), crate::governance::exposure::owners(&a.conn), wb.clone());
+                tokio::task::spawn_blocking(move || -> Result<Vec<crate::governance::exposure::BudgetUsage>> {
+                    let mut out = Vec::new();
+                    for o in &owners {
+                        out.extend(crate::governance::exposure::usage(&s.auth.store, o)?.into_iter().filter(|b| b.budget.workbook == w));
+                    }
+                    Ok(out)
+                })
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?

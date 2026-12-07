@@ -713,6 +713,12 @@ pub struct ReaderJob {
     pub extension_dir: Option<PathBuf>,
     #[serde(default)]
     pub limit: u64,
+    /// Columns an agent's read sees masked (lake labels, `lakelabels.rs`).
+    #[serde(default)]
+    pub masks: Vec<super::lakelabels::LakeMask>,
+    /// The key hash masks use (set with `masks`).
+    #[serde(default)]
+    pub mask_key: Option<String>,
 }
 
 /// What the reader answers.
@@ -971,7 +977,20 @@ fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
         }
         _ => unreachable!("refused above"),
     };
-    conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
+    if job.masks.is_empty() {
+        conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {src_sql};"))?;
+    } else {
+        // An agent's read: `src` shows the labelled columns through their masks, and the raw
+        // view is named so the agent's query (which may read `src` only) cannot reach it.
+        conn.execute_batch(&format!("CREATE TEMPORARY VIEW _rf_src_raw AS {src_sql};"))?;
+        conn.execute("CREATE TEMPORARY TABLE _rf_lake_key AS SELECT ?::VARCHAR AS value", [job.mask_key.clone().unwrap_or_default()])?;
+        let mut s = conn.prepare("SELECT column_name FROM (DESCRIBE SELECT * FROM _rf_src_raw)")?;
+        let columns: Vec<String> = s.query_map([], |r| r.get::<_, String>(0))?.collect::<duckdb::Result<_>>()?;
+        match super::lakelabels::masked_view_sql(&columns, &job.masks) {
+            Some(view) => conn.execute_batch(&format!("CREATE TEMPORARY VIEW src AS {view};"))?,
+            None => conn.execute_batch("CREATE TEMPORARY VIEW src AS SELECT * FROM _rf_src_raw;")?,
+        }
+    }
     if job.action == "pin" {
         return Ok(reply);
     }
@@ -1089,7 +1108,8 @@ pub struct Handle {
 }
 
 /// Read a lake source pinned to its current (or a given) version into a new handle.
-pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>) -> Result<(Handle, Vec<Value>)> {
+#[allow(clippy::too_many_arguments)]
+pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>, agent_label: Option<alephgrid_core::Label>) -> Result<(Handle, Vec<Value>)> {
     if conn.config.is_linked() {
         bail!(crate::auth::bad_request(
             "this source is read through linked tables: a person links the table into a workbook, then it is read like any table"
@@ -1100,6 +1120,19 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
         let parser = duckdb::Connection::open_in_memory()?;
         alephgrid_core::sqlpolicy::check_select(&parser, &["src".to_string()], q).map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
     }
+    // An agent reads the connection through its column labels (lakelabels.rs).
+    let (masks, mask_key) = match agent_label {
+        Some(max) => {
+            let (s, c) = (state.clone(), conn.id.clone());
+            tokio::task::spawn_blocking(move || -> Result<(Vec<super::lakelabels::LakeMask>, Option<String>)> {
+                let m = super::lakelabels::masks_for(&s.auth.store, &c, max)?;
+                let key = (!m.is_empty()).then(|| super::lakelabels::mask_key(&s.auth.store, &c));
+                Ok((m, key))
+            })
+            .await??
+        }
+        None => (Vec::new(), None),
+    };
     let dir = handles_dir(&state.config.data_dir);
     std::fs::create_dir_all(&dir)?;
     let id = crate::auth::random_id();
@@ -1154,12 +1187,18 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
         out: Some(out.clone()),
         extension_dir: Some(state.config.data_dir.join("extensions")),
         limit: MAX_ROWS,
+        masks: masks.clone(),
+        mask_key,
     };
     let reply = run_job(&job).await?;
     if !out.starts_with(&dir) || !out.exists() {
         bail!("the reader wrote no result");
     }
     let mut source_ref = json!({ "connection": conn.id, "kind": serde_json::to_value(&conn.config)?["kind"], "source": source, "snapshot": reply.snapshot, "files": reply.files });
+    if !masks.is_empty() {
+        // The handle holds the masked values the agent read.
+        source_ref["masked"] = json!(masks.iter().map(|m| &m.column).collect::<Vec<_>>());
+    }
     if conn.config.is_warehouse() {
         // Pinned by the engine's query id, not a table version: not replayable exactly.
         source_ref["replayable"] = json!(false);
@@ -1337,7 +1376,7 @@ pub mod routes {
             let subject = crate::governance::broker::subject_of(&p, None);
             return Ok(Json(crate::governance::connectors::test(&state, &c, subject.as_deref()).await?));
         }
-        let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0 };
+        let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0, masks: vec![], mask_key: None };
         let r = super::run_job(&job).await?;
         let mut v = json!({ "ok": true, "listing": r.listing });
         if let (super::LakeConfig::Postgres { write_user: Some(user), .. }, true) = (&c.config, c.has_write_credential) {

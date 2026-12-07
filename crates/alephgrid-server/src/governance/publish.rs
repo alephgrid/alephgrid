@@ -72,6 +72,8 @@ pub async fn decide(state: &Shared, p: &Principal, proposal: &str, action: &str)
         out,
         extension_dir: Some(state.config.data_dir.join("extensions")),
         limit: 0,
+        masks: vec![],
+        mask_key: None,
     };
     let result = match (action, pl["state"].as_str()) {
         ("approve", Some("proposed")) => {

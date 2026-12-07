@@ -19,6 +19,7 @@ pub mod figures;
 pub mod grant;
 pub mod intents;
 pub mod lake;
+pub mod lakelabels;
 pub mod publish;
 pub mod ledger;
 pub mod policy;
