@@ -73,7 +73,7 @@ impl Decision {
 }
 
 /// Gateways a hook can speak for.
-pub const ADAPTERS: &[&str] = &["generic", "arcade", "docker", "obot", "contextforge", "agentcore", "composio"];
+pub const ADAPTERS: &[&str] = &["generic", "arcade", "docker", "obot", "contextforge", "agentcore", "composio", "wrap"];
 
 /// Whether the gateway signs its requests with a shared secret.
 pub fn signs(adapter: &str) -> bool {
@@ -194,7 +194,8 @@ fn jsonrpc_call(m: &Value) -> Option<Call> {
 pub fn parse(adapter: &str, b: &Value, h: &HeaderMap) -> Result<Option<Call>, String> {
     let bad = |what: &str| format!("the request is not a {adapter} hook request: {what}");
     match adapter {
-        "generic" => {
+        // `alephgrid wrap` posts the generic shape too (it normally uses /wrap/v1/call).
+        "generic" | "wrap" => {
             let tool = b.get("tool").and_then(Value::as_str).ok_or_else(|| bad("tool is missing"))?;
             Ok(Some(Call {
                 tool: tool.to_string(),
@@ -399,6 +400,7 @@ pub fn setup_note(adapter: &str, auth: &str) -> String {
         "obot" => "Add an HTTP webhook filter for tools/call with this URL and paste its signing secret here.",
         "contextforge" => "Add an external plugin with hooks [tool_pre_invoke], mode sequential, on_error fail, and mcp.url set to the hook URL.",
         "agentcore" => "Deploy the small REQUEST interceptor function from docs/INTEGRATIONS.md; it forwards the event here and returns the answer.",
+        "wrap" => "Start the MCP server under governance: alephgrid wrap --server <this server's URL> --token <secret> -- <the server's command>. See docs/INTEGRATIONS.md, \"Wrap any MCP server\".",
         "composio" => "Set the project's tool execution webhook to this URL, add a before_execute hook with fallback_action block, and paste the webhook secret here.",
         _ => "POST {tool, arguments, call_id, user} as JSON before each tool call.",
     };

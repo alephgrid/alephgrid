@@ -213,6 +213,103 @@ The answer is `{"decision": "allow"}`, `{"decision": "deny", "message": "…"}`,
 Gateways that can only allow or deny (no callout with a message) can still send agents here:
 deny direct writes in the gateway's policy, and give agents Alephgrid's MCP server for changes.
 
+## Wrap any MCP server
+
+`alephgrid wrap` puts a stdio MCP server under the same rules as a gateway hook, with no change
+to the server. Your MCP client starts `alephgrid wrap … -- <the server's command>` instead of
+the server. Wrap starts the server as its child and speaks MCP to both sides:
+
+- **Reads** (tools the rules call `read`, and `SELECT` through a `sql` tool) run in the server
+  unchanged.
+- **Writes** the rules map (`sql`, `append`, `update`, `delete`) become a changeset. The call
+  never reaches the server. The agent gets `Pending changeset <id>: nothing has changed …` and
+  the review link. After a person approves, Alephgrid applies the change itself, through its own
+  change path: the workbook, or a linked Postgres table and its write-back. The wrapped server
+  never runs a write.
+- **Everything else** is refused with a plain message: tools no rule names, statements other
+  than `INSERT`, `UPDATE` and `DELETE`, and every call when Alephgrid cannot be reached.
+
+`tools/list` shows the server's tools. Each write tool's description gets one more line
+("Writes become proposals that a person approves; you get a changeset id."), and wrap adds a
+`changeset_status` tool that reports a changeset's state and review link.
+
+### Set it up
+
+1. **Link the tables.** In a workbook, link the tables the server writes to (Postgres
+   connection → **Link a table**) and turn write-back on for each one. Link each table under
+   the name the agent's SQL uses (`orders`, not `public.orders`): the changeset's SQL runs on
+   the linked table with that name. Without write-back, an approved change lands in the
+   workbook only.
+2. **Make a wrap hook.** Under **Integrations… → New gateway hook**, choose
+   "alephgrid wrap", and write the rules. For a Postgres or SQLite server with one SQL tool:
+
+   ```json
+   { "rules": [
+       { "tool": "query", "kind": "read" },
+       { "tool": "execute_sql", "kind": "sql", "workbook": "WORKBOOK_ID", "sql_arg": "sql" },
+       { "tool": "list_*", "kind": "read" }
+   ] }
+   ```
+
+   **Make hook** shows the token (`agw_…`) once.
+3. **Check the rules.** `--dry-run` starts the server, lists its tools and prints how each one
+   is treated, then exits:
+
+   ```sh
+   ALEPHGRID_WRAP_TOKEN=agw_… alephgrid wrap --server https://alephgrid.example.com --dry-run -- \
+     npx -y @modelcontextprotocol/server-postgres postgresql://readonly@db/shop
+   ```
+
+4. **Give the server read-only credentials.** Wrap stops writes from reaching the server, but
+   only a read-only database role makes that the only way in. Alephgrid writes with its own
+   write credential, held on the server.
+5. **Point the client at wrap.** Claude Code:
+
+   ```sh
+   claude mcp add shop-db --env ALEPHGRID_WRAP_TOKEN=agw_… -- \
+     alephgrid wrap --server https://alephgrid.example.com -- \
+     npx -y @modelcontextprotocol/server-postgres postgresql://readonly@db/shop
+   ```
+
+   Claude Desktop (`claude_desktop_config.json`):
+
+   ```json
+   { "mcpServers": { "shop-db": {
+       "command": "alephgrid",
+       "args": ["wrap", "--server", "https://alephgrid.example.com", "--",
+                "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://readonly@db/shop"],
+       "env": { "ALEPHGRID_WRAP_TOKEN": "agw_…" } } } }
+   ```
+
+### How it decides
+
+Each `tools/call` is a `POST /wrap/v1/call` to the server with the wrap token. The hook's rules
+and its own agent connection decide, exactly as for a gateway hook: scopes, workbooks, masks,
+budgets, checks and approval rules apply, and the call shows in the connection's Activity as
+`hook:<tool>`. The same call again within the hour finds the same changeset. A slow preview
+answers "being recorded, ask again", and asking again returns the changeset id.
+
+The server's tool annotations (`readOnlyHint`, `destructiveHint`) never grant anything. With
+`allow_unmatched`, a tool no rule names runs only if the server marks it read-only and not
+destructive. `--dry-run` warns when a `read` rule covers a tool the server says changes data.
+
+### Limits
+
+- Wrap relays newline-delimited JSON-RPC over stdio: requests, notifications, batches (one
+  array back for each array in), cancellations both ways, and the server's own requests to the
+  client. The server's stderr passes through. Each request to the server has a time limit
+  (`--timeout`, 120 seconds by default); when it passes, the agent gets an error and the server
+  gets `notifications/cancelled`. When the client closes stdin, the server's stdin closes and
+  it has five seconds to exit.
+- Only tool calls are governed. Resources and prompts pass through: MCP resources are reads.
+- SQL is classified without running it: a read runs; `INSERT`, `UPDATE` and `DELETE` on one
+  table become a changeset; anything else is refused.
+- Tools that write without SQL need `append`, `update` or `delete` rules that say where their
+  arguments are (see "Rules" above). A tool that writes somewhere Alephgrid cannot apply a
+  change (a file, an email) should be `deny`.
+- The token is a secret. Prefer `ALEPHGRID_WRAP_TOKEN` to `--token`, which other users of the
+  machine can see in the process list.
+
 ## Agent identities from your identity provider
 
 An agent that already has an identity at your identity provider (a directory's agent identities,

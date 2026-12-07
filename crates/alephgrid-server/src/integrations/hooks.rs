@@ -255,7 +255,7 @@ pub fn at<'a>(args: &'a Value, path: &str) -> Option<&'a Value> {
     Some(v)
 }
 
-fn matches(pattern: &str, tool: &str) -> bool {
+pub(super) fn matches(pattern: &str, tool: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => tool.starts_with(prefix),
         None => pattern == tool,
@@ -832,6 +832,30 @@ async fn handle(state: Shared, id: String, phase: Option<String>, query: Option<
         Ok(None) => return adapters::answer(&hook.adapter, &parsed, None, &Decision::Allow),
         Err(why) => return adapters::answer(&hook.adapter, &parsed, None, &Decision::Deny(why)),
     };
+    let decision = decide_recorded(&state, &hook, &conn, &call, &headers).await;
+    adapters::answer(&hook.adapter, &parsed, Some(&call), &decision)
+}
+
+/// The wrap hook a request's token names (`agw_<id>_<secret>`), with its agent connection;
+/// `None` when the token is unknown, wrong or revoked (they look the same).
+pub(super) fn by_wrap_token(state: &Shared, headers: &HeaderMap) -> Result<Option<(GatewayHook, AgentConnection)>> {
+    let Ok(Some(token)) = crate::auth::bearer(headers) else { return Ok(None) };
+    let Some(id) = token.strip_prefix(super::wrap::TOKEN_PREFIX).and_then(|r| r.get(..16)).filter(|id| id.chars().all(|c| c.is_ascii_hexdigit())) else { return Ok(None) };
+    let Some(stored) = load(state, id)? else { return Ok(None) };
+    if stored.hook.adapter != "wrap" || stored.hook.revoked_at.is_some() || !authenticated(&stored, state, headers, None, b"") {
+        return Ok(None);
+    }
+    let Some((conn, _)) = state.auth.store.agent(&stored.hook.connection_id)? else { return Ok(None) };
+    state.auth.store.txn(|c| {
+        c.execute("UPDATE gateway_hooks SET last_used = ? WHERE id = ?", params![crate::auth::now_ms() as i64, stored.hook.id])?;
+        Ok(())
+    })?;
+    Ok(Some((stored.hook, conn)))
+}
+
+/// [`decide`], with its span, metric, the connection's activity and the audit log.
+pub(super) async fn decide_recorded(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, call: &Call, headers: &HeaderMap) -> Decision {
+    let (state, hook, conn, call) = (state.clone(), hook.clone(), conn.clone(), call.clone());
     let started = std::time::Instant::now();
     // An OpenTelemetry span of the decision (when export is on), in the gateway's trace.
     let span = super::otel::enabled().then(|| {
@@ -896,7 +920,7 @@ async fn handle(state: Shared, id: String, phase: Option<String>, query: Option<
             }
         });
     }
-    adapters::answer(&hook.adapter, &parsed, Some(&call), &decision)
+    decision
 }
 
 // ------------------------------------------------------------ managing hooks
@@ -971,6 +995,9 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
                     bail!(crate::auth::bad_request("client certificates need a TLS proxy that forwards them: the operator starts the server with --hook-client-cert-header"));
                 }
             }
+            if b.adapter == "wrap" && b.auth != HookAuth::Bearer {
+                bail!(crate::auth::bad_request("a wrap hook authenticates with its token (auth \"bearer\")"));
+            }
             if b.auth == HookAuth::Hmac && !adapters::signs(&b.adapter) {
                 bail!(crate::auth::bad_request(format!("the {} gateway does not sign its requests; use a bearer secret or a client certificate", b.adapter)));
             }
@@ -991,7 +1018,12 @@ pub async fn create(State(state): State<Shared>, Extension(p): Extension<Princip
             } else if b.auth == HookAuth::Hmac && adapters::gateway_makes_secret(&b.adapter) {
                 bail!(crate::auth::bad_request(format!("the {} gateway makes the signing secret: paste it here", b.adapter)));
             }
-            let secret = pasted.map(str::to_string).unwrap_or_else(crate::auth::secret);
+            // A wrap token names its hook (`agw_<id>_<secret>`), so `alephgrid wrap` needs no hook id.
+            let secret = match pasted {
+                Some(x) => x.to_string(),
+                None if b.adapter == "wrap" => format!("{}{hook_id}_{}", super::wrap::TOKEN_PREFIX, crate::auth::secret()),
+                None => crate::auth::secret(),
+            };
             let (hash, sealed) = match b.auth {
                 HookAuth::Bearer => (Some(state.auth.store.hash(&secret)), None),
                 HookAuth::Hmac => (None, Some(state.auth.store.seal(SEAL_PURPOSE, secret.as_bytes())?)),

@@ -568,6 +568,8 @@ async fn main() -> Result<()> {
     alephgrid_server::tls::install();
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => return mcp_command().await,
+        // Logs go to stderr: stdout carries MCP.
+        Some("wrap") => return alephgrid_server::wrap::command(std::env::args().skip(2).collect()).await,
         Some("health") => return health_command().await,
         Some("diagnose") => return diagnose_command(),
         Some("open") => return open_command(),

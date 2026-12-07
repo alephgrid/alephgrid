@@ -36,6 +36,7 @@ export const integrationsApi = {
 
 /** Gateways a hook speaks for, with how each one authenticates. */
 const GATEWAYS: { value: string; label: string; auth: HookAuth[] }[] = [
+  { value: "wrap", label: "alephgrid wrap (any stdio MCP server)", auth: ["bearer"] },
   { value: "arcade", label: "Arcade (contextual access, pre-execution hook)", auth: ["bearer", "mtls"] },
   { value: "docker", label: "Docker MCP Gateway (before interceptor)", auth: ["bearer"] },
   { value: "obot", label: "Obot (webhook filter)", auth: ["hmac"] },

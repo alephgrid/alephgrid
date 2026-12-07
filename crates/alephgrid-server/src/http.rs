@@ -427,7 +427,11 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete))
         // Gateways ask before a tool runs; each hook checks its own credential (docs/INTEGRATIONS.md).
         .route("/hooks/{id}", post(crate::integrations::hooks::call))
-        .route("/hooks/{id}/{phase}", post(crate::integrations::hooks::call_phase).get(crate::integrations::hooks::health));
+        .route("/hooks/{id}/{phase}", post(crate::integrations::hooks::call_phase).get(crate::integrations::hooks::health))
+        // `alephgrid wrap` asks with its wrap hook's token.
+        .route("/wrap/v1/tools", post(crate::integrations::wrap::tools))
+        .route("/wrap/v1/call", post(crate::integrations::wrap::call))
+        .route("/wrap/v1/status", post(crate::integrations::wrap::status));
     // Each realm authenticates its own requests behind the dispatcher.
     #[cfg(feature = "realms")]
     let public = public

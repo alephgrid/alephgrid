@@ -28,4 +28,5 @@ pub mod sched;
 pub mod state;
 pub mod tls;
 pub mod tour;
+pub mod wrap;
 pub mod ws;

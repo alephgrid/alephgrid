@@ -72,6 +72,19 @@ claude mcp add alephgrid -- npx -y alephgrid mcp --serve ./agent-data --open
 connection that may read and propose, and opens the app in your browser to review what it
 proposes.
 
+To put an MCP server you already use under review, start it through `alephgrid wrap` with a
+wrap hook's token. Reads pass through; writes become changesets a person approves, and
+Alephgrid applies them, never the wrapped server:
+
+```bash
+claude mcp add shop-db --env ALEPHGRID_WRAP_TOKEN=agw_... -- \
+  alephgrid wrap --server http://127.0.0.1:7878 -- \
+  npx -y @modelcontextprotocol/server-postgres postgresql://readonly@localhost/shop
+```
+
+Add `--dry-run` to see how each of its tools is treated. Setup, rules and a Claude Desktop
+example: [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md#wrap-any-mcp-server).
+
 ### The guided tour
 
 The first time you open an empty library, a fourteen-step tour starts on the real screens. It
@@ -209,6 +222,7 @@ TLS, single sign-on, backups and what is not ready for many tenants:
 |---|---|
 | `alephgrid mcp --url URL` (token in `ALEPHGRID_AGENT_TOKEN`) | connect an MCP client over stdio to a running server |
 | `alephgrid mcp --serve DIR [--open]` | serve a data directory to one local agent over stdio, with the review page |
+| `alephgrid wrap [--dry-run] -- CMD…` (token in `ALEPHGRID_WRAP_TOKEN`) | run a stdio MCP server under review: reads pass, writes become changesets |
 | `alephgrid open` | open a browser window that can make changes (local mode) |
 | `alephgrid list\|schema\|query\|result\|tools\|call … --json` | the agent tools from a shell, for scripts and CI |
 | `alephgrid receipts verify FILE --public-key KEY` | check an exported receipt ledger offline |

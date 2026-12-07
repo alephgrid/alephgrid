@@ -15,6 +15,7 @@ pub mod issuers;
 pub mod net;
 pub mod otel;
 pub mod smtp;
+pub mod wrap;
 
 use std::sync::OnceLock;
 
