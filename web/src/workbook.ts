@@ -3330,16 +3330,20 @@ export class WorkbookScreen {
     this.navigateDownload(api.exportUrl(this.meta.id, spec, format));
   }
 
-  /** XLSX holds the sheets only and cannot hold table formulas: say what it leaves out or
-   *  replaces by values before downloading (F.13), never silently. */
+  /** XLSX keeps the sheets' formulas and formats; tables can come along as sheets of their own
+   *  (live formulas where a calculated column reads only its own row) and become tables again
+   *  when the file is imported here. Say what does not round-trip before downloading (F.13). */
   private async downloadXlsx(): Promise<void> {
     let notes: string[] = [];
     try { notes = await this.rpc.call("xlsx_compatibility", {}); } catch (e) { toastError(e); return; }
-    if (notes.length) {
-      const shown = notes.slice(0, 20).join("\n") + (notes.length > 20 ? `\n… and ${notes.length - 20} more` : "");
-      if (!(await confirmDialog("XLSX compatibility", `${notes.length} note${notes.length === 1 ? "" : "s"} for this download:\n${shown}`, "Download anyway"))) return;
-    }
-    this.navigateDownload(api.xlsxUrl(this.meta.id));
+    const shown = notes.slice(0, 20).join("\n") + (notes.length > 20 ? `\n… and ${notes.length - 20} more` : "");
+    const v = await formDialog("Download as Excel", [
+      { name: "what", label: "Include", type: "select", value: "tables", options: [
+        { value: "tables", label: "Sheets and tables (each table as a sheet)" }, { value: "sheets", label: "Sheets only" }] },
+      ...(notes.length ? [{ name: "notes", label: "What does not round-trip", type: "textarea" as const, value: shown, hint: "Read only: these notes describe the file, they are not sent." }] : []),
+    ], "Download");
+    if (!v) return;
+    this.navigateDownload(api.xlsxUrl(this.meta.id, v.what === "tables"));
   }
 
   private navigateDownload(href: string): void {

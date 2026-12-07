@@ -248,8 +248,10 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/approval-requests/{id}", get(crate::integrations::approvals::one))
         .route("/api/approval-requests/{id}/decline", post(crate::integrations::approvals::decline))
         .route("/api/spaces/{id}/approvers", get(crate::governance::trust::routes::approvers))
+        .route("/api/spaces/{id}/people/{user}/exposure", get(crate::governance::exposure::routes::person_get).put(crate::governance::exposure::routes::person_put))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
+        .route("/api/spaces/{id}/lake/{conn}/labels", get(crate::governance::lakelabels::routes::get).put(crate::governance::lakelabels::routes::put))
         .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
         .route("/api/spaces/{id}/lake/{conn}/oauth/start", post(crate::governance::connectors::routes::oauth_start))
         .route("/api/lake/oauth/callback", get(crate::governance::connectors::routes::oauth_callback))
@@ -350,6 +352,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
         .route("/api/workbooks/{id}/descriptions/dbt", post(crate::governance::changesets::descriptions::dbt))
         .route("/api/workbooks/{id}/labels", get(crate::governance::labels::get).put(crate::governance::labels::put))
+        .route("/api/workbooks/{id}/sheet-labels", get(crate::governance::labels::sheet_get).put(crate::governance::labels::sheet_put))
         .route("/api/workbooks/{id}/regions", get(crate::governance::changesets::regions::list).post(crate::governance::changesets::regions::add))
         .route("/api/workbooks/{id}/regions/{region}", patch(crate::governance::changesets::regions::update).delete(crate::governance::changesets::regions::remove))
         .route("/api/workbooks/{id}/regions/{region}/rows", get(crate::governance::changesets::regions::rows))
@@ -1392,6 +1395,10 @@ struct XlsxQuery {
     /// `python`: cells calling Python functions are written as their current values (8.11).
     #[serde(default)]
     values: Option<String>,
+    /// `1`: every table becomes a sheet too, up to the export's size limits, with live
+    /// formulas where a calculated column reads only its own row (`alephgrid_core::xlsx`).
+    #[serde(default)]
+    tables: Option<String>,
 }
 
 async fn export_xlsx(State(state): State<Shared>,
@@ -1401,6 +1408,7 @@ async fn export_xlsx(State(state): State<Shared>,
         Some("python") => true,
         Some(other) => return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("values is \"python\" or absent, not {other:?}"))),
     };
+    let tables = matches!(q.tables.as_deref(), Some("1") | Some("true"));
     let (space, _) = allowed(&state, &p, &id, Cap::Export).await?;
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
@@ -1411,17 +1419,13 @@ async fn export_xlsx(State(state): State<Shared>,
     let out = path.clone();
     let written = h
         .run(http_job(Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
-            if cached {
-                let names = r.shared().function_results().worker_names();
-                r.sheets().export_xlsx_cached(&out, &names).map(|_| ())
-            } else {
-                r.sheets().export_xlsx(&out).map(|_| ())
-            }
+            let names = if cached { r.shared().function_results().worker_names() } else { Vec::new() };
+            r.export_xlsx_round_trip(&out, &names, tables).map(|_| ())
         })))
         .await
         .map_err(ApiError::from);
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
-    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "xlsx", "bytes": len }));
+    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "xlsx", "bytes": len, "tables": tables }));
     Ok(file_response(file, len, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &format!("{name}.xlsx")))
 }
 

@@ -219,6 +219,16 @@ impl Workbook {
         self.derived_sheets
     }
 
+    /// Whether a mutation's transaction is open.
+    pub(crate) fn in_txn(&self) -> bool {
+        self.txn_depth > 0
+    }
+
+    /// Who the change in progress (or the next one) is recorded as, if known.
+    pub fn actor_name(&self) -> Option<String> {
+        self.txn_actor.clone().or_else(|| self.actor.clone())
+    }
+
     pub(crate) fn db(&self) -> Db<'_> {
         let in_txn = self.txn_depth > 0;
         if !in_txn {
@@ -674,6 +684,8 @@ impl Workbook {
             bail!("{table:?} is read by formula column{} {}; change or delete {} first",
                 if users.len() == 1 { "" } else { "s" }, users.join(", "), if users.len() == 1 { "it" } else { "them" });
         }
+        // Period locks: a table with locked rows stays (locks.rs).
+        self.refuse_schema_change(table, "dropped with the table")?;
         self.mutating("drop_table", None, |wb| {
             wb.conn.execute("DELETE FROM _rf_views WHERE table_name = ?", duckdb::params![table])?;
             wb.conn.execute_batch(&format!(
@@ -719,6 +731,8 @@ impl Workbook {
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table(f, table, &new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             storage::rename_table(&wb.conn, table, &new_name)?;
             crate::labels::rename_table(&wb.conn, table, &new_name)?;
+            // Period locks follow the table (locks.rs).
+            wb.locks_follow_table(table, &new_name)?;
             crate::sources::rename_table(&wb.conn, table, &new_name)?;
             wb.rewrite_saved_views(table, |spec, _| {
                 spec.table = new_name.clone();
@@ -750,6 +764,8 @@ impl Workbook {
         if !import::valid_override_type(ty) {
             bail!("invalid column type {sql_type:?}");
         }
+        // Period locks: the locked rows keep their columns (locks.rs).
+        self.refuse_schema_change(table, "added to")?;
         self.mutating("add_column", None, |wb| {
             wb.conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN {} {ty};", ident(table), ident(name)))?;
             storage::update_table(&wb.conn, table, None, None)
@@ -929,6 +945,10 @@ impl Workbook {
                 if in_views.len() == 1 { "" } else { "s" }, in_views.join(", "), if in_views.len() == 1 { "it" } else { "them" });
         }
         let is_formula = self.formulas(table)?.iter().any(|(n, _)| n == name);
+        if !is_formula {
+            // Period locks: the locked rows keep their columns (locks.rs).
+            self.refuse_schema_change(table, "removed")?;
+        }
         self.mutating("drop_column", None, |wb| {
             wb.rewrite_saved_views(table, |spec, widths| {
                 spec.hidden.retain(|h| h != name);
@@ -1012,6 +1032,8 @@ impl Workbook {
             crate::labels::rename_column(&wb.conn, table, name, new_name)?;
             crate::sources::rename_column(&wb.conn, table, name, new_name)?;
             crate::provenance::rename_column(&wb.conn, table, name, new_name)?;
+            // A lock on the renamed date column follows it (locks.rs).
+            wb.locks_follow_column(table, name, new_name)?;
             wb.rewrite_saved_views(table, |spec, widths| {
                 for k in &mut spec.sort {
                     if k.column == name {
@@ -1617,7 +1639,17 @@ impl Workbook {
 
     pub fn import_any_with(&mut self, path: &Path, table_name: Option<&str>, types: &[ColumnType]) -> Result<Imported> {
         if path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx") {
-            let (sheets, warnings) = self.with_sheets(|s| s.import_xlsx(path))?;
+            let (sheets, mut warnings) = self.with_sheets(|s| s.import_xlsx(path))?;
+            // A file exported here with its tables: those sheets become tables again, with
+            // their calculated columns' formulas (xlsx.rs).
+            let restored = self.restore_tables_from_xlsx()?;
+            let sheets = if restored.is_empty() {
+                sheets
+            } else {
+                warnings.extend(restored);
+                let now = self.sheets().list();
+                sheets.into_iter().filter(|s| now.iter().any(|n| n.name == s.name)).collect()
+            };
             Ok(Imported::Sheets { sheets, warnings })
         } else {
             Ok(Imported::Table { table: self.import_file_with(path, table_name, types)? })
@@ -2022,9 +2054,22 @@ impl Reader {
                 notes.push(format!("sheet {}: {comments} comment(s) are not in the file; they stay in the workbook", info.name));
             }
         }
-        for t in self.db().list_tables()? {
-            notes.push(format!("table {} ({} rows) is not in the file: download it as CSV or Parquet; formulas over it are exported as values", t.name, t.row_count));
+        let tables = self.db().list_tables()?;
+        if !tables.is_empty() {
+            notes.push(format!(
+                "{} table(s) are in the file only when you include tables: each becomes a sheet (at most {} cells per table, {} in all; larger tables are cut, and the notes say so). Importing the file here makes them tables again.",
+                tables.len(),
+                crate::xlsx::TABLE_CELLS,
+                crate::xlsx::TOTAL_CELLS
+            ));
         }
+        for t in tables {
+            let cells = t.row_count.saturating_add(1).saturating_mul(t.column_count.max(1) as u64);
+            if cells > crate::xlsx::TABLE_CELLS {
+                notes.push(format!("table {} ({} rows) is larger than an export holds: its sheet would keep its first rows only; download all of it as CSV or Parquet", t.name, t.row_count));
+            }
+        }
+        notes.extend(crate::xlsx::ROUND_TRIP_LIMITS.iter().map(|s| s.to_string()));
         Ok(notes)
     }
 

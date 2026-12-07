@@ -21,6 +21,8 @@ pub mod figures;
 pub mod locks;
 pub mod premises;
 pub mod readproof;
+pub mod sheetlabels;
+pub mod xlsx;
 pub mod descriptions;
 pub mod labels;
 pub mod sources;
