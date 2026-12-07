@@ -140,6 +140,8 @@ const OPENS: Record<string, Outcome> = {
   "Filter…": "dialog", "Analyze…": "analyze", "Dashboards…": "dialog", "Data tools…": "dialog",
   "SQL workspace": "sql", "Functions…": "functions", "Change history…": "dialog", "Compute and size…": "dialog",
   "Evidence pack…": "dialog",
+  // Linked tables: the test server has no connection, so "Link a table…" says so in a toast.
+  "Link a table…": "toast", "Linked tables…": "dialog",
   "Command palette": "dialog", "Formula help": "dialog", "Keyboard shortcuts": "dialog",
   // The guided tour's card is a non-modal dialog; Escape (closeAll) ends the tour.
   "Take the tour": "dialog",
