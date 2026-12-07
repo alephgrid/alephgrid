@@ -548,7 +548,10 @@ mod tests {
             let r = root(&mut n, size).unwrap();
             assert!(verify_inclusion(&leaf_hash(&l[m as usize]), m, size, &proof, &r));
             assert!(!verify_inclusion(&leaf_hash(b"other"), m, size, &proof, &r), "another leaf");
-            assert!(!verify_inclusion(&leaf_hash(&l[m as usize]), m, size + 1, &proof, &r), "another size");
+            // The size is bound by the signed checkpoint, not by the root: where the path to
+            // the leaf has the same shape (leaf 1 of 5 and of 6), RFC 9162 2.1.3.2 accepts the
+            // same proof for both sizes. A tree twice as large has one more level.
+            assert!(!verify_inclusion(&leaf_hash(&l[m as usize]), m, size * 2, &proof, &r), "another size");
         }
         // Every leaf of every size up to 8.
         for size in 1..=8u64 {
