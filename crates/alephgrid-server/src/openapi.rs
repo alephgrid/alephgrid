@@ -119,6 +119,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/orgs/{id}/controls", "orgs", "Controls report of one organization (organization admins)", "session", "read"),
     ("GET", "/api/workbooks/{id}/evidence", "workbooks", "Evidence pack of a workbook over a period (owners and auditors)", "session", "read"),
     ("GET", "/api/spaces/{id}/evidence", "spaces", "Evidence pack of a space over a period (owners and auditors)", "session", "read"),
+    ("GET", "/api/spaces/{id}/assurance", "spaces", "Agent Change Assurance Report of a space over a period: signed HTML (owners and auditors)", "session", "read"),
     ("GET", "/api/admin/audit", "admin", "Instance audit", "session", "read"),
     ("GET", "/api/admin/diagnostics", "admin", "Endpoint", "session", "read"),
     ("GET", "/api/agents", "agents", "List", "session", "read"),
@@ -283,6 +284,10 @@ fn query_parameters(path: &str) -> Vec<Value> {
     };
     if path.ends_with("/evidence") {
         period()
+    } else if path.ends_with("/assurance") {
+        let mut v = period();
+        v.push(q("origin", "string", "The public address for verify links, when the server has none configured."));
+        v
     } else if path == "/feeds/receipts" {
         vec![q("after", "integer", "Receipts after this sequence number (default: where the feed starts)."), q("limit", "integer", "At most this many (1 to 500, default 100).")]
     } else if path == "/log/proof/inclusion" {
@@ -338,6 +343,8 @@ pub fn document(base: &str) -> Value {
         }
         if path.ends_with("/evidence") {
             op["responses"]["200"] = json!({ "description": "The evidence pack: a zip archive with a README on how to verify it", "content": { "application/zip": { "schema": { "type": "string", "format": "binary" } } } });
+        } else if path.ends_with("/assurance") {
+            op["responses"]["200"] = json!({ "description": "The report: one HTML file, signed by the evidence key; check it with alephgrid assurance verify", "content": { "text/html": { "schema": { "type": "string" } } } });
         } else if path.ends_with("/controls") {
             op["responses"]["200"] = json!({ "description": "The controls report", "content": { "application/json": { "schema": { "type": "object" } }, "text/csv": { "schema": { "type": "string" } } } });
         }

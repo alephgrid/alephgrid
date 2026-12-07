@@ -2,6 +2,7 @@
 //! budgets, runs, changesets and the receipt ledger.
 
 pub mod anchors;
+pub mod assurance;
 pub mod bigquery;
 pub mod broker;
 pub mod budgets;

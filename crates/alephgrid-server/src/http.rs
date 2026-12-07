@@ -305,6 +305,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/orgs/{id}/controls", get(crate::controls_report::org))
         .route("/api/workbooks/{id}/evidence", get(crate::governance::evidence::workbook_pack))
         .route("/api/spaces/{id}/evidence", get(crate::governance::evidence::space_pack))
+        .route("/api/spaces/{id}/assurance", get(crate::governance::assurance::space_report))
         .route("/api/admin/audit", get(crate::auth::routes::instance_audit))
         .route("/api/admin/diagnostics", get(crate::diagnostics::endpoint))
         .route("/api/agents", get(crate::mcp::list).post(crate::mcp::create))

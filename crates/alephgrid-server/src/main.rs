@@ -590,6 +590,10 @@ async fn main() -> Result<()> {
             init_logging(LogFormat::Text);
             return alephgrid_server::governance::evidence::command(std::env::args().skip(2).collect());
         }
+        Some("assurance") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::assurance::command(std::env::args().skip(2).collect()).await;
+        }
         Some("witness") => {
             init_logging(LogFormat::Text);
             return alephgrid_server::governance::witness::command(std::env::args().skip(2).collect()).await;
