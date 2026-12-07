@@ -24,6 +24,117 @@ export type Reply =
 /** Pushed after connecting. */
 export type Hello = { event: "hello"; session: number; workbook: WorkbookMeta; revision: number; role: SpaceRole };
 
+export type PublicVerification = { receipt: PublicReceipt, 
+/**
+ * The receipt's log entry, exactly the text hashed into the Merkle leaf
+ * (`tlog::leaf_entry`): sequence, time, kind, opaque space, workbook and actor ids, hash.
+ */
+leaf: string, 
+/**
+ * The latest published checkpoint.
+ */
+checkpoint?: PublicCheckpoint, 
+/**
+ * The leaf (`from` = seq - 1) in the tree of the latest checkpoint.
+ */
+inclusion?: PublicProof, 
+/**
+ * The first checkpoint that held the receipt, when older than the latest.
+ */
+first_checkpoint?: PublicCheckpoint, 
+/**
+ * From the first checkpoint to the latest: the log was only appended to since.
+ */
+consistency?: PublicProof, log_key?: PublicLogKey, witnesses: Array<PublicWitness>, witness_quorum: number, anchors: Array<PublicAnchor>, };
+
+export type PublicReceipt = { hash: string, seq: number, at_ms: number, 
+/**
+ * The ledger's kind: `change` or `decision`.
+ */
+kind: string, 
+/**
+ * The kind in words: "Applied change", "Revert", "Decision: rejected".
+ */
+kind_text: string, 
+/**
+ * One sentence of what happened.
+ */
+summary: string, 
+/**
+ * The approval rule and how it was met, one sentence each.
+ */
+rule: Array<string>, 
+/**
+ * The approval rule's digest (its exact text, hashed), when one applied.
+ */
+rule_digest?: string, signer: PublicParty, proposer?: PublicParty, commit?: PublicCommit, names?: PublicNames, };
+
+export type PublicParty = { 
+/**
+ * `person`, `agent`, `rule`, `token`, `operator`, `server` or `other`.
+ */
+kind: string, 
+/**
+ * A stable label made with the server's keyed hash, e.g. `Person 7F3A-21C9`.
+ */
+label: string, };
+
+export type PublicCommit = { 
+/**
+ * `postgres`, `snowflake`, `bigquery`, `salesforce`.
+ */
+target: string, 
+/**
+ * The target's own id of the commit (a Postgres transaction id, a query or job id).
+ */
+commit_id?: string, 
+/**
+ * When the target committed it, by its own clock.
+ */
+committed_at?: string, 
+/**
+ * A log position at or after the commit (Postgres: the WAL position).
+ */
+log_position?: string, 
+/**
+ * How the server knows, in words.
+ */
+evidence: string, 
+/**
+ * What was written (`schema.table`): only when the space shows names.
+ */
+object?: string, };
+
+export type PublicNames = { workbook?: string, tables: Array<string>, rule?: string, };
+
+export type PublicCheckpoint = { size: number, at_ms: number, 
+/**
+ * The signed note, cosignature lines included, exactly as `/log/checkpoint` serves it.
+ */
+note: string, cosigned_by: Array<PublicCosigner>, };
+
+export type PublicCosigner = { witness: string, at_ms: number, };
+
+export type PublicProof = { from: number, size: number, proof: Array<string>, };
+
+export type PublicLogKey = { origin: string, 
+/**
+ * C2SP verifier key: `origin+keyid+base64(0x01 || key)`.
+ */
+verifier_key: string, };
+
+export type PublicWitness = { name: string, 
+/**
+ * C2SP verifier key: `name+keyid+base64(0x04 || key)`.
+ */
+key: string, };
+
+export type PublicAnchor = { 
+/**
+ * `rfc3161` or `opentimestamps`.
+ */
+kind: string, service: string, state: string, size: number, digest: string, at_ms: number, };
+
 export type Rule = { "kind": "one_of", values: Array<string>, } | { "kind": "between", min?: number, max?: number, } | { "kind": "required" };
 
 export type Validation = { column: string, rule: Rule, };
@@ -667,7 +778,12 @@ decide_role: SpaceRole,
  * Whether the person an agent acts for may approve that agent's proposals (off by
  * default: separation of duties; owners turn it on, audited).
  */
-allow_self_approval: boolean, };
+allow_self_approval: boolean, 
+/**
+ * Whether the public receipt page (`/verify/r/<hash>`) names the workbook, its tables
+ * and the approval rule (off by default; owners turn it on, audited).
+ */
+public_receipt_names: boolean, };
 
 export type PublicUser = { id: string, email: string, name: string, instance_admin: boolean, disabled: boolean, 
 /**

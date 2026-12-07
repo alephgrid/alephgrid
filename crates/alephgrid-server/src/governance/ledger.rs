@@ -520,9 +520,18 @@ pub fn changeset_receipt(store: &Store, workbook: &str, changeset: &str, kind: &
 
 /// Every entry, oldest first (`after`: only entries with a larger `seq`).
 pub fn entries(store: &Store, after: u64, limit: usize) -> Result<Vec<Receipt>> {
+    select(store, "WHERE seq > ? ORDER BY seq LIMIT ?", params![after as i64, limit as i64])
+}
+
+/// The entry whose `hash` is exactly `hash` (the full hex), if any.
+pub fn by_hash(store: &Store, hash: &str) -> Result<Option<Receipt>> {
+    Ok(select(store, "WHERE hash = ? ORDER BY seq LIMIT 1", params![hash])?.pop())
+}
+
+fn select(store: &Store, filter: &str, p: &[&dyn duckdb::ToSql]) -> Result<Vec<Receipt>> {
     store.txn(|c| {
-        let mut s = c.prepare("SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig FROM receipts WHERE seq > ? ORDER BY seq LIMIT ?")?;
-        let rows = s.query_map(params![after as i64, limit as i64], |r| {
+        let mut s = c.prepare(&format!("SELECT seq, at_ms, kind, space_id, workbook, actor, body, prev, hash, alg, kid, sig, pq_alg, pq_kid, pq_sig FROM receipts {filter}"))?;
+        let rows = s.query_map(p, |r| {
             Ok(Receipt {
                 seq: r.get::<_, i64>(0)? as u64,
                 at_ms: r.get::<_, i64>(1)? as u64,

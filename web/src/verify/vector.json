@@ -1,0 +1,23 @@
+{
+  "consistency": [
+    "Wtp3FWRAWafi7tqZZdiFRRDCxAVTJWhishEqoNfPst8=",
+    "qmbqw7FoV4QNmlAZPZ+QXz4FVTMxIwszQsjIYWijFjs=",
+    "z9cMiYrXe4nuLOqx+c9EtPRXoaHTw6T0SvMsRhJJzww=",
+    "TF9784pqxF+bbwSRipOR9rFoQh64FJDeE03tLzv/T9E="
+  ],
+  "cosigned_at": 1700000100,
+  "inclusion": [
+    "O/GeiRWqvgh2Q4DISNa4NxlaR4kFW0OOO0eZ4FMuXwE=",
+    "lIuJDa6RUAVvVpo675t3WaHNDFQKK4VFVfnrMP1c+S8=",
+    "EmS77jH6WbmnBC+nvkKAds6+QQ+jcDNn0dP6I00Q8mo="
+  ],
+  "index": 5,
+  "leaf": "{\"actor\":\"user:u1\",\"at_ms\":1700000000006,\"hash\":\"e7f6c011776e8db7cd330b54174fd76f7d0216b612387a5ffcfb81e6f0919683\",\"kind\":\"change\",\"seq\":6,\"space_id\":\"s1\",\"type\":\"alephgrid-receipt/v1\",\"workbook\":\"w1\"}",
+  "log_key": "example.test/log+fa97f612+AepKbGPinFIKvvVQexMuxfmVR3auvr57kkIe6mkURtIs",
+  "note": "example.test/log\n7\nWk/Oyif0GFNFWL+Qr5ZNuArYWg2hqmY29QuJ9ZZv55k=\n\n— example.test/log +pf2Em3WJ1d4GMFpdl/APHQjBc07/r0Ptb23PesLtbxQ4ffuUgP9DSE6TBnzhmxjRSLaENVHeDNp055a7gjtrQqEbgE=\n— witness.example pQNntgAAAABlU/FkTyQy988EWTpFFPRdbW5rGbKnApiqw0XB4asTCApp3339X0iIyjszb3WFZ0XguBGh+D+zRoVfMQepOC5kFYqiDA==\n",
+  "old_root": "uSOGxLPaSjue1hMVOfHxWOvgXUikOWA06ti58JSFYsY=",
+  "old_size": 3,
+  "root": "Wk/Oyif0GFNFWL+Qr5ZNuArYWg2hqmY29QuJ9ZZv55k=",
+  "size": 7,
+  "witness_key": "witness.example+a50367b6+BP0XJDhaoMdbZPt4zWAvodmR/ev3axPFjtcC6sg16fYY"
+}

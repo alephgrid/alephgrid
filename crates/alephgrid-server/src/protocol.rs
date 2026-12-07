@@ -198,6 +198,7 @@ pub fn bindings() -> String {
     let mut out = HEADER.to_string();
     decls!(
         &cfg, out,
+        crate::governance::verify::PublicVerification, crate::governance::verify::PublicReceipt, crate::governance::verify::PublicParty, crate::governance::verify::PublicCommit, crate::governance::verify::PublicNames, crate::governance::verify::PublicCheckpoint, crate::governance::verify::PublicCosigner, crate::governance::verify::PublicProof, crate::governance::verify::PublicLogKey, crate::governance::verify::PublicWitness, crate::governance::verify::PublicAnchor,
         Rule, Validation, ValidationReport, Transform, TransformPreview, FormulaInspection, Aggregate, Pivot, Measure, Calculated, ChartKind, Slicer, Tile, Dashboard, TileResult, DashboardResult, JoinKind, AnalysisSpec, AnalysisResult, SavedAnalysis, ReplaceSpec, ReplacePreview, ReplaceOutcome, DisplayKind, DisplayFormat, Condition, ColorRule, Presentation,
         alephgrid_core::external::ResultType, alephgrid_core::external::RuntimeIdentity, crate::python::Limits,
         FunctionDefinition, FunctionKind, FunctionTest, FunctionTestResult, FunctionVersion, WorkbookFunction, TestValue, TypedTestValue, TestValueKind, FunctionUsage, FunctionUseCell, FunctionUseColumn, FunctionDependent,

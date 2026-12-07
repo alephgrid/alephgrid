@@ -395,6 +395,12 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/.well-known/alephgrid/signing-keys.json", get(signing_keys))
         // The receipt log (C2SP checkpoint and tiles); hashes and signatures only.
         .route("/log/checkpoint", get(crate::governance::tlog::routes::checkpoint))
+        // The public receipt page and its data: no sign-in (governance/verify.rs).
+        .route("/api/verify/{hash}", get(crate::governance::verify::route))
+        .route("/verify/r/{hash}", get({
+            let dir = web_dir.clone();
+            move || web_page(dir.clone(), "verify.html")
+        }))
         .route("/log/tile/{*path}", get(crate::governance::tlog::routes::tile))
         .route("/log/proof/inclusion", get(crate::governance::tlog::routes::inclusion))
         .route("/log/proof/consistency", get(crate::governance::tlog::routes::consistency))
@@ -1448,6 +1454,18 @@ async fn websocket(
         .protocols(offered)
         .max_message_size(state.config.max_message_bytes)
         .on_upgrade(move |socket| ws::serve_socket(socket, state, handle, p, role, space)))
+}
+
+/// One page of the web client by file name, from `web_dir` or the embedded build.
+async fn web_page(web_dir: Option<PathBuf>, name: &'static str) -> Response {
+    let bytes = match web_dir {
+        Some(dir) => tokio::fs::read(dir.join(name)).await.ok().map(std::borrow::Cow::Owned),
+        None => Assets::get(name).map(|f| f.data),
+    };
+    match bytes {
+        Some(b) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], b.into_owned()).into_response(),
+        None => (StatusCode::NOT_FOUND, "Web UI not built. Run `npm install && npm run build` in web/, then rebuild.").into_response(),
+    }
 }
 
 async fn static_asset(uri: axum::http::Uri) -> Response {

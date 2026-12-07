@@ -1229,6 +1229,8 @@ impl Downloads {
 
 pub struct AppState {
     pub config: Config,
+    /// Requests per client to the public receipt page's data (governance/verify.rs).
+    pub verify_limiter: crate::governance::verify::Limiter,
     pub uploads: Mutex<HashMap<String, Upload>>,
     pub controller: Controller,
     /// Identities, roles and sessions.
@@ -1473,6 +1475,7 @@ impl AppState {
         }
         Ok(Arc::new(AppState {
             config,
+            verify_limiter: Default::default(),
             uploads: open_uploads(),
             controller,
             auth,
@@ -2016,6 +2019,19 @@ impl AppState {
     }
 
     // ---------------------------------------------------------------- spaces
+
+    /// The name of a workbook (live, closed or in the trash), if it exists.
+    pub fn workbook_name(&self, id: &str) -> Option<String> {
+        if !valid_id(id) {
+            return None;
+        }
+        if let Some(h) = self.controller.handle(id) {
+            return Some(h.meta.lock().unwrap().name.clone());
+        }
+        let dir = self.workbook_dir(id);
+        let meta = if dir.join(META_FILE).exists() { read_meta(&dir) } else { read_meta(&self.trash_dir().join(id)) };
+        meta.ok().map(|m| m.name)
+    }
 
     /// The space a workbook (live, closed or in the trash) belongs to.
     pub fn workbook_space(&self, id: &str) -> Result<String> {

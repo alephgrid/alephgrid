@@ -37,5 +37,6 @@ pub mod tlog;
 pub mod witness;
 pub mod writeback;
 pub mod trust;
+pub mod verify;
 pub mod warehouse;
 pub mod plane;
