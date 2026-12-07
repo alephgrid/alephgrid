@@ -76,41 +76,45 @@ const fraction = (s: string) => (s.trim() === "" ? undefined : Number(s) / 100);
 async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null> {
   const r = existing;
   let out: PolicyRule | null = null;
+  const WHEN = "When a change", THEN = "Then", SAMPLE = "Sampled check", MORE = "More conditions";
+  const require = (v: Record<string, string>) => v.action === "require";
+  const auto = (v: Record<string, string>) => v.action === "auto_approve";
+  const sampling = (v: Record<string, string>) => require(v) && v.sample_rows.trim() !== "";
   const v = await formDialog(r ? `Change rule “${r.name}”` : "Add a rule", [
-    { name: "name", label: "Name", value: r?.name ?? "", placeholder: "e.g. Two people for the ledger" },
-    { name: "action", label: "Then", type: "select", value: r?.action ?? "require", options: [
-      { value: "require", label: "Require approvals" }, { value: "auto_approve", label: "Approve automatically (bounded)" }, { value: "block", label: "Refuse the change" }] },
-    { name: "approvals", label: "Approvals needed (require)", type: "number", value: String(r?.approvals ?? 2) },
-    { name: "role", label: "Approvers are at least (require)", type: "select", value: r?.role ?? "", options: [
-      { value: "", label: "the space's deciding role" }, { value: "editor", label: "editor" }, { value: "owner", label: "owner" }] },
-    { name: "auto_rows", label: "Most rows (approve automatically)", type: "number", value: r?.max_rows !== undefined ? String(r.max_rows) : "", placeholder: "1000" },
-    { name: "trust_rate", label: "Agent's changes kept at least, % (approve automatically)", type: "number", value: r?.trust ? String(Math.round(r.trust.min_rate * 1000) / 10) : "98",
-      hint: "Per column the change touches, from the agent's earned record. Below it, the next rule decides." },
-    { name: "trust_outcomes", label: "Over at least this many decided changes (approve automatically)", type: "number", value: r?.trust ? String(r.trust.min_outcomes) : "50" },
-    { name: "require_read", label: "Changes to rows the agent never read (require)", type: "select", value: r?.require_read ? "refuse" : "", options: [
-      { value: "", label: "may be approved" }, { value: "refuse", label: "are refused (read proof)" }] },
-    { name: "sample_rows", label: "Check a random sample from rows (require)", type: "number", value: r?.sample ? String(r.sample.min_rows ?? 1000) : "", placeholder: "blank: no sample" },
-    { name: "sample_rate", label: "Tolerable wrong rows, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.tolerable_rate * 1000) / 10) : "2" },
-    { name: "sample_confidence", label: "Confidence, % (sample)", type: "number", value: r?.sample ? String(Math.round(r.sample.confidence * 1000) / 10) : "95" },
-    { name: "sample_column", label: "Stratify the sample by column", value: r?.sample?.strata_column ?? "", placeholder: "e.g. amount; blank: none" },
-    { name: "sample_bands", label: "Bands of a numeric column (sample)", type: "number", value: r?.sample?.bands !== undefined ? String(r.sample.bands) : "", placeholder: "4" },
-    { name: "sample_amount", label: "Draw by amount: the amount column (monetary-unit sampling)", value: r?.sample?.method === "amount" ? r.sample.amount_column ?? "" : "", placeholder: "blank: every row as likely" },
-    { name: "sample_stages", label: "Stages a sample may grow in (sample)", type: "number", value: r?.sample?.stages !== undefined ? String(r.sample.stages) : "1", hint: "Above 1: when the marks leave the result open, a reviewer can draw more rows." },
-    { name: "tables", label: "When it touches tables", value: list(r?.match.tables ?? []), placeholder: "comma-separated; empty: any" },
-    { name: "kinds", label: "When it does", value: list(r?.match.kinds ?? []), placeholder: "insert, update, delete, create, descriptions" },
-    { name: "columns", label: "When it changes columns", value: list(r?.match.columns ?? []), placeholder: "comma-separated" },
-    { name: "min_rows", label: "At least rows", type: "number", value: r?.match.min_rows !== undefined ? String(r.match.min_rows) : "" },
-    { name: "max_rows", label: "At most rows", type: "number", value: r?.match.max_rows !== undefined ? String(r.match.max_rows) : "" },
-    { name: "amount_column", label: "When an amount is (table.column)", value: r?.match.amount ? `${r.match.amount.table}.${r.match.amount.column}` : "", placeholder: "e.g. payments.amount; blank: any",
+    { name: "name", label: "Name", value: r?.name ?? "", placeholder: "e.g. Two people for large payments" },
+    { name: "tables", label: "Touches tables", group: WHEN, value: list(r?.match.tables ?? []), placeholder: "comma-separated; blank: any table" },
+    { name: "kinds", label: "Does", group: WHEN, value: list(r?.match.kinds ?? []), placeholder: "insert, update, delete, create, descriptions; blank: anything" },
+    { name: "columns", label: "Changes columns", group: WHEN, value: list(r?.match.columns ?? []), placeholder: "comma-separated; blank: any column" },
+    { name: "amount_column", label: "Touches an amount (table.column)", group: WHEN, value: r?.match.amount ? `${r.match.amount.table}.${r.match.amount.column}` : "", placeholder: "e.g. payments.amount; blank: any",
       hint: "The largest value of the column, ignoring sign, among the rows the change adds, changes or deletes." },
-    { name: "amount_least", label: "Amount at least", value: r?.match.amount?.at_least !== undefined ? String(r.match.amount.at_least) : "", placeholder: "e.g. 10000" },
-    { name: "amount_most", label: "Amount at most", value: r?.match.amount?.at_most !== undefined ? String(r.match.amount.at_most) : "", placeholder: "blank: no limit" },
-    { name: "tainted", label: "Tainted runs", type: "select", value: r?.match.tainted === undefined ? "" : String(r.match.tainted), options: [
-      { value: "", label: "any" }, { value: "true", label: "only tainted" }, { value: "false", label: "only untainted" }] },
-    { name: "agents", label: "From agent connections", value: list(r?.match.agents ?? []), placeholder: "connection ids, comma-separated" },
-    { name: "premise_moved", label: "Evidence the agent read", type: "select", value: r?.match.premise_moved === undefined ? "" : String(r.match.premise_moved), options: [
+    { name: "amount_least", label: "Amount at least", group: WHEN, when: (x) => x.amount_column.trim() !== "", value: r?.match.amount?.at_least !== undefined ? String(r.match.amount.at_least) : "", placeholder: "e.g. 10000" },
+    { name: "amount_most", label: "Amount at most", group: WHEN, when: (x) => x.amount_column.trim() !== "", value: r?.match.amount?.at_most !== undefined ? String(r.match.amount.at_most) : "", placeholder: "blank: no limit" },
+    { name: "action", label: "What happens", group: THEN, type: "select", value: r?.action ?? "require", options: [
+      { value: "require", label: "People approve it" }, { value: "auto_approve", label: "It applies by itself, for agents that earned it" }, { value: "block", label: "It is refused" }] },
+    { name: "approvals", label: "Approvals needed", group: THEN, when: require, type: "number", value: String(r?.approvals ?? 2) },
+    { name: "role", label: "Approvers are at least", group: THEN, when: require, type: "select", value: r?.role ?? "", options: [
+      { value: "", label: "the space's deciding role" }, { value: "editor", label: "editor" }, { value: "owner", label: "owner" }] },
+    { name: "require_read", label: "Changes to rows the agent never read", group: THEN, when: require, type: "select", value: r?.require_read ? "refuse" : "", options: [
+      { value: "", label: "may be approved" }, { value: "refuse", label: "are refused (read proof)" }] },
+    { name: "sample_rows", label: "Check a random sample from this many rows", group: THEN, when: require, type: "number", value: r?.sample ? String(r.sample.min_rows ?? 1000) : "", placeholder: "blank: no sample" },
+    { name: "auto_rows", label: "Most rows", group: THEN, when: auto, type: "number", value: r?.max_rows !== undefined ? String(r.max_rows) : "", placeholder: "1000" },
+    { name: "trust_rate", label: "Agent's changes kept at least, %", group: THEN, when: auto, type: "number", value: r?.trust ? String(Math.round(r.trust.min_rate * 1000) / 10) : "98",
+      hint: "Per column the change touches, from the agent's earned record. Below it, the next rule decides." },
+    { name: "trust_outcomes", label: "Over at least this many decided changes", group: THEN, when: auto, type: "number", value: r?.trust ? String(r.trust.min_outcomes) : "50" },
+    { name: "sample_rate", label: "Tolerable wrong rows, %", group: SAMPLE, when: sampling, type: "number", value: r?.sample ? String(Math.round(r.sample.tolerable_rate * 1000) / 10) : "2" },
+    { name: "sample_confidence", label: "Confidence, %", group: SAMPLE, when: sampling, type: "number", value: r?.sample ? String(Math.round(r.sample.confidence * 1000) / 10) : "95" },
+    { name: "sample_column", label: "Stratify by column", group: SAMPLE, when: sampling, value: r?.sample?.strata_column ?? "", placeholder: "e.g. amount; blank: none" },
+    { name: "sample_bands", label: "Bands of a numeric column", group: SAMPLE, when: sampling, type: "number", value: r?.sample?.bands !== undefined ? String(r.sample.bands) : "", placeholder: "4" },
+    { name: "sample_amount", label: "Draw by amount: the amount column", group: SAMPLE, when: sampling, value: r?.sample?.method === "amount" ? r.sample.amount_column ?? "" : "", placeholder: "blank: every row as likely" },
+    { name: "sample_stages", label: "Stages a sample may grow in", group: SAMPLE, when: sampling, type: "number", value: r?.sample?.stages !== undefined ? String(r.sample.stages) : "1", hint: "Above 1: when the marks leave the result open, a reviewer can draw more rows." },
+    { name: "min_rows", label: "At least rows", group: MORE, type: "number", value: r?.match.min_rows !== undefined ? String(r.match.min_rows) : "" },
+    { name: "max_rows", label: "At most rows", group: MORE, type: "number", value: r?.match.max_rows !== undefined ? String(r.match.max_rows) : "" },
+    { name: "agents", label: "From agent connections", group: MORE, value: list(r?.match.agents ?? []), placeholder: "connection ids, comma-separated; blank: any agent" },
+    { name: "tainted", label: "Runs that read free text", group: MORE, type: "select", value: r?.match.tainted === undefined ? "" : String(r.match.tainted), options: [
+      { value: "", label: "any" }, { value: "true", label: "only those" }, { value: "false", label: "only the others" }] },
+    { name: "premise_moved", label: "Evidence the agent read", group: MORE, type: "select", value: r?.match.premise_moved === undefined ? "" : String(r.match.premise_moved), options: [
       { value: "", label: "any" }, { value: "true", label: "only when it moved since the read" }, { value: "false", label: "only when it did not move" }] },
-    { name: "unread_rows", label: "Rows the agent read", type: "select", value: r?.match.unread_rows === undefined ? "" : String(r.match.unread_rows), options: [
+    { name: "unread_rows", label: "Rows the agent read", group: MORE, type: "select", value: r?.match.unread_rows === undefined ? "" : String(r.match.unread_rows), options: [
       { value: "", label: "any" }, { value: "true", label: "only changes to rows it never read" }, { value: "false", label: "only changes to rows it read" }] },
   ], r ? "Keep" : "Add", (vals) => {
     if (!vals.name.trim()) return "Give the rule a name";

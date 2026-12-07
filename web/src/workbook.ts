@@ -3541,10 +3541,10 @@ export class WorkbookScreen {
       el("span", { class: "kind-badge kind-snapshot", title: `Snapshot: the rows were computed once from SQL and stored. It changes only when refreshed.\n\n${m.sql}` }, "Snapshot"),
       el("span", {}, `Snapshot of ${origin} · computed at revision ${m.revision}`),
       m.stale ? el("strong", { class: "snapshot-stale" },
-        `Stale: ${changed.length ? changed.map(describe).join(", ") : "a source"} changed`) : el("span", { class: "muted" }, "Up to date with its sources"),
+        `Stale: ${changed.length ? changed.map(describe).join(", ") : "a source"} changed`) : el("span", { class: "muted snapshot-fresh" }, "Up to date with its sources"),
       ...(m.edited ? [el("span", { class: "snapshot-edited" }, "Changed by hand since; refreshing replaces those changes")] : []),
       el("div", { class: "spacer" }),
-      el("button", { class: "btn", onclick: () => this.refreshSnapshot(m) }, "Refresh snapshot"),
+      el("button", { class: "btn btn-small", onclick: () => this.refreshSnapshot(m) }, "Refresh snapshot"),
     );
   }
 

@@ -370,6 +370,7 @@ function renderHome(): void {
 
   const sidebar = el("aside", { class: "sidebar" },
     el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
+    home.me && (home.me.kind === "user" || home.me.kind === "local") ? el("nav", { class: "nav nav-review", "aria-label": "Review" }, reviewButton()) : null,
     el("nav", { class: "nav", "aria-label": "Library" },
       navItem("all", "All workbooks", "home"),
       navItem("recent", "Recent", "clock"),
@@ -505,7 +506,6 @@ function renderHome(): void {
     el("div", { class: "home-top" },
       el("label", { class: "search-box" }, icon("search", 15), search),
       el("div", { class: "spacer" }),
-      home.me && (home.me.kind === "user" || home.me.kind === "local") ? reviewButton() : null,
       home.me ? accountButton(home.me, navigate) : null,
     ),
     // U.03a: a first run shows the way from data to a signed change, not a marketing banner.
@@ -756,11 +756,15 @@ async function createDemo(rows: number): Promise<void> {
 
 route();
 
-/** The hub's way into review: always there, with the count of changes waiting. */
+/** The way into review, first in the sidebar: always there, with the count of changes waiting. */
 function reviewButton(): HTMLElement {
-  const btn = el("a", { class: "btn review-btn", href: "/review", "data-tour": "review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, "Review");
+  const count = el("span", { class: "count-pill", hidden: true });
+  const btn = el("a", { class: "nav-item review-btn", href: "/review", "data-tour": "review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } },
+    el("span", { class: "nav-icon" }, icon("review")), el("span", { class: "nav-label" }, "Review"), count);
   changesetApi.inbox().then((items) => {
-    if (items.length) btn.replaceChildren("Review ", el("span", { class: "count-pill" }, String(items.length)));
+    if (!items.length) return;
+    count.textContent = String(items.length);
+    count.hidden = false;
   }).catch(() => {});
   return btn;
 }

@@ -40,7 +40,7 @@ and the canvas grid reads the same tokens and repaints when the theme changes.
 | `--diff-add` / `--diff-add-bg` | `#1F7A4D` / `#E6F2EA` | `#7CC79D` / `#1C2B22` |
 | `--diff-del` / `--diff-del-bg` | `#B3261E` / `#FBEAE8` | `#F2A49D` / `#33201E` |
 | `--diff-mod` (changed: gutter mark and text) | `#7A5C00` | `#E8C26A` |
-| `--diff-mod-mark` (changed: diffstat squares) | `#B08300` | `#E8C26A` |
+| `--diff-mod-mark` (changed: the redline's gutter) | `#B08300` | `#E8C26A` |
 | `--diff-mod-bg` (changed cells) | `#FFF0B3` | `#3A3216` |
 | `--seal` (signed and applied) | `#0F5F45` | `#6FBF97` |
 | `--danger` | `#B3261E` | `#F2A49D` |
@@ -83,7 +83,10 @@ ink first, then cobalt, rust, teal, plum and ochre (the formula reference hues).
 
 1. **Top bar**: the mark (back to all workbooks), the workbook name (click to rename), the
    connection and save state, the menu bar, and on the right command search (⌘K), Share,
-   History, Compute and theme.
+   History, Compute and theme. From 1100 px the name and the menus share one row, so the grid
+   starts a row higher. A snapshot's state is one thin line under the toolbar (it says so only
+   when it is stale or was changed by hand). The first-run tips are one thin line under the
+   toolbar until dismissed.
 2. **Menu bar**: File, Edit, View, Insert, Format, Data, Tools, Help, built from the same command
    registry as the toolbar, the palette and the shortcut help. Commands that do not apply to
    the current tab are disabled with the reason in place of their shortcut ("Sheets only",
@@ -148,12 +151,23 @@ the recent cards give way to the list.
 
 ## Review and receipts
 
-The inbox lists what waits for this person, newest first, with the agent's tile, the tables,
-a diffstat and a flag when the agent read text that could carry instructions ("Look closely").
-A change's page has a header (changeset id in mono, as written, and when it was proposed), the
-redline in the middle, and a side column: the receipt once applied, the agent's reason in serif,
-"Look closely", checks, approval rule, the operation and the effect digest. With one table the
-table's name and counts sit above the redline instead of in a column. The bar at the bottom says
+The inbox sits in the same shell as the workbook list (the sidebar, with Review first and the
+count of what waits). It lists what waits for this person, newest first: the agent's tile, the
+title, and one sentence made from the counted effect ("AP assistant · Changes 3 rows of
+invoices"), with a flag when the agent read text that could carry instructions ("Look closely")
+and a note when approving it makes other waiting changes stale. The batch button appears once
+something is ticked.
+
+A change's page reads top down. The header says who proposed it and when, the title in serif,
+one sentence of what it does ("Changes due_date on 3 rows of invoices."), how it is approved,
+and either what needs a look or one line saying the controls are in order. The sentence is made
+from the counted effect, never by a model: it is evidence, not advice. The redline is in the
+middle; numeric columns read right-aligned, and on a narrow screen the columns a change sets
+come right after the first. The side column holds the receipt once applied, the agent's reason
+in serif, then each control as a one-line row that opens to its detail (approval, checks,
+budgets, evidence, rows read, track record, proof): a control that fails starts open, and one
+in order stays closed. Fingerprints and the operation sit under Proof. With one table the
+table's name and counts in words sit above the redline instead of in a column. The bar at the bottom says
 what applying means while it waits, and what happened once decided, in the past tense; keyboard
 hints show only the keys that do something. The **receipt** is a paper card with a dashed tear
 line, the seal, "Signed and applied", one sentence (revision, who signed, when) and the receipt

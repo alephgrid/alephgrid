@@ -256,6 +256,10 @@ interface Field {
   options?: { value: string; label: string }[];
   hint?: string;
   mono?: boolean;
+  /** A heading drawn before the first field that names it; fields with the same group follow it. */
+  group?: string;
+  /** Shown only while this holds for the form's current values (a hidden field keeps its value). */
+  when?: (v: Record<string, string>) => boolean;
 }
 
 let modalSeq = 0;
@@ -346,9 +350,12 @@ export function formDialog(
     const inputs = new Map<string, HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>();
     const error = el("div", { class: "dialog-error", role: "alert", id: `dialog-error-${++modalSeq}` });
     const submitButton = el("button", { type: "submit", class: "btn btn-primary" }, submitLabel);
+    const conditional: { f: Field; node: HTMLElement }[] = [];
+    const headings: { group: string; node: HTMLElement }[] = [];
+    let lastGroup: string | undefined;
     const form = el("form", { class: "dialog", onsubmit: submit },
       el("h2", {}, title),
-      ...fields.map((f) => {
+      ...fields.flatMap((f) => {
         let input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
         if (f.type === "textarea") {
           input = el("textarea", { name: f.name, rows: 6, placeholder: f.placeholder ?? "", class: f.mono ? "mono" : "" });
@@ -361,7 +368,15 @@ export function formDialog(
           input.value = f.value ?? "";
         }
         inputs.set(f.name, input);
-        return el("label", { class: "field" }, el("span", {}, f.label), input, f.hint ? el("small", {}, f.hint) : null);
+        const node = el("label", { class: "field", "data-group": f.group }, el("span", {}, f.label), input, f.hint ? el("small", {}, f.hint) : null);
+        if (f.when) conditional.push({ f, node });
+        if (f.group && f.group !== lastGroup) {
+          lastGroup = f.group;
+          const h = el("h3", { class: "field-group" }, f.group);
+          headings.push({ group: f.group, node: h });
+          return [h, node];
+        }
+        return [node];
       }),
       error,
       el("div", { class: "dialog-actions" },
@@ -369,9 +384,18 @@ export function formDialog(
         submitButton,
       ),
     );
+    // Fields that depend on other answers show and hide as those change; a group with nothing
+    // to show loses its heading.
+    const reveal = () => {
+      const v = values();
+      for (const c of conditional) c.node.hidden = !c.f.when!(v);
+      for (const h of headings) h.node.hidden = ![...form.querySelectorAll<HTMLElement>(`.field[data-group="${CSS.escape(h.group)}"]`)].some((n) => !n.hidden);
+    };
+    if (conditional.length) { form.addEventListener("input", reveal); form.addEventListener("change", reveal); }
     // Editing after a refusal clears the invalid state; the message stays until the next try.
     form.addEventListener("input", () => markInvalid(firstField(), false));
     const modal = openModal(form, () => finish(null));
+    reveal();
     (inputs.values().next().value as HTMLElement | undefined)?.focus();
 
     function values(): Record<string, string> {

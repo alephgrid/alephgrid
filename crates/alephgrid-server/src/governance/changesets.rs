@@ -1516,9 +1516,40 @@ pub mod routes {
         Ok(Json(super::revert_plan(&state, &p, &id, &cs).await?))
     }
 
+    /// Changesets decided most recently, across the workbooks this person may open: what was
+    /// applied, rejected, reverted, withdrawn or went stale, newest decision first.
+    const DECIDED_LIMIT: usize = 100;
+
+    fn decided(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
+        let mut out = Vec::new();
+        for c in state.auth.store.agents()? {
+            for prop in state.auth.store.proposals(&c.id)? {
+                if prop.kind != "changeset" || matches!(prop.status.as_str(), "pending" | "unknown" | "deciding") {
+                    continue;
+                }
+                if state.require_workbook(p, &prop.workbook, Cap::View).is_err() {
+                    continue;
+                }
+                out.push(json!({
+                    "changeset": prop.id, "workbook": prop.workbook, "title": prop.name, "connection": c.id, "agent": c.name,
+                    "created_at": prop.created_at, "effect": prop.payload["effect"], "taint": prop.payload["taint"],
+                    "state": prop.status, "decided_at": prop.decided_at,
+                    "review_link": format!("/w/{}?changeset={}", prop.workbook, prop.id),
+                }));
+            }
+        }
+        out.sort_by_key(|v| std::cmp::Reverse(v["decided_at"].as_u64().or(v["created_at"].as_u64()).unwrap_or(0)));
+        out.truncate(DECIDED_LIMIT);
+        Ok(json!(out))
+    }
+
     /// `GET /api/changesets`: pending changesets across the workbooks this person may decide
-    /// on (the inbox, backlog E4.1).
-    pub async fn inbox(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<Value>> {
+    /// on (the inbox, backlog E4.1). `?state=decided`: the changesets decided most recently
+    /// across the workbooks this person may open (at most 100).
+    pub async fn inbox(State(state): State<Shared>, Extension(p): Extension<Principal>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
+        if q.state.as_deref() == Some("decided") {
+            return Ok(Json(crate::http::blocking(move || decided(&state, &p)).await?));
+        }
         Ok(Json(
             crate::http::blocking(move || {
                 let mut out = Vec::new();

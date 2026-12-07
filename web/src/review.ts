@@ -9,13 +9,13 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type InboxItem, type RevertPlanView, type RunPlan, type SourceEvidence, type SourceWrite } from "./changesets";
+import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type DecidedItem, type InboxItem, type RevertPlanView, type RunPlan, type SourceEvidence, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
 import { personName, shortDay, shortStamp as stamp } from "./format";
 import type { CellConflict, ExposureLine, Premise, TableChange } from "./protocol";
-import { icon } from "./icons";
+import { brandMark, icon, type IconName } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
 type Navigate = (path: string) => void;
@@ -93,7 +93,11 @@ function ago(ms: number): string {
 function redline(t: Effect): HTMLElement {
   const sampleCols = [t.sample_inserted[0], t.sample_updated_after[0], t.sample_deleted[0]].find(Boolean);
   // `columns` are "name: TYPE"; the sample rows are keyed by name.
-  const cols = (t.columns.length ? t.columns.map((c) => c.split(": ")[0]) : Object.keys(sampleCols ?? {})).filter((c) => c !== "_rf_id" && c !== "_rf_ord");
+  let cols = (t.columns.length ? t.columns.map((c) => c.split(": ")[0]) : Object.keys(sampleCols ?? {})).filter((c) => c !== "_rf_id" && c !== "_rf_ord");
+  // On a narrow screen the columns a change sets come right after the first, so the change
+  // itself is on screen without scrolling sideways.
+  const set = (t.changed_columns ?? []).filter((c) => cols.includes(c) && c !== cols[0]);
+  if (set.length && window.matchMedia("(max-width: 720px)").matches) cols = [cols[0], ...set, ...cols.slice(1).filter((c) => !set.includes(c))];
   const numeric = new Set(t.columns.filter((c) => NUMERIC.test(c.split(": ")[1] ?? "")).map((c) => c.split(": ")[0]));
   const num = (c: string) => (numeric.has(c) ? "rl-num" : undefined);
   const head = el("tr", {}, el("th", { class: "rl-gutter", scope: "col" }, el("span", { class: "sr-only" }, "Change")), ...cols.map((c) => el("th", { scope: "col", class: num(c) }, c)));
@@ -821,10 +825,38 @@ function batchReport(out: BatchOutcome, titles: Map<string, string>, onClose: ()
   close.focus();
 }
 
+/** The sidebar of pages beside the workbook list: the same mark and the same two ways in. */
+function rail(active: "review" | "workbooks", navigate: Navigate): HTMLElement {
+  const item = (href: string, label: string, glyph: IconName, on: boolean) => el("a", { class: `nav-item${on ? " active" : ""}`, href, "aria-current": on ? "page" : false,
+    onclick: (e: MouseEvent) => { e.preventDefault(); navigate(href); } }, el("span", { class: "nav-icon" }, icon(glyph)), el("span", { class: "nav-label" }, label));
+  return el("aside", { class: "sidebar" },
+    el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
+    el("nav", { class: "nav nav-review", "aria-label": "Review" }, item("/review", "Review", "review", active === "review")),
+    el("nav", { class: "nav", "aria-label": "Library" }, item("/", "All workbooks", "home", active === "workbooks")));
+}
+
 /** `/review`: changes waiting for this person's decision, newest first. Select several to
  *  approve them in one sign-off. */
 export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<void> {
-  const items: InboxItem[] = await changesetApi.inbox();
+  const showDecided = new URLSearchParams(location.search).get("show") === "decided";
+  const [items, decided]: [InboxItem[], DecidedItem[]] = await Promise.all([changesetApi.inbox(), showDecided ? changesetApi.decided() : Promise.resolve([])]);
+  const tab = (href: string, label: string, on: boolean) => el("a", { class: `inbox-tab${on ? " active" : ""}`, href, "aria-current": on ? "page" : false,
+    onclick: (e: MouseEvent) => { e.preventDefault(); navigate(href); } }, label);
+  const tabs = el("nav", { class: "inbox-tabs", "aria-label": "Changes" },
+    tab("/review", `Waiting for you · ${items.length}`, !showDecided), tab("/review?show=decided", "Decided", showDecided));
+  const decidedSection = () => el("section", { "aria-label": "Decided" },
+    decided.length ? el("div", { class: "inbox-list", role: "list" }, ...decided.map((d) => el("div", { class: "inbox-item inbox-item-plain", role: "listitem" },
+      el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(d.workbook)}/${encodeURIComponent(d.changeset)}`,
+        onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/review/${encodeURIComponent(d.workbook)}/${encodeURIComponent(d.changeset)}`); } },
+        agentTile(d.agent),
+        el("span", { class: "inbox-body" },
+          el("span", { class: "inbox-title" }, el("strong", {}, d.title)),
+          el("span", { class: "inbox-what muted" }, el("span", {}, `${d.agent} · ${effectSentence(d.effect ?? []).replace(/\.$/, "")}`))),
+        el("span", { class: `state-chip state-${d.state} inbox-flag` }, d.state.replace("_", " ")),
+        el("span", { class: "muted inbox-age" }, ago(d.decided_at ?? d.created_at))))))
+      : el("div", { class: "inbox-empty" },
+        el("p", {}, el("strong", {}, "Nothing has been decided yet")),
+        el("p", { class: "muted" }, "Changes you or others approve, reject or revert are listed here, each with its receipt.")));
   const open = (i: InboxItem) => navigate(`/review/${encodeURIComponent(i.workbook)}/${encodeURIComponent(i.changeset)}`);
   const chosen = new Set<string>();
   const keyOf = (i: InboxItem) => `${i.workbook}/${i.changeset}`;
@@ -871,19 +903,19 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
   });
   const page = el("main", { class: "inbox", "aria-label": "Review" },
     el("header", { class: "inbox-head" },
-      el("a", { class: "rv-back", href: "/", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/"); } }, icon("arrowLeft", 14), "Workbooks"),
       el("h1", {}, "Review"),
       el("p", { class: "muted" }, "Agents propose; nothing changes until a person signs off here.")),
-    el("section", { "aria-label": "Needs your review" },
-      el("div", { class: "inbox-toolbar" },
-        rows.length ? el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, `Waiting for you · ${items.length}`)) : el("h2", { class: "eyebrow" }, "Waiting for you · 0"),
-        rows.length ? approveSelected : null),
+    tabs,
+    showDecided ? decidedSection() : el("section", { "aria-label": "Needs your review" },
+      rows.length ? el("div", { class: "inbox-toolbar" },
+        el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, "Select all")),
+        approveSelected) : null,
       rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => r.item))
         : el("div", { class: "inbox-empty" },
           el("p", {}, el("strong", {}, "Nothing is waiting for your review")),
           el("p", { class: "muted" }, "When a connected agent proposes a change, it appears here as a redline. To connect one, open a space's menu on the workbooks page and choose Agent connections."),
           el("button", { class: "btn", type: "button", onclick: () => navigate("/") }, "Go to workbooks"))));
-  app.replaceChildren(page);
+  app.replaceChildren(el("div", { class: "home-layout" }, rail("review", navigate), page));
   let at = -1;
   const keys = (e: KeyboardEvent) => {
     if (!page.isConnected) { document.removeEventListener("keydown", keys); return; }

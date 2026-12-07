@@ -754,6 +754,13 @@ async fn evidence_figures_and_exposure_govern_agent_changes() {
     let id2 = second["changeset"].as_str().unwrap().to_string();
     let (status, applied) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/changesets/{id2}/decide"), Some(json!({ "approve": true }))).await;
     assert_eq!((status, applied["state"].as_str()), (200, Some("applied")), "{applied}");
+    // Decided changes are listed, newest decision first; the waiting list no longer has it.
+    let (status, decided) = server.get("/api/changesets?state=decided").await;
+    assert_eq!(status, 200, "{decided}");
+    assert_eq!((decided[0]["changeset"].as_str(), decided[0]["state"].as_str()), (Some(id2.as_str()), Some("applied")), "{decided}");
+    assert!(decided.as_array().unwrap().iter().all(|d| d["state"] != "pending"), "{decided}");
+    let (_, waiting) = server.get("/api/changesets").await;
+    assert!(waiting.as_array().unwrap().iter().all(|w| w["changeset"] != id2.as_str()), "{waiting}");
     let (status, off) = server.get(&format!("/api/workbooks/{a}/figures/ai-off")).await;
     assert_eq!(status, 200, "{off}");
     assert_eq!(off["figures"][0]["difference"], json!(20.0), "{off}");

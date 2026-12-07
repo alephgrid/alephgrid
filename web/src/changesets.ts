@@ -151,6 +151,14 @@ export type InboxItem = {
   outcome_unknown?: boolean;
 };
 
+/** A decided changeset in Review's "Decided" list. */
+export type DecidedItem = {
+  changeset: string; workbook: string; title: string; agent: string; created_at: number;
+  effect: { table: string; inserted: number; updated: number; deleted: number; created: boolean }[];
+  /** applied, rejected, reverted, partly_reverted, stale, withdrawn or failed. */
+  state: string; decided_at?: number | null;
+};
+
 /** One changeset's outcome in a batch approval. `not_decided`: the batch stopped before it. */
 export type BatchResult = {
   workbook: string; changeset: string; title?: string; state: string; reason?: string | null; note?: string | null;
@@ -166,6 +174,8 @@ export type BatchOutcome = {
 
 export const changesetApi = {
   inbox: () => http<InboxItem[]>("GET", "/api/changesets"),
+  /** The changes decided most recently, across the workbooks this person may open. */
+  decided: () => http<DecidedItem[]>("GET", "/api/changesets?state=decided"),
   /** Approve several changesets in one sign-off; with a passkey, it signs the whole list once. */
   approveBatch: async (items: { workbook: string; changeset: string }[]): Promise<BatchOutcome> => {
     try {

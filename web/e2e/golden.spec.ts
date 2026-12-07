@@ -57,7 +57,7 @@ test("an agent proposes, a person signs off, the change applies with a receipt a
   await page.getByRole("link", { name: /^Review/ }).click();
   await expect(page).toHaveURL(/\/review$/);
   const row = page.getByRole("listitem").filter({ hasText: "Mark Acme and Globex paid" });
-  await expect(row).toContainText("~2");
+  await expect(row).toContainText("Changes 2 rows of invoices");
   await row.click();
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Mark Acme and Globex paid");
   await expect(page.getByRole("complementary", { name: "About this change" })).toContainText("Both payments cleared");

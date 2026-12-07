@@ -134,7 +134,7 @@ pub const ROUTES: &[(&str, &str, &str, &str, &str, &str)] = &[
     ("GET", "/api/agents/{id}/trust", "agents", "Earned record per column (kept, rejected, reverted, overwritten)", "session", "read"),
     ("GET", "/api/agents/{id}/proposals", "agents", "Proposals", "session", "read"),
     ("POST", "/api/agents/{id}/proposals/{proposal}", "agents", "Decide", "session", "decide"),
-    ("GET", "/api/changesets", "changesets", "Inbox", "session", "read"),
+    ("GET", "/api/changesets", "changesets", "Inbox: changes waiting for this person; ?state=decided lists the changes decided most recently", "session", "read"),
     ("POST", "/api/tour/sample", "tour", "Sample agent change for the guided tour (people; pending, never applied)", "session", "write"),
     ("POST", "/api/changesets/approve", "changesets", "Approve several changesets in one sign-off", "session", "decide"),
     ("POST", "/api/runs/revert/plan", "changesets", "The applied changesets of an agent run, newest first, with their revert plans", "session", "read"),
