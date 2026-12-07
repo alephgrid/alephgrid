@@ -6,6 +6,7 @@
 import "./verify.css";
 import type { PublicCheckpoint, PublicVerification } from "../protocol";
 import { bytes, hasEd25519, leafHash, parseNote, parseVerifierKey, rootFromInclusion, same, verifyConsistency, verifyCosigned, verifySigned, type Note } from "./check";
+import { anchorLine, witnessLine } from "./words";
 
 type Child = Node | string | null | undefined | false;
 function h(tag: string, attrs: Record<string, string> = {}, ...kids: Child[]): HTMLElement {
@@ -105,7 +106,7 @@ async function run(): Promise<void> {
     witnessRows.push(h("li", {}, h("span", { class: "vr-mono" }, w.name), " ",
       t !== null ? `cosigned at ${utc(t * 1000)}, checked here.` : !ed ? "not checked: this browser lacks Ed25519." : "no valid cosignature on this checkpoint."));
   }
-  if (v.witness_quorum > 0) {
+  if (v.witness_quorum > 0 && latest.note) {
     checks.push({ state: !ed ? "skip" : cosigned >= v.witness_quorum ? "ok" : "fail", title: "Witnesses",
       text: `${cosigned} of the ${v.witness_quorum} witness cosignature${v.witness_quorum === 1 ? "" : "s"} the server requires checked here.` });
   }
@@ -152,10 +153,12 @@ async function run(): Promise<void> {
     h("section", {}, h("h2", {}, "What this browser checked"),
       h("ul", { class: "vr-checks" }, ...checks.map((c) => h("li", { class: c.state }, mark(c.state), h("span", {}, h("strong", {}, c.title), " ", c.text, " ",
         h("span", { class: "vr-sr" }, c.state === "ok" ? "(passed)" : c.state === "fail" ? "(failed)" : "(not checked)")))))),
-    v.witnesses.length ? h("section", {}, h("h2", {}, "Witnesses"), h("ul", {}, ...witnessRows)) : null,
-    v.anchors.length ? h("section", {}, h("h2", {}, "Public anchors"),
-      h("p", { class: "vr-muted" }, "Sealed checkpoints that hold this receipt, stamped outside this server. This page lists them; check them with openssl ts or ots verify."),
-      h("ul", {}, ...v.anchors.map((a) => h("li", {}, `${a.kind === "rfc3161" ? "Time-stamp" : "OpenTimestamps"} of checkpoint ${a.size.toLocaleString()} by `, h("span", { class: "vr-mono" }, a.service), `, ${a.state}, ${utc(a.at_ms)}.`)))) : null,
+    h("section", {}, h("h2", {}, "Witnesses and anchors"),
+      h("p", {}, witnessLine(v.witnesses.length, v.witness_quorum, cosigned, !!latest.note, ed)),
+      witnessRows.length ? h("ul", {}, ...witnessRows) : null,
+      h("p", {}, anchorLine(v.anchors_configured, v.anchors.length)),
+      v.anchors.length ? h("p", { class: "vr-muted" }, "Sealed checkpoints that hold this receipt, stamped outside this server. This page lists them; check them with openssl ts or ots verify.") : null,
+      v.anchors.length ? h("ul", {}, ...v.anchors.map((a) => h("li", {}, `${a.kind === "rfc3161" ? "Time-stamp" : "OpenTimestamps"} of checkpoint ${a.size.toLocaleString()} by `, h("span", { class: "vr-mono" }, a.service), `, ${a.state}, ${utc(a.at_ms)}.`))) : null),
     h("section", {}, h("h2", {}, "What this page takes on the server's word"),
       h("p", {}, "The browser checked that this receipt's hash, number, time and kind are in the signed log. The words above (what it records, the rule, the signer and the target commit) come from the receipt's body, which the server keeps and this page does not recompute. Labels like “Person 7F3A-21C9” stand for one party each and cannot be turned back into a name."),
       v.log_key ? h("p", {}, "The log key also comes from this server. Compare it with a copy you hold: ", h("span", { class: "vr-mono" }, v.log_key.verifier_key)) : null,

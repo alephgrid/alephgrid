@@ -686,10 +686,16 @@ pub fn list(state: &Shared, size: Option<u64>, limit: usize) -> Result<Vec<Ancho
     })
 }
 
+/// Whether the server sends sealed checkpoints to any public anchor (`--tsa-url` or
+/// `--ots-calendar`).
+pub fn configured(config: &crate::state::Config) -> bool {
+    config.tsa_url.is_some() || !config.ots_calendars.is_empty()
+}
+
 /// Stamp the newest sealed checkpoint where it is not stamped yet, and upgrade pending
 /// OpenTimestamps proofs (at most once an hour).
 pub async fn run(state: &Shared) {
-    if state.config.tsa_url.is_none() && state.config.ots_calendars.is_empty() {
+    if !configured(&state.config) {
         return;
     }
     let st = state.clone();

@@ -45,7 +45,12 @@ first_checkpoint?: PublicCheckpoint,
 /**
  * From the first checkpoint to the latest: the log was only appended to since.
  */
-consistency?: PublicProof, log_key?: PublicLogKey, witnesses: Array<PublicWitness>, witness_quorum: number, anchors: Array<PublicAnchor>, };
+consistency?: PublicProof, log_key?: PublicLogKey, witnesses: Array<PublicWitness>, witness_quorum: number, 
+/**
+ * The server sends sealed checkpoints to a public anchor (a time-stamping authority or
+ * OpenTimestamps). False: anchors are not configured, which the page says in words.
+ */
+anchors_configured: boolean, anchors: Array<PublicAnchor>, };
 
 export type PublicReceipt = { hash: string, seq: number, at_ms: number, 
 /**

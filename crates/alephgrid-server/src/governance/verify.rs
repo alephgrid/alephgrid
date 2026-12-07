@@ -229,6 +229,9 @@ pub struct PublicVerification {
     pub witnesses: Vec<PublicWitness>,
     #[ts(type = "number")]
     pub witness_quorum: usize,
+    /// The server sends sealed checkpoints to a public anchor (a time-stamping authority or
+    /// OpenTimestamps). False: anchors are not configured, which the page says in words.
+    pub anchors_configured: bool,
     pub anchors: Vec<PublicAnchor>,
 }
 
@@ -332,6 +335,7 @@ pub fn build(state: &Shared, hash: &str) -> Result<Option<PublicVerification>> {
         log_key: state.auth.ledger.as_ref().map(|l| PublicLogKey { origin: l.origin().to_string(), verifier_key: l.log_verifier_key() }),
         witnesses: state.config.witnesses.iter().map(|w| PublicWitness { name: w.name.clone(), key: w.key.clone() }).collect(),
         witness_quorum: state.config.witness_quorum,
+        anchors_configured: anchors::configured(&state.config),
         anchors,
     }))
 }

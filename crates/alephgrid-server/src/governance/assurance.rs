@@ -264,9 +264,17 @@ pub struct Integrity {
     pub consistent: Option<bool>,
     /// Receipts of this space after the last checkpoint of the period.
     pub uncovered: u64,
+    /// Witness cosignatures on the period's checkpoints.
     pub cosignatures: u64,
+    /// Distinct witnesses that gave them.
     pub witnesses: u64,
+    /// Witnesses the server is set to ask (`--witness`); 0: not configured.
+    #[serde(default)]
+    pub witnesses_configured: u64,
     pub quorum: u64,
+    /// The server sends sealed checkpoints to a public anchor (`--tsa-url`, `--ots-calendar`).
+    #[serde(default)]
+    pub anchors_configured: bool,
     pub anchors: Vec<AnchorRow>,
     pub problems: Vec<String>,
 }
@@ -884,6 +892,37 @@ a { color: inherit; }
 @media (max-width: 640px) { .doc { margin: 0; padding: 16px; border: 0; } table { font-size: 8pt; } }
 "#;
 
+/// The witnesses in words. Not configured, configured with no cosignature yet, and the
+/// count are three different answers: a bare zero would read as if witnesses existed.
+pub fn witness_line(g: &Integrity) -> String {
+    let set = match (g.witnesses_configured, g.quorum) {
+        (0, _) => None,
+        (n, 0) => Some(format!("{} configured, none required", num(n))),
+        (n, q) => Some(format!("{} configured, {} required", num(n), num(q))),
+    };
+    match (set, g.cosignatures) {
+        (None, 0) => "Witnesses: not configured. No outside witness cosigns this server's checkpoints.".into(),
+        (Some(s), 0) if g.first.is_none() => format!("Witnesses: {s}. There is no checkpoint of the period to cosign."),
+        (Some(s), 0) => format!("Witnesses: {s}. None cosigned a checkpoint of the period."),
+        (set, c) => format!(
+            "Witnesses: {} cosignature(s) from {} witness(es) on the period's checkpoints; {}.",
+            num(c),
+            num(g.witnesses),
+            set.unwrap_or_else(|| "none configured now".into())
+        ),
+    }
+}
+
+/// The public anchors in words, the same way as [`witness_line`].
+pub fn anchor_line(g: &Integrity) -> String {
+    match (g.anchors_configured, g.anchors.len() as u64) {
+        (false, 0) => "Anchors: not configured. This server does not stamp its checkpoints outside itself.".into(),
+        (true, 0) if g.first.is_none() => "Anchors: configured. There is no checkpoint of the period to anchor.".into(),
+        (true, 0) => "Anchors: configured, but no sealed checkpoint of the period is anchored yet.".into(),
+        (configured, n) => format!("Anchors: {} public anchor(s) of the period's sealed checkpoints{}.", num(n), if configured { "" } else { "; none configured now" }),
+    }
+}
+
 /// The page, drawn only from the data block and the signature block (both as embedded).
 pub fn render(d: &ReportData, data_text: &str, sig_text: &str) -> Result<String> {
     let sig: Value = serde_json::from_str(sig_text).context("the signature block is not JSON")?;
@@ -1082,8 +1121,6 @@ pub fn render(d: &ReportData, data_text: &str, sig_text: &str) -> Result<String>
                 vec!["Log checkpoints made in the period".into(), num(g.checkpoints)],
                 vec!["Checkpoint signatures verified".into(), num(g.signatures_ok)],
                 vec!["Checkpoint roots rebuilt from the stored log".into(), num(g.roots_rebuilt)],
-                vec!["Witness cosignatures on them".into(), format!("{} from {} witness(es); quorum {}", num(g.cosignatures), num(g.witnesses), num(g.quorum))],
-                vec!["Public time anchors".into(), num(g.anchors.len() as u64)],
             ];
             h.push_str(&table(&["Log", "#Count"], &rows));
             let consistency = match g.consistent {
@@ -1097,16 +1134,13 @@ pub fn render(d: &ReportData, data_text: &str, sig_text: &str) -> Result<String>
                 h.push_str(&format!("<p>{} receipt(s) of this space came after the last checkpoint of the period; the next checkpoint covers them.</p>", num(g.uncovered)));
             }
         }
-        _ => h.push_str("<p>No log checkpoint was made in the period, so there is no consistency proof, no witness cosignature and no public anchor for it.</p>"),
+        _ => h.push_str("<p>No log checkpoint was made in the period, so there is no consistency proof for it.</p>"),
     }
-    if g.first.is_some() && g.cosignatures == 0 {
-        h.push_str("<p>No witness cosigned a checkpoint of the period.</p>");
-    }
+    h.push_str(&format!("<p>{}</p>", esc(&witness_line(g))));
+    h.push_str(&format!("<p>{}</p>", esc(&anchor_line(g))));
     if !g.anchors.is_empty() {
         let rows: Vec<Vec<String>> = g.anchors.iter().map(|a| vec![num(a.size), esc(&a.kind), esc(&a.state)]).collect();
         h.push_str(&table(&["#Checkpoint size", "Anchor", "State"], &rows));
-    } else if g.first.is_some() {
-        h.push_str("<p>No public time anchor for a checkpoint of the period.</p>");
     }
     for p in &g.problems {
         h.push_str(&format!("<p class=\"verdict\">Problem: {}</p>", esc(p)));
@@ -1348,7 +1382,12 @@ fn hash32(hex: &str) -> Option<alephgrid_auth::merkle::Hash> {
 fn integrity(state: &Shared, l: &ledger::Ledger, from: u64, to: u64, space_last_seq: Option<u64>) -> Result<Integrity> {
     use crate::governance::tlog;
     let store = &state.auth.store;
-    let mut g = Integrity { quorum: state.config.witness_quorum as u64, ..Default::default() };
+    let mut g = Integrity {
+        quorum: state.config.witness_quorum as u64,
+        witnesses_configured: state.config.witnesses.len() as u64,
+        anchors_configured: crate::governance::anchors::configured(&state.config),
+        ..Default::default()
+    };
     g.receipts_all = store.txn(|c| Ok(c.query_row("SELECT count(*) FROM receipts WHERE at_ms BETWEEN ? AND ?", duckdb::params![from as i64, to as i64], |r| r.get::<_, i64>(0))? as u64))?;
     let cps = tlog::between(store, from, to, 100_000)?;
     g.checkpoints = cps.len() as u64;
@@ -2047,6 +2086,42 @@ mod tests {
         assert!(html.contains("None in this period."));
         assert!(html.contains("No log checkpoint was made in the period"));
         assert!(verify_html(&html, None).unwrap().problems.is_empty());
+    }
+
+    /// Witnesses and anchors that are not configured say so; configured ones with nothing yet
+    /// say that instead; the page never shows a bare zero count for them.
+    #[test]
+    fn witnesses_and_anchors_say_when_they_are_not_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = ledger::Ledger::open(dir.path()).unwrap();
+        let mut i = fixture();
+        let (html, _) = sign_and_render(&build(&i), &l).unwrap();
+        assert!(html.contains("Witnesses: not configured."), "{html}");
+        assert!(html.contains("Anchors: not configured."));
+        assert!(!html.contains("0 from 0 witness") && !html.contains("Public time anchors"));
+
+        i.integrity.witnesses_configured = 2;
+        i.integrity.quorum = 1;
+        i.integrity.anchors_configured = true;
+        let d = build(&i);
+        assert_eq!(witness_line(&d.integrity), "Witnesses: 2 configured, 1 required. None cosigned a checkpoint of the period.");
+        assert_eq!(anchor_line(&d.integrity), "Anchors: configured, but no sealed checkpoint of the period is anchored yet.");
+        let (html, _) = sign_and_render(&d, &l).unwrap();
+        assert!(html.contains("None cosigned a checkpoint of the period."));
+        assert!(verify_html(&html, None).unwrap().problems.is_empty());
+
+        i.integrity.cosignatures = 4;
+        i.integrity.witnesses = 2;
+        i.integrity.anchors = vec![AnchorRow { size: 5, kind: "rfc3161".into(), state: "stamped".into() }];
+        let d = build(&i);
+        assert_eq!(witness_line(&d.integrity), "Witnesses: 4 cosignature(s) from 2 witness(es) on the period's checkpoints; 2 configured, 1 required.");
+        assert_eq!(anchor_line(&d.integrity), "Anchors: 1 public anchor(s) of the period's sealed checkpoints.");
+
+        // No checkpoint in the period at all.
+        let empty = Integrity { witnesses_configured: 1, quorum: 1, anchors_configured: true, ..Default::default() };
+        assert!(witness_line(&empty).ends_with("There is no checkpoint of the period to cosign."));
+        assert!(anchor_line(&empty).ends_with("There is no checkpoint of the period to anchor."));
+        assert_eq!(witness_line(&Integrity::default()), "Witnesses: not configured. No outside witness cosigns this server's checkpoints.");
     }
 
     #[test]

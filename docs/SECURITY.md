@@ -353,7 +353,7 @@ included. In order, the report gives:
 | Rules in force | The approval rules now (action, what they match as counts, terms, digest) and how many times they changed in the period |
 | Checks and period locks | Checks run with the period's proposals, checks run again when the report is made, and each lock verified against its proof then |
 | Exposure and sampling | Budgets, changesets that drew on them, the highest use now; each sampled sign-off of the period and its result |
-| History integrity | Log checkpoints of the period: each signature and root checked, the consistency proof from the first to the last verified when the report is made, witness cosignatures and public anchors. It says so when there are none |
+| History integrity | Log checkpoints of the period: each signature and root checked, the consistency proof from the first to the last verified when the report is made, witness cosignatures and public anchors. Witnesses and anchors each get one line: "not configured" when the server has none set, "configured" with none cosigned or anchored yet, or the count |
 | Notable exceptions | Stale changesets, write-backs with an unknown outcome and drift flags, by id (up to five each) |
 | Verify links | Five receipts of the period's changes and decisions, the kinds the public receipt page shows (never reads, outcome labels or evidence downloads), drawn from the root of the period's last checkpoint (receipt i is SHA-256(root:i) modulo the count), so the server cannot pick them: `<public address>/verify/r/<receipt hash>` |
 
@@ -443,7 +443,9 @@ What it shows: the receipt's kind in words (applied change, revert, rejection, a
 way), its time and number, what happened in one sentence, the approval rule in words with the
 rule's digest, the signer and the proposer as labels (`Person 7F3A-21C9`), the target system's
 commit evidence (its transaction or job id, commit time and log position), the checkpoint's
-witnesses and the public anchors of sealed checkpoints that hold it.
+witnesses and the public anchors of sealed checkpoints that hold it. When the server has no
+witness or no anchor set, it says "Witnesses: not configured" or "Anchors: not configured"; when
+they are set but none has cosigned or anchored yet, it says that instead.
 
 What the browser checks itself (SHA-256 and Ed25519 through WebCrypto, the same steps as
 `alephgrid-auth`'s `merkle.rs` and `note.rs`, tested against a vector they make): that the log
