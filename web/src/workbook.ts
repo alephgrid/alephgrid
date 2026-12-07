@@ -217,7 +217,7 @@ export class WorkbookScreen {
   /** Says whether the open item is a Table or a Sheet, and what that means. */
   private kindEl = el("span", { class: "kind-badge", hidden: true });
   /** A linked table's source and freshness, next to the kind badge (track E). */
-  private sourceEl = el("button", { class: "kind-badge source-badge", type: "button", hidden: true, onclick: () => this.act.sources() });
+  private sourceEl = el("button", { class: "source-badge", type: "button", hidden: true, onclick: () => this.act.sources() });
   /** Linked tables by table name. */
   private linked = new Map<string, LinkedTable>();
   private gridWrap = el("div", { class: "grid-wrap" });
