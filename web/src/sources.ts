@@ -51,6 +51,14 @@ export function driftText(t: LinkedTable): string | null {
   return parts.join(", ");
 }
 
+const driftTotal = (o: RefreshOutcome) => (o.drift ? o.drift.updated + o.drift.inserted + o.drift.deleted : 0);
+
+/** After a refresh: how many rows changed at the source outside the ledger, if any. */
+function driftedText(o: RefreshOutcome): string {
+  const n = driftTotal(o);
+  return n ? `; ${formatCount(n)} row${n === 1 ? "" : "s"} changed at the source outside the ledger` : "";
+}
+
 /** "3 min ago", "2 h ago", or the day. */
 export function ago(ms: number): string {
   const s = Math.max(0, (Date.now() - ms) / 1000);

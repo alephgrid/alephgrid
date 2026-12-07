@@ -482,7 +482,7 @@ fn written_back(state: &Shared, workbook: &str, wb: &Workbook, id: &str) -> Resu
 
 /// The keys (text, in key order) of rows a change wrote that no longer hold, at the source, what
 /// it left there: a revert leaves them as they are. The source is checked without writing.
-async fn moved_at_source(target: &mut PostgresTarget, rows: &WritebackRows) -> Result<Vec<Vec<Option<String>>>> {
+async fn moved_at_source(target: &mut AnyTarget, rows: &WritebackRows) -> Result<Vec<Vec<Option<String>>>> {
     let back = inverse(rows);
     let p = target.preview(&back).await?;
     Ok(p.moved.iter().filter_map(|&i| back.rows.get(i)).map(|r| r.key(&back.key).map(|v| v.map(str::to_string)).collect()).collect())

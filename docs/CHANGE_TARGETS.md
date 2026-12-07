@@ -189,6 +189,17 @@ asks with the write credential (the history it asks about is the write user's ow
 target cannot say (no marker, history gone), the intent is settled `unknown` and the table is
 read whole again, so the workbook shows what the source holds.
 
+What the write path shares with Postgres, for every kind here: the local apply intent and its
+reconciler, the "outcome unknown" state when a commit was lost in flight (never resent;
+approval waits), `source_evidence` in receipts (the commit id, the commit time, and the
+target's own details under `details.commit`; `evidence_details` and `evidence_check` are
+default methods of `ChangeTarget`, empty until a target fills them in), drift detection on
+refresh (every refresh of these kinds is a whole read, so deletes are seen too), the three-way
+revert (its source side is the target's own `preview` of the inverse rows) and the run revert.
+The rows a change only read are checked again inside the transaction for Postgres only; for
+these kinds they are checked in the workbook's copy (premise pins), and the receipt's `guards`
+list them under `reads_in_copy_only`.
+
 ## Testing
 
 Unit tests (`cargo test -p alephgrid-server --lib governance::`) check the statements and
