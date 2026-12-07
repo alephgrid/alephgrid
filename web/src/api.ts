@@ -150,6 +150,8 @@ export interface TourSample {
   state: string;
   agent: string;
   self_approval: boolean;
+  /** The person's sample workbook from an earlier tour was used again. */
+  reused?: boolean;
   review_path: string;
 }
 
@@ -246,8 +248,10 @@ export const api = {
   jobStatus: (id: string, job: string) => http<JobStatus>("GET", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   cancelJob: (id: string, job: string) => http<void>("DELETE", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   // Downloads are authorized by the session cookie; no secret goes into these URLs.
-  xlsxUrl(id: string): string {
-    return `/api/workbooks/${seg(id)}/export.xlsx`;
+  /** `tables`: every table becomes a sheet too (live formulas where a calculated column reads
+   *  only its own row); importing the file here makes them tables again. */
+  xlsxUrl(id: string, tables = false): string {
+    return `/api/workbooks/${seg(id)}/export.xlsx${tables ? "?tables=1" : ""}`;
   },
   /** A finished `export_query` file; it can be downloaded once. */
   downloadUrl(id: string, download: string): string {

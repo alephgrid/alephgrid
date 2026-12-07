@@ -11,6 +11,12 @@
 //! connection), and the connection is revoked as soon as it has proposed, so nothing can use
 //! it and it never counts as a connected agent.
 //!
+//! One sample per person: the workbook is made once and reused (`tour_workbook:<person>` in
+//! the settings). Taking the tour again returns the pending sample change when there is one;
+//! when it was decided, the sample tables are put back as they were and the sample agent
+//! proposes again in the same workbook. A new workbook is made only when the old one is gone
+//! or the person can no longer decide in it.
+//!
 //! Who may sign it off: in local mode the person at the machine, as always. With accounts,
 //! the sample agent acts for the person who asked for it, and another person decides on such
 //! changes unless the space allows self-approval. So the sample goes into a space of that
@@ -122,28 +128,95 @@ fn sample_space(state: &Shared, p: &Principal) -> Result<(Space, bool)> {
     Ok((space, true))
 }
 
-/// `POST /api/tour/sample`: a sample workbook and a pending change from the sample agent.
+/// The settings key of a person's sample workbook.
+fn tour_key(p: &Principal) -> String {
+    match p {
+        Principal::User { user, .. } => format!("tour_workbook:{}", user.id),
+        _ => "tour_workbook:local".to_string(),
+    }
+}
+
+/// The reply for a sample change.
+fn reply(wb: &str, space: &Space, self_approval: bool, changeset: &Value, state: &Value, reused: bool) -> Value {
+    json!({
+        "workbook": wb,
+        "workbook_name": WORKBOOK,
+        "space": space.id,
+        "space_name": space.name,
+        "changeset": changeset,
+        "state": state,
+        "agent": SAMPLE_AGENT,
+        "self_approval": self_approval,
+        "reused": reused,
+        "review_path": format!("/review/{}/{}", wb, changeset.as_str().unwrap_or("")),
+    })
+}
+
+/// `POST /api/tour/sample`: the person's sample workbook (made once, then reused) and a pending
+/// change from the sample agent.
 pub async fn sample(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<Value>> {
     if !p.is_person() {
         return Err(crate::auth::forbidden("create the tour sample: only a person can").into());
     }
-    // Authorized like workbook creation: the person adds a workbook to a space they may add to.
-    let (s, pp) = (state.clone(), p.clone());
-    let (space, self_approval, wb) = blocking(move || {
-        let (space, self_approval) = sample_space(&s, &pp)?;
-        s.auth.require_space(&pp, &space.id, Cap::CreateWorkbook)?;
-        let h = s.create(WORKBOOK, &space.id)?;
-        let meta = h.meta.lock().unwrap().clone();
-        s.auth.audit_workbook(&pp, "workbook_created", &space, &meta.id, json!({ "name": meta.name, "tour_sample": true }));
-        Ok((space, self_approval, meta.id))
+    // The sample made before, while it exists and this person may still decide in it.
+    let key = tour_key(&p);
+    let (s, pp, k) = (state.clone(), p.clone(), key.clone());
+    let earlier = blocking(move || -> anyhow::Result<Option<(Space, bool, String)>> {
+        let Some(w) = s.auth.store.setting(&k)? else { return Ok(None) };
+        if s.get(&w).is_err() {
+            return Ok(None);
+        }
+        Ok(s.require_workbook(&pp, &w, Cap::Decide).ok().map(|(space, _)| {
+            let own = matches!(&pp, Principal::User { .. }) && space.allow_self_approval;
+            (space, own, w)
+        }))
     })
     .await?;
-    crate::governance::changesets::on_workbook(&state, &wb, Class::Bulk, |w| {
-        w.create_table_from_query("invoices", INVOICES)?;
-        w.create_table_from_query("payments", PAYMENTS)?;
-        Ok(())
-    })
-    .await?;
+    let (space, self_approval, wb, reused) = match earlier {
+        Some((space, own, wb)) => {
+            // A sample change still waiting: show it again.
+            let w2 = wb.clone();
+            let waiting = crate::governance::changesets::on_workbook(&state, &wb, Class::Interactive, move |w| Ok(w.changesets(Some("pending"), None)?.into_iter().find(|c| c.title == TITLE))).await?;
+            if let Some(cs) = waiting {
+                return Ok(Json(reply(&w2, &space, own, &json!(cs.id), &json!(cs.state), true)));
+            }
+            // Decided: put the sample tables back as they were, in the same workbook.
+            crate::governance::changesets::on_workbook(&state, &wb, Class::Bulk, |w| {
+                let names: Vec<String> = w.list_tables()?.into_iter().map(|t| t.name).collect();
+                for t in ["invoices", "payments"] {
+                    if names.iter().any(|n| n == t) {
+                        w.drop_table(t)?;
+                    }
+                }
+                w.create_table_from_query("invoices", INVOICES)?;
+                w.create_table_from_query("payments", PAYMENTS)?;
+                Ok(())
+            })
+            .await?;
+            (space, own, wb, true)
+        }
+        None => {
+            // Authorized like workbook creation: the person adds a workbook to a space they may add to.
+            let (s, pp, k) = (state.clone(), p.clone(), key.clone());
+            let (space, self_approval, wb) = blocking(move || {
+                let (space, self_approval) = sample_space(&s, &pp)?;
+                s.auth.require_space(&pp, &space.id, Cap::CreateWorkbook)?;
+                let h = s.create(WORKBOOK, &space.id)?;
+                let meta = h.meta.lock().unwrap().clone();
+                s.auth.audit_workbook(&pp, "workbook_created", &space, &meta.id, json!({ "name": meta.name, "tour_sample": true }));
+                s.auth.store.txn(|c| Store::set_setting(c, &k, &meta.id))?;
+                Ok((space, self_approval, meta.id))
+            })
+            .await?;
+            crate::governance::changesets::on_workbook(&state, &wb, Class::Bulk, |w| {
+                w.create_table_from_query("invoices", INVOICES)?;
+                w.create_table_from_query("payments", PAYMENTS)?;
+                Ok(())
+            })
+            .await?;
+            (space, self_approval, wb, false)
+        }
+    };
     // The library lists its tables and rows.
     let (s, w) = (state.clone(), wb.clone());
     blocking(move || s.get(&w)?.refresh_summary()).await?;
@@ -179,15 +252,5 @@ pub async fn sample(State(state): State<Shared>, Extension(p): Extension<Princip
     })
     .await?;
     let v = proposed?;
-    Ok(Json(json!({
-        "workbook": wb,
-        "workbook_name": WORKBOOK,
-        "space": space.id,
-        "space_name": space.name,
-        "changeset": v["changeset"],
-        "state": v["state"],
-        "agent": SAMPLE_AGENT,
-        "self_approval": self_approval,
-        "review_path": format!("/review/{}/{}", wb, v["changeset"].as_str().unwrap_or("")),
-    })))
+    Ok(Json(reply(&wb, &space, self_approval, &v["changeset"], &v["state"], reused)))
 }
