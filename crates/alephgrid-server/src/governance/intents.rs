@@ -1,5 +1,4 @@
-//! Apply intents for the local path and their reconciler (docs/GOVERNED_SCALE_PLAN.md, track E,
-//! "the workbook itself"; build list items 4 and 5).
+//! Apply intents for the local path and their reconciler.
 //!
 //! The control database (approvals, the inbox index, receipts) and a workbook file cannot commit
 //! together: a DuckDB transaction writes one database. The changeset's own state commits with

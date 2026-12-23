@@ -1,4 +1,4 @@
-//! Premise pins on the server (docs/GOVERNED_SCALE_PLAN.md F1): what an agent read becomes the
+//! Premise pins on the server (docs/MCP.md): what an agent read becomes the
 //! evidence of what it proposes, and a change whose evidence moved is not applied.
 //!
 //! * [`record`]: every pinned agent read (`run_query`, `run_saved_query`, `preview_table`,

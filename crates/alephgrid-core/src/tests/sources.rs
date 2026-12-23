@@ -1,4 +1,4 @@
-//! Linked source tables (docs/GOVERNED_SCALE_PLAN.md track E): refresh merges by key, links
+//! Linked source tables (docs/OPERATIONS.md): refresh merges by key, links
 //! follow renames, and a change written back carries exactly its rows, by key, with the rules
 //! the source holds it to.
 

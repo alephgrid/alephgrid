@@ -1,4 +1,4 @@
-// Usage: node docs/bench.mjs <workbook-id>   (server running on :7878, Node 22+)
+// Usage: node tools/bench.mjs <workbook-id>   (server running on :7878, Node 22+)
 const wb = process.argv[2];
 const ws = new WebSocket(`ws://127.0.0.1:7878/ws/${wb}`);
 let id = 0; const pending = new Map(); const events = [];

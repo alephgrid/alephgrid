@@ -226,7 +226,7 @@ export const api = {
   /** With the connections of people's built-in assistants. */
   agentsAndAssistants: () => http<AgentConnection[]>("GET", "/api/agents?assistants=true"),
   /** The guided tour's sample: a small workbook and a pending change from the built-in Sample
-   *  agent (docs/LAUNCH.md). `self_approval`: it went into a space of the person's own where
+   *  agent (docs/DESIGN.md, "Guided tour"). `self_approval`: it went into a space of the person's own where
    *  they may approve it (accounts mode). */
   tourSample: () => http<TourSample>("POST", "/api/tour/sample"),
   /** Without `scopes` the server gives read and propose; without a space, the default one. */

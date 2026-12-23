@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Render target/scoreboard.json as docs/FORMULA_SCOREBOARD.md and the website's data.
+"""Render target/scoreboard.json as docs/FORMULA_SCOREBOARD.md.
 
     cargo test -p alephgrid-core scoreboard -- --nocapture
-    python3 tools/scoreboard/render.py           write both files
-    python3 tools/scoreboard/render.py --check   exit 1 if either file is out of date
+    python3 tools/scoreboard/render.py           write the page
+    python3 tools/scoreboard/render.py --check   exit 1 if the page is out of date
 
-Never edit the two outputs by hand. Standard library only.
+Never edit the page by hand. Standard library only.
 """
 import argparse
 import collections
@@ -170,27 +170,16 @@ def markdown(data, engine):
             "cargo test -p alephgrid-core scoreboard -- --nocapture",
             "python3 tools/scoreboard/render.py", "```", "",
             "The first command writes `target/scoreboard.json`. It does not fail when a case fails.",
-            "The second command writes this page and the website's data.", "",
+            "The second command writes this page.", "",
             "To change a case, edit it at its source and merge again with `tools/scoreboard/merge_cases.py`.",
             "Every case needs a source. Never copy an expected value from the engine.", ""]
     return "\n".join(out)
 
 
-def site(data, engine):
-    out = {
-        "comment": "Written by tools/scoreboard/render.py from the scoreboard test. Do not edit by hand.",
-        "engine": engine,
-        "totals": totals(data),
-        "functions": [{k: f[k] for k in ("fn", "group", "state", "passed", "verified", "disputed")}
-                      for f in sorted(data["functions"], key=lambda f: f["fn"])],
-    }
-    return json.dumps(out, ensure_ascii=False, indent=1) + "\n"
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", type=pathlib.Path, default=ROOT / "target/scoreboard.json")
-    ap.add_argument("--out", type=pathlib.Path, default=ROOT, help="folder that holds docs/ and site/ (default: the repository)")
+    ap.add_argument("--out", type=pathlib.Path, default=ROOT, help="folder that holds docs/ (default: the repository)")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     if not args.input.exists():
@@ -201,18 +190,16 @@ def main():
         sys.exit(f"unknown states: {sorted(unknown)}")
     manifest = (ROOT / "vendor/ironcalc_base/Cargo.toml").read_text(encoding="utf-8")
     engine = "IronCalc " + re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)
-    stale = []
-    for name, text in [("docs/FORMULA_SCOREBOARD.md", markdown(data, engine)), ("site/src/data/scoreboard.json", site(data, engine))]:
-        path = args.out / name
-        if args.check:
-            if not path.exists() or path.read_text(encoding="utf-8") != text:
-                stale.append(name)
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
-            print("wrote", path)
-    if stale:
-        sys.exit("out of date: " + ", ".join(stale))
+    name = "docs/FORMULA_SCOREBOARD.md"
+    text = markdown(data, engine)
+    path = args.out / name
+    if args.check:
+        if not path.exists() or path.read_text(encoding="utf-8") != text:
+            sys.exit(f"out of date: {name}")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        print("wrote", path)
 
 
 if __name__ == "__main__":

@@ -110,8 +110,8 @@ pub enum LakeConfig {
         /// (the person's own token from Databricks token federation).
         auth: String,
     },
-    /// A Postgres database whose tables are linked into workbooks (docs/GOVERNED_SCALE_PLAN.md
-    /// track E, `governance/postgres.rs`). The server reads them; the engine never connects.
+    /// A Postgres database whose tables are linked into workbooks (docs/OPERATIONS.md,
+    /// `governance/postgres.rs`). The server reads them; the engine never connects.
     /// The read password is the sealed `secret.secret`; a separate write credential
     /// (`write_user` and its sealed password) is used only to write approved changesets back.
     Postgres {

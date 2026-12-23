@@ -1,4 +1,4 @@
-//! Key figures and exposure valuations (docs/GOVERNED_SCALE_PLAN.md F2, F3).
+//! Key figures and exposure valuations (docs/MCP.md).
 //!
 //! **Key figures.** People who decide pin the numbers that matter in a workbook: a sheet cell
 //! or a saved SQL query that returns one number (an allowance, this quarter's commit). They

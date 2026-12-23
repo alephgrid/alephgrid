@@ -1,5 +1,5 @@
-//! Changesets: a capture limited to the rows a change can touch (docs/GOVERNED_SCALE_PLAN.md
-//! A1) computes exactly the effect a whole-table copy does, so a scoped preview and an apply
+//! Changesets: a capture limited to the rows a change can touch
+//! computes exactly the effect a whole-table copy does, so a scoped preview and an apply
 //! agree on the digest.
 
 use super::*;
@@ -138,7 +138,7 @@ fn record(t: &mut TempWb, s: &str) -> crate::Changeset {
     t.wb.create_changeset(n, &effect).unwrap()
 }
 
-/// Sampled sign-off (docs/GOVERNED_SCALE_PLAN.md G1): the seed draws the same rows again,
+/// Sampled sign-off (docs/TEAMS.md): the seed draws the same rows again,
 /// strata get their share, and nothing is written.
 #[test]
 fn a_seed_draws_the_same_stratified_sample_again() {
@@ -175,7 +175,7 @@ fn a_seed_draws_the_same_stratified_sample_again() {
     assert!(t.wb.draw_sample(&cs.id, &plan("one")).is_err());
 }
 
-/// Earned trust (docs/GOVERNED_SCALE_PLAN.md G2): the last writer of each cell, an applied
+/// Earned trust (docs/TEAMS.md): the last writer of each cell, an applied
 /// changeset written as its agent's, a person's overwrite as an outcome, and what a proposal
 /// would overwrite.
 #[test]

@@ -26,10 +26,10 @@
 //! * **8** (7.09): `_rf_undo`, how to take back recent table changes, with copies of the
 //!   rows each one touched in hidden `_rf_undo_<revision>_b` / `_a` tables (see `undo.rs`).
 //!
-//! * **11** (docs/GOVERNED_SCALE_PLAN.md track B): `_rf_checks`, tie-out checks every
+//! * **11** (docs/TEAMS.md): `_rf_checks`, tie-out checks every
 //!   changeset must pass; `_rf_period_locks`, periods of a table that no change may touch.
 //!
-//! * **12** (docs/GOVERNED_SCALE_PLAN.md G2): `_rf_provenance`, the last writer of each cell a
+//! * **12** (docs/TEAMS.md): `_rf_provenance`, the last writer of each cell a
 //!   table change set; `_rf_outcomes`, what happened to what writers wrote (see `provenance.rs`).
 //!
 //! * **13**: `_rf_sheet_tables`, the sheet each table lives in, with its view, column order and

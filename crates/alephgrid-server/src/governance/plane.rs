@@ -6,7 +6,7 @@
 //!   counts and the review link. It carries a ticket (`Alephgrid-Ticket`, PASETO v4.public,
 //!   audience = the webhook URL, scope `notify`, claim `body_sha256`), which the receiver checks
 //!   with `/.well-known/alephgrid/keys.json`.
-//! * **Read budget alerts** (docs/GOVERNED_SCALE_PLAN.md, C2): when an agent connection uses up
+//! * **Read budget alerts** (docs/MCP.md): when an agent connection uses up
 //!   its daily read budget, one event a day (`agent.read_budget_exhausted`: the connection,
 //!   counts and budgets) goes to the same webhook, with a ticket whose subject is
 //!   `connection:<id>`.

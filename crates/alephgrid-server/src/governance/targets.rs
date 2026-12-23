@@ -1,5 +1,4 @@
-//! Change targets: where an approved change is written (docs/GOVERNED_SCALE_PLAN.md,
-//! "Change targets").
+//! Change targets: where an approved change is written (docs/CHANGE_TARGETS.md).
 //!
 //! The ledger and its control layer do not depend on what holds the data. Whatever the
 //! system of record is (a Postgres table today; a warehouse table, a SaaS record store or

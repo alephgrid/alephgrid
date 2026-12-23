@@ -5,9 +5,9 @@ approval, channels) are in [RELEASING.md](RELEASING.md); this page is the gate i
 them. Tick an item only with the evidence it names: a green run, a written result, or a
 recorded decision.
 
-Many tests for this release were written and compiled but have never run: tracks C to G and E
-of [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md) say so. Section 1 is where they run for the
-first time; expect fixes.
+The code is merged into `main`. Many tests of the governance features were written before anyone
+could run them, and this page records no green run yet. Section 1 runs everything on the release
+commit; expect fixes.
 
 ## 1. Tests on the release commit
 
@@ -68,8 +68,7 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 ## 4. Product checks by hand
 
 - [ ] Opening a file from the command line works: `alephgrid file.csv` and
-      `npx alephgrid file.parquet` (on this branch before its fix, they failed with "file
-      system operations are disabled").
+      `npx alephgrid file.parquet` (it failed before a fix in this release).
 - [ ] "The loop in 60 seconds" from the README, on a clean machine, word for word: Claude Code
       over HTTP, and `alephgrid mcp --serve`.
 - [ ] Remote clients: one OAuth client (Claude Desktop or ChatGPT) against a server with a
@@ -89,8 +88,8 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 ## 5. Security
 
 - [ ] SEC.01–SEC.15 fixed and tested: the October 2026 audit findings, each with its
-      regression test green in CI, the owner checks run once on a disposable deployment
-      ([IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md), "SEC.15").
+      regression test green in CI, the owner checks run once on a disposable deployment.
+      The findings and the owner checks are kept outside the repository.
 - [ ] A scoped review of the boundaries new in 0.5.0: the OAuth server and consent page, the
       MCP propose path, Postgres connections and write-back (network checks, credentials, the
       SQL the server builds), evidence packs, the SCIM endpoint and the realms dispatcher.
@@ -115,25 +114,22 @@ Still to decide before the tag:
       names the agents it covers.
 - [ ] The Postgres write-back gaps (read set inside the source transaction, marker table
       required, current transaction-status functions and a transaction timeout, revert rows in
-      backups) and the local reconciler are built on this branch, with the outcome-unknown
-      state, drift detection and three-way revert; their tests are written but have not run.
+      backups) and the local reconciler are built, with the outcome-unknown state, drift
+      detection and three-way revert. Their tests were not yet run when this was written.
       Ship them in 0.5.0 once the test phase passes, or hold them for 0.6.0.
 - [ ] `--legacy-writing-tokens` is promised for this release only: confirm it goes in 0.6.0.
 - [ ] npm publishing moves off tokens that bypass two-factor authentication before January
       2027 ([RELEASING.md](RELEASING.md)).
 
-## 7. On release day (not on this branch)
+## 7. On release day
 
-- [ ] Merge `agent-accountability` into `main` through a pull request.
-- [ ] Set `version = "0.5.0"` in `Cargo.toml`; rename the changelog heading
-      `## 0.5.0 - not yet released` to `## 0.5.0 - YYYY-MM-DD`.
-- [ ] README: remove the status note, point the release badge at v0.5.0, add screenshots of
-      the review redline and the receipt card (`web/scripts/readme-screenshots.mjs`).
-- [ ] Versions in `deploy/team/.env.example` (still 0.1.0), `deploy/hosted/.env.example` and
-      `deploy/fly/fly.toml`.
-- [ ] [ROADMAP.md](ROADMAP.md) and [LAUNCH.md](LAUNCH.md) still describe 0.1.0: refresh them.
+The version in `Cargo.toml` and in the `deploy/` examples is 0.5.0 already.
+
+- [ ] Rename the changelog heading `## 0.5.0 (unreleased)` to `## 0.5.0 - YYYY-MM-DD`.
+- [ ] README: remove the status note and update "The published 0.1.0".
+- [ ] [RELEASING.md](RELEASING.md): it names 0.1.0 as the last release.
 - [ ] Tag, then `tools/ci.sh release v0.5.0`, approve `approve-publish`, check every channel.
-- [ ] The website: `site/src/data/releases.json` and the install pages.
+- [ ] The website, in the `alephgrid/website` repository: its release data and the install pages.
 - [ ] The MCP registry listing (`dev.alephgrid/alephgrid`): new version, and a description
       that says agents edit, and that larger changes wait for a person.
 - [ ] A short video of the loop: propose, redline, sign, receipt, revert.

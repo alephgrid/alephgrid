@@ -1,5 +1,5 @@
 //! Tie-out checks: named, read-only queries that must hold after every changeset
-//! (docs/GOVERNED_SCALE_PLAN.md B1).
+//! (docs/TEAMS.md).
 //!
 //! A check returns at least one row with a boolean column `ok` and, optionally, a `message`
 //! column (for example: the sum of `amount` equals the control total). It passes when every

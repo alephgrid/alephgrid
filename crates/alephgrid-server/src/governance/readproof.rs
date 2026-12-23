@@ -1,4 +1,4 @@
-//! Read proof on the server (docs/GOVERNED_SCALE_PLAN.md I1; the engine side is
+//! Read proof on the server (docs/MCP.md; the engine side is
 //! `alephgrid_core::readproof`).
 //!
 //! * [`record`]: every pinned agent read of a workbook becomes a leaf of the connection's run,

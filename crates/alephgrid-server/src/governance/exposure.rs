@@ -1,4 +1,4 @@
-//! Exposure budgets (docs/GOVERNED_SCALE_PLAN.md F3): rolling limits, in business terms, on
+//! Exposure budgets (docs/MCP.md): rolling limits, in business terms, on
 //! what one agent connection's changes may move, counted across all of its changesets.
 //!
 //! A space owner gives a connection budgets, each for one workbook: a valuation over the diff

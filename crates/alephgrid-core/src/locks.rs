@@ -1,5 +1,5 @@
 //! Period locks: a table's rows dated on or before a day that no change may touch
-//! (docs/GOVERNED_SCALE_PLAN.md B2).
+//! (docs/TEAMS.md).
 //!
 //! A lock is `(table, date column, through)`, kept in the workbook (`_rf_period_locks`,
 //! storage format 11). Every table change that keeps undo copies (cell edits, added and

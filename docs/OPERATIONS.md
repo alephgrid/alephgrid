@@ -631,8 +631,7 @@ stopped: `alephgrid keys rotate-signing receipts` (or `checkpoints`, `evidence`,
 ## Linked Postgres tables
 
 People link a table or view of a Postgres database into a workbook; the server reads it and
-keeps it fresh, and can write approved changes back
-([GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), track E).
+keeps it fresh, and can write approved changes back.
 
 1. **Make two roles in Postgres.** One reads, one writes; the write role is optional and used
    only to write approved changes back.

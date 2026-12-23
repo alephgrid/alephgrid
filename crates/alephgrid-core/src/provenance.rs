@@ -1,4 +1,4 @@
-//! Who wrote each cell, and what happened to what they wrote (docs/GOVERNED_SCALE_PLAN.md G2,
+//! Who wrote each cell, and what happened to what they wrote (docs/TEAMS.md,
 //! storage format 12).
 //!
 //! * `_rf_provenance` keeps the last writer of each cell a table change set: one row per
@@ -30,7 +30,7 @@ use crate::workbook::Workbook;
 pub const MAX_TRACKED_CELLS: u64 = 1_000_000;
 
 /// Values written by someone else that a change overwrites, per column and earlier writer
-/// (what the overwrite guard compares, docs/GOVERNED_SCALE_PLAN.md G2).
+/// (what the overwrite guard compares, docs/TEAMS.md).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Overwritten {
     pub table: String,

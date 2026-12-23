@@ -3,7 +3,7 @@
 //! The expected values come from the public function reference or an independent calculation,
 //! never from the engine. This test reports, it does not judge: a wrong result is written to
 //! `target/scoreboard.json` and does not fail the test. `tools/scoreboard/render.py` turns
-//! that file into docs/FORMULA_SCOREBOARD.md and the website's data.
+//! that file into docs/FORMULA_SCOREBOARD.md.
 //!
 //! `cargo test -p alephgrid-core scoreboard -- --nocapture`
 use ironcalc::base::{cell::CellValue, language::get_default_language, types::{Cell, CellType}, ExtraFunction, Model};

@@ -1,4 +1,4 @@
-// Earned trust and the overwrite guard (docs/GOVERNED_SCALE_PLAN.md G2). Every writer, an
+// Earned trust and the overwrite guard (docs/TEAMS.md). Every writer, an
 // agent connection, a person or a sync, earns a record per column from what happened to what
 // it wrote: kept, rejected, reverted, or overwritten by a person soon after. The review page
 // says how often this agent's changes to each column were kept, and which values it would

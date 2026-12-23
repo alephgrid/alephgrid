@@ -74,7 +74,7 @@ services (see "Built, not yet tested" below). HubSpot is planned.
   refuse a change to rows the agent never read.
 - Approval rules can also ask for several people, or for a person to check a random sample of
   a large change before approving it. See [MCP.md](MCP.md) and
-  [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), tracks B and G.
+  [TEAMS.md](TEAMS.md#deciding-on-what-agents-propose).
 
 ## The claim for an external target
 

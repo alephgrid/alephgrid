@@ -1,4 +1,4 @@
-//! Linked source tables (docs/GOVERNED_SCALE_PLAN.md track E).
+//! Linked source tables (docs/OPERATIONS.md).
 //!
 //! A linked table is an ordinary table whose rows come from a table or view of a database
 //! outside the workbook (Postgres today). The engine never reaches that database: the server

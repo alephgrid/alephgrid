@@ -1399,7 +1399,7 @@ on_behalf_of?: string,
  */
 suspended_reason?: string, 
 /**
- * The highest column label it may read (docs/GOVERNED_SCALE_PLAN.md, C1); columns above
+ * The highest column label it may read (docs/MCP.md); columns above
  * it reach the agent masked.
  */
 max_label: Label, 
@@ -2841,7 +2841,7 @@ agents: Array<string>,
  * Only changes whose evidence moved since the agent read it (`true`: a premise no longer
  * holds, or the tables under it changed even where its rows or numbers still hold), or
  * only changes whose evidence did not move (`false`). Checked against the data at the time
- * of the decision (docs/GOVERNED_SCALE_PLAN.md F1).
+ * of the decision (docs/MCP.md).
  */
 premise_moved?: boolean, 
 /**

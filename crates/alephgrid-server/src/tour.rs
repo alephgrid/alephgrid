@@ -1,4 +1,4 @@
-//! The sample agent change of the guided tour (docs/LAUNCH.md, "The guided tour").
+//! The sample agent change of the guided tour (docs/DESIGN.md, "Guided tour").
 //!
 //! Without an agent of their own, a person taking the tour has nothing to review.
 //! `POST /api/tour/sample` makes a small workbook ("Sample: invoices", with an `invoices` and a

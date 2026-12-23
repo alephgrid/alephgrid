@@ -25,10 +25,8 @@ If you change a type that crosses the wire, regenerate the TypeScript bindings:
 `UPDATE_BINDINGS=1 cargo test -p alephgrid-server --test protocol`.
 
 Every behavior change needs tests proportional to what can go wrong; see
-[docs/TEST_STRATEGY.md](docs/TEST_STRATEGY.md). Record the tests beside the task in
-[docs/IMPLEMENTATION_CHECKLIST.md](docs/IMPLEMENTATION_CHECKLIST.md) when there is one, and keep
-[docs/SPREADSHEET_FEATURES.md](docs/SPREADSHEET_FEATURES.md) in step with user-visible changes.
-Bug fixes start with a test that fails.
+[docs/TEST_STRATEGY.md](docs/TEST_STRATEGY.md). Keep
+[docs/SPREADSHEET_FEATURES.md](docs/SPREADSHEET_FEATURES.md) in step with user-visible changes. Bug fixes start with a test that fails.
 
 ## Where things live
 

@@ -1,4 +1,4 @@
-//! Approval policy of a space (docs/GOVERNED_SCALE_PLAN.md B3): an ordered list of rules in
+//! Approval policy of a space (docs/TEAMS.md): an ordered list of rules in
 //! the control database (shared by every node of a cluster), matched against facts a changeset
 //! already carries. Evaluating them costs O(rules) on metadata, never a read of rows.
 //!
@@ -85,7 +85,7 @@ pub struct RuleMatch {
     /// Only changes whose evidence moved since the agent read it (`true`: a premise no longer
     /// holds, or the tables under it changed even where its rows or numbers still hold), or
     /// only changes whose evidence did not move (`false`). Checked against the data at the time
-    /// of the decision (docs/GOVERNED_SCALE_PLAN.md F1).
+    /// of the decision (docs/MCP.md).
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premise_moved: Option<bool>,
@@ -204,7 +204,7 @@ pub struct PolicyRule {
     pub require_read: Option<bool>,
 }
 
-/// How a `require` rule samples large changes (docs/GOVERNED_SCALE_PLAN.md G1).
+/// How a `require` rule samples large changes (docs/TEAMS.md).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct SampleRule {
     /// The error rate a reviewer can live with, as a fraction (0.02 is 2%; 0.001 to 0.2).

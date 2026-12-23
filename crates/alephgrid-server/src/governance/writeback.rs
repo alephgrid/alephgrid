@@ -1,4 +1,4 @@
-//! The ledger side of governed write-back (docs/GOVERNED_SCALE_PLAN.md E2): intents, apply,
+//! The ledger side of governed write-back (docs/OPERATIONS.md): intents, apply,
 //! compensating revert and the reconciler.
 //!
 //! The control database, a workbook file and a source cannot commit together, and most targets
@@ -346,7 +346,7 @@ pub fn apply(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &m
             let mut record = done.to_value(&table);
             // The source's own commit evidence, so an auditor can check the source directly.
             record["source_evidence"] = SourceEvidence::of_commit(target.kind(), &conn_id, &table, &done, target.evidence_details(), target.evidence_check(&wbid, &csid, &done.id)).to_value();
-            // Which guards ran (docs/GOVERNED_SCALE_PLAN.md E2): the effect digest, the
+            // Which guards ran (docs/OPERATIONS.md): the effect digest, the
             // whole-row compare-and-set, the rows read checked at the source, the marker.
             record["guards"] = json!({
                 "effect_digest": true, "compare_and_set": "whole row", "marker": done.marker,

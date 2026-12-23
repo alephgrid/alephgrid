@@ -1713,7 +1713,7 @@ pub struct AgentConnection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspended_reason: Option<String>,
-    /// The highest column label it may read (docs/GOVERNED_SCALE_PLAN.md, C1); columns above
+    /// The highest column label it may read (docs/MCP.md); columns above
     /// it reach the agent masked.
     pub max_label: alephgrid_core::Label,
     /// Rows its reads may return per day (UTC); absent: the server's default; 0: no limit.
@@ -2051,7 +2051,7 @@ impl Store {
 
     /// Settle a pending proposal; false when it was no longer pending. A changeset's exposure
     /// usage follows its state whatever the proposal row says (a revert, too, gives the budget
-    /// back): only `pending` and `applied` count (docs/GOVERNED_SCALE_PLAN.md F3).
+    /// back): only `pending` and `applied` count (docs/MCP.md).
     pub fn decide_proposal(&self, id: &str, status: &str, by: &str, result: Option<&serde_json::Value>) -> Result<bool> {
         self.txn(|c| {
             let n = c.execute(

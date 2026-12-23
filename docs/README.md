@@ -1,6 +1,7 @@
 # Alephgrid documentation
 
-The website, [alephgrid.dev](https://alephgrid.dev/docs/getting-started/), has the guided docs.
+The website, [alephgrid.dev](https://alephgrid.dev/docs/getting-started/), has the guided docs. Its
+source is in the [alephgrid/website](https://github.com/alephgrid/website) repository.
 These pages are the detailed reference and the contributor documentation.
 
 ## Using Alephgrid
@@ -12,7 +13,7 @@ These pages are the detailed reference and the contributor documentation.
 | [KEYBOARD.md](KEYBOARD.md) | Keyboard shortcuts, browser conflicts and per-browser notes |
 | [FORMULA_CATALOG.md](FORMULA_CATALOG.md) | Built-in sheet functions, their test evidence, and the formula editor |
 | [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) | Every built-in function with its test result: 574 names, 546 calculated, 28 that refuse with a reason |
-| [FORMULA_GAPS.md](FORMULA_GAPS.md) | Known formula differences from Excel, with reproducible inputs |
+| [FORMULA_GAPS.md](FORMULA_GAPS.md) | Why some formulas differ from Excel, what is accepted and what is not verified |
 | [TABLE_FORMULAS.md](TABLE_FORMULAS.md) | Spreadsheet formulas over whole tables (`XLOOKUP`, `SUMIFS`, …): the full contract |
 | [FUNCTIONS.md](FUNCTIONS.md) | Your own functions in formulas or SQL: the panel, tests, versions, pins, rename and delete |
 | [PYTHON_FUNCTIONS.md](PYTHON_FUNCTIONS.md) | Python functions and their sandbox |
@@ -59,8 +60,5 @@ These pages are the detailed reference and the contributor documentation.
 | Page | What it covers |
 |---|---|
 | [ROADMAP.md](ROADMAP.md) | What comes after 0.5.0 |
-| [IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md) | Every task, its tests and its status |
-| [LAUNCH.md](LAUNCH.md) | Status of the v0.1.0 launch: what is left, owner actions, release day |
 | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) | What must pass before a release is tagged |
 | [spec/](spec/governed-changes.md) | The specification of governed changes |
-| [GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md) | Governed changes at scale: each track as planned and as built |

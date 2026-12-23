@@ -1,4 +1,4 @@
-//! Linked tables on the server (docs/GOVERNED_SCALE_PLAN.md track E).
+//! Linked tables on the server (docs/OPERATIONS.md).
 //!
 //! * **E1, live reads.** A person who edits a workbook links a table or view of a Postgres
 //!   connection (`lake.rs`, kind `postgres`, made by space owners). The server reads it with

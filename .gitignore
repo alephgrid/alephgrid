@@ -13,8 +13,11 @@ web/playwright-report
 # Test fixtures written by older versions (migration tests) are data, not build output.
 !crates/alephgrid-core/tests/fixtures/**/*.duckdb
 
-# Agent worktrees created inside the checkout
-.claude/worktrees/
+# Local agent settings, and agent worktrees created inside the checkout
+.claude/
+
+# Python bytecode
+__pycache__/
 
 # Private keys and credentials never belong in the repository
 deploy/**/.env
