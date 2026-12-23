@@ -1,85 +1,114 @@
-// S.10: a sheet's colour rules (conditional fills and colour scales) and allowed-value
-// rules. The matching is a pure function of the rule and the cell's displayed text.
+// S.10: how a sheet's rules look in its cells: fills, colour scales and bars, the arrow of a
+// list, and the mark on a value its rule does not allow. The panel that edits them is
+// shell/rulespanel.ts.
 
-import type { Rpc } from "./api";
-import type { CellArea, CellStyle, SheetColorRule, SheetRules } from "./protocol";
+import { parseColor } from "./contrast";
+import type { CellStyle, ColorScale, RuleProblem, RuleScale, SheetColorRule, SheetRules, SheetValidation } from "./protocol";
 import { areaContains } from "./sheetarea";
-import { rangeText } from "./sheetcharts";
-import { clearError, el, openModal, toastError } from "./ui";
 
-/** Whether a colour rule's condition holds for a cell showing `t`. */
-export function ruleMatches(x: SheetColorRule, t: string): boolean {
-  const n = Number(t.replace(/,/g, "")), v = Number(x.value);
+/** The bar a rule draws in a cell, in shares of the cell's width: from the zero line to the
+ *  number. `axis`: the rule's cells hold numbers on both sides of zero, so the line is drawn. */
+export interface CellBar { zero: number; end: number; axis: boolean }
+
+/** Whether a colour rule's condition holds for a cell showing `t` whose number is `n`. */
+export function ruleMatches(x: SheetColorRule, t: string, n: number | null): boolean {
+  const v = Number(x.value.replace(/,/g, ""));
   switch (x.condition) {
-    case "greater": return t !== "" && n > v;
-    case "less": return t !== "" && n < v;
-    case "equal": return t === x.value;
+    case "greater": return n !== null && n > v;
+    case "less": return n !== null && n < v;
+    case "equal": return t === x.value || (n !== null && x.value.trim() !== "" && n === v);
     case "contains": return t.toLowerCase().includes(x.value.toLowerCase());
     case "empty": return t === "";
     case "not_empty": return t !== "";
-    case "scale": return t !== "" && !Number.isNaN(Number(t.replace(/,/g, "")));
+    case "scale": case "bar": return n !== null;
     default: return false;
   }
 }
 
-/** Cell (r, c)'s own style with the fill of the first matching colour rule; its own fill wins.
- *  `text` is the cell's displayed text, read only when a rule covers the cell. */
-export function ruleFill(rules: SheetRules, own: CellStyle | undefined, text: () => string, r: number, c: number): CellStyle | undefined {
-  const rule = rules.colors.find((x) => areaContains(x.area, r, c) && ruleMatches(x, text()));
-  if (rule?.condition === "scale" && !own?.fill) {
-    // Colour scale: the rule's colour, stronger the closer the value is to the top of "low,high".
-    const [lo, hi] = rule.value.split(",").map(Number);
-    const n = Number(text().replace(/,/g, ""));
-    const t = Math.max(0, Math.min(1, (n - lo) / ((hi - lo) || 1)));
-    const alpha = Math.round(40 + t * 215).toString(16).padStart(2, "0");
-    return { ...(own ?? {}), fill: `${rule.color}${alpha}` };
+/** The colour of a number between the points of a scale. */
+export function scaleColor(s: ColorScale, at: RuleScale, n: number): string {
+  const points: [number, string][] = [[at.low, s.low.color], ...(s.mid && at.mid !== undefined ? [[at.mid, s.mid.color] as [number, string]] : []), [at.high, s.high.color]];
+  if (n <= points[0][0]) return points[0][1];
+  for (let i = 1; i < points.length; i++) {
+    const [a, from] = points[i - 1], [b, to] = points[i];
+    if (n > b) continue;
+    const x = parseColor(from), y = parseColor(to), t = b > a ? (n - a) / (b - a) : 1;
+    if (!x || !y) return to;
+    return `#${[0, 1, 2].map((k) => Math.round(x[k] + (y[k] - x[k]) * t).toString(16).padStart(2, "0")).join("")}`;
   }
-  return rule && !own?.fill ? { ...(own ?? {}), fill: rule.color } : own;
+  return points[points.length - 1][1];
 }
 
-export interface RulesDialogHost {
-  /** Show and focus these cells (the dialog has closed). */
-  select(area: CellArea): void;
-  /** The sheet's rules were saved as `rules`. */
-  changed(rules: SheetRules): void;
+/** A scale's colour on the dark sheet: a tint of it, so the light text stays; white, the usual
+ *  middle, is no tint at all. The rule keeps the colour that was chosen. */
+function onTheme(color: string): string {
+  if (document.documentElement.dataset.theme !== "dark") return color;
+  const c = parseColor(color);
+  if (!c) return color;
+  const strength = Math.min(1, (1 - Math.min(...c) / 255) * 2);
+  return `${color}${Math.round(strength * 0.45 * 255).toString(16).padStart(2, "0")}`;
 }
 
-/** Every colour and allowed-value rule of sheet `sheet` (named `name`), to review, visit or delete. */
-export async function rulesDialog(rpc: Rpc, sheet: number, name: string, host: RulesDialogHost): Promise<void> {
-  let rules = await rpc.call("sheet_rules", { sheet });
-  const CONDITION: Record<string, string> = { greater: "greater than", less: "less than", equal: "equal to", contains: "contains", empty: "is empty", not_empty: "is not empty", scale: "shade by value" };
-  const list = el("ul", { class: "rules-list", "aria-label": "Rules" });
-  const done = el("button", { class: "btn btn-primary", type: "button" }, "Done");
-  const dialog = el("div", { class: "dialog rules-dialog", "data-errors": true }, el("h2", {}, `Rules on ${name}`),
-    el("p", { class: "dialog-hint" }, "Colour rules fill matching cells; allowed-value rules refuse other values. Neither is written to XLSX files."), list,
-    el("p", { class: "dialog-error inline-error", role: "alert" }),
-    el("div", { class: "dialog-actions" }, done));
-  const save = async (next: typeof rules) => {
-    clearError(dialog);
-    try { await rpc.call("set_sheet_rules", { sheet, rules: next }); rules = next; host.changed(next); render(); }
-    catch (e) { toastError(e, dialog); }
-  };
-  const goTo = (a: CellArea) => {
-    modal.close();
-    host.select(a);
-  };
-  const item = (label: string, swatch: string | null, area: CellArea, remove: () => void) =>
-    el("li", { class: "rules-item" },
-      swatch ? el("span", { class: "rules-swatch", style: `background:${swatch}`, "aria-hidden": "true" }) : el("span", { class: "rules-swatch rules-swatch-none", "aria-hidden": "true" }, "✓"),
-      el("span", { class: "rules-text" }, el("strong", {}, rangeText(area)), ` ${label}`),
-      el("button", { class: "btn btn-ghost btn-small", type: "button", "aria-label": `Go to ${rangeText(area)}`, onclick: () => goTo(area) }, "Go to"),
-      el("button", { class: "btn btn-ghost btn-small", type: "button", "aria-label": `Delete rule on ${rangeText(area)}`, onclick: remove }, "Delete"));
-  const render = () => {
-    const items = [
-      ...rules.colors.map((r, i) => item(r.condition === "scale" ? `shade by value from ${r.value || "low"}` : `${CONDITION[r.condition] ?? r.condition}${r.value ? ` ${r.value}` : ""} → fill ${r.color}`, r.color, r.area,
-        () => void save({ ...rules, colors: rules.colors.filter((_, j) => j !== i) }))),
-      ...rules.validations.map((v, i) => item(v.list?.length ? `allows ${v.list.join(", ")}` : `allows numbers${v.min !== undefined ? ` from ${v.min}` : ""}${v.max !== undefined ? ` to ${v.max}` : ""}`, null, v.area,
-        () => void save({ ...rules, validations: rules.validations.filter((_, j) => j !== i) }))),
-    ];
-    list.replaceChildren(...(items.length ? items : [el("li", { class: "rules-empty" }, "No rules yet: select cells, then use Conditional colour… or Allowed values… in the cell menu.")]));
-  };
-  render();
-  const modal = openModal(dialog, () => modal.close());
-  done.addEventListener("click", () => modal.close());
-  done.focus();
+/** What is typed for each kind of rule, in words: "a number from 1 to 5". */
+export function allows(v: SheetValidation, day: (n: number) => string, cells: (f: NonNullable<SheetValidation["from"]>) => string): string {
+  const kind = v.kind ?? (v.list?.length || v.from ? "list" : "number");
+  if (kind === "list") {
+    if (v.from) return `a value from ${cells(v.from)}`;
+    const some = (v.list ?? []).slice(0, 4).join(", ");
+    return `${some}${(v.list?.length ?? 0) > 4 ? ` and ${v.list!.length - 4} more` : ""}`;
+  }
+  const w = kind === "date" ? day : (n: number) => String(n);
+  const span = v.min !== undefined && v.max !== undefined ? ` from ${w(v.min)} to ${w(v.max)}`
+    : v.min !== undefined ? ` ${w(v.min)} or ${kind === "date" ? "later" : "more"}` : v.max !== undefined ? ` ${w(v.max)} or ${kind === "date" ? "earlier" : "less"}` : "";
+  if (kind === "text") return `text${span ? ` of${span} characters` : ""}${v.contains ? ` that contains “${v.contains}”` : ""}`;
+  return `${kind === "date" ? "a date" : kind === "whole" ? "a whole number" : "a number"}${span}`;
+}
+
+/** The rules of the open sheet, with what the server found out about them. */
+export class SheetRuleView {
+  rules: SheetRules = { colors: [], validations: [] };
+  private scales = new Map<number, RuleScale>();
+  private wrong = new Map<string, string>();
+
+  set(rules: SheetRules): void { this.rules = rules; }
+  setScales(list: RuleScale[]): void { this.scales = new Map(list.map((s) => [s.rule, s])); }
+  setProblems(list: RuleProblem[]): void { this.wrong = new Map(list.map((p) => [`${p.row}:${p.column}`, p.why])); }
+  get hasScales(): boolean { return this.rules.colors.some((r) => r.scale || r.bar); }
+
+  /** Why a cell's value breaks its rule, if it does. */
+  problem(r: number, c: number): string | undefined { return this.wrong.get(`${r}:${c}`); }
+
+  /** The list rule of a cell. */
+  list(r: number, c: number): SheetValidation | undefined {
+    return this.rules.validations.find((v) => (v.list?.length || v.from) && areaContains(v.area, r, c));
+  }
+
+  /** Cell (r, c)'s own style with the fill of the first matching colour rule; its own fill wins.
+   *  `text` and `number` are read only when a rule covers the cell. */
+  style(own: CellStyle | undefined, r: number, c: number, text: () => string, number: () => number | null): CellStyle | undefined {
+    if (own?.fill) return own;
+    for (const [i, x] of this.rules.colors.entries()) {
+      if (x.bar || !areaContains(x.area, r, c) || !ruleMatches(x, text(), number())) continue;
+      if (x.condition !== "scale") return { ...(own ?? {}), fill: x.color };
+      const at = this.scales.get(i);
+      if (x.scale) return at ? { ...(own ?? {}), fill: onTheme(scaleColor(x.scale, at, number()!)) } : own;
+      // A shade by "low,high", from before scales had points.
+      const [lo, hi] = x.value.split(",").map(Number);
+      const t = Math.max(0, Math.min(1, (number()! - lo) / ((hi - lo) || 1)));
+      return { ...(own ?? {}), fill: `${x.color}${Math.round(40 + t * 215).toString(16).padStart(2, "0")}` };
+    }
+    return own;
+  }
+
+  bar(r: number, c: number, number: () => number | null): CellBar | undefined {
+    for (const [i, x] of this.rules.colors.entries()) {
+      if (!x.bar || !areaContains(x.area, r, c)) continue;
+      const at = this.scales.get(i), n = number();
+      if (!at || n === null) return undefined;
+      const share = (v: number) => Math.max(0, Math.min(1, (v - at.low) / (at.high - at.low || 1)));
+      // Numbers under zero go the other way from the same line.
+      return { zero: share(0), end: share(n), axis: at.low < 0 };
+    }
+    return undefined;
+  }
 }

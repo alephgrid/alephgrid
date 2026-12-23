@@ -1,14 +1,15 @@
 import { RevisionTracker } from "./revisions";
-import type { ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
+import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
 import type {
   AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
   AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
   PublicUser, Results, ServerEvent, SheetInfo, Space, SpaceMember, SpaceRole, TableInfo, Token, UploadCreated, UploadPreview,
-  WorkbookListing, WorkbookMeta, WorkbookPatch, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
+  WorkbookListing, WorkbookMeta, WorkbookPatch, WorkbookPreview, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
 } from "./types";
 
 /** What an agent connection may read: its highest column label and its daily read budget (0: no limit; null: the server's default). */
-export type AgentLimits = { max_label?: Label; read_rows_per_day?: number | null; read_bytes_per_day?: number | null };
+/** What to change of a connection. `scopes` can only lose some. */
+export type AgentLimits = { scopes?: string[]; max_label?: Label; read_rows_per_day?: number | null; read_bytes_per_day?: number | null };
 
 /** A space as listed for the signed-in principal. */
 export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole; public_receipt_names?: boolean };
@@ -49,6 +50,13 @@ export function isRuntimeFailure(e: unknown): e is HttpError {
 /** Where this origin keeps the local session secret (`--auth local`, see auth/local.rs). */
 const LOCAL_KEY = "ag.local";
 
+/** Call `run` when another window of this browser opens the server again (a new session). */
+export function onLocalSession(run: () => void): () => void {
+  const heard = (e: StorageEvent) => { if (e.key === LOCAL_KEY && e.newValue) run(); };
+  window.addEventListener("storage", heard);
+  return () => window.removeEventListener("storage", heard);
+}
+
 /** The local session secret, if this browser holds one. */
 export function localSecret(): string | null {
   try { return localStorage.getItem(LOCAL_KEY); } catch { return null; }
@@ -63,11 +71,12 @@ function localHeaders(): Record<string, string> {
 
 /**
  * Redeem a launch ticket the server put in the address (`#launch=…`, from the page it opened or
- * from `alephgrid open`) for the local session. The ticket leaves the address bar first.
+ * from `alephgrid open`) for the local session. The ticket leaves the address bar first. True
+ * when this page was opened that way.
  */
-export async function redeemLaunch(): Promise<void> {
+export async function redeemLaunch(): Promise<boolean> {
   const m = location.hash.match(/(?:^#|&)launch=([^&]+)/);
-  if (!m) return;
+  if (!m) return false;
   history.replaceState(null, "", location.pathname + location.search);
   try {
     const res = await fetch("/api/auth/local/redeem", {
@@ -75,10 +84,11 @@ export async function redeemLaunch(): Promise<void> {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ticket: decodeURIComponent(m[1]) }),
     });
-    if (!res.ok) return;
+    if (!res.ok) return false;
     const body = await res.json() as { secret: string };
     try { localStorage.setItem(LOCAL_KEY, body.secret); } catch { /* storage refused: this window only reads */ }
-  } catch { /* offline: this window only reads */ }
+    return true;
+  } catch { return false; /* offline: this window only reads */ }
 }
 
 /** A JSON request; a failure throws HttpError with the server's message. */
@@ -159,6 +169,12 @@ export const api = {
   config: () => http<{
     version: string; auth: AuthMode; setup_required: boolean; sso: { label: string } | null; allow_sql: boolean; sheet_copy_rows?: number;
     max_message_bytes?: number; max_upload_bytes?: number; max_edit_cells?: number; profiles?: ComputeProfile[];
+    /** Whether Python functions can run on this server; `reason` when not: no runtime was set up, or it did not start. */
+    python?: { available: boolean; version?: string; reason?: "not_set_up" | "failed" };
+    /** Feature groups to show (features.ts), as the operator chose them. */
+    features?: string[];
+    /** The built-in assistant may be used on this server. */
+    assistant?: boolean;
   }>("GET", "/api/config"),
   me: () => http<Me>("GET", "/api/me"),
   login: (email: string, password: string) => http<Me>("POST", "/api/auth/login", { email, password }),
@@ -173,6 +189,8 @@ export const api = {
   lookupInvite: (code: string) => http<InviteInfo>("POST", "/api/invites/lookup", { code }),
   acceptInvite: (code: string, name: string, password: string) => http<Me>("POST", "/api/invites/accept", { code, name, password }),
   // A listing entry whose id is not a plain segment is dropped, never linked (SEC.06).
+  /** The first cells of a workbook's first sheet, or null. Asking does not open the workbook. */
+  thumbnail: (id: string) => http<WorkbookPreview | null>("GET", `/api/workbooks/${seg(id)}/thumbnail`),
   list: () => http<WorkbookListing[]>("GET", "/api/workbooks").then((ws) => ws.filter((w) => isId(w.id))),
   create: (name: string, space?: string | null) => http<WorkbookMeta>("POST", "/api/workbooks", { name, space: space ?? null }),
   get: (id: string) => http<{ workbook: WorkbookMeta; role: SpaceRole; tables: TableInfo[]; sheets: SheetInfo[] }>("GET", `/api/workbooks/${seg(id)}`),
@@ -199,13 +217,21 @@ export const api = {
   createToken: (space: string, name: string, role: SpaceRole, days: number) =>
     http<{ token: Token; secret: string }>("POST", `/api/spaces/${seg(space)}/tokens`, { name, role, days }),
   revokeToken: (space: string, token: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/tokens/${seg(token)}`),
+  /** The person's own settings of the built-in assistant. The key itself never comes back. */
+  assistant: () => http<AssistantSettings>("GET", "/api/assistant"),
+  setAssistantKey: (provider: string, key: string, model: string) => http<AssistantSettings>("PUT", `/api/assistant/keys/${seg(provider)}`, { key, model }),
+  removeAssistantKey: (provider: string) => http<AssistantSettings>("DELETE", `/api/assistant/keys/${seg(provider)}`),
+  setAssistantModel: (model: string) => http<AssistantSettings>("PUT", "/api/assistant/model", { model }),
   agents: () => http<AgentConnection[]>("GET", "/api/agents"),
+  /** With the connections of people's built-in assistants. */
+  agentsAndAssistants: () => http<AgentConnection[]>("GET", "/api/agents?assistants=true"),
   /** The guided tour's sample: a small workbook and a pending change from the built-in Sample
    *  agent (docs/LAUNCH.md). `self_approval`: it went into a space of the person's own where
    *  they may approve it (accounts mode). */
   tourSample: () => http<TourSample>("POST", "/api/tour/sample"),
-  createAgent: (name: string, space: string, workbooks: string[] | null, days: number, limits: AgentLimits = {}) =>
-    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}), ...limits }),
+  /** Without `scopes` the server gives read and propose; without a space, the default one. */
+  createAgent: (name: string, space: string | null, workbooks: string[] | null, days: number, limits: AgentLimits & { scopes?: string[] } = {}) =>
+    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, days, ...(space ? { space } : {}), ...(workbooks ? { workbooks } : {}), ...limits }),
   /** Change what a connection may read (its label, its daily read budget; `null` budget: the server's default). */
   updateAgent: (id: string, limits: AgentLimits) => http<AgentConnection>("PATCH", `/api/agents/${seg(id)}`, limits),
   agentUsage: (id: string) => http<AgentReadUsage>("GET", `/api/agents/${seg(id)}/usage`),
@@ -251,8 +277,8 @@ export const api = {
   // Downloads are authorized by the session cookie; no secret goes into these URLs.
   /** `tables`: every table becomes a sheet too (live formulas where a calculated column reads
    *  only its own row); importing the file here makes them tables again. */
-  xlsxUrl(id: string, tables = false): string {
-    return `/api/workbooks/${seg(id)}/export.xlsx${tables ? "?tables=1" : ""}`;
+  xlsxUrl(id: string, tables = false, ods = false): string {
+    return `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}${tables ? "?tables=1" : ""}`;
   },
   /** A finished `export_query` file; it can be downloaded once. */
   downloadUrl(id: string, download: string): string {
@@ -291,11 +317,14 @@ export function stageUpload(
 /** Operations that change nothing: never given a mutation id, retried when the server is busy.
  *  Keep in step with the reads (`(false, _)`) of classify() in crates/alephgrid-server/src/ws.rs. */
 const READS = new Set<OpName>([
-  "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch",
-  "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "cancel", "schema", "saved_queries", "query_versions", "materialized",
-  "sheet_names", "comments", "sheet_layout", "sheet_charts", "sheet_rules", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
+  "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch", "sheet_table_fetch",
+  "view_records", "area_read", "area_stats", "area_edge",
+  "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
+  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
   "sheet_cell_detail", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
   "xlsx_compatibility", "drill", "sheet_column_texts", "sheet_range_values", "sheet_numbers",
+  // The assistant: never kept, or a message would be answered twice.
+  "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
   // Writes a file to download but changes no data: never kept and resent after a reconnect.
   "export_query",
 ]);
@@ -303,6 +332,9 @@ const READS = new Set<OpName>([
 const OVERLOAD_RETRIES = [200, 400, 800];
 /** Changes kept across a dropped connection: how long, and how many. */
 const MUTATION_KEEP_MS = 30_000;
+/** On this computer the server comes back when its owner starts it again: wait longer for it. The
+ *  workbook remembers every change by its id, so a late second try still applies once. */
+const LOCAL_KEEP_MS = 60 * 60_000;
 const MUTATION_KEEP_MAX = 100;
 
 /** A failed request; `code` says why when the server knows (see `ErrorCode`). */
@@ -328,6 +360,8 @@ export type CallOptions = {
   onProgress?: (percentage: number) => void;
   /** How long the server should keep working on it. */
   timeoutMs?: number;
+  /** What the person did ("paste"), to name the change in the undo list. */
+  label?: string;
 };
 
 type Pending = {
@@ -383,7 +417,7 @@ export class Rpc {
   get saveState(): SaveState {
     const unacked = [...this.pending.values()].filter((p) => p.mutation).length
       + this.kept.length + this.connecting.filter((p) => p.mutation).length;
-    if (unacked) return this.ws?.readyState === WebSocket.OPEN ? "saving" : "unsaved";
+    if (unacked) return this.ws?.readyState === WebSocket.OPEN && !(this.held && this.kept.length) ? "saving" : "unsaved";
     return this.lostChange ? "failed" : "saved";
   }
 
@@ -402,6 +436,12 @@ export class Rpc {
   onReconnect: () => void | Promise<void> = () => {};
   /** Called when a (re)connect attempt fails before the socket opened. */
   onConnectFailed: () => void = () => {};
+
+  /** Asked after a reconnect: whether this window may still make changes. While it may not, kept
+   *  changes wait (a server that restarted refuses them until the person opens it again). */
+  mayChange: () => Promise<boolean> = async () => true;
+  /** Kept changes wait for the person to open the server again. */
+  private held = false;
 
   constructor(private workbookId: string) {}
 
@@ -424,8 +464,9 @@ export class Rpc {
         this.notifySave();
         resolve();
         if (!reconnecting) return;
+        try { this.held = !await this.mayChange(); } catch { /* asked again at the next reconnect */ }
         try { await this.onReconnect(); } catch { /* the screen reports its own errors */ }
-        if (this.ws === ws) this.resendKept();
+        if (this.ws === ws && !this.held) this.resendKept();
       };
       ws.onmessage = (m) => !this.closed && this.receive(m.data);
       ws.onclose = () => {
@@ -440,7 +481,7 @@ export class Rpc {
           this.onConnectFailed();
         }
         if (!this.closed && !this.paused) {
-          const delay = Math.min(10_000, 500 * 2 ** this.retry++);
+          const delay = Math.min(3_000, 500 * 2 ** this.retry++);
           this.retryTimer = window.setTimeout(() => !this.closed && this.connect().catch(() => {}), delay);
         }
       };
@@ -454,6 +495,14 @@ export class Rpc {
     if (this.closed || this.ws) return;
     clearTimeout(this.retryTimer);
     this.connect().catch(() => {});
+  }
+
+  /** Connect again with the session this browser holds now. */
+  renew(): void {
+    const ws = this.ws;
+    if (!ws) { this.reconnectNow(); return; }
+    this.retry = 0;
+    ws.close();
   }
 
   /** Stop reconnecting by itself until `reconnectNow`: the server closed an idle workbook. */
@@ -508,6 +557,7 @@ export class Rpc {
     const frame: Record<string, unknown> = { op, ...params };
     if (mutation) frame.mutation_id = mutationId();
     if (opts.timeoutMs) frame.timeout_ms = opts.timeoutMs;
+    if (opts.label) frame.step_label = opts.label;
     return new Promise<Results[O]>((resolve, reject) => {
       const p: Pending = { frame, mutation, attempt: 0, opts, resolve, reject };
       if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
@@ -552,7 +602,7 @@ export class Rpc {
         this.lose(p, "connection lost: the change could not be saved");
         this.notifySave();
       }
-    }, Math.max(0, p.keptAt + MUTATION_KEEP_MS - Date.now()));
+    }, Math.max(0, p.keptAt + (localSecret() ? LOCAL_KEEP_MS : MUTATION_KEEP_MS) - Date.now()));
     this.timers.add(t);
   }
 

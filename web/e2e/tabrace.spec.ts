@@ -10,41 +10,46 @@ test.afterAll(async () => server.dispose());
 
 test("a table that finishes opening after another tab was chosen does not replace it", async ({ page }) => {
   const wb = await server.createWorkbook("Tabs"), ws = await server.connect(wb);
-  await ws.call("create_table_from_query", { name: "people", sql: "SELECT * FROM range(3) t(id)" });
-  await ws.call("create_table_from_query", { name: "pets", sql: "SELECT * FROM range(2) t(id)" });
-  // Hold the reply that opens "pets", and count the replies that open "people".
+  await ws.call("create_table_from_query", { name: "people", sql: "SELECT id + 10 AS id FROM range(3) t(id)" });
+  await ws.call("create_table_from_query", { name: "pets", sql: "SELECT id + 90 AS id FROM range(2) t(id)" });
+  // Hold the reply with the records of "pets", and count the replies with those of "people".
   let releasePets: (() => void) | undefined;
-  let petsId = -1, peopleOpened = 0;
+  let petsId = -1, peopleRead = 0;
   const peopleIds = new Set<number>();
   await page.routeWebSocket(/\/ws\//, (client) => {
     const srv = client.connectToServer();
     client.onMessage((m) => {
       const msg = JSON.parse(String(m));
-      if (msg.op === "open_view" && msg.spec?.table === "pets" && petsId === -1) petsId = msg.id;
-      if (msg.op === "open_view" && msg.spec?.table === "people") peopleIds.add(msg.id);
+      if (msg.op === "sheet_table_fetch" && msg.sheet === 1 && petsId === -1) petsId = msg.id;
+      if (msg.op === "sheet_table_fetch" && msg.sheet === 0) peopleIds.add(msg.id);
       srv.send(m);
     });
     srv.onMessage((m) => {
       const msg = JSON.parse(String(m));
       if (msg.id === petsId && !releasePets) { releasePets = () => client.send(m); return; }
-      if (peopleIds.has(msg.id)) peopleOpened++;
+      if (peopleIds.has(msg.id)) peopleRead++;
       client.send(m);
     });
   });
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: "people", exact: true }).click();
-  await expect(page.locator(".footer")).toContainText("3 rows");
-  const before = peopleOpened;
-  // Open pets, and go back to people before pets has opened.
+  const value = page.locator(".formula-input");
+  await expect(value).toHaveValue("10");
+  const before = peopleRead;
+  // Open pets, and go back to people before the records of pets have come.
   await page.getByRole("tab", { name: "pets", exact: true }).click();
   await expect.poll(() => !!releasePets).toBe(true);
   await page.getByRole("tab", { name: "people", exact: true }).click();
-  await expect.poll(() => peopleOpened).toBeGreaterThan(before);
+  await expect.poll(() => peopleRead).toBeGreaterThan(before);
   releasePets!();
-  // The late reply for pets changes nothing: people stays, with its own rows.
+  // The late reply for pets changes nothing: people stays, with its own records.
   await page.waitForTimeout(500);
-  await expect(page.getByRole("grid", { name: "Table people" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet people" })).toBeVisible();
   await expect(page.getByRole("tab", { name: "people", exact: true })).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".footer")).toContainText("3 rows");
-  await expect(page.locator(".footer")).not.toContainText("2 rows");
+  await expect(page.locator(".cell-ref")).toHaveText("A2");
+  for (const id of ["10", "11", "12"]) {
+    await expect(value).toHaveValue(id);
+    await page.locator(".grid-host").press("ArrowDown");
+  }
+  await expect(value).toHaveValue("");
 });

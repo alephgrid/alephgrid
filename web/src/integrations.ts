@@ -105,7 +105,7 @@ async function newHook(space: SpaceListing, workbooks: { id: string; name: strin
     { name: "secret", label: "The gateway's signing secret (if it makes one)", type: "password", hint: "Obot and Composio make the secret: paste it here. Otherwise leave it blank; one is made and shown once." },
     { name: "cert", label: "Client certificate SHA-256 (client certificate only)", mono: true, placeholder: "64 hex digits" },
     { name: "rules", label: "Rules (first match decides)", type: "textarea", mono: true, value: JSON.stringify(starterRules(first.workbook), null, 2),
-      hint: "Kinds: read, deny, sql, append, update, delete. See docs/INTEGRATIONS.md for each gateway's tool names and arguments." },
+      hint: "Kinds: read, deny, sql, append, update, delete. docs/INTEGRATIONS.md in the Alephgrid repository lists each gateway's tool names and arguments." },
     { name: "days", label: "Days its connection lasts", type: "number", value: "90" },
   ], "Make hook", async (v) => {
     const rules = parseRules(v.rules);

@@ -2,7 +2,7 @@
 // by keyboard), refused form values are linked error text, and buttons are busy while waiting.
 
 import { expect, test } from "@playwright/test";
-import { Server, menuCommand } from "./server";
+import { Server, menuCommand, openFunctions, getFile, choose, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -16,18 +16,18 @@ test("U.11a: disabled menu items are reachable by keyboard and say why; activati
   const wb = await server.createWorkbook("Menus"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 1 AS x" });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   const edit = page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Edit", exact: true });
   await edit.focus();
   await page.keyboard.press("ArrowDown");
   const menu = page.getByRole("menu", { name: "Edit" });
   await expect(menu).toBeVisible();
-  // Home goes to the first item even though it does not apply to tables.
-  await page.keyboard.press("Home");
-  const undo = menu.getByRole("menuitem", { name: /^Undo/ });
-  await expect(undo).toBeFocused();
-  await expect(undo).toBeDisabled();
-  await expect(undo).toHaveAccessibleDescription("Sheets only");
+  // The arrow keys stop at an item even though it does not apply to a Table's rows.
+  const paste = menu.getByRole("menuitem", { name: /^Paste special…/ });
+  for (let i = 0; i < 20 && !(await paste.evaluate((e) => e === document.activeElement)); i++) await page.keyboard.press("ArrowDown");
+  await expect(paste).toBeFocused();
+  await expect(paste).toBeDisabled();
+  await expect(paste).toHaveAccessibleDescription("Not for table rows");
   // Enter on it runs nothing: the menu stays open and no toast appears.
   await page.keyboard.press("Enter");
   await expect(menu).toBeVisible();
@@ -76,9 +76,10 @@ test("U.11a / U.04a: toolbar controls that cannot run here say why", async ({ pa
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 60_000 });
   const tools = page.getByRole("toolbar", { name: "Workbook tools" });
-  const exportBtn = tools.getByRole("button", { name: "Export" });
+  await tools.getByRole("button", { name: "More tools" }).click();
+  const exportBtn = page.getByRole("group", { name: "More tools" }).getByRole("button", { name: "Export" });
   await expect(exportBtn).toBeDisabled();
-  await expect(exportBtn).toHaveAccessibleDescription("Open a table or sheet to export it");
+  await expect(exportBtn).toHaveAccessibleDescription("Open a sheet to export it");
 });
 
 test("U.11a: a cancel stays pending until the server acknowledges it", async ({ page }) => {
@@ -126,10 +127,10 @@ test("U.11a: dialogs and panels return focus to what opened them", async ({ page
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /^S/ }).click();
   const tools = page.getByRole("toolbar", { name: "Workbook tools" });
-  // A dialog from the toolbar: Escape closes it and focus is back on its button.
-  for (const name of ["Go to", "Names"]) {
-    const button = tools.getByRole("button", { name, exact: true });
-    await button.click();
+  // A dialog from the toolbar: Escape closes it and focus is back on its button. One from the
+  // "More tools" panel, which closed behind it, gives the focus back to the button of the panel.
+  for (const [name, button] of [["Get data", tools.getByRole("button", { name: "Get data", exact: true })], ["Names", tools.getByRole("button", { name: "More tools" })]] as const) {
+    if (name === "Names") await moreTool(page, "Names"); else await button.click();
     await expect(page.getByRole("dialog")).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -154,24 +155,24 @@ test("U.11a: the import pane links a refused column type to its error and is bus
   let release!: () => void;
   const held = new Promise<void>((r) => (release = r));
   await page.route("**/uploads/*/import", async (route) => { await held; await route.continue(); });
-  await page.locator('.workbook input[type="file"]').setInputFiles({ name: "codes.csv", mimeType: "text/csv", buffer: Buffer.from("code,label\n1,apple\n2,pear\n") });
-  const dialog = page.getByRole("dialog", { name: "Import codes.csv" });
-  const label = dialog.getByLabel("Type for column label");
-  await label.selectOption("BIGINT");
-  const go = dialog.getByRole("button", { name: "Import table" });
+  await getFile(page, { name: "codes.csv", mimeType: "text/csv", buffer: Buffer.from("code,label\n1,apple\n2,pear\n") });
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  const label = dialog.getByRole("combobox", { name: "Type of label" });
+  await choose(label, "Whole number");
+  const go = dialog.getByRole("button", { name: "Add to workbook" });
   await go.click();
   // While the server imports, Import is busy and cannot be pressed twice.
   await expect(go).toHaveAttribute("aria-busy", "true");
   await expect(go).toBeDisabled();
   release();
   // "apple" is not a whole number: the type of that column is the refused field.
-  await expect(dialog.getByRole("alert").first()).toContainText('"apple" in column "label"');
+  await expect(dialog.getByRole("alert").first()).toContainText("“apple” in label cannot be read as “Whole number”");
   await expect(label).toHaveAttribute("aria-invalid", "true");
-  await expect(label).toHaveAccessibleDescription(/"apple" in column "label"/);
+  await expect(label).toHaveAccessibleDescription(/“apple” in label cannot be read as “Whole number”/);
   await expect(label).toBeFocused();
   await expect(go).not.toHaveAttribute("aria-busy", "true");
   // Choosing another type clears the invalid state; the import goes through.
-  await label.selectOption("VARCHAR");
+  await choose(label, "Text");
   await expect(label).not.toHaveAttribute("aria-invalid", "true");
   await go.click();
   await expect(dialog).toHaveCount(0);
@@ -194,7 +195,7 @@ test("U.11a: Analyze links a refused calculated value to its field and is busy w
     });
   });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table sales" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet sales" })).toBeVisible();
   await page.getByRole("button", { name: "Analyze", exact: true }).click();
   const pane = page.getByRole("complementary", { name: "Analyze" });
   await pane.getByRole("button", { name: "Add calculated value" }).click();
@@ -237,29 +238,28 @@ test("U.11a: the function panel links a refused definition to its field and is b
   });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  const panel = page.getByRole("complementary", { name: "Functions" });
-  await panel.getByRole("button", { name: "Start from an example" }).click();
+  const panel = await openFunctions(page);
+  await panel.getByRole("button", { name: "New function" }).click();
+  await panel.getByLabel("Name", { exact: true }).fill("MARGIN");
+  await panel.getByLabel("Arguments", { exact: true }).fill("revenue, cost");
 
-  // A source the server cannot parse: the code is the refused field.
-  const source = panel.getByRole("textbox", { name: "Function source" });
-  await source.fill("IF(revenue=0,0,");
-  await panel.getByRole("button", { name: "Run tests" }).click();
-  const error = panel.locator("#fn-error");
+  // A body the server cannot parse: the body is the refused field.
+  const source = panel.getByLabel("Calculation");
+  await source.fill("VLOOKUP(revenue,1,1)");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  const error = panel.locator(".fn-problem-line:not(:empty)");
   await expect(error).toHaveAttribute("role", "alert");
-  await expect(error).toContainText("invalid formula function signature");
-  await expect(source).toHaveAttribute("aria-invalid", "true");
-  await expect(source).toHaveAccessibleDescription(/invalid formula function signature/);
+  await expect(error).toContainText("VLOOKUP cannot be used inside a custom function yet.");
   await expect(source).toBeFocused();
   await source.fill("IF(revenue=0,0,(revenue-cost)/revenue)");
-  await expect(source).not.toHaveAttribute("aria-invalid", "true");
+  await expect(error).toHaveCount(0);
 
-  // A name taken by a built-in function: the name is the refused field, and Publish is busy
+  // A name taken by a built-in function: the name is the refused field, and Save is busy
   // while the server decides.
-  const name = panel.getByRole("textbox", { name: "Function name" });
+  const name = panel.getByLabel("Name", { exact: true });
   await name.fill("SUM");
   hold = true;
-  const publish = panel.getByRole("button", { name: "Publish version" });
+  const publish = panel.getByRole("button", { name: "Save", exact: true });
   await publish.click();
   await expect(publish).toHaveAttribute("aria-busy", "true");
   await expect(publish).toBeDisabled();
@@ -285,7 +285,7 @@ test("U.11a: a rename the server refuses stays in its dialog with the field mark
   await ws.call("sheet_create", { name: "Second" });
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /^Second/ }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Rename…" }).click();
+  await page.getByRole("menuitem", { name: "Rename sheet…" }).click();
   const dialog = page.getByRole("dialog", { name: "Rename sheet" });
   const name = dialog.getByRole("textbox", { name: "Name" });
   await name.fill("First");
@@ -306,7 +306,7 @@ test("U.11a: a refused confirmation stays open and says why; a refused pane acti
   const wb = await server.createWorkbook("Refused actions"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "keep", sql: "SELECT 1 AS x" });
   await ws.call("sheet_create", { name: "Notes" });
-  await ws.call("add_comment", { sheet: 0, row: 0, column: 0, text: "Check this" });
+  await ws.call("add_comment", { sheet: 1, row: 0, column: 0, text: "Check this" });
   // The server refuses these two operations for this page (as it would for a lost race).
   let held: (() => void) | null = null;
   await page.routeWebSocket(/\/ws\//, (sock) => {
@@ -321,10 +321,9 @@ test("U.11a: a refused confirmation stays open and says why; a refused pane acti
     srv.onMessage((m) => sock.send(m));
   });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table keep" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet keep" })).toBeVisible();
 
-  await page.getByRole("tab", { name: /^keep/ }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Delete table" }).click();
+  await menuCommand(page, "Data", "Delete table…");
   const confirm = page.getByRole("alertdialog", { name: "Delete “keep”?" });
   const del = confirm.getByRole("button", { name: "Delete" });
   await del.click();

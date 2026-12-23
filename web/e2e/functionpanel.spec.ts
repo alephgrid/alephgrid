@@ -4,69 +4,70 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { openFunctions, pick, Server } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-test("the functions panel docks beside the grid, resizes, keeps its draft and runs only on request", async ({ page }) => {
+/** A formula function with one test, typed into a new draft. */
+async function margin(panel: import("@playwright/test").Locator): Promise<void> {
+  await panel.getByRole("button", { name: "New function" }).click();
+  await panel.getByLabel("Name", { exact: true }).fill("MARGIN");
+  await panel.getByLabel("Arguments", { exact: true }).fill("revenue, cost");
+  await panel.getByLabel("Calculation").fill("IF(revenue=0,0,(revenue-cost)/revenue)");
+  await panel.getByRole("tab", { name: /^Tests/ }).click();
+  await panel.getByRole("button", { name: "Add test" }).click();
+  await panel.getByRole("textbox", { name: "Test 1 revenue" }).fill("100");
+  await panel.getByRole("textbox", { name: "Test 1 cost" }).fill("60");
+  await panel.getByRole("textbox", { name: "Test 1 expected" }).fill("0.4");
+}
+
+test("the panel docks beside the grid, resizes, keeps its draft and runs only on request", async ({ page }) => {
   const wb = await server.createWorkbook("Function panel");
-  const ops: string[] = [];
-  await page.routeWebSocket(/\/ws\//, (ws) => {
-    const srv = ws.connectToServer();
-    ws.onMessage((m) => { try { ops.push(JSON.parse(String(m)).op); } catch { /* */ } srv.send(m); });
-    srv.onMessage((m) => ws.send(m));
-  });
-  await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
-  await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  const panel = page.getByRole("complementary", { name: "Functions" });
-  await expect(panel).toBeVisible();
+  const frames = await recordOps(page);
+  // Opening asks once whether Python can run, with no tests: nothing of the workbook runs.
+  const runs = () => frames.filter((f) => f.op === "test_function" && f.definition.tests.length).length;
+  const panel = await openPanel(page, wb);
   await expect(page.locator(".grid-host")).toBeVisible();
   expect((await new AxeBuilder({ page }).include(".fn-panel").analyze()).violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
-
-  // Opening the panel, or an example, never runs code.
-  await panel.getByRole("button", { name: "Start from an example" }).click();
-  expect(ops.filter((o) => o === "test_function")).toEqual([]);
+  await margin(panel);
+  expect(runs()).toBe(0);
 
   // Resize with the keyboard; the width is remembered after a reload.
   const width = async () => (await panel.boundingBox())!.width;
   const before = await width();
-  const divider = panel.getByRole("separator", { name: "Resize functions panel" });
-  await divider.focus();
+  await panel.getByRole("separator", { name: "Resize custom functions" }).focus();
   await page.keyboard.press("ArrowLeft"); await page.keyboard.press("ArrowLeft");
   await expect.poll(width).toBeGreaterThan(before + 40);
   const wider = await width();
 
-  // Mod+Enter in the panel runs the tests.
-  await panel.getByRole("textbox", { name: "Function source" }).focus();
+  // Mod+Enter runs the tests on their tab; an edit makes the results stale.
+  await panel.getByRole("textbox", { name: "Test 1 cost" }).focus();
   await page.keyboard.press("ControlOrMeta+Enter");
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("Passed · test 1 · actual 0.4");
-  await expect(panel.locator(".fn-state")).toHaveText("Tested · ready to publish");
-  // An edit makes those results stale.
-  await panel.getByRole("textbox", { name: "Function source" }).fill("revenue-cost");
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("Edited since this run");
-  await expect(panel.locator(".fn-state")).toHaveText("Draft");
+  await expect(panel.locator(".fn-tests-out")).toHaveText("The test passed");
+  await panel.getByRole("textbox", { name: "Test 1 cost" }).fill("50");
+  await expect(panel.locator(".fn-tests-out")).toHaveText("Changed since the last run.");
 
   // Opening Analyze closes the panel; reopening it brings the draft back.
   await page.getByRole("button", { name: "Analyze", exact: true }).click();
-  await expect(page.getByRole("complementary", { name: "Analyze" })).toBeVisible();
   await expect(panel).toHaveCount(0);
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
+  await openFunctions(page);
   await expect(page.getByRole("complementary", { name: "Analyze" })).toHaveCount(0);
-  await expect(panel.getByRole("textbox", { name: "Function source" })).toHaveValue("revenue-cost");
-  expect(ops.filter((o) => o === "test_function").length).toBe(1);
+  await expect(panel.getByRole("textbox", { name: "Test 1 cost" })).toHaveValue("50");
+  expect(runs()).toBe(1);
+  // The list keeps it too.
+  await panel.getByRole("button", { name: "All custom functions" }).click();
+  await expect(panel.locator(".fn-item")).toContainText("Not saved");
 
-  // Escape closes the panel (outside the code editor) and nothing was published.
-  await panel.getByRole("tab", { name: "Docs" }).focus();
+  await panel.locator(".fn-item").focus();
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
-  expect(ops).not.toContain("publish_function");
-
+  expect(frames.map((f) => f.op)).not.toContain("publish_function");
   await page.reload();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
+  await openFunctions(page);
+  // The list is narrow; the code takes the width that was chosen.
+  await panel.getByRole("button", { name: "New function" }).click();
   await expect.poll(width).toBeGreaterThan(wider - 2);
 });
 
@@ -74,8 +75,7 @@ async function openPanel(page: import("@playwright/test").Page, wb: string) {
   await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  return page.getByRole("complementary", { name: "Functions" });
+  return openFunctions(page);
 }
 
 /** Ops the page sends, with their frames. */
@@ -95,11 +95,13 @@ test("the code editor highlights, finds problems by line, indents and undoes loc
   const wb = await server.createWorkbook("Code editor");
   const frames = await recordOps(page);
   const panel = await openPanel(page, wb);
-  await panel.getByRole("button", { name: "New", exact: true }).click();
-  await panel.getByRole("combobox", { name: "Function engine" }).selectOption("python");
-  await panel.getByRole("textbox", { name: "Function name" }).fill("TAG");
-  await panel.getByRole("textbox", { name: "Arguments" }).fill("x");
-  const source = panel.getByRole("textbox", { name: "Function source" });
+  await panel.getByRole("button", { name: "New function" }).click();
+  await pick(panel, "Language", "Python");
+  await panel.getByLabel("Name", { exact: true }).fill("TAG");
+  await panel.getByLabel("Arguments", { exact: true }).fill("x");
+  const source = panel.getByLabel("Calculation");
+  // Python starts from its def line, which follows the name and the arguments.
+  await expect(source).toHaveValue("def tag(x):\n    return ");
   await source.fill('def tag(x):\n    s = "<img src=x onerror=alert(1)>"  # note\n    return (x\n');
   const highlight = panel.locator(".fn-highlight");
   await expect(highlight.locator(".tok-keyword").first()).toHaveText("def");
@@ -148,7 +150,7 @@ test("the code editor highlights, finds problems by line, indents and undoes loc
   expect(frames.map((f) => f.op)).not.toContain("undo");
 
   // A formula's unclosed text is found too.
-  await panel.getByRole("combobox", { name: "Function engine" }).selectOption("formula");
+  await pick(panel, "Language", "Formula");
   await source.fill('IF(x>0,"pos,"neg")');
   await expect(problems).toContainText("Line 1: text is not closed");
   await expect(highlight.locator(".tok-function").first()).toHaveText("IF");
@@ -160,11 +162,10 @@ test("typed test values: blank, text and errors, through JSON and publication", 
   const wb = await server.createWorkbook("Typed tests");
   const frames = await recordOps(page);
   const panel = await openPanel(page, wb);
-  await panel.getByRole("button", { name: "Start from an example" }).click();
-  await panel.getByRole("tab", { name: "Tests" }).click();
+  await margin(panel);
   // Test 2: a blank revenue is 0 to the formula, so MARGIN is 0.
   await panel.getByRole("button", { name: "Add test" }).click();
-  await panel.getByRole("combobox", { name: "Test 2 revenue type" }).selectOption("blank");
+  await pick(panel, "Test 2 revenue type", "Blank");
   await expect(panel.getByRole("textbox", { name: "Test 2 revenue" })).toBeDisabled();
   // Typing key by key keeps focus in the cell while the rows update.
   await panel.getByRole("textbox", { name: "Test 2 cost" }).pressSequentially("15");
@@ -172,35 +173,35 @@ test("typed test values: blank, text and errors, through JSON and publication", 
   await panel.getByRole("textbox", { name: "Test 2 expected" }).fill("0");
   // Test 3: an error input reaches the formula; IF passes #N/A on.
   await panel.getByRole("button", { name: "Add test" }).click();
-  await panel.getByRole("combobox", { name: "Test 3 revenue type" }).selectOption("error");
-  await panel.getByRole("combobox", { name: "Test 3 revenue", exact: true }).selectOption("#N/A");
+  await pick(panel, "Test 3 revenue type", "Error");
+  await pick(panel, "Test 3 revenue", "#N/A");
   await panel.getByRole("textbox", { name: "Test 3 cost" }).fill("1");
-  await panel.getByRole("combobox", { name: "Test 3 expected type" }).selectOption("error");
-  await panel.getByRole("combobox", { name: "Test 3 expected", exact: true }).selectOption("#N/A");
+  await pick(panel, "Test 3 expected type", "Error");
+  await pick(panel, "Test 3 expected", "#N/A");
   await panel.getByRole("button", { name: "Run tests", exact: true }).click();
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("Passed · test 3 · actual #N/A (error)");
-  await expect(panel.locator(".fn-state")).toHaveText("Tested · ready to publish");
+  await expect(panel.locator(".fn-tests-out")).toHaveText("All 3 tests passed");
+  await expect(panel.locator(".fn-actual").nth(2)).toContainText("#N/A (error)");
   const sent = frames.filter((f) => f.op === "test_function").pop()!;
   expect(sent.definition.tests[1].arguments[0]).toEqual({ type: "blank" });
   expect(sent.definition.tests[2]).toEqual({ arguments: [{ type: "error", value: "#N/A" }, "1"], expected: { type: "error", value: "#N/A" } });
 
   // The JSON view shows the same values; editing it changes the rows.
-  await panel.getByText("Advanced: tests as JSON").click();
-  const json = panel.getByRole("textbox", { name: "Function tests (JSON)" });
+  await panel.getByText("Tests as JSON", { exact: true }).click();
+  const json = panel.getByRole("textbox", { name: "Tests as JSON" });
   expect(JSON.parse(await json.inputValue())[2].expected).toEqual({ type: "error", value: "#N/A" });
   const edited = JSON.parse(await json.inputValue());
   edited[2].expected = { type: "text", value: "#N/A" };
   await json.fill(JSON.stringify(edited));
   await panel.getByRole("button", { name: "Use this JSON" }).click();
-  await expect(panel.getByRole("combobox", { name: "Test 3 expected type" })).toHaveValue("text");
+  await expect(panel.getByRole("combobox", { name: "Test 3 expected type" })).toHaveText("Text");
   await expect(panel.getByRole("textbox", { name: "Test 3 expected" })).toHaveValue("#N/A");
   // Text "#N/A" is not the error #N/A.
   await panel.getByRole("button", { name: "Run tests", exact: true }).click();
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("Failed · test 3 · actual #N/A (error) · expected #N/A (text)");
-  await panel.getByRole("combobox", { name: "Test 3 expected type" }).selectOption("error");
-  await panel.getByRole("combobox", { name: "Test 3 expected", exact: true }).selectOption("#N/A");
-  await panel.getByRole("button", { name: "Publish version", exact: true }).click();
-  await expect(panel.locator(".fn-state")).toHaveText("Published · v1 · active");
+  await expect(panel.locator(".fn-tests-out")).toHaveText("1 of 3 failed");
+  await pick(panel, "Test 3 expected type", "Error");
+  await pick(panel, "Test 3 expected", "#N/A");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(panel.locator(".fn-state")).toHaveText("Saved");
   // Stored on the server exactly so.
   const ws = await server.connect(wb);
   const stored = (await ws.call("functions", {}))[0].versions[0].definition.tests;
@@ -209,25 +210,8 @@ test("typed test values: blank, text and errors, through JSON and publication", 
   expect(stored[2].expected).toEqual({ type: "error", value: "#N/A" });
 });
 
-// U.06d: the results strip resizes by keyboard and keeps its height.
-test("the results strip resizes and keeps its height", async ({ page }) => {
-  const wb = await server.createWorkbook("Results strip");
-  const panel = await openPanel(page, wb);
-  const strip = panel.getByRole("region", { name: "Test results" });
-  const height = async () => (await strip.boundingBox())!.height;
-  const before = await height();
-  const handle = panel.getByRole("separator", { name: "Resize results" });
-  await handle.focus();
-  await page.keyboard.press("ArrowUp"); await page.keyboard.press("ArrowUp");
-  await expect.poll(height).toBeGreaterThan(before + 30);
-  const taller = await height();
-  await page.reload();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  await expect.poll(height).toBeGreaterThan(taller - 2);
-});
-
-// U.06e: Activate shows what the version change affects, and changes nothing until confirmed.
-test("activating a version shows its impact first", async ({ page }) => {
+// U.06e: using another version shows what it affects, and changes nothing until confirmed.
+test("using another version shows its impact first", async ({ page }) => {
   const wb = await server.createWorkbook("Impact");
   const ws = await server.connect(wb);
   const def = (source: string, expected: string) => ({ name: "MARGIN", kind: "formula", arguments: ["revenue", "cost"], source, documentation: "Profit as a fraction of revenue.", tests: [{ arguments: ["100", "60"], expected }] });
@@ -236,24 +220,22 @@ test("activating a version shows its impact first", async ({ page }) => {
   await ws.call("publish_function", { definition: { name: "DOUBLED", kind: "formula", arguments: ["a"], source: "MARGIN(a,0)*2", documentation: "", tests: [] } });
   await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 1, value: "=MARGIN(100,60)" }, { row: 3, column: 2, value: "=MARGIN(10,5)" }] });
   const panel = await openPanel(page, wb);
-  await panel.getByRole("combobox", { name: "Function", exact: true }).selectOption("MARGIN");
-  await panel.getByRole("tab", { name: "Versions" }).click();
-  await panel.getByRole("button", { name: "Activate v2 in this workbook" }).click();
-  const impact = panel.getByRole("group", { name: "Activate MARGIN v2" });
-  await expect(impact).toContainText("Replaces v1");
+  await panel.locator('.fn-item[data-name="MARGIN"]').click();
+  await panel.getByRole("tab", { name: /Versions/ }).click();
+  await panel.getByRole("button", { name: "Use version 2", exact: true }).click();
+  const impact = panel.getByRole("group", { name: "Use MARGIN version 2" });
   await expect(impact).toContainText("2 cells");
   await expect(impact).toContainText("Sheet1!B1");
   await expect(impact).toContainText("Sheet1!C4");
-  await expect(impact).toContainText("DOUBLED v1 calls MARGIN v1");
-  await expect(impact).toContainText("Other workbooks keep their own versions");
+  await expect(impact).toContainText("DOUBLED version 1 calls version 1 of MARGIN");
   // Nothing changed yet; Cancel leaves it so.
   expect((await ws.call("functions", {})).find((f: any) => f.name === "MARGIN").pinned).toBe(1);
   await impact.getByRole("button", { name: "Cancel" }).click();
   await expect(impact).toHaveCount(0);
-  await panel.getByRole("button", { name: "Activate v2 in this workbook" }).click();
-  await panel.getByRole("group", { name: "Activate MARGIN v2" }).getByRole("button", { name: "Activate v2", exact: true }).click();
+  await panel.getByRole("button", { name: "Use version 2", exact: true }).click();
+  await impact.getByRole("button", { name: "Use version 2", exact: true }).click();
   // DOUBLED still calls v1, so the server refuses: the panel says so and nothing changes.
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("dependen");
+  await expect(panel.locator(".fn-foot").getByRole("alert")).toContainText("dependen");
   expect((await ws.call("functions", {})).find((f: any) => f.name === "MARGIN").pinned).toBe(1);
   ws.close();
 });
@@ -275,7 +257,7 @@ test("cell autocomplete shows a published function's signature, help and example
   await expect(help).toContainText("Profit as a fraction of revenue.");
   await expect(help).toContainText("Example: =MARGIN(100, 60) → 0.4");
   // Calling a function never opens the panel.
-  await expect(page.getByRole("complementary", { name: "Functions" })).toHaveCount(0);
+  await expect(page.getByRole("complementary", { name: "Custom functions" })).toHaveCount(0);
 });
 
 // U.T06: both themes, three widths and 200% zoom: the panel fits, nothing scrolls sideways,
@@ -288,19 +270,18 @@ for (const theme of ["light", "dark"]) {
       await page.setViewportSize({ width: w, height: h });
       const panel = await openPanel(page, wb);
       await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-      if (!(await panel.getByRole("textbox", { name: "Function source" }).inputValue())) await panel.getByRole("button", { name: "Start from an example" }).click();
+      await panel.getByRole("button", { name: "Add WITH_TAX" }).click();
       const box = (await panel.boundingBox())!;
       expect(box.x + box.width).toBeLessThanOrEqual(w + 1);
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
-      for (const tab of ["Code", "Tests", "Docs", "Versions"]) {
-        await panel.getByRole("tab", { name: tab }).click();
+      for (const tab of ["Tests", "Function"]) {
+        await panel.getByRole("tab", { name: tab, exact: true }).click();
         const body = panel.locator(`#fn-panel-${tab}`);
         expect(await body.evaluate((b) => b.scrollWidth <= b.clientWidth + 1), `${tab} at ${w}`).toBe(true);
       }
-      await panel.getByRole("tab", { name: "Code" }).click();
       const serious = (await new AxeBuilder({ page }).include(".fn-panel").analyze()).violations.filter((v) => v.impact === "serious" || v.impact === "critical");
       expect(serious, `${theme} ${w}px`).toEqual([]);
-      if (w > 760) await expect(page.locator(".grid-host")).toBeVisible();
+      if (w > 900) await expect(page.locator(".grid-host")).toBeVisible();
     }
   });
 }
@@ -314,26 +295,30 @@ test("reconnect: the panel keeps its draft, says why it cannot run or publish, a
   let offline = false;
   const live: import("@playwright/test").WebSocketRoute[] = [];
   const ops: string[] = [];
+  /** Runs with something to run: the panel's own check for Python has no tests. */
+  const count = (m: { op: string; definition?: { tests: unknown[] } }) => { if (m.op !== "test_function" || m.definition?.tests.length) ops.push(m.op); };
   await page.routeWebSocket(/\/ws\//, (ws) => {
     if (offline) { void ws.close(); return; }
     live.push(ws);
     const srv = ws.connectToServer();
-    ws.onMessage((m) => { try { ops.push(JSON.parse(String(m)).op); } catch { /* */ } srv.send(m); });
+    ws.onMessage((m) => { try { count(JSON.parse(String(m))); } catch { /* */ } srv.send(m); });
     srv.onMessage((m) => ws.send(m));
   });
   const panel = await openPanel(page, wb);
-  await panel.getByRole("button", { name: "Start from an example" }).click();
-  const source = panel.getByRole("textbox", { name: "Function source" });
+  await margin(panel);
+  await panel.getByRole("tab", { name: "Function", exact: true }).click();
+  for (const [name, value] of [["revenue", "100"], ["cost", "60"]]) await panel.getByLabel(`Try with ${name}`).fill(value);
+  const source = panel.getByLabel("Calculation");
   await source.fill("IF(revenue=0,0,(revenue-cost)/revenue)*1");
-  const run = panel.getByRole("button", { name: "Run tests", exact: true });
-  const publish = panel.getByRole("button", { name: "Publish version", exact: true });
+  const run = panel.getByRole("button", { name: "Run", exact: true });
+  const publish = panel.getByRole("button", { name: "Save", exact: true });
   await expect(run).toBeEnabled();
 
   offline = true;
   for (const ws of live.splice(0)) await ws.close();
   await expect(page.locator(".status-dot.status-closed")).toBeVisible();
   // The panel says what happened and what is kept; the actions say why they wait.
-  await expect(panel.getByRole("status").filter({ hasText: "Connection lost" })).toContainText("draft is kept");
+  await expect(panel.getByRole("status").filter({ hasText: "Connection lost" })).toContainText("What you typed is kept");
   for (const b of [run, publish]) {
     await expect(b).toBeDisabled();
     await expect(b).toHaveAccessibleDescription("Not connected: waiting for the server to reconnect");
@@ -342,19 +327,18 @@ test("reconnect: the panel keeps its draft, says why it cannot run or publish, a
   await source.focus();
   await page.keyboard.press("ControlOrMeta+Enter");
   await source.fill("IF(revenue=0,0,(revenue-cost)/revenue)");
-  await expect(panel.locator(".fn-state")).toHaveText("Draft");
   expect(ops.filter((o) => o === "test_function" || o === "publish_function")).toEqual([]);
 
   offline = false;
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 30_000 });
   await expect(panel.getByRole("status").filter({ hasText: "Connection lost" })).toHaveCount(0);
   await expect(run).toBeEnabled();
-  await expect(run).toHaveAccessibleDescription("Run tests (⌘↵ / Ctrl+Enter)");
+  await expect(run).toHaveAccessibleDescription("⌘↵ or Ctrl+Enter");
   await expect(source).toHaveValue("IF(revenue=0,0,(revenue-cost)/revenue)");
   await run.click();
-  await expect(panel.getByRole("region", { name: "Test results" })).toContainText("Passed · test 1 · actual 0.4");
+  await expect(panel.locator(".fn-try-out output")).toHaveText("0.4");
   await publish.click();
-  await expect(panel.locator(".fn-state")).toHaveText("Published · v1 · active");
+  await expect(panel.locator(".fn-state")).toHaveText("Saved");
   // The server has exactly the draft that was kept across the reconnect.
   const ws = await server.connect(wb);
   const fns = await ws.call("functions", {});
@@ -369,7 +353,7 @@ const ADMIN = { email: "admin@example.com", password: "correct horse battery" };
 const accounts = new Server(["--auth", "accounts"], { ALEPHGRID_BOOTSTRAP_EMAIL: ADMIN.email, ALEPHGRID_BOOTSTRAP_PASSWORD: ADMIN.password });
 test.afterAll(async () => accounts.dispose());
 
-test("denied: a viewer sees the code, tests and docs read-only, with the reason", async ({ page, browser }) => {
+test("denied: a viewer sees the function and its tests read-only, with the reason", async ({ page, browser }) => {
   await accounts.start();
   await page.goto(`${accounts.url}/login`);
   const json = async (path: string, method = "GET", body?: unknown) => page.evaluate(async ({ path, method, body }) => {
@@ -406,38 +390,36 @@ test("denied: a viewer sees the code, tests and docs read-only, with the reason"
   }, code);
   await vic.goto(`${accounts.url}/w/${workbook}`);
   await expect(vic.locator(".status-dot.status-open")).toBeVisible();
-  await vic.getByRole("button", { name: "Functions", exact: true }).click();
-  const panel = vic.getByRole("complementary", { name: "Functions" });
+  await vic.getByRole("button", { name: "Custom functions", exact: true }).click();
+  const panel = vic.getByRole("complementary", { name: "Custom functions" });
   await expect(panel.getByRole("note").filter({ hasText: "View only" })).toBeVisible();
   // The published function is there to read.
-  await panel.getByRole("combobox", { name: "Function", exact: true }).selectOption("MARGIN");
-  const source = panel.getByRole("textbox", { name: "Function source" });
+  await expect(panel.getByRole("button", { name: "New function" })).toBeDisabled();
+  await panel.locator('.fn-item[data-name="MARGIN"]').click();
+  const source = panel.getByLabel("Calculation");
   await expect(source).toHaveValue(definition.source);
-  for (const name of ["Function name", "Arguments", "Function source"]) {
+  for (const name of ["Name", "Arguments", "Calculation", "Description"]) {
     await expect(panel.getByRole("textbox", { name, exact: true })).not.toBeEditable();
   }
-  await expect(panel.getByRole("combobox", { name: "Function engine" })).toBeDisabled();
+  await expect(panel.getByRole("combobox", { name: "Language" })).toBeDisabled();
   // Typing changes nothing.
   await source.focus();
   await vic.keyboard.type("+1");
   await vic.keyboard.press("Enter");
   await expect(source).toHaveValue(definition.source);
-  for (const name of ["Run tests", "Publish version", "New"]) {
-    const b = panel.getByRole("button", { name, exact: true });
-    await expect(b).toBeDisabled();
-    await expect(b).toHaveAccessibleDescription("View only");
-  }
+  const run = panel.getByRole("button", { name: "Run", exact: true });
+  await expect(run).toBeDisabled();
+  await expect(run).toHaveAccessibleDescription("View only");
+  await expect(panel.getByRole("button", { name: "Save", exact: true })).toBeHidden();
   await vic.keyboard.press("ControlOrMeta+Enter");
-  await panel.getByRole("tab", { name: "Tests" }).click();
+  await expect(panel.getByLabel("Description")).toHaveValue(definition.documentation);
+  await panel.getByRole("tab", { name: /^Tests/ }).click();
   await expect(panel.getByRole("textbox", { name: "Test 1 revenue" })).toHaveValue("100");
   await expect(panel.getByRole("textbox", { name: "Test 1 revenue" })).not.toBeEditable();
   await expect(panel.getByRole("button", { name: "Add test" })).toBeDisabled();
   await expect(panel.getByRole("button", { name: "Remove test 1" })).toBeDisabled();
-  await panel.getByRole("tab", { name: "Docs" }).click();
-  await expect(panel.getByRole("textbox", { name: "Function documentation" })).toHaveValue(definition.documentation);
-  await expect(panel.getByRole("textbox", { name: "Function documentation" })).not.toBeEditable();
   // Nothing ran on opening or on Mod+Enter, and the server still has one version.
-  await expect(panel.getByRole("region", { name: "Test results" })).not.toContainText("Passed");
+  await expect(panel.locator(".fn-tests-out")).toHaveText("");
   const fns = (await op(page, "functions", {})).result;
   expect(fns.map((f: { name: string; versions: unknown[] }) => [f.name, f.versions.length])).toEqual([["MARGIN", 1]]);
   // The server refuses the viewer's publish too.

@@ -9,7 +9,7 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const HEADER_H = 32, ROW_H = 24;
+const HEADER_H = 24, ROW_H = 24;
 
 /** The fill handle of the current selection, found where the pointer turns into a crosshair
  *  along the bottom edge of row `r`. */

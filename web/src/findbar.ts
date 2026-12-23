@@ -7,6 +7,7 @@ import { clearError, el, toast, toastError } from "./ui";
 import { icon } from "./icons";
 import { formatCount } from "./format";
 import type { FindHit, FindResult } from "./protocol";
+import { selectBox } from "./shell/dropdown";
 
 export interface FindProvider {
   label: string;
@@ -36,7 +37,7 @@ export class FindBar {
   private count = el("span", { class: "find-count", role: "status", "aria-live": "polite" });
   private caseBtn = el("button", { class: "icon-btn find-case", type: "button", title: "Match case", "aria-label": "Match case", "aria-pressed": "false" }, "Aa");
   private replaceRow = el("div", { class: "find-replace", hidden: true });
-  private column = el("select", { "aria-label": "Replace in column" }) as HTMLSelectElement;
+  private column = selectBox({ "aria-label": "Replace in column" });
   private replacement = el("input", { type: "text", placeholder: "Replace with", "aria-label": "Replace with" }) as HTMLInputElement;
   private applyBtn = el("button", { class: "btn btn-primary", type: "button", disabled: true }, "Replace all");
   private matchCase = false;
@@ -58,12 +59,12 @@ export class FindBar {
   }
 
   constructor(private onClose: () => void) {
-    const prev = el("button", { class: "icon-btn", type: "button", title: "Previous match (Shift+Enter)", "aria-label": "Previous match" }, icon("chevron", 14));
+    const prev = el("button", { class: "icon-btn", type: "button", title: "Previous match (Shift+Enter)", "aria-label": "Previous match" }, icon("chevron"));
     prev.classList.add("find-prev");
-    const next = el("button", { class: "icon-btn", type: "button", title: "Next match (Enter)", "aria-label": "Next match" }, icon("chevron", 14));
+    const next = el("button", { class: "icon-btn", type: "button", title: "Next match (Enter)", "aria-label": "Next match" }, icon("chevron"));
     next.classList.add("find-next");
     const toggle = el("button", { class: "icon-btn", type: "button", title: "Replace (⌘H)", "aria-label": "Show replace", "aria-expanded": "false" }, "⇄");
-    const close = el("button", { class: "icon-btn", type: "button", title: "Close (Esc)", "aria-label": "Close find" }, icon("x", 14));
+    const close = el("button", { class: "icon-btn", type: "button", title: "Close (Esc)", "aria-label": "Close find" }, icon("x"));
     const preview = el("button", { class: "btn", type: "button" }, "Preview");
     const undo = el("button", { class: "btn btn-ghost", type: "button" }, "Undo replace");
     const one = el("button", { class: "btn", type: "button" }, "Replace");
@@ -162,7 +163,7 @@ export class FindBar {
     if (show && r && !r.columns) this.count.textContent = "";
     if (show && r && r.columns) {
       const cols = r.columns();
-      this.column.replaceChildren(...cols.map((c) => el("option", { value: c }, c)));
+      this.column.setOptions(...cols.map((c) => el("option", { value: c }, c)));
       const a = this.provider!.active();
       const here = this.provider!.columnName?.(a.c);
       if (here && cols.includes(here)) this.column.value = here;

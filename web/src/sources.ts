@@ -7,38 +7,71 @@
 // turned on and on every review page). The connection's credentials stay on the server;
 // nothing here ever sees them.
 
+import { features } from "./features";
 import { withStepUp } from "./agents";
 import { http, seg } from "./api";
 import { formatCount } from "./format";
-import type { LinkedTable, RefreshOutcome, SourceEntry } from "./protocol";
-import { confirmDialog, el, formDialog, panelDialog, refusal, toast, toastError } from "./ui";
+import type { LinkedTable, RefreshOutcome, SourceEntry, SourcePreview } from "./protocol";
+import { confirmDialog, el, formDialog, panelDialog, toast, toastError } from "./ui";
 
-type LinkConnection = { id: string; name: string; kind: string; can_write: boolean; guarantee: string };
+export type LinkConnection = { id: string; name: string; kind: string; can_write: boolean; guarantee: string };
+/** When a Table is refreshed: every so many minutes, or daily at `HH:MM` in a time zone; neither: on request. */
+export type Schedule = { every_minutes?: number; daily_at?: string; time_zone?: string };
+export type SendOutcome = { status: "sent" | "conflict" | "waiting" | "sign" | "unknown"; changeset: string; reason?: string };
+
+/** A schedule in words: "Every 15 minutes", "Hourly", "Daily at 09:00". */
+export function scheduleText(c: LinkedTable["control"]): string {
+  if (c.daily_at) return `Daily at ${c.daily_at}${c.time_zone && c.time_zone !== Intl.DateTimeFormat().resolvedOptions().timeZone ? ` (${c.time_zone.replace(/_/g, " ")})` : ""}`;
+  const m = c.refresh_minutes;
+  if (!m) return "Only when you ask";
+  return m === 60 ? "Hourly" : m % 1440 === 0 ? m === 1440 ? "Every 24 hours" : `Every ${m / 1440} days` : m % 60 === 0 ? `Every ${m / 60} hours` : `Every ${formatCount(m)} minutes`;
+}
+
 type Receipt = { seq: number; hash: string; kid: string };
 
 export const sourcesApi = {
   list: (wb: string) => http<LinkedTable[]>("GET", `/api/workbooks/${seg(wb)}/sources`),
   connections: (wb: string) => http<LinkConnection[]>("GET", `/api/workbooks/${seg(wb)}/sources/connections`),
   browse: (wb: string, connection: string) => http<SourceEntry[]>("GET", `/api/workbooks/${seg(wb)}/sources/browse?connection=${encodeURIComponent(connection)}`),
-  link: (wb: string, b: { connection: string; schema: string; table: string; name?: string; updated_column?: string; key?: string[] }) =>
+  /** The first rows and the columns of a table, files or a query, before anything is added. */
+  preview: (wb: string, b: { connection: string; schema: string } & ({ table: string } | { query: string })) =>
+    http<SourcePreview>("POST", `/api/workbooks/${seg(wb)}/sources/preview`, b),
+  link: (wb: string, b: { connection: string; schema: string; table?: string; query?: string; name?: string; updated_column?: string; key?: string[] }) =>
     http<{ table: { name: string; row_count: number }; link: LinkedTable["link"]; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources`, b),
   refresh: (wb: string, link: string, full = false) =>
     http<{ outcome: RefreshOutcome; snapshot: string; rows_read: number; source_rows: number; receipt?: Receipt }>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/refresh`, { full }),
   /** `isolation` (Postgres): how the rows a change only read are guarded at the source (`read_committed`: locked FOR SHARE; `serializable`). */
   writeback: (wb: string, link: string, enabled: boolean, isolation?: "read_committed" | "serializable") =>
     http<{ source: string; guarantee?: string; receipt?: Receipt }>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`, { enabled, isolation }),
-  schedule: (wb: string, link: string, every_minutes: number | null) => http<unknown>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/schedule`, { every_minutes }),
+  schedule: (wb: string, link: string, s: Schedule) => http<LinkedTable["control"]>("PUT", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/schedule`, s),
+  /** Stop the refresh that runs now. */
+  cancel: (wb: string, link: string) => http<{ cancelled: boolean }>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/cancel`),
+  /** What write-back still needs: a key, a write credential or the marker table. */
+  writebackNeeds: (wb: string, link: string) =>
+    http<{ source: string; guarantee: string; space: string; connection: string; kind: string; needs: "key" | "credential" | "marker" | null; why: string | null; ddl: string | null }>("GET", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/writeback`),
+  writeCredential: (space: string, connection: string, user: string, password: string) => http<unknown>("PUT", `/api/spaces/${seg(space)}/lake/${seg(connection)}/write-credential`, { user, password }),
+  marker: (wb: string, link: string) => http<{ created: boolean }>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/marker`),
+  /** Send everything that waits to the source: all of it, or nothing. */
+  /** `digest`: of the changes the person looked at. The server answers 409 when others wait by now. */
+  send: (wb: string, link: string, digest: string) => http<SendOutcome>("POST", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/send`, { digest }),
   unlink: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}`),
   /** Dismiss the flag that rows changed at the source outside the ledger. */
   dismissDrift: (wb: string, link: string) => http<void>("DELETE", `/api/workbooks/${seg(wb)}/sources/${seg(link)}/drift`),
 };
 
-const KIND_LABEL: Record<string, string> = {
-  postgres: "Postgres", snowflake: "Snowflake", bigquery: "BigQuery", salesforce: "Salesforce", google_sheets: "Google Sheets", excel_online: "Excel online",
+/** What a Table was read from, at its source. */
+export const placeOf = (l: LinkedTable["link"]): string =>
+  l.query ? `a query over ${l.schema}` : `${l.schema}${SHEETS.has(l.kind) ? " " : l.kind === "s3" ? "/" : "."}${l.source_table}`;
+
+export const KIND_LABEL: Record<string, string> = {
+  postgres: "Postgres", mysql: "MySQL", redshift: "Redshift", snowflake: "Snowflake", bigquery: "BigQuery", salesforce: "Salesforce", google_sheets: "Google Sheets", excel_online: "Excel online", s3: "S3", adbc: "ADBC",
 };
 
 /** Kinds whose linked tables are cell ranges with a header row. */
-const SHEETS = new Set(["google_sheets", "excel_online"]);
+export const SHEETS = new Set(["google_sheets", "excel_online"]);
+
+/** Kinds that are only read: the server takes no write credential for them. */
+export const READ_ONLY_KINDS = new Set(["s3", "adbc", "mysql", "redshift"]);
 
 /** Rows changed at the source outside the ledger, in a sentence: "3 rows changed, 1 went". */
 export function driftText(t: LinkedTable): string | null {
@@ -55,6 +88,7 @@ const driftTotal = (o: RefreshOutcome) => (o.drift ? o.drift.updated + o.drift.i
 
 /** After a refresh: how many rows changed at the source outside the ledger, if any. */
 function driftedText(o: RefreshOutcome): string {
+  if (!features().governance) return "";
   const n = driftTotal(o);
   return n ? `; ${formatCount(n)} row${n === 1 ? "" : "s"} changed at the source outside the ledger` : "";
 }
@@ -71,64 +105,44 @@ export function ago(ms: number): string {
 /** Freshness in a few words: "read 3 min ago" (with a warning when the last refresh failed). */
 export function freshness(t: LinkedTable): string {
   const read = `read ${ago(t.link.refreshed_at)}`;
-  if (t.control.drift) return `${read} · changed at the source outside the ledger`;
+  if (t.control.drift && features().governance) return `${read} · changed at the source outside the ledger`;
   if (t.control.reconcile) return `${read} · catching up with the source`;
   if (t.control.last_error) return `${read} · last refresh failed`;
   return read;
 }
 
-/** "Link a table…": pick a connection, then a table, object or cell range, then a name (and,
- *  for spreadsheets, the key column). */
-export async function linkTableDialog(workbook: string, opened: (table: string) => void): Promise<void> {
-  let conns: LinkConnection[];
-  try { conns = await sourcesApi.connections(workbook); } catch (e) { toastError(e); return; }
-  if (!conns.length) {
-    toast("This space has no connection to link from yet. A space owner adds one in Lake connections.", "info", 6000);
-    return;
-  }
-  const pick = conns.length === 1 ? { connection: conns[0].id } : await formDialog("Link a table", [
-    { name: "connection", label: "Connection", type: "select", options: conns.map((c) => ({ value: c.id, label: `${c.name} · ${KIND_LABEL[c.kind] ?? c.kind}` })) },
-  ], "Next");
-  if (!pick) return;
-  const conn = conns.find((c) => c.id === pick.connection);
-  const kind = conn?.kind ?? "postgres";
-  let entries: SourceEntry[];
-  try { entries = await sourcesApi.browse(workbook, pick.connection); } catch (e) { toastError(e); return; }
-  if (!entries.length) { toast("The connection's read credential reaches no table.", "info"); return; }
-  const sheets = SHEETS.has(kind);
-  const label = (e: SourceEntry) => sheets
-    ? `${e.schema} · ${e.table}${e.estimated_rows >= 0 ? ` · about ${formatCount(e.estimated_rows)} rows` : ""}`
-    : `${e.schema}.${e.table} · ${e.kind.replace("_", " ")}${e.key.length ? ` · key ${e.key.join(", ")}` : " · no key"}${e.estimated_rows >= 0 ? ` · about ${formatCount(e.estimated_rows)} rows` : ""}`;
-  const fields = [
-    { name: "source", label: sheets ? "Sheet" : kind === "salesforce" ? "Object" : "Table or view", type: "select" as const, options: entries.map((e, i) => ({ value: String(i), label: label(e) })) },
-    ...(sheets ? [{ name: "range", label: "Cell range", placeholder: "e.g. A1:F", hint: "The first row holds the column names. Leave the end row off (A1:F) so new rows are read too." }] : []),
-    { name: "name", label: "Name in this workbook (optional)", placeholder: "the source's name" },
-    ...(kind === "postgres" ? [{ name: "updated_column", label: "Updated-at column (optional)", placeholder: "e.g. updated_at",
-      hint: "A column the source sets when a row changes. Refreshes then read only changed rows. Without one, a table is read by transaction (Postgres 13 and later) or whole." }] : []),
-    ...(kind === "postgres" ? [] : [{ name: "key", label: sheets ? "Key column" : "Key columns (optional)", placeholder: sheets ? "e.g. id" : kind === "salesforce" ? "Id, or an external id field" : "the declared key",
-      hint: sheets ? "A column whose values are filled and distinct in every row. Needed to write changes back." : kind === "salesforce" ? "New records can be written back only with an external id key." : "Comma-separated. The warehouse does not enforce keys; the values must be distinct." }]),
-  ];
-  const v = await formDialog(`Link a ${KIND_LABEL[kind] ?? ""} ${sheets ? "range" : kind === "salesforce" ? "object" : "table"}`.replace("  ", " "), fields, "Link", (vals) => refusal(async () => {
-    const e = entries[Number(vals.source)];
-    const table = sheets ? (vals.range?.trim() || e.table) : e.table;
-    const key = (vals.key ?? "").split(",").map((k) => k.trim()).filter(Boolean);
-    const out = await sourcesApi.link(workbook, { connection: pick.connection, schema: e.schema, table, name: vals.name.trim() || undefined, updated_column: vals.updated_column?.trim() || undefined, key });
-    toast(`Linked ${e.schema}${sheets ? " " : "."}${table} as ${out.table.name}: ${formatCount(out.table.row_count)} rows${out.receipt ? `, receipt #${out.receipt.seq}` : ""}`, "success");
-    opened(out.table.name);
-  }));
-  void v;
+/** Why a source could not be read, in words for the person who typed its address. */
+export function plainSourceError(e: unknown, source = "The database"): string {
+  const text = e instanceof Error ? e.message : String(e);
+  const missing = /has no table or view (\S+) this connection may read/i.exec(text) ?? /(\S+) has no columns this connection may read/i.exec(text) ?? /relation "([^"]+)" does not exist/i.exec(text);
+  if (missing) return `${source} has no table ${missing[1]}, or this user may not read it.`;
+  if (/private, loopback or link-local/i.test(text)) return "This server does not connect to this address: it is on a private network, or on the server itself. To allow it, start the server with --allow-private-lake-endpoints.";
+  if (/without TLS/i.test(text)) return "Without encryption, your password and data could be read on the way. Turn encryption on.";
+  if (/does not resolve/i.test(text)) return "No server was found at this host. Check the spelling, or your network.";
+  if (/connection refused/i.test(text)) return "The host answered, but no database listens on this port. Check the host and the port.";
+  if (/took longer than|did not answer in time/i.test(text)) return "The database did not answer in time. Check the host and the port, and that a firewall lets this server in.";
+  const denied = /Access denied for user .* to database '([^']+)'/i.exec(text) ?? /Unknown database '([^']+)'/i.exec(text);
+  if (denied) return `There is no database ${denied[1]}, or this user may not read it.`;
+  if (/does not offer encryption/i.test(text)) return "This database does not offer encryption. Turn it on at the database, or connect without encryption if the database is on your own network.";
+  if (/certificate was not accepted/i.test(text)) return "The database's certificate was not accepted. If it uses a certificate of its own, the connection needs that certificate. The host must be the name in it.";
+  if (/authentication failed|Access denied for user/i.test(text)) return "The database did not accept this user and password.";
+  return text;
+}
+
+/** Ask before letting go of a source. The caller unlinks. */
+export function disconnectDialog(t: LinkedTable, lost = ""): Promise<boolean> {
+  return confirmDialog(`Disconnect ${t.link.table}?`, `${lost ? `${lost} ` : ""}The rows stay in this workbook and you can edit them. They are no longer refreshed from ${KIND_LABEL[t.link.kind] ?? "the source"}, which is not changed. Disconnecting cannot be undone, but you can add the table again with Get data.`, "Disconnect");
 }
 
 /** One linked table in the dialog: source, freshness, schedule, write-back and actions. */
 function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boolean, redraw: () => Promise<void>, near: HTMLElement): HTMLElement {
-  const sheets = SHEETS.has(t.link.kind);
-  const source = `${t.connection_name ?? "a revoked connection"}: ${t.link.schema}${sheets ? " " : "."}${t.link.source_table}`;
+  const source = `${t.connection_name ?? "a revoked connection"}: ${placeOf(t.link)}`;
   const key = t.link.columns.filter((c) => c.key).map((c) => c.source);
   const facts = [
     `${KIND_LABEL[t.link.kind] ?? t.link.kind}`,
     `${formatCount(t.link.source_rows)} rows at the source`,
     `read ${ago(t.link.refreshed_at)} (${t.link.refresh_mode})`,
-    t.control.refresh_minutes ? `refreshed every ${t.control.refresh_minutes} min` : "refreshed on request",
+    t.control.paused ? "schedule paused" : t.control.refresh_minutes || t.control.daily_at ? `refreshes: ${scheduleText(t.control).toLowerCase()}` : "refreshed on request",
     key.length ? `key ${key.join(", ")}` : "no key: read whole",
     ...(t.control.writeback ? [t.control.isolation === "serializable" ? "rows read: serializable" : "rows read: locked FOR SHARE"] : []),
   ];
@@ -155,11 +169,11 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
       ], "Save");
       if (!v) return;
       const n = v.every.trim() ? Number(v.every) : null;
-      await sourcesApi.schedule(workbook, t.link.id, n);
+      await sourcesApi.schedule(workbook, t.link.id, n ? { every_minutes: n } : {});
       toast(n ? `${t.link.table} is refreshed every ${n} min` : `${t.link.table} is refreshed on request only`, "success");
     }));
   }
-  if (owner && !t.link.view && key.length) {
+  if (features().governance && owner && !t.link.view && key.length && !READ_ONLY_KINDS.has(t.link.kind)) {
     actions.push(t.control.writeback
       ? act("Stop write-back", async () => {
         if (!(await confirmDialog(`Stop writing ${t.link.table} back?`, `Approved changes to ${t.link.table} will change only this workbook's copy, and the next refresh replaces them.`, "Stop write-back"))) return;
@@ -186,8 +200,8 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
       }));
   }
   if (editor) {
-    actions.push(act("Unlink", async () => {
-      if (!(await confirmDialog(`Unlink ${t.link.table}?`, "The table stays as it is; it is no longer refreshed or written back.", "Unlink"))) return;
+    actions.push(act("Disconnect…", async () => {
+      if (!(await disconnectDialog(t))) return;
       await sourcesApi.unlink(workbook, t.link.id);
     }));
   }
@@ -208,7 +222,7 @@ function linkRow(workbook: string, t: LinkedTable, editor: boolean, owner: boole
  *  when it was found, and who and when are unknown. Editors dismiss it once they looked. */
 function driftNote(workbook: string, t: LinkedTable, editor: boolean, redraw: () => Promise<void>, near: HTMLElement): HTMLElement | null {
   const d = t.control.drift;
-  if (!d) return null;
+  if (!d || !features().governance) return null;
   const keys = d.keys.slice(0, 12).map((k) => `${k.key} (${k.kind})`).join(", ");
   const more = d.updated + d.inserted + d.deleted > 12 ? ", …" : "";
   return el("div", { class: "check-detail rv-margin-note", role: "note" },
@@ -220,17 +234,19 @@ function driftNote(workbook: string, t: LinkedTable, editor: boolean, redraw: ()
     } }, "Dismiss")) : null);
 }
 
-/** "Linked tables…": every linked table of the workbook. `editor`: may refresh, schedule and
+/** "Connected Tables…": every linked table of the workbook. `editor`: may refresh, schedule and
  *  unlink; `owner`: may turn write-back on and off. */
-export function linkedTablesDialog(workbook: string, editor: boolean, owner: boolean, opened: (table: string) => void): void {
-  panelDialog("Linked tables", async (body) => {
+export function linkedTablesDialog(workbook: string, editor: boolean, owner: boolean, add: () => void): void {
+  panelDialog("Connected Tables", async (body, close) => {
     const draw = async () => {
       const all = await sourcesApi.list(workbook);
       const list = all.length ? el("ul", { class: "check-list" }, ...all.map((t) => linkRow(workbook, t, editor, owner, draw, body)))
-        : el("p", { class: "muted" }, "No linked tables yet.");
-      const add = el("div", { class: "dialog-actions" }, el("button", { class: "btn", type: "button", onclick: () => void linkTableDialog(workbook, (n) => { opened(n); void draw(); }) }, "Link a table…"));
-      body.replaceChildren(...(editor ? [list, add] : [list]));
+        : el("p", { class: "muted" }, "No connected Tables yet.");
+      const actions = el("div", { class: "dialog-actions" }, el("button", { class: "btn", type: "button", onclick: () => { close(); add(); } }, "Get data…"));
+      body.replaceChildren(...(editor ? [list, actions] : [list]));
     };
     await draw();
-  }, { lede: "Tables read from a database, a warehouse, Salesforce or a spreadsheet. A refresh merges the source's rows by key; with write-back on, approved changes go to the source first, with the guarantee each source allows." });
+  }, { lede: features().governance
+    ? "Tables read from a database, a warehouse, Salesforce or a spreadsheet. A refresh merges the source's rows by key; with write-back on, approved changes go to the source first, with the guarantee each source allows."
+    : "Tables read from a database. A refresh brings in what changed there; nothing is written back." });
 }

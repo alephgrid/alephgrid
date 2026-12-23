@@ -8,6 +8,7 @@ import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
 import type { Guard, Scorecard, Trust, TrustPolicy } from "./protocol";
 import { el, formDialog, openModal, panelDialog, refusal, toast, toastError } from "./ui";
+import { selectBox } from "./shell/dropdown";
 
 /** A writer's record against what it would overwrite, as the review page reads it. */
 export type OverwriteView = {
@@ -155,7 +156,7 @@ export function scorecardsDialog(space: SpaceListing): void {
   panelDialog("Approver scorecards", async (body) => {
     const draw = async (days: number) => {
       const r = await trustApi.approvers(space.id, days);
-      const pick = el("select", { "aria-label": "Period" }, ...[30, 90, 365].map((d) => el("option", { value: String(d) }, `last ${d} days`))) as HTMLSelectElement;
+      const pick = selectBox({ "aria-label": "Period" }, ...[30, 90, 365].map((d) => el("option", { value: String(d) }, `last ${d} days`)));
       pick.value = String(r.days);
       pick.addEventListener("change", () => void draw(Number(pick.value)).catch((e) => toastError(e, body)));
       const rows = r.approvers.map((s) => el("tr", {},
@@ -165,7 +166,7 @@ export function scorecardsDialog(space: SpaceListing): void {
         el("td", { class: `mono ${s.held_rate !== undefined && s.held_rate !== null && s.held_rate < 0.9 ? "check-fail" : ""}` },
           s.held_rate !== undefined && s.held_rate !== null ? `${pct(s.held_rate)} (${s.reverted_after} reverted, ${s.overwritten_after} overwritten)` : "—"),
         el("td", { class: "mono" }, s.approved ? `${s.sampled} of ${s.approved}` : "—"),
-        el("td", { class: `mono ${s.approved && s.quick / s.approved > 0.5 ? "sample-warn" : ""}` }, s.approved ? `${s.quick} of ${s.approved}` : "—"),
+        el("td", { class: `mono ${s.approved && s.quick / s.approved > 0.5 ? "sample-warn" : ""}`, title: s.approved && s.quick / s.approved > 0.5 ? "More than half of the approvals were quick" : false }, s.approved ? `${s.quick} of ${s.approved}` : "—"),
         el("td", { class: "mono" }, s.median_seconds !== undefined && s.median_seconds !== null ? `${Math.round(s.median_seconds)} s` : "—")));
       body.replaceChildren(
         el("p", { class: "dialog-lede" }, "Each person who decides on agents' changes: how many they decided, how often what they approved held (it was not reverted, or overwritten by a person within the window), how often they checked a sample first, and how many approvals came within a minute of the proposal."),

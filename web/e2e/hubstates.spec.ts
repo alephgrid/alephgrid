@@ -2,7 +2,7 @@
 // workbook that is gone or out of reach, and the list state (search, sort, scope) kept.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -35,7 +35,7 @@ test("U.03b: the hub shows a placeholder while loading, a failure with Try again
   await page.unroute("**/api/workbooks");
 
   // Search, sort, then open a workbook.
-  await page.getByRole("combobox", { name: "Sort by" }).selectOption("name");
+  await choose(page.getByRole("combobox", { name: "Sort by" }), "Name");
   await page.getByRole("searchbox", { name: "Search workbooks" }).fill("ap");
   await expect(names(page)).toHaveText(["Apple", "Apricot"]);
   await page.locator("a.wb-name", { hasText: "Apricot" }).click();
@@ -52,7 +52,7 @@ test("U.03b: the hub shows a placeholder while loading, a failure with Try again
   await page.unroute("**/api/workbooks");
   await alert.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("searchbox", { name: "Search workbooks" })).toHaveValue("ap");
-  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveValue("name");
+  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveText("Name");
   await expect(names(page)).toHaveText(["Apple", "Apricot"]);
 });
 

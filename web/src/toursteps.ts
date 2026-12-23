@@ -6,6 +6,8 @@
 
 import { appPath } from "./base";
 import { api } from "./api";
+import { features } from "./features";
+import { SAMPLE_LABEL } from "./sample";
 import { tour, type TourStep } from "./tour";
 
 const $ = (selector: string) => document.querySelector<HTMLElement>(selector);
@@ -13,7 +15,7 @@ const withText = (selector: string, text: string) => [...document.querySelectorA
 
 const atHub = () => appPath() === "/";
 // The hub is ready once its Get started panel has decided what to show (it asks the server).
-const hubLoading = () => (atHub() && !$(".home-layout:not(.home-loading) .home-start[data-ready]") ? "Loading your workbooks…" : null);
+const hubLoading = () => (atHub() && !$(".home-local") && !$(".home-layout:not(.home-loading) .home-start[data-ready]") ? "Loading your workbooks…" : null);
 const atWorkbook = () => /^\/w\/[^/]+/.test(appPath());
 const atInbox = () => appPath() === "/review";
 /** The sample change's page once it exists, else any change's page. */
@@ -23,9 +25,12 @@ const atChange = () => {
 };
 const shown = (e: HTMLElement | null) => !!e && !e.hidden && e.offsetParent !== null;
 
-const tableOpen = () => !!$(".kind-badge.kind-table:not([hidden])");
-const sqlButton = () => $('.toolbar button[aria-label="SQL"]');
-const sqlOff = () => !shown(sqlButton());
+const tableOpen = () => !!$(".toolbar[data-table]");
+/** The SQL tool stands in the panel under "More tools", which is closed until the person opens it. */
+const sqlTool = () => $('.toolbar button[aria-label="SQL"], .tool-overflow button[aria-label="SQL"]');
+const sqlOff = () => { const tool = sqlTool(); return !tool || tool.hidden; };
+const sqlButton = () => (shown(sqlTool()) ? sqlTool() : $(".toolbar .tool-more"));
+const openSql = () => (shown(sqlTool()) ? "Click SQL" : "Click More tools, then SQL");
 const sqlPanel = () => $(".sql-workspace");
 const sqlResult = () => $(".sql-results .result-table") ?? $(".sql-results .sql-error");
 /** The owner's way to agent connections on the hub (Get started), shown while the tour runs. */
@@ -41,9 +46,9 @@ const state = (s: string) => !!$(`.rv-head .state-chip.state-${s}`);
 const workbookLoading = () => {
   if (!atWorkbook()) return null;
   if (!$(".workbook") || $(".toolbar.toolbar-loading")) return "Opening the workbook…";
-  // A table, a sheet or the empty workbook card: anything else is still loading (sample data
+  // A sheet or the empty workbook card: anything else is still loading (sample data
   // takes a few seconds to generate).
-  if (!tableOpen() && !$(".kind-badge.kind-sheet:not([hidden])") && !$(".grid-wrap .empty")) return "Opening the table…";
+  if (!$(".toolbar[data-open]") && !$(".grid-wrap .empty")) return "Opening the sheet…";
   return null;
 };
 const workbookPath = () => tour.note("workbook");
@@ -58,9 +63,9 @@ export const TOUR_STEPS: TourStep[] = [
     waiting: hubLoading,
     target: () => $('[data-tour="sample-data"]') ?? $(".wb-row .wb-name"),
     text: () => $('[data-tour="sample-data"]')
-      ? "Work starts with data: a CSV, Parquet, JSON or Excel file of any size, kept on this server. For this tour, use sample data: ten million US flights."
+      ? "Work starts with data: a CSV, Parquet, JSON or Excel file of any size, kept on this server. For this tour, use the sample: ten million US flights."
       : "Work starts with data. Open a workbook that has a table to go on.",
-    ask: () => ($('[data-tour="sample-data"]') ? "Click Try sample data." : "Click a workbook."),
+    ask: () => ($('[data-tour="sample-data"]') ? `Click “${SAMPLE_LABEL}”.` : "Click a workbook."),
     done: () => {
       if (!atWorkbook()) return false;
       tour.remember("workbook", appPath());
@@ -76,11 +81,11 @@ export const TOUR_STEPS: TourStep[] = [
     waiting: workbookLoading,
     target: () => (tableOpen() ? $(".grid-wrap") : $(".footer .tabs")),
     text: () => {
-      if (!tableOpen()) return "No table is open in this workbook. Open one from the tabs below the grid, or go back to your workbooks and start with sample data.";
-      const rows = $(".row-count")?.textContent?.trim();
+      if (!tableOpen()) return "The open sheet has no Table. Open one that has from the tabs below the grid, or go back to your workbooks and start with the sample.";
+      const rows = $(".row-count .row-count-text")?.textContent?.trim();
       return `This table has ${rows || "many rows"}. The grid fetches only the rows on screen, so a table of any size opens at once, and sorting and filtering run on the server.`;
     },
-    ask: () => (tableOpen() ? null : "Open a table."),
+    ask: () => (tableOpen() ? null : "Open a sheet with a Table."),
   },
   {
     id: "sql",
@@ -92,7 +97,7 @@ export const TOUR_STEPS: TourStep[] = [
     skip: sqlOff,
     target: sqlButton,
     text: () => "SQL is optional: everything in the grid works without it. A query reads the workbook's tables on the server and never changes them.",
-    ask: () => "Click SQL.",
+    ask: () => `${openSql()}.`,
     done: () => atWorkbook() && !!sqlPanel(),
   },
   {
@@ -108,7 +113,7 @@ export const TOUR_STEPS: TourStep[] = [
     text: () => (sqlPanel()
       ? "The editor starts with a first query: it groups the table by a text column and counts the rows. Run it as it is, or change it first."
       : "The SQL workspace is closed."),
-    ask: () => (sqlPanel() ? "Click Run." : "Click SQL to open it again."),
+    ask: () => (sqlPanel() ? "Click Run." : `${openSql()} to open it again.`),
     done: () => atWorkbook() && !!sqlResult(),
   },
   {
@@ -137,7 +142,7 @@ export const TOUR_STEPS: TourStep[] = [
     // Only a space's owner connects agents: without a space of their own, the sample shows it.
     skip: () => !agentsButton() && !agentsDialog(),
     target: agentsButton,
-    text: () => "An agent is an MCP client, such as Claude, that reads your workbooks and proposes changes. It never writes: every change waits for a person to sign it off.",
+    text: () => "An agent is an MCP client, such as Claude, that reads your workbooks and changes them within limits. Unless a workbook is set otherwise, small changes apply at once and can be undone; deletions and large overwrites wait for a person to sign them off.",
     ask: () => "Click Agent connections.",
     done: () => !!agentsDialog(),
   },
@@ -270,4 +275,12 @@ export const TOUR_STEPS: TourStep[] = [
   },
 ];
 
-tour.define(TOUR_STEPS);
+/** Without Review the story ends with the result of the query. */
+export function defineTour(): void {
+  const end = TOUR_STEPS.findIndex((s) => s.id === "agents");
+  tour.define(features().review ? TOUR_STEPS : [
+    ...TOUR_STEPS.slice(0, end - 1),
+    { id: "result", title: "Read the result", place: "the workbook", here: () => true, target: () => $(".sql-workspace .sql-status"), finish: true,
+      text: () => "The query ran over every row on the server, and only the result came to your browser. Help, Take the tour shows this again." },
+  ]);
+}

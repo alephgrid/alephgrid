@@ -250,6 +250,8 @@ class Tour {
     this.observer = null;
     clearInterval(this.timer);
     cancelAnimationFrame(this.frame);
+    // Else a tour started again would wait for a frame that never comes.
+    this.frame = 0;
     window.removeEventListener("scroll", this.onViewport, true);
     window.removeEventListener("resize", this.onViewport);
     window.removeEventListener("popstate", this.onViewport);

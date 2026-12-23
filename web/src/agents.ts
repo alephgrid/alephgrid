@@ -13,6 +13,7 @@ import { shortDay, shortStamp } from "./format";
 import { LABELS, labelChip, labelName } from "./labels";
 import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
 import { recordDialog, recordLine, trustApi } from "./trust";
+import { selectBox } from "./shell/dropdown";
 
 /** Run `f`; if the server asks the person to confirm it is them, ask for their password once and retry. */
 export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
@@ -94,6 +95,9 @@ async function limitsDialog(c: AgentConnection, done: () => void): Promise<void>
 }
 
 // ------------------------------------------------------------- exposure budgets (track F)
+
+/** The kind of a person's built-in assistant: an owner sees it here and can end it. */
+const ASSISTANT = "assistant";
 
 const KINDS: { value: ExposureKind; label: string }[] = [
   { value: "total", label: "A value of each change (an aggregate over its rows)" },
@@ -294,12 +298,12 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
   const fresh = el("div", {});
   const name = el("input", { placeholder: "e.g. Claude on my laptop", "aria-label": "Connection name", required: true }) as HTMLInputElement;
   const days = el("input", { type: "number", min: 1, max: 366, value: "30", "aria-label": "Days valid" }) as HTMLInputElement;
-  const maxLabel = el("select", { "aria-label": "Highest column label it reads" }, ...LABELS.map((l) => el("option", { value: l.value }, l.name))) as HTMLSelectElement;
+  const maxLabel = selectBox({ "aria-label": "Highest column label it reads" }, ...LABELS.map((l) => el("option", { value: l.value }, l.name)));
   maxLabel.value = "internal";
   const rowsBudget = el("input", { type: "number", min: 0, placeholder: "server default", "aria-label": "Rows per day" }) as HTMLInputElement;
   const mbBudget = el("input", { type: "number", min: 0, placeholder: "server default", "aria-label": "Megabytes per day" }) as HTMLInputElement;
-  const scope = el("select", { "aria-label": "Workbooks it may read" },
-    el("option", { value: "all" }, "Every workbook in this space"), el("option", { value: "some" }, "Only these workbooks…")) as HTMLSelectElement;
+  const scope = selectBox({ "aria-label": "Workbooks it may read" },
+    el("option", { value: "all" }, "Every workbook in this space"), el("option", { value: "some" }, "Only these workbooks…"));
   const boxes = workbooks.map((w) => ({ w, box: el("input", { type: "checkbox", "aria-label": w.name }) as HTMLInputElement }));
   const picks = el("div", { class: "pick-list", hidden: true, role: "group", "aria-label": "Workbooks" },
     ...(boxes.length ? boxes.map(({ w, box }) => el("label", { class: "pick-item" }, box, w.name)) : [el("p", { class: "muted" }, "No workbooks in this space yet.")]));
@@ -319,7 +323,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
 
   const render = async () => {
     let all: AgentConnection[] = [];
-    try { all = (await api.agents()).filter((c) => c.space_id === space.id); } catch (e) { error.textContent = (e as Error).message; }
+    try { all = (await api.agentsAndAssistants()).filter((c) => c.space_id === space.id && !(c.kind === ASSISTANT && c.revoked_at)); } catch (e) { error.textContent = (e as Error).message; }
     const label = (c: AgentConnection) => c.workbooks ? c.workbooks.map((id) => workbooks.find((w) => w.id === id)?.name ?? id).join(", ") : "every workbook";
     const usageCells = new Map<string, HTMLElement>();
     list.replaceChildren(...(all.length ? all.map((c) => el("div", { class: "member-row agent-row", role: "row" },
@@ -335,10 +339,12 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Activity of ${c.name}`, onclick: () => activityDialog(c) }, "Activity"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Record of ${c.name}`, title: "How often its changes were kept", onclick: () => recordDialog(c.name, c.id, workbooks) }, "Record"),
         el("button", { class: "btn btn-small", type: "button", "aria-label": `Proposals of ${c.name}`, onclick: () => proposalsDialog(c, workbooks, () => void render()) }, "Proposals"),
-        c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Limits of ${c.name}`, title: `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
-        c.revoked_at || !c.scopes.includes("propose") ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Exposure budgets of ${c.name}`, title: `What ${c.name}'s changes may move`, onclick: () => exposureDialog(c, workbooks, () => void render()) }, "Exposure"),
+        c.revoked_at || c.kind === ASSISTANT ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Limits of ${c.name}`, title: `What ${c.name} may read`, onclick: () => void limitsDialog(c, () => void render()) }, "Limits"),
+        c.revoked_at || c.kind === ASSISTANT || !c.scopes.includes("propose") ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Exposure budgets of ${c.name}`, title: `What ${c.name}'s changes may move`, onclick: () => exposureDialog(c, workbooks, () => void render()) }, "Exposure"),
         c.revoked_at ? null : el("button", { class: "btn btn-small", type: "button", "aria-label": `Revoke ${c.name}`, onclick: async () => {
-          if (!(await confirmDialog(`Revoke “${c.name}”?`, "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
+          if (!(await confirmDialog(`Revoke “${c.name}”?`, c.kind === ASSISTANT
+            ? "This person’s assistant stops at once and stays ended in this workbook. To let everyone use it again, turn the assistant off and on in the workbook."
+            : "The agent loses access at once, its results included.", "Revoke", () => api.revokeAgent(c.id)))) return;
           await render();
         } }, "Revoke"))))
       : [el("p", { class: "muted agents-empty" }, "No agent connections yet.", " Create one below; its token is shown once, with setup lines for Claude Code and other MCP clients.")]));
@@ -371,7 +377,7 @@ export function agentsDialog(space: SpaceListing, workbooks: { id: string; name:
   const close = el("button", { class: "btn", type: "button" }, "Close");
   const dialog = el("div", { class: "dialog wide agents-dialog" },
     el("h2", {}, `Agent connections · ${space.name}`),
-    el("p", { class: "dialog-lede" }, "An agent, an MCP client such as Claude, reads the workbooks here and proposes changes. It never writes: each proposal waits in Review until a person signs it off. Columns labelled above a connection's label reach it masked, and each connection has a daily read budget. What the agent reads goes to its model provider, under that provider's terms."),
+    el("p", { class: "dialog-lede" }, "An agent, an MCP client such as Claude, reads the workbooks here and changes them within limits. Unless a workbook is set otherwise, small changes apply at once and can be undone; deletions and large overwrites wait in Review until a person signs them off. Columns labelled above a connection's label reach it masked, and each connection has a daily read budget. What the agent reads goes to its model provider, under that provider's terms."),
     fresh, list,
     el("section", { class: "agents-new", "aria-label": "New connection" }, el("h3", {}, "New connection"), form, error),
     el("div", { class: "dialog-actions" }, headless, close));

@@ -101,6 +101,8 @@ export type ChangesetView = {
   in_flight?: InFlight;
   /** The agent's and the deciding person's names, for reading (ids stay in proposer/decided_by). */
   proposer_name?: string | null; decided_by_name?: string | null;
+  /** People beside the proposer who typed some of a change to a source. */
+  author_names?: string[];
 };
 
 /** `GET …/reads`: the read proof for people. */

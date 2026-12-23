@@ -1,11 +1,9 @@
-// U.04a: the list of every table and sheet, opened from the tab bar: type to narrow it, arrow
+// U.04a: the list of every sheet, opened from the tab bar: type to narrow it, arrow
 // keys to move, Enter to open. It finds a sheet without scrolling through the tabs.
 
-import { icon } from "./icons";
 import { el } from "./ui";
 
 export interface SheetListItem {
-  kind: "table" | "sheet";
   name: string;
   /** Shown after the name (row count, for instance). */
   detail?: string;
@@ -20,13 +18,13 @@ export function sheetList(anchor: HTMLElement, items: SheetListItem[]): void {
   document.querySelector(".sheet-list")?.remove();
   const id = `sheet-list-${++seq}`;
   const search = el("input", {
-    type: "search", class: "sheet-list-search", placeholder: "Find a sheet or table",
-    role: "combobox", "aria-label": "Find a sheet or table", "aria-expanded": "true",
+    type: "search", class: "sheet-list-search", placeholder: "Find a sheet",
+    role: "combobox", "aria-label": "Find a sheet", "aria-expanded": "true",
     "aria-controls": `${id}-options`, "aria-autocomplete": "list", autocomplete: "off", spellcheck: false,
   });
-  const listbox = el("ul", { class: "sheet-list-options", role: "listbox", id: `${id}-options`, "aria-label": "Sheets and tables" });
+  const listbox = el("ul", { class: "sheet-list-options", role: "listbox", id: `${id}-options`, "aria-label": "Sheets" });
   const empty = el("p", { class: "sheet-list-empty", role: "status" });
-  const box = el("div", { class: "sheet-list", role: "dialog", "aria-label": "All sheets and tables" }, search, listbox, empty);
+  const box = el("div", { class: "sheet-list", role: "dialog", "aria-label": "All sheets" }, search, listbox, empty);
   let shown: SheetListItem[] = [];
   let highlight = 0;
 
@@ -51,10 +49,9 @@ export function sheetList(anchor: HTMLElement, items: SheetListItem[]): void {
       "aria-selected": item.active ? "true" : "false",
       onmousedown: (e: MouseEvent) => e.preventDefault(),
       onclick: () => choose(item),
-    }, el("span", { class: "tab-icon" }, icon(item.kind === "table" ? "table" : "sheet", 13)),
-      el("span", { class: "sheet-list-name" }, item.name),
+    }, el("span", { class: "sheet-list-name" }, item.name),
       item.detail ? el("span", { class: "sheet-list-detail" }, item.detail) : null)));
-    empty.textContent = shown.length ? "" : `No sheets or tables match “${search.value.trim()}”.`;
+    empty.textContent = shown.length ? "" : `No sheet matches “${search.value.trim()}”.`;
     empty.hidden = !!shown.length;
     if (shown.length) {
       search.setAttribute("aria-activedescendant", `${id}-${highlight}`);
@@ -81,7 +78,7 @@ export function sheetList(anchor: HTMLElement, items: SheetListItem[]): void {
   });
 
   document.body.append(box);
-  // Start on the open sheet or table.
+  // Start on the open sheet.
   highlight = Math.max(0, items.findIndex((i) => i.active));
   paint();
   const r = anchor.getBoundingClientRect();

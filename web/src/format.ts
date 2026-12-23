@@ -45,6 +45,14 @@ export function formatStat(v: CellValue | undefined): string {
   return m[1] + m[2].replace(/\B(?=(\d{3})+(?!\d))/g, sep) + (m[3] ? decimalSeparator() + m[3].slice(1) : "");
 }
 
+/** The same for a short line of text: at most two decimals. */
+export function shortStat(v: CellValue | undefined): string {
+  const long = typeof v === "string" && /^-?\d+\.\d{3,}$/.test(v), n = Number(v);
+  // Past 15 digits a double would change the whole part: drop the decimals from the text instead.
+  if (!long) return formatStat(v);
+  return Math.abs(n) < 1e13 ? grouped.format(n) : formatStat((v as string).replace(/(\.\d\d)\d+$/, "$1"));
+}
+
 function groupSeparator(): string {
   return new Intl.NumberFormat().formatToParts(1000).find((p) => p.type === "group")?.value ?? ",";
 }
@@ -86,7 +94,7 @@ export function bytes(n: number): string {
   return `${v < 10 && i ? v.toFixed(1) : Math.round(v)} ${units[i]}`;
 }
 
-const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 /** "1.2M", "35K": a count in compact notation. */
 export const formatCompact = (n: number): string => compact.format(n);
 

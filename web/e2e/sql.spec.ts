@@ -7,7 +7,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
-import { Server } from "./server";
+import { Server, moreTool, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -30,7 +30,7 @@ async function openSql(page: Page, wb: string): Promise<Locator> {
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   await expect(page.getByRole("tab", { name: /sales/ })).toBeVisible();
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const dialog = page.getByRole("region", { name: "SQL" });
   await expect(dialog).toBeVisible();
   // The schema has loaded once the table is listed.
@@ -88,7 +88,7 @@ test("browse the schema, insert a column by keyboard, bind a hostile parameter, 
   await page.keyboard.type(", region FROM sales WHERE region = $region ORDER BY id");
   const value = dialog.getByLabel("Value of $region");
   await expect(value).toBeVisible();
-  await expect(dialog.getByLabel("Type of $region")).toHaveValue("text");
+  await expect(dialog.getByLabel("Type of $region")).toHaveText("Text");
   await value.fill(HOSTILE);
   await editor.focus();
   await page.keyboard.press("ControlOrMeta+Enter");
@@ -111,7 +111,7 @@ test("browse the schema, insert a column by keyboard, bind a hostile parameter, 
   expect(sent.filter((m) => m.op === "query").at(-1)!.params).toEqual([{ name: "region", type: "text" }]);
   // A value that is not of its type is reported next to the parameters.
   await dialog.getByLabel("NULL").uncheck();
-  await dialog.getByLabel("Type of $region").selectOption("integer");
+  await choose(dialog.getByLabel("Type of $region"), "Integer");
   await value.fill("north");
   await run(page);
   await expect(page.locator(".sql-param-error")).toContainText("$region");
@@ -311,7 +311,7 @@ test("saved queries survive a reload, can be renamed, and keep their versions", 
   // After a reload the query is still listed; opening it restores text and parameters.
   await page.reload();
   await expect(page.getByRole("tab", { name: /sales/ })).toBeVisible();
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   // The unsaved draft (text and parameter values) is kept in this browser.
   await expect(editor).toHaveValue(v1);
   await expect(dialog.getByLabel("Value of $region")).toHaveValue("north");
@@ -368,7 +368,7 @@ test("a live query runs on open and turns stale when a source changes", async ({
   await dialog.getByRole("button", { name: "Save query" }).click();
   const save = page.getByRole("dialog", { name: "Save query" });
   await save.getByLabel("Name").fill("Total");
-  await save.getByLabel("Kind").selectOption("live");
+  await choose(save.getByLabel("Kind"), "Live query — opening it runs it on current data");
   await save.getByRole("button", { name: "Save" }).click();
   await expect(dialog.locator(".sql-saved", { hasText: "Total" })).toContainText("Live query");
 
@@ -409,26 +409,28 @@ test("a materialized table keeps exact values, survives a restart, and refreshes
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("ArrowRight");
+  // Row 1 is the header.
+  await page.keyboard.press("ArrowDown");
   await expect(page.locator(".formula-input")).toHaveValue("9007199254740993");
-  const banner = page.locator(".snapshot-banner");
-  await expect(banner).toContainText(/Snapshot of a query · computed at revision \d+/);
-  await expect(banner).toContainText("Up to date with its sources");
+  const banner = page.locator(".snapshot-chip");
+  await expect(banner).toContainText("Snapshot of a query");
+  await expect(banner).not.toHaveAttribute("data-stale");
 
   await server.stop("SIGTERM");
   await server.start();
   await page.reload();
   await page.getByRole("tab", { name: /region_totals/ }).click();
-  await expect(banner).toContainText(/Snapshot of a query · computed at revision \d+/);
+  await expect(banner).toContainText("Snapshot of a query");
   expect(await csvOf(wb, "region_totals")).toBe(expected(20));
 
   const client = await server.connect(wb);
   await client.call("sql_change", { sql: "UPDATE sales SET amount = amount + 1 WHERE region = 'south'" });
   client.close();
-  await expect(banner).toContainText("Stale: sales changed");
+  await expect(banner).toContainText("Out of date: sales changed");
   expect(await seriousViolations(page)).toEqual([]);
   await banner.getByRole("button", { name: "Refresh snapshot" }).click();
-  await expect(page.locator(".toast-success").last()).toContainText(/Refreshed region_totals: computed at revision \d+/);
-  await expect(banner).toContainText("Up to date with its sources");
+  await expect(page.locator(".toast-success").last()).toContainText("region_totals is up to date with its sources");
+  await expect(banner).not.toHaveAttribute("data-stale");
   expect(await csvOf(wb, "region_totals")).toBe(expected(21));
 });
 
@@ -448,15 +450,16 @@ test("a result larger than a sheet asks first: declining copies nothing, accepti
   await (await ask()).getByRole("button", { name: "Cancel" }).click();
   await expect(page.locator(".sql-status")).toHaveText("Nothing was copied.");
   const client = await server.connect(wb);
-  expect(await client.call("sheets")).toEqual([]);
+  // Only the Table's own sheet.
+  expect((await client.call<{ name: string }[]>("sheets")).map((s) => s.name)).toEqual(["sales"]);
 
   await (await ask()).getByRole("button", { name: "Copy first 1,000 rows" }).click();
   await expect(page.locator(".toast").last()).toContainText("Copied the first 1,000 rows of the query result");
-  await expect(page.locator(".kind-badge").first()).toHaveText("Sheet");
+  await expect(page.getByRole("grid", { name: "Sheet Query result" })).toBeVisible();
   const sheets = await client.call<{ name: string; rows: number }[]>("sheets");
-  expect(sheets.map((s) => s.name)).toEqual(["Query result"]);
+  expect(sheets.map((s) => s.name)).toEqual(["sales", "Query result"]);
   // A header row plus 1,000 values.
-  expect(sheets[0].rows).toBe(1001);
+  expect(sheets[1].rows).toBe(1001);
   client.close();
 });
 
@@ -468,7 +471,7 @@ test("export writes every row of the result, downloaded once", async ({ page }) 
   await expect(page.locator(".sql-notice")).toBeVisible();
   await dialog.getByRole("button", { name: "Export…" }).click();
   const exp = page.getByRole("dialog", { name: "Export the query result" });
-  await expect(exp.getByLabel("Format")).toHaveValue("csv");
+  await expect(exp.getByLabel("Format")).toHaveText(/CSV/);
   const downloading = page.waitForEvent("download");
   await exp.getByRole("button", { name: "Export" }).click();
   const download = await downloading;
@@ -527,6 +530,8 @@ test("refused statements change nothing; a change is applied only after confirma
   await expect(dialog).toBeHidden();
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
+  // Row 1 is the header, so the second record is row 3.
+  await page.keyboard.press("ArrowDown");
   await page.keyboard.press("ArrowDown");
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("ArrowRight");
@@ -563,8 +568,10 @@ test("the SQL workspace is accessible and works from the keyboard", async ({ pag
   await expect.poll(() => resultRows(page)).toEqual([["north", "10"], ["north", "30"], [HOSTILE, "40"]]);
   // The schema tree is reachable with Shift+Tab from the editor.
   await editor.focus();
-  await page.keyboard.press("Shift+Tab");
-  await expect(dialog.getByRole("treeitem", { name: "sales 4 rows" })).toBeFocused();
+  // (The question for the assistant and the saved queries stand between them.)
+  const tree = dialog.getByRole("treeitem", { name: "sales 4 rows" });
+  for (let i = 0; i < 6 && !(await tree.evaluate((e) => e === document.activeElement)); i++) await page.keyboard.press(`Shift+${tab}`);
+  await expect(tree).toBeFocused();
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("ArrowDown");
   await expect(dialog.getByRole("treeitem", { name: "id BIGINT" })).toBeFocused();
@@ -651,7 +658,7 @@ test("each run is kept in this browser's query history; opening one loads it wit
   // As in openSql: the toolbar gains the table's buttons once the table opens, which moves
   // the SQL button; a click in that moment can land beside it.
   await expect(page.getByRole("tab", { name: /sales/ })).toBeVisible();
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   await editor.fill("SELECT 0 AS zero");
   const resultsTab = tabs.getByRole("tab", { name: "Results" });
   await resultsTab.focus();
@@ -693,9 +700,9 @@ test("grid filters never change what SQL reads: the workspace says so and offers
   await pop.locator(".fp-item", { hasText: "south" }).getByRole("checkbox").uncheck();
   await pop.locator(".fp-item", { hasText: "DROP TABLE" }).getByRole("checkbox").uncheck();
   await pop.getByRole("button", { name: "Apply" }).click();
-  await expect(page.locator(".footer")).toContainText("2 rows");
+  await expect(page.locator(".footer")).toContainText("2 of 4 rows");
 
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const dialog = page.getByRole("region", { name: "SQL" });
   const scope = dialog.locator(".sql-scope");
   await expect(scope).toContainText("The grid shows sales filtered (2 of 4 rows).");
@@ -719,7 +726,7 @@ test("grid filters never change what SQL reads: the workspace says so and offers
   expect(check.rows.map((r) => r[0])).toEqual([1, 3]);
 
   // Clearing the grid's filter removes the note while SQL stays open.
-  await page.locator(".chips").getByRole("button", { name: "Remove filter" }).click();
+  await page.locator(".footer").getByRole("button", { name: "Clear filter" }).click();
   await expect(page.locator(".footer")).toContainText("4 rows");
   await expect(scope).toBeHidden();
 });

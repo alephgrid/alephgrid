@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { Server } from "./server";
+import { Server, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -17,6 +17,7 @@ async function activeCell(page: Page): Promise<{ ref: string; value: string }> {
   };
 }
 
+/** `row` counts sheet rows from 0: a Table's header is row 0, its first record row 1. */
 async function goTo(page: Page, row: number, col: number): Promise<void> {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
@@ -60,7 +61,7 @@ test("a workbook the server cannot open shows why, and Try again opens it once f
   restore();
   await page.getByRole("alert").getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("tab", { name: /t/ })).toBeVisible();
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "a · 1", value: "1" });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "A2", value: "1" });
   await expect(page.getByRole("alert")).toHaveCount(0);
 
   // Broken while open: the reconnect fails, the page says why over the grid, and Try
@@ -75,8 +76,8 @@ test("a workbook the server cannot open shows why, and Try again opens it once f
   await overlay.getByRole("button", { name: "Try again" }).click();
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 30_000 });
   await expect(overlay).toBeHidden();
-  await goTo(page, 1, 1);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "b · 2", value: "y" });
+  await goTo(page, 2, 1);
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "B3", value: "y" });
 });
 
 test("edits survive a server restart without a reload, including one made while it was down", async ({ page }) => {
@@ -90,18 +91,18 @@ test("edits survive a server restart without a reload, including one made while 
   const csv = () => server.exportCsv(wb, { table: "people" });
 
   await page.goto(`${server.url}/w/${wb}`);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "id · 1", value: "1" });
-  await typeInto(page, 1, 1, "Linus T.");
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "A2", value: "1" });
+  await typeInto(page, 2, 1, "Linus T.");
   await expect.poll(csv).toBe("id,name\n1,Ada\n2,Linus T.\n3,Grace\n");
   // Changes carry a mutation id, and existing rows are addressed by record id.
   expect(edits[0].mutation_id).toMatch(/^[0-9a-f-]{32,36}$/);
   expect(edits[0].edits[0].record).toEqual(expect.any(Number));
 
   await server.stop("SIGTERM");
-  await expect(page.locator(".toast", { hasText: "The server is restarting" })).toBeVisible();
+  await expect(page.locator(".toast", { hasText: "Alephgrid was stopped. This window reconnects" })).toBeVisible();
   await expect(page.locator(".status-dot.status-closed, .status-dot.status-connecting")).toBeVisible();
   // Typed while the server is down: kept, and sent once it is back.
-  await typeInto(page, 2, 1, "Grace H.");
+  await typeInto(page, 3, 1, "Grace H.");
   await server.start();
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 30_000 });
   await expect.poll(csv, { timeout: 30_000 }).toBe("id,name\n1,Ada\n2,Linus T.\n3,Grace H.\n");
@@ -110,10 +111,10 @@ test("edits survive a server restart without a reload, including one made while 
   expect(kept[0].mutation_id).not.toBe(edits[0].mutation_id);
 
   // A further edit on the reconnected page is saved too.
-  await typeInto(page, 0, 1, "Ada L.");
+  await typeInto(page, 1, 1, "Ada L.");
   await expect.poll(csv).toBe("id,name\n1,Ada L.\n2,Linus T.\n3,Grace H.\n");
-  await goTo(page, 2, 1);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "name · 3", value: "Grace H." });
+  await goTo(page, 3, 1);
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "B4", value: "Grace H." });
   await expect(page.locator(".toast-error")).toHaveCount(0);
 });
 
@@ -123,7 +124,7 @@ test("a long SQL query can be cancelled", async ({ page }) => {
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.getByRole("tab", { name: /t/ })).toBeVisible();
 
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const editor = page.locator(".sql-editor");
   await editor.fill("SELECT sum(i) FROM range(100000000000) r(i)");
   await page.getByRole("button", { name: "Run", exact: true }).click();
@@ -164,7 +165,7 @@ test("a panel opened while the connection is still being made loads once it open
     } as typeof WebSocket;
   });
   await page.goto(`${server.url}/w/${wb}`);
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const dialog = page.getByRole("region", { name: "SQL" });
   await expect(dialog.getByRole("treeitem", { name: /^sales/ })).toBeVisible();
   await expect(dialog).not.toContainText("not connected");

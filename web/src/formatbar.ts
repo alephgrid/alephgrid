@@ -1,8 +1,11 @@
-// S.01 / S.02: the cell format toolbar for sheets: bold, italic, underline, strikethrough,
-// text and fill colour, alignment, wrap, number format, more or fewer decimals and clear
+// S.01 / S.02: the cell format toolbar: bold, italic, underline, strikethrough,
+// text and fill color, alignment, merge, wrap, number format, more or fewer decimals and clear
 // formatting. Each change is one undo step on the server.
 
-import { el, formDialog } from "./ui";
+import type { IconName } from "./icons";
+import { dropdown, swatchButton } from "./shell/dropdown";
+import { divider, extra, tool } from "./shell/toolbar";
+import { disabledFor, el, formDialog, type MenuItem } from "./ui";
 import type { CellStyle, StylePatch } from "./protocol";
 
 export interface FormatHost {
@@ -11,6 +14,9 @@ export interface FormatHost {
   apply(patch: StylePatch): Promise<void>;
   clear(): Promise<void>;
   border(kind: string): Promise<void>;
+  merge(mode: "merge" | "center" | "across" | "unmerge"): Promise<void>;
+  /** The active cell is in a Table: only its column's number format can change. */
+  inTable(): boolean;
 }
 
 const NUMBER_FORMATS: { label: string; code: string }[] = [
@@ -26,6 +32,13 @@ const NUMBER_FORMATS: { label: string; code: string }[] = [
   { label: "Text", code: "@" },
 ];
 
+/** The same decimals with a thousands separator, or without it when there is one. */
+function toggleThousands(code: string): string {
+  if (code.includes(",")) return code.replace(/#,##0/g, "0").replace(/^(\$|\[\$[^\]]*\])/, "");
+  const decimals = /0(\.0+)/.exec(code)?.[1];
+  return `#,##0${decimals ?? (code ? "" : ".00")}`;
+}
+
 /** A number format with one more (or fewer) decimal place. */
 function stepDecimals(code: string, more: boolean): string {
   const base = code === "" || code.toLowerCase() === "general" ? "0" : code;
@@ -37,69 +50,111 @@ function stepDecimals(code: string, more: boolean): string {
   return base.slice(0, m.index) + replacement + base.slice(m.index + m[0].length);
 }
 
+const SIZES = [8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 36];
+const DEFAULT_SIZE = 13;
+
+const HORIZONTAL: { value: "left" | "center" | "right"; label: string; icon: IconName }[] = [
+  { value: "left", label: "Align left", icon: "alignLeft" },
+  { value: "center", label: "Align center", icon: "alignCenter" },
+  { value: "right", label: "Align right", icon: "alignRight" },
+];
+
+const VERTICAL: { value: string; label: string; icon: IconName }[] = [
+  { value: "top", label: "Top", icon: "alignTop" },
+  { value: "center", label: "Middle", icon: "alignMiddle" },
+  { value: "bottom", label: "Bottom", icon: "alignBottom" },
+];
+
+const BORDERS: { kind: string; label: string; icon: IconName }[] = [
+  { kind: "all", label: "All borders", icon: "borderAll" },
+  { kind: "outer", label: "Outside borders", icon: "borderOuter" },
+  { kind: "inner", label: "Inside borders", icon: "borderInner" },
+  { kind: "top", label: "Top border", icon: "borderTop" },
+  { kind: "bottom", label: "Bottom border", icon: "borderBottom" },
+  { kind: "left", label: "Left border", icon: "borderLeft" },
+  { kind: "right", label: "Right border", icon: "borderRight" },
+  { kind: "none", label: "No borders", icon: "borderNone" },
+];
+
+/** "Percent (12.35%)" is the menu's text; the button shows "Percent". */
+const shortName = (label: string) => label.replace(/ \(.*$/, "");
+
 export function formatBar(host: FormatHost): HTMLElement & { sync(): void } {
-  const toggle = (label: string, key: "b" | "i" | "u" | "s", text: string, keys?: string) => {
-    const b = el("button", { class: "fmt-btn", type: "button", "aria-label": label, title: keys ? `${label} (${keys})` : label, "aria-pressed": "false" }, text);
-    b.classList.add(`fmt-${key}`);
-    b.addEventListener("click", () => void host.apply({ [key]: !(host.current()?.[key] ?? false) }));
+  const toggle = (name: IconName, label: string, key: "b" | "i" | "u" | "s" | "wrap", keys?: string) => {
+    const b = tool(name, label, () => void host.apply({ [key]: !(host.current()?.[key] ?? false) }), { title: keys ? `${label} (${keys})` : label });
+    b.setAttribute("aria-pressed", "false");
     return b;
   };
-  const colour = (label: string, key: "color" | "fill", value: string) => {
-    const input = el("input", { type: "color", value, "aria-label": label, title: label, class: "fmt-color" }) as HTMLInputElement;
-    input.addEventListener("change", () => void host.apply({ [key]: input.value.toUpperCase() }));
-    return input;
+  const toggles = {
+    b: toggle("bold", "Bold", "b", "⌘B"), i: toggle("italic", "Italic", "i", "⌘I"), u: toggle("underline", "Underline", "u", "⌘U"),
+    s: toggle("strike", "Strikethrough", "s"), wrap: toggle("wrap", "Wrap text", "wrap"),
   };
-  const align = (h: "left" | "center" | "right", text: string) => {
-    const b = el("button", { class: "fmt-btn", type: "button", "aria-label": `Align ${h}`, title: `Align ${h}` }, text);
-    b.addEventListener("click", () => void host.apply({ h: host.current()?.h === h ? "" : h }));
-    return b;
+  const align = dropdown({ label: "Alignment", icon: "alignLeft", items: () => HORIZONTAL.map((a) => ({
+    label: a.label, icon: a.icon, checked: host.current()?.h === a.value, action: () => void host.apply({ h: host.current()?.h === a.value ? "" : a.value }) })) });
+
+  const custom = async () => {
+    const v = await formDialog("Custom number format", [{ name: "code", label: "Format code", value: host.current()?.num_fmt ?? "", mono: true, hint: "For example #,##0.0, 0.00% or yyyy-mm-dd" }], "Apply");
+    if (v) void host.apply({ num_fmt: v.code });
   };
-  const wrap = el("button", { class: "fmt-btn", type: "button", "aria-label": "Wrap text", title: "Wrap text", "aria-pressed": "false" }, "↵");
-  wrap.addEventListener("click", () => void host.apply({ wrap: !(host.current()?.wrap ?? false) }));
-  const fmt = el("select", { "aria-label": "Number format", class: "fmt-select" },
-    ...NUMBER_FORMATS.map((f) => el("option", { value: f.code }, f.label)), el("option", { value: "__custom" }, "Custom…")) as HTMLSelectElement;
-  fmt.addEventListener("change", async () => {
-    let code = fmt.value;
-    if (code === "__custom") {
-      const v = await formDialog("Custom number format", [{ name: "code", label: "Format code", value: host.current()?.num_fmt ?? "", mono: true, hint: "For example #,##0.0, 0.00% or yyyy-mm-dd" }], "Apply");
-      if (!v) return;
-      code = v.code;
-    }
-    void host.apply({ num_fmt: code });
-  });
-  const dec = (more: boolean) => {
-    // Named by its text (not aria-label), so the visible glyph need not match the name.
-    const b = el("button", { class: "fmt-btn", type: "button", title: more ? "More decimals" : "Fewer decimals" },
-      el("span", { "aria-hidden": "true" }, more ? ".0+" : ".0−"), el("span", { class: "sr-only" }, more ? "More decimals" : "Fewer decimals"));
-    b.addEventListener("click", () => void host.apply({ num_fmt: stepDecimals(host.current()?.num_fmt ?? "", more) }));
-    return b;
+  const known = () => NUMBER_FORMATS.find((f) => f.code === (host.current()?.num_fmt ?? ""));
+  const format = dropdown({ label: "Number format", class: "dd-format", items: () => [
+    ...NUMBER_FORMATS.map((f): MenuItem => ({ label: f.label, checked: f === known(), action: () => void host.apply({ num_fmt: f.code }) })),
+    "sep", { label: "Custom…", checked: !known(), action: () => void custom() }] });
+  const decimals = (more: boolean) => tool(more ? "decimalsMore" : "decimalsLess", more ? "More decimals" : "Fewer decimals",
+    () => void host.apply({ num_fmt: stepDecimals(host.current()?.num_fmt ?? "", more) }));
+
+  const code = () => host.current()?.num_fmt ?? "";
+  const numberTool = (name: IconName, label: string, on: () => boolean, next: () => string) => {
+    const b = tool(name, label, () => void host.apply({ num_fmt: next() }));
+    b.setAttribute("aria-pressed", "false");
+    return Object.assign(b, { show: () => b.setAttribute("aria-pressed", String(on())) });
   };
-  const size = el("select", { "aria-label": "Font size", class: "fmt-select fmt-size" },
-    ...[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 36].map((n) => el("option", { value: String(n), selected: n === 12 }, String(n)))) as HTMLSelectElement;
-  size.addEventListener("change", () => void host.apply({ size: Number(size.value) }));
-  const valign = el("select", { "aria-label": "Vertical alignment", class: "fmt-select" },
-    ...[["bottom", "Bottom"], ["center", "Middle"], ["top", "Top"]].map(([v, l]) => el("option", { value: v }, l))) as HTMLSelectElement;
-  valign.addEventListener("change", () => void host.apply({ v: valign.value === "bottom" ? "" : valign.value }));
-  const borders = el("select", { "aria-label": "Borders", class: "fmt-select" },
-    ...[["", "Borders…"], ["all", "All borders"], ["outer", "Outside borders"], ["inner", "Inside borders"], ["top", "Top border"], ["bottom", "Bottom border"], ["left", "Left border"], ["right", "Right border"], ["none", "No borders"]]
-      .map(([v, l]) => el("option", { value: v }, l))) as HTMLSelectElement;
-  borders.addEventListener("change", () => { const k = borders.value; borders.value = ""; if (k) void host.border(k); });
-  const clear = el("button", { class: "fmt-btn", type: "button", "aria-label": "Clear formatting", title: "Clear formatting" }, "⌫");
-  clear.addEventListener("click", () => void host.clear());
+  const numbers = [
+    numberTool("currency", "Currency", () => /^(\$|\[\$)/.test(code()), () => (/^(\$|\[\$)/.test(code()) ? "" : "$#,##0.00")),
+    numberTool("percent", "Percent", () => code().includes("%"), () => (code().includes("%") ? "" : "0.00%")),
+    numberTool("thousands", "Thousands separator", () => code().includes(","), () => toggleThousands(code())),
+  ];
+  const merge = dropdown({ label: "Merge cells", icon: "merge", items: () => [
+    { label: "Merge cells", action: () => void host.merge("merge") },
+    { label: "Merge and center", action: () => void host.merge("center") },
+    { label: "Merge each row", action: () => void host.merge("across") },
+    "sep", { label: "Unmerge cells", action: () => void host.merge("unmerge") }] });
+
+  const size = dropdown({ label: "Font size", class: "dd-size", items: () => SIZES.map((n) => ({
+    label: String(n), checked: n === (host.current()?.size ?? DEFAULT_SIZE), action: () => void host.apply({ size: n }) })) });
+  const vertical = dropdown({ label: "Vertical alignment", icon: "alignBottom", items: () => VERTICAL.map((v) => ({
+    label: v.label, icon: v.icon, checked: v.value === (host.current()?.v ?? "bottom"), action: () => void host.apply({ v: v.value === "bottom" ? "" : v.value }) })) });
+  const borders = dropdown({ label: "Borders", icon: "borders", items: () => BORDERS.map((b) => ({
+    label: b.label, icon: b.icon, action: () => void host.border(b.kind) })) });
+  const text = swatchButton({ label: "Text color", icon: "textColor", none: "Automatic", current: () => host.current()?.color, pick: (color) => void host.apply({ color }) });
+  const fill = swatchButton({ label: "Fill color", icon: "fillColor", none: "No fill", current: () => host.current()?.fill, pick: (color) => void host.apply({ fill: color }) });
+  const clear = tool("clearFormat", "Clear formatting", () => void host.clear());
+
   const bar = el("div", { class: "format-bar", role: "toolbar", "aria-label": "Cell format" },
-    toggle("Bold", "b", "B", "⌘B"), toggle("Italic", "i", "I", "⌘I"), toggle("Underline", "u", "U", "⌘U"), toggle("Strikethrough", "s", "S"), size,
-    el("span", { class: "fmt-sep" }), colour("Text colour", "color", "#102D25"), colour("Fill colour", "fill", "#FFF2CC"),
-    el("span", { class: "fmt-sep" }), align("left", "⇤"), align("center", "↔"), align("right", "⇥"), valign, wrap,
-    el("span", { class: "fmt-sep" }), borders, el("span", { class: "fmt-sep" }), fmt, dec(false), dec(true), el("span", { class: "fmt-sep" }), clear);
+    format, ...numbers, decimals(false), decimals(true), divider(),
+    size, toggles.b, toggles.i, toggles.u, extra(toggles.s), text, fill, borders, divider(),
+    align, merge, extra(vertical), extra(toggles.wrap), extra(clear));
+  const cellOnly = [size, ...Object.values(toggles), text, fill, borders, align, merge, vertical];
+  const titles = new Map(cellOnly.map((b) => [b, b.title]));
   /** Show the active cell's format on the controls. */
   const sync = () => {
     const st = host.current();
-    for (const k of ["b", "i", "u", "s"] as const) bar.querySelector(`.fmt-${k}`)?.setAttribute("aria-pressed", String(!!st?.[k]));
-    wrap.setAttribute("aria-pressed", String(!!st?.wrap));
-    size.value = String(st?.size ?? 12);
-    valign.value = st?.v ?? "bottom";
-    const code = st?.num_fmt ?? "";
-    fmt.value = NUMBER_FORMATS.some((f) => f.code === code) ? code : "__custom";
+    for (const [key, b] of Object.entries(toggles)) b.setAttribute("aria-pressed", String(!!st?.[key as keyof typeof toggles]));
+    align.setIcon(HORIZONTAL.find((a) => a.value === st?.h)?.icon ?? "alignLeft");
+    size.setValue(String(st?.size ?? DEFAULT_SIZE));
+    vertical.setIcon(VERTICAL.find((v) => v.value === (st?.v ?? "bottom"))?.icon ?? "alignBottom");
+    text.setColor(st?.color);
+    fill.setColor(st?.fill);
+    for (const b of numbers) b.show();
+    format.setValue(shortName(known()?.label ?? "Custom"));
+    const inTable = host.inTable();
+    for (const b of cellOnly) disabledFor(b, inTable && "For ordinary cells. A table's columns take a number format", titles.get(b) ?? "");
+    format.title = inTable ? "Number format of the whole column" : "Number format";
   };
+  // The grid does not exist yet: start from the defaults, not from `host`.
+  size.setValue(String(DEFAULT_SIZE));
+  format.setValue(NUMBER_FORMATS[0].label);
+  text.setColor(undefined);
+  fill.setColor(undefined);
   return Object.assign(bar, { sync });
 }

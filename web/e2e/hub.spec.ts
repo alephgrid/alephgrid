@@ -2,7 +2,7 @@
 // and the list state kept when coming back from a workbook.
 
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -26,7 +26,7 @@ test("hub: three recent cards, sort by name, search and Clear search, state kept
   expect(note.height).toBeLessThan(24);
 
   // Sort by name (case-insensitive).
-  await page.getByRole("combobox", { name: "Sort by" }).selectOption("name");
+  await choose(page.getByRole("combobox", { name: "Sort by" }), "Name");
   await expect(page.locator(".wb-row .wb-name strong")).toHaveText(["alpha", "Bravo", "Charlie", "Delta"]);
 
   // A search with no match says so and offers Clear search.
@@ -39,6 +39,6 @@ test("hub: three recent cards, sort by name, search and Clear search, state kept
   await page.locator(".wb-name", { hasText: "Charlie" }).click();
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 60_000 });
   await page.goBack();
-  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveValue("name");
+  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveText("Name");
   await expect(page.locator(".wb-row .wb-name strong")).toHaveText(["alpha", "Bravo", "Charlie", "Delta"]);
 });

@@ -5,7 +5,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -41,12 +41,12 @@ test("the tour walks from sample data to a signed, then reverted, agent change",
   await atStep(page, 1, "Bring in data");
   const dialog = page.getByRole("dialog", { name: "Bring in data" });
   await expect(dialog).toBeFocused();
-  await expect(dialog).toContainText("Click Try sample data.");
+  await expect(dialog).toContainText("Click “Sample: US flights”.");
   const axe = await new AxeBuilder({ page }).include(".tour-card").analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical").map((v) => v.id)).toEqual([]);
   // Informational steps have Next; this one waits for the click.
   await expect(card(page).getByRole("button", { name: "Next" })).toHaveCount(0);
-  await page.getByRole("button", { name: "Try sample data (10M rows)" }).click();
+  await page.getByRole("button", { name: "Sample: US flights" }).click();
 
   await expect(page).toHaveURL(/\/w\//);
   await atStep(page, 2, "A table of any size");
@@ -54,7 +54,7 @@ test("the tour walks from sample data to a signed, then reverted, agent change",
   await card(page).getByRole("button", { name: "Next" }).click();
 
   await atStep(page, 3, "Query it");
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   await atStep(page, 4, "Run the query");
   await page.locator(".sql-actions").getByRole("button", { name: "Run", exact: true }).click();
   await atStep(page, 5, "Read the result");
@@ -125,7 +125,7 @@ test("keyboard, Escape, Help menu, command palette, reload and the screen a step
   await page.keyboard.press("Tab");
   await expect(card(page).getByRole("button", { name: "Skip tour" })).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(page.getByRole("button", { name: "Try sample data (10M rows)" })).toBeFocused();
+  await expect(page.getByRole("button", { name: "Sample: US flights" })).toBeFocused();
   await card(page).getByRole("button", { name: "Skip tour" }).focus();
   await page.keyboard.press("Escape");
   await expect(card(page)).toHaveCount(0);
@@ -166,7 +166,7 @@ test("keyboard, Escape, Help menu, command palette, reload and the screen a step
   // Back to a step whose action already happened: it waits until the person acts again.
   await card(page).getByRole("button", { name: "Next" }).click();
   await atStep(page, 3, "Query it");
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   await atStep(page, 4, "Run the query");
   await card(page).getByRole("button", { name: "Back" }).click();
   await page.waitForTimeout(800);

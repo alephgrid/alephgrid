@@ -9,9 +9,11 @@
 
 import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
+import type { SourceEntry } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, refusal, toast } from "./ui";
+import { READ_ONLY_KINDS } from "./sources";
 
-interface LakeConnection {
+export interface LakeConnection {
   id: string;
   space_id: string;
   name: string;
@@ -29,6 +31,8 @@ const KINDS: { value: string; label: string; hint: string }[] = [
   { value: "athena", label: "Athena (warehouse)", hint: "queries run in Athena" },
   { value: "databricks_sql", label: "Databricks SQL (warehouse)", hint: "queries run on a SQL warehouse" },
   { value: "postgres", label: "Postgres", hint: "tables linked into workbooks; optional write-back" },
+  { value: "mysql", label: "MySQL", hint: "MySQL or MariaDB; tables linked into workbooks, read only" },
+  { value: "redshift", label: "Redshift", hint: "tables linked into workbooks, read only; not tried with a real cluster yet" },
   { value: "snowflake", label: "Snowflake", hint: "tables linked into workbooks; optional write-back" },
   { value: "bigquery", label: "BigQuery", hint: "tables linked into workbooks; optional write-back" },
   { value: "salesforce", label: "Salesforce", hint: "objects linked into workbooks; optional write-back" },
@@ -37,11 +41,13 @@ const KINDS: { value: string; label: string; hint: string }[] = [
 ];
 
 /** Kinds whose tables are linked into workbooks (and may be written back). */
-const LINKED = new Set(["postgres", "snowflake", "bigquery", "salesforce", "google_sheets", "excel_online"]);
+const LINKED = new Set(["postgres", "mysql", "redshift", "snowflake", "bigquery", "salesforce", "google_sheets", "excel_online"]);
 
-const lakeApi = {
+export const lakeApi = {
   list: (space: string) => http<LakeConnection[]>("GET", `/api/spaces/${seg(space)}/lake`),
   create: (space: string, b: { name: string; config: Record<string, unknown>; secret?: Record<string, string>; write_secret?: Record<string, string> }) => http<LakeConnection>("POST", `/api/spaces/${seg(space)}/lake`, b),
+  /** Try settings before they are kept: what they can read. Nothing is stored. */
+  testNew: (space: string, b: { config: Record<string, unknown>; secret?: Record<string, string> }) => http<{ listing: SourceEntry[] }>("POST", `/api/spaces/${seg(space)}/lake/test`, b),
   writeCredential: (space: string, id: string, b: { user?: string; password?: string; secret?: Record<string, string> }) => http<LakeConnection>("PUT", `/api/spaces/${seg(space)}/lake/${seg(id)}/write-credential`, b),
   oauthStart: (space: string, id: string, purpose: "read" | "write") => http<{ url: string }>("POST", `/api/spaces/${seg(space)}/lake/${seg(id)}/oauth/start`, { purpose }),
   revoke: (space: string, id: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/lake/${seg(id)}`),
@@ -65,6 +71,10 @@ function fieldsOf(kind: string): [string, string, string?][] {
       ["user", "Read user", "give it SELECT only"], ["secret:secret", "Read password"], ["sslmode", "TLS", "verify-full (default) or disable (needs --allow-private-lake-endpoints)"],
       ["ca_cert", "CA certificate (PEM)", "optional, for a managed service's own CA"],
       ["write_user", "Write user", "optional: used only to write approved changes back"], ["write:secret", "Write password", "with a write user"]];
+    case "mysql":
+    case "redshift": return [["host", "Host", "a host name or IP address, nothing else"], ["port", "Port", kind === "mysql" ? "default 3306" : "default 5439"], ["database", "Database"],
+      ["user", "Read user", "give it SELECT only"], ["secret:secret", "Read password"], ["sslmode", "TLS", "verify-full (default) or disable (needs --allow-private-lake-endpoints)"],
+      ["ca_cert", "CA certificate (PEM)", "optional, for a managed service's own CA"]];
     case "snowflake": return [["account", "Account identifier", "orgname-account, or a locator such as xy12345.us-east-2.aws"], ["warehouse", "Warehouse"], ["database", "Database"], ["role", "Role", "optional"],
       ["auth", "Read credential", "key_pair, pat or on_behalf_of (each person reads as themselves)"], ["user", "Read user", "with key_pair or pat; give it SELECT only"],
       ["secret:secret", "Read private key (PEM)", "with key_pair, unencrypted PKCS#8"], ["secret:token", "Read programmatic access token", "with pat"],
@@ -180,7 +190,7 @@ export function lakeDialog(space: SpaceListing): void {
           account ? el("button", { class: "btn btn-small", type: "button", title: "Write access, used only to write approved changes back", onclick: async () => {
             try { await connectAccount(space, c, "write"); } catch (e) { toast((e as Error).message, "error"); }
           } }, c.has_write_credential ? "Reconnect for write-back…" : "Connect for write-back…") : null,
-          LINKED.has(kind) && !account ? el("button", { class: "btn btn-small", type: "button", onclick: async () => {
+          LINKED.has(kind) && !account && !READ_ONLY_KINDS.has(kind) ? el("button", { class: "btn btn-small", type: "button", onclick: async () => {
             if (await writeCredentialDialog(space, c)) { toast("Write credential saved", "success"); await render(); }
           } }, "Write credential…") : null,
           el("button", { class: "btn btn-small", type: "button", onclick: async () => {

@@ -1,14 +1,38 @@
-// Import with preview (2.05): upload with progress → preview with per-column types →
-// import with progress and cancel → actionable errors that can be fixed and retried
-// without uploading again.
+// A file on its way into a workbook (2.05), as a pane of the Get data dialog (shell/getdata.ts):
+// upload with progress → the first rows with a type for each column → import with progress and
+// a stop button → errors that say what to fix, retried without uploading again.
 
 import { api, HttpError, stageUpload } from "./api";
-import { formatValue } from "./format";
-import type { ColumnType, FilePreview, Imported, ImportProblem, Kind, UploadCreated } from "./types";
-import { busy, el, markInvalid, openModal } from "./ui";
+import { formatCount, formatValue } from "./format";
+import { icon } from "./icons";
+import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, UploadCreated } from "./types";
+import { el, markInvalid } from "./ui";
+import { selectBox, type Select } from "./shell/dropdown";
+
+/** The files the server reads. */
+export const IMPORT_ACCEPT = ".csv,.tsv,.txt,.parquet,.arrow,.arrows,.feather,.json,.jsonl,.ndjson,.gz,.xlsx,.ods";
+
+/** The part of the dialog around a pane: the line and the main button at its foot. */
+export interface PaneFrame {
+  body: HTMLElement;
+  /** The line at the left of the foot. */
+  note(text: string): void;
+  /** What the main button does; null while there is nothing to add. */
+  primary(run: (() => void) | null, label?: string): void;
+  /** Work that must end first: the main button and the list of sources wait for it. `cancel`
+   *  names the Cancel button meanwhile. */
+  working(on: boolean, cancel?: string): void;
+}
+
+export interface Pane {
+  /** The dialog closes or shows another source: stop, and leave nothing on the server. */
+  leave(): void;
+  /** Cancel was pressed: true when the pane used it to stop its own work. */
+  cancel?(): boolean;
+}
 
 /** Friendly names for the type choices. */
-const TYPE_LABELS: Record<string, string> = {
+export const TYPE_LABELS: Record<string, string> = {
   VARCHAR: "Text",
   BIGINT: "Whole number",
   DOUBLE: "Number",
@@ -39,135 +63,185 @@ function bytes(n: number): string {
   return `${(n / 1024 ** 3).toFixed(2)} GB`;
 }
 
-/**
- * Run the whole import flow for one file. Resolves with what was imported, or null when
- * the user cancelled (nothing is left on the server in that case).
- */
-export async function importFile(workbookId: string, file: File): Promise<Imported | null> {
-  const staged = await upload(workbookId, file);
-  if (!staged) return null;
-  return review(workbookId, staged);
-}
+/** The choices for the decimal mark; the first leaves it to the reader. */
+const MARKS = (auto: string): [string, string][] => [["", auto], [".", "Point (12.5)"], [",", "Comma (12,5)"]];
 
-/** Upload with a progress dialog; null when cancelled. */
-function upload(workbookId: string, file: File): Promise<UploadCreated | null> {
-  return new Promise((resolve, reject) => {
-    const bar = el("progress", { max: 1, value: 0, "aria-label": `Uploading ${file.name}` }) as HTMLProgressElement;
-    const label = el("p", { class: "muted" }, `Uploading ${file.name} (${bytes(file.size)})…`);
-    // A failed upload says why in this dialog (U.11a) and is reported once it is closed.
-    let failure: unknown = null;
-    const stop = () => { if (failure) { modal.close(); reject(failure); } else job.abort(); };
-    const error = el("div", { class: "dialog-error", role: "alert" });
-    const cancel = el("button", { class: "btn", type: "button", onclick: stop }, "Cancel");
-    const modal = openModal(
-      el("div", { class: "dialog", "data-testid": "upload-dialog" }, el("h2", {}, "Import a file"), label, bar, error,
-        el("div", { class: "dialog-actions" }, cancel)),
-      stop,
-    );
-    cancel.focus();
-    const job = stageUpload(workbookId, file, (f) => {
-      bar.value = f;
-      label.textContent = f < 1 ? `Uploading ${file.name} · ${Math.round(f * 100)}%` : `Reading ${file.name}…`;
-    });
-    job.done.then(
-      (staged) => { modal.close(); resolve(staged); },
-      (e) => {
-        if (e instanceof DOMException && e.name === "AbortError") { modal.close(); resolve(null); return; }
-        failure = e;
-        bar.hidden = true;
-        label.textContent = `${file.name} could not be uploaded.`;
-        error.textContent = (e as Error).message;
-        cancel.textContent = "Close";
-        cancel.focus();
-      },
-    );
+/** Take one file through upload, preview and import. `done` gets what was imported; `reset` goes
+ *  back to choosing a file. */
+export function filePane(workbookId: string, file: File, frame: PaneFrame, done: (r: Imported) => void, reset: () => void): Pane {
+  let left = false;
+  let staged: UploadCreated | null = null;
+  let job: string | null = null;
+  let imported = false;
+
+  const bar = el("progress", { max: 1, value: 0, "aria-label": `Uploading ${file.name}` }) as HTMLProgressElement;
+  const label = el("p", { class: "muted", role: "status" }, `Uploading ${file.name} (${bytes(file.size)})…`);
+  frame.body.replaceChildren(el("div", { class: "gd-upload", "data-testid": "upload-dialog" }, fileLine(file.name, bytes(file.size)), bar, label));
+  frame.note("The file itself is never changed.");
+  frame.primary(null);
+
+  const upload = stageUpload(workbookId, file, (f) => {
+    // The upload is done before the server has read the file: no share of that is known.
+    if (f < 1) { bar.value = f; label.textContent = `Uploading · ${Math.round(f * 100)}%`; }
+    else { bar.removeAttribute("value"); label.textContent = "Reading the first rows…"; }
   });
-}
+  upload.done.then(
+    (s) => {
+      if (left) { api.cancelUpload(workbookId, s.upload_id).catch(() => {}); return; }
+      staged = s;
+      review(s);
+    },
+    (e) => {
+      if (left || (e instanceof DOMException && e.name === "AbortError")) return;
+      const again = el("button", { class: "btn btn-small", type: "button", onclick: reset }, "Choose another file");
+      frame.body.replaceChildren(fileLine(file.name, bytes(file.size)),
+        el("div", { class: "dialog-error", role: "alert" }, `${file.name} could not be read. ${(e as Error).message}`), el("div", {}, again));
+      again.focus();
+    },
+  );
 
-/** The preview dialog. Resolves after a successful import or a cancel. */
-function review(workbookId: string, staged: UploadCreated): Promise<Imported | null> {
-  return new Promise((resolve) => {
-    const preview = staged.preview;
+  function fileLine(name: string, detail: string): HTMLElement {
+    return el("div", { class: "gd-file" }, icon("file"), el("strong", {}, name), el("span", { class: "muted" }, detail));
+  }
+
+  function review(s: UploadCreated): void {
+    const preview = s.preview;
     const error = el("div", { class: "dialog-error", role: "alert" });
     const fixes = el("div", { class: "import-fixes" });
-    const progress = el("div", { class: "import-progress", hidden: true },
-      el("progress", { max: 100, "aria-label": "Import progress" }), el("span", { class: "muted" }));
-    const importBtn = el("button", { class: "btn btn-primary", type: "submit" }, preview.kind === "sheets" ? "Import sheets" : "Import table");
-    const cancelBtn = el("button", { class: "btn", type: "button" }, "Cancel");
-    let importing = false;
-    let job: string | null = null;
+    const progressBar = el("progress", { max: 100, "aria-label": "Import progress" }) as HTMLProgressElement;
+    const progressText = el("span", { class: "muted" });
+    const progress = el("div", { class: "import-progress", hidden: true }, progressBar, progressText);
+    const other = el("button", { class: "btn btn-small", type: "button", onclick: reset }, "Choose another file");
     /** The column whose type the last refusal is about (U.11a), until it is changed. */
-    let invalid: HTMLSelectElement | null = null;
+    let invalid: Select | null = null;
     const clearInvalid = () => { if (invalid) { markInvalid(invalid, false); invalid = null; } };
-    let closed = false;
-
-    const body = el("div", { class: "import-body" });
     let nameInput: HTMLInputElement | null = null;
-    const selects = new Map<string, HTMLSelectElement>();
-    let current: FilePreview | null = preview.kind === "table" ? preview.preview : null;
-    const table = el("div", { class: "import-preview" });
-    const columnsBox = el("div", { class: "import-columns" });
+    const selects = new Map<string, Select>();
+    let current: FilePreview | null = null;
+    const table = el("div", { class: "gd-preview", tabindex: "0", role: "region", "aria-label": "First rows" });
+    const content: HTMLElement[] = [];
+    /** What the reader is told about a CSV file, or which sheets of an Excel file to take. */
+    let reading: Pick<ImportRequest, "delimiter" | "header" | "encoding" | "sheets" | "decimal"> = s.encoding ? { encoding: s.encoding } : {};
+    const settings: (Select | HTMLInputElement)[] = [];
+    let detail = bytes(s.size_bytes);
+    /** Shows what the reader worked out by itself. */
+    let guessed: (p: FilePreview) => void = () => {};
 
     if (preview.kind === "sheets") {
-      body.append(
-        el("p", {}, `${staged.filename} has ${preview.sheets.length} sheet${preview.sheets.length === 1 ? "" : "s"}. They become editable sheets in this workbook (Excel formulas, up to the sheet size limit).`),
-        el("ul", { class: "import-sheets" }, ...preview.sheets.map((s) => el("li", {}, s.name, el("span", { class: "muted" }, s.rows ? ` · ${s.rows} × ${s.columns} cells used` : " · empty")))),
+      const n = preview.sheets.length;
+      detail += ` · ${n} sheet${n === 1 ? "" : "s"}`;
+      content.push(
+        el("ul", { class: "gd-sheets" }, ...preview.sheets.map((x) => {
+          const facts = el("span", { class: "muted" }, x.rows ? `${formatCount(x.rows)} rows · ${formatCount(x.columns)} columns` : "Empty");
+          if (n < 2) return el("li", {}, icon("sheet"), el("span", {}, x.name), facts);
+          const box = el("input", { type: "checkbox", checked: true, onchange: () => chooseSheets(preview.sheets.map((y) => y.name)) }) as HTMLInputElement;
+          settings.push(box);
+          return el("li", {}, el("label", {}, box, icon("sheet"), el("span", {}, x.name), facts));
+        })),
         preview.warnings.length
           ? el("div", { class: "notice", role: "note" }, el("strong", {}, "Not everything in this file comes across:"),
             el("ul", {}, ...preview.warnings.map((w) => el("li", {}, w))))
-          : el("p", { class: "muted" }, "No compatibility issues were found."),
-      );
+          : el("p", { class: "muted" }, "Everything in this file comes across."));
+      sheetNote(n);
     } else {
       const p = preview.preview;
-      nameInput = el("input", { name: "table", value: p.suggested_name, "aria-label": "Table name" }) as HTMLInputElement;
-      body.append(
-        el("p", { class: "muted" }, `${p.format} · ${bytes(staged.size_bytes)} · ${p.columns.length} column${p.columns.length === 1 ? "" : "s"}. Tables hold any number of rows; check the column types below.`),
-        el("label", { class: "field" }, el("span", {}, "Table name"), nameInput),
-        el("h3", { class: "import-heading" }, "Columns"),
-        columnsBox,
-        el("h3", { class: "import-heading" }, "First rows"),
-        table,
-      );
+      detail += ` · ${p.format} · ${formatCount(p.columns.length)} column${p.columns.length === 1 ? "" : "s"}`;
+      nameInput = el("input", { name: "table", value: p.suggested_name.trim().replace(/[\s-]+/g, "_"), spellcheck: false, autocomplete: "off" }) as HTMLInputElement;
+      content.push(el("label", { class: "field gd-name" }, el("span", {}, "Table name"), nameInput, el("small", {}, "Used in formulas. Spaces and hyphens become _.")), table);
+      nameInput.addEventListener("change", () => { nameInput!.value = nameInput!.value.trim().replace(/[\s-]+/g, "_"); });
+      if (p.format === "CSV") content.push(readingOptions());
       renderTable(p);
+      frame.note("Opens as a table on a new sheet. You can edit it; the file is not changed.");
+    }
+
+    function sheetNote(n: number): void {
+      frame.note(`Opens as ${n === 1 ? "a new sheet" : `${formatCount(n)} new sheets`}, with formulas and formats.`);
+    }
+
+    /** Take only the ticked sheets. */
+    function chooseSheets(names: string[]): void {
+      const taken = names.filter((_, i) => (settings[i] as HTMLInputElement).checked);
+      reading = taken.length === names.length ? {} : { sheets: taken };
+      frame.primary(taken.length ? () => void submit() : null);
+      if (taken.length) sheetNote(taken.length); else frame.note("Choose at least one sheet.");
+    }
+
+    /** How to read a CSV file, for one that was guessed wrong. */
+    function readingOptions(): HTMLElement {
+      const choice = (label: string, options: [string, string][]) => {
+        const select = selectBox({ "aria-label": label, onchange: () => {
+          reading = {
+            ...(separator.value ? { delimiter: separator.value } : {}),
+            ...(first.value ? { header: first.value === "names" } : {}),
+            ...(encoding.value ? { encoding: encoding.value } : {}),
+            ...(decimal.value ? { decimal: decimal.value } : {}),
+          };
+          // Read differently, the columns are other columns: their types are worked out again.
+          selects.clear();
+          current = null;
+          invalid = null;
+          void repreview();
+        } }, ...options.map(([v, t]) => el("option", { value: v }, t))) as Select;
+        select.value = "";
+        settings.push(select);
+        return select;
+      };
+      const separator = choice("Separator", [["", "Found automatically"], [",", "Comma"], [";", "Semicolon"], ["\t", "Tab"], ["|", "Vertical bar"]]);
+      const first = choice("First row is", [["", "Found automatically"], ["names", "Column names"], ["data", "A row of data"]]);
+      const decimal = choice("Decimal mark", MARKS("Found automatically"));
+      const encoding = choice("Text encoding", [["", "UTF-8"], ["utf-16", "UTF-16"], ["latin-1", "Latin-1 (Western European)"]]);
+      encoding.value = s.encoding ?? "";
+      const field = (label: string, select: Select) => el("div", { class: "field", style: "grid-column: span 6" }, el("span", {}, label), select);
+      // A comma worked out from the numbers is a guess: say so where it shows, with the way to change it.
+      const line = el("p", { class: "gd-line gd-guess", role: "note", hidden: true }, "Decimal mark: Comma, guessed from the numbers in the file.",
+        el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => {
+          more.open = true;
+          more.scrollIntoView({ block: "end" });
+          decimal.focus({ preventScroll: true });
+          // A list closes when what is behind it scrolls, so it opens once the pane has come to rest.
+          requestAnimationFrame(() => requestAnimationFrame(() => decimal.click()));
+        } }, "Change"));
+      content.push(line);
+      guessed = (p) => {
+        line.hidden = p.guessed_decimal !== ",";
+        const now = decimal.value;
+        decimal.setOptions(...MARKS(line.hidden ? "Found automatically" : "Comma (12,5), guessed").map(([v, t]) => el("option", { value: v }, t)));
+        decimal.value = now;
+      };
+      const more = el("details", { class: "gd-more", ontoggle: (e: Event) => { const d = e.currentTarget as HTMLDetailsElement; if (d.open) d.scrollIntoView({ block: "end" }); } }, el("summary", {}, "Reading options"),
+        el("div", { class: "gd-grid" }, field("Separator", separator), field("First row is", first), field("Decimal mark", decimal), field("Text encoding", encoding))) as HTMLDetailsElement;
+      return more;
     }
 
     function renderTable(p: FilePreview): void {
       current = p;
-      const head = el("tr", {}, ...p.columns.map((c) => {
+      guessed(p);
+      const numeric = p.columns.map((c) => !["text", "bool"].includes(kindOf(c.sql_type)));
+      const head = p.columns.map((c, i) => {
         let select = selects.get(c.name);
         if (!select) {
           const choices = [...p.type_choices];
           if (!choices.includes(c.detected)) choices.unshift(c.detected);
-          select = el("select", { "aria-label": `Type for column ${c.name}`, "data-column": c.name,
+          select = selectBox({ "aria-label": `Type of ${c.name}`, "data-column": c.name,
             onchange: () => { clearInvalid(); void repreview(); } },
-          ...choices.map((t) => el("option", { value: t },
-            `${TYPE_LABELS[t] ?? t}${t === c.detected ? " (detected)" : ""}`))) as HTMLSelectElement;
+          ...choices.map((t) => el("option", { value: t }, TYPE_LABELS[t] ?? t))) as Select;
           select.value = c.sql_type;
           selects.set(c.name, select);
         }
-        return el("th", { scope: "col" }, el("div", { class: "import-col" }, c.name));
-      }));
-      // U.19: one row per column with its type and a few values as they will be imported.
-      columnsBox.replaceChildren(el("table", { class: "result-table import-column-table" },
-        el("caption", { class: "sr-only" }, "Columns, their types and sample values"),
-        el("thead", {}, el("tr", {}, el("th", { scope: "col" }, "Column"), el("th", { scope: "col" }, "Type"), el("th", { scope: "col" }, "Sample values"))),
-        el("tbody", {}, ...p.columns.map((c, i) => {
-          const kind = kindOf(c.sql_type);
-          const samples = p.rows.map((r) => r[i]).filter((v) => v !== null && v !== "").slice(0, 3).map((v) => formatValue(v, kind));
-          return el("tr", {}, el("th", { scope: "row" }, c.name), el("td", {}, selects.get(c.name)!),
-            el("td", { class: "import-samples" }, samples.length ? samples.join(" · ") : el("span", { class: "muted" }, "(empty)")));
-        }))));
-      const rows = p.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: kindOf(p.columns[i].sql_type) === "text" ? "" : "num" },
+        return el("th", { scope: "col", class: numeric[i] ? "num" : "" }, el("div", { class: "gd-col" }, c.name), select);
+      });
+      const rows = p.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: numeric[i] ? "num" : "" },
         formatValue(v, kindOf(p.columns[i].sql_type))))));
+      const focused = (document.activeElement as HTMLElement | null)?.dataset?.column;
       table.replaceChildren(el("table", { class: "result-table" },
-        el("caption", { class: "sr-only" }, `First ${p.rows.length} rows as they will be imported`),
-        el("thead", {}, head), el("tbody", {}, ...rows)));
+        el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.` : "This file has no rows, only columns."),
+        el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
+      // The type controls moved into the new header: keep the keyboard where it was.
+      if (focused) selects.get(focused)?.focus();
     }
 
     function types(): ColumnType[] {
-      if (!current) return [];
-      return current.columns
-        .filter((c) => selects.get(c.name) && selects.get(c.name)!.value !== c.detected)
+      return (current?.columns ?? []).filter((c) => selects.get(c.name)!.value !== c.detected)
         .map((c) => ({ name: c.name, sql_type: selects.get(c.name)!.value }));
     }
 
@@ -177,25 +251,29 @@ function review(workbookId: string, staged: UploadCreated): Promise<Imported | n
       error.textContent = "";
       fixes.replaceChildren();
       try {
-        const p = await api.previewUpload(workbookId, staged.upload_id, { types: types() });
-        if (seq === previewSeq && p.kind === "table") renderTable(p.preview);
+        const p = await api.previewUpload(workbookId, s.upload_id, { types: types(), ...reading });
+        if (seq === previewSeq && !left && p.kind === "table") renderTable(p.preview);
       } catch (e) {
-        if (seq === previewSeq) showError(e);
+        if (seq === previewSeq && !left) showError(e, repreview);
       }
     }
 
-    function showError(e: unknown): void {
+    /** `again` is what was refused: the preview or the import. */
+    function showError(e: unknown, again: () => Promise<void>): void {
       const problem: ImportProblem | undefined = e instanceof HttpError ? e.problem : undefined;
-      error.textContent = (e as Error).message;
+      const type = problem?.column ? selects.get(problem.column)?.value : undefined;
+      // The server names SQL types; the choices here have plain names.
+      error.textContent = type && problem?.value !== undefined
+        ? `${problem.line ? `Line ${formatCount(problem.line)}: ` : ""}“${problem.value}” in ${problem.column} cannot be read as “${TYPE_LABELS[type] ?? type}”. Choose another type, or fix the file.`
+        : (e as Error).message;
       fixes.replaceChildren();
       if (problem?.column && problem.suggested_type && selects.has(problem.column)) {
         const column = problem.column, type = problem.suggested_type;
-        fixes.append(el("button", { class: "btn", type: "button", onclick: () => {
+        fixes.append(el("button", { class: "btn btn-small", type: "button", onclick: () => {
           selects.get(column)!.value = type;
           clearInvalid();
-          fixes.replaceChildren();
-          submit(new Event("submit"));
-        } }, `Import “${column}” as ${TYPE_LABELS[type] ?? type} and try again`));
+          void again();
+        } }, `Read “${column}” as ${TYPE_LABELS[type] ?? type}`));
       }
       // The column's type is the refused field: marked, described by the error, focused.
       clearInvalid();
@@ -204,83 +282,74 @@ function review(workbookId: string, staged: UploadCreated): Promise<Imported | n
     }
 
     async function pollProgress(id: string): Promise<void> {
-      const bar = progress.querySelector("progress") as HTMLProgressElement;
-      const text = progress.querySelector("span")!;
       const started = performance.now();
-      while (importing && job === id && !closed) {
+      while (job === id && !left) {
         try {
           const st = await api.jobStatus(workbookId, id);
+          const seconds = `${((performance.now() - started) / 1000).toFixed(0)} s`;
           if (st.running && st.percentage !== undefined) {
-            bar.value = st.percentage;
-            text.textContent = ` ${Math.round(st.percentage)}% · ${((performance.now() - started) / 1000).toFixed(0)}s`;
+            progressBar.value = st.percentage;
+            progressText.textContent = `${Math.round(st.percentage)}% · ${seconds}`;
           } else {
-            bar.removeAttribute("value");
+            progressBar.removeAttribute("value");
+            progressText.textContent = seconds;
           }
         } catch { /* keep polling */ }
         await new Promise((r) => setTimeout(r, 250));
       }
     }
 
-    async function submit(e: Event): Promise<void> {
-      e.preventDefault();
-      if (importing) return;
-      importing = true;
+    /** While the import runs nothing about it can be changed. */
+    const hold = (on: boolean) => {
+      for (const x of selects.values()) x.disabled = on;
+      for (const x of settings) x.disabled = on;
+      if (nameInput) nameInput.disabled = on;
+      other.disabled = on;
+      progress.hidden = !on;
+      frame.working(on, on ? "Stop" : undefined);
+    };
+
+    async function submit(): Promise<void> {
+      if (job) return;
       error.textContent = "";
       fixes.replaceChildren();
-      // Busy while the server imports: it cannot be pressed twice (U.11a).
-      const restore = busy(importBtn);
-      for (const s of selects.values()) s.disabled = true;
-      if (nameInput) nameInput.disabled = true;
-      job = `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      progress.hidden = false;
-      cancelBtn.textContent = "Stop import";
-      const id = job;
-      pollProgress(id);
+      const id = job = `import-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      hold(true);
+      void pollProgress(id);
       try {
-        const result = await api.importUpload(workbookId, staged.upload_id, {
-          table: nameInput?.value.trim() || undefined, types: types(), job: id,
-        });
-        finish(result);
-      } catch (err) {
-        importing = false;
+        const result = await api.importUpload(workbookId, s.upload_id, { table: nameInput?.value.trim() || undefined, types: types(), job: id, ...reading });
+        imported = true;
         job = null;
-        progress.hidden = true;
-        cancelBtn.textContent = "Cancel";
-        restore();
-        for (const s of selects.values()) s.disabled = false;
-        if (nameInput) nameInput.disabled = false;
-        showError(err);
+        hold(false);
+        done(result);
+      } catch (e) {
+        job = null;
+        if (left) return;
+        hold(false);
+        showError(e, submit);
       }
     }
 
-    function finish(result: Imported | null): void {
-      if (closed) return;
-      closed = true;
-      importing = false;
-      modal.close();
-      if (!result) api.cancelUpload(workbookId, staged.upload_id).catch(() => {});
-      resolve(result);
-    }
+    frame.body.replaceChildren(el("form", { class: "gd-form", "data-testid": "import-dialog", onsubmit: (e: Event) => { e.preventDefault(); void submit(); } },
+      el("div", { class: "gd-line" }, fileLine(s.filename, detail), other), ...content, error, fixes, progress));
+    frame.primary(() => void submit());
+    nameInput?.focus();
+    nameInput?.select();
+    if (!nameInput) other.focus();
+  }
 
-    function cancel(): void {
-      if (importing && job) {
-        // Stop the running import; the dialog stays open so the user can retry or leave.
-        api.cancelJob(workbookId, job).catch(() => {});
-        return;
-      }
-      finish(null);
-    }
-    cancelBtn.addEventListener("click", cancel);
-
-    const form = el("form", { class: preview.kind === "table" ? "dialog import-pane" : "dialog dialog-wide", onsubmit: submit, "data-testid": "import-dialog" },
-      el("h2", {}, `Import ${staged.filename}`),
-      body,
-      error,
-      fixes,
-      progress,
-      el("div", { class: "dialog-actions" }, cancelBtn, importBtn),
-    );
-    const modal = openModal(form, cancel);
-    (nameInput ?? importBtn).focus();
-  });
+  return {
+    leave: () => {
+      left = true;
+      if (job) api.cancelJob(workbookId, job).catch(() => {});
+      if (!staged) upload.abort();
+      else if (!imported) api.cancelUpload(workbookId, staged.upload_id).catch(() => {});
+    },
+    // Stop the running import; the preview stays, to retry or leave.
+    cancel: () => {
+      if (!job) return false;
+      api.cancelJob(workbookId, job).catch(() => {});
+      return true;
+    },
+  };
 }

@@ -1,11 +1,11 @@
 // U.T07: the spreadsheet-first journey with SQL closed throughout. A new workbook opens into a
 // sheet; two files are imported; lookups and conditional totals are typed into cells (no
 // formula dialog) and filled with the fill handle and Mod+D; a range is copied and pasted by
-// keyboard; undo and redo; a chart is previewed and created; everything survives a reload.
+// keyboard; undo and redo; a chart is inserted; everything survives a reload.
 // Expected values are worked out by hand from the two files.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, getFile, goToCell } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -13,17 +13,14 @@ test.afterAll(async () => server.dispose());
 
 const ORDERS = "id,customer,amount\n1,10,100\n2,11,50\n3,10,25\n4,12,10\n";
 const CUSTOMERS = "id,name,region\n10,Ann,West\n11,Bo,East\n12,Cy,West\n";
-const HEADER_H = 32, ROW_H = 24;
+const HEADER_H = 24, ROW_H = 24;
 
 async function noSql(page: Page): Promise<void> {
   await expect(page.locator(".sql-workspace, .sql-editor")).toHaveCount(0);
 }
 
 async function cellText(page: Page, ref: string): Promise<string> {
-  await page.getByRole("button", { name: "Go to", exact: true }).click();
-  const d = page.getByRole("dialog", { name: "Go to" });
-  await d.getByLabel("Cell, range or name").fill(ref);
-  await d.getByLabel("Cell, range or name").press("Enter");
+  await goToCell(page, ref);
   await page.locator(".grid-host").focus();
   await expect(page.locator(".cell-ref")).toHaveText(ref);
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -59,8 +56,8 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
 
   // Import the two files as tables.
   for (const [name, csv] of [["orders.csv", ORDERS], ["customers.csv", CUSTOMERS]] as const) {
-    await page.locator('.workbook input[type="file"]').setInputFiles({ name, mimeType: "text/csv", buffer: Buffer.from(csv) });
-    await page.getByRole("dialog", { name: `Import ${name}` }).getByRole("button", { name: "Import table", exact: true }).click();
+    await getFile(page, { name, mimeType: "text/csv", buffer: Buffer.from(csv) });
+    await page.getByRole("dialog", { name: "Get data" }).getByRole("button", { name: "Add to workbook", exact: true }).click();
     await expect(page.getByRole("tab", { name: new RegExp(name.replace(".csv", "")) })).toBeVisible();
   }
   await noSql(page);
@@ -135,14 +132,12 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
     expect(JSON.stringify(detail)).toContain("E3");
   }
 
-  // A chart of A1:C4: previewed first, stored only on Create chart.
+  // A chart of A1:C4, kept at once.
   await cellText(page, "A1");
   for (let i = 0; i < 2; i++) await page.keyboard.press("Shift+ArrowRight");
   for (let i = 0; i < 3; i++) await page.keyboard.press("Shift+ArrowDown");
   await page.mouse.click(box.x + 90, box.y + HEADER_H + ROW_H / 2, { button: "right" });
   await page.getByRole("menuitem", { name: "Insert chart" }).click();
-  expect((await ws.call("sheet_charts", { sheet })).length).toBe(0);
-  await page.getByRole("region", { name: "Chart preview" }).getByRole("button", { name: "Create chart" }).click();
   await expect.poll(async () => (await ws.call("sheet_charts", { sheet })).length).toBe(1);
   await noSql(page);
 

@@ -1,6 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { lockReferences, referenceTokens, referenceInsertion, referenceRanges } from "../src/references";
+import { columnReference, lockReferences, rangeAddress, referenceTokens, referenceInsertion, referenceRanges } from "../src/references";
+import type { SheetInfo } from "../src/protocol";
 import { Server } from "./server";
 
 const server = new Server();
@@ -26,6 +27,51 @@ test("F4 changes only valid A1 reference tokens and cycles mixed anchors", () =>
   expect(referenceInsertion('="hello', 7, 7)).toBeNull();
   expect(referenceInsertion('=SUM(', 5, 5)).toEqual({ start: 5, end: 5 });
   expect(referenceInsertion('=SUM(A1:B3)', 5, 10)).toEqual({ start: 5, end: 10 });
+});
+
+test("reference outlines cover Tables, whole columns and other sheets", () => {
+  const columns = ["flight_date", "carrier", "fare"].map((name) => ({ name }));
+  const sheets = [
+    { index: 0, name: "Flight data", tables: [{ name: "flights", column_start: 1, columns, row_count: 1_000_000 }] },
+    { index: 1, name: "Notes" },
+  ] as unknown as SheetInfo[];
+  const shown = (text: string, home = 0, on = 0) => referenceRanges(text, { home, shown: on, sheets }).map(rangeAddress);
+  expect(shown("=SUM(D2:D500)+K1")).toEqual(["D2:D500", "K1"]);
+  expect(shown("=SUM($D:$D)*2")).toEqual(["D:D"]);
+  expect(shown("=SUM(flights[fare])")).toEqual(["D2:D1000001"]);
+  expect(shown("=COUNTA(flights[[carrier]:[fare]])")).toEqual(["C2:D1000001"]);
+  expect(shown("=D1500000")).toEqual(["D1500000"]);
+  expect(shown('="D2"&LOG10(100)&other[fare]')).toEqual([]);
+  // Another sheet's formula, while this one is on screen for picking.
+  expect(shown("='Flight data'!D3+A1", 1)).toEqual(["D3"]);
+  expect(shown("='Flight data'!D3+A1", 1, 1)).toEqual(["A1"]);
+  expect(columnReference("flights", "fare [USD]")).toBe("flights[fare '[USD']]");
+  expect(columnReference("my flights", "fare")).toBeNull();
+});
+
+test("a formula beside a Table is written by clicking it, and reads what is shown", async ({ page }) => {
+  const wb = await server.createWorkbook("Pick from a Table"), ws = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "fares", sql: "SELECT * FROM (VALUES ('AA', 100), ('DL', 250), ('AA', 50)) v(carrier, fare)" });
+  await page.goto(`${server.url}/w/${wb}`);
+  const grid = page.locator(".grid-host");
+  await expect(page.locator(".cell-ref")).toHaveText("A2");
+  await grid.focus();
+  await page.keyboard.press("ArrowUp");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+  await expect(page.locator(".cell-ref")).toHaveText("E1");
+  const input = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const box = (await page.locator(".grid-scroller").boundingBox())!;
+  await input.fill("=");
+  await page.mouse.click(box.x + 80, box.y + 70);
+  await expect(input).toHaveValue("=A2");
+  await input.fill("=COUNTA(");
+  await page.mouse.click(box.x + 80, box.y + 44);
+  await expect(input).toHaveValue("=COUNTA(fares[carrier]");
+  await expect(page.getByRole("region", { name: "Formula references" })).toHaveText("A2:A4");
+  await input.fill("=SUM(B2:B4)");
+  await input.press("Enter");
+  await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 5 })).rows[0]?.[4]?.[0]).toBe("400");
+  ws.close();
 });
 
 test("dragging a formula reference preserves its destination, F4 and Escape are reversible", async ({ page, browserName }) => {

@@ -11,13 +11,13 @@
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
   --canvas: #F6F5F1; --bg: #FFFFFF; --border: #E4E2DC; --text: #15171A; --muted: #5B5F66;
-  --focus: #2B59D9; --danger: #B3261E; --warn: #8A5A00; --seal: #0F5F45;
+  --focus: #2B59D9; --danger: #B3261E; --warn: #3D4348; --seal: #0F5F45;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --canvas: #121211; --bg: #1A1A18; --border: #2B2A27; --text: #ECEAE4; --muted: #A3A098;
-    --focus: #7C9BFF; --danger: #F2A49D; --warn: #E8C26A; --seal: #7CC79D;
+    --focus: #7C9BFF; --danger: #F2A49D; --warn: #D0D4D8; --seal: #7CC79D;
     color-scheme: dark;
   }
 }
@@ -33,6 +33,9 @@ a:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outlin
 .vr-verdict { margin: 0 0 12px; font: 600 26px/1.25 var(--font-serif); }
 .vr-verdict.fail { color: var(--danger); }
 .vr-verdict.partial { color: var(--warn); }
+/* The grey of a partial verdict says nothing by itself: a warning triangle goes before the words. */
+.vr-verdict.partial::before { content: ""; display: inline-block; width: 22px; height: 22px; margin-right: 8px; vertical-align: -3px; background: currentColor; -webkit-mask: var(--vr-warn) center / contain no-repeat; mask: var(--vr-warn) center / contain no-repeat;
+  --vr-warn: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7.1 2.95 1.95 11.8a1.05 1.05 0 0 0 .9 1.6h10.3a1.05 1.05 0 0 0 .9-1.6L8.9 2.95a1.05 1.05 0 0 0-1.8 0ZM8 6.4v2.9'/%3E%3Cpath d='M8 11.35h.01' stroke-width='1.6'/%3E%3C/svg%3E"); }
 .vr-seal { flex: none; width: 28px; height: 28px; margin-top: 2px; border: 2px solid var(--seal); border-radius: 50%; box-shadow: inset 0 0 0 4px var(--bg), inset 0 0 0 6px var(--seal); }
 .vr-summary { margin: 0 0 20px; font: 18px/1.5 var(--font-serif); }
 

@@ -2,6 +2,7 @@ import type { NamedRange, SheetInfo } from "./protocol";
 import type { Rpc } from "./api";
 import { el, openModal, toast, confirmDialog } from "./ui";
 import { columnIndex, columnLetter } from "./format";
+import { selectBox } from "./shell/dropdown";
 
 export interface Address { sheet: string | null; r0: number; c0: number; r1: number; c1: number }
 
@@ -10,14 +11,15 @@ export function quoteSheet(name: string): string {
   return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) && !/^[A-Za-z]{1,3}[0-9]+$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
 }
 
-/** `A1`, `$B$2:C9`, `Sheet1!A1`, `'Q1 sales'!A1:B4`; null for anything else (including names). */
-export function parseAddress(text: string): Address | null {
+/** `A1`, `$B$2:C9`, `Sheet1!A1`, `'Q1 sales'!A1:B4`; null for anything else (including names).
+ *  `maxRows`: the rows of the longest sheet, when a Table goes past the ordinary limit. */
+export function parseAddress(text: string, maxRows = 1_048_576): Address | null {
   const m = /^\s*(?:(?:'((?:[^']|'')+)'|([A-Za-z0-9_.]+))!)?\$?([A-Za-z]{1,3})\$?([0-9]+)(?::\$?([A-Za-z]{1,3})\$?([0-9]+))?\s*$/.exec(text);
   if (!m) return null;
   const sheet = m[1] !== undefined ? m[1].replace(/''/g, "'") : m[2] ?? null;
   const c0 = columnIndex(m[3]), r0 = Number(m[4]) - 1;
   const c1 = m[5] ? columnIndex(m[5]) : c0, r1 = m[6] ? Number(m[6]) - 1 : r0;
-  if (r0 < 0 || r1 < 0 || Math.max(c0, c1) >= 16384 || Math.max(r0, r1) >= 1048576) return null;
+  if (r0 < 0 || r1 < 0 || Math.max(c0, c1) >= 16384 || Math.max(r0, r1) >= maxRows) return null;
   return { sheet, r0: Math.min(r0, r1), c0: Math.min(c0, c1), r1: Math.max(r0, r1), c1: Math.max(c0, c1) };
 }
 
@@ -29,12 +31,12 @@ export function absoluteReference(sheet: string, r: { r0: number; c0: number; r1
 }
 
 /** Resolve Go to input: an address, or a name visible from `current` (sheet names shadow workbook names). */
-export function resolveTarget(text: string, names: NamedRange[], current: number): Address | null {
-  const direct = parseAddress(text);
+export function resolveTarget(text: string, names: NamedRange[], current: number, maxRows?: number): Address | null {
+  const direct = parseAddress(text, maxRows);
   if (direct) return direct;
   const wanted = text.trim().toLowerCase();
   const hit = names.find((n) => n.name.toLowerCase() === wanted && n.scope === current) ?? names.find((n) => n.name.toLowerCase() === wanted && n.scope === null);
-  return hit ? parseAddress(hit.refers_to.replace(/^=/, "")) : null;
+  return hit ? parseAddress(hit.refers_to.replace(/^=/, ""), maxRows) : null;
 }
 
 export interface NamesContext {
@@ -42,6 +44,8 @@ export interface NamesContext {
   sheets: () => SheetInfo[];
   current: () => { index: number; name: string; selection: { r0: number; c0: number; r1: number; c1: number } } | null;
   goTo: (target: Address) => Promise<void>;
+  /** Rows of the longest sheet (see `parseAddress`). */
+  maxRows: () => number;
 }
 
 /** Go to (Ctrl/Cmd+G): a cell, range or name, with the workbook's names listed. */
@@ -53,7 +57,7 @@ export async function goToDialog(ctx: NamesContext): Promise<void> {
   const list = el("datalist", { id: "goto-names" }, ...names.map((n) => el("option", { value: n.name })));
   const problem = el("p", { class: "form-error", role: "alert" });
   const go = async () => {
-    const target = resolveTarget(input.value, names, here.index);
+    const target = resolveTarget(input.value, names, here.index, ctx.maxRows());
     if (!target) { problem.textContent = `“${input.value}” is not a cell, range or name in this workbook.`; input.focus(); return; }
     modal.close();
     await ctx.goTo(target);
@@ -74,7 +78,7 @@ export async function namesDialog(ctx: NamesContext): Promise<() => void> {
   const scopeLabel = (s: number | null) => s === null ? "Workbook" : ctx.sheets().find((x) => x.index === s)?.name ?? `Sheet ${s + 1}`;
   const name = el("input", { type: "text", "aria-label": "Name", autocomplete: "off", spellcheck: false });
   const refersTo = el("input", { type: "text", "aria-label": "Refers to", spellcheck: false });
-  const scope = el("select", { "aria-label": "Scope" }, el("option", { value: "" }, "Workbook"),
+  const scope = selectBox({ "aria-label": "Scope" }, el("option", { value: "" }, "Workbook"),
     ...ctx.sheets().map((s) => el("option", { value: String(s.index) }, `Sheet: ${s.name}`)));
   const problem = el("p", { class: "form-error", role: "alert" });
   const status = el("p", { role: "status", class: "muted" });
@@ -95,7 +99,7 @@ export async function namesDialog(ctx: NamesContext): Promise<() => void> {
         el("th", { scope: "row" }, n.name), el("td", {}, scopeLabel(n.scope)), el("td", {}, el("code", {}, n.refers_to)),
         el("td", {},
           el("button", { class: "btn", "aria-label": `Go to ${n.name}`, onclick: async () => {
-            const target = parseAddress(n.refers_to.replace(/^=/, ""));
+            const target = parseAddress(n.refers_to.replace(/^=/, ""), ctx.maxRows());
             if (!target) { problem.textContent = `${n.name} does not refer to a valid range (${n.refers_to})`; return; }
             modal.close(); await ctx.goTo(target);
           } }, "Go to"),

@@ -1,0 +1,252 @@
+/* Design tokens: every colour, size and font of the interface, light and dark. The canvas grid
+   reads the same variables (grid.ts, palette()), so they must resolve to plain colours.
+   Emerald is the one accent: actions, focus and selection. Blue in the workbook means an agent. Green, red and
+   blue in a review mean added, deleted and changed. Amber means one thing: a
+   change waits for the person's decision. */
+:root {
+  --font-ui: Geist, "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono", "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  /* The canvas grid: Geist with figures of one width (styles.css). */
+  --font-grid: "Geist Tabular", var(--font-ui);
+  --font-serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+
+  /* Type scale. */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-lg: 14px;
+  --text-xl: 16px;
+
+  /* Every control in the shell is this high. */
+  --control-h: 28px;
+  --titlebar-h: 44px;
+  --toolbar-h: 40px;
+  --bar-h: 32px;
+  --panel-w: 340px;
+
+  /* Controls and rows 6 px; floating surfaces 10 px, which is 4 px of padding around a row. */
+  --radius: 6px;
+  --radius-lg: 10px;
+
+  /* One easing curve; short for feedback, a little longer for things that enter. */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-enter: 200ms;
+}
+
+:root {
+  /* Surfaces */
+  --surface: #FFFFFF;
+  --head: #F7F8F9;
+  --float: #FFFFFF;
+  --float-line: #E3E6EA;
+  --field: #FFFFFF;
+  --hover: rgba(17, 19, 21, 0.05);
+  --press: rgba(17, 19, 21, 0.09);
+  --scrim: rgba(17, 19, 21, 0.24);
+  --thumb: #C9CED4;
+  --thumb-hover: #A3AAB2;
+  /* Lines and text */
+  --line: #E9EBEE;
+  --line-strong: #D5D9DE;
+  /* The edge of a control a person fills in (3:1); dividers keep the lines above. */
+  --control-line: #868C93;
+  --text: #111315;
+  --text-2: #5C6268;
+  --text-3: #61676E;
+  /* Accent and agent */
+  --accent: #047857;
+  --accent-hover: #036A4D;
+  --accent-strong: #036C4E;
+  --accent-fill: #047857;
+  --accent-fill-hover: #036A4D;
+  --accent-text: #FFFFFF;
+  --accent-tint: rgba(4, 120, 87, 0.08);
+  --accent-soft: rgba(4, 120, 87, 0.14);
+  --accent-line: rgba(4, 120, 87, 0.35);
+  --agent: #2563EB;
+  --agent-text: #FFFFFF;
+  --agent-tint: rgba(37, 99, 235, 0.08);
+  /* Something waits for the person's decision, and nothing else: lines and icons, words, a tint. */
+  --wait: #B7791F;
+  --wait-text: #8A5710;
+  --wait-tint: rgba(183, 121, 31, 0.10);
+  /* Meaning */
+  --danger: #C2362B;
+  --danger-text: #FFFFFF;
+  --success: #047857;
+  --warn: #3D4348;
+  --seal: #0F5F45;
+  --diff-add: #1F7A4D; --diff-add-bg: #E6F2EA;
+  --diff-del: #B3261E; --diff-del-bg: #FBEAE8;
+  --diff-mod: #1D4ED8; --diff-mod-mark: #2563EB; --diff-mod-bg: #E4EDFE;
+  /* Grid */
+  --grid-bg: #FFFFFF;
+  --grid-line: #E9EBEE;
+  --grid-header-bg: #F7F8F9;
+  --grid-header-line: #D5D9DE;
+  --grid-header-active: #DDEBE7;
+  --grid-gutter: #626870;
+  --grid-placeholder: #EEF0F2;
+  --grid-formula-bg: #FAFBFB;
+  --grid-comment: #5C6268;
+  --table-head: #EDF6F3;
+  --sel-fill: rgba(4, 120, 87, 0.08);
+  /* References in formulas, and chart series. The series go emerald, blue, amber, rose,
+     teal, olive, brown, slate. 8 to 15 are a second tone, 16 to 19 a third. Bars and areas also
+     carry a texture and lines a dash (charts.ts), so no series is told by its colour alone. */
+  --reference-0: #0E7490; --reference-1: #7C3AED; --reference-2: #BE185D; --reference-3: #4D7C0F;
+  --chart-0: #008567; --chart-1: #2878C8; --chart-2: #C47919; --chart-3: #CB5265;
+  --chart-4: #168B98; --chart-5: #718832; --chart-6: #A05C38; --chart-7: #526A7A;
+  --chart-8: #003D2F; --chart-9: #134E94; --chart-10: #795934; --chart-11: #9A3F50;
+  --chart-12: #056D7F; --chart-13: #384400; --chart-14: #5C1D00; --chart-15: #3B2D6D;
+  --chart-16: #619676; --chart-17: #0091EF; --chart-18: #920158; --chart-19: #8776B1;
+  --shadow-sm: 0 1px 2px rgba(16, 24, 32, 0.06);
+  --shadow: 0 12px 32px -8px rgba(16, 24, 32, 0.18), 0 2px 6px -1px rgba(16, 24, 32, 0.06);
+  /* Names the older screens use */
+  --canvas: #F7F8F9;
+  --control: #F1F2F4;
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  --surface: #131415;
+  --head: #191A1C;
+  --float: #1A1B1D;
+  --float-line: rgba(255, 255, 255, 0.12);
+  --field: #17181A;
+  --hover: rgba(255, 255, 255, 0.06);
+  --press: rgba(255, 255, 255, 0.10);
+  --scrim: rgba(0, 0, 0, 0.5);
+  --thumb: rgba(255, 255, 255, 0.2);
+  --thumb-hover: rgba(255, 255, 255, 0.32);
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.16);
+  --control-line: rgba(255, 255, 255, 0.36);
+  --text: #EDEEEF;
+  --text-2: #A8AEB5;
+  --text-3: #989FA8;
+  --accent: #34C38F;
+  --accent-hover: #4ACF9D;
+  --accent-strong: #34C38F;
+  --accent-fill: #2AA878;
+  --accent-fill-hover: #31B583;
+  --accent-text: #04140D;
+  --accent-tint: rgba(52, 195, 143, 0.10);
+  --accent-soft: rgba(52, 195, 143, 0.18);
+  --accent-line: rgba(52, 195, 143, 0.4);
+  --agent: #6EA0FF;
+  --agent-text: #06122B;
+  --agent-tint: rgba(110, 160, 255, 0.12);
+  --wait: #E3B55C;
+  --wait-text: #E3B55C;
+  --wait-tint: rgba(227, 181, 92, 0.12);
+  --danger: #F08A80;
+  --danger-text: #1B0A08;
+  --success: #34C38F;
+  --warn: #D0D4D8;
+  --seal: #6FBF97;
+  --diff-add: #7CC79D; --diff-add-bg: #1C2B22;
+  --diff-del: #F2A49D; --diff-del-bg: #33201E;
+  --diff-mod: #9DBEFF; --diff-mod-mark: #6EA0FF; --diff-mod-bg: #1B2740;
+  --grid-bg: #0D0E0F;
+  --grid-line: #232425;
+  --grid-header-bg: #191A1C;
+  --grid-header-line: #343536;
+  --grid-header-active: #1C2F29;
+  --grid-gutter: #979DA4;
+  --grid-placeholder: #1E1F21;
+  --grid-formula-bg: #121314;
+  --grid-comment: #A8AEB5;
+  --table-head: #14231E;
+  --sel-fill: rgba(52, 195, 143, 0.12);
+  --reference-0: #4FC3D9; --reference-1: #B79CF5; --reference-2: #F07AA6; --reference-3: #9BC75A;
+  --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #F18A9A;
+  --chart-4: #58C8D0; --chart-5: #B7CF70; --chart-6: #DBA080; --chart-7: #A3BBCB;
+  --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #E0687F;
+  --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #725CA4;
+  --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #B5407C; --chart-19: #AD91D2;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.35);
+  --canvas: #0D0E0F;
+  --control: #222426;
+  color-scheme: dark;
+}
+
+/* Before theme.ts runs (first paint), follow the system so dark users see no white flash. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme]) {
+    --surface: #131415;
+    --head: #191A1C;
+    --float: #1A1B1D;
+    --float-line: rgba(255, 255, 255, 0.12);
+    --field: #17181A;
+    --hover: rgba(255, 255, 255, 0.06);
+    --press: rgba(255, 255, 255, 0.10);
+    --scrim: rgba(0, 0, 0, 0.5);
+    --thumb: rgba(255, 255, 255, 0.2);
+    --thumb-hover: rgba(255, 255, 255, 0.32);
+    --line: rgba(255, 255, 255, 0.09);
+    --line-strong: rgba(255, 255, 255, 0.16);
+  --control-line: rgba(255, 255, 255, 0.36);
+    --text: #EDEEEF;
+    --text-2: #A8AEB5;
+    --text-3: #989FA8;
+    --accent: #34C38F;
+    --accent-hover: #4ACF9D;
+    --accent-strong: #34C38F;
+    --accent-fill: #2AA878;
+    --accent-fill-hover: #31B583;
+    --accent-text: #04140D;
+    --accent-tint: rgba(52, 195, 143, 0.10);
+    --accent-soft: rgba(52, 195, 143, 0.18);
+    --accent-line: rgba(52, 195, 143, 0.4);
+    --agent: #6EA0FF;
+  --agent-text: #06122B;
+    --agent-tint: rgba(110, 160, 255, 0.12);
+    --wait: #E3B55C;
+    --wait-text: #E3B55C;
+    --wait-tint: rgba(227, 181, 92, 0.12);
+    --danger: #F08A80;
+  --danger-text: #1B0A08;
+    --success: #34C38F;
+    --warn: #D0D4D8;
+    --seal: #6FBF97;
+    --diff-add: #7CC79D; --diff-add-bg: #1C2B22;
+    --diff-del: #F2A49D; --diff-del-bg: #33201E;
+    --diff-mod: #9DBEFF; --diff-mod-mark: #6EA0FF; --diff-mod-bg: #1B2740;
+    --grid-bg: #0D0E0F;
+    --grid-line: #232425;
+    --grid-header-bg: #191A1C;
+    --grid-header-line: #343536;
+    --grid-header-active: #1C2F29;
+    --grid-gutter: #979DA4;
+    --grid-placeholder: #1E1F21;
+    --grid-formula-bg: #121314;
+    --grid-comment: #A8AEB5;
+    --table-head: #14231E;
+    --sel-fill: rgba(52, 195, 143, 0.12);
+    --reference-0: #4FC3D9; --reference-1: #B79CF5; --reference-2: #F07AA6; --reference-3: #9BC75A;
+    --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #F18A9A;
+    --chart-4: #58C8D0; --chart-5: #B7CF70; --chart-6: #DBA080; --chart-7: #A3BBCB;
+    --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #E0687F;
+    --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #725CA4;
+    --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #B5407C; --chart-19: #AD91D2;
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+    --shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.35);
+    --canvas: #0D0E0F;
+    --control: #222426;
+    color-scheme: dark;
+  }
+}
+
+/* Older names, kept as aliases of the tokens above so every screen follows one palette. */
+:root {
+  --bg: var(--surface);
+  --panel: var(--head);
+  --border: var(--line);
+  --border-strong: var(--line-strong);
+  --muted: var(--text-2);
+  --focus: var(--accent);
+  --brand-ink: var(--accent);
+}

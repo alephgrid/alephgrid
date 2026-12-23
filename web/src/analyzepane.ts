@@ -11,6 +11,7 @@ import type {
   Aggregate, AnalysisResult, AnalysisSpec, Calculated, ChartKind, ColumnValues, Filter, FilterOp, JoinKind, Measure, SavedAnalysis, TableSchema, ViewSpec,
 } from "./protocol";
 import type { ServerEvent } from "./types";
+import { selectBox } from "./shell/dropdown";
 
 export interface AnalyzeHost {
   /** Show `panel` beside the grid. */
@@ -26,6 +27,7 @@ export interface AnalyzeHost {
 const AGGREGATES: { value: Aggregate; label: string }[] = [
   { value: "sum", label: "Sum" }, { value: "count", label: "Count" }, { value: "average", label: "Average" },
   { value: "min", label: "Minimum" }, { value: "max", label: "Maximum" },
+  { value: "count_distinct", label: "Count different" },
 ];
 const FILTER_OPS: { value: FilterOp; label: string; value_?: boolean }[] = [
   { value: "eq", label: "is", value_: true }, { value: "neq", label: "is not", value_: true }, { value: "contains", label: "contains", value_: true },
@@ -39,7 +41,7 @@ type Mode = "pivot" | "join" | "profile";
 interface ValueField { column: string | null; aggregate: Aggregate; name: string }
 
 const option = (value: string, label = value, selected = false) => el("option", { value, selected }, label);
-const sel = (label: string, opts: HTMLOptionElement[], cls = "") => el("select", { "aria-label": label, class: cls }, ...opts) as HTMLSelectElement;
+const sel = (label: string, opts: HTMLOptionElement[], cls = "") => selectBox({ "aria-label": label, class: cls }, ...opts);
 
 export class AnalyzePane {
   private schema: TableSchema[] = [];
@@ -74,12 +76,12 @@ export class AnalyzePane {
   private closed = false;
 
   constructor(private rpc: Rpc, private host: AnalyzeHost) {
-    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close Analyze", title: "Close" }, icon("x", 14));
+    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close Analyze", title: "Close" }, icon("x"));
     close.addEventListener("click", () => this.close());
     this.panel = el("aside", { class: "analyze-pane", "aria-label": "Analyze" },
       el("header", { class: "analyze-head" }, el("h2", {}, "Analyze"), close),
       this.body, this.error, this.status);
-    this.panel.addEventListener("keydown", (e) => { if (e.key === "Escape" && !(e.target instanceof HTMLSelectElement)) { e.preventDefault(); this.close(); } });
+    this.panel.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); this.close(); } });
     this.paneHandle = host.pane(this.panel, () => this.close());
     void this.load();
   }
@@ -98,7 +100,7 @@ export class AnalyzePane {
     this.source = this.host.table() ?? this.schema[0]?.name ?? "";
     this.defaults();
     this.render();
-    this.panel.querySelector<HTMLElement>("select, input, button")?.focus();
+    this.panel.querySelector<HTMLElement>(".select, input, button")?.focus();
   }
 
   private columns(table = this.source) { return this.schema.find((t) => t.name === table)?.columns ?? []; }

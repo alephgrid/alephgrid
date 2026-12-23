@@ -18,16 +18,16 @@ export function canAudit(role: SpaceRole | null | undefined): boolean {
 }
 
 /** Menus whose every command changes the workbook. */
-const CHANGING_MENUS = new Set(["Insert", "Format"]);
+const CHANGING_MENUS = new Set(["Insert", "Format", "Sheet"]);
 /** Commands of the other menus that change the workbook (viewing and exporting stay). */
-const CHANGING = new Set(["New sheet", "Import file…", "Rename workbook…", "Undo", "Redo", "Paste special…",
+const CHANGING = new Set(["New sheet", "Get data…", "Rename workbook…", "Paste special…",
   "Find and replace…", "Data tools…"]);
 
 /** `items` of menu-bar menu `menu` as a viewer sees them. */
 export function forViewer(menu: string, items: MenuItem[]): MenuItem[] {
   return items.map((item) => {
     if (item === "sep" || item.disabled) return item;
-    const changes = CHANGING_MENUS.has(menu) || CHANGING.has(item.label) || /^(Un)?freeze /i.test(item.label);
+    const changes = (CHANGING_MENUS.has(menu) && !/^(Export|Download) /.test(item.label)) || CHANGING.has(item.label) || /^((un)?freeze |(undo|redo)\b)/i.test(item.label);
     return changes ? { ...item, disabled: VIEW_ONLY } : item;
   });
 }

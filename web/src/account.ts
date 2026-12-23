@@ -10,6 +10,9 @@ import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, t
 import { brandMark } from "./icons";
 import { bytes, shortDay, shortStamp } from "./format";
 import { readOnly } from "./roles";
+import { selectBox, type Select } from "./shell/dropdown";
+import { assistantSettings } from "./shell/assistantsettings";
+import { forgetSql } from "./sqlkept";
 
 type Navigate = (path: string) => void;
 type Config = Awaited<ReturnType<typeof api.config>>;
@@ -174,7 +177,7 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Activity of ${o.org.name}…` : "Activity…", action: () => auditDialog(o.org.id) })),
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Usage of ${o.org.name}…` : "Usage and limits…", action: () => usageDialog(o.org.id) })),
       ...(me.user?.sign_in.includes("password") ? [{ label: "Change password…", action: changePassword }] : []),
-      ...(me.kind === "user" ? [{ label: "Devices…", action: devicesDialog }] : []),
+      ...(me.kind === "user" ? [{ label: "Assistant…", action: () => void assistantSettings() }, { label: "Devices…", action: devicesDialog }] : []),
       ...(me.kind === "user" ? [{ label: "Add a passkey…", action: async () => {
         try { await registerPasskey("Passkey"); toast("Passkey added: your decisions on agent changes are now signed with it", "success"); }
         catch (e) { toast((e as Error).message, "error"); }
@@ -182,6 +185,7 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       ...(admin.length || me.user?.sign_in.includes("password") ? ["sep" as const] : []),
       { label: "Sign out", action: async () => {
         const r = await api.logout().catch(() => undefined);
+        forgetSql();
         if (r?.logout_url) { location.assign(r.logout_url); return; }
         navigate("/login");
       } },
@@ -233,8 +237,8 @@ function fill(node: HTMLElement, ...children: (Node | string | null | undefined 
 }
 
 /** A dialog that re-renders its body; `close` ends it. */
-function roleSelect(value: string, roles: readonly string[], labels: Record<string, string>, onchange?: (v: string) => void, label = "Role"): HTMLSelectElement {
-  const s = el("select", { "aria-label": label }, ...roles.map((r) => el("option", { value: r }, labels[r] ?? r)));
+function roleSelect(value: string, roles: readonly string[], labels: Record<string, string>, onchange?: (v: string) => void, label = "Role"): Select {
+  const s = selectBox({ "aria-label": label }, ...roles.map((r) => el("option", { value: r }, labels[r] ?? r)));
   s.value = value;
   if (onchange) s.addEventListener("change", () => onchange(s.value));
   return s;
@@ -349,7 +353,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
     const email = el("input", { type: "email", placeholder: "name@example.com", "aria-label": "Email to invite", required: true });
     const orgRole = roleSelect("member", ORG_ROLES, { member: "Member", admin: "Admin" }, undefined, "Organization role");
     const orgSpaces = spaces.filter((s) => s.org_id === org);
-    const space = el("select", { "aria-label": "Space" }, el("option", { value: "" }, "No space"), ...orgSpaces.map((s) => el("option", { value: s.id }, s.name)));
+    const space = selectBox({ "aria-label": "Space" }, el("option", { value: "" }, "No space"), ...orgSpaces.map((s) => el("option", { value: s.id }, s.name)));
     const spaceRole = roleSelect("viewer", SPACE_ROLES, ROLE_LABEL, undefined, "Space role");
     const link = el("div", { class: "token-secret" });
     const error = el("div", { class: "dialog-error", role: "alert" });

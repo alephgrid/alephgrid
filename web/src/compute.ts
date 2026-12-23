@@ -3,6 +3,7 @@
 // for, failures say what to do, a paused workbook says what is kept, and owners can choose a
 // size.
 
+import { features } from "./features";
 import { api, HttpError } from "./api";
 import { bytes } from "./format";
 import type { ComputeProfile, ProfileChoice, RuntimeStatus } from "./protocol";
@@ -29,7 +30,7 @@ function describeProfile(p: ComputeProfile): string {
 
 const FAILURE_TITLE: Record<string, string> = {
   capacity: "The server is at capacity",
-  quota: "This space reached its compute limit",
+  quota: "The compute limit is reached",
   incompatible: "This workbook needs a different server version",
   owned_elsewhere: "Another server has this workbook open",
   startup_failed: "This workbook can't be opened right now",
@@ -39,7 +40,7 @@ const FAILURE_TITLE: Record<string, string> = {
 
 const FAILURE_HINT: Record<string, string> = {
   capacity: "Try again in a few minutes, or close workbooks you are not using.",
-  quota: "Close a workbook of this space (they also close by themselves when idle), or ask an organization admin to raise the limit.",
+  quota: "Close another workbook (they also close by themselves when idle), or ask an administrator to raise the limit.",
   incompatible: "Open it with a server version that supports it, or ask your administrator.",
   owned_elsewhere: "Only one server process can open a workbook at a time. Close it there, or ask your administrator.",
   startup_failed: "Try again. If it keeps failing, ask your administrator; the reason is below.",
@@ -59,7 +60,8 @@ export function showNotFound(host: HTMLElement, back: () => void): void {
   const button = el("button", { class: "btn btn-primary", onclick: back }, "Back to workbooks");
   host.replaceChildren(el("div", { class: "fatal workbook-failure", role: "alert" },
     el("h2", {}, "Workbook not found"),
-    el("p", {}, "It may have been deleted, or it is in a space you are not a member of. Check the link, or ask the person who shared it for access."),
+    el("p", {}, features().teams ? "It may have been deleted, or it is in a space you are not a member of. Check the link, or ask the person who shared it for access."
+      : "It may have been deleted. Check the link."),
     el("div", { class: "empty-actions" }, button)));
   button.focus();
 }
@@ -165,9 +167,8 @@ export function waitForCompute(workbook: string, host: HTMLElement, leave: () =>
 /** What the paused screen says: what was released and what is kept. */
 export function pausedText(s: RuntimeStatus | null): string {
   const idle = s ? minutes(s.policy.idle_timeout_ms) : "a while";
-  const kept = s ? `${bytes(s.storage_bytes)} on disk, ` : "";
-  return `Its compute was released after ${idle} without activity, so it reserves nothing on the server now. `
-    + `Everything is saved and kept as it is (${kept}until it is deleted). Reopening takes a moment.`;
+  const kept = s ? ` (${bytes(s.storage_bytes)} on disk)` : "";
+  return `This workbook was closed after ${idle} without use, to free memory. Everything is saved${kept}. Opening it again takes a moment.`;
 }
 
 /**

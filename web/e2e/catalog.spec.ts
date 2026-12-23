@@ -1,58 +1,56 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { Server, menuCommand } from "./server";
+import { Server, menuCommand, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-test("formula help searches a bounded catalog and distinguishes registry evidence", async ({ page }) => {
+test("formula help searches a bounded catalog and says where each formula works", async ({ page }) => {
   const wb = await server.createWorkbook("Catalog");
   await page.goto(`${server.url}/w/${wb}`);
   await menuCommand(page, "Help", "Formula help");
   const dialog = page.getByRole("dialog", { name: "Formula help" });
   const search = dialog.getByRole("searchbox", { name: "Search built-in formulas" });
   await expect(search).toBeFocused();
-  await expect(dialog.getByRole("status")).toContainText("562 matching formulas");
-  await expect(dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button")).toHaveCount(40);
-  await dialog.getByRole("button", { name: "Next formulas" }).click();
-  await expect(dialog.getByRole("status")).toContainText("showing 41–80");
+  await expect(dialog.getByRole("status")).toHaveText("602 formulas");
+  await expect(dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button")).toHaveCount(602);
   await search.fill("XLOOKUP");
   const details = dialog.getByRole("region", { name: "Formula details" });
-  await expect(details).toContainText("Sheet engine: registered");
-  await expect(details).toContainText("Table formulas: supported. match_mode 0 (exact), -1/1 (exact or next smaller/larger");
-  await expect(details).toContainText("table_lookups_agree_with_the_sheet_engine");
+  await expect(details).toContainText("Works in cells.");
+  await expect(details).toContainText("Works in Table columns.");
   await expect(details).toContainText("=XLOOKUP(2,A1:A4,B1:B4)");
-  await expect(details).toContainText("tested example");
-  await details.getByText("Mode evidence: 14 verified cases, 0 known gaps", { exact: true }).click();
-  await expect(details.getByText("Verified case: inline arrays", { exact: true })).toBeVisible();
-  await expect(details.getByText("Verified case: last duplicate", { exact: true })).toBeVisible();
-  await expect(details.getByText("Verified case: exact mode treats ? literally", { exact: true })).toBeVisible();
+  await expect(details).toContainText("These examples are tested.");
+  await details.getByText("14 tested cases, 0 known gaps", { exact: true }).click();
+  await expect(details.getByText("Tested case: inline arrays", { exact: true })).toBeVisible();
+  await expect(details.getByText("Tested case: last duplicate", { exact: true })).toBeVisible();
+  await expect(details.getByText("Tested case: exact mode treats ? literally", { exact: true })).toBeVisible();
   await expect(details).toContainText("Source: Microsoft Excel XLOOKUP function reference: match_mode 0 does not interpret wildcards.");
   // Argument rules cite the cases that exercise them.
   await expect(details.getByRole("term").filter({ hasText: "match_mode" })).toBeVisible();
   await expect(details).toContainText("Cases: xlookup-01, xlookup-05, xlookup-06, xlookup-07, xlookup-c03, xlookup-c04");
-  const typed = details.getByRole("table", { name: "Coercion inputs in F1:G8" });
+  const typed = details.getByRole("table", { name: "Example inputs in F1:G8" });
   await expect(typed.getByRole("row", { name: "2 '2 a?b" })).toBeVisible();
   await expect(typed.getByRole("row", { name: "4 (empty)" })).toBeVisible();
   const axe = await new AxeBuilder({ page }).include('.catalog-dialog').analyze();
   expect(axe.violations.filter(v => v.impact === "serious" || v.impact === "critical")).toEqual([]);
   await search.fill("SUMIFS");
-  await details.getByText("Mode evidence: 6 verified cases, 0 known gaps", { exact: true }).click();
-  await expect(details.getByText("Verified case: unequal ranges", { exact: true })).toBeVisible();
+  await dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button", { name: "SUMIFS", exact: true }).click();
+  await details.getByText(/^\d+ tested cases, 0 known gaps$/).click();
+  await expect(details.getByText("Tested case: unequal ranges", { exact: true })).toBeVisible();
   await expect(details).toContainText('expected "#VALUE!"');
   // A known gap stays labelled as such, with its reason.
   await search.fill("YEAR");
   await dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button", { name: "YEAR", exact: true }).click();
-  await details.getByText("Mode evidence: 4 verified cases, 1 known gap", { exact: true }).click();
+  await details.getByText("4 tested cases, 1 known gap", { exact: true }).click();
   await expect(details.getByText("Known gap: empty cell is serial 0", { exact: true })).toBeVisible();
   await expect(details).toContainText("Accepted gap (30 October 2026).");
-  await search.fill("REGEXMATCH");
-  await dialog.getByLabel("Formula availability").selectOption("not_registered");
-  await expect(details).toContainText("not registered under this name");
-  await expect(details).toContainText("No Alephgrid calculation example");
+  await search.fill("IMPORTDATA");
+  await choose(dialog.getByLabel("Formula availability"), "Not available yet");
+  await expect(details).toContainText("Not available in cells.");
+  await expect(details).toContainText("No example yet.");
   await search.fill("does-not-exist");
-  await expect(dialog.getByRole("status")).toHaveText("0 matching formulas");
+  await expect(dialog.getByRole("status")).toHaveText("0 formulas");
   await expect(details).toHaveText("No matching formulas.");
   await search.press("Escape");
   await expect(dialog).toHaveCount(0);
@@ -97,7 +95,7 @@ test("sheet built-ins are not offered as DuckDB column formulas", async ({ page 
   const wb = await server.createWorkbook("Table catalog boundary");
   await server.api(`/api/workbooks/${wb}/import?filename=data.csv`, { method: "POST", body: "id,value\n1,10\n" });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.locator(".row-count")).toHaveText("1 rows");
+  await expect(page.locator(".footer")).toContainText("1 row");
   const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
   await editor.fill("=XLO");
   await expect(page.getByRole("region", { name: "Function suggestions" })).toBeHidden();

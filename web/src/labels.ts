@@ -7,6 +7,7 @@ import { http, seg } from "./api";
 import type { ColumnLabel, Label, Mask } from "./types";
 import { personName, shortDay } from "./format";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
+import { selectBox } from "./shell/dropdown";
 
 export const LABELS: { value: Label; name: string; tag: string; about: string }[] = [
   { value: "public", name: "Public", tag: "PUBLIC", about: "every agent connection reads it" },
@@ -69,9 +70,9 @@ export async function columnLabelDialog(wb: string, table: string, column: strin
 export function tableLabelsDialog(wb: string, table: string, columns: string[], labels: ColumnLabel[], canEdit: boolean, onChange: (all: ColumnLabel[]) => void): void {
   const rows = columns.map((column) => {
     const cur = labelOf(labels, table, column);
-    const label = el("select", { "aria-label": `Label of ${column}`, disabled: !canEdit }, ...LABELS.map((l) => el("option", { value: l.value }, l.name))) as HTMLSelectElement;
+    const label = selectBox({ "aria-label": `Label of ${column}`, disabled: !canEdit }, ...LABELS.map((l) => el("option", { value: l.value }, l.name)));
     label.value = cur?.label ?? "internal";
-    const mask = el("select", { "aria-label": `Mask of ${column}`, disabled: !canEdit }, ...MASKS.map((m) => el("option", { value: m.value }, m.name.split(":")[0]))) as HTMLSelectElement;
+    const mask = selectBox({ "aria-label": `Mask of ${column}`, disabled: !canEdit }, ...MASKS.map((m) => el("option", { value: m.value }, m.name.split(":")[0])));
     mask.value = cur?.mask ?? "null";
     const who = cur ? `${personName(cur.author)} · ${shortDay(cur.updated_at)}` : "";
     return { column, cur, label, mask, tr: el("tr", {}, el("td", { class: "mono" }, column), el("td", {}, label), el("td", {}, mask), el("td", { class: "muted labels-who" }, who)) };

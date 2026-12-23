@@ -19,9 +19,6 @@ export type OutCell = {
   style?: CellStyle;
 };
 
-/** At most this many cells get the HTML form; larger copies are text only. */
-export const MAX_HTML_CELLS = 100_000;
-
 /** The clipboard HTML for `rows` (a rectangle of cells). */
 export function clipboardHtml(rows: OutCell[][]): string {
   const doc = document.implementation.createHTMLDocument("");

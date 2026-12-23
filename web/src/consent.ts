@@ -3,7 +3,9 @@
 // scopes, and that it can never approve changes. Always shown; nothing is remembered.
 
 import { api, http, seg } from "./api";
+import { features } from "./features";
 import { el } from "./ui";
+import { selectBox } from "./shell/dropdown";
 
 type RequestInfo = { client: string; client_id: string; redirect_host: string; scopes: string[]; verified: boolean };
 
@@ -16,8 +18,10 @@ export async function consentPage(app: HTMLElement, request: string): Promise<vo
     return;
   }
   const spaces = (await api.spaces()).filter((s) => s.role === "owner");
-  const space = el("select", { "aria-label": "Space" }, ...spaces.map((s) => el("option", { value: s.id }, s.name)));
-  const propose = el("input", { type: "checkbox", checked: info.scopes.includes("propose"), disabled: !info.scopes.includes("propose") });
+  const space = selectBox({ "aria-label": "Space" }, ...spaces.map((s) => el("option", { value: s.id }, s.name)));
+  // Without Review nobody could answer a proposal, so none is offered.
+  const { review, teams } = features();
+  const propose = el("input", { type: "checkbox", checked: review && info.scopes.includes("propose"), disabled: !info.scopes.includes("propose") });
   const error = el("p", { class: "dialog-error", role: "alert" });
   const answer = async (approve: boolean) => {
     try {
@@ -31,12 +35,12 @@ export async function consentPage(app: HTMLElement, request: string): Promise<vo
     el("h1", {}, `Connect “${info.client}”?`),
     info.verified ? null : el("p", { class: "muted" }, `Unverified client: ${info.client_id}`),
     el("p", {}, "After you answer, your browser goes back to ", el("strong", {}, info.redirect_host), "."),
-    el("label", {}, "Workbooks of the space ", space),
+    teams || spaces.length > 1 ? el("label", {}, "Workbooks of the space ", space) : null,
     el("ul", {},
-      el("li", {}, "It can read the workbooks of that space, as you can."),
-      el("li", {}, el("label", {}, propose, " It can propose changes for a person to review.")),
-      el("li", {}, el("strong", {}, "It can never approve or apply changes."))),
-    spaces.length ? null : el("p", { class: "dialog-error" }, "You own no space; ask an owner to connect the agent."),
+      el("li", {}, teams ? "It can read the workbooks of that space, as you can." : "It can read the workbooks on this server."),
+      !review ? null : el("li", {}, el("label", {}, propose, " It can propose changes for a person to review.")),
+      el("li", {}, el("strong", {}, review ? "It can never approve or apply changes." : "It cannot change anything."))),
+    spaces.length ? null : el("p", { class: "dialog-error" }, teams ? "You own no space; ask an owner to connect the agent." : "This window can only read, so it cannot connect an agent."),
     error,
     el("div", { class: "dialog-actions" },
       el("button", { class: "btn btn-primary", type: "button", disabled: !spaces.length, onclick: () => void answer(true) }, "Allow"),

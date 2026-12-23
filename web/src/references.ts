@@ -1,4 +1,6 @@
-import { columnIndex } from "./format";
+import { MAX_SHEET_ROWS } from "./cache";
+import { columnIndex, columnLetter } from "./format";
+import type { SheetInfo } from "./protocol";
 
 /** A1 reference editor, not an expression evaluator. Never rewrites quoted text or names. */
 interface ReferenceToken { start: number; end: number; row: number; column: number; absoluteRow: boolean; absoluteColumn: boolean; qualified: boolean }
@@ -22,7 +24,7 @@ export function referenceTokens(text: string): ReferenceToken[] {
     if (!m || identifier(text[i + m[0].length]) || /[(!]/.test(text.slice(i + m[0].length).trimStart()[0] ?? "")) { i++; continue; }
     const column = columnIndex(m[2]) + 1;
     const row = Number(m[4]);
-    if (column <= 16384 && row <= 1048576) out.push({ start: i, end: i + m[0].length, row: row - 1, column: column - 1, absoluteRow: !!m[3], absoluteColumn: !!m[1], qualified: text[i - 1] === '!' });
+    if (column <= 16384 && row <= MAX_TABLE_ROWS) out.push({ start: i, end: i + m[0].length, row: row - 1, column: column - 1, absoluteRow: !!m[3], absoluteColumn: !!m[1], qualified: text[i - 1] === '!' });
     i += m[0].length;
   }
   return out;
@@ -74,7 +76,17 @@ export function referenceInsertion(text: string, start: number, end: number): { 
   return null;
 }
 
-export function referenceRanges(text: string): { r0: number; c0: number; r1: number; c1: number }[] {
+/** Rows a Table's addresses go down to; ordinary cells stop at MAX_SHEET_ROWS. */
+const MAX_TABLE_ROWS = 2_000_000_000;
+
+export interface ReferenceRange { r0: number; c0: number; r1: number; c1: number }
+/** Where a formula is read: the sheet it belongs to, the sheet on screen, and all sheets. */
+interface ReferencePlace { home: number; shown: number; sheets: SheetInfo[] }
+
+/** The ranges `text` refers to. With `place`, those on the sheet on screen, whole columns
+ *  (`G:G`) and columns of Tables (`flights[fare]`) included. */
+export function referenceRanges(text: string, place?: ReferencePlace): ReferenceRange[] {
+  if (place) return placedRanges(text, place);
   const tokens = referenceTokens(text), ranges = [];
   for (let i = 0; i < tokens.length && ranges.length < 128; i++) {
     const a = tokens[i]; let b = a;
@@ -83,4 +95,56 @@ export function referenceRanges(text: string): { r0: number; c0: number; r1: num
     ranges.push({ r0: Math.min(a.row, b.row), c0: Math.min(a.column, b.column), r1: Math.max(a.row, b.row), c1: Math.max(a.column, b.column) });
   }
   return ranges;
+}
+
+const COLUMN_NAME = "\\[((?:'.|[^\\[\\]'])*)\\]";
+const REFERENCE = new RegExp([
+  '"(?:[^"]|"")*"',
+  // Table[column] and Table[[first]:[last]]
+  `(?<![\\p{L}\\p{N}_.])(?<table>[\\p{L}_][\\p{L}\\p{N}_.]*)(?:${COLUMN_NAME}|\\[\\s*${COLUMN_NAME}\\s*(?::\\s*${COLUMN_NAME}\\s*)?\\])`,
+  // Sheet!A1:B2, A1, A:B
+  "(?<![\\p{L}\\p{N}_.!'$])(?:(?:'(?<quoted>(?:[^']|'')+)'|(?<sheet>[\\p{L}\\p{N}_.]+))!)?\\$?(?:(?<c0>[A-Za-z]{1,3})\\$?(?<r0>[1-9][0-9]{0,9})(?:\\s*:\\s*\\$?(?<c1>[A-Za-z]{1,3})\\$?(?<r1>[1-9][0-9]{0,9}))?|(?<w0>[A-Za-z]{1,3}):\\$?(?<w1>[A-Za-z]{1,3}))(?![\\p{L}\\p{N}_.(!\\[])",
+].join("|"), "gu");
+
+function placedRanges(text: string, { home, shown, sheets }: ReferencePlace): ReferenceRange[] {
+  if (!text.startsWith("=")) return [];
+  const out: ReferenceRange[] = [];
+  const tables = sheets.find((s) => s.index === shown)?.tables ?? [];
+  const plain = (name: string) => name.replace(/'(.)/g, "$1").trim().toLowerCase();
+  for (const m of text.matchAll(REFERENCE)) {
+    if (out.length === 128) break;
+    const g = m.groups!;
+    if (g.table) {
+      const table = tables.find((t) => t.name.toLowerCase() === g.table.toLowerCase());
+      const at = (name: string) => table!.columns.findIndex((c) => c.name.toLowerCase() === plain(name));
+      const first = m[2] ?? m[3];
+      if (!table || !table.row_count) continue;
+      const a = at(first), b = m[4] === undefined ? a : at(m[4]);
+      if (a < 0 || b < 0) continue;
+      out.push({ r0: 1, r1: table.row_count, c0: table.column_start + Math.min(a, b), c1: table.column_start + Math.max(a, b) });
+      continue;
+    }
+    if (!g.c0 && !g.w0) continue;
+    const name = g.quoted?.replace(/''/g, "'") ?? g.sheet;
+    const on = name === undefined ? home : sheets.find((s) => s.name.toLowerCase() === name.toLowerCase())?.index;
+    if (on !== shown) continue;
+    const a = columnIndex(g.c0 ?? g.w0), b = columnIndex(g.c1 ?? g.w1 ?? g.c0);
+    const top = g.w0 ? 0 : Number(g.r0) - 1, bottom = g.w0 ? MAX_TABLE_ROWS - 1 : Number(g.r1 ?? g.r0) - 1;
+    if (Math.max(a, b) >= 16384 || Math.max(top, bottom) >= MAX_TABLE_ROWS) continue;
+    out.push({ r0: Math.min(top, bottom), r1: Math.max(top, bottom), c0: Math.min(a, b), c1: Math.max(a, b) });
+  }
+  return out;
+}
+
+/** A range as a person writes it: `A1`, `A1:B4`, or `A:B` for whole columns. */
+export function rangeAddress(r: ReferenceRange): string {
+  if (r.r0 === 0 && r.r1 >= MAX_SHEET_ROWS - 1) return `${columnLetter(r.c0)}:${columnLetter(r.c1)}`;
+  const a = `${columnLetter(r.c0)}${r.r0 + 1}`, b = `${columnLetter(r.c1)}${r.r1 + 1}`;
+  return a === b ? a : `${a}:${b}`;
+}
+
+/** `flights[fare]`, every record of a Table's column; null when the Table's name cannot be
+ *  written that way. */
+export function columnReference(table: string, column: string): string | null {
+  return /^[\p{L}_][\p{L}\p{N}_.]*$/u.test(table) ? `${table}[${column.replace(/['[\]#@]/g, "'$&")}]` : null;
 }

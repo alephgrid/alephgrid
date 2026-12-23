@@ -717,7 +717,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
     page.replaceChildren(
       el("header", { class: "rv-head" },
         el("a", { class: "rv-back", href: "/review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } }, icon("arrowLeft", 14), "Review"),
-        el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`), el("span", { class: "rv-when" }, stamp(cs.created_at)),
+        el("p", { class: "rv-meta" }, agentTile(cs.proposer_name ?? cs.proposer), el("span", {}, `proposed by ${who(cs)}`), cs.author_names?.length ? el("span", {}, `typed in part by ${cs.author_names.join(", ")}`) : null, el("span", { class: "rv-when" }, stamp(cs.created_at)),
           el("span", { class: `state-chip state-${cs.state}` }, cs.state === "unknown" ? "outcome unknown" : cs.state.replace("_", " "))),
         el("h1", { class: "rv-title" }, cs.title),
         el("p", { class: "rv-lede" }, effectSentence(cs.samples)),

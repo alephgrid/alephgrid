@@ -9,9 +9,9 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const LIGHT_BG = "rgb(255, 255, 255)"; // --bg light, #FFFFFF
-const DARK_BG = "rgb(26, 26, 24)"; // --bg dark, #1A1A18
-const DARK_GRID = [18, 18, 17]; // --grid-bg dark, #121211
+const LIGHT_BG = "rgb(255, 255, 255)"; // --surface light, #FFFFFF
+const DARK_BG = "rgb(19, 20, 21)"; // --surface dark, #131415
+const DARK_GRID = [13, 14, 15]; // --grid-bg dark, #0D0E0F
 const LIGHT_GRID = [255, 255, 255]; // --grid-bg light, #FFFFFF
 
 async function workbook(): Promise<string> {
@@ -65,7 +65,7 @@ test("system theme follows changes; a chosen theme persists across reloads and r
 
   // Choosing Light from the View menu wins over the dark system, and survives a reload.
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Light theme" }).click();
+  await page.getByRole("menuitemradio", { name: "Light theme" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await expect.poll(() => gridPixel(page)).toEqual(LIGHT_GRID);
   await page.reload();
@@ -90,7 +90,7 @@ test("dark theme pages have no serious axe violations (contrast included)", asyn
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   expect(await seriousViolations(page)).toEqual([]);
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table people" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet people" })).toBeVisible();
   expect(await seriousViolations(page)).toEqual([]);
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Data", exact: true }).click();
   await expect(page.getByRole("menu")).toBeVisible();

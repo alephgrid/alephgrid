@@ -1,0 +1,313 @@
+/* The application shell: title row, one toolbar, formula bar, right-hand slot, bottom row, and
+   the menus they open. Colours and sizes come from tokens.css; every control is --control-h. */
+
+/* ---------- title row ---------- */
+.appbar { display: flex; align-items: center; gap: 6px; flex: none; min-height: var(--titlebar-h); padding: 0 12px; background: var(--surface); }
+.appbar .brand { flex: none; justify-content: center; width: var(--control-h); height: var(--control-h); padding: 0; }
+.appbar .brand:hover { background: var(--hover); }
+.appbar-name { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; margin-right: 6px; }
+.wb-title { flex: 0 1 auto; min-width: 0; max-width: 28ch; height: var(--control-h); padding: 0 6px; border: 0; border-radius: var(--radius); background: none; color: var(--text); font-size: var(--text-lg); font-weight: 600; line-height: var(--control-h); letter-spacing: -0.005em; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-title:hover { background: var(--hover); }
+.status { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: var(--text-sm); color: var(--text-2); white-space: nowrap; }
+.status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--text-3); }
+.status-open { background: var(--success); }
+.status-closed { background: var(--danger); }
+.status-paused { background: var(--warn); }
+.status-text[data-state="failed"] { color: var(--danger); font-weight: 500; }
+.status-text[data-state="unsaved"] { color: var(--warn); font-weight: 500; }
+
+.menubar { display: flex; flex: none; }
+.menubar-item { height: var(--control-h); padding: 0 8px; border: 0; border-radius: var(--radius); background: none; color: var(--text-2); font-size: var(--text-md); cursor: pointer; }
+.menubar-item:hover, .menubar-item[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+
+.menubar-all { display: none; }
+
+.command-search { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 228px; min-width: 0; height: var(--control-h); padding: 0 5px 0 9px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--field); color: var(--text-3); font-size: var(--text-md); cursor: pointer; }
+.command-search:hover { background: var(--hover); color: var(--text-2); }
+.command-search-label { flex: 1; min-width: 0; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.command-search kbd { border-width: 1px; border-color: var(--line); border-radius: 4px; background: var(--head); color: var(--text-3); }
+
+:is(.agent-pill, .ask-pill) { display: inline-flex; align-items: center; gap: 6px; flex: none; height: var(--control-h); padding: 0 12px 0 10px; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); color: var(--text); font-size: var(--text-md); font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-fast) var(--ease); }
+:is(.agent-pill, .ask-pill) .icon { color: var(--agent); }
+:is(.agent-pill, .ask-pill)[data-state="none"] .icon { color: var(--text-2); }
+:is(.agent-pill, .ask-pill):hover { background: var(--hover); }
+:is(.agent-pill, .ask-pill):active { background: var(--press); }
+:is(.agent-pill, .ask-pill):focus-visible, .dd:focus-visible, .cell-ref:focus-visible, .tab-add:focus-visible, .swatch:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.appbar .btn-small { padding-left: 12px; padding-right: 12px; font-size: var(--text-md); }
+.appbar .theme-btn { flex: none; width: var(--control-h); height: var(--control-h); }
+.appbar .theme-btn:hover { background: var(--hover); }
+
+/* One baseline along each row. Geist sits a little high in its line, so text beside a 16 px
+   icon moves down by 1 px: its capitals are then centred on the icon, as the title's are. */
+.appbar, .toolbar, .footer { line-height: 20px; }
+.menubar-item, .appbar .btn-small { padding-top: 2px; padding-bottom: 0; line-height: 20px; }
+.command-search-label, :is(.agent-pill, .ask-pill) > span, .tool > span:not([class]), .dd > .dd-value { position: relative; top: 1px; }
+.footer .dd > .dd-value { top: 0; }
+.status-text { position: relative; top: 1px; }
+
+/* ---------- toolbar ---------- */
+.toolbar { display: flex; align-items: center; gap: 4px; flex: none; height: var(--toolbar-h); min-width: 0; padding: 0 12px 1px; border-bottom: 1px solid var(--line); background: var(--surface); overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.toolbar::-webkit-scrollbar { display: none; }
+/* Until the first sheet is open there is nothing to use the tools on. */
+.toolbar.toolbar-loading { visibility: hidden; }
+.format-bar { display: flex; align-items: center; gap: 4px; flex: none; }
+
+.tool, .dd { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex: none; height: var(--control-h); min-width: var(--control-h); padding: 0; border: 0; border-radius: var(--radius); background: transparent; color: var(--text-2); font-size: var(--text-md); font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease); }
+.tool:hover:not(:disabled), .dd:hover:not(:disabled), .dd[aria-expanded="true"], .tool[aria-expanded="true"]:not([aria-pressed]) { background: var(--hover); color: var(--text); }
+.tool:active:not(:disabled), .dd:active:not(:disabled) { background: var(--press); }
+.tool:disabled, .dd:disabled { opacity: 0.4; cursor: not-allowed; }
+.tool[aria-pressed="true"], .tool[aria-pressed="true"]:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.tool-text { padding: 0 10px 0 8px; }
+.tool-sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--line-strong); }
+/* The Table the selection is in, at the row's right end: its name, then what acts on it. */
+.table-group { display: inline-flex; align-items: center; flex: none; margin-left: auto; box-shadow: inset 0 0 0 1px var(--accent-line); border-radius: var(--radius); background: var(--accent-tint); }
+.table-group[hidden] { display: none; }
+.table-chip { display: inline-flex; align-items: center; gap: 4px; height: var(--control-h); min-width: 0; padding: 0 6px 0 10px; border: 0; border-radius: var(--radius); background: none; color: var(--accent-strong); font-size: var(--text-md); font-weight: 600; cursor: pointer; }
+.table-chip-name { position: relative; top: 1px; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.table-chip:hover, .table-chip[aria-expanded="true"] { background: var(--accent-soft); }
+.tool-overflow .table-group { margin-left: 0; }
+.tool-primary { padding: 0 12px 0 10px; background: var(--accent-fill); color: var(--accent-text); font-weight: 600; }
+.tool-primary:hover:not(:disabled), .tool-primary:active:not(:disabled) { background: var(--accent-fill-hover); color: var(--accent-text); }
+/* Short of room beside the format controls: icons only (each keeps its name and tooltip). */
+/* Set by overflow.ts when the row has no room for the words beside the icons. */
+.toolbar.short > .tool-optional, .toolbar.shorter .tool-optional, .tool-overflow .tool-optional { padding: 0; }
+.toolbar.short > .tool-optional > span, .toolbar.shorter .tool-optional > span, .tool-overflow .tool-optional > span { display: none; }
+.toolbar.shortest .tool-primary { padding: 0; }
+.toolbar.shortest .tool-primary > span { display: none; }
+.toolbar.short > .tool-optional[aria-haspopup], .tool-overflow .tool-optional[aria-haspopup] { padding: 0 4px 0 6px; gap: 2px; }
+/* The controls that do not fit in the row (overflow.ts): a line for each group. */
+.tool-overflow { position: fixed; z-index: 45; display: flex; flex-direction: column; width: max-content; max-width: min(420px, calc(100vw - 16px)); padding: 0 6px; background: var(--float); border: 1px solid var(--float-line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
+.tool-overflow[hidden] { display: none; }
+.tool-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 6px 0; }
+.tool-row + .tool-row { border-top: 1px solid var(--line); }
+.tool-row .tool, .tool-row .dd { height: 32px; min-width: 32px; }
+
+.dd-value { flex: 1; min-width: 0; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.dd > .icon:last-child { color: var(--text-3); }
+.dd-format { width: 124px; padding: 0 6px 0 8px; font-weight: 400; color: var(--text); }
+.dd-size { width: 50px; padding: 0 6px 0 8px; gap: 2px; font-weight: 400; color: var(--text); }
+.dd-with-icon { gap: 2px; padding: 0 4px 0 6px; }
+.dd-icon { display: inline-flex; }
+.dd-color { position: relative; }
+.dd-color .icon { margin-top: -4px; }
+.dd-bar { position: absolute; left: 6px; right: 6px; bottom: 4px; height: 3px; border-radius: 1px; box-shadow: inset 0 0 0 1px var(--line-strong); }
+.dd-bar-none { background: currentColor; }
+
+/* A choice in a form or panel (selectBox): 28 px, or as high as the inputs of its dialog. */
+.select { display: inline-flex; align-items: center; gap: 6px; height: var(--control-h); min-width: 0; padding: 0 6px 0 8px; border: 1px solid var(--control-line); border-radius: var(--radius); background: var(--field); color: var(--text); font-size: var(--text-md); font-weight: 400; line-height: 1; text-align: left; white-space: nowrap; cursor: pointer; transition: background-color var(--dur-fast) var(--ease); }
+.dialog .select, .field .select, .function-field .select { height: 32px; }
+.sheet-chart .select, .labels-table .select { height: var(--control-h); }
+.select .dd-value { line-height: 20px; font-size: inherit; font-weight: inherit; color: inherit; }
+.select > .icon { color: var(--text-3); }
+.select:hover:not(:disabled), .select[aria-expanded="true"] { background: var(--hover); }
+.select:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.select[aria-invalid="true"] { border-color: var(--danger); }
+.select:disabled { opacity: 0.5; cursor: not-allowed; }
+
+
+/* ---------- formula bar ---------- */
+.formula-bar { display: flex; align-items: stretch; flex: none; height: var(--bar-h); border-bottom: 1px solid var(--line); background: var(--surface); }
+.name-box { flex: none; width: 112px; border-right: 1px solid var(--line); }
+.cell-ref, .name-input { display: block; width: 100%; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text); font: 400 var(--text-sm)/1 var(--font-mono); text-align: left; }
+.cell-ref { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: text; }
+.cell-ref { padding-top: 1px; }
+.cell-ref:hover { background: var(--hover); }
+.cell-ref:focus-visible { outline-offset: -2px; }
+.fx { display: grid; place-items: center; flex: none; width: 36px; border-right: 1px solid var(--line); color: var(--text-2); }
+.formula-field { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
+.formula-input { flex: 1; min-width: 0; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text); font: 400 var(--text-md)/1 var(--font-mono); }
+.formula-input:focus, .name-input:focus { outline: none; box-shadow: inset 0 0 0 2px var(--focus); }
+.name-input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--danger); }
+.formula-field .reference-legend { margin: 0 12px; }
+.formula-field .function-completion { left: 0; }
+
+/* ---------- right-hand slot ---------- */
+.right-slot { display: contents; }
+.right-panel { display: flex; flex-direction: column; flex: 0 0 var(--panel-w); max-width: 100%; min-height: 0; border-left: 1px solid var(--line); background: var(--surface); }
+.right-panel-head { display: flex; align-items: center; justify-content: space-between; flex: none; height: 52px; padding: 0 12px 0 16px; border-bottom: 1px solid var(--line); }
+.right-panel-head h2 { position: relative; top: 1px; margin: 0; font-size: var(--text-lg); font-weight: 600; }
+.right-panel-head .icon-btn, .analyze-head .icon-btn { width: var(--control-h); height: var(--control-h); }
+.right-panel-body { flex: 1; min-height: 0; overflow: auto; padding: 16px; }
+@media (max-width: 520px) {
+  /* Under the grid, so that the outlined cells and the arrows are in view. */
+  .workbook-body:has([data-panel="trace"]) { flex-direction: column; }
+}
+@media (max-width: 900px) {
+  .right-panel { position: absolute; z-index: 20; top: 0; bottom: 0; right: 0; width: min(var(--panel-w), 100%); box-shadow: var(--shadow); }
+  /* The Chart panel goes under the grid: the chart it edits stays in view. */
+  .workbook-body:has([data-panel="chart"]) { flex-direction: column; }
+  /* It covers the tabs and has the chart's own bar in it. */
+  .workbook:has([data-panel="chart"]) .footer, .workbook:has([data-panel="chart"]) .sheet-chart-bar { display: none; }
+  .right-panel[data-panel="chart"] { position: static; flex: 0 0 clamp(240px, 100% - var(--chart-room, 52%), 60%); width: auto; border-left: 0; border-top: 1px solid var(--line); box-shadow: none; }
+}
+@media (max-width: 520px) {
+  .right-panel[data-panel="trace"] { position: relative; flex: 0 0 52%; width: auto; border-left: 0; border-top: 1px solid var(--line-strong); box-shadow: none; }
+}
+
+/* ---------- bottom row: tabs and status ---------- */
+.footer { display: flex; align-items: center; gap: 2px; flex: none; height: var(--bar-h); min-width: 0; padding: 1px 8px 0; border-top: 1px solid var(--line); background: var(--surface); }
+.tab-add { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--control-h); height: var(--control-h); border: 0; border-radius: var(--radius); background: transparent; color: var(--text-2); cursor: pointer; }
+.tab-add:hover, .tab-add[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.tabs { display: flex; align-self: stretch; flex: 0 2 auto; min-width: 96px; margin: 0 12px 0 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+/* Tabs scroll whole, and fade at a side with more of them. */
+.tabs { scroll-snap-type: x proximity; }
+.tab { scroll-snap-align: start; }
+[data-more="right"] { mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent); }
+[data-more="left"] { mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent); }
+[data-more="left right"] { mask-image: linear-gradient(to right, transparent, #000 24px calc(100% - 24px), transparent); }
+.tab { position: relative; display: inline-flex; align-items: center; gap: 6px; flex: none; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text-2); font-size: var(--text-md); white-space: nowrap; cursor: pointer; }
+.tab:hover { background: var(--hover); color: var(--text); }
+.tab.active { color: var(--text); font-weight: 600; }
+.tab.active::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); }
+.tab:focus-visible { outline-offset: -2px; }
+/* The colour a person gave the sheet: a dot after its name; the underline alone marks the open tab. */
+.tab-color { flex: none; width: 6px; height: 6px; border-radius: 50%; box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent); }
+.stats, .row-count { font-size: var(--text-sm); color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* What the marks of an agent's cells mean. */
+.agent-legend { display: inline-flex; align-items: center; gap: 6px; flex: none; margin: 0 10px 0 0; font-size: var(--text-sm); color: var(--text-2); white-space: nowrap; }
+.agent-legend[hidden] { display: none; }
+.agent-legend i { width: 7px; height: 7px; background: var(--agent); }
+.draft-legend i[hidden] { display: none; }
+.draft-legend i { width: 3px; height: 14px; background: var(--wait); }
+.agent-legend button { min-height: 22px; padding: 0 2px; border: 0; background: none; color: var(--accent-strong); font: inherit; font-weight: 600; cursor: pointer; }
+.agent-legend button:hover { text-decoration: underline; }
+.stats { flex: none; max-width: min(560px, 45%); overflow: hidden; margin: 0 10px; }
+.stats [hidden] { display: none; }
+/* Something lasting about the sheet, and the button for it. */
+.status-chip { display: inline-flex; align-items: center; gap: 8px; flex: none; height: 22px; margin: 0 6px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--head); color: var(--text-2); font: 400 var(--text-sm)/1 var(--font-ui); white-space: nowrap; cursor: pointer; }
+.status-chip[hidden] { display: none; }
+.status-chip b { color: var(--accent-strong); font-weight: 600; }
+.status-chip:hover { background: var(--hover); color: var(--text); }
+.status-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.status-problems { gap: 6px; padding: 0 4px; border-color: transparent; background: none; }
+.status-problems b { color: inherit; font-weight: 400; }
+.status-problems i { width: 7px; height: 7px; background: var(--danger); clip-path: polygon(0 0, 100% 0, 100% 100%); }
+/* The format painter is on: this stands where the numbers of the selection do. */
+.paint-hint { display: inline-flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 0; margin: 0 10px; font-size: var(--text-sm); color: var(--text-2); white-space: nowrap; }
+.paint-hint b { flex: none; color: var(--accent-strong); font-weight: 600; }
+.paint-hint span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.paint-hint[hidden], .paint-hint:not([hidden]) ~ .stats { display: none; }
+.row-count { display: inline-flex; align-items: center; gap: 8px; flex: none; height: 22px; padding: 0 10px; border: 1px solid var(--line); border-radius: 11px; background: var(--head); line-height: 20px; }
+.row-count:empty { display: none; }
+.row-count.filtered { border-color: var(--accent-line); background: var(--accent-tint); color: var(--text); }
+.row-count button { min-height: 22px; padding: 0 2px; border: 0; background: none; color: var(--accent-strong); font: inherit; font-weight: 600; cursor: pointer; }
+.row-count button:hover { text-decoration: underline; }
+.row-count button:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }
+.zoom { flex: none; width: 62px; margin-left: 4px; padding: 0 6px 0 8px; gap: 2px; font-size: var(--text-sm); font-weight: 400; }
+.zoom .dd-value { text-align: right; }
+
+/* ---------- menus ---------- */
+.menu { position: fixed; z-index: 50; min-width: 220px; max-height: calc(100vh - 16px); overflow: auto; padding: 4px; background: var(--float); border: 1px solid var(--float-line); border-radius: var(--radius-lg); box-shadow: var(--shadow); animation: pop-in var(--dur-enter) var(--ease); }
+.menu-item { position: relative; display: flex; justify-content: space-between; align-items: center; gap: 24px; width: 100%; min-height: 32px; padding: 4px 10px; border: 0; border-radius: var(--radius); background: none; color: var(--text); font-size: var(--text-md); text-align: left; white-space: nowrap; cursor: pointer; }
+.menu-item:hover:not(:disabled, [aria-disabled="true"]), .menu-item:focus-visible { background: var(--hover); }
+.menu-item:focus { outline: none; }
+.menu-item:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.menu-item:disabled, .menu-item[aria-disabled="true"] { color: var(--text-3); cursor: default; }
+.menu-item.danger:not(:disabled, [aria-disabled="true"]) { color: var(--danger); }
+.menu-hint { position: relative; top: 1px; color: var(--text-3); font-size: var(--text-sm); }
+/* A shortcut, as opposed to words about the item. */
+.menu-key { font: 400 11px/1 var(--font-mono); }
+.menu-sep { height: 1px; margin: 4px 6px; background: var(--float-line); }
+.menu-note { padding: 0 10px 6px; color: var(--text-3); font-size: var(--text-sm); line-height: 16px; }
+.menu-lead .menu-note { padding-left: 34px; }
+.menu-list { max-width: min(460px, calc(100vw - 16px)); min-width: 0; max-height: min(340px, calc(100vh - 16px)); }
+.menu-list .menu-item { white-space: normal; }
+/* The values a cell may have: they line up with the cell's own text, the current one ticked at the right. */
+.menu-values { padding: 4px 0; }
+.menu.menu-values .menu-item { min-height: 28px; padding: 0 32px 0 8px; border-radius: 0; }
+.menu.menu-values .menu-lead-icon { left: auto; right: 8px; }
+.menu.menu-values .menu-item:focus-visible { outline: none; background: var(--hover); box-shadow: inset 2px 0 0 var(--focus); }
+/* A column at the left for icons and ticks. */
+.menu-lead .menu-item { padding-left: 34px; }
+.menu-lead-icon { position: absolute; left: 10px; top: 0; bottom: 0; display: flex; align-items: center; color: var(--text-2); }
+.menu-item[aria-checked="true"] .menu-lead-icon, .menu-item[aria-selected="true"] .menu-lead-icon, .menu-tick { color: var(--accent-strong); }
+/* The tick is drawn as an icon; its character stays for assistive technology. */
+.menu-tick-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.swatches { min-width: 0; width: 196px; }
+.swatch-grid { display: grid; grid-template-columns: repeat(6, 22px); justify-content: space-between; gap: 6px; padding: 8px 10px; }
+.swatch { width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius); background: var(--swatch); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; }
+.swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--float), 0 0 0 4px var(--accent); }
+.swatch-more { position: relative; }
+.swatch-input { position: absolute; left: 10px; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
+
+/* The window has little room: the dot says that the work is saved, and says it to a reader. */
+@media (max-width: 400px) {
+  .status-text[data-state="saved"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+
+/* ---------- scrollbars ---------- */
+.workbook * { scrollbar-color: var(--thumb) transparent; }
+
+/* ---------- narrow windows ---------- */
+@media (max-width: 1240px) {
+  .toolbar, .format-bar { gap: 2px; }
+  .tool-sep { margin: 0 2px; }
+  .dd-format { width: 100px; }
+  .command-search { flex: none; width: var(--control-h); padding: 0; justify-content: center; border-color: transparent; background: none; color: var(--text-2); }
+  .command-search-label, .command-search kbd { display: none; }
+}
+@media (max-width: 1040px) {
+  :is(.agent-pill, .ask-pill) { width: var(--control-h); padding: 0; justify-content: center; border-color: transparent; }
+  :is(.agent-pill, .ask-pill) > span:not(.agent-dot) { display: none; }
+}
+@media (max-width: 760px) {
+  /* Everything stands on one line; what is not sent, and the painter's hint, get one more. */
+  .footer { flex-wrap: wrap; height: auto; min-height: var(--bar-h); }
+  .tabs { height: calc(var(--bar-h) - 2px); flex: 1 1 0; }
+  /* The tabs take the room that is left, so the rows and the zoom stay on the first line. */
+  .footer > .spacer, .footer > .stats:empty { display: none; }
+  .paint-hint:not([hidden]) { order: 9; flex: 1 0 100%; margin: 0; padding: 2px 4px 6px; }
+  .stats:not(:empty) { flex: 0 1 auto; max-width: 60%; margin: 0 6px; text-overflow: ellipsis; }
+  .agent-legend { display: none; }
+}
+@media (max-width: 1000px) { .agent-legend > span { display: none; }  }
+@media (max-width: 1000px) {
+  .footer:has(> .draft-legend:not([hidden])) { flex-wrap: wrap; height: auto; min-height: var(--bar-h); }
+  .footer:has(> .draft-legend:not([hidden])) .tabs { height: calc(var(--bar-h) - 2px); }
+  .draft-legend:not([hidden]) { display: inline-flex; order: 9; flex: 1 0 100%; margin: 0; padding: 4px 6px 6px; border-top: 1px solid var(--line); white-space: normal; }
+  .draft-legend > span { display: inline; }
+}
+/* The number is enough here; the button's title says the rest. */
+.status-problems > .status-short { display: none; }
+@media (max-width: 760px) { .status-problems > span { display: none; } .status-problems > .status-short { display: inline; } .status-chip:not(.status-problems) { order: 8; } }
+/* The tabs need this room more than the number of rows. */
+@media (max-width: 480px) { .row-count:not(.filtered) { display: none; } }
+@media (max-width: 520px) {
+  /* One line that is never cut: the sum and the count, or the count of dates. */
+  .stats > [data-stat]:not([data-stat="sum"], [data-stat="count"]) { display: none; }
+  .stats:not(:empty) ~ .zoom { display: none; }
+  .footer > .status-chip:not(.status-problems, [hidden]) { order: 0; flex: none; }
+  .status-chip:not(.status-problems) > b { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .status-chip:not(.status-problems, [hidden]) ~ :is(.stats, .zoom) { display: none; }
+  .stats:has(~ .status-problems:not([hidden])) > [data-stat="sum"] ~ [data-stat="count"] { display: none; }
+}
+@media (max-width: 900px) {
+  /* The menus take a row of their own and scroll sideways. */
+  .appbar { flex-wrap: wrap; padding-top: 8px; padding-bottom: 4px; row-gap: 2px; }
+  .appbar-name { flex: 0 1 auto; max-width: calc(100vw - 220px); }
+  .menubar { order: 1; flex: 1 0 100%; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .name-box { width: 96px; }
+}
+@media (max-width: 520px) {
+  /* These are in the "…" menu instead. */
+  .appbar :is(.agent-pill, .ask-pill):not([data-asks]), .appbar .share-btn, .appbar .theme-btn { display: none; }
+  /* One button opens the menus, on the first line. */
+  .appbar { flex-wrap: nowrap; padding-bottom: 8px; }
+  .appbar-name { flex: 1 1 0; max-width: none; margin-right: 0; }
+  .appbar > .spacer { display: none; }
+  .menubar { order: 0; flex: none; overflow: visible; }
+  .menubar-item { display: none; }
+  .menubar-all { display: block; }
+  .toolbar { padding: 0 8px 1px; }
+  .toolbar > .tool-more { order: 1; margin-left: auto; }
+  .toolbar > .table-group:not([hidden]) { order: 0; }
+  .toolbar > .table-group:not([hidden]) ~ .tool-more, .toolbar:has(.table-group:not([hidden])) > .tool-more { margin-left: 0; }
+  .tabs { min-width: 72px; margin-right: 4px; }
+}
+/* The open sheet's tab shows its menu. */
+.tab-menu { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 20px; margin: 0 -8px 0 4px; border-radius: 4px; color: var(--text-3); }
+.tab-menu:hover { background: var(--hover); color: var(--text); }
+/* An icon and its caret: the same room on both sides as the format controls have. */
+.toolbar .tool[aria-haspopup="menu"]:not(.tool-text), .tool-overflow .tool[aria-haspopup="menu"]:not(.tool-text) { gap: 2px; padding: 0 4px 0 6px; }

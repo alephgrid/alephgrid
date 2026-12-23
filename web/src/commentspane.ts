@@ -23,7 +23,7 @@ export class CommentsPane {
   closed = false;
 
   constructor(private rpc: Rpc, private host: CommentsHost) {
-    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close comments" }, icon("x", 14));
+    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close comments" }, icon("x"));
     close.addEventListener("click", () => this.close());
     // Errors of the pane's actions show in it, not only in a toast (U.11a).
     this.panel = el("aside", { class: "comments-pane analyze-pane", "aria-label": "Comments", "data-errors": true },

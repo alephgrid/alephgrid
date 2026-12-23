@@ -27,18 +27,18 @@ test("a 300-column table fetches only the visible column range", async ({ page }
   const fetches: { column_start?: number; column_count?: number; row_start: number }[] = [];
   page.on("websocket", (socket) => socket.on("framesent", (f) => {
     const msg = JSON.parse(String(f.payload));
-    if (msg.op === "fetch") fetches.push(msg);
+    if (msg.op === "sheet_table_fetch") fetches.push(msg);
   }));
 
   await page.goto(`${server.url}/w/${wb}`);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "c0 · 1", value: "0" });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "A2", value: "0" });
   await page.locator(".grid-host").focus();
-  await page.keyboard.press("End");
+  await page.keyboard.press("ControlOrMeta+ArrowRight");
   for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "c299 · 4", value: "3299" });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "KN5", value: "3299" });
   // A little to the left, still far from the start.
   for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowLeft");
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "c294 · 4", value: "3294" });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "KI5", value: "3294" });
 
   expect(fetches.length).toBeGreaterThan(0);
   for (const f of fetches) {

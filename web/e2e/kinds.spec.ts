@@ -1,13 +1,13 @@
-// 2.06: Tables and Sheets are labelled, and copying data into a sheet states its limits.
+// 2.06: a sheet that holds a Table says so, and copying data into plain cells states its limits.
 
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-test("tables and sheets are labelled and copies report what was left out", async ({ page }) => {
+test("a Table is labelled and copies into plain cells report what was left out", async ({ page }) => {
   const wb = (await server.api<{ id: string }>("/api/workbooks", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Kinds" }),
   })).id;
@@ -16,22 +16,22 @@ test("tables and sheets are labelled and copies report what was left out", async
   await server.api(`/api/workbooks/${wb}/import?filename=rows.csv`, { method: "POST", body: csv });
   // The e2e server copies at most 1,000 rows into a sheet (--sheet-copy-rows 1000).
   await page.goto(`${server.url}/w/${wb}`);
-  const badge = page.locator(".kind-badge");
-  await expect(badge).toHaveText("Table");
-  await expect(badge).toHaveAttribute("title", /any size/);
+  const table = page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Table rows", exact: true });
+  await expect(table).toBeVisible();
+  await expect(page.getByRole("tab", { name: "rows", exact: true })).toHaveAttribute("title", /250 rows · 2 columns/);
 
-  // Table → sheet from the tab menu.
-  await page.getByRole("tab", { name: /rows/ }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Copy to a sheet…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Copy rows to a sheet" });
+  // Table → plain cells from the Table's own menu.
+  await table.click();
+  await page.getByRole("menuitem", { name: "Copy table as plain cells…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Copy rows as plain cells" });
   await expect(dialog).toContainText("Copies the first 250 of 250 rows");
-  await dialog.getByRole("button", { name: "Copy to sheet" }).click();
-  await expect(page.locator(".toast-success")).toContainText("Copied 250 rows of rows into sheet rows");
-  await expect(badge).toHaveText("Sheet");
-  await expect(badge).toHaveAttribute("title", /at most 1,000 rows/);
+  await dialog.getByRole("button", { name: "Copy", exact: true }).click();
+  await expect(page.locator(".toast-success")).toContainText("Copied 250 rows of rows into sheet rows copy");
+  await expect(page.getByRole("tab", { name: "rows copy", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(table).toBeHidden();
 
   // Query → sheet over the limit says so up front, and asks before leaving rows out.
-  await page.getByRole("button", { name: "SQL" }).click();
+  await moreTool(page, "SQL");
   const sql = page.getByRole("region", { name: "SQL" });
   await sql.locator("textarea").fill("SELECT i FROM range(1500) r(i)");
   await sql.getByRole("button", { name: "Open in sheet" }).click();

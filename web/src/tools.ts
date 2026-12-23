@@ -2,8 +2,9 @@ import { Rpc } from "./api";
 import { el, openModal } from "./ui";
 import { field, resultTable } from "./analysis";
 import type { Column, Rule, Transform, Validation } from "./protocol";
+import { selectBox } from "./shell/dropdown";
 
-const select = (label: string, values: string[]) => el("select", { "aria-label": label }, ...values.map(value => el("option", { value }, value)));
+const select = (label: string, values: string[]) => selectBox({ "aria-label": label }, ...values.map(value => el("option", { value }, value)));
 
 /** Data tools (F.12): validation rules (lists become dropdowns), transforms previewed and
  *  applied as new tables, and formula inspection. Nothing here rewrites the open table. */

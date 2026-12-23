@@ -1,5 +1,8 @@
 // Tiny DOM helpers: element builder, toasts, popup menus and form dialogs.
 
+import { icon, type IconName } from "./icons";
+import { selectBox, type Select } from "./shell/dropdown";
+
 type Child = Node | string | null | undefined | false;
 
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -91,19 +94,42 @@ export function markInvalid(field: HTMLElement | null | undefined, error: HTMLEl
   field.focus();
 }
 
+interface ToastAction { label: string; run: () => void }
+
+/** A message never covers the buttons of a panel: it stands in the middle of the grid beside the
+ *  panel, and above one that takes the whole width of a narrow window. */
+export function placeToast(): void {
+  if (!toastHost) return;
+  const panel = document.querySelector(".right-panel")?.getBoundingClientRect(), { style } = toastHost;
+  style.bottom = style.left = style.maxWidth = "";
+  if (!panel || !panel.width || document.querySelector(".backdrop")) return;
+  if (panel.left < 200) style.bottom = `${Math.min(innerHeight - 56, Math.round(innerHeight - panel.top + 8))}px`;
+  else { style.left = `${Math.round(panel.left / 2)}px`; style.maxWidth = `${Math.min(480, Math.round(panel.left - 16))}px`; }
+}
+
+/** Put away a message of kind "info" that offers advice: something that needs a decision came up. */
+export function dismissAdvice(): void {
+  toastHost?.querySelector(".toast-info")?.remove();
+}
+
 export function toast(message: string, kind: "info" | "error" | "success" = "info", ms = 4000,
-  action?: { label: string; run: () => void }): void {
+  action?: ToastAction | ToastAction[]): void {
   if (!toastHost) {
     toastHost = el("div", { class: "toasts", role: "status", "aria-live": "polite" });
     document.body.append(toastHost);
+    addEventListener("resize", placeToast);
   }
-  const t = el("div", { class: `toast toast-${kind}` }, message);
-  if (action) {
-    t.append(" ", el("button", { class: "btn btn-small toast-action", onclick: () => { t.remove(); action.run(); } }, action.label));
-  }
-  toastHost.append(t);
+  const actions = action ? [action].flat() : [];
+  const t = el("div", { class: `toast toast-${kind}` },
+    kind === "info" ? null : icon(kind === "error" ? "warning" : "check"), el("span", { class: "toast-text" }, message),
+    el("div", { class: "toast-actions" },
+      ...actions.map((a) => el("button", { class: "btn toast-action", type: "button", onclick: () => { t.remove(); a.run(); } }, a.label)),
+      el("button", { class: "icon-btn toast-close", type: "button", "aria-label": "Close", title: "Close", onclick: () => t.remove() }, icon("x"))));
+  placeToast();
+  // One message at a time: the newest replaces what is showing.
+  toastHost.replaceChildren(t);
   // A toast with an action stays long enough to use it.
-  setTimeout(() => t.remove(), (kind === "error" ? ms * 2 : ms) * (action ? 2 : 1));
+  setTimeout(() => t.remove(), (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1));
 }
 
 /**
@@ -131,7 +157,8 @@ export function disabledFor(button: HTMLButtonElement, reason: string | false, t
 
 export type MenuItem =
   /** `disabled` as text disables the item and shows why in place of its shortcut (U.04a). */
-  | { label: string; action: () => void; danger?: boolean; disabled?: boolean | string; hint?: string }
+  | { label: string; action: () => void; danger?: boolean; disabled?: boolean | string; hint?: string;
+    icon?: IconName; /** One of a set of choices: the chosen one has a tick. */ checked?: boolean }
   | "sep";
 
 let openMenu: HTMLElement | null = null;
@@ -174,14 +201,64 @@ interface MenuOptions {
   onArrow?: (direction: -1 | 1) => void;
   /** Called however the menu closes. */
   onClose?: () => void;
+  /** Where the menu ends instead when it does not fit below `y` (its opener's top edge). */
+  above?: number;
   /** Accessible name of the menu (the menu bar item that opened it). */
   label?: string;
+  /** The menu holds the options of a form control (shell/dropdown.ts, selectBox). */
+  listbox?: boolean;
+  /** The options are values for the cell under it: they line up with the cell's text. */
+  values?: boolean;
+  /** At least this wide: the control it belongs to. */
+  minWidth?: number;
+}
+
+/** Keys ("⌘Z", "Alt+↓", "F2") rather than words. */
+export const isShortcut = (hint: string): boolean => /[⌘⇧⌥⌃]|^(Ctrl|Alt|Shift|Cmd)\+|^F\d+$/.test(hint);
+
+const leading = (name: IconName) => el("span", { class: `menu-lead-icon${name === "check" ? " menu-tick" : ""}`, "aria-hidden": "true" }, icon(name));
+
+const watched = new WeakMap<HTMLElement, () => void>();
+
+/** Mark a box that scrolls sideways with the sides it has more on (`data-more`): the style fades
+ *  them, so that a cut word or number does not read as a whole one. */
+export function edges(box: HTMLElement): HTMLElement {
+  // Drawn again: the same box, with other things in it.
+  watched.get(box)?.();
+  const mark = () => {
+    const over = box.scrollWidth - box.clientWidth, at = box.scrollLeft;
+    const more = [over > 1 && at > 1 ? "left" : "", over > 1 && at < over - 1 ? "right" : ""].filter(Boolean).join(" ");
+    if (more) box.dataset.more = more; else delete box.dataset.more;
+  };
+  box.addEventListener("scroll", mark, { passive: true });
+  const seen = new ResizeObserver(mark);
+  seen.observe(box);
+  for (const child of box.children) seen.observe(child);
+  watched.set(box, () => { seen.disconnect(); box.removeEventListener("scroll", mark); });
+  return box;
+}
+
+/** The box is gone for good: stop watching it. */
+export function unwatch(box: HTMLElement): void { watched.get(box)?.(); watched.delete(box); }
+
+/** Mark a box that scrolls down while it has more below (`data-below`): the style fades its last
+ *  line, so that a list cut by its edge does not read as the whole of it. */
+export function moreBelow(box: HTMLElement): HTMLElement {
+  const mark = () => { box.toggleAttribute("data-below", box.scrollHeight - box.clientHeight - box.scrollTop > 2); };
+  box.addEventListener("scroll", mark, { passive: true });
+  const seen = new ResizeObserver(mark), watch = () => { for (const child of box.children) seen.observe(child); mark(); };
+  seen.observe(box);
+  new MutationObserver(watch).observe(box, { childList: true });
+  watch();
+  return box;
 }
 
 export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): void {
   closeMenu();
   menuOpener = currentOpener();
-  const menu = el("div", { class: "menu", role: "menu", "aria-label": opts.label ?? false });
+  const menu = el("div", { class: `menu${opts.listbox ? " menu-list" : ""}${opts.values ? " menu-values" : ""}`, role: opts.listbox ? "listbox" : "menu", "aria-label": opts.label ?? false });
+  if (opts.minWidth) menu.style.minWidth = `${Math.round(opts.minWidth)}px`;
+  let typed = "", typedAt = 0;
   menu.addEventListener("keydown", (e) => {
     // Disabled items stay reachable (U.11a): keyboard and screen-reader users hear the reason.
     const buttons = [...menu.querySelectorAll<HTMLButtonElement>(".menu-item")];
@@ -201,13 +278,31 @@ export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
       e.preventDefault();
       e.stopPropagation();
       closeMenu();
+    } else if (e.key.length === 1 && e.key !== " " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      // Typing goes to the next item that starts with it.
+      e.preventDefault();
+      typed = (e.timeStamp - typedAt < 700 ? typed : "") + e.key.toLowerCase();
+      typedAt = e.timeStamp;
+      const from = typed.length === 1 ? i + 1 : Math.max(0, i);
+      [...buttons.slice(from), ...buttons.slice(0, from)].find((b) => b.querySelector("span")?.textContent?.trim().toLowerCase().startsWith(typed))?.focus();
     }
   });
-  for (const item of items) {
+  // Icons and ticks sit in one column at the left, kept free for every item when any has one.
+  const ticked = (label: string) => label.startsWith("✓ ");
+  if (items.some((i) => i !== "sep" && (i.icon || i.checked !== undefined || ticked(i.label)))) menu.classList.add("menu-lead");
+  // A reason that several items of a group share is said once, under the last of them; each keeps
+  // it as its description.
+  const groups = items.reduce<number[]>((all, i) => [...all, (all[all.length - 1] ?? 0) + (i === "sep" ? 1 : 0)], []);
+  const shares = (at: number): number[] => {
+    const item = items[at];
+    return item === "sep" || typeof item.disabled !== "string" ? [] : items.flatMap((x, i) => (x !== "sep" && groups[i] === groups[at] && x.disabled === item.disabled ? [i] : []));
+  };
+  for (const [at, item] of items.entries()) {
     if (item === "sep") {
       menu.append(el("div", { class: "menu-sep" }));
       continue;
     }
+    const same = shares(at), shared = same.length > 1;
     // A disabled item is aria-disabled rather than disabled, so it keeps focus and its reason
     // (the title, which becomes its accessible description) is announced; activating it does nothing.
     menu.append(
@@ -215,23 +310,31 @@ export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
         "button",
         {
           class: `menu-item${item.danger ? " danger" : ""}`,
-          role: "menuitem",
+          type: "button",
+          role: opts.listbox ? "option" : item.checked === undefined ? "menuitem" : "menuitemradio",
+          [opts.listbox ? "aria-selected" : "aria-checked"]: item.checked === undefined ? false : String(item.checked),
           "aria-disabled": item.disabled ? "true" : false,
           title: typeof item.disabled === "string" ? item.disabled : false,
           onclick: () => { if (item.disabled) return; closeMenu(); item.action(); },
         },
-        el("span", {}, item.label),
-        typeof item.disabled === "string" ? el("span", { class: "menu-hint menu-reason" }, item.disabled)
-          : item.hint ? el("span", { class: "menu-hint" }, item.hint) : null,
+        el("span", {}, ticked(item.label) ? el("span", { class: "menu-tick-text" }, "✓ ") : null, ticked(item.label) ? item.label.slice(2) : item.label),
+        item.checked || ticked(item.label) ? leading("check") : item.icon ? leading(item.icon) : null,
+        typeof item.disabled === "string" && !shared ? el("span", { class: "menu-hint menu-reason" }, item.disabled)
+          : item.hint && (!shared || isShortcut(item.hint)) ? el("span", { class: `menu-hint${isShortcut(item.hint) ? " menu-key" : ""}` }, item.hint) : null,
       ),
     );
+    if (shared && same[same.length - 1] === at) menu.append(el("div", { class: "menu-note", "aria-hidden": "true" }, item.disabled as string));
   }
-  document.body.append(menu);
+  // Over a dialog the menu belongs to it, so assistive technology does not count it as outside.
+  (menuOpener?.closest(".backdrop") ?? document.body).append(menu);
   const r = menu.getBoundingClientRect();
   menu.style.left = `${Math.max(8, Math.min(x, innerWidth - r.width - 8))}px`;
-  menu.style.top = `${Math.max(8, Math.min(y, innerHeight - r.height - 8))}px`;
+  const up = opts.above !== undefined && y + r.height > innerHeight - 8;
+  menu.style.top = `${Math.max(8, up ? opts.above! - r.height : Math.min(y, innerHeight - r.height - 8))}px`;
   openMenu = menu;
-  (menu.querySelector<HTMLButtonElement>(".menu-item:not([aria-disabled])") ?? menu.querySelector<HTMLButtonElement>(".menu-item"))?.focus({ preventScroll: true });
+  const chosen = menu.querySelector<HTMLButtonElement>('.menu-item[aria-checked="true"], .menu-item[aria-selected="true"]');
+  if (chosen) menu.scrollTop = chosen.offsetTop - (menu.clientHeight - chosen.offsetHeight) / 2;
+  (chosen ?? menu.querySelector<HTMLButtonElement>(".menu-item:not([aria-disabled])") ?? menu.querySelector<HTMLButtonElement>(".menu-item"))?.focus({ preventScroll: true });
   // Outside clicks and Escape close the menu; the listeners go away with it however it closes.
   const outside = (e: Event) => !menu.contains(e.target as Node) && closeMenu();
   const esc = (e: KeyboardEvent) => e.key === "Escape" && closeMenu();
@@ -317,12 +420,16 @@ export function openModal(dialog: HTMLElement, onCancel: () => void, role: "dial
   const beneath = [...document.querySelectorAll<HTMLElement>(".backdrop")].filter((b) => !b.inert);
   for (const b of beneath) b.inert = true;
   document.body.append(backdrop);
+  // Whoever opens the dialog may focus a field of it next; until then the focus is not left behind.
+  dialog.focus({ preventScroll: true });
   return {
     close: () => {
       document.removeEventListener("keydown", outside);
       backdrop.remove();
       for (const b of beneath) b.inert = false;
       if (opener?.isConnected) opener.focus({ preventScroll: true });
+      // It was opened from the "More tools" panel, which closed behind it: its button instead.
+      if (opener?.closest(".tool-overflow") && document.activeElement !== opener) document.querySelector<HTMLElement>(".tool-more")?.focus({ preventScroll: true });
     },
   };
 }
@@ -339,51 +446,72 @@ export function panelDialog(title: string, render: (body: HTMLElement, close: ()
   render(body, () => modal.close()).catch((e) => body.replaceChildren(el("p", { role: "alert" }, (e as Error).message)));
 }
 
+/** The parts of a dialog in the Get data shape: a head with the title and a close button, a body
+ *  that scrolls, and a foot with the buttons, the main one at the right. The dialog itself has
+ *  the class `sheet-dialog`. */
+export function dialogParts(title: string, body: Child[], actions: Child[], close: () => void): HTMLElement[] {
+  return [
+    el("header", { class: "gd-head" }, el("h2", {}, title), el("button", { class: "icon-btn", type: "button", "aria-label": "Close", title: "Close", onclick: close }, icon("x"))),
+    el("div", { class: "sheet-dialog-body" }, ...body),
+    el("footer", { class: "gd-foot" }, ...actions),
+  ];
+}
+
+interface FormOptions {
+  /** In the Get data shape (`dialogParts`), with these lines or lists before the fields. */
+  parts?: Child[];
+  /** A second way out, at the left of the foot: it runs as the form's check does. */
+  other?: { label: string; run: () => Promise<string | null> };
+}
+
 /** Modal form. Resolves with field values, or null when cancelled. */
 export function formDialog(
   title: string,
   fields: Field[],
   submitLabel = "Save",
   validate?: (v: Record<string, string>) => Promise<string | null> | string | null,
+  options: FormOptions = {},
 ): Promise<Record<string, string> | null> {
   return new Promise((resolve) => {
-    const inputs = new Map<string, HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>();
+    const inputs = new Map<string, HTMLInputElement | HTMLTextAreaElement | Select>();
     const error = el("div", { class: "dialog-error", role: "alert", id: `dialog-error-${++modalSeq}` });
     const submitButton = el("button", { type: "submit", class: "btn btn-primary" }, submitLabel);
     const conditional: { f: Field; node: HTMLElement }[] = [];
     const headings: { group: string; node: HTMLElement }[] = [];
     let lastGroup: string | undefined;
-    const form = el("form", { class: "dialog", onsubmit: submit },
-      el("h2", {}, title),
-      ...fields.flatMap((f) => {
-        let input: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
-        if (f.type === "textarea") {
-          input = el("textarea", { name: f.name, rows: 6, placeholder: f.placeholder ?? "", class: f.mono ? "mono" : "" });
-          input.value = f.value ?? "";
-        } else if (f.type === "select") {
-          input = el("select", { name: f.name }, ...(f.options ?? []).map((o) => el("option", { value: o.value }, o.label)));
-          input.value = f.value ?? f.options?.[0]?.value ?? "";
-        } else {
-          input = el("input", { name: f.name, type: f.type ?? "text", placeholder: f.placeholder ?? "", class: f.mono ? "mono" : "" });
-          input.value = f.value ?? "";
-        }
-        inputs.set(f.name, input);
-        const node = el("label", { class: "field", "data-group": f.group }, el("span", {}, f.label), input, f.hint ? el("small", {}, f.hint) : null);
-        if (f.when) conditional.push({ f, node });
-        if (f.group && f.group !== lastGroup) {
-          lastGroup = f.group;
-          const h = el("h3", { class: "field-group" }, f.group);
-          headings.push({ group: f.group, node: h });
-          return [h, node];
-        }
-        return [node];
-      }),
-      error,
-      el("div", { class: "dialog-actions" },
-        el("button", { type: "button", class: "btn", onclick: () => finish(null) }, "Cancel"),
-        submitButton,
-      ),
-    );
+    const nodes = fields.flatMap((f) => {
+      let input: HTMLInputElement | HTMLTextAreaElement | Select;
+      if (f.type === "textarea") {
+        input = el("textarea", { name: f.name, rows: 6, placeholder: f.placeholder ?? "", class: f.mono ? "mono" : "" });
+        input.value = f.value ?? "";
+      } else if (f.type === "select") {
+        input = selectBox({ name: f.name, "aria-label": f.label }, ...(f.options ?? []).map((o) => el("option", { value: o.value }, o.label)));
+        input.value = f.value ?? f.options?.[0]?.value ?? "";
+      } else {
+        input = el("input", { name: f.name, type: f.type ?? "text", placeholder: f.placeholder ?? "", class: f.mono ? "mono" : "" });
+        input.value = f.value ?? "";
+      }
+      inputs.set(f.name, input);
+      const node = el("label", { class: "field", "data-group": f.group }, el("span", {}, f.label), input, f.hint ? el("small", {}, f.hint) : null);
+      if (f.when) conditional.push({ f, node });
+      if (f.group && f.group !== lastGroup) {
+        lastGroup = f.group;
+        const h = el("h3", { class: "field-group" }, f.group);
+        headings.push({ group: f.group, node: h });
+        return [h, node];
+      }
+      return [node];
+    });
+    const cancel = el("button", { type: "button", class: "btn", onclick: () => finish(null) }, "Cancel");
+    const { parts, other } = options;
+    const more = other && el("button", { type: "button", class: "btn sheet-dialog-other", onclick: async () => {
+      const done = busy(more as HTMLButtonElement), msg = await other.run();
+      done();
+      if (msg) error.textContent = msg; else finish({});
+    } }, other.label);
+    const form = el("form", { class: parts ? "dialog sheet-dialog" : "dialog", onsubmit: submit },
+      ...(parts ? dialogParts(title, [...parts, ...nodes, error], [more, cancel, submitButton], () => finish(null))
+        : [el("h2", {}, title), ...nodes, error, el("div", { class: "dialog-actions" }, cancel, submitButton)]));
     // Fields that depend on other answers show and hide as those change; a group with nothing
     // to show loses its heading.
     const reveal = () => {
@@ -454,20 +582,14 @@ export function confirmDialog(title: string, message: string, confirmLabel = "De
       error.textContent = msg;
       ok.focus();
     } }, confirmLabel);
+    const cancel = el("button", { class: "btn", onclick: () => done(false) }, "Cancel");
     const modal = openModal(
-      el("div", { class: "dialog" },
-        el("h2", {}, title),
-        el("p", {}, message),
-        error,
-        el("div", { class: "dialog-actions" },
-          el("button", { class: "btn", onclick: () => done(false) }, "Cancel"),
-          ok,
-        ),
-      ),
+      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", {}, message), error], [cancel, ok], () => done(false))),
       () => done(false),
       "alertdialog",
     );
-    ok.focus();
+    // Enter changes nothing by accident: the way out has the focus.
+    cancel.focus();
   });
 }
 
@@ -485,14 +607,8 @@ export function choiceDialog(
     const buttons = choices.map((c) =>
       el("button", { class: `btn${c.primary ? " btn-primary" : ""}`, onclick: () => done(c.value) }, c.label));
     const modal = openModal(
-      el("div", { class: "dialog" },
-        el("h2", {}, title),
-        el("p", {}, message),
-        el("div", { class: "dialog-actions" },
-          el("button", { class: "btn", onclick: () => done(null) }, "Cancel"),
-          ...buttons,
-        ),
-      ),
+      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", {}, message)],
+        [el("button", { class: "btn", onclick: () => done(null) }, "Cancel"), ...buttons], () => done(null))),
       () => done(null),
       "alertdialog",
     );

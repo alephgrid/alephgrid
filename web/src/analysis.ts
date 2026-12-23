@@ -2,6 +2,7 @@ import { Rpc } from "./api";
 import { el, openModal } from "./ui";
 import { renderChart, type ChartType } from "./charts";
 import type { AnalysisSpec, AnalysisResult, SavedAnalysis, TableSchema, QueryResult, ChartKind, Dashboard, DashboardResult, ColumnValues } from "./protocol";
+import { selectBox } from "./shell/dropdown";
 
 export const field = (label: string, input: HTMLElement) => el("label", { class: "analysis-field" }, label, input);
 export function resultTable(result: Pick<QueryResult, "columns" | "rows">, onRow?: (row: unknown[]) => void): HTMLElement {
@@ -34,12 +35,12 @@ export function drawChart(out: HTMLElement, spec: AnalysisSpec, data: AnalysisRe
  *  filter every report of their table. Tiles are laid out two per row, at most 12. */
 export function dashboardsDialog(rpc: Rpc): () => void {
   const status = el("p", { role: "status", class: "dialog-status" });
-  const boards = el("select", { "aria-label": "Open a dashboard" }) as HTMLSelectElement;
+  const boards = selectBox({ "aria-label": "Open a dashboard" });
   const grid = el("div", { class: "dashboard-grid", role: "region", "aria-label": "Dashboard" });
   const name = el("input", { value: "My dashboard", "aria-label": "Dashboard name", maxlength: 200 }) as HTMLInputElement;
   const picks = el("div", { class: "pick-list", role: "group", "aria-label": "Analyses on the dashboard" });
-  const sTable = el("select", { "aria-label": "Slicer table" }) as HTMLSelectElement;
-  const sColumn = el("select", { "aria-label": "Slicer column" }) as HTMLSelectElement;
+  const sTable = selectBox({ "aria-label": "Slicer table" });
+  const sColumn = selectBox({ "aria-label": "Slicer column" });
   const sValues = el("div", { class: "pick-list", role: "group", "aria-label": "Slicer values" });
   let current: Dashboard | null = null;
   let schema: TableSchema[] = [];
@@ -47,7 +48,7 @@ export function dashboardsDialog(rpc: Rpc): () => void {
   const NULL = "\u0000";
   const fillColumns = () => {
     const cols = schema.find((t) => t.name === sTable.value)?.columns ?? [];
-    sColumn.replaceChildren(...cols.map((c) => el("option", { value: c.name }, c.name)));
+    sColumn.setOptions(...cols.map((c) => el("option", { value: c.name }, c.name)));
   };
   const loadValues = async () => {
     sValues.replaceChildren();
@@ -66,7 +67,7 @@ export function dashboardsDialog(rpc: Rpc): () => void {
     name.value = out.dashboard.name;
     boards.value = id;
     const sl = out.dashboard.slicers[0];
-    if (sl) { sTable.value = sl.table; fillColumns(); sColumn.value = sl.column; chosenValues = new Set(sl.values.map((v) => v ?? NULL)); } else { sTable.value = ""; sColumn.replaceChildren(); chosenValues = new Set(); }
+    if (sl) { sTable.value = sl.table; fillColumns(); sColumn.value = sl.column; chosenValues = new Set(sl.values.map((v) => v ?? NULL)); } else { sTable.value = ""; sColumn.setOptions(); chosenValues = new Set(); }
     void loadValues().catch((e) => (status.textContent = String(e)));
     for (const box of picks.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) box.checked = out.dashboard.tiles.some((t) => t.analysis === box.value);
     grid.replaceChildren(...out.tiles.map((t) => {
@@ -85,11 +86,11 @@ export function dashboardsDialog(rpc: Rpc): () => void {
   const load = async () => {
     const [list, analyses, sch]: [Dashboard[], SavedAnalysis[], TableSchema[]] = await Promise.all([rpc.call("dashboards", {}), rpc.call("analyses", {}), rpc.call("schema", {})]);
     schema = sch;
-    boards.replaceChildren(el("option", { value: "" }, list.length ? "Open a dashboard…" : "No dashboards yet"), ...list.map((d) => el("option", { value: d.id, selected: d.id === current?.id }, d.name)));
+    boards.setOptions(el("option", { value: "" }, list.length ? "Open a dashboard…" : "No dashboards yet"), ...list.map((d) => el("option", { value: d.id, selected: d.id === current?.id }, d.name)));
     picks.replaceChildren(...(analyses.length ? analyses.map((a) => el("label", { class: "pick-item" },
       el("input", { type: "checkbox", value: a.id, checked: current?.tiles.some((t) => t.analysis === a.id) ?? false }), el("span", {}, a.name))) : [el("p", { class: "muted" }, "Save an analysis in Analyze first.")]));
     const keep = sTable.value;
-    sTable.replaceChildren(el("option", { value: "" }, "No slicer"), ...schema.map((t) => el("option", { value: t.name }, t.name)));
+    sTable.setOptions(el("option", { value: "" }, "No slicer"), ...schema.map((t) => el("option", { value: t.name }, t.name)));
     sTable.value = keep;
   };
   boards.addEventListener("change", () => { if (boards.value) void show(boards.value).catch((e) => (status.textContent = String(e))); });
