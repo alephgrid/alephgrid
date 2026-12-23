@@ -22,6 +22,7 @@
 //!      new rows where their key is absent; each statement's row count checked
 //!      (`SQLROWCOUNT`), any difference raises, and the handler rolls back;
 //!   4. `COMMIT`, returning the counts and each statement's query id.
+//!
 //!   The ledger records the attempt's query tag before the request is sent; the reconciler
 //!   asks the marker table, then the write user's query history, by that tag. Time Travel is
 //!   used only to prove the before-state: after the commit, the rows are counted in
@@ -980,7 +981,7 @@ mod tests {
         let link = SourceLink {
             id: "l".into(), table: "orders".into(), connection: "c".into(), kind: "snowflake".into(), schema: "ALEPHGRID_TEST".into(), source_table: "ORDERS".into(), view: false,
             columns: t.columns.iter().map(|x| alephgrid_core::SourceColumn { name: x.name.clone(), source: x.name.clone(), source_type: x.ty.clone(), key: x.key }).collect(),
-            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(),
+            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(), query: None,
         };
         let mut target = SnowflakeTarget::new(cred, link, vec!["DECIMAL(38,0)".into(), "VARCHAR".into(), "DECIMAL(12,2)".into()]);
         let rows = WritebackRows { table: "orders".into(), columns: vec![], key: vec![0], rows: vec![RowChange { kind: RowKind::Update, before: vec![s("1"), s("open"), s("1.50")], after: vec![s("1"), s("closed"), s("1.50")] }] };

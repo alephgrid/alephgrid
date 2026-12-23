@@ -205,7 +205,7 @@ pub fn run(state: &Shared, full: bool) -> Result<Outcome> {
     let to_sign: Vec<u64> = cps.iter().enumerate().filter(|(i, (_, _, sealed))| !full || *sealed || *i >= newest_from).map(|(_, (s, _, _))| *s).collect();
     for size in to_sign {
         let Some(row) = tlog::at(store, size)? else { continue };
-        match Note::parse(&row.note).map_err(anyhow::Error::from).and_then(|n| verify_checkpoint(&n, &log_doc, row.sealed).map(|k| (n, k))) {
+        match Note::parse(&row.note).and_then(|n| verify_checkpoint(&n, &log_doc, row.sealed).map(|k| (n, k))) {
             Ok((n, k)) => {
                 out.signatures += k;
                 for c in &row.cosignatures {

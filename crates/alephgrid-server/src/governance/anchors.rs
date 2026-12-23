@@ -633,6 +633,7 @@ fn http() -> Option<reqwest::Client> {
     reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).user_agent("alephgrid").build().ok()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save(state: &Shared, id: &str, size: u64, kind: &str, service: &str, digest: &[u8; 32], proof: Option<&[u8]>, st: &str, detail: &Value) -> Result<()> {
     let now = crate::auth::now_ms() as i64;
     let proof = proof.map(alephgrid_auth::merkle::b64);

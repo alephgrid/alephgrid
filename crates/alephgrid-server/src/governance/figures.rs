@@ -17,7 +17,7 @@
 //! Costs: one scratch transaction per group, each figure stopped after
 //! [`alephgrid_core::figures::FIGURE_TIME`], the whole view after
 //! [`alephgrid_core::figures::SCRATCH_TIME`] (groups left are marked as not computed). Only
-//! the last [`alephgrid_core::undo::UNDO_KEEP`] table changes can be taken back; older or
+//! the last [`alephgrid_core::undo::UNDO_KEEP`] changes can be taken back; older or
 //! larger changes are named, not guessed.
 
 use std::collections::BTreeMap;
@@ -264,7 +264,7 @@ pub async fn explain(State(state): State<Shared>, Extension(p): Extension<Princi
             .map(|c| json!({ "revision": c.revision, "op": c.op, "at_ms": c.at_ms, "writer": writer_name(&s, &writer_of(c).0), "changeset": c.changeset }))
             .collect();
         let not_split = total.map(|t| t - split);
-        let mut notes = vec![format!("Only the last {} table changes keep the copies needed to take them back; older and larger changes, sheet edits and schema changes are counted in \"not split\".", alephgrid_core::undo::UNDO_KEEP)];
+        let mut notes = vec![format!("Only the last {} changes keep the copies needed to take them back; older and larger changes, sheet edits and schema changes are counted in \"not split\".", alephgrid_core::undo::UNDO_KEEP)];
         if start.is_none() {
             notes.push("The figure at the start of the period could not be computed: some changes could not be taken back together (see each writer).".into());
         }
@@ -340,7 +340,7 @@ pub async fn ai_off(State(state): State<Shared>, Extension(p): Extension<Princip
         }
         let fixed: Vec<Value> = agent_changes.iter().filter(|c| !c.reversible).map(|c| json!({ "changeset": c.changeset, "title": c.title, "revision": c.revision, "at_ms": c.at_ms })).collect();
         let mut notes = vec![format!(
-            "Computed in transactions that always roll back: nothing was written. Only the last {} table changes can be taken back; agent changes older or larger than that are listed as not taken back.",
+            "Computed in transactions that always roll back: nothing was written. Only the last {} changes can be taken back; agent changes older or larger than that are listed as not taken back.",
             alephgrid_core::undo::UNDO_KEEP
         )];
         if all.is_some_and(|g| !g.refused.is_empty()) {

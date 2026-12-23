@@ -17,6 +17,7 @@ use crate::auth::{Cap, Principal};
 use crate::state::Shared;
 
 /// Record a publish proposal (kind `publish` in the proposals index).
+#[allow(clippy::too_many_arguments)]
 pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, table: &str, connection: &str, staging: &str, target: &str, title: &str) -> Result<Value> {
     for (what, v) in [("staging", staging), ("target", target)] {
         if v.rsplit_once('.').is_none() || !v.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
@@ -74,6 +75,7 @@ pub async fn decide(state: &Shared, p: &Principal, proposal: &str, action: &str)
         limit: 0,
         masks: vec![],
         mask_key: None,
+        tables: vec![],
     };
     let result = match (action, pl["state"].as_str()) {
         ("approve", Some("proposed")) => {

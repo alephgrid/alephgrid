@@ -180,6 +180,8 @@ pub struct WorkbookHandle {
     /// Results of worker (Python) functions and the calls still to compute (phase 8).
     pub functions: Arc<alephgrid_core::external::ResultCache>,
     fn_job: Mutex<FnJob>,
+    /// Sheet cells whose results are out of date, with their tickets (see `calculate.rs`).
+    pub(crate) waiting: tokio::sync::watch::Sender<Vec<(u32, u64)>>,
     /// Whether any session has connected to this allocation.
     had_session: AtomicBool,
     last_activity_ms: AtomicU64,
@@ -307,6 +309,7 @@ impl WorkbookHandle {
             background: AtomicUsize::new(0),
             functions,
             fn_job: Mutex::new(FnJob::default()),
+            waiting: tokio::sync::watch::channel(Vec::new()).0,
             had_session: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(alephgrid_core::storage::now_ms()),
             events,
@@ -358,13 +361,13 @@ impl WorkbookHandle {
         }
     }
 
-    /// Compute the calls of worker (Python) functions this workbook is missing, in the
-    /// background (docs/PYTHON_FUNCTIONS.md): batches of at most
+    /// Compute the calls of Python functions, and of SQL functions in sheet cells, this
+    /// workbook is missing, in the background (docs/PYTHON_FUNCTIONS.md): batches of at most
     /// [`alephgrid_core::external::BATCH_CALLS`] calls, run by the runtime's isolated
     /// workers with no lock held, each stored only if its version is still the pinned one.
     /// One job per allocation; a request while it runs makes it look again when done.
     pub fn compute_functions_later(self: &Arc<Self>) {
-        if self.functions.runtime_impl().is_none() || self.is_closing() {
+        if (self.functions.runtime_impl().is_none() && !self.functions.has_sql_functions()) || self.is_closing() {
             return;
         }
         let cancel = {
@@ -384,7 +387,7 @@ impl WorkbookHandle {
             let done = h.compute_functions(&cancel);
             if let Err(e) = done {
                 if !h.is_closing() {
-                    tracing::warn!(workbook = h.id.as_str(), "computing Python functions: {e:#}");
+                    tracing::warn!(workbook = h.id.as_str(), "computing custom functions: {e:#}");
                 }
             }
             h.fn_job.lock().unwrap().running = false;
@@ -393,21 +396,24 @@ impl WorkbookHandle {
         });
     }
 
-    fn compute_functions(self: &Arc<Self>, cancel: &AtomicBool) -> Result<()> {
-        use alephgrid_core::external::{check_result, CallContext, CallResult, PendingCall, WorkerFailureKind, WorkerJob, BATCH_BYTES, BATCH_CALLS};
-        let Some(runtime) = self.functions.runtime_impl() else { return Ok(()) };
+    fn compute_functions(self: &Arc<Self>, cancel: &Arc<AtomicBool>) -> Result<()> {
+        use alephgrid_core::external::{check_result, coerce_arguments, CallContext, CallResult, PendingCall, WorkerFailureKind, WorkerJob, BATCH_BYTES, BATCH_CALLS};
         loop {
-            if cancel.load(Ordering::SeqCst) || self.is_closing() || self.functions.is_disabled() {
+            if cancel.load(Ordering::SeqCst) || self.is_closing() {
                 return Ok(());
             }
+            // None without a runtime, or with Python turned off: SQL functions still run.
+            let runtime = self.functions.runtime_impl();
             let mut work: Vec<(CallContext, Vec<PendingCall>)> = Vec::new();
             let sheet = self.functions.take_pending();
             if !sheet.is_empty() {
                 work.push((CallContext::Sheet, sheet));
             }
             // One scan finds many batches' worth (bounded), not one batch per scan.
-            for (_, calls) in self.with_reader(|r| r.missing_table_calls(BATCH_CALLS * 50))? {
-                work.push((CallContext::Table, calls));
+            if runtime.is_some() {
+                for (_, calls) in self.with_reader(|r| r.missing_table_calls(BATCH_CALLS * 50))? {
+                    work.push((CallContext::Table, calls));
+                }
             }
             if work.is_empty() {
                 let mut j = self.fn_job.lock().unwrap();
@@ -428,27 +434,44 @@ impl WorkbookHandle {
                     let Some(v) = registry.iter().find(|f| f.name == name).and_then(|f| f.versions.iter().find(|v| v.version == version)) else { continue };
                     let d = &v.definition;
                     let returns = d.returns.unwrap_or(alephgrid_core::external::ResultType::Text);
+                    let sql = d.kind == alephgrid_core::FunctionKind::Sql;
+                    if !sql && runtime.is_none() {
+                        continue;
+                    }
                     let flush = |batch: &mut Vec<PendingCall>| -> Result<bool> {
                         if batch.is_empty() {
                             return Ok(true);
                         }
                         let calls = std::mem::take(batch);
-                        let job = WorkerJob {
-                            function: name.clone(),
-                            version,
-                            source: d.source.clone(),
-                            entry: alephgrid_core::functions::python_entry(&name),
-                            arguments: d.arguments.clone(),
-                            returns,
-                            context,
-                            calls: calls.iter().map(|c| c.args.clone()).collect(),
-                        };
-                        let results: Vec<CallResult> = match runtime.run(&job, cancel) {
-                            Ok(r) => r.into_iter().map(|r| check_result(r, returns, context)).collect(),
-                            Err(f) if matches!(f.kind, WorkerFailureKind::Cancelled | WorkerFailureKind::Unavailable) => return Ok(false),
-                            // Out of time, memory or output, or a crash: every call of the
-                            // batch says why, until it is recalculated.
-                            Err(f) => vec![CallResult::error("#CALC!", f.message, true); calls.len()],
+                        let results: Vec<CallResult> = if let (false, Some(runtime)) = (sql, &runtime) {
+                            // A table's values are converted here, a sheet's already were.
+                            let args: Vec<Result<Vec<_>, CallResult>> = calls.iter().map(|c| coerce_arguments(&name, &d.arguments, &d.argument_types, c.args.clone())).collect();
+                            let job = WorkerJob {
+                                function: name.clone(),
+                                version,
+                                source: d.source.clone(),
+                                entry: alephgrid_core::functions::python_entry(&name),
+                                arguments: d.arguments.clone(),
+                                returns,
+                                context,
+                                calls: args.iter().filter_map(|a| a.as_ref().ok().cloned()).collect(),
+                            };
+                            let ran = if job.calls.is_empty() { Ok(Vec::new()) } else { runtime.run(&job, cancel) };
+                            let mut ran = match ran {
+                                Ok(r) => r.into_iter().map(|r| check_result(r, returns, context)).collect::<Vec<_>>(),
+                                Err(f) if matches!(f.kind, WorkerFailureKind::Cancelled | WorkerFailureKind::Unavailable) => return Ok(false),
+                                // Out of time, memory or output, or a crash: every call of the
+                                // batch says why, until it is recalculated.
+                                Err(f) => vec![CallResult::error("#CALC!", f.message, true); job.calls.len()],
+                            }
+                            .into_iter();
+                            args.into_iter().map(|a| a.err().or_else(|| ran.next()).unwrap_or_else(|| CallResult::error("#CALC!", "the worker returned too few results", true))).collect()
+                        } else {
+                            let results = alephgrid_core::functions::run_sql_calls(&registry, &name, &calls, cancel.clone())?;
+                            if cancel.load(Ordering::SeqCst) {
+                                return Ok(false);
+                            }
+                            results
                         };
                         let pairs: Vec<(String, CallResult)> = calls.into_iter().map(|c| c.key).zip(results).collect();
                         let stored = self.with_engine(|wb| wb.store_function_results(&name, version, &pairs))?;
@@ -477,7 +500,7 @@ impl WorkbookHandle {
                         batches.last_mut().unwrap().push(c);
                     }
                     // As many at once as the runtime has workers; each stored as it ends.
-                    let parallel = (runtime_workers(&runtime)).max(1);
+                    let parallel = runtime.as_ref().filter(|_| !sql).map_or(1, runtime_workers).max(1);
                     for chunk in batches.chunks_mut(parallel) {
                         let outcomes: Vec<Result<bool>> = std::thread::scope(|scope| {
                             let flush = &flush;
@@ -528,8 +551,22 @@ impl WorkbookHandle {
         let _active = self.enter()?;
         let mut guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
-            Some(wb) => f(wb),
+            Some(wb) => {
+                let out = f(wb);
+                self.note_waiting(wb);
+                out
+            }
             None => bail!(self.closed_message()),
+        }
+    }
+
+    /// Background work begins (or ends): while it runs the workbook is not idle.
+    pub(crate) fn keep_open(&self, begins: bool) {
+        if begins {
+            self.background.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.background.fetch_sub(1, Ordering::SeqCst);
+            self.touch_activity();
         }
     }
 
@@ -963,6 +1000,13 @@ pub struct Config {
     /// Default limits of every space (7.07); a space's own override wins.
     pub quota: crate::quota::QuotaLimits,
     pub allow_sql: bool,
+    /// The built-in assistant may be used (`--no-assistant` turns it off): nothing is sent to
+    /// a model provider without it.
+    pub assistant: bool,
+    /// Tests: answer instead of the providers, whose addresses are fixed.
+    pub assistant_stand_in: Option<Arc<dyn crate::governance::assistant::provider::Provider>>,
+    /// Groups of screens the web client shows (`--features`): names from [`FEATURES`].
+    pub features: Vec<String>,
     /// Memory shared by every open workbook's DuckDB instance. Defaults to 80% of RAM (or
     /// of the container's limit).
     pub memory_budget: Option<u64>,
@@ -1022,6 +1066,23 @@ pub struct Config {
     pub metrics_token: Option<String>,
 }
 
+/// The groups `--features` can show; the client's `features.ts` names the same ones. `all`
+/// shows every group.
+pub const FEATURES: &[&str] = &["review", "governance", "warehouses", "teams"];
+
+/// Read a `--features` list: known names (or `all`), each once, in [`FEATURES`] order.
+pub fn parse_features(list: &[String]) -> Result<Vec<String>> {
+    let mut on = Vec::new();
+    for name in list.iter().map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()) {
+        if name != "all" && !FEATURES.contains(&name.as_str()) {
+            bail!("--features takes all, or some of {}; not {name:?}", FEATURES.join(", "));
+        }
+        on.push(name);
+    }
+    let all = on.iter().any(|n| n == "all");
+    Ok(FEATURES.iter().filter(|f| all || on.iter().any(|n| n == *f)).map(|f| f.to_string()).collect())
+}
+
 /// Default daily read budget of an agent connection: rows (docs/GOVERNED_SCALE_PLAN.md, C2).
 pub const DEFAULT_AGENT_READ_ROWS: u64 = 1_000_000;
 /// Default daily read budget of an agent connection: bytes (1 GB).
@@ -1065,6 +1126,9 @@ impl Config {
             agent_read_bytes_per_day: self.agent_read_bytes_per_day,
             quota: self.quota,
             allow_sql: self.allow_sql,
+            assistant: self.assistant,
+            assistant_stand_in: self.assistant_stand_in.clone(),
+            features: self.features.clone(),
             memory_budget: self.memory_budget,
             threads: self.threads,
             temp_budget: self.temp_budget,
@@ -1117,6 +1181,9 @@ impl Config {
             agent_read_bytes_per_day: DEFAULT_AGENT_READ_BYTES,
             quota: crate::quota::QuotaLimits::default(),
             allow_sql: true,
+            assistant: true,
+            assistant_stand_in: None,
+            features: Vec::new(),
             memory_budget: None,
             threads: None,
             temp_budget: None,
@@ -1231,6 +1298,8 @@ pub struct AppState {
     pub config: Config,
     /// Requests per client to the public receipt page's data (governance/verify.rs).
     pub verify_limiter: crate::governance::verify::Limiter,
+    /// Tries of lake connections, per person (`lake::routes`).
+    pub lake_tests: crate::governance::verify::Limiter,
     pub uploads: Mutex<HashMap<String, Upload>>,
     pub controller: Controller,
     /// Identities, roles and sessions.
@@ -1252,6 +1321,8 @@ pub struct AppState {
     pub sessions: Mutex<HashMap<u64, crate::ws::SessionInfo>>,
     /// Exported query results waiting to be downloaded.
     pub downloads: Arc<Downloads>,
+    /// Conversations with the built-in assistant.
+    pub assistant: crate::governance::assistant::Chats,
     /// The Python runtime workers run in (phase 8), and why there is none when one was
     /// configured but cannot run.
     pub python: Option<Arc<crate::python::PythonRuntime>>,
@@ -1476,6 +1547,7 @@ impl AppState {
         Ok(Arc::new(AppState {
             config,
             verify_limiter: Default::default(),
+            lake_tests: Default::default(),
             uploads: open_uploads(),
             controller,
             auth,
@@ -1489,6 +1561,7 @@ impl AppState {
             backup_status: Mutex::new(backup_status),
             sessions: Mutex::new(HashMap::new()),
             downloads: Arc::new(Downloads::default()),
+            assistant: Default::default(),
             python,
             python_problem,
             metrics,
@@ -1847,7 +1920,7 @@ impl AppState {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        let t = now();
+        let (t, changed) = (now(), src_meta.updated_at);
         let meta = WorkbookMeta {
             id: new.clone(),
             name: format!("Copy of {}", src_meta.name),
@@ -1859,6 +1932,7 @@ impl AppState {
             ..src_meta
         };
         write_meta(&dir, &meta)?;
+        crate::preview::copy(&self.workbook_dir(id), changed, &dir, t);
         self.place_local(&new);
         Ok(meta)
     }
@@ -2031,6 +2105,15 @@ impl AppState {
         let dir = self.workbook_dir(id);
         let meta = if dir.join(META_FILE).exists() { read_meta(&dir) } else { read_meta(&self.trash_dir().join(id)) };
         meta.ok().map(|m| m.name)
+    }
+
+    /// Whether the workbook is in the trash or deleted (on this node, unless other nodes hold
+    /// workbooks too).
+    pub fn workbook_is_gone(&self, id: &str) -> bool {
+        if !valid_id(id) || self.workbook_dir(id).join(META_FILE).exists() {
+            return false;
+        }
+        self.trash_dir().join(id).exists() || self.config.cluster.is_none()
     }
 
     /// The space a workbook (live, closed or in the trash) belongs to.

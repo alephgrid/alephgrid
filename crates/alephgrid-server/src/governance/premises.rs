@@ -169,7 +169,7 @@ pub fn record(state: &Shared, conn: &AgentConnection, run: &str, read: Read) -> 
             duckdb::params![cid, run, cid, run, MAX_PER_RUN],
         )?;
         // Old runs go now and then (cheap, and every node may do it).
-        if now % 50 == 0 {
+        if now.is_multiple_of(50) {
             c.execute("DELETE FROM agent_premises WHERE at_ms < ?", duckdb::params![(now.saturating_sub(KEEP_MS)) as i64])?;
         }
         Ok(())

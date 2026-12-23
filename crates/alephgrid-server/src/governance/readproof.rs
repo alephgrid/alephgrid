@@ -85,7 +85,7 @@ pub fn record(store: &Store, connection: &str, run: &str, workbook: &str, tool: 
             "DELETE FROM agent_reads WHERE connection_id = ? AND run_id = ? AND workbook = ? AND seq <= ?",
             params![connection, run, workbook, seq - MAX_KEPT],
         )?;
-        if now % 50 == 0 {
+        if now.is_multiple_of(50) {
             c.execute("DELETE FROM agent_reads WHERE at_ms < ?", params![now.saturating_sub(KEEP_MS) as i64])?;
         }
         Ok(leaf)

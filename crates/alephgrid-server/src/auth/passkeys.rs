@@ -238,6 +238,7 @@ pub async fn batch_challenge(State(state): State<Shared>, Extension(p): Extensio
 
 /// Check a decision assertion: the challenge was issued for exactly this changeset digest and
 /// decision, the key is the person's, the signature verifies. Returns what the receipt keeps.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_decision(state: &Shared, p: &Principal, origin_headers: &HeaderMap, workbook: &str, changeset: &str, digest: &str, approve: bool, a: &Assertion) -> Result<Value> {
     let o = owner(p)?;
     let cd = webauthn::unb64(&a.client_data_json)?;

@@ -71,10 +71,10 @@ async fn table_journey_survives_restart_exactly() {
 
     // Failed operations change nothing.
     for (edits, why) in [
-        (json!([{ "row": 0, "column": "amount", "value": "lots" }]), "not a valid"),
-        (json!([{ "row": 2, "column": "name", "value": "x" }, { "row": 9, "column": "id", "value": "1.5" }]), "not a valid"),
+        (json!([{ "row": 0, "column": "amount", "value": "lots" }]), "is not a number"),
+        (json!([{ "row": 2, "column": "name", "value": "x" }, { "row": 9, "column": "id", "value": "1.5" }]), "holds whole numbers"),
         (json!([{ "row": 0, "column": "missing", "value": "1" }]), "unknown column"),
-        (json!([{ "row": 0, "column": "big", "value": "9223372036854775808" }]), "not a valid"),
+        (json!([{ "row": 0, "column": "big", "value": "9223372036854775808" }]), "outside the range of numbers"),
     ] {
         let err = ws.call("edit", json!({ "view_id": view, "edits": edits })).await.unwrap_err();
         assert!(err.contains(why), "{err}");

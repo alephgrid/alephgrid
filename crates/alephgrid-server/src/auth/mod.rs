@@ -348,7 +348,7 @@ pub struct AuthConfig {
     /// loopback server from DNS rebinding.
     pub allowed_hosts: Option<Vec<String>>,
     /// `--unsafe-trust-loopback`: in `--auth local`, treat every request as the local user,
-    /// without the local session (the behaviour before 0.2.0; scripted browsers in tests).
+    /// without the local session (the behaviour before 0.5.0; scripted browsers in tests).
     pub trust_loopback: bool,
     /// Where the master key is (`--master-key-file`, `ALEPHGRID_MASTER_KEY`, or
     /// `.control/keys/master.key`). Every stored secret is hashed under a key derived from it.

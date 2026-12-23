@@ -238,6 +238,7 @@ pub async fn cosign_route(axum::extract::State(state): axum::extract::State<Shar
 pub fn status(state: &Shared) -> Result<Value> {
     let mut out = Vec::new();
     for w in &state.config.witnesses {
+        #[allow(clippy::type_complexity)]
         let row: Option<(i64, Option<i64>, Option<i64>, Option<String>)> = state.auth.store.txn(|c| {
             Ok(c.query_row("SELECT size, last_ok_ms, last_try_ms, last_error FROM log_witnesses WHERE witness = ?", params![w.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?)
         })?;

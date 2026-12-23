@@ -25,6 +25,7 @@
 //!     inside the rectangle. The file's change tag is read before the check and again right
 //!     before the write; if it moved, nothing is written. A marker row goes to the
 //!     `_alephgrid` sheet after the write, when the workbook has one (not in the same request).
+//!
 //!   Neither API has a conditional write: an edit made between the last check and the write
 //!   is overwritten. The review page says so.
 
@@ -539,8 +540,8 @@ pub fn plan(g: &Grid, rows: &WritebackRows, kinds: &[ValueKind]) -> Result<Plan>
                     }
                     deletes.push(cur.row);
                 } else {
-                    for i in 0..kinds.len() {
-                        if !outbound::same_value(kinds[i], r.before.get(i).and_then(|v| v.as_deref()), r.after.get(i).and_then(|v| v.as_deref()), true) {
+                    for (i, &kind) in kinds.iter().enumerate() {
+                        if !outbound::same_value(kind, r.before.get(i).and_then(|v| v.as_deref()), r.after.get(i).and_then(|v| v.as_deref()), true) {
                             if cur.formula[i] {
                                 bail!(crate::auth::bad_request(format!("{} in row {} is a formula; write-back never overwrites formulas", g.header[i], cur.row)));
                             }
@@ -624,17 +625,17 @@ pub fn excel_rectangle(g: &Grid, p: &Plan, kinds: &[ValueKind], formulas_now: &s
         }
         let cur = by_row.get(&row);
         let mut cells = Vec::with_capacity(w);
-        for i in 0..w {
+        for (i, &kind) in kinds.iter().enumerate() {
             let changed = p.cells.iter().find(|c| c.0 == row && c.1 == i);
             let v = match changed {
-                Some((_, _, nv)) => excel_cell(nv.as_deref(), kinds[i])?,
+                Some((_, _, nv)) => excel_cell(nv.as_deref(), kind)?,
                 None => {
                     let f = formulas_now.get(&row).and_then(|r| r.get(i)).cloned().unwrap_or(Value::Null);
                     if cur.is_some_and(|c| c.formula[i]) && moved_any {
                         bail!(crate::auth::bad_request(format!("row {row} holds a formula in {} and would move up; write-back never moves formulas", g.header[i])));
                     }
                     match f {
-                        Value::Null => cur.map(|c| excel_cell(c.values[i].as_deref(), kinds[i])).transpose()?.unwrap_or(json!("")),
+                        Value::Null => cur.map(|c| excel_cell(c.values[i].as_deref(), kind)).transpose()?.unwrap_or(json!("")),
                         other => other,
                     }
                 }
@@ -989,7 +990,7 @@ mod tests {
         let link = SourceLink {
             id: "l".into(), table: "t".into(), connection: "c".into(), kind: "google_sheets".into(), schema: "Sheet1".into(), source_table: "A1:C".into(), view: false,
             columns: t.columns.iter().map(|x| alephgrid_core::SourceColumn { name: x.name.clone(), source: x.name.clone(), source_type: x.ty.clone(), key: x.key }).collect(),
-            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(),
+            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(), query: None,
         };
         let mut target = SheetsTarget::new(cred, link, vec![]);
         let rows = WritebackRows { table: "t".into(), columns: vec![], key: vec![0], rows: vec![change(RowKind::Update, vec![s("1.0"), s("Ann"), s("10.0")], vec![s("1.0"), s("Anne"), s("10.0")])] };

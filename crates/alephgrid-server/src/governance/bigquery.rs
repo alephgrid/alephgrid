@@ -21,6 +21,7 @@
 //!      each matching the key and every before-image (`IS NOT DISTINCT FROM`), each row count
 //!      checked (`@@row_count`): any difference raises and the handler rolls back;
 //!   3. `COMMIT TRANSACTION`.
+//!
 //!   BigQuery runs transactions under snapshot isolation with table locks; a transaction that
 //!   meets another writer fails at once ("concurrent update") and must run again as a new
 //!   transaction: the server waits at least 60 seconds, then 120, with a new job id each time
@@ -890,7 +891,7 @@ mod tests {
         let link = SourceLink {
             id: "l".into(), table: "orders".into(), connection: "c".into(), kind: "bigquery".into(), schema: "alephgrid_test".into(), source_table: "orders".into(), view: false,
             columns: t.columns.iter().map(|x| alephgrid_core::SourceColumn { name: x.name.clone(), source: x.name.clone(), source_type: x.ty.clone(), key: x.key }).collect(),
-            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(),
+            updated_column: None, snapshot: None, high_water: None, source_rows: 2, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(), query: None,
         };
         let mut target = BigQueryTarget::new(cred, link, vec!["BIGINT".into(), "VARCHAR".into()]);
         let rows = WritebackRows { table: "orders".into(), columns: vec![], key: vec![0], rows: vec![RowChange { kind: RowKind::Update, before: vec![s("1"), s("open")], after: vec![s("1"), s("closed")] }] };

@@ -128,6 +128,10 @@ pub struct UploadCreated {
     pub filename: String,
     pub size_bytes: u64,
     pub preview: UploadPreview,
+    /// The encoding the preview was read in, when it is not UTF-8. The import has to name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub encoding: Option<String>,
 }
 
 /// Body of a preview or import request for a staged upload.
@@ -140,6 +144,22 @@ pub struct ImportRequest {
     pub types: Vec<ColumnType>,
     /// Client-chosen id for `GET/DELETE /api/workbooks/{id}/jobs/{job}` while it runs.
     pub job: Option<String>,
+    /// CSV: the one character between fields; worked out when absent.
+    pub delimiter: Option<String>,
+    /// CSV: whether the first row holds the column names; worked out when absent.
+    pub header: Option<bool>,
+    /// CSV: `utf-8`, `utf-16` or `latin-1`.
+    pub encoding: Option<String>,
+    /// CSV: the mark before the decimals, `.` or `,`; worked out when absent.
+    pub decimal: Option<String>,
+    /// Excel: the names of the sheets to bring in; all when absent.
+    pub sheets: Option<Vec<String>>,
+}
+
+impl ImportRequest {
+    fn options(&self) -> alephgrid_core::ImportOptions {
+        alephgrid_core::ImportOptions { delimiter: self.delimiter.clone(), header: self.header, encoding: self.encoding.clone(), decimal: self.decimal.clone(), sheets: self.sheets.clone() }
+    }
 }
 
 /// Progress of a running job.
@@ -224,7 +244,9 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks", get(list_workbooks).post(create_workbook))
         .route("/api/workbooks/{id}", get(get_workbook).patch(update_workbook).delete(delete_workbook))
         .route("/api/workbooks/{id}/duplicate", post(duplicate_workbook))
+        .route("/api/workbooks/{id}/thumbnail", get(workbook_thumbnail))
         .route("/api/workbooks/{id}/export.xlsx", get(export_xlsx))
+        .route("/api/workbooks/{id}/export.ods", get(export_ods))
         .route("/api/trash", get(list_trash).delete(empty_trash))
         .route("/api/trash/{id}", axum::routing::delete(purge_workbook))
         .route("/api/trash/{id}/restore", post(restore_workbook))
@@ -249,6 +271,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/approval-requests/{id}/decline", post(crate::integrations::approvals::decline))
         .route("/api/spaces/{id}/approvers", get(crate::governance::trust::routes::approvers))
         .route("/api/spaces/{id}/people/{user}/exposure", get(crate::governance::exposure::routes::person_get).put(crate::governance::exposure::routes::person_put))
+        .route("/api/spaces/{id}/lake/test", post(crate::governance::lake::routes::test_settings))
         .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
         .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
         .route("/api/spaces/{id}/lake/{conn}/labels", get(crate::governance::lakelabels::routes::get).put(crate::governance::lakelabels::routes::put))
@@ -258,9 +281,13 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/workbooks/{id}/sources", get(crate::governance::sources::routes::list).post(crate::governance::sources::routes::link))
         .route("/api/workbooks/{id}/sources/connections", get(crate::governance::sources::routes::connections))
         .route("/api/workbooks/{id}/sources/browse", get(crate::governance::sources::routes::browse))
+        .route("/api/workbooks/{id}/sources/preview", post(crate::governance::sources::routes::preview))
         .route("/api/workbooks/{id}/sources/{link}", axum::routing::delete(crate::governance::sources::routes::unlink))
         .route("/api/workbooks/{id}/sources/{link}/refresh", post(crate::governance::sources::routes::refresh))
-        .route("/api/workbooks/{id}/sources/{link}/writeback", axum::routing::put(crate::governance::sources::routes::writeback))
+        .route("/api/workbooks/{id}/sources/{link}/writeback", axum::routing::put(crate::governance::sources::routes::writeback).get(crate::governance::sources::routes::writeback_check))
+        .route("/api/workbooks/{id}/sources/{link}/marker", post(crate::governance::sources::routes::marker))
+        .route("/api/workbooks/{id}/sources/{link}/send", post(crate::governance::sources::routes::send))
+        .route("/api/workbooks/{id}/sources/{link}/cancel", post(crate::governance::sources::routes::cancel))
         .route("/api/workbooks/{id}/sources/{link}/schedule", axum::routing::put(crate::governance::sources::routes::schedule))
         .route("/api/workbooks/{id}/sources/{link}/drift", axum::routing::delete(crate::governance::sources::routes::dismiss_drift))
         .route("/api/orgs", get(crate::auth::routes::list_orgs).post(crate::auth::routes::create_org))
@@ -309,6 +336,9 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/audit", get(crate::auth::routes::instance_audit))
         .route("/api/admin/diagnostics", get(crate::diagnostics::endpoint))
         .route("/api/agents", get(crate::mcp::list).post(crate::mcp::create))
+        .route("/api/assistant", get(crate::governance::assistant::routes::get))
+        .route("/api/assistant/model", axum::routing::put(crate::governance::assistant::routes::put_model))
+        .route("/api/assistant/keys/{provider}", axum::routing::put(crate::governance::assistant::routes::put_key).delete(crate::governance::assistant::routes::delete_key))
         .route("/api/agents/key-clients", post(crate::auth::keyclient::create))
         .route("/api/agents/{id}", axum::routing::delete(crate::mcp::revoke).patch(crate::mcp::update))
         .route("/api/agents/{id}/activity", get(crate::mcp::activity))
@@ -558,12 +588,25 @@ async fn authenticate(State(state): State<Shared>, mut req: Request, next: Next)
 
 async fn config(State(state): State<Shared>) -> Json<serde_json::Value> {
     let auth = &state.auth;
+    // Allowed ADBC drivers, by name and protocol; where their libraries are stays here.
+    let adbc: Vec<_> = crate::governance::adbc::drivers().into_iter().map(|d| json!({ "name": d.name, "protocol": d.protocol })).collect();
+    let mut features = state.config.features.clone();
+    features.extend((!adbc.is_empty()).then(|| "adbc".to_string()));
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "auth": auth.mode(),
         "setup_required": auth.needs_setup(),
         "sso": auth.oidc().map(|o| json!({ "label": o.config.label })),
         "allow_sql": state.config.allow_sql,
+        // The built-in assistant may be used on this server.
+        "assistant": state.config.assistant,
+        // Whether Python functions can run here at all, and if not, why. A space can still
+        // turn them off (`python`), which `function_usage` tells for its workbooks.
+        "python": python_config(&state),
+        // Groups of screens the web client shows (features.ts). Hiding is not a security
+        // control: every request is authorized as before.
+        "features": features,
+        "adbc_drivers": adbc,
         "sheet_copy_rows": state.config.sheet_copy_rows,
         "max_message_bytes": state.config.max_message_bytes,
         "max_upload_bytes": state.config.max_upload_bytes,
@@ -572,6 +615,16 @@ async fn config(State(state): State<Shared>) -> Json<serde_json::Value> {
         // Whether this server can host more than one realm (the paid `realms` module).
         "realms": cfg!(feature = "realms"),
     }))
+}
+
+/// The Python part of `/api/config`. Anyone may read the config, so it says that the runtime
+/// did not start, never why in detail (that names folders); the server's log does.
+fn python_config(state: &Shared) -> serde_json::Value {
+    match &state.controller.function_runtime {
+        Some(rt) => json!({ "available": true, "version": rt.identity().version }),
+        None if state.python_problem.is_some() => json!({ "available": false, "reason": "failed" }),
+        None => json!({ "available": false, "reason": "not_set_up" }),
+    }
 }
 
 /// The workbook's space, if `p` may do `cap` with it (off the async threads).
@@ -663,6 +716,13 @@ async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Princ
     })
     .await?;
     Ok(Json(json!({ "workbook": meta, "role": role, "tables": tables, "sheets": sheets })))
+}
+
+/// The first cells of the first sheet, for the home screen; `null` when there is none to show.
+/// Asking never opens a workbook (`preview.rs`).
+async fn workbook_thumbnail(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    allowed(&state, &p, &id, Cap::View).await?;
+    Ok(Json(crate::preview::of(&state, &id).await))
 }
 
 async fn runtime_status_handler(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
@@ -767,7 +827,10 @@ async fn runtime_action(
                     } else {
                         // Reply once the start is visible (its record is live) or over.
                         let (tx, rx) = std::sync::mpsc::channel();
+                        // The workbook's background tasks start on the server's runtime.
+                        let runtime = tokio::runtime::Handle::try_current().ok();
                         std::thread::spawn(move || {
+                            let _runtime = runtime.as_ref().map(|r| r.enter());
                             let _ = tx.send(run());
                         });
                         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -1141,6 +1204,11 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
         }
         file.flush().await.map_err(io_error)?;
         file.sync_all().await.map_err(io_error)?;
+        drop(file);
+        // Arrow files are decoded in a process of their own; the engine reads its Parquet copy.
+        if alephgrid_core::import::Format::from_path(&path) == alephgrid_core::import::Format::Arrow {
+            crate::governance::adbc::copy_arrow_file(&path).await?;
+        }
         Ok::<(), ApiError>(())
     }
     .await;
@@ -1186,10 +1254,26 @@ async fn stage_upload(
     let (dir, path, size_bytes) = receive(&state, &id, &file_name, &headers, body).await?;
     let p = path.clone();
     let xlsx = alephgrid_core::Workbook::is_xlsx(&path);
+    let mut encoding = None;
     let preview = if xlsx {
         preview_xlsx(path.clone()).await
     } else {
-        h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.preview_any(&p, &[])))).await.map_err(ApiError::from)
+        let read = |encoding: Option<&'static str>| {
+            let p = p.clone();
+            let options = alephgrid_core::ImportOptions { encoding: encoding.map(str::to_string), ..Default::default() };
+            h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.preview_any_as(&p, &[], &options))))
+        };
+        encoding = alephgrid_core::guess_encoding(&path, false);
+        let mut first = read(encoding).await;
+        // A file in another encoding would be refused here, before anyone could say so.
+        if first.is_err() && encoding.is_none() {
+            if let Some(other) = alephgrid_core::guess_encoding(&path, true) {
+                if let Ok(preview) = read(Some(other)).await {
+                    (first, encoding) = (Ok(preview), Some(other));
+                }
+            }
+        }
+        first.map_err(ApiError::from)
     };
     match preview {
         Ok(preview) => {
@@ -1201,7 +1285,7 @@ async fn stage_upload(
                 touched: std::time::Instant::now(),
                 preview: xlsx.then(|| preview.clone()),
             });
-            Ok(Json(UploadCreated { upload_id, filename: file_name, size_bytes, preview }))
+            Ok(Json(UploadCreated { upload_id, filename: file_name, size_bytes, preview, encoding: encoding.map(str::to_string) }))
         }
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1225,7 +1309,7 @@ async fn preview_upload(
     if let Some(preview) = u.preview {
         return Ok(Json(preview));
     }
-    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| wb.preview_any(&u.path, &req.types)));
+    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| wb.preview_any_as(&u.path, &req.types, &req.options())));
     Ok(Json(h.run(http_job(Class::Bulk, &state), None, None, work).await?))
 }
 
@@ -1264,7 +1348,7 @@ async fn import_upload(
     let (file, bytes) = (u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), u.size_bytes);
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
         *h2.job.lock().unwrap() = job;
-        let out = wb.acting_as(&actor, |wb| wb.import_any_with(&u.path, req.table.as_deref(), &req.types)).and_then(|i| Ok((i, wb.revision()?)));
+        let out = wb.acting_as(&actor, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options())).and_then(|i| Ok((i, wb.revision()?)));
         *h2.job.lock().unwrap() = None;
         // On the writer, so events go out in revision order.
         if let Ok((_, revision)) = &out {
@@ -1412,8 +1496,16 @@ struct XlsxQuery {
     tables: Option<String>,
 }
 
-async fn export_xlsx(State(state): State<Shared>,
-    Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<XlsxQuery>) -> ApiResult<Response> {
+async fn export_xlsx(state: State<Shared>, p: Extension<Principal>, id: Path<String>, q: Query<XlsxQuery>) -> ApiResult<Response> {
+    export_sheets(state, p, id, q, false).await
+}
+
+/// The same as an OpenDocument spreadsheet.
+async fn export_ods(state: State<Shared>, p: Extension<Principal>, id: Path<String>, q: Query<XlsxQuery>) -> ApiResult<Response> {
+    export_sheets(state, p, id, q, true).await
+}
+
+async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<XlsxQuery>, ods: bool) -> ApiResult<Response> {
     let cached = match q.values.as_deref() {
         None | Some("") => false,
         Some("python") => true,
@@ -1426,18 +1518,19 @@ async fn export_xlsx(State(state): State<Shared>,
     let h = open(&state, &id).await?;
     let name = h.meta.lock().unwrap().name.replace(['"', '/', '\\', '\r', '\n'], "");
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
-    let path = scratch.join("sheets.xlsx");
+    let path = scratch.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
     let out = path.clone();
     let written = h
         .run(http_job(Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
             let names = if cached { r.shared().function_results().worker_names() } else { Vec::new() };
-            r.export_xlsx_round_trip(&out, &names, tables).map(|_| ())
+            if ods { r.export_ods(&out, &names, tables) } else { r.export_xlsx_round_trip(&out, &names, tables) }.map(|_| ())
         })))
         .await
         .map_err(ApiError::from);
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
-    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "xlsx", "bytes": len, "tables": tables }));
-    Ok(file_response(file, len, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &format!("{name}.xlsx")))
+    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables }));
+    let (kind, ext) = if ods { ("application/vnd.oasis.opendocument.spreadsheet", "ods") } else { ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx") };
+    Ok(file_response(file, len, kind, &format!("{name}.{ext}")))
 }
 
 async fn websocket(

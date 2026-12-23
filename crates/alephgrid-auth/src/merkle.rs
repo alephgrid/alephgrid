@@ -289,7 +289,7 @@ impl Builder {
     /// on its own boundary: the size so far is a multiple of `count`, and no smaller subtree
     /// is still open.
     pub fn push_subtree(&mut self, count: u64, h: Hash) -> Result<()> {
-        if !count.is_power_of_two() || self.size % count != 0 || self.stack.last().is_some_and(|(s, _)| *s < count) {
+        if !count.is_power_of_two() || !self.size.is_multiple_of(count) || self.stack.last().is_some_and(|(s, _)| *s < count) {
             bail!("a subtree of {count} leaves cannot follow {} leaves", self.size);
         }
         let mut cur = (count, h);

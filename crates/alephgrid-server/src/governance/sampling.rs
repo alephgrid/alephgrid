@@ -95,6 +95,7 @@ fn sha256_hex(s: &str) -> String {
     alephgrid_auth::hex(&Sha256::digest(s.as_bytes()))
 }
 
+#[allow(clippy::type_complexity)]
 fn row(r: &duckdb::Row) -> duckdb::Result<(String, String, String, String, String, Option<i64>, String, String, i64, String, String, i64)> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?))
 }

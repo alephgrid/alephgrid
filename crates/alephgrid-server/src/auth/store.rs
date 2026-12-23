@@ -193,6 +193,12 @@ CREATE TABLE IF NOT EXISTS source_links(
     reconcile BOOLEAN NOT NULL DEFAULT false, PRIMARY KEY (workbook, link_id));
 ALTER TABLE source_links ADD COLUMN IF NOT EXISTS isolation VARCHAR;
 ALTER TABLE source_links ADD COLUMN IF NOT EXISTS drift VARCHAR;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS daily_at VARCHAR;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS time_zone VARCHAR;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS schedule_by VARCHAR;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS failures BIGINT DEFAULT 0;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS paused VARCHAR;
+ALTER TABLE source_links ADD COLUMN IF NOT EXISTS last_run_at BIGINT;
 CREATE TABLE IF NOT EXISTS changeset_intents(
     attempt VARCHAR PRIMARY KEY, workbook VARCHAR NOT NULL, changeset VARCHAR NOT NULL, kind VARCHAR NOT NULL,
     space_id VARCHAR, actor VARCHAR NOT NULL, digest VARCHAR, node VARCHAR NOT NULL, process BIGINT NOT NULL,
@@ -206,6 +212,7 @@ ALTER TABLE trust_policy ADD COLUMN IF NOT EXISTS half_life_days BIGINT DEFAULT 
 CREATE TABLE IF NOT EXISTS agent_runs(
     connection_id VARCHAR PRIMARY KEY, run_id VARCHAR NOT NULL, last_ms BIGINT NOT NULL, started_ms BIGINT,
     taint VARCHAR NOT NULL DEFAULT '[]');
+ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS tainted_ms BIGINT;
 CREATE TABLE IF NOT EXISTS agent_reads(
     connection_id VARCHAR NOT NULL, run_id VARCHAR NOT NULL, workbook VARCHAR NOT NULL, seq BIGINT NOT NULL,
     at_ms BIGINT NOT NULL, leaf VARCHAR NOT NULL, leaf_hash VARCHAR NOT NULL, bitmaps VARCHAR NOT NULL);
@@ -217,6 +224,9 @@ CREATE TABLE IF NOT EXISTS lake_labels(
     connection_id VARCHAR NOT NULL, column_name VARCHAR NOT NULL, label VARCHAR NOT NULL, mask VARCHAR NOT NULL,
     updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (connection_id, column_name));
 ALTER TABLE exposure_usage ADD COLUMN IF NOT EXISTS person VARCHAR;
+CREATE TABLE IF NOT EXISTS assistant_keys(
+    id VARCHAR PRIMARY KEY, actor VARCHAR NOT NULL, provider VARCHAR NOT NULL, secret VARCHAR NOT NULL, last4 VARCHAR NOT NULL,
+    model VARCHAR NOT NULL, created_at BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit(
     seq BIGINT PRIMARY KEY, at_ms BIGINT NOT NULL, actor VARCHAR NOT NULL, action VARCHAR NOT NULL, org_id VARCHAR,
     space_id VARCHAR, workbook VARCHAR, outcome VARCHAR NOT NULL, detail VARCHAR NOT NULL);
@@ -1066,7 +1076,8 @@ impl Store {
         })
     }
 
-    /// Disable or re-enable a user; disabling also ends their sessions.
+    /// Disable or re-enable a user; disabling also ends their sessions and forgets their
+    /// assistant's key.
     pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
         self.txn(|c| {
             if c.execute("UPDATE users SET disabled = ? WHERE realm_id = 'default' AND id = ?", params![disabled, user])? == 0 {
@@ -1074,6 +1085,7 @@ impl Store {
             }
             if disabled {
                 c.execute("DELETE FROM sessions WHERE realm_id = 'default' AND user_id = ?", params![user])?;
+                c.execute("DELETE FROM assistant_keys WHERE actor = ?", params![format!("user:{user}")])?;
             }
             Ok(())
         })
@@ -1686,10 +1698,11 @@ pub struct AgentConnection {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<u64>,
-    /// `pat` (a token made in the UI), later `oauth`, `key`.
+    /// `pat` (a token made in the UI), later `oauth`, `key`; `assistant`: the built-in one,
+    /// which no token opens.
     pub kind: String,
     /// What it may do: `read`, `propose` (docs/AUTH_ARCHITECTURE.md §7.2). There is no
-    /// `write` scope: agents never commit changes.
+    /// `write` scope: whether a change applies at once is the policy's decision.
     pub scopes: Vec<String>,
     /// The person it acts for (a user id); absent for connections made in local mode.
     #[ts(optional)]
@@ -1791,13 +1804,19 @@ impl Store {
     /// that is a user.
     #[allow(clippy::too_many_arguments)]
     pub fn create_agent_scoped(&self, id: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64, scopes: &[&str]) -> Result<AgentConnection> {
+        self.create_agent_kind(id, "pat", hash, name, space, workbooks, by, expires_at, scopes)
+    }
+
+    /// [`Store::create_agent_scoped`] of another kind (`assistant`: the built-in one).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_kind(&self, id: &str, kind: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64, scopes: &[&str]) -> Result<AgentConnection> {
         let w = workbooks.map(serde_json::to_string).transpose()?;
         let scopes = serde_json::to_string(scopes)?;
         let person = by.strip_prefix("user:");
         self.txn(|c| {
             c.execute(
-                "INSERT INTO agent_connections (id, hash, name, space_id, workbooks, created_by, created_at, expires_at, kind, scopes, on_behalf_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pat', ?, ?)",
-                params![id, hash, name, space, w, by, super::now_ms() as i64, expires_at as i64, scopes, person],
+                "INSERT INTO agent_connections (id, hash, name, space_id, workbooks, created_by, created_at, expires_at, kind, scopes, on_behalf_of) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, hash, name, space, w, by, super::now_ms() as i64, expires_at as i64, kind, scopes, person],
             )?;
             Ok(c.query_row(&format!("SELECT {AGENT_COLS} FROM agent_connections WHERE realm_id = 'default' AND id = ?"), params![id], agent_row)?)
         })
@@ -1843,6 +1862,15 @@ impl Store {
                 "UPDATE agent_connections SET max_label = ?, read_rows_per_day = ?, read_bytes_per_day = ? WHERE realm_id = 'default' AND id = ?",
                 params![max_label.as_str(), rows.map(|v| v.min(i64::MAX as u64) as i64), bytes.map(|v| v.min(i64::MAX as u64) as i64), id],
             )?;
+            Ok(())
+        })
+    }
+
+    /// Set a connection's scopes (`mcp::update` only ever takes some away).
+    pub fn set_agent_scopes(&self, id: &str, scopes: &[String]) -> Result<()> {
+        let scopes = serde_json::to_string(scopes)?;
+        self.txn(|c| {
+            c.execute("UPDATE agent_connections SET scopes = ? WHERE realm_id = 'default' AND id = ?", params![scopes, id])?;
             Ok(())
         })
     }
@@ -1986,6 +2014,7 @@ impl Store {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_proposal(&self, id: &str, connection: &str, operation_id: Option<&str>, workbook: &str, kind: &str, name: &str, payload: &serde_json::Value, revision: u64) -> Result<AgentProposal> {
         self.txn(|c| {
             if let Some(op) = operation_id {

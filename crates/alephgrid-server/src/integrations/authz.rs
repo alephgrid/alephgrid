@@ -31,7 +31,7 @@ use crate::state::Shared;
 pub const TYPE: &str = "alephgrid_changeset";
 
 /// Kinds of change a detail may name (as the changeset `op` names them).
-pub const KINDS: &[&str] = &["sql_change", "create_table_from_query", "append_rows", "set_descriptions", "import_file"];
+pub const KINDS: &[&str] = &["sql_change", "create_table_from_query", "append_rows", "set_descriptions", "import_file", "batch"];
 
 /// What a token may propose: one entry of `authorization_details`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

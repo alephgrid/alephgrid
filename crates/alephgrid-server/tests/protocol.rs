@@ -30,7 +30,7 @@ fn every_op_has_a_result_type() {
 #[test]
 fn optional_fields_are_omitted_not_null() {
     let src_files = ["../alephgrid-core/src/model.rs", "../alephgrid-core/src/import.rs", "../alephgrid-core/src/workbook.rs",
-        "../alephgrid-core/src/sheets.rs", "../alephgrid-core/src/sqlpolicy.rs", "src/state.rs", "src/http.rs", "src/ws.rs"];
+        "../alephgrid-core/src/sheets.rs", "../alephgrid-core/src/sheettables.rs", "../alephgrid-core/src/area.rs", "../alephgrid-core/src/areawrite.rs", "../alephgrid-core/src/sqlpolicy.rs", "src/state.rs", "src/http.rs", "src/ws.rs"];
     let mut problems = Vec::new();
     for f in src_files {
         let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(f)).unwrap();

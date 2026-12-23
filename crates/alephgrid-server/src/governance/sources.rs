@@ -73,6 +73,28 @@ pub struct LinkControl {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub last_full_at: Option<u64>,
+    /// Refresh every day at this time (`HH:MM`) in `time_zone`, instead of every so many minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub daily_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub time_zone: Option<String>,
+    /// Who set the schedule: it runs as them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub schedule_by: Option<String>,
+    /// Failed runs in a row: each doubles the wait until the next.
+    #[ts(type = "number")]
+    pub failures: u64,
+    /// Why the schedule no longer runs, until someone sets it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub paused: Option<String>,
+    /// When the last refresh ended, whatever came of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub last_run_at: Option<u64>,
     /// Why the last refresh failed, if it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -126,6 +148,10 @@ pub struct LinkedTable {
     pub connection_name: Option<String>,
     /// The connection has a write credential, so write-back can be turned on.
     pub can_write: bool,
+    /// Rows a refresh that runs now has read so far (none: no refresh runs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub refreshing: Option<u64>,
     /// What write-back to this kind of source promises, in a sentence (all or nothing, per
     /// record, …), as the review page states it.
     pub guarantee: String,
@@ -145,10 +171,16 @@ fn control_row(r: &duckdb::Row) -> duckdb::Result<LinkControl> {
         reconcile: r.get(8)?,
         isolation: r.get(9)?,
         drift: r.get::<_, Option<String>>(10)?.and_then(|d| serde_json::from_str(&d).ok()),
+        daily_at: r.get(11)?,
+        time_zone: r.get(12)?,
+        schedule_by: r.get(13)?,
+        failures: r.get::<_, Option<i64>>(14)?.unwrap_or(0).max(0) as u64,
+        paused: r.get(15)?,
+        last_run_at: u(r.get(16)?),
     })
 }
 
-const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile, isolation, drift";
+const CONTROL_COLS: &str = "writeback, writeback_by, writeback_at, refresh_minutes, next_refresh_at, last_refresh_at, last_full_at, last_error, reconcile, isolation, drift, daily_at, time_zone, schedule_by, failures, paused, last_run_at";
 
 pub fn control(store: &crate::auth::Store, workbook: &str, link: &str) -> Result<LinkControl> {
     store.txn(|c| {
@@ -176,22 +208,23 @@ fn record_refresh(store: &crate::auth::Store, workbook: &str, link: &str, full: 
     store.txn(|c| {
         if error.is_none() {
             c.execute(
-                "UPDATE source_links SET last_refresh_at = ?, last_full_at = CASE WHEN ? THEN ? ELSE last_full_at END, last_error = NULL, reconcile = false WHERE workbook = ? AND link_id = ?",
-                params![now, full, now, workbook, link],
+                "UPDATE source_links SET last_refresh_at = ?, last_full_at = CASE WHEN ? THEN ? ELSE last_full_at END, last_error = NULL, reconcile = false, failures = 0, last_run_at = ? WHERE workbook = ? AND link_id = ?",
+                params![now, full, now, now, workbook, link],
             )?;
         } else {
-            c.execute("UPDATE source_links SET last_error = ? WHERE workbook = ? AND link_id = ?", params![error, workbook, link])?;
+            c.execute("UPDATE source_links SET last_error = ?, failures = coalesce(failures, 0) + 1, last_run_at = ? WHERE workbook = ? AND link_id = ?", params![error, now, workbook, link])?;
         }
         Ok(())
-    })
+    })?;
+    super::refreshes::plan_next(store, workbook, link)
 }
 
 // ------------------------------------------------------------------ connections
 
-/// The connection of a link, if it still exists in the workbook's space (Postgres, or a kind
-/// of `connectors.rs`).
+/// The connection of a link, if it still exists in the workbook's space (Postgres, a kind of
+/// `connectors.rs`, or files in a bucket).
 pub(crate) fn connection_of(state: &Shared, space: &str, id: &str) -> Result<LakeConnection> {
-    lake::get(&state.auth.store, id)?.filter(|c| c.space_id == space && c.config.is_linked()).ok_or_else(|| crate::auth::not_found("the link's connection is gone (revoked, or in another space)"))
+    lake::get(&state.auth.store, id)?.filter(|c| c.space_id == space && c.config.is_readable()).ok_or_else(|| crate::auth::not_found("the link's connection is gone (revoked, or in another space)"))
 }
 
 fn read_user(c: &LakeConnection) -> Result<String> {
@@ -229,11 +262,11 @@ fn updated_column_ok(t: &postgres::PgTable, name: &str) -> Result<usize> {
 // ------------------------------------------------------------------ link and refresh
 
 /// The scratch Parquet file a read goes to (removed with its directory afterwards).
-fn scratch(state: &Shared, workbook: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn scratch(state: &Shared, workbook: &str) -> Result<std::path::PathBuf> {
     Ok(state.scratch_dir(crate::state::UPLOADS, workbook)?.join("source.parquet"))
 }
 
-fn drop_scratch(file: &std::path::Path) {
+pub(crate) fn drop_scratch(file: &std::path::Path) {
     if let Some(d) = file.parent() {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -250,6 +283,9 @@ pub struct LinkRequest {
     /// wanted: a spreadsheet range's key column, an unenforced warehouse key, a Salesforce
     /// external id. Empty: the source's own key (Postgres always uses its primary key).
     pub key: Vec<String>,
+    /// Read the result of this query over the schema's tables instead of one table
+    /// (`sourceread.rs`: the source itself never sees it).
+    pub query: Option<String>,
 }
 
 /// Link `schema.table` of a connection into the workbook as a new table (Postgres here; the
@@ -267,7 +303,11 @@ pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, ac
     .await
     ??;
     let file = scratch(state, workbook)?;
-    let fetched = if conn.config.is_postgres() {
+    let fetched = if let Some(sql) = &req.query {
+        super::sourceread::fetch_query(state, &conn, secret.as_ref(), &req.schema, sql, &file).await
+    } else if conn.config.is_files() {
+        super::sourceread::fetch_files(state, &conn, subject.as_deref(), &req.table, &file).await
+    } else if conn.config.is_postgres() {
         async {
             let mut client = postgres::connect_read(&conn.config, secret.as_ref()).await?;
             let table = postgres::describe(&client, &req.schema, &req.table).await?;
@@ -296,18 +336,19 @@ pub async fn link(state: &Shared, space: &crate::auth::Space, workbook: &str, ac
             return Err(e);
         }
     };
-    let name = req.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| req.table.clone());
+    let name = req.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| if req.query.is_some() { "query".into() } else { fetched.source_table.clone() });
     let (w, a, f, cid) = (workbook.to_string(), actor.to_string(), file.clone(), conn.id.clone());
-    let updated_name = if conn.config.is_postgres() { req.updated_column.clone().filter(|c| !c.is_empty()) } else { None };
+    let query = req.query.clone();
+    let updated_name = if conn.config.is_postgres() && query.is_none() { req.updated_column.clone().filter(|c| !c.is_empty()) } else { None };
     let (kind, replay) = (fetched.kind.clone(), fetched.replay.clone());
     let done = super::changesets::on_workbook(state, workbook, Class::Bulk, move |wb| {
-        let nl: NewLink = super::connectors::new_link(&cid, &fetched, updated_name.as_deref());
+        let nl = NewLink { query: query.as_deref(), ..super::connectors::new_link(&cid, &fetched, updated_name.as_deref()) };
         let (info, link) = wb.link_source(&f, &name, nl, &a)?;
         Ok((info, link, wb.revision()?))
     })
     .await;
     drop_scratch(&file);
-    let (info, link, revision) = done.with_context(|| format!("linking {}.{} (nothing was changed)", req.schema, req.table))?;
+    let (info, link, revision) = done.with_context(|| if req.query.is_some() { "reading the query (nothing was changed)".to_string() } else { format!("linking {}.{} (nothing was changed)", req.schema, req.table) })?;
     {
         let (s, w2, l, sp, c) = (state.clone(), w.clone(), link.id.clone(), space.id.clone(), conn.id.clone());
         tokio::task::spawn_blocking(move || s.auth.store.txn(|x| ensure(x, &w2, &l, &sp, &c))).await??;
@@ -379,9 +420,9 @@ pub(crate) fn read_evidence(target: &str, connection: &str, object: &str, snapsh
 }
 
 /// Read a linked table again and merge it in. `full`: read every row even when changed rows
-/// could be read alone. `actor`: the person, or `schedule`; `subject`: the person, for
-/// connections that read as the person (a schedule has none).
-pub async fn refresh(state: &Shared, space: &str, workbook: &str, link_id: &str, actor: &str, full: bool, subject: Option<String>) -> Result<Value> {
+/// could be read alone. Called by [`super::refreshes::run`], which carries who it runs as,
+/// its progress and its end.
+pub(crate) async fn refresh(state: &Shared, space: &str, workbook: &str, link_id: &str, run: &super::refreshes::Run, full: bool) -> Result<Value> {
     // A refresh can add rows: not past the workbook's size limit (SEC.11).
     state.check_workbook_size(workbook)?;
     let (lid, w) = (link_id.to_string(), workbook.to_string());
@@ -394,17 +435,23 @@ pub async fn refresh(state: &Shared, space: &str, workbook: &str, link_id: &str,
     })
     .await
     ??;
-    let outcome = if conn.config.is_postgres() {
-        refresh_inner(state, workbook, &link, &conn, secret.as_ref(), &ctl, actor, full).await
+    let outcome = if conn.config.is_postgres() && link.query.is_none() {
+        refresh_inner(state, workbook, &link, &conn, secret.as_ref(), &ctl, run, full).await
     } else {
-        // The kinds of connectors.rs read the whole table again and merge it by key.
-        super::connectors::refresh(state, workbook, &link, &conn, actor, subject.as_deref()).await
+        // The kinds of connectors.rs read the whole table again and merge it by key; files and
+        // the result of a query are read again whole.
+        super::connectors::refresh(state, workbook, &link, &conn, run).await
     };
     let (s, w2, l2) = (state.clone(), w.clone(), link.id.clone());
     match outcome {
         Ok((v, was_full)) => {
             let _ = tokio::task::spawn_blocking(move || record_refresh(&s.auth.store, &w2, &l2, was_full, None)).await;
             Ok(v)
+        }
+        // A person's cancel is not a failure of the source.
+        Err(e) if e.downcast_ref::<super::refreshes::Cancelled>().is_some() => {
+            let _ = tokio::task::spawn_blocking(move || super::refreshes::plan_next(&s.auth.store, &w2, &l2)).await;
+            Err(e)
         }
         Err(e) => {
             let msg = crate::http::sentence(&format!("{e:#}"));
@@ -415,10 +462,16 @@ pub async fn refresh(state: &Shared, space: &str, workbook: &str, link_id: &str,
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: &LakeConnection, secret: Option<&lake::LakeSecret>, ctl: &LinkControl, actor: &str, full: bool) -> Result<(Value, bool)> {
+async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: &LakeConnection, secret: Option<&lake::LakeSecret>, ctl: &LinkControl, run: &super::refreshes::Run, full: bool) -> Result<(Value, bool)> {
     let _ = read_user(conn)?;
-    let mut client = postgres::connect_read(&conn.config, secret).await?;
-    let table = postgres::describe(&client, &link.schema, &link.source_table).await?;
+    let actor = run.actor.as_str();
+    let (mut client, table) = run
+        .reading(state, async {
+            let client = postgres::connect_read(&conn.config, secret).await?;
+            let table = postgres::describe(&client, &link.schema, &link.source_table).await?;
+            Ok((client, table))
+        })
+        .await?;
     same_shape(link, &table)?;
     let updated = link.updated_column.as_deref().map(|c| updated_column_ok(&table, c)).transpose()?;
     let now_snapshot: Option<String> = client.query_one("SELECT CASE WHEN current_setting('server_version_num')::int4 >= 130000 THEN pg_current_snapshot()::text END", &[]).await.ok().and_then(|r| r.get(0));
@@ -430,7 +483,7 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
     };
     loop {
         let file = scratch(state, workbook)?;
-        let read = match postgres::read_table(&mut client, &table, &since, updated, &file).await {
+        let read = match run.reading(state, postgres::read_table(&mut client, &table, &since, updated, &file)).await {
             Ok(r) => r,
             Err(e) => {
                 drop_scratch(&file);
@@ -440,7 +493,7 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
         let mode = if since == Since::All { "full" } else { "incremental" };
         let (lid, f, a, m) = (link.id.clone(), file.clone(), actor.to_string(), mode.to_string());
         let (snap, high, rows) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows);
-        let merged = super::changesets::on_workbook(state, workbook, Class::Bulk, move |wb| {
+        let merged = run.merging(state, workbook, move |wb| {
             let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: &m, snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows }, &a)?;
             Ok((out, wb.revision()?))
         })
@@ -468,7 +521,7 @@ async fn refresh_inner(state: &Shared, workbook: &str, link: &SourceLink, conn: 
                                    "revision": revision, "replay": "a Postgres read is pinned by its snapshot marker and row count; the source has no time travel" });
                 let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
                 // Every read a person asked for, and every read that changed rows, is receipted.
-                if changed || actor != "schedule" {
+                if changed || !run.scheduled {
                     if let Some(r) = state.auth.receipt("read", Some(&space), Some(workbook), actor, body) {
                         v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
                     }
@@ -543,85 +596,24 @@ pub fn refusal(e: &anyhow::Error) -> Option<String> {
     e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::sources::WritebackRefused>()).map(|r| crate::http::sentence(&r.0))
 }
 
-// ------------------------------------------------------------------ the schedule
-
-/// Run scheduled refreshes until shutdown: every 30 seconds, each due link (and each link a
-/// write-back left to reconcile) is claimed in the control database, so two nodes never run
-/// the same one, and refreshed as a bulk job on its workbook. A node that does not hold the
-/// workbook gives the claim back.
-pub fn start_schedule(state: &Shared) -> tokio::task::JoinHandle<()> {
-    let s = state.clone();
-    tokio::spawn(async move {
-        loop {
-            for _ in 0..6 {
-                if s.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            }
-            // Write-backs a crash left open are settled first (writeback.rs).
-            super::writeback::settle(&s).await;
-            let st = s.clone();
-            let due = match tokio::task::spawn_blocking(move || due(&st.auth.store, crate::auth::now_ms())).await {
-                Ok(Ok(d)) => d,
-                _ => continue,
-            };
-            for d in due {
-                if s.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                let next = crate::auth::now_ms() + d.minutes.unwrap_or(MIN_REFRESH_MINUTES) * 60_000;
-                let (st, w, l, was) = (s.clone(), d.workbook.clone(), d.link.clone(), d.next);
-                let claimed = tokio::task::spawn_blocking(move || claim(&st.auth.store, &w, &l, was, next)).await.ok().and_then(|r| r.ok()).unwrap_or(false);
-                if !claimed {
-                    continue;
-                }
-                match refresh(&s, &d.space, &d.workbook, &d.link, "schedule", false, None).await {
-                    Ok(_) => {}
-                    Err(e) if e.chain().any(|c| c.downcast_ref::<crate::runtime::RuntimeFailure>().is_some_and(|f| f.kind == crate::runtime::FailureKind::OwnedElsewhere)) => {
-                        let (st, w, l) = (s.clone(), d.workbook.clone(), d.link.clone());
-                        let _ = tokio::task::spawn_blocking(move || claim(&st.auth.store, &w, &l, Some(next), crate::auth::now_ms())).await;
-                    }
-                    Err(e) => tracing::warn!("scheduled refresh of linked table {} in workbook {}: {e:#}", d.link, d.workbook),
-                }
-            }
-        }
-    })
-}
-
-struct Due {
-    workbook: String,
-    link: String,
-    space: String,
-    minutes: Option<u64>,
-    next: Option<u64>,
-}
-
-fn due(store: &crate::auth::Store, now: u64) -> Result<Vec<Due>> {
-    store.txn(|c| {
-        let mut s = c.prepare(
-            "SELECT workbook, link_id, space_id, refresh_minutes, next_refresh_at FROM source_links
-             WHERE (refresh_minutes IS NOT NULL AND coalesce(next_refresh_at, 0) <= ?) OR reconcile ORDER BY coalesce(next_refresh_at, 0) LIMIT 50",
-        )?;
-        let r = s.query_map(params![now as i64], |r| {
-            Ok(Due { workbook: r.get(0)?, link: r.get(1)?, space: r.get(2)?, minutes: r.get::<_, Option<i64>>(3)?.map(|m| m.max(0) as u64), next: r.get::<_, Option<i64>>(4)?.map(|m| m.max(0) as u64) })
-        })?;
-        Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
-    })
-}
-
-/// Move a link's next refresh from `was` to `next`, only if no other node moved it first.
-fn claim(store: &crate::auth::Store, workbook: &str, link: &str, was: Option<u64>, next: u64) -> Result<bool> {
-    store.txn(|c| {
-        let n = c.execute(
-            "UPDATE source_links SET next_refresh_at = ? WHERE workbook = ? AND link_id = ? AND coalesce(next_refresh_at, -1) = ?",
-            params![next as i64, workbook, link, was.map(|w| w as i64).unwrap_or(-1)],
-        )?;
-        Ok(n == 1)
-    })
-}
-
 // ------------------------------------------------------------------ HTTP
+
+/// Who typed each waiting change, as `viewer` reads it: a name, or nothing for their own.
+pub fn with_authors(state: &Shared, mut d: alephgrid_core::SourceDrafts, viewer: &str) -> alephgrid_core::SourceDrafts {
+    let mut names: std::collections::HashMap<String, Option<String>> = Default::default();
+    let all = d.cells.iter_mut().map(|c| &mut c.by).chain(d.inserts.iter_mut().map(|c| &mut c.by)).chain(d.deletes.iter_mut().map(|c| &mut c.by));
+    for by in all {
+        let Some(actor) = by.take().filter(|a| a != viewer) else { continue };
+        *by = names
+            .entry(actor)
+            .or_insert_with_key(|a| {
+                let person = a.strip_prefix("user:").and_then(|u| state.auth.store.user(u).ok().flatten()).map(|u| u.name);
+                Some(person.unwrap_or_else(|| "someone else".into()))
+            })
+            .clone();
+    }
+    d
+}
 
 pub mod routes {
     use axum::extract::{Path, Query, State};
@@ -632,6 +624,7 @@ pub mod routes {
     use serde_json::{json, Value};
 
     use crate::auth::{Cap, Principal};
+    use crate::governance::refreshes;
     use crate::http::{blocking, ApiResult};
     use crate::ops::{Mode, Risk};
     use crate::sched::Class;
@@ -663,7 +656,8 @@ pub mod routes {
                 let control = super::control(&s.auth.store, &w, &link.id)?;
                 let conn = crate::governance::lake::get(&s.auth.store, &link.connection)?.filter(|c| c.space_id == space.id);
                 let guarantee = crate::governance::connectors::guarantee(&link.kind).to_string();
-                out.push(super::LinkedTable { connection_name: conn.as_ref().map(|c| c.name.clone()), can_write: conn.as_ref().is_some_and(|c| c.has_write_credential), link, control, guarantee });
+                let refreshing = crate::governance::refreshes::progress(&w, &link.id);
+                out.push(super::LinkedTable { refreshing, connection_name: conn.as_ref().map(|c| c.name.clone()), can_write: conn.as_ref().is_some_and(|c| c.has_write_credential), link, control, guarantee });
             }
             Ok(out)
         })
@@ -676,10 +670,10 @@ pub mod routes {
     pub async fn connections(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
         let space = allowed(&state, &p, &id, Cap::Edit).await?;
         let s = state.clone();
-        let list = blocking(move || Ok(crate::governance::lake::list(&s.auth.store, &space.id)?)).await?;
+        let list = blocking(move || crate::governance::lake::list(&s.auth.store, &space.id)).await?;
         Ok(Json(json!(list
             .into_iter()
-            .filter(|c| c.config.is_linked())
+            .filter(|c| c.config.is_readable())
             .map(|c| {
                 let kind = c.config.kind();
                 json!({ "id": c.id, "name": c.name, "kind": kind, "can_write": c.has_write_credential, "guarantee": crate::governance::connectors::guarantee(&kind) })
@@ -704,6 +698,10 @@ pub mod routes {
             Ok((c, secret))
         })
         .await?;
+        if conn.config.is_files() {
+            let subject = crate::governance::broker::subject_of(&p, None);
+            return Ok(Json(json!(crate::governance::sourceread::list_files(&state, &conn, subject.as_deref()).await?)));
+        }
         if !conn.config.is_postgres() {
             let subject = crate::governance::broker::subject_of(&p, None);
             return Ok(Json(json!(crate::governance::connectors::list(&state, &conn, subject.as_deref()).await?)));
@@ -716,7 +714,12 @@ pub mod routes {
     pub struct LinkBody {
         connection: String,
         schema: String,
+        /// The table, view, cell range or file to read; empty with `query`.
+        #[serde(default)]
         table: String,
+        /// A query over the tables of `schema` (Postgres, ADBC), whose result is read instead.
+        #[serde(default)]
+        query: Option<String>,
         #[serde(default)]
         name: Option<String>,
         #[serde(default)]
@@ -727,15 +730,49 @@ pub mod routes {
         key: Vec<String>,
     }
 
-    /// `POST /api/workbooks/{id}/sources {connection, schema, table, name?, updated_column?,
-    /// key?}`: link a source table (editors, people; a `read` receipt). For Google Sheets and
+    /// Either a table or a query: the query, trimmed, when it is one.
+    fn one_of(table: &str, query: Option<String>) -> anyhow::Result<Option<String>> {
+        let query = query.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+        if query.is_some() != table.trim().is_empty() {
+            anyhow::bail!(crate::auth::bad_request("give a table or a query"));
+        }
+        Ok(query)
+    }
+
+    #[derive(Deserialize)]
+    pub struct PreviewBody {
+        connection: String,
+        schema: String,
+        #[serde(default)]
+        table: String,
+        #[serde(default)]
+        query: Option<String>,
+    }
+
+    /// `POST /api/workbooks/{id}/sources/preview {connection, schema, table | query}`: the
+    /// first rows and the columns as they would come in; nothing is added (editors, people).
+    pub async fn preview(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<PreviewBody>) -> ApiResult<Json<Value>> {
+        let space = allowed(&state, &p, &id, Cap::Edit).await?;
+        person(&p, "read a source")?;
+        let query = one_of(&b.table, b.query)?;
+        let (s, sp, cid) = (state.clone(), space.id.clone(), b.connection.clone());
+        let conn = blocking(move || super::connection_of(&s, &sp, &cid)).await?;
+        let subject = crate::governance::broker::subject_of(&p, None);
+        let v = crate::governance::sourceread::preview(&state, &id, &conn, subject.as_deref(), &b.schema, &b.table, query.as_deref()).await?;
+        state.auth.record(&p, "source_previewed", &space, &id, json!({ "connection": conn.id, "schema": b.schema, "table": b.table, "query": query, "rows": v.rows.len() }));
+        Ok(Json(json!(v)))
+    }
+
+    /// `POST /api/workbooks/{id}/sources {connection, schema, table | query, name?,
+    /// updated_column?, key?}`: link a source table (editors, people; a `read` receipt). For Google Sheets and
     /// Excel online, `schema` is the sheet and `table` the cell range with its header row.
     pub async fn link(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<LinkBody>) -> ApiResult<Json<Value>> {
         let space = allowed(&state, &p, &id, Cap::Edit).await?;
         person(&p, "link a source table")?;
-        let req = super::LinkRequest { connection: b.connection, schema: b.schema, table: b.table, name: b.name, updated_column: b.updated_column, key: b.key };
+        let query = one_of(&b.table, b.query)?;
+        let req = super::LinkRequest { query, connection: b.connection, schema: b.schema, table: b.table, name: b.name, updated_column: b.updated_column, key: b.key };
         let v = super::link(&state, &space, &id, &p.actor(), req, crate::governance::broker::subject_of(&p, None)).await?;
-        state.auth.record(&p, "source_linked", &space, &id, json!({ "table": v["table"]["name"], "link": v["link"]["id"], "source": format!("{}.{}", v["link"]["schema"].as_str().unwrap_or(""), v["link"]["source_table"].as_str().unwrap_or("")) }));
+        state.auth.record(&p, "source_linked", &space, &id, json!({ "table": v["table"]["name"], "link": v["link"]["id"], "source": format!("{}.{}", v["link"]["schema"].as_str().unwrap_or(""), v["link"]["source_table"].as_str().unwrap_or("")), "query": v["link"]["query"] }));
         Ok(Json(v))
     }
 
@@ -750,7 +787,7 @@ pub mod routes {
         let space = allowed(&state, &p, &id, Cap::Edit).await?;
         person(&p, "refresh a linked table")?;
         let full = body.map(|b| b.full).unwrap_or(false);
-        let v = super::refresh(&state, &space.id, &id, &link, &p.actor(), full, crate::governance::broker::subject_of(&p, None)).await?;
+        let v = crate::governance::refreshes::run(&state, &space.id, &id, &link, &p.actor(), false, full, crate::governance::broker::subject_of(&p, None)).await?;
         state.auth.record(&p, "source_refreshed", &space, &id, json!({ "link": link, "outcome": v["outcome"] }));
         Ok(Json(v))
     }
@@ -805,6 +842,9 @@ pub mod routes {
         // The isolation of the source transaction is a Postgres setting; other targets keep
         // their own (connectors::guarantee).
         let isolation = if conn.config.is_postgres() { isolation } else { None };
+        if b.enabled && conn.config.is_read_only() {
+            return Err(crate::auth::bad_request("tables of this kind of connection are read only; nothing is written back").into());
+        }
         if b.enabled && !conn.config.is_postgres() {
             if write.is_none() {
                 return Err(crate::auth::conflict(format!("the connection {:?} has no write credential; a space owner sets one in Lake connections", conn.name)).into());
@@ -833,6 +873,11 @@ pub mod routes {
                 return Err(crate::auth::conflict(why).into());
             }
         }
+        // Off: the workbook first, which refuses while changes wait to be sent.
+        if !b.enabled {
+            let (lid, by) = (found.id.clone(), p.actor());
+            crate::governance::changesets::on_workbook(&state, &id, Class::Interactive, move |wb| wb.set_source_writeback(&lid, false, &by)).await?;
+        }
         let (s, w, l, sp, c, by, on, iso) = (state.clone(), id.clone(), found.id.clone(), space.id.clone(), conn.id.clone(), p.actor(), b.enabled, isolation.clone());
         let control = blocking(move || {
             s.auth.store.txn(|x| {
@@ -846,6 +891,16 @@ pub mod routes {
             super::control(&s.auth.store, &w, &l)
         })
         .await?;
+        // On: from now on what people type in the table waits until they send it.
+        if b.enabled {
+            let (lid, by) = (found.id.clone(), p.actor());
+            crate::governance::changesets::on_workbook(&state, &id, Class::Interactive, move |wb| wb.set_source_writeback(&lid, true, &by)).await?;
+        }
+        if let Some(h) = state.controller.handle(&id) {
+            let (events, sheets) = (h.events.clone(), crate::governance::changesets::on_workbook(&state, &id, Class::Interactive, |wb| wb.revision()).await?);
+            let _ = events.send(crate::ws::Event::TablesChanged { origin: 0, revision: sheets });
+            let _ = events.send(crate::ws::Event::SourceChanged { link: found.id.clone(), table: found.table.clone() });
+        }
         let source = format!("{}: {}", conn.name, found.qualified());
         state.auth.audit(&p, if b.enabled { "source_writeback_enabled" } else { "source_writeback_disabled" }, Some(&space.org_id), Some(&space.id), Some(&id), json!({ "link": found.id, "table": found.table, "source": source }));
         let guarantee = crate::governance::connectors::guarantee(&conn.config.kind());
@@ -866,35 +921,207 @@ pub mod routes {
 
     #[derive(Deserialize)]
     pub struct ScheduleBody {
-        /// Minutes between refreshes; `null` stops the schedule.
+        /// Minutes between refreshes.
         #[serde(default)]
         every_minutes: Option<u64>,
+        /// Or once a day at `HH:MM`, by the clocks of `time_zone` (`Europe/Berlin`). With
+        /// neither, the table is refreshed on request only.
+        #[serde(default)]
+        daily_at: Option<String>,
+        #[serde(default)]
+        time_zone: Option<String>,
     }
 
-    /// `PUT /api/workbooks/{id}/sources/{link}/schedule {every_minutes}` (editors, people).
+    /// `PUT /api/workbooks/{id}/sources/{link}/schedule {every_minutes | daily_at, time_zone}`
+    /// (editors, people). It runs as the person who set it.
     pub async fn schedule(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>, Json(b): Json<ScheduleBody>) -> ApiResult<Json<Value>> {
         let space = allowed(&state, &p, &id, Cap::Edit).await?;
         person(&p, "schedule refreshes")?;
+        if b.every_minutes.is_some() && b.daily_at.is_some() {
+            return Err(crate::auth::bad_request("give minutes or a time of day, not both").into());
+        }
         if let Some(m) = b.every_minutes {
             if !(super::MIN_REFRESH_MINUTES..=super::MAX_REFRESH_MINUTES).contains(&m) {
                 return Err(crate::auth::bad_request(format!("refresh every {} to {} minutes", super::MIN_REFRESH_MINUTES, super::MAX_REFRESH_MINUTES)).into());
             }
         }
+        let zone = match &b.daily_at {
+            Some(at) => {
+                refreshes::time_of_day(at)?;
+                Some(refreshes::time_zone(b.time_zone.as_deref().unwrap_or("UTC"))?.name().to_string())
+            }
+            None => None,
+        };
         let lid = link.clone();
         let found = crate::governance::changesets::on_workbook(&state, &id, Class::Interactive, move |wb| wb.source_link(&lid)).await?.ok_or_else(|| crate::auth::not_found("no such linked table"))?;
-        let (s, w, sp) = (state.clone(), id.clone(), space.id.clone());
+        let on = b.every_minutes.is_some() || b.daily_at.is_some();
+        let (s, w, sp, by, daily) = (state.clone(), id.clone(), space.id.clone(), p.actor(), b.daily_at.clone());
+        let (z, table, l) = (zone.clone(), found.table.clone(), found.id.clone());
         let control = blocking(move || {
             s.auth.store.txn(|x| {
                 super::ensure(x, &w, &found.id, &sp, &found.connection)?;
-                let next = b.every_minutes.map(|m| (crate::auth::now_ms() + m * 60_000) as i64);
-                x.execute("UPDATE source_links SET refresh_minutes = ?, next_refresh_at = ? WHERE workbook = ? AND link_id = ?", duckdb::params![b.every_minutes.map(|m| m as i64), next, w, found.id])?;
+                x.execute(
+                    "UPDATE source_links SET refresh_minutes = ?, daily_at = ?, time_zone = ?, schedule_by = ?, failures = 0, paused = NULL, space_id = ? WHERE workbook = ? AND link_id = ?",
+                    duckdb::params![b.every_minutes.map(|m| m as i64), daily, z, on.then_some(by), sp, w, found.id],
+                )?;
                 Ok(())
             })?;
+            refreshes::plan_next(&s.auth.store, &w, &found.id)?;
             super::control(&s.auth.store, &w, &found.id)
         })
         .await?;
-        state.auth.record(&p, "source_schedule_set", &space, &id, json!({ "link": link, "every_minutes": b.every_minutes }));
+        if let Some(h) = state.controller.handle(&id) {
+            let _ = h.events.send(crate::ws::Event::SourceChanged { link: l, table });
+        }
+        state.auth.record(&p, "source_schedule_set", &space, &id, json!({ "link": link, "every_minutes": b.every_minutes, "daily_at": b.daily_at, "time_zone": zone }));
         Ok(Json(json!(control)))
+    }
+
+    /// `POST /api/workbooks/{id}/sources/{link}/cancel`: stop the refresh that runs now; nothing
+    /// is changed (editors, people).
+    pub async fn cancel(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let space = allowed(&state, &p, &id, Cap::Edit).await?;
+        person(&p, "cancel a refresh")?;
+        let cancelled = refreshes::cancel(&id, &link);
+        if cancelled {
+            state.auth.record(&p, "source_refresh_cancelled", &space, &id, json!({ "link": link }));
+        }
+        Ok(Json(json!({ "cancelled": cancelled })))
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    pub struct SendBody {
+        /// [`alephgrid_core::drafts::SourceDrafts::digest`] of what the person looked at.
+        digest: String,
+    }
+
+    /// `POST /api/workbooks/{id}/sources/{link}/send {digest}`: send everything that waits for
+    /// this table to its source, in one transaction there, all of it or nothing (people who may
+    /// decide; never a token). `digest` names what the person reviewed; when something else
+    /// waits by now, the answer is 409 and nothing is sent. Returns `status`: `sent`; `conflict` (rows changed at the source: nothing
+    /// was written, and the table was refreshed); `waiting` (the space's rules ask for another
+    /// person); `sign` (confirm the changeset with a passkey); `unknown`.
+    pub async fn send(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>, body: Option<Json<SendBody>>) -> ApiResult<Json<Value>> {
+        let space = allowed(&state, &p, &id, Cap::Decide).await?;
+        person(&p, "send changes to a source")?;
+        let digest = body.map(|b| b.0.digest).unwrap_or_default();
+        if digest.is_empty() {
+            return Err(crate::auth::bad_request("say what you reviewed: the digest of the changes that wait").into());
+        }
+        let (s, pp) = (state.clone(), p.clone());
+        let signs = blocking(move || crate::auth::passkeys::has_passkey(&s, &pp)).await?;
+        if !signs {
+            let (s, pp) = (state.clone(), p.clone());
+            blocking(move || s.auth.require_recent_auth(&pp, "send changes to a source")).await?;
+        }
+        let v = crate::governance::changesets::propose_source_edits(&state, &p, &space, &id, &link, &digest).await?;
+        let cs = v["changeset"].as_str().unwrap_or("").to_string();
+        if signs {
+            return Ok(Json(json!({ "status": "sign", "changeset": cs, "digest": v["digest"] })));
+        }
+        let done = match crate::governance::changesets::decide(&state, &p, &id, &cs, true, None).await {
+            Ok(d) => d,
+            Err(e) if matches!(e.downcast_ref::<crate::auth::Denied>(), Some(crate::auth::Denied::Forbidden(_))) => {
+                return Ok(Json(json!({ "status": "waiting", "changeset": cs, "reason": crate::http::sentence(&format!("{e:#}")) })));
+            }
+            Err(e) => {
+                // Nothing was written: what was typed still waits, and the proposal goes.
+                crate::governance::changesets::withdraw_source_edits(&state, &p, &id, &cs, &format!("{e:#}")).await;
+                return Err(e.into());
+            }
+        };
+        let status = match done["state"].as_str().unwrap_or("") {
+            "applied" => "sent",
+            "pending" => "waiting",
+            "unknown" => "unknown",
+            _ => "conflict",
+        };
+        if status == "conflict" {
+            // Read the source again, so that each row that moved shows both values.
+            if let Err(e) = refreshes::run(&state, &space.id, &id, &link, &p.actor(), false, true, crate::governance::broker::subject_of(&p, None)).await {
+                tracing::warn!("refreshing {link} after a refused send: {e:#}");
+            }
+        }
+        Ok(Json(json!({ "status": status, "changeset": cs, "reason": done["reason"], "effect": done["effect"], "writeback": done["writeback"], "receipt": done["receipt"] })))
+    }
+
+    /// The statements that make the marker table and let both users use it.
+    fn marker_ddl(conn: &crate::governance::lake::LakeConnection) -> String {
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let mut out = crate::governance::postgres::MARKER_DDL.to_string();
+        if let crate::governance::lake::LakeConfig::Postgres { user, write_user: Some(w), .. } = &conn.config {
+            out.push_str(&format!(" GRANT USAGE ON SCHEMA alephgrid TO {r}, {w}; GRANT SELECT ON alephgrid.applied TO {r}; GRANT SELECT, INSERT ON alephgrid.applied TO {w};", r = q(user), w = q(w)));
+        }
+        out
+    }
+
+    async fn owned(state: &Shared, p: &Principal, id: &str, link: &str, what: &str) -> ApiResult<(crate::auth::Space, alephgrid_core::SourceLink, crate::governance::lake::LakeConnection)> {
+        let space = allowed(state, p, id, Cap::View).await?;
+        let (s, pp, sp, w) = (state.clone(), p.clone(), space.id.clone(), what.to_string());
+        blocking(move || {
+            s.auth.require_space(&pp, &sp, Cap::ManageSpace)?;
+            person(&pp, &w)
+        })
+        .await?;
+        let lid = link.to_string();
+        let found = crate::governance::changesets::on_workbook(state, id, Class::Interactive, move |wb| wb.source_link(&lid)).await?.ok_or_else(|| crate::auth::not_found("no such linked table"))?;
+        let (s, sp, cid) = (state.clone(), space.id.clone(), found.connection.clone());
+        let conn = blocking(move || super::connection_of(&s, &sp, &cid)).await?;
+        Ok((space, found, conn))
+    }
+
+    /// `GET /api/workbooks/{id}/sources/{link}/writeback`: what is missing before write-back can
+    /// be turned on (space owners, people): `key`, `credential` or `marker` in `needs`, why, and
+    /// the statements that make the marker table.
+    pub async fn writeback_check(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (space, found, conn) = owned(&state, &p, &id, &link, "turn write-back on or off").await?;
+        if conn.config.is_read_only() {
+            return Err(crate::auth::bad_request("tables of this kind of connection are read only; nothing is written back").into());
+        }
+        let guarantee = crate::governance::connectors::guarantee(&conn.config.kind());
+        let base = json!({ "source": format!("{}: {}", conn.name, found.qualified()), "guarantee": guarantee, "space": space.id, "connection": conn.id, "kind": conn.config.kind() });
+        let answer = |needs: Option<&str>, why: Option<String>, ddl: Option<String>| {
+            let mut v = base.clone();
+            v["needs"] = json!(needs);
+            v["why"] = json!(why);
+            v["ddl"] = json!(ddl);
+            Ok(Json(v))
+        };
+        if !found.has_key() || found.view || found.query.is_some() {
+            return answer(Some("key"), Some(format!("{} has no primary key, so its rows cannot be told apart at the source.", found.qualified())), None);
+        }
+        if !conn.has_write_credential {
+            return answer(Some("credential"), None, None);
+        }
+        if let crate::governance::lake::LakeConfig::Postgres { write_user: Some(user), .. } = &conn.config {
+            let (s, cid) = (state.clone(), conn.id.clone());
+            let write = blocking(move || crate::governance::lake::write_secret(&s.auth.store, &cid)).await?;
+            let client = crate::governance::postgres::connect(&conn.config, user, write.as_ref().and_then(|w| w.secret.as_deref()), true).await?;
+            if let Some(why) = crate::governance::postgres::marker_problem(&client, "write user", &["INSERT", "SELECT"]).await? {
+                return answer(Some("marker"), Some(why), Some(marker_ddl(&conn)));
+            }
+        }
+        answer(None, None, None)
+    }
+
+    /// `POST /api/workbooks/{id}/sources/{link}/marker`: make the marker table with the write
+    /// credential, as the person was shown (space owners, people, recent sign-in; audited).
+    pub async fn marker(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, link)): Path<(String, String)>) -> ApiResult<Json<Value>> {
+        let (space, _, conn) = owned(&state, &p, &id, &link, "make the marker table").await?;
+        let (s, pp, cid) = (state.clone(), p.clone(), conn.id.clone());
+        let write = blocking(move || {
+            s.auth.require_recent_auth(&pp, "make a table at a source")?;
+            crate::governance::lake::write_secret(&s.auth.store, &cid)
+        })
+        .await?;
+        let crate::governance::lake::LakeConfig::Postgres { write_user: Some(user), .. } = &conn.config else {
+            return Err(crate::auth::bad_request("only a Postgres source with a write credential uses a marker table").into());
+        };
+        let ddl = marker_ddl(&conn);
+        crate::governance::postgres::make_marker(&conn.config, user, write.as_ref().and_then(|w| w.secret.as_deref()), &ddl).await?;
+        state.auth.record(&p, "source_marker_created", &space, &id, json!({ "link": link, "connection": conn.id }));
+        Ok(Json(json!({ "created": true })))
     }
 
     /// `DELETE /api/workbooks/{id}/sources/{link}/drift`: dismiss the flag that rows changed at
@@ -938,6 +1165,6 @@ pub mod routes {
 mod tests {
     #[test]
     fn schedule_bounds() {
-        assert!(super::MIN_REFRESH_MINUTES >= 5 && super::MAX_REFRESH_MINUTES == 10_080);
+        const { assert!(super::MIN_REFRESH_MINUTES >= 5 && super::MAX_REFRESH_MINUTES == 10_080) };
     }
 }

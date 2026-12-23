@@ -724,7 +724,7 @@ async fn propose(state: &Shared, hook: &GatewayHook, conn: &AgentConnection, cal
     // Runs live in the control database (shared by every node).
     let taint = {
         let (s, c) = (state.clone(), conn.id.clone());
-        tokio::task::spawn_blocking(move || crate::governance::runs::taint_of(&s.auth.store, &c)).await.unwrap_or_default()
+        tokio::task::spawn_blocking(move || crate::governance::runs::taint_of(&s.auth.store, &c)).await?
     };
     let p = crate::governance::changesets::Proposal {
         op,

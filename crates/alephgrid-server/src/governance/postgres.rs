@@ -10,7 +10,8 @@
 //!   connection goes to the checked address, so DNS cannot point it elsewhere in between.
 //!   TLS is on by default: rustls with the ring provider, the server's certificate verified
 //!   against the system's roots (or the owner's CA) and the host name. Plain connections exist
-//!   only with `--allow-private-lake-endpoints`. Each session sets `search_path` to
+//!   only with `--allow-private-lake-endpoints`, or to this computer and private networks
+//!   from a server without accounts (`lake::PostgresReach`). Each session sets `search_path` to
 //!   `pg_catalog`, UTC, and time limits; read sessions are read-only.
 //! * **Catalog**: tables and views the read credential may select, with columns, source types
 //!   and primary keys.
@@ -187,7 +188,8 @@ fn loose_numeric(source_type: &str) -> bool {
 
 // ------------------------------------------------------------------ connecting
 
-/// What a connection needs, from a `postgres` lake connection.
+/// What a connection needs, from a `postgres` or `redshift` lake connection.
+#[derive(Clone)]
 pub struct Target {
     pub host: String,
     pub port: u16,
@@ -199,7 +201,7 @@ pub struct Target {
 impl Target {
     pub fn of(config: &LakeConfig) -> Result<Target> {
         match config {
-            LakeConfig::Postgres { host, port, database, sslmode, ca_cert, .. } => {
+            LakeConfig::Postgres { host, port, database, sslmode, ca_cert, .. } | LakeConfig::Redshift { host, port, database, sslmode, ca_cert, .. } => {
                 Ok(Target { host: host.clone(), port: *port, database: database.clone(), sslmode: sslmode.clone(), ca_cert: ca_cert.clone() })
             }
             _ => bail!("not a Postgres connection"),
@@ -207,42 +209,54 @@ impl Target {
     }
 }
 
-/// Resolve `host` once and keep only addresses the operator allows.
-async fn resolve(host: &str, port: u16) -> Result<std::net::SocketAddr> {
+/// Resolve `host` once, and refuse it unless the server may reach every address it has. The
+/// connection goes to these addresses, so the name is not looked up again.
+pub(super) async fn resolve(host: &str, port: u16, tls: bool) -> Result<Vec<std::net::SocketAddr>> {
     let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
         Err(_) => tokio::net::lookup_host((host, port)).await.map_err(|e| SourceUnavailable(format!("the host {host} does not resolve: {e}")))?.collect(),
     };
-    let first = *addrs.first().ok_or_else(|| SourceUnavailable(format!("the host {host} does not resolve")))?;
-    if !super::lake::ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
-        if let Some(bad) = addrs.iter().find(|a| crate::auth::oauth::forbidden_ip(a.ip())) {
-            bail!(crate::auth::bad_request(format!(
-                "the host {host} is a private, loopback or link-local address ({}); an operator allows these with --allow-private-lake-endpoints",
-                bad.ip()
-            )));
-        }
+    if addrs.is_empty() {
+        bail!(SourceUnavailable(format!("the host {host} does not resolve")));
     }
-    Ok(first)
+    let ips: Vec<std::net::IpAddr> = addrs.iter().map(|a| a.ip()).collect();
+    super::lake::PostgresReach::now().check(host, &ips, tls)?;
+    Ok(addrs)
 }
 
-/// The TLS settings: the owner's CA when given, else the system's roots.
-fn tls_config(ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+/// The certificate authorities a source is checked against: the owner's when given, else the
+/// system's. Each one is known to be usable.
+pub(super) fn roots(ca_pem: Option<&str>) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>> {
     use rustls_pki_types::pem::PemObject;
-    let mut roots = rustls::RootCertStore::empty();
+    let mut store = rustls::RootCertStore::empty();
+    let mut certs = Vec::new();
     match ca_pem.map(str::trim).filter(|p| !p.is_empty()) {
         Some(pem) => {
             for cert in rustls_pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                roots.add(cert.map_err(|e| crate::auth::bad_request(format!("the CA certificate is not PEM: {e:?}")))?).map_err(|e| crate::auth::bad_request(format!("the CA certificate: {e}")))?;
+                let cert = cert.map_err(|e| crate::auth::bad_request(format!("the CA certificate is not PEM: {e:?}")))?;
+                store.add(cert.clone()).map_err(|e| crate::auth::bad_request(format!("the CA certificate: {e}")))?;
+                certs.push(cert);
             }
         }
         None => {
             for cert in rustls_native_certs::load_native_certs().certs {
-                let _ = roots.add(cert);
+                if store.add(cert.clone()).is_ok() {
+                    certs.push(cert);
+                }
             }
         }
     }
-    if roots.is_empty() {
+    if certs.is_empty() {
         bail!("there is no certificate authority to check the source's certificate against");
+    }
+    Ok(certs)
+}
+
+/// The TLS settings: the owner's CA when given, else the system's roots.
+fn tls_config(ca_pem: Option<&str>) -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in self::roots(ca_pem)? {
+        roots.add(cert)?;
     }
     // aws-lc-rs, offering the hybrid post-quantum key exchange first (tls.rs).
     let config = rustls::ClientConfig::builder_with_provider(crate::tls::provider()).with_safe_default_protocol_versions()?.with_root_certificates(roots).with_no_client_auth();
@@ -292,51 +306,31 @@ impl tokio_postgres::tls::TlsConnect<TcpStream> for Tls {
     }
 }
 
-/// Connect as `user` with `password`. `read_only` sessions refuse writes.
-pub async fn connect(config: &LakeConfig, user: &str, password: Option<&str>, read_only: bool) -> Result<Client> {
-    let t = Target::of(config)?;
-    let addr = resolve(&t.host, t.port).await?;
-    let stream = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), TcpStream::connect(addr))
+/// A TCP connection to an address of the source that this server may reach.
+async fn dial(t: &Target) -> Result<TcpStream> {
+    let addrs = resolve(&t.host, t.port, t.sslmode != "disable").await?;
+    let stream = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), TcpStream::connect(&addrs[..]))
         .await
         .map_err(|_| SourceUnavailable(format!("connecting to {}:{} took longer than {CONNECT_SECONDS} s", t.host, t.port)))?
         .map_err(|e| SourceUnavailable(format!("connecting to {}:{}: {e}", t.host, t.port)))?;
     let _ = stream.set_nodelay(true);
-    let mut pg = tokio_postgres::Config::new();
-    pg.host(&t.host).port(t.port).user(user).dbname(&t.database).application_name("alephgrid");
-    if let Some(p) = password {
-        pg.password(p);
-    }
-    let client = if t.sslmode == "disable" {
-        if !super::lake::ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!(crate::auth::bad_request("a Postgres connection without TLS needs --allow-private-lake-endpoints"));
-        }
-        pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
-        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tokio_postgres::NoTls))
-            .await
-            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
-            .map_err(|e| pg_error(e, "signing in to the source"))?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::debug!("postgres connection ended: {e}");
-            }
-        });
-        client
-    } else {
-        // Always required: the default (`prefer`) would fall back to a plain connection.
-        pg.ssl_mode(tokio_postgres::config::SslMode::Require);
-        let name = rustls_pki_types::ServerName::try_from(t.host.clone()).map_err(|_| crate::auth::bad_request(format!("{} is not a host name TLS can check", t.host)))?;
-        let tls = Tls { config: tls_config(t.ca_cert.as_deref())?, name };
-        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tls))
-            .await
-            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
-            .map_err(|e| pg_error(e, "signing in to the source"))?;
-        tokio::spawn(async move {
-            if let Err(e) = conn.await {
-                tracing::debug!("postgres connection ended: {e}");
-            }
-        });
-        client
-    };
+    Ok(stream)
+}
+
+fn tls_of(t: &Target) -> Result<Tls> {
+    let name = rustls_pki_types::ServerName::try_from(t.host.clone()).map_err(|_| crate::auth::bad_request(format!("{} is not a host name TLS can check", t.host)))?;
+    Ok(Tls { config: tls_config(t.ca_cert.as_deref())?, name })
+}
+
+/// Ask the source to stop the statement `token` stands for, over a connection of its own.
+pub(super) async fn cancel(t: &Target, token: tokio_postgres::CancelToken) -> Result<()> {
+    let stream = dial(t).await?;
+    if t.sslmode == "disable" { token.cancel_query_raw(stream, tokio_postgres::NoTls).await } else { token.cancel_query_raw(stream, tls_of(t)?).await }.map_err(|e| pg_error(e, "stopping the read"))
+}
+
+/// Connect as `user` with `password`. `read_only` sessions refuse writes.
+pub async fn connect(config: &LakeConfig, user: &str, password: Option<&str>, read_only: bool) -> Result<Client> {
+    let (client, _) = sign_in(&Target::of(config)?, user, password).await?;
     client
         .batch_execute(&format!(
             "SET search_path = pg_catalog; SET TimeZone = 'UTC'; SET statement_timeout = '120s'; SET lock_timeout = '10s'; \
@@ -348,8 +342,46 @@ pub async fn connect(config: &LakeConfig, user: &str, password: Option<&str>, re
     Ok(client)
 }
 
+/// Sign in over the Postgres protocol, with no session settings yet. The handle ends the
+/// connection at once, whatever it is doing.
+pub(super) async fn sign_in(t: &Target, user: &str, password: Option<&str>) -> Result<(Client, tokio::task::AbortHandle)> {
+    let stream = dial(t).await?;
+    let mut pg = tokio_postgres::Config::new();
+    pg.host(&t.host).port(t.port).user(user).dbname(&t.database).application_name("alephgrid");
+    if let Some(p) = password {
+        pg.password(p);
+    }
+    Ok(if t.sslmode == "disable" {
+        pg.ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tokio_postgres::NoTls))
+            .await
+            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
+            .map_err(|e| pg_error(e, "signing in to the source"))?;
+        let task = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!("postgres connection ended: {e}");
+            }
+        });
+        (client, task.abort_handle())
+    } else {
+        // Always required: the default (`prefer`) would fall back to a plain connection.
+        pg.ssl_mode(tokio_postgres::config::SslMode::Require);
+        let tls = tls_of(t)?;
+        let (client, conn) = tokio::time::timeout(Duration::from_secs(CONNECT_SECONDS), pg.connect_raw(stream, tls))
+            .await
+            .map_err(|_| SourceUnavailable("the source did not answer in time".into()))?
+            .map_err(|e| pg_error(e, "signing in to the source"))?;
+        let task = tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                tracing::debug!("postgres connection ended: {e}");
+            }
+        });
+        (client, task.abort_handle())
+    })
+}
+
 /// A Postgres error as a sentence, keeping its SQLSTATE where it says something.
-fn pg_error(e: tokio_postgres::Error, doing: &str) -> anyhow::Error {
+pub(super) fn pg_error(e: tokio_postgres::Error, doing: &str) -> anyhow::Error {
     if let Some(db) = e.as_db_error() {
         let code = db.code().code();
         let msg = format!("{doing}: {} (SQLSTATE {code})", db.message());
@@ -395,7 +427,7 @@ pub const MARKER_DDL: &str = "CREATE SCHEMA IF NOT EXISTS alephgrid; CREATE TABL
 /// `None` when it can: `alephgrid.applied` exists with its columns and a unique key on
 /// (workbook, changeset), and the user holds each of `rights` (`INSERT`, `SELECT`) on it.
 pub async fn marker_problem(client: &Client, who: &str, rights: &[&str]) -> Result<Option<String>> {
-    let fix = format!("A database owner creates it once ({MARKER_DDL}) and grants SELECT to the read user and SELECT, INSERT to the write user; see docs/OPERATIONS.md, Write-back.");
+    let fix = format!("A database owner creates it once ({MARKER_DDL}) and grants SELECT to the read user and SELECT, INSERT to the write user; see https://github.com/alephgrid/alephgrid/blob/main/docs/OPERATIONS.md, “Write-back”.");
     let exists: bool = client.query_one("SELECT to_regclass('alephgrid.applied') IS NOT NULL", &[]).await.map_err(|e| pg_error(e, "looking for the marker table"))?.get(0);
     if !exists {
         return Ok(Some(format!("The source has no table alephgrid.applied, which makes every write-back happen at most once. {fix}")));
@@ -427,6 +459,13 @@ pub async fn marker_problem(client: &Client, who: &str, rights: &[&str]) -> Resu
         }
     }
     Ok(None)
+}
+
+/// Make the marker table, all of it or nothing, as the write user.
+pub async fn make_marker(config: &LakeConfig, user: &str, password: Option<&str>, ddl: &str) -> Result<()> {
+    let client = connect(config, user, password, false).await?;
+    client.batch_execute(&format!("BEGIN; {ddl} COMMIT;")).await.map_err(|e| pg_error(e, "making the marker table"))?;
+    Ok(())
 }
 
 /// The read connection of `config` with its sealed password.
@@ -505,6 +544,20 @@ pub async fn list_tables(client: &Client) -> Result<Vec<SourceEntry>> {
         .await
         .map_err(|e| pg_error(e, "listing the source's tables"))?;
     Ok(rows.iter().map(|r| SourceEntry { schema: r.get(0), table: r.get(1), kind: r.get(2), key: r.get(3), estimated_rows: r.get(4) }).collect())
+}
+
+/// The names of a schema's tables and views the read credential may select.
+pub async fn table_names(client: &Client, schema: &str) -> Result<Vec<String>> {
+    let rows = client
+        .query(
+            "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') AND n.nspname = $1 AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+               AND has_table_privilege(c.oid, 'SELECT') ORDER BY 1 LIMIT 20000",
+            &[&schema],
+        )
+        .await
+        .map_err(|e| pg_error(e, "listing the source's tables"))?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
 /// The columns, types and primary key of `schema.table` now.
@@ -635,9 +688,50 @@ pub fn page_sql(table: &PgTable, key: &[usize], since: &Since, after_key: bool) 
 /// Read `table` (rows per `since`) into `out` (Parquet). One transaction: every page sees
 /// the same snapshot.
 pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, updated: Option<usize>, out: &Path) -> Result<ReadOutcome> {
+    let tx = client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(|e| pg_error(e, "starting the read"))?;
+    let read = read_in(&tx, table, since, updated, out).await?;
+    tx.commit().await.map_err(|e| pg_error(e, "ending the read"))?;
+    convert(table, out).await?;
+    Ok(read)
+}
+
+/// Read several tables whole, in one transaction: a query over them sees one moment.
+pub async fn read_tables(client: &mut Client, tables: &[(PgTable, std::path::PathBuf)]) -> Result<Vec<ReadOutcome>> {
+    let tx = client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(|e| pg_error(e, "starting the read"))?;
+    let mut out = Vec::new();
+    for (table, file) in tables {
+        out.push(read_in(&tx, table, &Since::All, None, file).await?);
+    }
+    tx.commit().await.map_err(|e| pg_error(e, "ending the read"))?;
+    for (table, file) in tables {
+        convert(table, file).await?;
+    }
+    Ok(out)
+}
+
+/// The first `limit` rows of `table`, each value as the source's own text.
+pub async fn first_rows(client: &Client, table: &PgTable, limit: usize) -> Result<Vec<Vec<Option<String>>>> {
+    let cols: Vec<String> = table.columns.iter().map(|c| format!("t.{}::text", qi(&c.name))).collect();
+    let rows = client
+        .query(&format!("SELECT {} FROM {} t LIMIT {limit}", cols.join(", "), qualified(&table.schema, &table.table)), &[])
+        .await
+        .map_err(|e| pg_error(e, "reading the source's first rows"))?;
+    Ok(rows.iter().map(|r| (0..cols.len()).map(|i| r.get(i)).collect()).collect())
+}
+
+/// The rows a read left as newline-delimited JSON next to `out`, as Parquet.
+async fn convert(table: &PgTable, out: &Path) -> Result<()> {
+    let (columns, nd, o) = (table.columns.clone(), out.with_extension("ndjson"), out.to_path_buf());
+    let ndjson = nd.clone();
+    let written = tokio::task::spawn_blocking(move || write_parquet(&nd, &o, &columns)).await?;
+    let _ = std::fs::remove_file(&ndjson);
+    written
+}
+
+/// The read itself, inside the caller's transaction: rows as newline-delimited JSON.
+async fn read_in(tx: &tokio_postgres::Transaction<'_>, table: &PgTable, since: &Since, updated: Option<usize>, out: &Path) -> Result<ReadOutcome> {
     use std::io::Write;
     let key = table.key();
-    let tx = client.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).read_only(true).start().await.map_err(|e| pg_error(e, "starting the read"))?;
     let version: i32 = tx.query_one("SELECT current_setting('server_version_num')::int4", &[]).await.map_err(|e| pg_error(e, "reading the server version"))?.get(0);
     let snap_sql = if version >= 130000 { "SELECT pg_current_snapshot()::text" } else { "SELECT txid_current_snapshot()::text" };
     let snapshot: String = tx.query_one(snap_sql, &[]).await.map_err(|e| pg_error(e, "reading the snapshot"))?.get(0);
@@ -679,6 +773,7 @@ pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, upd
             let page = tx.query(&format!("FETCH {PAGE_ROWS} FROM alephgrid_read"), &[]).await.map_err(|e| pg_error(e, "reading the source"))?;
             write_rows(&page, &mut file)?;
             rows += page.len() as u64;
+            super::refreshes::note_rows(rows);
             if (page.len() as i64) < PAGE_ROWS {
                 break;
             }
@@ -686,6 +781,7 @@ pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, upd
                 bail!(crate::auth::bad_request(format!("the source has more than {MAX_ROWS} rows")));
             }
         }
+        tx.batch_execute("CLOSE alephgrid_read").await.map_err(|e| pg_error(e, "reading the source"))?;
     } else {
         let mut last: Option<Vec<String>> = None;
         loop {
@@ -699,6 +795,7 @@ pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, upd
             let page = tx.query(&sql, &refs).await.map_err(|e| pg_error(e, "reading the source"))?;
             write_rows(&page, &mut file)?;
             rows += page.len() as u64;
+            super::refreshes::note_rows(rows);
             if (page.len() as i64) < PAGE_ROWS {
                 break;
             }
@@ -715,11 +812,6 @@ pub async fn read_table(client: &mut Client, table: &PgTable, since: &Since, upd
     }
     file.flush()?;
     drop(file);
-    tx.commit().await.map_err(|e| pg_error(e, "ending the read"))?;
-    let (columns, nd, o) = (table.columns.clone(), ndjson.clone(), out.to_path_buf());
-    let written = tokio::task::spawn_blocking(move || write_parquet(&nd, &o, &columns)).await?;
-    let _ = std::fs::remove_file(&ndjson);
-    written?;
     Ok(ReadOutcome { rows, source_rows: source_rows as u64, snapshot, high_water })
 }
 
@@ -1709,7 +1801,7 @@ impl ChangeTarget for PostgresTarget {
         // transaction: without it, nothing is written.
         if !self.has_marker("INSERT").await {
             bail!(SourceUnavailable(
-                "The source's marker table alephgrid.applied is gone, or the write user may no longer insert into it, so nothing was written. A space owner restores it (docs/OPERATIONS.md, Write-back); the change stays waiting.".into()
+                "The source's marker table alephgrid.applied is gone, or the write user may no longer insert into it, so nothing was written. A space owner restores it (https://github.com/alephgrid/alephgrid/blob/main/docs/OPERATIONS.md, “Write-back”); the change stays waiting.".into()
             ));
         }
         let read_set = self.read_set(&target, rows).await?;
@@ -1980,6 +2072,7 @@ mod tests {
             refresh_mode: "link".into(),
             created_at: 0,
             created_by: "t".into(),
+            query: None,
         };
         let types: Vec<String> = table.columns.iter().map(|x| duck_type(&x.ty)).collect();
         let target = write_target(&link, &table, &types).unwrap();

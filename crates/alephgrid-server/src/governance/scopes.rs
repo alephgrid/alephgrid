@@ -7,7 +7,9 @@
 //! 3. the current role of the person it acts for, checked on every call
 //!    ([`agent_authority`]): a person who is disabled or lost the space suspends the agent.
 //!
-//! There is no `write` scope: agents never commit changes; people approve proposals.
+//! There is no `write` scope. `propose` opens the tools that change a workbook; whether a change
+//! applies at once or waits for a person is the policy's decision (`direct.rs`), and only for an
+//! agent whose person may edit ([`person_role`]).
 
 use anyhow::Result;
 
@@ -17,15 +19,21 @@ use crate::auth::{Auth, AuthMode, Principal, SpaceRole};
 /// The scope a tool needs, or `None` for a tool agents may never call.
 pub fn tool_scope(tool: &str) -> Option<&'static str> {
     Some(match tool {
-        "list_lake_connections" | "browse_lake" | "query_lake" | "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "read_sheet" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" | "list_controls" => "read",
+        "list_lake_connections" | "browse_lake" | "query_lake" | "list_workbooks" | "search_catalog" | "describe_workbook" | "preview_table" | "read_range" | "read_sheet" | "run_query" | "explain_query" | "run_saved_query" | "run_analysis" | "fetch_result" | "verify_result" | "job_status" | "cancel_job" | "list_controls" => "read",
+        "write_cells" | "format_range" | "add_sheet" | "add_column" | "set_view" | "create_chart" | "update_chart" | "create_summary" | "delete_rows" | "delete_columns" | "delete_sheet" | "undo_step" => "propose",
         "propose_publish" | "propose_table_from_lake" | "propose_saved_query" | "proposal_status" | "propose_table_from_query" | "propose_sql_change" | "propose_append_rows" | "propose_descriptions" | "changeset_status" | "list_changesets" | "withdraw_changeset" | "request_approval" => "propose",
         _ => return None,
     })
 }
 
 /// Why an agent may not act now, or the role it acts with (always at most `viewer`: reads, and
-/// proposals that a person decides on).
+/// changes that [`super::direct`] lets through or a person decides on).
 pub fn agent_authority(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole> {
+    Ok(person_role(auth, conn)?.min(SpaceRole::Viewer))
+}
+
+/// The role, now, of the person an agent works for; the agent itself never holds it.
+pub fn person_role(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole> {
     let refuse = |reason: &str| -> anyhow::Error {
         if conn.suspended_reason.as_deref() != Some(reason) {
             let _ = auth.store.suspend_agent(&conn.id, Some(reason));
@@ -61,7 +69,7 @@ pub fn agent_authority(auth: &Auth, conn: &AgentConnection) -> Result<SpaceRole>
         let _ = auth.store.suspend_agent(&conn.id, None);
         auth.bump();
     }
-    Ok(role.min(SpaceRole::Viewer))
+    Ok(role)
 }
 
 #[cfg(test)]
@@ -82,7 +90,7 @@ mod tests {
         for t in ["list_workbooks", "run_query", "fetch_result", "cancel_job"] {
             assert_eq!(tool_scope(t), Some("read"), "{t}");
         }
-        for t in ["propose_saved_query", "proposal_status", "propose_sql_change"] {
+        for t in ["propose_saved_query", "proposal_status", "propose_sql_change", "write_cells", "delete_sheet", "undo_step"] {
             assert_eq!(tool_scope(t), Some("propose"), "{t}");
         }
         for t in ["audit_log", "list_members", "create_token", "decide", ""] {

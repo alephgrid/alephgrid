@@ -391,7 +391,7 @@ pub fn setup_note(adapter: &str, auth: &str) -> String {
     let secret = match auth {
         "bearer" if key_in_url(adapter) => "Add ?key=<secret> to the hook URL (this gateway sends no headers of its own).",
         "bearer" => "Send the secret as Authorization: Bearer <secret>.",
-        "hmac" => "Sign each request with the secret (see docs/INTEGRATIONS.md for this gateway's header).",
+        "hmac" => "Sign each request with the secret (see https://github.com/alephgrid/alephgrid/blob/main/docs/INTEGRATIONS.md for this gateway's header).",
         _ => "Your TLS proxy forwards the gateway's verified client certificate.",
     };
     let gateway = match adapter {
@@ -399,8 +399,8 @@ pub fn setup_note(adapter: &str, auth: &str) -> String {
         "docker" => "Start the gateway with --interceptor=before:http:<hook URL>?key=<secret> (it works over stdio).",
         "obot" => "Add an HTTP webhook filter for tools/call with this URL and paste its signing secret here.",
         "contextforge" => "Add an external plugin with hooks [tool_pre_invoke], mode sequential, on_error fail, and mcp.url set to the hook URL.",
-        "agentcore" => "Deploy the small REQUEST interceptor function from docs/INTEGRATIONS.md; it forwards the event here and returns the answer.",
-        "wrap" => "Start the MCP server under governance: alephgrid wrap --server <this server's URL> --token <secret> -- <the server's command>. See docs/INTEGRATIONS.md, \"Wrap any MCP server\".",
+        "agentcore" => "Deploy the small REQUEST interceptor function from https://github.com/alephgrid/alephgrid/blob/main/docs/INTEGRATIONS.md; it forwards the event here and returns the answer.",
+        "wrap" => "Start the MCP server under governance: alephgrid wrap --server <this server's URL> --token <secret> -- <the server's command>. See https://github.com/alephgrid/alephgrid/blob/main/docs/INTEGRATIONS.md, \"Wrap any MCP server\".",
         "composio" => "Set the project's tool execution webhook to this URL, add a before_execute hook with fallback_action block, and paste the webhook secret here.",
         _ => "POST {tool, arguments, call_id, user} as JSON before each tool call.",
     };

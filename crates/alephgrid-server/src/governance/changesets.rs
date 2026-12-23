@@ -82,6 +82,17 @@ pub(crate) fn notify(state: &Shared, workbook: &str, changeset: &str, cs_state: 
     }
 }
 
+/// What a person typed can be many rows: a view says how many (the samples show the first, and
+/// the workbook keeps all of it).
+fn op_view(op: &ChangeOp) -> Value {
+    match op {
+        ChangeOp::SourceEdits { table, updates, inserts, deletes, authors } => {
+            json!({ "kind": "source_edits", "table": table, "updates": updates.len(), "inserts": inserts.len(), "deletes": deletes.len(), "authors": authors })
+        },
+        other => json!(other),
+    }
+}
+
 /// A changeset as agents and listings see it: the effect summary, samples, taint, the link a
 /// person opens to review it.
 pub fn view(workbook: &str, cs: &Changeset) -> Value {
@@ -94,11 +105,13 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "proposer": cs.proposer,
         // The agent run it belongs to (a label, or the session's run id).
         "run": cs.run,
-        "op": cs.op,
+        "op": op_view(&cs.op),
         "effect": alephgrid_core::changeset::effect_summary(&cs.effect),
         "samples": cs.effect.tables,
         "digest": cs.effect.digest,
         "base_revision": cs.effect.base_revision,
+        // What a batch does to cells, sheets, columns and charts.
+        "sheet_effect": cs.effect.sheet_effect,
         "taint": cs.taint,
         "checks": cs.effect.checks,
         // The evidence it relied on (F1), what it moves (F2), what budgets valued it at (F3):
@@ -133,8 +146,79 @@ fn sql_allowed(state: &Shared, op: &ChangeOp) -> Result<()> {
     Ok(())
 }
 
+/// Record what waits to be sent to a linked table's source as a changeset of the person who
+/// sends it (`drafts.rs`), checked as an approval will check it. The person's own confirmation
+/// follows at once ([`decide`]): nothing goes through an inbox, unless the space's rules ask for
+/// more people. `reviewed` is the digest of what the person looked at: when something else waits
+/// by now, nothing is recorded.
+pub async fn propose_source_edits(state: &Shared, p: &Principal, space: &crate::auth::Space, workbook: &str, link: &str, reviewed: &str) -> Result<Value> {
+    if !p.is_person() {
+        bail!(crate::auth::forbidden("send changes to a source: only a signed-in person can"));
+    }
+    let (st, w, l, who, reviewed) = (state.clone(), workbook.to_string(), link.to_string(), p.actor(), reviewed.to_string());
+    let (cs, writes_to, source_digest, dropped) = on_workbook(state, workbook, Class::Bulk, move |wb| {
+        let link = wb.source_link(&l)?.ok_or_else(|| crate::auth::not_found("no such linked table"))?;
+        // In this write job nothing can be typed between the comparison and the change.
+        if wb.source_drafts(&link.table)?.digest != reviewed {
+            bail!(crate::auth::conflict("what waits changed since you opened it. Look at it again, then send"));
+        }
+        let op = wb.source_edits(&link.table)?;
+        let Some(wt) = super::sources::writeback_for(&st, &w, wb, &op)? else {
+            bail!(crate::auth::conflict("write-back is off for this Table; turn it on again to send these changes"));
+        };
+        // One that was left undecided earlier (a passkey prompt closed, say) is replaced.
+        let mut dropped = Vec::new();
+        for old in wb.changesets(Some("pending"), Some(&who))? {
+            if matches!(&old.op, ChangeOp::SourceEdits { table, .. } if *table == link.table) && wb.set_changeset_state(&old.id, &["pending"], "withdrawn", Some(&who), Some("sent again"))? {
+                dropped.push(old.id);
+            }
+        }
+        wb.set_writeback_capture(Some(wt.link.writeback_spec(wt.max_rows())));
+        let previewed = wb.preview_change(&who, &op, SAMPLE);
+        let digest = wb.take_writeback_rows().map(|r| super::targets::rows_digest(&r));
+        wb.set_writeback_capture(None);
+        let effect = previewed.map_err(|e| match super::sources::refusal(&e) {
+            Some(r) => crate::auth::bad_request(r),
+            None => e,
+        })?;
+        let failed: Vec<String> = effect.failed_checks().map(|c| format!("{:?}", c.name)).collect();
+        if !failed.is_empty() {
+            bail!(crate::auth::conflict(format!("with these changes the workbook's checks {} fail; nothing was sent", failed.join(", "))));
+        }
+        let title = format!("Changes to {}", link.qualified());
+        let cs = wb.create_changeset(NewChangeset { op: &op, title: &title, rationale: "", proposer: &who, run: None, taint: &[], supersedes: None, operation_id: None }, &effect)?;
+        Ok((cs, wt.writes_to(), digest, dropped))
+    })
+    .await?;
+    let (s, w, c, who) = (state.clone(), workbook.to_string(), cs.clone(), p.actor());
+    tokio::task::spawn_blocking(move || {
+        for id in dropped {
+            let _ = s.auth.store.decide_proposal(&id, "withdrawn", &who, None);
+        }
+        let payload = json!({ "changeset": c.id, "effect": alephgrid_core::changeset::effect_summary(&c.effect), "taint": [], "writes_to": writes_to, "source_digest": source_digest });
+        s.auth.store.create_proposal(&c.id, &who, None, &w, "changeset", &c.title, &payload, c.effect.base_revision)
+    })
+    .await??;
+    state.auth.record(p, "source_changes_sent", space, workbook, json!({ "changeset": cs.id, "link": link, "digest": cs.effect.digest }));
+    Ok(view(workbook, &cs))
+}
+
+/// A send that wrote nothing leaves no changeset waiting.
+pub async fn withdraw_source_edits(state: &Shared, p: &Principal, workbook: &str, id: &str, why: &str) {
+    let (i, who, r) = (id.to_string(), p.actor(), crate::http::sentence(why));
+    let moved = on_workbook(state, workbook, Class::Interactive, move |wb| wb.set_changeset_state(&i, &["pending"], "withdrawn", Some(&who), Some(&r))).await.unwrap_or(false);
+    if moved {
+        let (s, i, who) = (state.clone(), id.to_string(), p.actor());
+        let _ = tokio::task::spawn_blocking(move || s.auth.store.decide_proposal(&i, "withdrawn", &who, None)).await;
+        notify(state, workbook, id, "withdrawn");
+    }
+}
+
 /// Preview an agent's operation and record it as a pending changeset.
 pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: Proposal) -> Result<Value> {
+    if matches!(p.op, ChangeOp::SourceEdits { .. }) {
+        bail!(crate::auth::forbidden("send changes to a source: only a person can"));
+    }
     sql_allowed(state, &p.op)?;
     // A proposal adds data (its preview writes copies too): not past the size limit (SEC.11).
     state.check_workbook_size(workbook)?;
@@ -207,6 +291,16 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
             Some(id) => Some(wb.changeset(id)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("supersedes names no changeset of this connection"))?),
             None => None,
         };
+        let batch = matches!(op, ChangeOp::Batch { .. });
+        // An agent working on the sheet moves its own evidence with every change it makes; a
+        // batch is held to the cells and rows it touches instead (its digest). One that was
+        // applied under this operation id is not recorded as well.
+        let premises = if batch { Vec::new() } else { premises };
+        if let (true, Some(id)) = (batch, &op_id) {
+            if wb.agent_changed(&who, id)? {
+                bail!(crate::auth::conflict("this operation_id was applied already"));
+            }
+        }
         // Evidence that moved since it was read refuses the proposal: nothing is recorded.
         let premises = super::premises::at_proposal(&st, &wb_id, wb, &premises)?;
         // Amounts may be named to the agent only when nothing is masked for it.
@@ -237,7 +331,7 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         if touched > MAX_ROWS {
             bail!(crate::auth::bad_request(format!("this change touches {touched} rows; split it into changesets of at most {MAX_ROWS}")));
         }
-        if touched == 0 && effect.tables.iter().all(|t| !t.created) {
+        if touched == 0 && effect.tables.iter().all(|t| !t.created) && effect.sheet_effect.as_ref().is_none_or(|e| e.is_empty()) {
             bail!(crate::auth::bad_request("this change would change nothing; check its conditions"));
         }
         let draft = Changeset {
@@ -279,7 +373,8 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         // changeset already decided and leaves it. A change past an exposure budget waits for
         // people.
         // A change written back to a source is always decided by a person (E2).
-        let over = exposure.iter().any(|l| l.over) || writes_to.is_some();
+        // So is a batch: what may apply without a person was decided in direct.rs.
+        let over = exposure.iter().any(|l| l.over) || writes_to.is_some() || batch;
         if let (Some(RuleAction::AutoApprove), Some(r), "pending", false) = (route.action(), route.rule, cs.state.as_str(), over) {
             let decider = format!("policy:{}", r.id);
             // The intent first, as for a person's approval (intents.rs); the guard lives as long
@@ -562,6 +657,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         tokio::task::spawn_blocking(move || super::grant::Grant::decision(&s, &pp, &c, &d, passkey)).await??
     };
     let decided_by = serde_json::to_value(grant.decided_by())?;
+    // What several people typed is sent by one of them: each of them made this change.
+    let typed = matches!(&current.op, ChangeOp::SourceEdits { authors, .. } if authors.contains(&actor));
     let separation = {
         let (s, pr, pp) = (state.clone(), proposer.clone(), p.clone());
         tokio::task::spawn_blocking(move || -> Result<&'static str> {
@@ -569,6 +666,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             Ok(match (&pp, person) {
                 (Principal::Local, _) => "none (local mode)",
                 (Principal::User { user, .. }, Some(u)) if user.id == u => "self",
+                // What the person typed themselves (drafts.rs).
+                _ if typed || pr == pp.actor() => "own change",
                 _ => "another person",
             })
         })
@@ -588,8 +687,8 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         Route { rule: None, skipped: vec![] }
     };
     // Exposure budgets (F3): no approval while the change goes past one of its agent's budgets.
-    if approve && current.state == "pending" {
-        if current.proposer.starts_with("agent:") {
+    if approve && current.state == "pending"
+        && current.proposer.starts_with("agent:") {
             let (s, w, cs) = (state.clone(), workbook.to_string(), current.clone());
             let lines = tokio::task::spawn_blocking(move || -> Result<Vec<super::exposure::ExposureLine>> {
                 let owners = super::exposure::owners_of_proposer(&s.auth.store, &cs.proposer)?;
@@ -600,7 +699,6 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
                 bail!(crate::auth::conflict(format!("{}; it cannot be approved while it is past the budget. Reject it, or ask a space owner to change the budget", super::exposure::over_sentence(l, true))));
             }
         }
-    }
     let mut approvals: Vec<Approval> = Vec::new();
     // The sampled check (G1): what the receipt says about it.
     let mut sample_block: Option<Value> = None;
@@ -609,6 +707,9 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
             bail!(crate::auth::conflict(format!("the space's approval rule {:?} refuses this change; reject it, or ask an owner to change the rule", r.name)));
         }
         (true, Some(RuleAction::Require), Some(r)) => {
+            if separation == "own change" {
+                bail!(crate::auth::forbidden(format!("{}: the space's rule {:?} asks another person to approve it. It waits in Review", if proposer == actor { "send this change yourself" } else { "approve a change you typed a part of" }, r.name)));
+            }
             if separation == "self" {
                 bail!(crate::auth::forbidden(format!("approve this change: the space's rule {:?} needs people other than the one the agent acts for", r.name)));
             }
@@ -752,19 +853,22 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
     }
     if let Some(rev) = revision {
         if let Ok(h) = state.get(workbook) {
-            let _ = h.events.send(crate::ws::Event::TablesChanged { origin: 0, revision: rev });
+            // A batch may have changed anything on a sheet.
+            let ev = if v["op"]["kind"] == "batch" { crate::ws::Event::Resync { revision: Some(rev) } } else { crate::ws::Event::TablesChanged { origin: 0, revision: rev } };
+            let _ = h.events.send(ev);
         }
     }
     notify(state, workbook, id, &cs_state);
     super::plane::changeset_event(state, workbook, id, &cs_state, None, None);
     // Earned trust (G2): what happened to the agent's change.
     match cs_state.as_str() {
+        _ if !proposer.starts_with("agent:") => {}
         "applied" => super::trust::label_changeset(state, &space.id, workbook, &current, "approved"),
         "rejected" => super::trust::label_changeset(state, &space.id, workbook, &current, "rejected"),
         _ => {}
     }
     // Approver scorecards: the person's decision, whatever happens to the change later.
-    if matches!(cs_state.as_str(), "applied" | "rejected") {
+    if separation != "own change" && matches!(cs_state.as_str(), "applied" | "rejected") {
         let (s, sp, w2, c2, a2, pr, st2) = (state.clone(), space.id.clone(), workbook.to_string(), current.clone(), actor.clone(), proposer.clone(), cs_state.clone());
         let sampled = sample_block.is_some();
         let _ = tokio::task::spawn_blocking(move || {
@@ -822,7 +926,6 @@ async fn decide_inner(state: &Shared, p: &Principal, workbook: &str, id: &str, a
         })
         .await;
     }
-    let mut v = v;
     if let Some(r) = receipt {
         v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
     }
@@ -1077,6 +1180,7 @@ struct RunItem {
 /// the workbook's own record decides what is applied.
 async fn run_items(state: &Shared, p: &Principal, connection: &str, run: &str) -> Result<(Vec<RunItem>, Option<String>)> {
     let (s, c, r, pp) = (state.clone(), connection.to_string(), run.to_string(), p.clone());
+    #[allow(clippy::type_complexity)]
     let (found, agent) = tokio::task::spawn_blocking(move || -> Result<(Vec<(String, String)>, Option<String>)> {
         let agent = s.auth.store.agent(&c)?.map(|(a, _)| a.name);
         let mut out = Vec::new();
@@ -1409,21 +1513,29 @@ pub mod routes {
     async fn with_names(state: &Shared, mut v: Value) -> Value {
         let s = state.clone();
         let (proposer, decided) = (v["proposer"].as_str().unwrap_or("").to_string(), v["decided_by"].as_str().unwrap_or("").to_string());
-        let names = crate::http::blocking(move || -> anyhow::Result<(Option<String>, Option<String>)> {
-            let agent = match proposer.strip_prefix("agent:") {
+        let authors: Vec<String> = serde_json::from_value(v["op"]["authors"].clone()).unwrap_or_default();
+        let names = crate::http::blocking(move || -> anyhow::Result<(Option<String>, Option<String>, Vec<String>)> {
+            let person = |actor: &str| -> anyhow::Result<Option<String>> {
+                match actor.strip_prefix("user:") {
+                    Some(u) => Ok(s.auth.store.user(u)?.map(|u| u.name)),
+                    None => Ok(None),
+                }
+            };
+            let by = match proposer.strip_prefix("agent:") {
                 Some(c) => s.auth.store.agent(c)?.map(|(c, _)| c.name),
-                None => None,
+                None => person(&proposer)?,
             };
-            let person = match decided.strip_prefix("user:") {
-                Some(u) => s.auth.store.user(u)?.map(|u| u.name),
-                None => None,
-            };
-            Ok((agent, person))
+            let typed = authors.iter().filter(|a| **a != proposer).map(|a| Ok(person(a)?.unwrap_or_else(|| "someone else".into()))).collect::<anyhow::Result<_>>()?;
+            Ok((by, person(&decided)?, typed))
         })
         .await;
-        if let Ok((agent, person)) = names {
-            v["proposer_name"] = json!(agent);
+        if let Ok((by, person, typed)) = names {
+            v["proposer_name"] = json!(by);
             v["decided_by_name"] = json!(person);
+            // People beside the proposer who typed some of it.
+            if !typed.is_empty() {
+                v["author_names"] = json!(typed);
+            }
         }
         v
     }

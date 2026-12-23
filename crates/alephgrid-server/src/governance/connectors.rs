@@ -33,7 +33,6 @@ use super::outbound::{self, Provider};
 use super::postgres::{PostgresTarget, SourceEntry};
 use super::sources::Writeback;
 use super::targets::{ChangeTarget, CommitStatus, Intent, TargetCommit, TargetPreview, TargetShape};
-use crate::sched::Class;
 use crate::state::Shared;
 
 // ------------------------------------------------------------------ settings
@@ -161,6 +160,10 @@ pub fn guarantee(kind: &str) -> &'static str {
         "salesforce" => "all or nothing for up to 200 records (one composite request); each record checked against what was reviewed just before the write, and up to 24 records also by If-Unmodified-Since; changes over 200 records are not all or nothing: they go in several requests, and a failed one is taken back where the records still allow it",
         "google_sheets" => "all or nothing per request (one batch update); each row checked against what was reviewed by a read just before the write; Google Sheets has no conditional write, so an edit made in that moment is overwritten; exactly once when the spreadsheet has an _alephgrid tab",
         "excel_online" => "all or nothing for one rectangle of cells (one request); each row checked by a read just before the write and the file's change tag checked again right before it; Microsoft Graph has no conditional write, so an edit made in that moment is overwritten; formulas are never overwritten",
+        "s3" => "read only: nothing is written back to files",
+        "adbc" => "read only: nothing is written back through an ADBC driver",
+        "mysql" => "read only: nothing is written back to MySQL or MariaDB",
+        "redshift" => "read only: nothing is written back to Redshift",
         _ => "per the target",
     }
 }
@@ -380,16 +383,22 @@ pub struct RemoteRead {
     pub replay: String,
 }
 
+/// The most one read of a source may write to the scratch folder. Rows are limited too, but a row
+/// can hold any amount of text.
+pub const MAX_READ_BYTES: u64 = 16 << 30;
+
 /// Rows read as text, written as newline-delimited JSON (`c0`, `c1`, …).
 pub struct RowSink {
     file: std::io::BufWriter<std::fs::File>,
     width: usize,
     pub rows: u64,
+    bytes: u64,
+    max_bytes: u64,
 }
 
 impl RowSink {
     pub fn create(ndjson: &Path, width: usize) -> Result<RowSink> {
-        Ok(RowSink { file: std::io::BufWriter::new(std::fs::File::create(ndjson).context("writing the read")?), width, rows: 0 })
+        Ok(RowSink { file: std::io::BufWriter::new(std::fs::File::create(ndjson).context("writing the read")?), width, rows: 0, bytes: 0, max_bytes: MAX_READ_BYTES })
     }
 
     pub fn push(&mut self, row: &[Option<String>]) -> Result<()> {
@@ -397,7 +406,12 @@ impl RowSink {
             bail!(crate::auth::bad_request(format!("the source has more than {} rows; a linked table holds at most that many", lake::MAX_ROWS)));
         }
         let obj: serde_json::Map<String, Value> = (0..self.width).map(|i| (format!("c{i}"), row.get(i).cloned().flatten().map(Value::String).unwrap_or(Value::Null))).collect();
-        writeln!(self.file, "{}", Value::Object(obj))?;
+        let line = Value::Object(obj).to_string();
+        self.bytes += line.len() as u64 + 1;
+        if self.bytes > self.max_bytes {
+            bail!(crate::auth::bad_request(format!("the source holds more than {} GB of data, the most one read takes; link a query with fewer rows or columns", self.max_bytes >> 30)));
+        }
+        writeln!(self.file, "{line}")?;
         self.rows += 1;
         Ok(())
     }
@@ -452,10 +466,19 @@ pub enum Source {
     BigQuery(super::bigquery::Client),
     Salesforce(super::salesforce::Client),
     Sheets(super::sheets::Client),
+    Adbc(super::adbc::Client),
+    Mysql(super::mysql::Client),
+    Redshift(super::redshift::Client),
 }
 
 impl Source {
     pub async fn open(cred: &Cred) -> Result<Source> {
+        if cred.config.is_adbc() {
+            return Ok(Source::Adbc(super::adbc::Client::new(&cred.config, cred.secret.as_ref())));
+        }
+        if let Some(c) = Source::database(&cred.config, cred.secret.as_ref()).await? {
+            return Ok(c);
+        }
         let bearer = cred.bearer().await?;
         Ok(match &cred.config {
             LakeConfig::Snowflake { .. } => Source::Snowflake(super::snowflake::Client::new(&cred.config, bearer, cred.write).await?),
@@ -466,12 +489,52 @@ impl Source {
         })
     }
 
+    /// A database the server signs in to with a password, when `config` is one
+    /// (`LakeConfig::is_read_by_client`).
+    pub async fn database(config: &LakeConfig, secret: Option<&LakeSecret>) -> Result<Option<Source>> {
+        Ok(match config {
+            LakeConfig::Mysql { .. } => Some(Source::Mysql(super::mysql::Client::new(config, secret).await?)),
+            LakeConfig::Redshift { .. } => Some(Source::Redshift(super::redshift::Client::new(config, secret).await?)),
+            _ => None,
+        })
+    }
+
+    /// The first rows of a table as text, where the source gives a few cheaply.
+    pub async fn first_rows(&mut self, t: &RemoteTable, limit: usize) -> Result<Option<Vec<Vec<Option<String>>>>> {
+        Ok(match self {
+            Source::Mysql(c) => Some(c.first_rows(t, limit).await?),
+            Source::Redshift(c) => Some(c.first_rows(t, limit).await?),
+            _ => None,
+        })
+    }
+
+    /// The names of a schema's tables, for a query over them.
+    pub async fn table_names(&mut self, schema: &str) -> Result<Vec<String>> {
+        match self {
+            Source::Mysql(c) => c.table_names(schema).await,
+            Source::Redshift(c) => c.table_names(schema).await,
+            other => Ok(other.list().await?.into_iter().filter(|t| t.schema == schema).map(|t| t.table).collect()),
+        }
+    }
+
+    /// Read several tables whole, all as of one moment.
+    pub async fn read_together(&mut self, tables: &[(RemoteTable, std::path::PathBuf)]) -> Result<Vec<RemoteRead>> {
+        match self {
+            Source::Mysql(c) => c.read_all(tables).await,
+            Source::Redshift(c) => c.read_all(tables).await,
+            _ => bail!("this source does not read several tables at one moment"),
+        }
+    }
+
     pub async fn list(&mut self) -> Result<Vec<SourceEntry>> {
         match self {
             Source::Snowflake(c) => c.list().await,
             Source::BigQuery(c) => c.list().await,
             Source::Salesforce(c) => c.list().await,
             Source::Sheets(c) => c.list().await,
+            Source::Adbc(c) => c.list().await,
+            Source::Mysql(c) => c.list().await,
+            Source::Redshift(c) => c.list().await,
         }
     }
 
@@ -481,6 +544,9 @@ impl Source {
             Source::BigQuery(c) => c.describe(schema, table).await,
             Source::Salesforce(c) => c.describe(schema, table).await,
             Source::Sheets(c) => c.describe(schema, table).await,
+            Source::Adbc(c) => c.describe(schema, table).await,
+            Source::Mysql(c) => c.describe(schema, table).await,
+            Source::Redshift(c) => c.describe(schema, table).await,
         }
     }
 
@@ -490,6 +556,9 @@ impl Source {
             Source::BigQuery(c) => c.read(t, out).await,
             Source::Salesforce(c) => c.read(t, out).await,
             Source::Sheets(c) => c.read(t, out).await,
+            Source::Adbc(c) => c.read(t, out).await,
+            Source::Mysql(c) => c.read(t, out).await,
+            Source::Redshift(c) => c.read(t, out).await,
         }
     }
 }
@@ -507,7 +576,7 @@ pub async fn list(state: &Shared, conn: &LakeConnection, subject: Option<&str>) 
     Source::open(&Cred::read(Some(state), conn, secret, subject)).await?.list().await
 }
 
-async fn secret_of(state: &Shared, conn: &LakeConnection) -> Result<Option<LakeSecret>> {
+pub(crate) async fn secret_of(state: &Shared, conn: &LakeConnection) -> Result<Option<LakeSecret>> {
     let (s, id) = (state.clone(), conn.id.clone());
     tokio::task::spawn_blocking(move || lake::secret(&s.auth.store, &id)).await?
 }
@@ -548,8 +617,15 @@ pub struct Fetched {
 pub async fn fetch(state: &Shared, conn: &LakeConnection, subject: Option<&str>, schema: &str, table: &str, key: &[String], out: &Path) -> Result<Fetched> {
     let secret = secret_of(state, conn).await?;
     let mut src = Source::open(&Cred::read(Some(state), conn, secret, subject)).await?;
-    let t = src.describe(schema, table).await?.with_key(key)?;
+    let mut t = src.describe(schema, table).await?.with_key(key)?;
     let read = src.read(&t, out).await?;
+    if conn.config.is_read_by_client() && !key_holds(out, &t).await? {
+        if !key.is_empty() {
+            return Err(shared_key(&t));
+        }
+        // The source declares this key but does not keep it: the rows have no key.
+        t.columns.iter_mut().for_each(|c| c.key = false);
+    }
     Ok(Fetched {
         kind: conn.config.kind(),
         schema: t.schema.clone(),
@@ -561,6 +637,23 @@ pub async fn fetch(state: &Shared, conn: &LakeConnection, subject: Option<&str>,
         source_rows: read.source_rows,
         replay: read.replay,
     })
+}
+
+/// Whether every row that was read has a key of its own. A person may choose any columns, and
+/// Redshift keeps a declared key only as a note; a refresh that matched rows by a shared key
+/// would mix them up.
+async fn key_holds(read: &Path, t: &RemoteTable) -> Result<bool> {
+    let names: Vec<String> = t.columns.iter().filter(|c| c.key).map(|c| c.name.clone()).collect();
+    if names.is_empty() {
+        return Ok(true);
+    }
+    let file = read.to_path_buf();
+    tokio::task::spawn_blocking(move || super::sourceread::distinct(&file, &names)).await?
+}
+
+fn shared_key(t: &RemoteTable) -> anyhow::Error {
+    let names: Vec<&str> = t.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect();
+    crate::auth::conflict(format!("some rows of {}.{} share a key or have none ({}); add the table again with columns that tell its rows apart", t.schema, t.table, names.join(", ")))
 }
 
 /// The link's columns, in order, with the source's types now (a changed shape: link again).
@@ -580,7 +673,8 @@ fn link_key(link: &SourceLink) -> Vec<String> {
 
 /// Read a linked table of these kinds again (whole) and merge it in by key. Returns the reply
 /// and that the read was whole.
-pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &LakeConnection, actor: &str, subject: Option<&str>) -> Result<(Value, bool)> {
+pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &LakeConnection, run: &super::refreshes::Run) -> Result<(Value, bool)> {
+    let (actor, subject) = (run.actor.as_str(), run.subject.as_deref());
     let file = state.scratch_dir(crate::state::UPLOADS, workbook)?.join("source.parquet");
     let drop_scratch = |f: &Path| {
         if let Some(d) = f.parent() {
@@ -588,13 +682,21 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
         }
     };
     let read = async {
+        if link.query.is_some() || conn.config.is_files() {
+            return super::sourceread::again(state, conn, link, subject, &file).await;
+        }
         let secret = secret_of(state, conn).await?;
         let mut src = Source::open(&Cred::read(Some(state), conn, secret, subject)).await?;
         let t = src.describe(&link.schema, &link.source_table).await?.with_key(&link_key(link))?;
         same_shape(link, &t)?;
-        src.read(&t, &file).await
+        let read = src.read(&t, &file).await?;
+        if conn.config.is_read_by_client() && !key_holds(&file, &t).await? {
+            return Err(shared_key(&t));
+        }
+        Ok(read)
     }
-    .await;
+    ;
+    let read = run.reading(state, read).await;
     let read = match read {
         Ok(r) => r,
         Err(e) => {
@@ -604,7 +706,7 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
     };
     let (lid, f, a) = (link.id.clone(), file.clone(), actor.to_string());
     let (snap, high, rows) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows);
-    let merged = super::changesets::on_workbook(state, workbook, Class::Bulk, move |wb| {
+    let merged = run.merging(state, workbook, move |wb| {
         let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: "full", snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows }, &a)?;
         Ok((out, wb.revision()?))
     })
@@ -629,7 +731,7 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
                        "drift": out.drift,
                        "revision": revision, "replay": read.replay });
     let mut v = json!({ "outcome": out, "snapshot": read.snapshot, "rows_read": read.rows, "source_rows": read.source_rows });
-    if changed || actor != "schedule" {
+    if changed || !run.scheduled {
         if let Some(r) = state.auth.receipt("read", Some(&conn.space_id), Some(workbook), actor, body) {
             v["receipt"] = json!({ "seq": r.seq, "hash": r.hash, "kid": r.kid });
         }
@@ -650,6 +752,7 @@ pub fn new_link<'a>(conn: &'a str, f: &'a Fetched, updated: Option<&'a str>) -> 
         snapshot: Some(&f.snapshot),
         high_water: f.high_water.as_deref(),
         source_rows: f.source_rows,
+        query: None,
     }
 }
 
@@ -974,6 +1077,9 @@ mod tests {
             assert!(guarantee(k).len() > 20, "{k}");
             assert!(max_rows(k) > 0);
         }
+        for k in ["s3", "adbc", "mysql", "redshift"] {
+            assert!(guarantee(k).starts_with("read only"), "{k}");
+        }
         assert!(guarantee("salesforce").contains("over 200 records are not all or nothing"));
         assert!(guarantee("google_sheets").contains("no conditional write"));
     }
@@ -992,6 +1098,22 @@ mod tests {
         assert_eq!(t.clone().with_key(&[]).unwrap().key(), vec![0]);
         assert_eq!(t.clone().with_key(&["code".into()]).unwrap().key(), vec![1]);
         assert!(t.with_key(&["nope".into()]).is_err());
+    }
+
+    /// G4 of security review 2: a read is limited in bytes, and what is over is not written.
+    #[test]
+    fn a_read_stops_at_its_limit_of_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let nd = dir.path().join("r.ndjson");
+        let mut sink = RowSink::create(&nd, 1).unwrap();
+        assert_eq!(sink.max_bytes, MAX_READ_BYTES);
+        sink.max_bytes = 10_000;
+        let row = [Some("x".repeat(1_000))];
+        let pushed = (0..20).map_while(|_| sink.push(&row).ok()).count();
+        assert_eq!(pushed, 9);
+        assert!(sink.push(&row).unwrap_err().to_string().contains("the most one read takes"));
+        assert_eq!(sink.finish().unwrap(), 9);
+        assert!(std::fs::metadata(&nd).unwrap().len() <= 10_000);
     }
 
     #[test]

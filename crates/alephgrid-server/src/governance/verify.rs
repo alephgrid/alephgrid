@@ -51,6 +51,11 @@ pub struct Limiter(Mutex<HashMap<String, (u64, u32)>>);
 impl Limiter {
     /// Count one request from `client` at `now` (ms). `Err(ms)`: over the limit, `ms` left.
     pub fn check(&self, client: &str, now: u64) -> std::result::Result<(), u64> {
+        self.check_at_most(client, now, PER_MINUTE)
+    }
+
+    /// [`Limiter::check`] with `most` requests a minute.
+    pub fn check_at_most(&self, client: &str, now: u64, most: u32) -> std::result::Result<(), u64> {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if m.len() > 10_000 {
             m.retain(|_, (start, _)| now.saturating_sub(*start) < WINDOW_MS);
@@ -59,7 +64,7 @@ impl Limiter {
         if now.saturating_sub(e.0) >= WINDOW_MS {
             *e = (now, 0);
         }
-        if e.1 >= PER_MINUTE {
+        if e.1 >= most {
             return Err(WINDOW_MS.saturating_sub(now.saturating_sub(e.0)));
         }
         e.1 += 1;

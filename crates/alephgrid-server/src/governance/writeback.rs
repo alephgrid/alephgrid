@@ -48,6 +48,7 @@ type Applied = std::result::Result<(Changeset, Committed, Option<Value>), String
 
 // ------------------------------------------------------------------ intents (control database)
 
+#[allow(clippy::too_many_arguments)]
 fn begin(state: &Shared, attempt: &str, workbook: &str, changeset: &str, kind: &str, w: &Writeback, actor: &str, digest: Option<&str>) -> Result<()> {
     state.auth.store.txn(|c| {
         c.execute(
@@ -277,6 +278,7 @@ fn write_target(state: &Shared, wb: &Workbook, w: &Writeback) -> Result<AnyTarge
 }
 
 /// The loud record of a source that committed while the workbook did not.
+#[allow(clippy::too_many_arguments)]
 fn source_committed(state: &Shared, workbook: &str, changeset: &str, actor: &str, attempt: &str, w: &Writeback, sc: &SourceCommitted, kind: &str) {
     tracing::error!(
         workbook,
@@ -518,6 +520,7 @@ pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &st
     begin(state, &attempt, workbook, id, "revert", &x.w, actor, None)?;
     let (st, att, wbid, csid, table, handle, conn_id, rows, key) =
         (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), x.w.link.qualified(), rt.clone(), x.w.connection.id.clone(), x.rows.clone(), x.rows.key.clone());
+    #[allow(clippy::type_complexity)]
     let commit: Box<dyn FnOnce(&[Vec<Option<String>>]) -> Result<SourceWrite>> = Box::new(move |kept: &[Vec<Option<String>>]| -> Result<SourceWrite> {
         // Only the rows taken back here: those whose key is not among the rows left as they are.
         let kept: std::collections::HashSet<&Vec<Option<String>>> = kept.iter().collect();
@@ -666,6 +669,7 @@ fn bare_link(it: &OpenIntent) -> SourceLink {
         refresh_mode: String::new(),
         created_at: 0,
         created_by: String::new(),
+        query: None,
     }
 }
 

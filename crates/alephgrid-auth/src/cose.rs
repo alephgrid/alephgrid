@@ -193,6 +193,7 @@ pub fn statement(key: &Key, kid: &str, iss: &str, sub: &str, cty: &str, payload:
 
 /// A COSE receipt proving leaf `index` is in the tree of `size` with `root` (payload
 /// detached: the root).
+#[allow(clippy::too_many_arguments)]
 pub fn inclusion_receipt(key: &Key, kid: &str, iss: &str, size: u64, index: u64, path: &[Hash], root: &Hash, iat: u64) -> Result<Sign1> {
     let proof = cbor::encode(&Value::Array(vec![Value::Uint(size), Value::Uint(index), Value::Array(path.iter().map(|h| Value::Bytes(h.to_vec())).collect())]));
     let protected = vec![

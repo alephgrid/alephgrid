@@ -1,0 +1,238 @@
+//! Tables inside sheets over the protocol: rows read by their place in the sheet under the
+//! table's shared view, and that view changed by one person for everyone.
+//!
+//! Expected rows are worked out here from the table's definition, not read from the server.
+
+mod common;
+
+use common::*;
+use reqwest::Method;
+use serde_json::{json, Value};
+
+const PASSWORD: &str = "a long enough password";
+const ROWS: i64 = 20_000;
+
+/// `n` counts up, `k` visits every number below 20,000 once in a scattered order, `grp` is 0,
+/// 1 or 2.
+const TABLE_SQL: &str = "SELECT i AS n, (i * 7919) % 20000 AS k, i % 3 AS grp FROM range(20000) r(i)";
+
+fn by_k_in_group_1() -> (Value, Value) {
+    (json!([{ "column": "k", "desc": true }]), json!([{ "column": "grp", "op": "eq", "value": "1" }]))
+}
+
+/// The rows `by_k_in_group_1` shows, in order.
+fn expected() -> Vec<[i64; 3]> {
+    let mut rows: Vec<[i64; 3]> = (0..ROWS).map(|i| [i, (i * 7919) % 20_000, i % 3]).filter(|r| r[2] == 1).collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r[1]));
+    rows
+}
+
+/// The sheet holding table `t`, and what `sheets` says about the table.
+async fn placed(ws: &mut Ws) -> (u64, Value) {
+    let sheets = ws.ok("sheets", json!({})).await;
+    for s in sheets.as_array().unwrap() {
+        if let Some(t) = s["tables"].as_array().unwrap().iter().find(|t| t["name"] == "t") {
+            return (s["index"].as_u64().unwrap(), t.clone());
+        }
+    }
+    panic!("t is in no sheet: {sheets}");
+}
+
+async fn sort_and_filter(ws: &mut Ws, base: u64) -> Value {
+    let (sort, filters) = by_k_in_group_1();
+    ws.ok("table_view_set", json!({ "table": "t", "sort": sort, "filters": filters, "base_view_rev": base })).await
+}
+
+async fn refused(ws: &mut Ws, op: &str, params: Value) -> Value {
+    let id = ws.send(op, params).await;
+    let reply = ws.reply(id).await.expect("a reply");
+    assert_eq!(reply["ok"], false, "{op} should have been refused: {reply}");
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_are_read_by_sheet_position_under_the_sort_and_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("rows").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": TABLE_SQL })).await;
+    let (sheet, t) = placed(&mut ws).await;
+    assert_eq!((t["column_start"].as_u64(), t["view_rev"].as_u64()), (Some(0), Some(0)));
+    assert_eq!((t["row_count"].as_i64(), t["total_rows"].as_i64()), (Some(ROWS), Some(ROWS)));
+    assert_eq!(t["column_order"], json!(["n", "k", "grp"]));
+    assert_eq!(t["source"]["read_only"], false);
+
+    let set = sort_and_filter(&mut ws, 0).await;
+    assert_eq!(set["view_rev"], 1);
+    let want = expected();
+    let (_, t) = placed(&mut ws).await;
+    assert_eq!((t["row_count"].as_u64(), t["total_rows"].as_i64()), (Some(want.len() as u64), Some(ROWS)));
+
+    // Row 5,000 as people count is row 4,999 here, and holds record 4,998: the header is row 0.
+    let at = |row: u64, count: u64| json!({ "sheet": sheet, "row_start": row, "row_count": count });
+    let block = ws.ok("sheet_table_fetch", at(4_999, 1)).await[0].clone();
+    assert_eq!(block["records"]["rows"], json!([want[4_998]]));
+    assert_eq!((block["row_start"].as_u64(), block["view_rev"].as_u64()), (Some(4_999), Some(1)));
+    assert!(block.get("header").is_none(), "{block}");
+
+    // From the top: the header, then the first records.
+    let top = ws.ok("sheet_table_fetch", at(0, 4)).await[0].clone();
+    assert_eq!(top["header"], json!(["n", "k", "grp"]));
+    assert_eq!(top["records"]["rows"], json!([want[0], want[1], want[2]]));
+    assert_eq!(top["row_start"], 1);
+
+    // Two of the columns; and nothing past the last match or beside the table.
+    let part = ws.ok("sheet_table_fetch", json!({ "sheet": sheet, "row_start": 1, "row_count": 1, "column_start": 1, "column_count": 9 })).await[0].clone();
+    assert_eq!((part["column_start"].as_u64(), &part["records"]["rows"]), (Some(1), &json!([[want[0][1], 1]])));
+    let past = ws.ok("sheet_table_fetch", at(want.len() as u64 + 1, 10)).await[0].clone();
+    assert_eq!(past["records"]["rows"], json!([]));
+    let beside = ws.ok("sheet_table_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 5, "column_start": 3 })).await;
+    assert_eq!(beside, json!([]));
+
+    // A tab opened the old way keeps its own view, and the shared one has the same rows by id.
+    let own = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await;
+    assert_eq!(own["row_count"].as_i64(), Some(ROWS));
+    let shared = ws.ok("fetch", json!({ "view_id": t["view_id"], "row_start": 4_998, "row_count": 1 })).await;
+    assert_eq!(shared["ids"], block["records"]["ids"]);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_change_reaches_everyone_and_a_stale_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("shared").await;
+    let mut a = server.ws(&wb).await;
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": TABLE_SQL })).await;
+    let mut b = server.ws(&wb).await;
+    let (sheet, seen) = placed(&mut b).await;
+    let view = seen["view_id"].clone();
+
+    let set = sort_and_filter(&mut a, 0).await;
+    let ev = b.event("table_view_changed").await.expect("the other client is told");
+    assert_eq!((&ev["table"], ev["view_rev"].as_u64(), ev["origin"].as_u64()), (&json!("t"), Some(1), Some(a.session)));
+    assert_eq!(ev["view"], set["view"]);
+    let cells = b.event("sheet_changed").await.expect("cells that read addresses in the table may differ");
+    assert_eq!((&cells["sheet"], &cells["revision"]), (&Value::Null, &ev["revision"]));
+    let block = b.ok("sheet_table_fetch", json!({ "sheet": sheet, "row_start": 1, "row_count": 1 })).await;
+    assert_eq!(block[0]["records"]["rows"], json!([expected()[0]]), "both see the same record in the same row");
+
+    // B's change was based on the view A replaced.
+    let clear = |base: u64| json!({ "table": "t", "sort": [], "filters": [], "base_view_rev": base });
+    let r = refused(&mut b, "table_view_set", clear(0)).await;
+    assert_eq!(r["code"], "conflict", "{r}");
+    assert_eq!(placed(&mut b).await.1["view_rev"], 1);
+    // Nor may B delete by positions read under it, or without saying which view they are from.
+    let r = refused(&mut b, "delete_rows", json!({ "view_id": view, "start": 0, "count": 1, "view_rev": 0 })).await;
+    assert_eq!((&r["code"], &r["moved"]), (&json!("conflict"), &json!(true)), "{r}");
+    refused(&mut b, "delete_rows", json!({ "view_id": view, "start": 0, "count": 1 })).await;
+    // Positions of a sorted view may name others later, whatever the view; records do not.
+    let r = refused(&mut b, "delete_rows", json!({ "view_id": view, "start": 0, "count": 1, "view_rev": 1 })).await;
+    assert_eq!((&r["code"], &r["moved"]), (&json!("conflict"), &json!(true)), "{r}");
+    let first = b.ok("view_records", json!({ "view_id": view, "start": 0, "count": 1 })).await;
+    assert_eq!((&first["ids"], &first["view_rev"]), (&block[0]["records"]["ids"], &json!(1)));
+    b.ok("delete_rows", json!({ "view_id": view, "start": 0, "count": 1, "records": first["ids"] })).await;
+    let block = a.ok("sheet_table_fetch", json!({ "sheet": sheet, "row_start": 1, "row_count": 1 })).await;
+    assert_eq!(block[0]["records"]["rows"], json!([expected()[1]]));
+
+    // One client can neither re-point nor close the view everyone uses.
+    refused(&mut b, "update_view", json!({ "view_id": view, "spec": { "table": "t" } })).await;
+    b.ok("close_view", json!({ "view_id": view })).await;
+    placed(&mut a).await;
+    a.ok("view_info", json!({ "view_id": view })).await;
+
+    b.ok("table_view_set", clear(1)).await;
+    assert_eq!(a.event("table_view_changed").await.unwrap()["view_rev"], 1);
+    assert_eq!(a.event("table_view_changed").await.unwrap()["view_rev"], 2);
+    // The same view again changes nothing, and nobody is told to fetch.
+    b.ok("table_view_set", clear(2)).await;
+    assert_eq!(placed(&mut b).await.1["view_rev"], 2);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_people_with_access_see_or_change_the_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let admin = server.admin().await;
+    let org = admin.me["orgs"][0]["org"]["id"].as_str().unwrap().to_string();
+    let space = admin.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Team" }))).await["id"].as_str().unwrap().to_string();
+    let wb = admin.ok(Method::POST, "/api/workbooks", Some(json!({ "name": "w", "space": space }))).await["id"].as_str().unwrap().to_string();
+    let code = admin.invite(&org, "viewer@example.com", Some(&space), Some("viewer")).await;
+    let viewer = server.accept(&code, "viewer", PASSWORD).await;
+    let code = admin.invite(&org, "outsider@example.com", None, None).await;
+    let outsider = server.accept(&code, "outsider", PASSWORD).await;
+    let mut a = admin.ws(&wb).await.unwrap();
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": TABLE_SQL })).await;
+
+    // The workbook does not exist for someone outside its space.
+    assert_eq!(outsider.ws(&wb).await.err().unwrap(), "HTTP 404");
+
+    // A viewer reads the shared view but does not change it for the others.
+    let mut v = viewer.ws(&wb).await.unwrap();
+    let view = json!({ "table": "t", "sort": [], "filters": [], "base_view_rev": 0 });
+    assert_eq!(v.code("table_view_set", view).await.as_deref(), Some("forbidden"));
+    // Its id works only once this connection was told it.
+    let (sheet, t) = placed(&mut a).await;
+    let e = v.call("fetch", json!({ "view_id": t["view_id"], "row_start": 0, "row_count": 1 })).await.unwrap_err();
+    assert!(e.contains("unknown view"), "{e}");
+    let block = v.ok("sheet_table_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 2 })).await;
+    assert_eq!(block[0]["records"]["rows"], json!([[0, 0, 0]]));
+    v.ok("fetch", json!({ "view_id": t["view_id"], "row_start": 0, "row_count": 1 })).await;
+
+    // A table that is not there is not found.
+    let missing = json!({ "table": "nope", "sort": [], "filters": [], "base_view_rev": 0 });
+    assert_eq!(a.code("table_view_set", missing).await.as_deref(), Some("not_found"));
+    server.stop().await;
+}
+
+/// A summary is written whole or not at all, and one undo takes all of it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_is_placed_in_one_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("summary").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": TABLE_SQL })).await;
+    let (sheet, _) = placed(&mut ws).await;
+    let summary = |target: Value, formula: &str| {
+        let mut p = json!({
+            "row": 0, "column": 10, "widths": [140, 0], "total": true,
+            "cells": [[{ "value": "t by grp" }], [{ "value": "grp" }, { "value": "Rows" }], [{ "value": "1" }, { "value": "6667" }], [{ "value": "Total" }, { "value": "" }]],
+            "formulas": [{ "row": 3, "column": 11, "value": formula }],
+        });
+        p.as_object_mut().unwrap().extend(target.as_object().unwrap().clone());
+        p
+    };
+    // The rows only: an undo gives the sheet a new layout number.
+    let texts = |v: &Value| v["rows"].to_string();
+    let sheets = ws.ok("sheets", json!({})).await;
+
+    // A formula the engine refuses: no cells, and no new sheet either.
+    refused(&mut ws, "sheet_place_summary", summary(json!({ "sheet": sheet }), "=SUM(t[nope])")).await;
+    refused(&mut ws, "sheet_place_summary", summary(json!({ "new_sheet": "Summary" }), "=SUM(t[nope])")).await;
+    refused(&mut ws, "sheet_place_summary", summary(json!({}), "=1")).await;
+    assert_eq!(ws.ok("sheets", json!({})).await, sheets);
+    let mut outside = summary(json!({ "sheet": sheet }), "=1");
+    outside["formulas"][0]["column"] = json!(30);
+    refused(&mut ws, "sheet_place_summary", outside).await;
+    let mut over = summary(json!({ "sheet": sheet }), "=1");
+    over["column"] = json!(0);
+    over["formulas"][0]["column"] = json!(1);
+    refused(&mut ws, "sheet_place_summary", over).await;
+
+    let cells = json!({ "sheet": sheet, "row_start": 0, "row_count": 5, "column_count": 14 });
+    let before = texts(&ws.ok("sheet_fetch", cells.clone()).await);
+    let done = ws.ok("sheet_place_summary", summary(json!({ "sheet": sheet }), "=SUM(L3:L3)")).await;
+    assert_eq!(done["area"], json!({ "row": 0, "column": 10, "rows": 4, "columns": 2 }));
+    let after = texts(&ws.ok("sheet_fetch", cells.clone()).await);
+    assert!(after.contains("t by grp") && after.matches("6667").count() >= 2, "{after}");
+    ws.ok("step_undo", json!({})).await;
+    assert_eq!(texts(&ws.ok("sheet_fetch", cells).await), before);
+
+    let made = ws.ok("sheet_place_summary", summary(json!({ "new_sheet": "Summary" }), "=SUM(L3:L3)")).await;
+    assert_eq!(made["sheet"]["name"], "Summary");
+    ws.ok("step_undo", json!({})).await;
+    assert_eq!(ws.ok("sheets", json!({})).await.as_array().unwrap().len(), sheets.as_array().unwrap().len(), "the sheet goes with it");
+}

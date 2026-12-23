@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod backup;
+pub mod calculate;
 pub mod client;
 pub mod cluster;
 pub mod controls_report;
@@ -17,6 +18,7 @@ pub mod offsite;
 pub mod metrics;
 pub mod openapi;
 pub mod ops;
+pub mod preview;
 pub mod protocol;
 pub mod python;
 pub mod quota;

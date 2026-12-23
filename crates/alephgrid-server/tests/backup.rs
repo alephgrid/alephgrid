@@ -24,7 +24,8 @@ async fn a_backup_taken_during_edits_restores_exactly_one_revision() {
     let mut q = server.ws(&quiet).await;
     q.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 'unchanged' AS s" })).await;
     q.ok("sheet_create", json!({ "name": "S" })).await;
-    q.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
+    // The table's own sheet is the first.
+    q.ok("sheet_set", json!({ "sheet": 1, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
     q.close().await;
     let mut ws = server.ws(&wb).await;
     ws.ok("create_table_from_query", json!({ "name": "log", "sql": "SELECT 0 AS k WHERE false" })).await;
@@ -72,7 +73,7 @@ async fn a_backup_taken_during_edits_restores_exactly_one_revision() {
         // The quiet workbook, sheets included.
         let mut r = restored.ws(&quiet).await;
         assert_eq!(r.ok("query", json!({ "sql": "SELECT s FROM t" })).await["rows"], json!([["unchanged"]]));
-        let cells = r.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
+        let cells = r.ok("sheet_fetch", json!({ "sheet": 1, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
         assert_eq!(cells["rows"][0][1][0], "42");
         r.close().await;
         restored.stop().await;
@@ -155,8 +156,8 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     let (s, v) = admin.send_bytes(Method::POST, &format!("/api/workbooks/{wb}/import?filename=cities.csv"), b"city,people\nPune,7\nOslo,3\n".to_vec()).await;
     assert_eq!(s, 200, "{v}");
     let mut ws = admin.ws(&wb).await.unwrap();
-    ws.ok("sheet_create", json!({ "name": "S" })).await;
-    ws.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
+    let sheet = ws.ok("sheet_create", json!({ "name": "S" })).await["index"].clone();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
     ws.close().await;
     let code = admin.invite(&org, "editor@example.com", Some(&space), Some("editor")).await;
     let editor = server.accept(&code, "editor", PASSWORD).await;
@@ -211,7 +212,7 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     assert_eq!(v["workbook"]["space"], space.as_str());
     assert_eq!(editor_again.get(&export).await, (200, before));
     let mut ws = editor_again.ws(&wb).await.unwrap();
-    let cells = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
+    let cells = ws.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
     assert_eq!(cells["rows"][0][1][0], "42");
     ws.close().await;
     // The service token carries over, still read-only.

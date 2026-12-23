@@ -443,23 +443,55 @@ async fn undo_takes_back_own_changes_unless_someone_changed_them_since() {
     assert_eq!(history[1]["op"], "undo");
     assert_eq!(a.all_rows(va).await, model);
 
-    // Changed columns block it.
+    // A column someone adds does not block it.
     edit_ok(&mut a, va, id[1], "amount", "8", json!("1.50")).await;
     b.ok("add_column", json!({ "table": "t", "name": "extra", "sql_type": "VARCHAR" })).await;
-    let r = refused(&mut a, "undo", undo(None, false)).await;
-    assert_eq!((r["code"].clone(), r["moved"].clone()), (json!("conflict"), json!(true)), "{r}");
+    assert_eq!(a.ok("undo", undo(None, false)).await["rows"], 1);
 
-    // Sheet undo, likewise, takes back only the caller's own step.
+    // Sheet undo, likewise, takes back only the caller's own step: B has none here.
     a.ok("sheet_create", json!({ "name": "Plan" })).await;
-    a.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 5, "column": 0, "value": "A's" }] })).await;
-    let r = refused(&mut b, "sheet_undo", json!({})).await;
-    assert_eq!(r["code"], "conflict");
-    assert!(r["error"].as_str().unwrap().contains("someone else"), "{r}");
+    a.ok("sheet_set", json!({ "sheet": 1, "inputs": [{ "row": 5, "column": 0, "value": "A's" }] })).await;
+    assert_eq!(b.ok("sheet_undo", json!({})).await, false);
     assert_eq!(a.ok("sheet_undo", json!({})).await, true);
-    let block = b.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 5, "row_count": 1, "column_count": 2 })).await;
+    let block = b.ok("sheet_fetch", json!({ "sheet": 1, "row_start": 5, "row_count": 1, "column_count": 2 })).await;
     assert_eq!(block["rows"][0].get(0).cloned().unwrap_or(Value::Null), Value::Null);
-    assert_eq!(refused(&mut b, "sheet_redo", json!({})).await["code"], "conflict");
+    assert_eq!(b.ok("sheet_redo", json!({})).await, false);
     assert_eq!(a.ok("sheet_redo", json!({})).await, true);
+    server.stop().await;
+}
+
+/// One stack for the whole workbook: ⌘Z takes back the caller's last change, whatever it
+/// was, says what it was, and tells the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_undo_stack_covers_cells_tables_and_views() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two people: two windows of one person share their steps.
+    let (server, mut a, va, mut b, _vb) = two_people(dir.path()).await;
+    let id = ids(&mut a, va).await;
+    let before = a.all_rows(va).await;
+    a.ok("sheet_create", json!({ "name": "Plan" })).await;
+    let sheet = a.ok("sheets", json!({})).await.as_array().unwrap().iter().find(|s| s["name"] == "Plan").unwrap()["index"].clone();
+    let sent = a.send("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": "1" }], "step_label": "paste" })).await;
+    a.reply(sent).await.unwrap();
+    a.ok("edit", json!({ "view_id": va, "edits": [{ "row": 0, "record": id[0], "column": "n", "value": "77" }] })).await;
+    b.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 9, "column": 0, "value": "b" }] })).await;
+
+    let next = a.ok("steps", json!({ "limit": 1 })).await;
+    assert_eq!((next["undo"]["label"].clone(), next["redo"].clone()), (json!("edit"), Value::Null), "{next}");
+    assert_eq!(a.ok("step_undo", json!({})).await["label"], "edit");
+    assert_eq!(a.all_rows(va).await, before);
+    let out = a.ok("step_undo", json!({})).await;
+    assert_eq!((out["label"].clone(), out["sheets"].clone()), (json!("paste"), json!(true)), "{out}");
+    let block = b.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 10, "column_count": 1 })).await;
+    assert_eq!(block["rows"][0].get(0).cloned().unwrap_or(Value::Null), Value::Null);
+    assert_eq!(block["rows"][9][0][0], "b", "someone else's cell stays");
+    assert_eq!(a.ok("step_redo", json!({})).await["label"], "paste");
+    assert_eq!(a.ok("step_redo", json!({})).await["label"], "edit");
+    assert_eq!(a.ok("step_redo", json!({})).await, Value::Null);
+    // Anyone may take back one step from the history.
+    let step = a.ok("steps", json!({ "limit": 1 })).await["undo"]["step"].clone();
+    assert_eq!(b.ok("step_undo", json!({ "step": step })).await["label"], "edit");
+    assert_eq!(a.all_rows(va).await, before);
     server.stop().await;
 }
 
@@ -470,14 +502,14 @@ async fn undo_is_kept_across_restarts_for_recent_changes_of_bounded_size() {
     let (wb, mut a, va, _b, _vb) = two_editors(&server).await;
     let id = ids(&mut a, va).await;
     let mut revisions = Vec::new();
-    for k in 0..55 {
+    for k in 0..205 {
         let r = a.send("edit", json!({ "view_id": va, "edits": [{ "row": 0, "record": id[0], "column": "n", "value": k.to_string() }] })).await;
         revisions.push(a.reply(r).await.unwrap()["revision"].as_u64().unwrap());
     }
-    // The last 50 can be taken back; older ones are no longer kept.
-    let history = a.ok("history", json!({ "after": revisions[0] - 1, "limit": 55 })).await;
+    // The last 200 can be taken back; older ones are no longer kept.
+    let history = a.ok("history", json!({ "after": revisions[0] - 1, "limit": 205 })).await;
     let kept: Vec<bool> = history.as_array().unwrap().iter().map(|h| h.get("undo").is_some()).collect();
-    assert_eq!(kept, [vec![false; 5], vec![true; 50]].concat());
+    assert_eq!(kept, [vec![false; 5], vec![true; 200]].concat());
     let r = refused(&mut a, "undo", json!({ "revision": revisions[0] })).await;
     assert!(r["error"].as_str().unwrap().contains("no longer kept"), "{r}");
     a.close().await;
@@ -488,8 +520,8 @@ async fn undo_is_kept_across_restarts_for_recent_changes_of_bounded_size() {
     let server = TestServer::start(dir.path()).await;
     let mut a = server.ws(&wb).await;
     let va = a.ok("open_view", json!({ "spec": spec("t") })).await["view_id"].as_u64().unwrap();
-    assert_eq!(a.ok("undo", json!({})).await["undone"], revisions[54]);
-    assert_eq!(a.all_rows(va).await[0][0], 53);
+    assert_eq!(a.ok("undo", json!({})).await["undone"], revisions[204]);
+    assert_eq!(a.all_rows(va).await[0][0], 203);
 
     // A change of more than a million rows is made but not undoable.
     a.ok("create_table_from_query", json!({ "name": "big", "sql": "SELECT i FROM range(1000001) r(i)" })).await;

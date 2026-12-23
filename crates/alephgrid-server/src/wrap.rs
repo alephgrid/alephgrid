@@ -708,7 +708,6 @@ async fn dry_run(cli: &WrapCli, gov: &Gov) -> Result<()> {
             break;
         }
     }
-    drop(ask);
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
     let _ = child.kill().await;

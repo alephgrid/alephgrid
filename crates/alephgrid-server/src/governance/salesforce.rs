@@ -20,6 +20,7 @@
 //!   3. the idempotency marker is a `Ledger_Apply__c` record whose unique external id
 //!      (`Changeset_Key__c`) names the changeset, inserted in the same all-or-none request: a
 //!      second attempt fails on it, when the owner made the object.
+//!
 //!   Changes over [`ATOMIC_RECORDS`] records are **not all or nothing**: they go in several
 //!   requests. When a later request fails, the ones before are taken back with the same
 //!   conditional path where the records still hold what the change wrote; what cannot be
@@ -978,7 +979,7 @@ mod tests {
         let link = SourceLink {
             id: "l".into(), table: "accounts".into(), connection: "c".into(), kind: "salesforce".into(), schema: "sobjects".into(), source_table: "Account".into(), view: false,
             columns: cols.iter().map(|x| alephgrid_core::SourceColumn { name: x.name.clone(), source: x.name.clone(), source_type: x.ty.clone(), key: x.key }).collect(),
-            updated_column: None, snapshot: None, high_water: None, source_rows: 0, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(),
+            updated_column: None, snapshot: None, high_water: None, source_rows: 0, refreshed_at: 0, refreshed_by: "t".into(), refresh_mode: "link".into(), created_at: 0, created_by: "t".into(), query: None,
         };
         let kinds: Vec<(String, ValueKind)> = cols.iter().map(|x| (x.name.clone(), kind_of(&x.ty).unwrap().0)).collect();
         let mut first = None;

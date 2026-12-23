@@ -123,7 +123,8 @@ pub enum LakeConfig {
         /// The read credential's user; give it SELECT only.
         user: String,
         /// `verify-full` (TLS, certificate and host name checked; the default) or `disable`
-        /// (plain, only with `--allow-private-lake-endpoints`).
+        /// (plain: with `--allow-private-lake-endpoints`, or to this computer or a private
+        /// network from a server without accounts).
         #[serde(default = "default_sslmode")]
         sslmode: String,
         /// A PEM certificate authority to trust instead of the system's (a managed service's CA).
@@ -225,6 +226,69 @@ pub enum LakeConfig {
         /// `oauth` (a Microsoft account through the server's app; the refresh token is sealed).
         auth: String,
     },
+    /// A database read through an ADBC driver the operator allowed (`governance/adbc.rs`). Its
+    /// tables are linked into workbooks and never written back. The password is the sealed
+    /// `secret.secret`.
+    Adbc {
+        /// The driver's name on the server's list. Never a path.
+        driver: String,
+        /// A host name or IP address (no scheme, port or path).
+        host: String,
+        /// 0: the driver's usual port.
+        #[serde(default)]
+        port: u16,
+        /// The database, or for Flight SQL the catalog (may be empty there).
+        #[serde(default)]
+        database: String,
+        #[serde(default)]
+        user: String,
+        /// `verify-full` (the default) or `disable`, as for Postgres.
+        #[serde(default = "default_sslmode")]
+        sslmode: String,
+    },
+    /// A MySQL or MariaDB database whose tables are linked into workbooks and never written
+    /// back (`governance/mysql.rs`). The password is the sealed `secret.secret`.
+    Mysql {
+        /// A host name or IP address (no scheme, port or path).
+        host: String,
+        #[serde(default = "default_mysql_port")]
+        port: u16,
+        /// The one database whose tables the connection shows.
+        database: String,
+        user: String,
+        /// `verify-full` (the default) or `disable`, as for Postgres.
+        #[serde(default = "default_sslmode")]
+        sslmode: String,
+        /// PEM certificates to trust instead of the system's roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ca_cert: Option<String>,
+    },
+    /// An Amazon Redshift database whose tables are linked into workbooks and never written
+    /// back (`governance/redshift.rs`). The password is the sealed `secret.secret`.
+    Redshift {
+        /// The cluster's or workgroup's host name (no scheme, port or path).
+        host: String,
+        #[serde(default = "default_redshift_port")]
+        port: u16,
+        database: String,
+        user: String,
+        /// `verify-full` (the default) or `disable`, as for Postgres.
+        #[serde(default = "default_sslmode")]
+        sslmode: String,
+        /// PEM certificates to trust instead of the system's roots.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ca_cert: Option<String>,
+    },
+}
+
+fn default_mysql_port() -> u16 {
+    3306
+}
+
+fn default_redshift_port() -> u16 {
+    5439
 }
 
 fn default_bq_location() -> String {
@@ -268,9 +332,35 @@ impl LakeConfig {
 
     /// Whether tables of this connection are linked into workbooks (read by the server and
     /// written back through a change target): Postgres, Snowflake, BigQuery, Salesforce,
-    /// Google Sheets, Excel online.
+    /// Google Sheets, Excel online, and (never written back) ADBC, MySQL and Redshift.
     pub fn is_linked(&self) -> bool {
-        matches!(self, LakeConfig::Postgres { .. } | LakeConfig::Snowflake { .. } | LakeConfig::BigQuery { .. } | LakeConfig::Salesforce { .. } | LakeConfig::GoogleSheets { .. } | LakeConfig::ExcelOnline { .. })
+        matches!(self, LakeConfig::Postgres { .. } | LakeConfig::Snowflake { .. } | LakeConfig::BigQuery { .. } | LakeConfig::Salesforce { .. } | LakeConfig::GoogleSheets { .. } | LakeConfig::ExcelOnline { .. } | LakeConfig::Adbc { .. } | LakeConfig::Mysql { .. } | LakeConfig::Redshift { .. })
+    }
+
+    /// A linked kind that is never written back: it takes no write credential.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, LakeConfig::Adbc { .. } | LakeConfig::Mysql { .. } | LakeConfig::Redshift { .. })
+    }
+
+    /// MySQL, MariaDB or Redshift: read whole by the server's own client, in one snapshot.
+    pub fn is_read_by_client(&self) -> bool {
+        matches!(self, LakeConfig::Mysql { .. } | LakeConfig::Redshift { .. })
+    }
+
+    /// Read through an ADBC driver (`adbc.rs`): only an administrator adds one.
+    pub fn is_adbc(&self) -> bool {
+        matches!(self, LakeConfig::Adbc { .. })
+    }
+
+    /// Files in a bucket: read into a table by the reader process (`sourceread.rs`), never
+    /// written back.
+    pub fn is_files(&self) -> bool {
+        matches!(self, LakeConfig::S3 { .. })
+    }
+
+    /// Whether a person can bring its data into a workbook as a connected table.
+    pub fn is_readable(&self) -> bool {
+        self.is_linked() || self.is_files()
     }
 
     /// The kind's name (`postgres`, `snowflake`, …).
@@ -368,6 +458,71 @@ fn url_ok(u: &str, what: &str) -> Result<()> {
 /// `--allow-private-lake-endpoints`.
 pub static ALLOW_PRIVATE_ENDPOINTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether Postgres connections may name this computer or a private network without that flag:
+/// set by `main` only for a server without accounts that nothing but this computer reaches.
+pub static ALLOW_OWN_POSTGRES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether lake connections may use what the server itself can reach: its own AWS identity
+/// (`credential_chain`, S3 Tables and Glue) and Lance datasets on its disk. On for a server
+/// without accounts; with accounts only when the operator starts it with
+/// `--allow-lake-server-identity`, and then only an administrator adds such a connection.
+pub static ALLOW_SERVER_IDENTITY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Which addresses a Postgres connection may go to, as the server was started.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostgresReach {
+    /// `--allow-private-lake-endpoints`: anywhere.
+    pub any: bool,
+    /// [`ALLOW_OWN_POSTGRES`]: this computer and private networks too.
+    pub own: bool,
+}
+
+impl PostgresReach {
+    pub fn now() -> PostgresReach {
+        use std::sync::atomic::Ordering::Relaxed;
+        PostgresReach { any: ALLOW_PRIVATE_ENDPOINTS.load(Relaxed), own: ALLOW_OWN_POSTGRES.load(Relaxed) }
+    }
+
+    /// Refuse `host` unless every address it resolved to may be reached. Decided on the
+    /// addresses, never on the spelling: `localhost`, `2130706433`, `::ffff:127.0.0.1` and a
+    /// public name that points at 127.0.0.1 are all one case.
+    pub fn check(self, host: &str, addrs: &[std::net::IpAddr], tls: bool) -> Result<()> {
+        if self.any {
+            return Ok(());
+        }
+        if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(unwrapped(**ip)) && !(self.own && own_network(**ip))) {
+            bail!(crate::auth::bad_request(format!(
+                "the host {host} is a private, loopback or link-local address ({bad}); a server with accounts, or one others can reach, connects there only when its operator starts it with --allow-private-lake-endpoints"
+            )));
+        }
+        // Without TLS the password and the rows are readable on the way.
+        if !tls && !(self.own && addrs.iter().all(|ip| own_network(*ip))) {
+            bail!(crate::auth::bad_request("a connection without TLS (sslmode disable) over the internet needs --allow-private-lake-endpoints; turn encryption on"));
+        }
+        Ok(())
+    }
+}
+
+/// The IPv4 address an IPv6 one stands for (`::ffff:a.b.c.d` and the old `::a.b.c.d`).
+fn unwrapped(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v) if !v.is_loopback() && !v.is_unspecified() => v.to_ipv4().map(std::net::IpAddr::V4).unwrap_or(ip),
+        _ => ip,
+    }
+}
+
+/// This computer or a private network. Not link-local addresses or a cloud's metadata service.
+fn own_network(ip: std::net::IpAddr) -> bool {
+    match unwrapped(ip) {
+        std::net::IpAddr::V4(v) => v.is_loopback() || v.is_private(),
+        std::net::IpAddr::V6(v) => {
+            let s = v.segments();
+            // fd00:ec2::/32 is where a cloud answers with a machine's credentials.
+            v.is_loopback() || (s[0] & 0xfe00) == 0xfc00 && !(s[0] == 0xfd00 && s[1] == 0x0ec2)
+        }
+    }
+}
+
 /// The URLs of a connection the reader will connect to.
 fn endpoints(config: &LakeConfig) -> Vec<(&'static str, &str)> {
     match config {
@@ -404,11 +559,11 @@ pub fn check_network(config: &LakeConfig) -> Result<()> {
         };
         check_host(what, &host, port)?;
     }
-    if let LakeConfig::Postgres { host, port, sslmode, .. } = config {
-        if sslmode == "disable" {
-            bail!(crate::auth::bad_request("a Postgres connection without TLS (sslmode disable) needs --allow-private-lake-endpoints"));
-        }
-        check_host("host", host, *port)?;
+    if let LakeConfig::Postgres { host, port, sslmode, .. } | LakeConfig::Mysql { host, port, sslmode, .. } | LakeConfig::Redshift { host, port, sslmode, .. } = config {
+        PostgresReach::now().check(host, &resolved("host", host, *port)?, sslmode != "disable")?;
+    }
+    if let LakeConfig::Adbc { host, sslmode, .. } = config {
+        reachable(host, super::adbc::port_of(config)?, sslmode != "disable")?;
     }
     // Linked sources over HTTPS: hosts derived from the settings and fixed suffixes only.
     for host in super::connectors::hosts(config) {
@@ -420,6 +575,23 @@ pub fn check_network(config: &LakeConfig) -> Result<()> {
 /// Refuse a host that resolves to a private, loopback or link-local address (every address
 /// it resolves to is checked).
 fn check_host(what: &str, host: &str, port: u16) -> Result<()> {
+    let addrs = resolved(what, host, port)?;
+    if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(unwrapped(**ip))) {
+        bail!(crate::auth::bad_request(format!("{what} host {host} is a private, loopback or link-local address ({bad}); an operator allows these with --allow-private-lake-endpoints")));
+    }
+    Ok(())
+}
+
+/// An address of `host` that this server may connect to; refused when any of its addresses is
+/// one it may not ([`PostgresReach`]).
+pub(crate) fn reachable(host: &str, port: u16, tls: bool) -> Result<std::net::IpAddr> {
+    let addrs = resolved("host", host, port)?;
+    PostgresReach::now().check(host, &addrs, tls)?;
+    Ok(addrs[0])
+}
+
+/// Every address `host` stands for now (at least one).
+fn resolved(what: &str, host: &str, port: u16) -> Result<Vec<std::net::IpAddr>> {
     let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
         Ok(ip) => vec![ip],
         Err(_) => std::net::ToSocketAddrs::to_socket_addrs(&(host, port)).map_err(|e| crate::auth::bad_request(format!("{what} host {host} does not resolve: {e}")))?.map(|a| a.ip()).collect(),
@@ -427,13 +599,30 @@ fn check_host(what: &str, host: &str, port: u16) -> Result<()> {
     if addrs.is_empty() {
         bail!(crate::auth::bad_request(format!("{what} host {host} does not resolve")));
     }
-    if let Some(bad) = addrs.iter().find(|ip| crate::auth::oauth::forbidden_ip(**ip)) {
-        bail!(crate::auth::bad_request(format!("{what} host {host} is a private, loopback or link-local address ({bad}); an operator allows these with --allow-private-lake-endpoints")));
+    Ok(addrs)
+}
+
+/// Refuse a connection that uses the server's own identity unless the operator allowed it. Asked
+/// when it is added and before each job, so that one added earlier stops as well.
+fn check_identity(config: &LakeConfig) -> Result<()> {
+    if config.uses_server_identity() && !ALLOW_SERVER_IDENTITY.load(std::sync::atomic::Ordering::Relaxed) {
+        bail!(crate::auth::forbidden("use this server's own AWS identity or disk in a connection: its operator has to start it with --allow-lake-server-identity. Give the connection its own keys instead"));
     }
     Ok(())
 }
 
 impl LakeConfig {
+    /// Whether reading it uses what the server itself can reach, not what its maker gave.
+    pub fn uses_server_identity(&self) -> bool {
+        match self {
+            LakeConfig::S3 { auth, .. } | LakeConfig::Athena { auth, .. } => auth == "credential_chain",
+            // S3 Tables and Glue catalogs are always read with it (`secret_sql`).
+            LakeConfig::IcebergRest { auth, endpoint_type, .. } => auth == "credential_chain" || endpoint_type != "rest",
+            LakeConfig::Lance { uri, auth, .. } => auth == "credential_chain" || uri.starts_with('/'),
+            _ => false,
+        }
+    }
+
     /// Refuse anything outside the allow-listed shapes.
     pub fn validate(&self) -> Result<()> {
         let auth_ok = |a: &str, allowed: &[&str]| -> Result<()> {
@@ -509,33 +698,40 @@ impl LakeConfig {
                 auth_ok(auth, &["token", "on_behalf_of"])
             }
             LakeConfig::Postgres { host, port, database, user, sslmode, ca_cert, write_user } => {
-                pg_host_ok(host)?;
-                if *port == 0 {
-                    bail!(crate::auth::bad_request("port is 1 to 65535"));
-                }
-                pg_name_ok(database, "database")?;
-                pg_name_ok(user, "user")?;
                 if let Some(w) = write_user {
                     pg_name_ok(w, "write_user")?;
                 }
-                if !matches!(sslmode.as_str(), "verify-full" | "disable") {
-                    bail!(crate::auth::bad_request("sslmode is verify-full (TLS with the certificate checked) or disable"));
-                }
-                if let Some(pem) = ca_cert {
-                    if pem.len() > 64 * 1024 || !pem.contains("-----BEGIN CERTIFICATE-----") {
-                        bail!(crate::auth::bad_request("ca_cert is one or more PEM certificates (-----BEGIN CERTIFICATE-----)"));
-                    }
-                }
-                Ok(())
+                database_ok(host, *port, database, user, sslmode, ca_cert.as_deref())
             }
+            LakeConfig::Mysql { host, port, database, user, sslmode, ca_cert } | LakeConfig::Redshift { host, port, database, user, sslmode, ca_cert } => database_ok(host, *port, database, user, sslmode, ca_cert.as_deref()),
+            LakeConfig::Adbc { .. } => super::adbc::validate(self),
             // Snowflake, BigQuery, Salesforce, Google Sheets, Excel online.
             other => super::connectors::validate(other),
         }
     }
 }
 
+/// The structured fields of a database the server signs in to with a password.
+fn database_ok(host: &str, port: u16, database: &str, user: &str, sslmode: &str, ca_cert: Option<&str>) -> Result<()> {
+    pg_host_ok(host)?;
+    if port == 0 {
+        bail!(crate::auth::bad_request("port is 1 to 65535"));
+    }
+    pg_name_ok(database, "database")?;
+    pg_name_ok(user, "user")?;
+    if !matches!(sslmode, "verify-full" | "disable") {
+        bail!(crate::auth::bad_request("sslmode is verify-full (TLS with the certificate checked) or disable"));
+    }
+    if let Some(pem) = ca_cert {
+        if pem.len() > 64 * 1024 || !pem.contains("-----BEGIN CERTIFICATE-----") {
+            bail!(crate::auth::bad_request("ca_cert is one or more PEM certificates (-----BEGIN CERTIFICATE-----)"));
+        }
+    }
+    Ok(())
+}
+
 /// A Postgres host: a DNS name or an IP address, nothing else (no scheme, user, port or path).
-fn pg_host_ok(host: &str) -> Result<()> {
+pub(crate) fn pg_host_ok(host: &str) -> Result<()> {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return Ok(());
     }
@@ -549,7 +745,7 @@ fn pg_host_ok(host: &str) -> Result<()> {
 }
 
 /// A Postgres database or role name as a structured field: 1 to 63 plain characters.
-fn pg_name_ok(s: &str, what: &str) -> Result<()> {
+pub(crate) fn pg_name_ok(s: &str, what: &str) -> Result<()> {
     if s.is_empty() || s.len() > 63 || !s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.$".contains(c)) {
         bail!(crate::auth::bad_request(format!("{what} {s:?} must be 1 to 63 letters, digits, _, -, . or $")));
     }
@@ -565,10 +761,14 @@ pub fn create(store: &Store, space: &str, name: &str, config: &LakeConfig, secre
 /// [`create`] with a Postgres write credential (its password, sealed apart from the read one).
 pub fn create_with(store: &Store, space: &str, name: &str, config: &LakeConfig, secret: Option<&LakeSecret>, write: Option<&LakeSecret>, by: &str) -> Result<LakeConnection> {
     config.validate()?;
+    check_identity(config)?;
     check_network(config)?;
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         bail!(crate::auth::bad_request("name the connection (1 to 100 characters)"));
+    }
+    if write.is_some() && config.is_read_only() {
+        bail!(crate::auth::bad_request("tables of this kind of connection are read only, so it takes no write credential"));
     }
     if write.is_some() && !config.is_linked() {
         bail!(crate::auth::bad_request("only connections whose tables are linked into workbooks take a write credential"));
@@ -596,6 +796,9 @@ pub fn create_with(store: &Store, space: &str, name: &str, config: &LakeConfig, 
 /// refresh token from a consent).
 pub fn set_write_credential(store: &Store, id: &str, user: Option<&str>, write: Option<&LakeSecret>) -> Result<LakeConnection> {
     let conn = get(store, id)?.ok_or_else(|| crate::auth::not_found("connection not found"))?;
+    if conn.config.is_read_only() {
+        bail!(crate::auth::bad_request("tables of this kind of connection are read only, so it takes no write credential"));
+    }
     if !conn.config.is_linked() {
         bail!(crate::auth::bad_request("only connections whose tables are linked into workbooks have a write credential"));
     }
@@ -696,7 +899,8 @@ pub struct ReaderJob {
     pub config: LakeConfig,
     #[serde(default)]
     pub secret: Option<LakeSecret>,
-    /// `list` (namespaces and tables), `pin` (resolve the current snapshot), `query`.
+    /// `list` (namespaces and tables), `pin` (resolve the current snapshot), `query`, or
+    /// `derive` (run `sql` over local Parquet files, `tables`; no network).
     pub action: String,
     /// The Iceberg table (`namespace.table`) or the S3 sub-path/glob, for pin and query.
     #[serde(default)]
@@ -719,6 +923,9 @@ pub struct ReaderJob {
     /// The key hash masks use (set with `masks`).
     #[serde(default)]
     pub mask_key: Option<String>,
+    /// For `derive`: each table's name and its Parquet file, next to `out`.
+    #[serde(default)]
+    pub tables: Vec<(String, PathBuf)>,
 }
 
 /// What the reader answers.
@@ -839,7 +1046,34 @@ pub fn run_reader_job(job: &ReaderJob) -> ReaderReply {
     }
 }
 
+/// Run a query over the Parquet files of a read, in the reader process: a stranger's SQL gets
+/// a memory limit, a deadline, and an engine that can reach only the read's own directory.
+fn derive(job: &ReaderJob) -> Result<ReaderReply> {
+    let out = job.out.clone().ok_or_else(|| anyhow!("no output file"))?;
+    let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
+    let sql = job.sql.clone().ok_or_else(|| anyhow!("no query"))?;
+    let conn = duckdb::Connection::open_in_memory()?;
+    let _ = conn.execute_batch("SET TimeZone = 'UTC';");
+    conn.execute_batch(&format!(
+        "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;
+         SET memory_limit = '2GB'; SET temp_directory = {}; SET allowed_directories = [{}]; SET enable_external_access = false;",
+        sql_lit(&dir.join("spill").to_string_lossy()),
+        sql_lit(&dir.to_string_lossy())
+    ))?;
+    for (name, file) in &job.tables {
+        conn.execute_batch(&format!("CREATE VIEW main.{} AS SELECT * FROM read_parquet({});", alephgrid_core::sql::ident(name), sql_lit(&file.to_string_lossy())))?;
+    }
+    let to = sql_lit(&out.to_string_lossy());
+    // The line break ends a comment the query may close with.
+    conn.execute_batch(&format!("SET lock_configuration = true; COPY (SELECT * FROM ({sql}\n) LIMIT {}) TO {to} (FORMAT parquet);", job.limit.max(1)))?;
+    let rows = conn.query_row(&format!("SELECT count(*) FROM read_parquet({to})"), [], |r| r.get::<_, i64>(0))? as u64;
+    Ok(ReaderReply { ok: true, error: None, snapshot: None, files: None, rows, columns: vec![], listing: None })
+}
+
 fn reader_inner(job: &ReaderJob) -> Result<ReaderReply> {
+    if job.action == "derive" {
+        return derive(job);
+    }
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch("SET autoinstall_known_extensions = false; SET autoload_known_extensions = false; SET allow_community_extensions = false; SET allow_unsigned_extensions = false;")?;
     if let Some(d) = &job.extension_dir {
@@ -1018,6 +1252,7 @@ pub fn reader_main() -> Result<()> {
 /// Run a job in a fresh reader process with a cleared environment (plus what the AWS
 /// credential chain needs when the connection uses it) and a time limit.
 pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
+    check_identity(&job.config)?;
     // Again before each job: a name may resolve elsewhere now than when it was added.
     let config = job.config.clone();
     tokio::task::spawn_blocking(move || check_network(&config)).await??;
@@ -1048,41 +1283,72 @@ pub async fn run_job(job: &ReaderJob) -> Result<ReaderReply> {
             None => crate::auth::bad_request(format!("{e:#}")),
         });
     }
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("reader").env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let chain = matches!(&job.config, LakeConfig::S3 { auth, .. } | LakeConfig::Lance { auth, .. } | LakeConfig::IcebergRest { auth, .. } if auth == "credential_chain");
-    if chain {
-        for k in ["HOME", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN"] {
-            if let Ok(v) = std::env::var(k) {
-                cmd.env(k, v);
-            }
-        }
-    }
-    let input = serde_json::to_vec(job)?;
-    let reply = tokio::task::spawn_blocking(move || -> Result<ReaderReply> {
-        let mut child = cmd.spawn().context("starting the reader")?;
-        child.stdin.take().ok_or_else(|| anyhow!("reader stdin"))?.write_all(&input)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(JOB_SECONDS);
-        loop {
-            if child.try_wait()?.is_some() {
-                break;
-            }
-            if std::time::Instant::now() > deadline {
-                let _ = child.kill();
-                bail!("the lake read took longer than {JOB_SECONDS} s and was stopped");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        let out = child.wait_with_output()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        serde_json::from_str(text.lines().last().unwrap_or("")).with_context(|| format!("the reader failed: {}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("")))
-    })
-    .await??;
+    spawn_reader(job).await
+}
+
+/// The reader process itself, for jobs whose network was checked or that need none.
+pub(crate) async fn spawn_reader(job: &ReaderJob) -> Result<ReaderReply> {
+    let chain = job.action != "derive" && matches!(&job.config, LakeConfig::S3 { auth, .. } | LakeConfig::Lance { auth, .. } | LakeConfig::IcebergRest { auth, .. } if auth == "credential_chain");
+    let keep: &[&str] = if chain {
+        &["HOME", "AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_AUTHORIZATION_TOKEN"]
+    } else {
+        &[]
+    };
+    let env = keep.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    let text = run_child("reader", env, serde_json::to_vec(job)?).await?;
+    let reply: ReaderReply = serde_json::from_str(&text).context("the reader stopped before it answered")?;
     if !reply.ok {
         bail!(crate::auth::bad_request(reply.error.clone().unwrap_or_else(|| "the lake read failed".into())));
     }
     Ok(reply)
+}
+
+/// The program that runs reader jobs, when it is not this one (tests run the server inside
+/// their own program).
+pub static READER_PROGRAM: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Run `alephgrid <command>` as a child with only `env` as its environment, `input` on its stdin
+/// and [`JOB_SECONDS`] to finish. Returns the last line it wrote to stdout.
+pub(crate) async fn run_child(command: &'static str, env: Vec<(String, String)>, input: Vec<u8>) -> Result<String> {
+    let exe = match READER_PROGRAM.get() {
+        Some(p) => p.clone(),
+        None => std::env::current_exe()?,
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg(command).env_clear().envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut child = cmd.spawn().context("starting the reader")?;
+        // Its output is read while it runs: a long answer would fill the pipe and stop it.
+        fn drain(from: Option<impl std::io::Read + Send + 'static>) -> std::thread::JoinHandle<String> {
+            std::thread::spawn(move || {
+                let mut bytes = Vec::new();
+                if let Some(mut f) = from {
+                    let _ = f.read_to_end(&mut bytes);
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        }
+        let (out, err) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let sent = child.stdin.take().ok_or_else(|| anyhow!("reader stdin"))?.write_all(&input);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(JOB_SECONDS);
+        while child.try_wait()?.is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("the read took longer than {JOB_SECONDS} s and was stopped");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+        match out.lines().last().filter(|l| !l.trim().is_empty()) {
+            Some(line) => Ok(line.to_string()),
+            None => {
+                tracing::warn!("a reader stopped without an answer (sent: {}): {}", sent.is_ok(), err.lines().last().unwrap_or(""));
+                bail!(crate::auth::bad_request("the read stopped before it finished"))
+            }
+        }
+    })
+    .await?
 }
 
 // ------------------------------------------------------------------ handles
@@ -1107,38 +1373,10 @@ pub struct Handle {
     pub created_at: u64,
 }
 
-/// Read a lake source pinned to its current (or a given) version into a new handle.
-#[allow(clippy::too_many_arguments)]
-pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>, agent_label: Option<alephgrid_core::Label>) -> Result<(Handle, Vec<Value>)> {
-    if conn.config.is_linked() {
-        bail!(crate::auth::bad_request(
-            "this source is read through linked tables: a person links the table into a workbook, then it is read like any table"
-        ));
-    }
-    if let Some(q) = &sql {
-        // The server's SQL policy: one read-only SELECT, no file, network or system functions.
-        let parser = duckdb::Connection::open_in_memory()?;
-        alephgrid_core::sqlpolicy::check_select(&parser, &["src".to_string()], q).map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
-    }
-    // An agent reads the connection through its column labels (lakelabels.rs).
-    let (masks, mask_key) = match agent_label {
-        Some(max) => {
-            let (s, c) = (state.clone(), conn.id.clone());
-            tokio::task::spawn_blocking(move || -> Result<(Vec<super::lakelabels::LakeMask>, Option<String>)> {
-                let m = super::lakelabels::masks_for(&s.auth.store, &c, max)?;
-                let key = (!m.is_empty()).then(|| super::lakelabels::mask_key(&s.auth.store, &c));
-                Ok((m, key))
-            })
-            .await??
-        }
-        None => (Vec::new(), None),
-    };
-    let dir = handles_dir(&state.config.data_dir);
-    std::fs::create_dir_all(&dir)?;
-    let id = crate::auth::random_id();
-    let out = dir.join(format!("{id}.parquet"));
-    // On-behalf-of (E10): the person's own short-lived credentials, never the connection's.
-    let (config, secret) = match &conn.config {
+/// What a job on `conn` signs in with: its sealed credential, or for `on_behalf_of` short-lived
+/// credentials of the person (`subject`) themselves.
+pub(crate) async fn credentials_for(state: &crate::state::Shared, conn: &LakeConnection, subject: Option<String>) -> Result<(LakeConfig, Option<LakeSecret>)> {
+    Ok(match &conn.config {
         LakeConfig::S3 { region, bucket, prefix, endpoint, auth, role_arn } if auth == "on_behalf_of" => {
             let subject = subject.ok_or_else(|| crate::auth::forbidden("read this connection: it reads as a person, and none is behind this request"))?;
             let issuer = state.auth.config.public_url.clone().ok_or_else(|| crate::auth::bad_request("on-behalf-of reads need --public-url (the issuer AWS trusts)"))?;
@@ -1175,7 +1413,41 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
             )
         }
         _ => (conn.config.clone(), { let (s, c) = (state.clone(), conn.id.clone()); tokio::task::spawn_blocking(move || secret_of(&s.auth.store, &c)).await?? }),
+    })
+}
+
+/// Read a lake source pinned to its current (or a given) version into a new handle.
+#[allow(clippy::too_many_arguments)]
+pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: Option<String>, sql: Option<String>, snapshot: Option<String>, by: &str, subject: Option<String>, agent_label: Option<alephgrid_core::Label>) -> Result<(Handle, Vec<Value>)> {
+    if conn.config.is_linked() {
+        bail!(crate::auth::bad_request(
+            "this source is read through linked tables: a person links the table into a workbook, then it is read like any table"
+        ));
+    }
+    if let Some(q) = &sql {
+        // The server's SQL policy: one read-only SELECT, no file, network or system functions.
+        let parser = duckdb::Connection::open_in_memory()?;
+        alephgrid_core::sqlpolicy::check_select(&parser, &["src".to_string()], q).map_err(|e| crate::auth::bad_request(format!("{e:#}")))?;
+    }
+    // An agent reads the connection through its column labels (lakelabels.rs).
+    let (masks, mask_key) = match agent_label {
+        Some(max) => {
+            let (s, c) = (state.clone(), conn.id.clone());
+            tokio::task::spawn_blocking(move || -> Result<(Vec<super::lakelabels::LakeMask>, Option<String>)> {
+                let m = super::lakelabels::masks_for(&s.auth.store, &c, max)?;
+                let key = (!m.is_empty()).then(|| super::lakelabels::mask_key(&s.auth.store, &c));
+                Ok((m, key))
+            })
+            .await??
+        }
+        None => (Vec::new(), None),
     };
+    let dir = handles_dir(&state.config.data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let id = crate::auth::random_id();
+    let out = dir.join(format!("{id}.parquet"));
+    // On-behalf-of (E10): the person's own short-lived credentials, never the connection's.
+    let (config, secret) = credentials_for(state, conn, subject).await?;
     let job = ReaderJob {
         jti: crate::auth::random_id(),
         config,
@@ -1189,6 +1461,7 @@ pub async fn query(state: &crate::state::Shared, conn: &LakeConnection, source: 
         limit: MAX_ROWS,
         masks: masks.clone(),
         mask_key,
+        tables: vec![],
     };
     let reply = run_job(&job).await?;
     if !out.starts_with(&dir) || !out.exists() {
@@ -1292,6 +1565,32 @@ pub mod routes {
         write_secret: Option<super::LakeSecret>,
     }
 
+    /// An ADBC connection makes the server run a native driver, and some connections read with
+    /// the server's own identity: only an administrator of the server adds one or tries its
+    /// settings (on one's own computer, that is its user).
+    fn server_admin(p: &Principal, config: &super::LakeConfig) -> anyhow::Result<()> {
+        if config.is_adbc() && !p.is_instance_admin() {
+            return Err(crate::auth::forbidden("add ADBC connections: only an administrator of this server can"));
+        }
+        if config.uses_server_identity() && !p.is_instance_admin() {
+            return Err(crate::auth::forbidden("use this server's own AWS identity or disk in a connection: only an administrator of this server can. Give the connection its own keys instead"));
+        }
+        Ok(())
+    }
+
+    /// Times a minute one person may try connections. A test makes the server call a name the
+    /// person chose, so it is not a tool for trying many.
+    const TESTS_PER_MINUTE: u32 = 10;
+
+    fn count_test(state: &Shared, p: &Principal) -> anyhow::Result<()> {
+        state.lake_tests.check_at_most(&p.actor(), crate::auth::now_ms(), TESTS_PER_MINUTE).map_err(|left| {
+            anyhow::Error::new(crate::quota::QuotaExceeded {
+                kind: crate::quota::QuotaKind::Jobs,
+                message: format!("You tried {TESTS_PER_MINUTE} connections in a minute. Try again in {} seconds.", left.div_ceil(1000).max(1)),
+            })
+        })
+    }
+
     /// `POST /api/spaces/{id}/lake {name, config, secret?, write_secret?}` (owners, people only).
     pub async fn create(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
         Ok(Json(
@@ -1300,6 +1599,7 @@ pub mod routes {
                     return Err(crate::auth::forbidden("add lake connections with a token"));
                 }
                 let (space, _) = state.auth.require_space(&p, &id, Cap::ManageSpace)?;
+                server_admin(&p, &b.config)?;
                 if b.write_secret.is_some() {
                     state.auth.require_recent_auth(&p, "give a connection a write credential")?;
                 }
@@ -1360,12 +1660,49 @@ pub mod routes {
         Ok(StatusCode::NO_CONTENT)
     }
 
+    #[derive(Deserialize)]
+    pub struct TestBody {
+        config: super::LakeConfig,
+        #[serde(default)]
+        secret: Option<super::LakeSecret>,
+    }
+
+    /// `POST /api/spaces/{id}/lake/test {config, secret?}`: try settings before they are kept.
+    /// Answers what they reach; nothing is stored, and the secret is not written anywhere
+    /// (owners, people only). The settings meet the same checks as a connection's: structured
+    /// fields, and no address this server must not contact.
+    pub async fn test_settings(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<TestBody>) -> ApiResult<Json<Value>> {
+        crate::ops::authorize_risk(&p, crate::ops::Risk::Write, crate::ops::Mode::Commit)?;
+        let (s, pp, i) = (state.clone(), p.clone(), id.clone());
+        let config = b.config;
+        let (space, config) = blocking(move || {
+            if !pp.is_person() {
+                return Err(crate::auth::forbidden("test lake connections with a token"));
+            }
+            let (space, _) = s.auth.require_space(&pp, &i, Cap::ManageSpace)?;
+            server_admin(&pp, &config)?;
+            config.validate()?;
+            count_test(&s, &pp)?;
+            Ok((space, config))
+        })
+        .await?;
+        let kind = config.kind();
+        let files = config.is_files();
+        let job = super::ReaderJob { jti: crate::auth::random_id(), config: config.clone(), secret: b.secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0, masks: vec![], mask_key: None, tables: vec![] };
+        let answer = super::run_job(&job).await;
+        state.auth.audit(&p, "lake_connection_tested", Some(&space.org_id), Some(&id), None, json!({ "kind": kind, "ok": answer.is_ok() }));
+        let listing = answer?.listing.unwrap_or_default();
+        let listing = if files { json!(crate::governance::sourceread::file_entries(&config, &listing)) } else { listing };
+        Ok(Json(json!({ "ok": true, "listing": listing })))
+    }
+
     /// `POST /api/spaces/{id}/lake/{conn}/test`: list what the connection reaches (owners).
     pub async fn test(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, conn)): Path<(String, String)>) -> ApiResult<Json<Value>> {
         let (s, pp, i, c) = (state.clone(), p.clone(), id.clone(), conn.clone());
         let (c, secret) = blocking(move || {
             s.auth.require_space(&pp, &i, Cap::ManageSpace)?;
             let c = super::get(&s.auth.store, &c)?.filter(|x| x.space_id == i).ok_or_else(|| crate::auth::not_found("connection not found"))?;
+            count_test(&s, &pp)?;
             let secret = super::secret_of(&s.auth.store, &c.id)?;
             Ok((c, secret))
         })
@@ -1376,7 +1713,7 @@ pub mod routes {
             let subject = crate::governance::broker::subject_of(&p, None);
             return Ok(Json(crate::governance::connectors::test(&state, &c, subject.as_deref()).await?));
         }
-        let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0, masks: vec![], mask_key: None };
+        let job = super::ReaderJob { jti: crate::auth::random_id(), config: c.config.clone(), secret, action: "list".into(), source: None, snapshot: None, sql: None, out: None, extension_dir: Some(state.config.data_dir.join("extensions")), limit: 0, masks: vec![], mask_key: None, tables: vec![] };
         let r = super::run_job(&job).await?;
         let mut v = json!({ "ok": true, "listing": r.listing });
         if let (super::LakeConfig::Postgres { write_user: Some(user), .. }, true) = (&c.config, c.has_write_credential) {
@@ -1410,6 +1747,55 @@ mod network_tests {
 
     fn pg(host: &str, sslmode: &str) -> LakeConfig {
         serde_json::from_value(serde_json::json!({ "kind": "postgres", "host": host, "database": "app", "user": "reader", "sslmode": sslmode })).unwrap()
+    }
+
+    /// Without accounts, on this computer: its own databases, by address, however it is spelled.
+    #[test]
+    fn own_databases_are_reached_only_by_a_server_without_accounts() {
+        use std::net::ToSocketAddrs;
+        let ip = |s: &str| vec![s.parse::<std::net::IpAddr>().unwrap()];
+        let accounts = PostgresReach { any: false, own: false };
+        let own = PostgresReach { any: false, own: true };
+        for a in ["127.0.0.1", "127.8.9.1", "10.0.0.5", "172.16.0.9", "192.168.1.20", "::1", "fd12:3456::1", "::ffff:127.0.0.1", "::ffff:10.0.0.5", "::127.0.0.1"] {
+            let e = accounts.check("db", &ip(a), true).unwrap_err().to_string();
+            assert!(e.contains("private, loopback or link-local") && e.contains("--allow-private-lake-endpoints"), "{a}: {e}");
+            assert!(own.check("db", &ip(a), true).is_ok() && own.check("db", &ip(a), false).is_ok(), "{a}");
+        }
+        // Never without the operator: metadata services, link-local, and what is no host at all.
+        for a in ["169.254.169.254", "::ffff:169.254.169.254", "fe80::1", "fd00:ec2::254", "0.0.0.0", "::", "100.64.0.1", "224.0.0.1", "64:ff9b::7f00:1"] {
+            assert!(own.check("db", &ip(a), true).is_err(), "{a}");
+        }
+        // A name with one address outside is refused whole; no TLS never leaves the network.
+        assert!(own.check("db", &[ip("10.0.0.5"), ip("169.254.169.254")].concat(), true).is_err());
+        assert!(own.check("db", &[ip("10.0.0.5"), ip("8.8.8.8")].concat(), false).is_err());
+        assert!(own.check("db", &ip("8.8.8.8"), false).is_err() && own.check("db", &ip("8.8.8.8"), true).is_ok());
+        // Other spellings the system understands resolve first, then meet the same check.
+        for host in ["localhost", "2130706433", "0x7f000001", "127.1"] {
+            let Ok(found) = (host, 5432).to_socket_addrs() else { continue };
+            let found: Vec<std::net::IpAddr> = found.map(|a| a.ip()).collect();
+            assert!(found.is_empty() || accounts.check(host, &found, true).is_err(), "{host} as {found:?}");
+        }
+    }
+
+    /// MySQL and Redshift meet every check a Postgres connection meets.
+    #[test]
+    fn mysql_and_redshift_meet_the_same_address_rule() {
+        for (kind, port) in [("mysql", 3306), ("redshift", 5439)] {
+            let config = |host: &str, sslmode: &str| -> LakeConfig { serde_json::from_value(serde_json::json!({ "kind": kind, "host": host, "database": "app", "user": "reader", "sslmode": sslmode })).unwrap() };
+            for host in ["mysql://db.example.com", "user@db.example.com", "db.example.com:3306", "db.example.com/app", ""] {
+                assert!(config(host, "verify-full").validate().is_err(), "{kind} {host}");
+            }
+            assert!(config("db.example.com", "prefer").validate().is_err(), "TLS is verify-full or off");
+            assert!(config("db.example.com", "verify-full").validate().is_ok());
+            assert_eq!(serde_json::to_value(config("db.example.com", "verify-full")).unwrap()["port"], port);
+            for host in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::1", "fd00::1"] {
+                assert!(check_network(&config(host, "verify-full")).is_err(), "{kind} {host}");
+            }
+            assert!(check_network(&config("8.8.8.8", "disable")).is_err(), "{kind} without TLS");
+            assert!(check_network(&config("8.8.8.8", "verify-full")).is_ok());
+            let c = config("8.8.8.8", "verify-full");
+            assert!(c.is_linked() && c.is_read_only() && !c.has_write_user() && !c.uses_server_identity(), "{kind}");
+        }
     }
 
     #[test]

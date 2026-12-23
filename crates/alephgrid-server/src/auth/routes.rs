@@ -249,7 +249,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
         };
     }
     let s = state.clone();
-    let presented = super::session_secret(&headers).map(str::to_string);
+    let presented = super::session_secret(headers).map(str::to_string);
     let signed = blocking(move || {
         let user = oidc_user(&s, &claims)?;
         s.auth.store.idp_seen(&user.id)?;

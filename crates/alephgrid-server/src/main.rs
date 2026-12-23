@@ -110,7 +110,7 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_UNSAFE_NO_AUTH")]
     unsafe_no_auth: bool,
 
-    /// With --auth local, let every program on this machine change data, as before 0.2.0.
+    /// With --auth local, let every program on this machine change data, as before 0.5.0.
     /// Without it, changes need the local session that only the browser the server opened
     /// (or `alephgrid open`) gets; other loopback clients only read.
     #[arg(long, env = "ALEPHGRID_UNSAFE_TRUST_LOOPBACK")]
@@ -225,6 +225,18 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_DISABLE_SQL")]
     disable_sql: bool,
 
+    /// Turn the built-in assistant off. It runs on the key a person enters for a model provider
+    /// and sends nothing without one; with this flag no key can be entered and no request is
+    /// ever made to a provider. Agents that connect over MCP are not affected.
+    #[arg(long, env = "ALEPHGRID_NO_ASSISTANT")]
+    no_assistant: bool,
+
+    /// Groups of screens to show beyond the spreadsheet, comma separated: review, governance,
+    /// warehouses, teams, or all. This only shows or hides; what each person may do is checked
+    /// on every request either way.
+    #[arg(long, env = "ALEPHGRID_FEATURES", value_delimiter = ',')]
+    features: Vec<String>,
+
     /// Let service tokens made as `editor` before this release keep changing data, for one
     /// release. Without it every service token only reads, because only people change data
     /// and decide on what agents propose. Each change such a token makes is recorded in the
@@ -256,6 +268,20 @@ struct Cli {
     /// internal services or the cloud metadata address.
     #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_LAKE_ENDPOINTS")]
     allow_private_lake_endpoints: bool,
+
+    /// Let administrators of a server with accounts add lake connections that use what the
+    /// server itself can reach: its own AWS identity (credential_chain, S3 Tables, Glue) and
+    /// Lance datasets on its disk. Off by default: everything its role can read would be open
+    /// to the space the connection is in.
+    #[arg(long, env = "ALEPHGRID_ALLOW_LAKE_SERVER_IDENTITY")]
+    allow_lake_server_identity: bool,
+
+    /// An ADBC driver this server may load, as NAME=PROTOCOL:PATH: a name people see, how the
+    /// driver is addressed (postgresql or flight_sql) and the absolute path of its library.
+    /// Repeat the flag, or separate entries with commas. A driver is native code that runs as
+    /// this server's user, so name only libraries you trust. None by default.
+    #[arg(long = "adbc-driver", env = "ALEPHGRID_ADBC_DRIVERS", value_name = "NAME=PROTOCOL:PATH", value_delimiter = ',')]
+    adbc_drivers: Vec<String>,
 
     /// The server's Google OAuth client, for connecting Google accounts to Google Sheets
     /// connections (a web client whose redirect URI is <public URL>/api/lake/oauth/callback).
@@ -614,6 +640,7 @@ async fn main() -> Result<()> {
         Some("diagnose") => return diagnose_command(),
         Some("open") => return open_command(),
         Some("reader") => return alephgrid_server::governance::lake::reader_main(),
+        Some("arrow-reader") => return alephgrid_server::governance::adbc::reader_main(),
         Some("extensions") => {
             let dir = std::env::args().skip(2).collect::<Vec<_>>().windows(2).find(|w| w[0] == "--dir").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| PathBuf::from("./alephgrid-data/extensions"));
             return alephgrid_server::governance::lake::install_extensions(&dir);
@@ -715,7 +742,7 @@ async fn main() -> Result<()> {
     let _selfcheck = alephgrid_server::governance::selfcheck::start(&state);
     let backups = alephgrid_server::backup::start_schedule(&state);
     // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
-    let _sources = alephgrid_server::governance::sources::start_schedule(&state);
+    let _sources = alephgrid_server::governance::refreshes::start(&state);
     // Settling applies whose control side a crash or a lost request left open, at start and
     // every 30 seconds (governance/intents.rs).
     let _intents = alephgrid_server::governance::intents::start(&state);
@@ -741,7 +768,7 @@ async fn main() -> Result<()> {
         open_path = format!("w/{}", h.meta.lock().unwrap().id);
     }
     if let Some(rows) = cli.demo_rows {
-        let h = state.create("Demo: US flights", &default_space)?;
+        let h = state.create("US flights", &default_space)?;
         let started = std::time::Instant::now();
         let info = h.with_engine(|wb| wb.create_demo_table(rows))?;
         tracing::info!("generated {} demo rows in {:.1?}", info.row_count, started.elapsed());
@@ -893,12 +920,21 @@ fn build_config(cli: &Cli) -> Result<Config> {
         oidc,
         bootstrap,
         allowed_hosts,
-        master_key: master_key_source(&cli)?,
+        master_key: master_key_source(cli)?,
         trust_loopback: cli.unsafe_trust_loopback,
         legacy_writing_tokens: cli.legacy_writing_tokens,
         allow_static_agent_tokens_remote: cli.allow_static_agent_tokens_remote,
     };
     config.allow_sql = !cli.disable_sql;
+    config.assistant = !cli.no_assistant;
+    // Development builds: a program on this machine answers instead of the provider.
+    #[cfg(debug_assertions)]
+    if let Some(port) = std::env::var("ALEPHGRID_ASSISTANT_STAND_IN").ok().and_then(|p| p.parse::<u16>().ok()) {
+        eprintln!("the assistant talks to a stand-in on port {port} of this machine, not to a provider");
+        config.assistant_stand_in = Some(std::sync::Arc::new(alephgrid_server::governance::assistant::provider::Anthropic::stand_in(port)));
+    }
+    config.features = alephgrid_server::state::parse_features(&cli.features)?;
+    alephgrid_server::governance::adbc::allow(alephgrid_server::governance::adbc::parse_drivers(&cli.adbc_drivers)?);
     if let Some(node) = &cli.cluster_node {
         if cli.cluster_peers.is_empty() {
             anyhow::bail!("--cluster-node needs --cluster-peers");
@@ -909,6 +945,12 @@ fn build_config(cli: &Cli) -> Result<Config> {
         }
     }
     alephgrid_server::governance::lake::ALLOW_PRIVATE_ENDPOINTS.store(cli.allow_private_lake_endpoints, std::sync::atomic::Ordering::Relaxed);
+    alephgrid_server::governance::lake::ALLOW_SERVER_IDENTITY.store(cli.auth == AuthMode::Local || cli.allow_lake_server_identity, std::sync::atomic::Ordering::Relaxed);
+    // One person on their own computer, not reachable from elsewhere: their own databases may
+    // be linked. Behind a proxy, in a cluster, with accounts, or with every local program
+    // trusted, a connection could reach what its maker cannot, so the operator decides.
+    let own_computer = cli.auth == AuthMode::Local && loopback && !cli.unsafe_trust_loopback && public_url.is_none() && cli.cluster_node.is_none();
+    alephgrid_server::governance::lake::ALLOW_OWN_POSTGRES.store(own_computer, std::sync::atomic::Ordering::Relaxed);
     {
         use alephgrid_server::governance::outbound::{OAuthClient, SaasOAuth};
         let client = |id: &Option<String>, secret: &Option<String>| match (id, secret) {
@@ -1165,7 +1207,7 @@ async fn health_command() -> Result<()> {
 
 /// `alephgrid mcp [--url URL] [--token TOKEN]`: MCP over stdio for local agent clients.
 #[derive(Parser, Debug)]
-#[command(name = "alephgrid mcp", about = "Connect an MCP client over stdio to a running Alephgrid server (read-only agent connection).")]
+#[command(name = "alephgrid mcp", about = "Connect an MCP client over stdio to a running Alephgrid server (an agent connection: it reads, and writes where its scopes and the workbook allow).")]
 struct McpCli {
     /// The server's address.
     #[arg(long, env = "ALEPHGRID_URL", default_value = "http://127.0.0.1:7878")]

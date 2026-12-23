@@ -100,6 +100,7 @@ fn iso(ms: u64) -> String {
 }
 
 /// `(external id, SCIM groups as (id, name))` of a user.
+#[allow(clippy::type_complexity)]
 fn scim_extra(state: &Shared, user: &str) -> anyhow::Result<(Option<String>, Vec<(String, String)>)> {
     state.auth.store.txn(|c| {
         let ext: Option<String> = c.query_row("SELECT scim_external_id FROM users WHERE id = ?", params![user], |r| r.get(0)).optional()?.flatten();

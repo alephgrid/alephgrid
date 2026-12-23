@@ -96,6 +96,8 @@ async fn every_response_carries_a_request_id() {
     let id = res.headers().get("x-request-id").expect("a request id").to_str().unwrap().to_string();
     assert_eq!(id.len(), 16, "{id}");
     assert!(id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+    let config: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(config["python"], serde_json::json!({ "available": false, "reason": "not_set_up" }), "no runtime was given");
     let other = srv.http.get(srv.url("/api/config")).send().await.unwrap();
     assert_ne!(other.headers()["x-request-id"].to_str().unwrap(), id, "ids are per request");
 
