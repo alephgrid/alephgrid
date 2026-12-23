@@ -76,6 +76,8 @@ test("the title row names an agent once it has called, and its button opens the 
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT i AS n FROM range(3) r(i)" });
   await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
   await page.goto(`${server.url}/w/${wb}`);
+  // What the agent does is told to pages that are connected, so the page connects first.
+  await expect(page.locator(".toolbar[data-open]")).toBeVisible();
   const pill = page.locator(".agent-pill");
   await expect(pill).toHaveText("Connect agent");
   const made = await fetch(`${server.url}/api/agents`, { method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" },

@@ -76,6 +76,8 @@ test("a key, a question, a change that waits, and the switch", async ({ page }) 
   await page.keyboard.press("Enter");
   await expect(panel.getByRole("button", { name: "orders!A1:B2" })).toBeVisible();
   await expect(panel.locator(".chat-answer img, .chat-answer a")).toHaveCount(0);
+  // The words are there before the turn ends, and nothing is sent until it has.
+  await expect(panel.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 
   plays.push([{ type: "tool_use", id: "t1", name: "delete_rows", input: { table: "orders", rows: "2:4", label: "Remove three orders" } }], [{ type: "text", text: "It waits for you." }]);
   await panel.getByLabel("Message to the assistant").fill("Remove the first three");

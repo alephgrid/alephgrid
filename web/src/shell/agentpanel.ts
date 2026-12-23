@@ -575,7 +575,9 @@ export class AgentPanel {
       before && waiting.length ? el("p", { class: "agent-count" }, "Still waiting from before") : null,
       waiting.length > 1 ? el("p", { class: "agent-count" }, `${formatCount(waiting.length)} changes wait for you`) : null,
       ...waiting.map((w, i) => this.card(w, i === 0))]);
-    this.put("may", [f?.writing, this.draft, owner], () => [this.permission()]);
+    // While the setting is open, only the person's own choice draws it again: the agent's work draws
+    // the panel at any moment, and would take away what is typed, the message or a running Save.
+    this.put("may", this.draft ? ["open", this.draft.mode, owner] : [f?.writing, owner], () => [this.permission()]);
     const doing = this.doing();
     this.put("now", [doing, viewer], () => this.now(doing));
     this.put("feed", [f?.steps, [...this.problems], this.marks.length > 0, viewer, new Date().toDateString()], () => [this.changes()]);

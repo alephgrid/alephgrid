@@ -9,7 +9,7 @@ const server = new Server([], {}, false);
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-type Reply = { status?: string; reason?: string; error?: string };
+type Reply = { status?: string; reason?: string; error?: string; rows?: unknown[][] };
 let calls = 0;
 const agent = (workbook: string, key: string) => async (name: string, args: Record<string, unknown> = {}): Promise<Reply> => {
   const n = ++calls;
@@ -175,6 +175,8 @@ test("a person decides what waits, in words that name the act", async ({ page })
     await goTo(page, "H2");
     await page.keyboard.type("123");
     await page.keyboard.press("Enter");
+    // The edit is with the server before the person approves: the two go by different ways.
+    await expect.poll(async () => (await call("read_range", { sheet: "orders", range: "H2" })).rows).toEqual([["123"]]);
     await again.getByRole("button", { name: "Overwrite 1,500 cells" }).click();
     await expect(panel.getByRole("region", { name: "Not applied: Overwrites 1,500 cells in orders!G1:K300" })).toContainText("Nothing was changed.");
   });
@@ -209,6 +211,35 @@ test("Stop, Resume and the setting change what the agent may do", async ({ page 
   await expect(panel).toContainText("Every change waits for you");
   expect((await call("write_cells", { sheet: "orders", start: "G3", values: [[1]], label: "One cell" })).status).toBe("waiting");
   await expect(card("Fills 1 empty cell in orders!G3")).toContainText("In this workbook every change waits for you.");
+});
+
+test("the open setting keeps what was typed, and its message, while the agent works", async ({ page }) => {
+  const { call, panel } = await withAgent(page, "Setting");
+  const limit = panel.getByRole("spinbutton"), problem = panel.getByRole("alert");
+  /** The agent writes a cell, and the panel has drawn the step. */
+  const works = async (start: string, label: string) => {
+    expect((await call("write_cells", { sheet: "orders", start, values: [[1]], label })).status).toBe("applied");
+    await expect(panel.getByRole("button", { name: `Undo: ${label}` })).toBeVisible();
+  };
+  await panel.getByRole("button", { name: "Change what agents may do here" }).click();
+
+  await limit.fill("");
+  await works("G2", "While it is empty");
+  await expect(limit).toHaveValue("");
+  await expect(limit).toBeFocused();
+
+  await limit.fill("5000");
+  await panel.getByRole("button", { name: "Save" }).click();
+  await expect(problem).toContainText("from 0 to 1,000");
+  await works("G3", "While the message shows");
+  await expect(problem).toContainText("from 0 to 1,000");
+  await expect(limit).toHaveValue("5000");
+  await expect(limit).toBeFocused();
+
+  await limit.fill("20");
+  await works("G4", "Before it is stored");
+  await panel.getByRole("button", { name: "Save" }).click();
+  await expect(panel).toContainText("up to 20 overwritten cells");
 });
 
 test("the panel is remembered for the workbook, with its width", async ({ page }) => {
