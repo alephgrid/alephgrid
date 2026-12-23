@@ -9,7 +9,7 @@ import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./
 import type { TrustView } from "./trust";
 import type { Approval, BudgetUsage, Check, CheckResult, CitedRows, CoveredTable, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum, TrustBar, UnreadRows } from "./protocol";
 
-/** How a changeset is approved under the space's rules (docs/GOVERNED_SCALE_PLAN.md B3). */
+/** How a changeset is approved under the space's rules (docs/TEAMS.md). */
 export type ChangesetPolicy = {
   /** The rule that applies now; null: one person decides. */
   rule: { id: string; name: string; action: RuleAction; approvals?: number; role?: SpaceRole; max_rows?: number; sample?: SampleRule | null; trust?: TrustBar | null; require_read?: boolean | null; digest: string } | null;
@@ -36,7 +36,7 @@ export type SampleRowView = {
   amount?: number | null; certain?: boolean;
 };
 
-/** The sampled check of a change (docs/GOVERNED_SCALE_PLAN.md G1). `drawn` false: the rule asks for one, none was drawn yet. */
+/** The sampled check of a change (docs/TEAMS.md). `drawn` false: the rule asks for one, none was drawn yet. */
 export type SampleView = {
   required: true; drawn: boolean; planned: number; terms: SampleRule;
   table?: string; population?: number; sampled?: number; strata?: Stratum[]; strata_column?: string | null;

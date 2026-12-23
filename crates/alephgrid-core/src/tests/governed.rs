@@ -1,4 +1,4 @@
-//! Track F of docs/GOVERNED_SCALE_PLAN.md in the engine: key figures before and after a
+//! Evidence and key figures (docs/MCP.md) in the engine: key figures before and after a
 //! change, valuations over its diff, scratch reverts that never write, and what moved a
 //! premise's tables.
 

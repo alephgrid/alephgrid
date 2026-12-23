@@ -14,8 +14,8 @@
 //! Digest rules: updated and deleted rows are identified by `_rf_id` (stable); inserted rows
 //! by their values only (their ids are assigned at run time). `_rf_ord` is never part of it.
 //!
-//! Capture cost follows the size of the change, not of the table (docs/GOVERNED_SCALE_PLAN.md
-//! A1). Each target gets a [`Scope`]: an `UPDATE` or `DELETE` copies only the rows it targets
+//! Capture cost follows the size of the change, not of the table.
+//! Each target gets a [`Scope`]: an `UPDATE` or `DELETE` copies only the rows it targets
 //! (the change copies them itself, after its condition was evaluated and before it writes);
 //! an `INSERT` or appended rows copy nothing, the new rows being those at or above the table's
 //! id counter; a new table copies nothing. Only what cannot be scoped copies the whole table,
@@ -520,8 +520,8 @@ impl Workbook {
     }
 
     /// [`Self::preview_change`] for a proposal: the effect with the workbook's key figures
-    /// before and after the change, and `valuations` over its diff (docs/GOVERNED_SCALE_PLAN.md
-    /// F2, F3). Figures are computed before the change on this connection, outside the
+    /// before and after the change, and `valuations` over its diff (docs/MCP.md).
+    /// Figures are computed before the change on this connection, outside the
     /// transaction (one that runs out of time is reported as too expensive and not computed
     /// again), and after it inside the transaction. Nothing is written.
     pub fn preview_change_measured(&mut self, actor: &str, op: &ChangeOp, sample: usize, valuations: &[crate::figures::Valuation]) -> Result<Effect> {
@@ -883,7 +883,7 @@ impl Workbook {
     }
 
     /// [`Self::apply_changeset`] for a change to a linked table that writes back to its source
-    /// (docs/GOVERNED_SCALE_PLAN.md E2). The capture collects every row the change writes, by
+    /// (docs/OPERATIONS.md). The capture collects every row the change writes, by
     /// key ([`crate::sources::WritebackRows`]). Once the effect equals the reviewed one, every
     /// check passes and the changeset is marked applied inside the workbook's transaction,
     /// `commit` writes those rows to the source in one source transaction and commits it; only

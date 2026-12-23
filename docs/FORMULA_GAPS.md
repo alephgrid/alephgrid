@@ -1,5 +1,8 @@
 # Formula compatibility gaps
 
+Every function with its test result is in the [scoreboard](FORMULA_SCOREBOARD.md). This page holds the
+reasons: which differences are accepted, what the choice rests on, and what is not verified.
+
 Pinned engine: IronCalc 0.9.1 with the local `alephgrid-compat-1` patch (29 October 2026).
 The six original desired-result regressions now pass and run without ignores. The coercion
 matrix (30 October 2026) found seven more differences: one is patched (LEFT/RIGHT/MID numeric
@@ -7,7 +10,7 @@ text counts), two were wrong expectations corrected from observed Excel output (
 of an empty cell), and four are accepted date-system gaps (below).
 See [patch provenance and removal conditions](../vendor/ironcalc_base/ALEPHGRID_PATCHES.md).
 The table below preserves the original unpatched observations. This resolves those
-specific defects, not complete P0 certification or all Excel compatibility.
+specific defects, not all Excel compatibility.
 
 Use the catalog fixture: A1:A4 = 1, 2, 2, 4; B1:B4 = 10, 20, 30, 40;
 C1:C4 = alpha, beta, beta, gamma. All cases were reproduced through Alephgrid's
@@ -44,17 +47,17 @@ as proof of scalar parity. The expected result remains an explicit product contr
 CARGO_INCREMENTAL=0 cargo test --workspace --lib tests::catalog -j 1
 ```
 
-All 277 catalog cases run (273 verified, 4 accepted gaps checked to still differ), alongside
+All 351 catalog cases run (347 verified, 4 accepted gaps checked to still differ), alongside
 dedicated regressions and a 23-case boundary suite checked before and after reopening. The added XLOOKUP support covers
-one-dimensional inline lookup arrays and equally shaped inline/range results;
-multi-column result spills and range-lookup/inline-result combinations remain outside
-this patch. Binary searches retain IronCalc's sorted-input precondition.
+one-dimensional inline lookup arrays and equally shaped inline/range results. Since
+23 December 2026 it also returns whole rows or columns of the return range
+([UPSTREAM.md](UPSTREAM.md#corrected-results)). Binary searches retain IronCalc's sorted-input precondition.
 
 Before removing the local patch, reproduce on current upstream, check existing issues,
 and prepare focused upstream tests/proposals. Adopt an upstream release only after
-these regressions pass. No upstream issue or PR was submitted by this change.
+these regressions pass. No upstream issue or PR has been submitted.
 TEXTJOIN scalar empty-string behavior remains an Alephgrid contract pending independent
-evidence from Excel. Broader coercion/argument-mode certification remains open.
+evidence from Excel.
 
 ## Coercion matrix gaps (30 October 2026)
 

@@ -1,4 +1,4 @@
-// Workbook controls of governed changes (docs/GOVERNED_SCALE_PLAN.md track B), in the
+// Workbook controls of governed changes (docs/TEAMS.md), in the
 // Redline and Ledger style of review: tie-out checks every changeset must pass, and period
 // locks no change may touch. Editors add, change and remove checks; people who decide on
 // changes lock and unlock periods (each with a receipt and a proof anyone can verify).

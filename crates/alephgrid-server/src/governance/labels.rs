@@ -1,4 +1,4 @@
-//! Column labels over HTTP (docs/GOVERNED_SCALE_PLAN.md, C1). Anyone who may read a workbook
+//! Column labels over HTTP (docs/MCP.md). Anyone who may read a workbook
 //! sees its labels; people who may edit it set them, as a change in its history. Tokens never
 //! set them (`ops::authorize_risk`), and agents never reach this API at all: an agent
 //! connection's token works only at `/mcp`.

@@ -1,4 +1,4 @@
-//! Earned trust and the overwrite guard (docs/GOVERNED_SCALE_PLAN.md G2).
+//! Earned trust and the overwrite guard (docs/TEAMS.md).
 //!
 //! Every writer (an agent connection, a person, a sync) earns a record per column from what
 //! happened to what it wrote:

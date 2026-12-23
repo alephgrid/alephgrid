@@ -1083,7 +1083,7 @@ pub fn parse_features(list: &[String]) -> Result<Vec<String>> {
     Ok(FEATURES.iter().filter(|f| all || on.iter().any(|n| n == *f)).map(|f| f.to_string()).collect())
 }
 
-/// Default daily read budget of an agent connection: rows (docs/GOVERNED_SCALE_PLAN.md, C2).
+/// Default daily read budget of an agent connection: rows (docs/MCP.md).
 pub const DEFAULT_AGENT_READ_ROWS: u64 = 1_000_000;
 /// Default daily read budget of an agent connection: bytes (1 GB).
 pub const DEFAULT_AGENT_READ_BYTES: u64 = 1_000_000_000;

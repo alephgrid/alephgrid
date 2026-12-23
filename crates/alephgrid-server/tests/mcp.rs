@@ -661,7 +661,7 @@ async fn evaluation_of_analytical_questions() {
     server.stop().await;
 }
 
-/// Track C (docs/GOVERNED_SCALE_PLAN.md): columns above a connection's label reach the agent
+/// Labels and read budgets (docs/MCP.md): columns above a connection's label reach the agent
 /// masked in every read; its proposals may not use them; raising the label shows them and
 /// retires old result handles; the daily read budget answers the read that uses it up and
 /// refuses the next one.
@@ -729,7 +729,7 @@ async fn labels_mask_agent_reads_and_budgets_stop_them() {
     assert!(usage["alerted_at"].is_number(), "one alert for the day: {usage}");
 }
 
-/// Track F (docs/GOVERNED_SCALE_PLAN.md): what an agent read is the evidence of what it
+/// Evidence, key figures and exposure (docs/MCP.md): what an agent read is the evidence of what it
 /// proposes, and a change approved after that data moved goes stale and says so; a key figure
 /// shows what a change moves, explained by writer and recomputed without agents; an exposure
 /// budget refuses a proposal past its limit, counting the agent's other changes, and a

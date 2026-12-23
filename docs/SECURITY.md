@@ -236,7 +236,7 @@ every agent, or leave the assistant off.
 
 ## Linked sources and write-back
 
-Linked Postgres tables ([GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), track E) widen the
+Linked Postgres tables ([OPERATIONS.md](OPERATIONS.md#linked-postgres-tables)) widen the
 server's network surface. What holds:
 
 * **The engine stays offline.** Workbook engines never connect anywhere. The server reads the

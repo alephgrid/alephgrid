@@ -2568,8 +2568,8 @@ pub async fn usage(State(state): State<Shared>, Extension(p): Extension<Principa
     ))
 }
 
-/// `GET /api/agents/{id}/trust`: the connection's earned record per column (docs/GOVERNED_SCALE_PLAN.md
-/// G2): how often what it wrote was kept, rejected, reverted or overwritten by a person.
+/// `GET /api/agents/{id}/trust`: the connection's earned record per column (docs/TEAMS.md):
+/// how often what it wrote was kept, rejected, reverted or overwritten by a person.
 pub async fn trust(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     Ok(Json(
         blocking(move || {

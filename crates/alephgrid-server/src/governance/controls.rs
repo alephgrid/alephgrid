@@ -1,4 +1,4 @@
-//! Workbook controls of governed changes (docs/GOVERNED_SCALE_PLAN.md track B): tie-out
+//! Workbook controls of governed changes (docs/TEAMS.md): tie-out
 //! checks every changeset must pass (B1) and period locks no change may touch (B2). They live
 //! in the workbook (`alephgrid_core::checks`, `alephgrid_core::locks`); this module is their
 //! HTTP surface for people.

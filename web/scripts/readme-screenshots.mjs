@@ -1,4 +1,4 @@
-// Regenerates the README screenshots in assets/screenshots/ from the running product.
+// Takes screenshots of the running product into target/screenshots/ (not kept in git).
 //
 //   cargo build -p alephgrid-server && (cd web && npm run build)
 //   cd web && node scripts/readme-screenshots.mjs
@@ -22,7 +22,7 @@ import { chromium } from "@playwright/test";
 const here = fileURLToPath(new URL(".", import.meta.url));
 const root = resolve(here, "../..");
 const BIN = process.env.ALEPHGRID_BIN ?? join(root, "target/debug/alephgrid");
-const OUT = join(root, "assets/screenshots");
+const OUT = join(root, "target/screenshots");
 const VIEW = { width: 1440, height: 860 };
 
 const port = await new Promise((ok) => {

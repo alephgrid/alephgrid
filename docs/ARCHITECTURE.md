@@ -304,8 +304,8 @@ engine and policy versions) that `verify_result` recomputes. See [MCP.md](MCP.md
 ## Planned: connected data, clusters and extensions
 
 Not implemented. These are the design constraints for phases 10 (S3), 11 (Kubernetes) and E
-(extensions) in the [checklist](IMPLEMENTATION_CHECKLIST.md); prototypes and tests settle the
-details. What users get, and when, is in [ROADMAP.md](ROADMAP.md).
+(extensions); prototypes and tests settle the details. What users get, and when, is in
+[ROADMAP.md](ROADMAP.md).
 
 **Objects.** Organizations and spaces own membership, permissions, quotas and policy; they are not
 machines. A workbook keeps its id, data, revisions and pinned dependencies when its compute is

@@ -1,4 +1,4 @@
-// Column labels (docs/GOVERNED_SCALE_PLAN.md, C1): how sensitive a table column is. An agent
+// Column labels (docs/MCP.md): how sensitive a table column is. An agent
 // connection reads up to a highest label; columns above it reach the agent masked (empty, a
 // keyed hash, or the last four characters). People's own reads never change. Labels live in
 // the workbook, so they travel with it; editors set them, everyone who reads it sees them.

@@ -1,4 +1,4 @@
-// Linked tables (docs/GOVERNED_SCALE_PLAN.md track E, docs/CHANGE_TARGETS.md): a table or view
+// Linked tables (docs/OPERATIONS.md, docs/CHANGE_TARGETS.md): a table or view
 // of a Postgres, Snowflake or BigQuery connection, a Salesforce object, or a cell range of a
 // Google Sheets or Excel online sheet, read by the server into a workbook table. Editors link
 // and refresh them and set a refresh schedule; space owners turn write-back on, after which an

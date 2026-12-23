@@ -1,4 +1,4 @@
-// Approval rules of a space (docs/GOVERNED_SCALE_PLAN.md B3). An ordered list: the first rule
+// Approval rules of a space (docs/TEAMS.md). An ordered list: the first rule
 // that matches a changeset decides how it is approved (automatically within bounds, by N
 // people, or not at all). No rule: one person decides. Owners edit the list after a recent
 // sign-in; every save leaves a receipt with the digest of each rule.
@@ -58,7 +58,7 @@ function amountWords(a: AmountMatch): string {
 /** A typed amount (blank: undefined; commas allowed). */
 const amount = (s: string) => (s.trim() === "" ? undefined : Number(s.replace(/[,\s_]/g, "")));
 
-/** A sampled check in words (docs/GOVERNED_SCALE_PLAN.md G1). */
+/** A sampled check in words (docs/TEAMS.md). */
 function sampleWords(r: PolicyRule): string {
   const sm = r.sample;
   if (!sm) return "";

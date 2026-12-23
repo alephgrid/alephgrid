@@ -1,4 +1,4 @@
-//! Key figures on the server (docs/GOVERNED_SCALE_PLAN.md F2): pinning them, what each
+//! Key figures on the server (docs/MCP.md): pinning them, what each
 //! changeset moves (computed in the preview, `alephgrid_core::figures`), "explain the move"
 //! and the "AI-off view".
 //!

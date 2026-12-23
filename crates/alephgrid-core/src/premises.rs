@@ -1,4 +1,4 @@
-//! Premise pins: the evidence a changeset relied on (docs/GOVERNED_SCALE_PLAN.md F1).
+//! Premise pins: the evidence a changeset relied on (docs/MCP.md).
 //!
 //! Every read an agent makes in a run is recorded by the server as a [`Premise`]: what was
 //! read (normalized SQL, or a table page, or a sheet range), the tables it read with their

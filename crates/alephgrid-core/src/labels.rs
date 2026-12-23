@@ -1,4 +1,4 @@
-//! Column labels, and the masked views agents read through (docs/GOVERNED_SCALE_PLAN.md, C1).
+//! Column labels, and the masked views agents read through (docs/MCP.md).
 //!
 //! A table column carries a label: `public`, `internal`, `confidential` or `restricted`. A
 //! column without one is `internal`. Labels live in the workbook (`_rf_labels`, made by the

@@ -795,7 +795,7 @@ python3 tools/scoreboard/render.py
 ```
 
 The first command writes `target/scoreboard.json`. It does not fail when a case fails.
-The second command writes this page and the website's data.
+The second command writes this page.
 
 To change a case, edit it at its source and merge again with `tools/scoreboard/merge_cases.py`.
 Every case needs a source. Never copy an expected value from the engine.

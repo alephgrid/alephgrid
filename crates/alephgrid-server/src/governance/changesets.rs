@@ -14,7 +14,7 @@
 //! Write policy (§6.1): at most [`MAX_PENDING`] pending changesets per connection and
 //! [`MAX_ROWS`] rows touched per changeset; destructive operations cannot be proposed.
 //!
-//! Approval policy (docs/GOVERNED_SCALE_PLAN.md B3, [`super::policy`]): the space's rules
+//! Approval policy (docs/TEAMS.md, [`super::policy`]): the space's rules
 //! route each changeset. `block` refuses it at proposal; `auto_approve` applies it at
 //! proposal, decided by the rule (bounded); `require` asks for N different people and applies
 //! on the Nth approval. No rule: one person decides.
@@ -975,8 +975,8 @@ pub async fn batch_digests(state: &Shared, p: &Principal, items: &[(String, Stri
     Ok(out)
 }
 
-/// A person approves several pending changesets in one sign-off (docs/GOVERNED_SCALE_PLAN.md
-/// A2). Each one goes through exactly what a single approval does (rights, separation of
+/// A person approves several pending changesets in one sign-off (docs/TEAMS.md).
+/// Each one goes through exactly what a single approval does (rights, separation of
 /// duties, the space's rules, tie-out checks, period locks, the digest the person saw) and gets
 /// its own receipt. They are decided per workbook in the order they were proposed (workbooks in
 /// the order of their oldest changeset); the batch stops at the first one that is refused, goes

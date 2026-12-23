@@ -1,4 +1,4 @@
-//! The server's Postgres client for linked tables (docs/GOVERNED_SCALE_PLAN.md track E).
+//! The server's Postgres client for linked tables (docs/OPERATIONS.md).
 //!
 //! The workbook engine never reaches the network; this module, in the server, is the only code
 //! that talks to Postgres, and only with SQL it builds itself (people and agents never send SQL

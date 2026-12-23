@@ -1344,7 +1344,7 @@ a.nav-item { text-decoration: none; color: inherit; font-size: 13px; }
 .rl-num { text-align: right !important; font-variant-numeric: tabular-nums; }
 .rl-num .rl-new { margin: 0 -4px 0 0; }
 
-/* Sampled check (docs/GOVERNED_SCALE_PLAN.md G1): sampled rows in the redline's marks, each with a verdict. */
+/* Sampled check (docs/TEAMS.md): sampled rows in the redline's marks, each with a verdict. */
 .sample { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .sample .eyebrow { margin: 0; }
 .sample-lede { margin: 0; font-size: 13px; max-width: 72ch; }
@@ -1515,7 +1515,7 @@ a.nav-item { text-decoration: none; color: inherit; font-size: 13px; }
 .tour-card .inline-error { margin: 0; }
 .home-start-tools { display: inline-flex; gap: 4px; }
 
-/* Premise pins, key figures and exposure budgets (docs/GOVERNED_SCALE_PLAN.md track F). */
+/* Premise pins, key figures and exposure budgets (docs/MCP.md). */
 .fig-moves { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
 .fig-move { display: grid; gap: 4px; min-width: 160px; padding: 8px 12px; border: 1px solid var(--border); border-left: 3px solid var(--border-strong); border-radius: var(--radius); background: var(--bg); }
 .fig-move.fig-up { border-left-color: var(--diff-add); }

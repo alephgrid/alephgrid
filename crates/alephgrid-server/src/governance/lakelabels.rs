@@ -1,5 +1,4 @@
-//! Column labels for lake sources (docs/GOVERNED_SCALE_PLAN.md C1, carried to lake
-//! connections).
+//! Column labels for lake sources (docs/MCP.md).
 //!
 //! A space owner labels columns of a lake connection by name (`public`, `internal`,
 //! `confidential`, `restricted`, each with a mask: NULL, a keyed hash or the last four

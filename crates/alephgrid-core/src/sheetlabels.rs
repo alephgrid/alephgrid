@@ -1,4 +1,4 @@
-//! Labels on sheet ranges (docs/GOVERNED_SCALE_PLAN.md C1, carried to sheets).
+//! Labels on sheet ranges (docs/MCP.md).
 //!
 //! Values move from tables into sheets: a person pastes cells copied from a labelled column, or
 //! copies a labelled range to another sheet. A sheet range can carry a label and a mask like a

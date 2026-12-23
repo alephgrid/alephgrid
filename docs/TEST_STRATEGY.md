@@ -6,9 +6,8 @@ values, fault injection, randomized operation sequences checked against a simple
 and recovery checks. It does not claim SQLite's level of assurance. Coverage numbers and
 test counts are indicators, not proof.
 
-Per-task evidence lives beside each task in the
-[implementation checklist](IMPLEMENTATION_CHECKLIST.md); for phases 1–8 and F the contracts
-and recorded results are also in [TEST_MATRIX.md](TEST_MATRIX.md).
+For phases 1–8 and F the contracts and recorded results are in
+[TEST_MATRIX.md](TEST_MATRIX.md).
 
 ## Rules for every change
 

@@ -1,4 +1,4 @@
-//! Read budgets and the read audit of agent connections (docs/GOVERNED_SCALE_PLAN.md, C2).
+//! Read budgets and the read audit of agent connections (docs/MCP.md).
 //!
 //! Each connection may read a number of rows and bytes per day (UTC): the server's defaults
 //! (`--agent-read-rows-per-day`, `--agent-read-bytes-per-day`) or its own, set by a space

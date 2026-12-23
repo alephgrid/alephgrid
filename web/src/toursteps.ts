@@ -37,7 +37,7 @@ const sqlResult = () => $(".sql-results .result-table") ?? $(".sql-results .sql-
 const agentsButton = () => $('[data-tour="agents"]');
 const agentsDialog = () => $(".agents-dialog");
 const signOff = () => $(".dialog.signoff");
-/** A sampled check that still keeps Approve off (a space's rule asks for one, docs/GOVERNED_SCALE_PLAN.md G1). */
+/** A sampled check that still keeps Approve off (a space's rule asks for one, docs/TEAMS.md). */
 const sampling = () => !!$(".rv .sample") && !!$(".rv-bar-actions .btn-primary[disabled]");
 /** The sign-off asks the approver to confirm they checked every row. */
 const attest = () => $(".dialog.signoff input[type=checkbox]");
