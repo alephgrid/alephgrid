@@ -38,6 +38,8 @@ export class CommentsPane {
     if (sheet === null || this.closed) return;
     let all: CellComment[];
     try { all = await this.rpc.call("comments", { sheet }); } catch (e) { toastError(e, this.panel); return; }
+    // Another sheet is open now, and asks for its own.
+    if (this.host.sheet() !== sheet) return;
     this.host.changed(all);
     const threads = all.filter((c) => !c.parent);
     if (!threads.length) { this.list.replaceChildren(el("p", { class: "analyze-hint" }, "No comments on this sheet. Right-click a cell and choose Add comment.")); return; }
