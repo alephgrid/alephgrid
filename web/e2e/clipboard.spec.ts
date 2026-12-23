@@ -139,6 +139,144 @@ test("a filtered table copies only the rows it shows", async ({ page }) => {
   await expect.poll(() => copied(page)).toBe("Ada\t10\nGrace\t7");
 });
 
+// A filter is first seen through its event, and its own reply refreshes the sheet once more. The
+// selection made before either arrives belongs to the person: nothing may pull it back.
+for (const [when, eventsToo, first] of [["the rows are shown but the filter's reply is late", false, "A2:B3"], ["nothing of the filter has arrived yet", true, "A2:B5"]] as const) {
+  test(`a selection made while a filter runs stays: ${when}`, async ({ page }) => {
+    await recordClipboard(page);
+    const wb = await server.createWorkbook("Late filter");
+    await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\nKen,-1\n" });
+    let filter: number | null = null, released = false;
+    const late: (() => void)[] = [];
+    await page.routeWebSocket(/\/ws\//, (route) => {
+      const upstream = route.connectToServer();
+      route.onMessage((m) => {
+        const call = JSON.parse(String(m));
+        if (call.op === "table_view_set") filter = call.id;
+        upstream.send(m);
+      });
+      upstream.onMessage((m) => {
+        if (filter !== null && !released && (eventsToo || JSON.parse(String(m)).id === filter)) late.push(() => route.send(m));
+        else route.send(m);
+      });
+    });
+    await page.goto(`${server.url}/w/${wb}`);
+    await expect(page.getByRole("grid", { name: "Sheet people" })).toBeVisible();
+    await expect(page.locator(".cell-ref")).toHaveText("A2");
+    await filterBy(page, "amount", "is greater than or equal to", "0");
+    if (!eventsToo) await expect(page.locator(".footer")).toContainText("2 of 4 rows");
+    await expect.poll(() => late.length).toBeGreaterThan(0);
+    await page.locator(".grid-host").focus();
+    await page.keyboard.press("ControlOrMeta+a");
+    await expect(page.locator(".cell-ref")).toHaveText(first);
+    await expect(page.locator(".busy")).toHaveText("Filtering…");
+    released = true;
+    for (const send of late) send();
+    // The filter is done, and with it everything it does to the selection.
+    await expect(page.locator(".busy")).toBeHidden();
+    await expect(page.locator(".footer")).toContainText("2 of 4 rows");
+    await expect(page.locator(".cell-ref")).toHaveText(first);
+    await page.keyboard.press("ControlOrMeta+c");
+    await expect.poll(() => copied(page)).toBe("Ada\t10\nGrace\t7");
+  });
+}
+
+/** Hold back what the server answers to `op` from now on; `release` lets it through. */
+async function holdAnswers(page: Page, op: string) {
+  const ids = new Set<number>(), late: (() => void)[] = [];
+  let holding = false;
+  await page.routeWebSocket(/\/ws\//, (route) => {
+    const upstream = route.connectToServer();
+    route.onMessage((m) => {
+      const call = JSON.parse(String(m));
+      if (holding && call.op === op) ids.add(call.id);
+      upstream.send(m);
+    });
+    upstream.onMessage((m) => { if (holding && ids.has(JSON.parse(String(m)).id)) late.push(() => route.send(m)); else route.send(m); });
+  });
+  return {
+    start: () => { holding = true; },
+    held: () => expect.poll(() => late.length).toBeGreaterThan(0),
+    release: () => { holding = false; for (const send of late.splice(0)) send(); },
+  };
+}
+
+test("a selection made while a new column is read stays", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Late column");
+  await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\n" });
+  const answers = await holdAnswers(page, "sheets");
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A2");
+  await page.getByRole("button", { name: "Add column" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add column" });
+  await dialog.getByLabel("Name").fill("double");
+  await dialog.getByLabel("Formula (for formula columns)").fill("=[@amount]*2");
+  answers.start();
+  await dialog.getByRole("button", { name: "Add column" }).click();
+  await expect(dialog).toBeHidden();
+  await answers.held();
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Shift+ArrowDown");
+  await expect(page.locator(".cell-ref")).toHaveText("A3:A4");
+  answers.release();
+  // Once the new column can be copied, its refresh is over.
+  await expect.poll(async () => {
+    await page.keyboard.press("Shift+Space");
+    await page.keyboard.press("ControlOrMeta+c");
+    return copied(page);
+  }).toContain("-6");
+  await expect(page.locator(".cell-ref")).toContainText("A3:");
+});
+
+test("keys pressed while select-all waits for the server act on what it selects", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Late select-all"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_set", { sheet: 0, inputs: ["a", "b", "c", "d"].map((value, i) => ({ row: i >> 1, column: i % 2, value })) });
+  const block = async () => { const got = await cells(ws, 0, 2, 2); return [0, 1].map((r) => [0, 1].map((c) => got.content(r, c)).join("")).join(); };
+  const answers = await holdAnswers(page, "sheet_region");
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  const selectAll = async () => {
+    await go(page, "A1");
+    answers.start();
+    await page.keyboard.press("ControlOrMeta+a");
+  };
+  await selectAll();
+  await page.keyboard.press("ControlOrMeta+c");
+  await answers.held();
+  answers.release();
+  await expect.poll(() => copied(page)).toBe("a\tb\nc\td");
+  await expect(page.locator(".cell-ref")).toHaveText("A1:B2");
+  // Going to another cell gives the select-all up, and the keys that were meant for it.
+  await selectAll();
+  await page.keyboard.press("Delete");
+  await answers.held();
+  await page.locator(".grid-host").click({ position: { x: 350, y: 150 } });
+  await expect(page.locator(".cell-ref")).not.toHaveText("A1");
+  const there = await page.locator(".cell-ref").innerText();
+  answers.release();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(".cell-ref")).not.toHaveText(there);
+  expect(await block()).toBe("ab,cd");
+  // No answer: the keyboard comes back, and the Delete is dropped.
+  await selectAll();
+  await page.keyboard.press("Delete");
+  await expect(page.locator(".grid-note")).toContainText("Select all took too long");
+  answers.release();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(".cell-ref")).toHaveText("A2");
+  expect(await block()).toBe("ab,cd");
+  await selectAll();
+  await page.keyboard.press("Delete");
+  await answers.held();
+  answers.release();
+  await expect.poll(block).toBe(",");
+  ws.close();
+});
+
 // Hand-written after the HTML a desktop spreadsheet puts on the clipboard: number formats
 // and fonts in class rules (CSS-escaped), raw numbers in x:num, merged cells as colspan.
 const CLASS_RULES_HTML = `<html xmlns="http://www.w3.org/TR/REC-html40">

@@ -535,7 +535,10 @@ export class WorkbookScreen {
       setView: (area, view) => this.setView(area, view),
       hide: (c) => this.hideLines("columns", c, 1, true),
       added: async (table, column) => {
+        const before = this.grid.selection();
         await this.refreshSheet(true);
+        // Not when the user selected something or began to type meanwhile (see setView).
+        if (!sameRange(before, this.grid.selection()) || this.grid.editField()) return;
         const area = this.model.named(table);
         const i = area?.info.columns.findIndex((c) => c.name === column) ?? -1;
         if (area && i >= 0) this.grid.select({ r: this.grid.active.r, c: area.c0 + i });
@@ -2115,12 +2118,15 @@ export class WorkbookScreen {
     if (readOnly(this.role)) { this.refuse("Only an editor can sort or filter: everyone sees the same view."); return; }
     const old = area.info.view;
     const label = JSON.stringify(old.sort) !== JSON.stringify(view.sort) ? "Sorting…" : "Filtering…";
+    const before = this.grid.selection();
     this.busy(label);
     try {
       await this.rpc.request("table_view_set", { table: area.name, sort: view.sort, filters: view.filters, base_view_rev: area.info.view_rev },
         { onProgress: (pct) => this.busy(`${label} ${Math.round(pct)}%`) });
       await this.refreshSheet();
-      if (this.model.named(area.name)) {
+      // The new order starts at its first record, unless the user selected something or began to
+      // type while it was worked out: the reply then must not pull the selection back.
+      if (this.model.named(area.name) && sameRange(before, this.grid.selection()) && !this.grid.editField()) {
         this.grid.scrollToTop();
         this.grid.select({ r: Math.min(1, this.model.named(area.name)!.lastRow), c: this.model.at(this.grid.active.c)?.name === area.name ? this.grid.active.c : area.c0 });
       }
