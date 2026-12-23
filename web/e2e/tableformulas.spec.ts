@@ -117,7 +117,10 @@ test("a view sorted by a lookup column shows stale stored results while they are
   await page.getByRole("tab", { name: /orders/ }).click();
   await menuCommand(page, "Data", "Saved views…");
   await page.getByRole("menuitem", { name: /by customer/ }).click();
-  await expect.poll(() => shown(page, 1, 2), { timeout: 60_000 }).toContain("c000000");
+  // Wait for the sorted rows themselves: they are what builds the stored results that the edit
+  // below makes stale. The first record is c000000 in either order; the second is c007919 until
+  // the view is sorted, and c000000 after (ten orders for each customer).
+  await expect.poll(() => shown(page, 2, 2), { timeout: 60_000 }).toContain("c000000");
   const note = page.locator(".stale-note");
   await expect(note).toBeHidden();
   // Another session renames a customer: orders' results are recalculated in the background.
