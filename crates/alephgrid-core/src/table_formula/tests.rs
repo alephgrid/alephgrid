@@ -787,3 +787,21 @@ fn sheet_cells_are_refused_without_a_sheet_and_rewritten_in_place() {
     let refs: Vec<CellRef> = references(f).unwrap().into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell), _ => None }).collect();
     assert_eq!(refs, [at("P", 2, 2), at("P", 2, 2), at("p", 3, 3)]);
 }
+
+/// The long fuzz run's `A>{}` (23 Dec 2026). A Table column refuses an array constant; a sheet
+/// cell may hold one, so the references beside it are still found and moved, and its text stays.
+#[test]
+fn array_constants_are_refused_in_columns_and_followed_in_cells() {
+    let cols: Vec<(String, String)> = COLUMNS.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    for f in ["A>{}", "={}", "=[@n]*{1,2}"] {
+        let e = compile(f, &cols, "_rf_t_").unwrap_err();
+        assert!(e.message.contains("array constants are not available"), "{f}: {e}");
+        assert_eq!(parse(f).unwrap_err(), e, "{f}");
+        assert!(parse_cell(f, None).is_ok(), "{f}");
+        assert_eq!(shift_cells(f, 3, 1).unwrap(), None, "{f}");
+    }
+    assert!(matches!(references("A>{}").unwrap().as_slice(), [Reference::Table { table, .. }] if table == "A"));
+    assert_eq!(shift_cells("=SUM(P!B2*{1,2;\"P!B2\",4})", 3, 1).unwrap().unwrap(), "=SUM(P!C5*{1,2;\"P!B2\",4})");
+    // Without its closing brace neither reads it.
+    assert!(parse("A>{").is_err() && references("A>{").is_err());
+}

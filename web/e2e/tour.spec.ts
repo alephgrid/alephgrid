@@ -115,6 +115,25 @@ test("the tour walks from sample data to a signed, then reverted, agent change",
   await expect(card(page)).toHaveCount(0);
 });
 
+test("the card keeps keyboard focus when it is drawn again within a step", async ({ page }) => {
+  // The hub waits for the agents list: the card says so, then draws the step's own words.
+  let release = () => {};
+  const held = new Promise<void>((ok) => { release = ok; });
+  await page.route("**/api/agents", async (route) => { await held; await route.continue(); });
+  await page.goto(`${server.url}/?tour`);
+  await atStep(page, 1, "Bring in data");
+  await expect(card(page)).toContainText("Loading your workbooks…");
+  await expect(card(page)).toBeFocused();
+  await page.keyboard.press("Tab");
+  const skip = card(page).getByRole("button", { name: "Skip tour" });
+  await expect(skip).toBeFocused();
+  release();
+  await expect(card(page)).toContainText("Click “Sample: US flights”.");
+  await expect(skip).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Sample: US flights" })).toBeFocused();
+});
+
 test("keyboard, Escape, Help menu, command palette, reload and the screen a step is on", async ({ page }) => {
   const wb = await server.createWorkbook("Tour keys"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT i AS n, 'x' || i AS label FROM range(30) r(i)" });

@@ -335,6 +335,10 @@ class Tour {
       } else if (!ask && !waiting) {
         actions.push(btn(step.finish ? "Done" : "Next", "btn-primary", () => (step.finish ? this.end("done") : this.next())));
       }
+      // Drawing the card again (its screen finished loading, a count arrived) replaces its
+      // buttons, and the browser drops the focus of a button that goes.
+      const focused = document.activeElement;
+      const held = focused !== card && card.contains(focused) ? focused!.textContent : null;
       card.replaceChildren(
         el("p", { class: "tour-progress" }, `Step ${i + 1} of ${total}`),
         el("h2", { class: "tour-title", id: "tour-title" }, step.title),
@@ -347,6 +351,12 @@ class Tour {
           el("span", { class: "spacer" }),
           ...actions),
       );
+      // Within a step, focus stays on the same button, or on the card when that button is gone
+      // or disabled. A new step puts focus on the card (below).
+      if (held !== null && card.dataset.step === step.id) {
+        [...card.querySelectorAll("button")].find((b) => b.textContent === held)?.focus({ preventScroll: true });
+        if (!card.contains(document.activeElement)) card.focus({ preventScroll: true });
+      }
       card.dataset.step = step.id;
     }
     this.place(shownTarget);

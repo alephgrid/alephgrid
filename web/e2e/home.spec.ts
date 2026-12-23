@@ -121,6 +121,9 @@ test("a window that can only read says so and changes nothing", async ({ browser
 
 test("Get data that is cancelled or left leaves no workbook behind", async ({ page }) => {
   await page.goto(server.launchUrl());
+  // The page trades its one-use launch ticket for a session after it loads. Leaving before the
+  // answer arrives loses both, so wait until the window can make changes, as a person would.
+  await expect(page.locator(".hm-tile", { hasText: "Get data" })).toBeEnabled();
   await page.goto(`${server.url}/?in=trash`);
   await page.goto(server.url);
   const count = () => page.evaluate(async () => [(await (await fetch("/api/workbooks")).json()).length, (await (await fetch("/api/trash")).json()).length]);

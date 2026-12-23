@@ -91,16 +91,28 @@ fn formula_expr() -> impl Strategy<Value = String> {
 
 /// The table-formula parser and the functions built on it return a value or an error for
 /// any input; they never panic or hang.
+///
+/// There are two grammars. A Table column's formula is read by `parse`, which refuses ranges
+/// and array constants. A sheet cell's formula is read by `parse_cell`, which allows them, and
+/// so do the functions that follow references in either kind. Found by this target on
+/// 23 Dec 2026: `A>{}`, an array constant, which the target still expected both to refuse.
 #[test]
 fn table_formula_functions_are_total_on_any_text() {
     let columns = vec![("a".to_string(), "DOUBLE".to_string()), ("b".to_string(), "VARCHAR".to_string())];
     let input = prop_oneof![FORMULA_CHARS.prop_map(String::from), "\\PC{0,64}".prop_map(String::from), formula_expr()];
     fuzz("table_formula_any_text", input, |f| {
-        let parsed = table_formula::parse(&f).is_ok();
-        // references() and the rewriting functions agree with the parser on what parses.
-        prop_assert_eq!(table_formula::references(&f).is_ok(), parsed, "{:?}", f);
-        prop_assert_eq!(table_formula::shift_cells(&f, 3, -1).is_ok(), parsed, "{:?}", f);
-        let _ = table_formula::compile(&f, &columns, "_rf_fz_");
+        let in_column = table_formula::parse(&f);
+        let in_cell = table_formula::parse_cell(&f, None);
+        // references() and the rewriting functions agree with the cell parser on what parses.
+        prop_assert_eq!(table_formula::references(&f).is_ok(), in_cell.is_ok(), "{:?}", f);
+        prop_assert_eq!(table_formula::shift_cells(&f, 3, -1).is_ok(), in_cell.is_ok(), "{:?}", f);
+        let compiled = table_formula::compile(&f, &columns, "_rf_fz_");
+        match in_column {
+            // Whatever a column accepts, a cell reads the same way: no reference is missed.
+            Ok(ast) => prop_assert_eq!(Some(ast), in_cell.ok(), "{:?}", f),
+            // What only a cell may hold never becomes a column.
+            Err(e) => prop_assert_eq!(Some(e), compiled.err(), "{:?}", f),
+        }
         let _ = table_formula::rename_column(&f, "a", "new name");
         let _ = table_formula::qualify_cells(&f, "Data");
         let _ = table_formula::unqualify_cells(&f, "Data");
