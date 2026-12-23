@@ -1,66 +1,81 @@
 ---
 import SiteLayout from '../components/SiteLayout.astro';
+import Code from '../components/Code.astro';
+import Close from '../components/Close.astro';
+import { url, repo } from '../data/nav';
 
-const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const url = (p: string) => `${base}${p}`;
-const repo = 'https://github.com/alephgrid/alephgrid';
+const file = (path: string) => `${repo}/blob/main/${path}`;
+const dir = (path: string) => `${repo}/tree/main/${path}`;
 ---
 
-<SiteLayout title="Contribute to Alephgrid" description="Code, docs, tests and design contributions to the open-source Alephgrid spreadsheet.">
-  <main id="main">
-    <header class="ag-pagehead">
-      <div class="ag-container">
-        <h1>Contribute to Alephgrid</h1>
-        <p class="ag-lead">
-          Alephgrid is Apache-2.0 and developed in the open: a Rust server embedding DuckDB, an
-          Excel-compatible formula engine and a TypeScript canvas client. Code, documentation,
-          tests, bug reports and design review all count.
-        </p>
-        <div class="ag-actions" style="margin-top:1.75rem">
-          <a class="ag-button" href={`${repo}/blob/main/CONTRIBUTING.md`}>Read the contributing guide</a>
-          <a class="ag-button ag-secondary" href={`${repo}/issues`}>Browse open issues</a>
-        </div>
-      </div>
-    </header>
+<SiteLayout page title="Contribute to Alephgrid" description="Code, docs, tests and design contributions to the open-source Alephgrid spreadsheet.">
+  <header class="head">
+    <h1 class="h1">Contribute to Alephgrid</h1>
+    <p class="lead">Alephgrid is Apache-2.0 and developed in the open: a Rust server embedding DuckDB, an Excel-compatible formula engine and a TypeScript canvas client. Code, documentation, tests, bug reports and design review all count.</p>
+    <div class="act">
+      <a class="btn solid" href={file('CONTRIBUTING.md')}>Read the contributing guide</a>
+      <a class="btn" href={`${repo}/issues`}>Browse open issues</a>
+    </div>
+  </header>
 
-    <section class="ag-page-section" aria-labelledby="how-title">
-      <div class="ag-container">
-        <h2 id="how-title" class="sr-only">How to contribute</h2>
-        <div class="ag-topics">
-          <div>
-            <h3>Start here</h3>
-            <p>
-              Read the <a href={`${repo}/blob/main/CONTRIBUTING.md`}>contributing guide</a> and the
-              <a href={`${repo}/blob/main/CODE_OF_CONDUCT.md`}>code of conduct</a>, then build from
-              source with the <a href={url('/docs/getting-started/')}>getting-started guide</a>.
-            </p>
-          </div>
-          <div>
-            <h3>Find work</h3>
-            <p>
-              Browse <a href={`${repo}/issues`}>open issues</a>. A bug report with a workbook or
-              file that reproduces it is as valuable as a fix. The
-              <a href={`${repo}/blob/main/docs/SPREADSHEET_FEATURES.md`}>feature inventory</a>
-              shows what is shipped, partial or not planned.
-            </p>
-          </div>
-          <div>
-            <h3>Quality bar</h3>
-            <p>
-              Changes come with tests. The test strategy and CI setup are in the repository:
-              <a href={`${repo}/blob/main/docs/TEST_STRATEGY.md`}>TEST_STRATEGY.md</a> and
-              <a href={`${repo}/blob/main/docs/CI.md`}>CI.md</a>.
-            </p>
-          </div>
-          <div>
-            <h3>Security</h3>
-            <p>
-              Report vulnerabilities privately as described in
-              <a href={`${repo}/blob/main/SECURITY.md`}>SECURITY.md</a>, never in a public issue.
-            </p>
-          </div>
-        </div>
+  <section class="block" aria-labelledby="start">
+    <div class="side"><h2 id="start">Start here</h2><p>Rust 1.89 or newer and Node 20 or newer. The first build takes several minutes.</p></div>
+    <div class="body">
+      <p class="txt">Read the <a href={file('CONTRIBUTING.md')}>contributing guide</a> and the <a href={file('CODE_OF_CONDUCT.md')}>code of conduct</a>, then build from source. The <a href={url('/docs/getting-started/')}>getting started guide</a> has the next steps.</p>
+      <div data-sel="out"><Code label="build commands" lines={['$ git clone \\', '    https://github.com/alephgrid/alephgrid', '$ cd alephgrid', '$ (cd web && npm install && npm run build)', '$ cargo build --release', '$ ./target/release/alephgrid']} /></div>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="code">
+    <div class="side"><h2 id="code">How the code is laid out</h2><p>One repository. Data logic lives in the engine, and the server carries requests to it.</p></div>
+    <div class="body">
+      <div class="map" data-sel="out">
+        <div class="node"><h3><a href={dir('web')}>Web client</a></h3><code>web/</code><p>TypeScript. Draws the grid, takes your input and fetches rows as you scroll.</p></div>
+        <div class="node out"><h3>Your agent</h3><code>not in this repository</code><p>Any MCP client. Its tools read or propose.</p></div>
+        <p class="wire">HTTP and WebSocket</p>
+        <p class="wire">MCP</p>
+        <div class="node wide"><h3><a href={dir('crates/alephgrid-server')}>Server</a></h3><code>crates/alephgrid-server</code><p>The program you start. It serves HTTP, WebSocket and MCP, handles <span class="nb">sign-in</span> and roles, and checks that every operation is allowed.</p></div>
+        <p class="wire">Function calls</p>
+        <p class="wire">Function calls</p>
+        <div class="node"><h3><a href={dir('crates/alephgrid-core')}>Engine</a></h3><code>crates/alephgrid-core</code><p>Tables, sheets, formulas, history and undo. A plain library with no HTTP. One DuckDB file per workbook.</p></div>
+        <div class="node"><h3>Auth <span class="chip">Preview</span></h3><code>crates/alephgrid-auth</code><p>Derives keys and hashes stored secrets. No HTTP and no database, so it can be tested alone.</p></div>
       </div>
-    </section>
-  </main>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="find">
+    <div class="side"><h2 id="find">Find work</h2><p>A bug report with a file that reproduces it is as valuable as a fix.</p></div>
+    <div class="body">
+      <ul class="dl" data-sel="out">
+        <li><span>Open issues</span><p><a href={`${repo}/issues`}>Browse the issues</a> on GitHub, or report a bug with a workbook or file that shows it.</p></li>
+        <li><span>Feature inventory</span><p><a href={file('docs/SPREADSHEET_FEATURES.md')}>SPREADSHEET_FEATURES.md</a> shows what is shipped, partial or not planned.</p></li>
+        <li><span>Formula gaps</span><p><a href={file('docs/FORMULA_GAPS.md')}>FORMULA_GAPS.md</a> lists the cases where a function gives a different answer.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="bar">
+    <div class="side"><h2 id="bar">Quality bar</h2><p>Changes come with tests. A bug fix starts with a test that fails.</p></div>
+    <div class="body">
+      <p class="txt">Run these before you open a pull request. The browser tests need Google Chrome.</p>
+      <div data-sel="out"><Code label="test commands" lines={['$ cargo test --workspace', '$ cargo clippy --workspace --all-targets \\', '    -- -D warnings', '$ (cd web && npm run build)', '$ cargo build -p alephgrid-server', '$ (cd web && npm run e2e)']} /></div>
+      <ul class="dl">
+        <li><span>Test strategy</span><p><a href={file('docs/TEST_STRATEGY.md')}>TEST_STRATEGY.md</a> says what is tested, and where.</p></li>
+        <li><span>CI setup</span><p><a href={file('docs/CI.md')}>CI.md</a> describes the checks and how they run.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="security">
+    <div class="side"><h2 id="security">Security</h2><p>Report vulnerabilities privately, never in a public issue.</p></div>
+    <div class="body">
+      <ul class="dl" data-sel="out">
+        <li><span>Where</span><p>On GitHub, open the repository’s Security tab and choose Report a vulnerability.</p></li>
+        <li><span>What to send</span><p>What you found, the version or commit, and the steps or a small workbook that shows it.</p></li>
+        <li><span>What happens</span><p>A reply within 3 working days, and an assessment with a planned fix date within <span class="nb">10 working days.</span> <a href={file('SECURITY.md')}>Read the security policy</a></p></li>
+      </ul>
+    </div>
+  </section>
+
+  <Close title="Use it first, then change it" />
 </SiteLayout>

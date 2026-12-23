@@ -92,7 +92,7 @@
       "url": "https://github.com/alephgrid/alephgrid/pkgs/container/alephgrid",
       "image": "ghcr.io/alephgrid/alephgrid:0.1.0",
       "digest": "sha256:79a50f06726585c2cb0ef5b34713f6acaa82a64473fade2e1dd5b07daae4bf74",
-      "notes": "runs as uid 10001; accounts sign-in by default"
+      "notes": "runs as UID 10001; sign-in is on by default"
     },
     {
       "id": "homebrew",

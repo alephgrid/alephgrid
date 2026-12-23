@@ -1,0 +1,29 @@
+---
+import SiteLayout from '../components/SiteLayout.astro';
+import { url, repo } from '../data/nav';
+
+const rows = [
+  ['Install', '/install/', 'One command, or a download'],
+  ['Getting started', '/docs/getting-started/', 'Install, import a file, write a formula'],
+  ['Releases', '/releases/', 'What is in 0.1.0, and what comes next'],
+  ['Blog', '/blog/', 'Notes from the project'],
+];
+---
+
+<SiteLayout page title="Page not found | Alephgrid" description="This page does not exist. Links to the install page, the docs, the releases and the blog.">
+  <header class="head">
+    <h1 class="h1">This page does not exist</h1>
+    <p class="lead">The address may have changed, or it may have a typo. Try one of these pages.</p>
+    <div class="act">
+      <a class="btn solid" href={url('/')}>Go to the home page</a>
+      <a class="btn" href={`${repo}/issues`}>Report a broken link</a>
+    </div>
+  </header>
+  <table class="lost" data-sel>
+    <caption class="sr">Pages that exist</caption>
+    <tbody>
+      <tr class="at"><th aria-hidden="true">404</th><td>#REF!</td><td>The page you asked for</td></tr>
+      {rows.map(([name, to, what], i) => <tr><th aria-hidden="true">{405 + i}</th><td><a href={url(to)}>{name}</a></td><td>{what}</td></tr>)}
+    </tbody>
+  </table>
+</SiteLayout>

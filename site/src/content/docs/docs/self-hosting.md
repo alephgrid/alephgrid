@@ -16,7 +16,8 @@ then `docker logs alephgrid | grep setup` for the one-time setup code. A Helm ch
 ## The short version
 
 ```bash
-./target/release/alephgrid --auth accounts --public-url https://grid.example.com
+./target/release/alephgrid --auth accounts \
+  --public-url https://grid.example.com
 ```
 
 - `--auth local` (the default) means no sign-in and loopback only — for your own machine.

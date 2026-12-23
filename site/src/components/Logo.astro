@@ -1,0 +1,8 @@
+---
+// The wordmark. The light version shows only where a page offers the light theme (docs, blog).
+import dark from '../assets/alephgrid-horizontal-inverse.svg?url';
+import light from '../assets/alephgrid-horizontal-primary.svg?url';
+const { both = false, alt = '' } = Astro.props;
+---
+<img class={both ? 'logo-dark' : undefined} src={dark} width="129" height="28" alt={alt} />
+{both && <img class="logo-light" src={light} width="129" height="28" alt={alt} />}

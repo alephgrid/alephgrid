@@ -37,8 +37,9 @@ on CircleCI and never builds the site.
 - `src/data/releases.json` is the single source of truth for install/download UI. A channel shows
   as ready **only** when `published: true` with real artifacts; never make a channel look ready by
   editing page copy.
-- No fabricated stats, logos, sponsor lists or benchmark counters. Screenshots are real product
-  screenshots: copies of `assets/screenshots/` in `src/assets/`.
+- No fabricated stats, logos, sponsor lists or benchmark counters. Pictures are captures of
+  the real app in `src/assets/home/`. A picture of unreleased work carries the `Preview` mark,
+  which is explained once under the hero buttons. Drop the mark when the version ships.
 - The support page carries no payment link until a verified funding recipient exists.
 
 ## Content layout
@@ -46,5 +47,10 @@ on CircleCI and never builds the site.
 - `src/pages/*.astro` — landing, install, releases, contribute, support (marketing chrome).
 - `src/content/docs/docs/**` — documentation (Starlight chrome, sidebar in `astro.config.mjs`).
 - `src/content/docs/blog/**` — blog posts (starlight-blog; add `title`, `date`, `authors`, `excerpt`).
-- Brand: tokens in `src/styles/custom.css` (light paper/forest/emerald; dark neutral charcoal —
-  green only as accent), Manrope in `src/fonts/` (OFL license alongside).
+- `src/components/` — header, footer and code boxes used by every page; `docs/` holds the Starlight
+  overrides (header, theme, page frame, phone menu).
+- Styles: `src/styles/tokens.css` (colours, fonts, spacing), `chrome.css` (header and footer),
+  `site.css` (marketing pages), `custom.css` (docs and blog). Black and white with one emerald
+  accent. Dark by default; the docs also offer light.
+- Fonts: Geist and Geist Mono in `src/fonts/`, with their OFL licence.
+- Share picture: edit `scripts/og.html`, then `node scripts/make-og.mjs`.

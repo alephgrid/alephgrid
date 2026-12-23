@@ -10,8 +10,11 @@ use Docker or WSL). Every option, with downloads and checksums, is on the
 [install page](../../install/).
 
 ```bash
-npx alephgrid          # npm (also pnpm dlx, yarn dlx, bunx)
-uvx alephgrid          # PyPI (also pipx install alephgrid, pip install alephgrid)
+# npm (also pnpm dlx, yarn dlx, bunx)
+npx alephgrid
+
+# PyPI (also pipx install, pip install)
+uvx alephgrid
 ```
 
 ## Or build from source
@@ -19,8 +22,11 @@ uvx alephgrid          # PyPI (also pipx install alephgrid, pip install alephgri
 Requires **Rust 1.89+** and **Node 20+**.
 
 ```bash
-git clone https://github.com/alephgrid/alephgrid && cd alephgrid
-(cd web && npm install && npm run build)   # build the UI
+git clone \
+  https://github.com/alephgrid/alephgrid
+cd alephgrid
+# build the UI
+(cd web && npm install && npm run build)
 cargo build --release
 ./target/release/alephgrid
 ```
@@ -30,8 +36,11 @@ The first build compiles DuckDB from source, which takes several minutes.
 ## Launch
 
 ```bash
-alephgrid flights.parquet          # opens http://127.0.0.1:7878 with the file loaded
-alephgrid --demo-rows 10000000     # or 10M generated rows
+# opens the file at http://127.0.0.1:7878
+alephgrid flights.parquet
+
+# or 10M generated rows
+alephgrid --demo-rows 10000000
 ```
 
 Use `npx alephgrid …` or `uvx alephgrid …` the same way, or `./target/release/alephgrid …` for

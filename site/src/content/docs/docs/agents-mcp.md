@@ -20,7 +20,8 @@ person to approve it.
    **Streamable HTTP** (clients that speak it, such as Claude Code):
 
    ```sh
-   claude mcp add --transport http alephgrid http://127.0.0.1:7878/mcp \
+   claude mcp add --transport http alephgrid \
+     http://127.0.0.1:7878/mcp \
      --header "Authorization: Bearer agc_…"
    ```
 

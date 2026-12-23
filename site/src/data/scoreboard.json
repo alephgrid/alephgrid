@@ -1,0 +1,4617 @@
+{
+ "comment": "Written by tools/scoreboard/render.py from the scoreboard test. Do not edit by hand.",
+ "engine": "IronCalc 0.9.1",
+ "totals": {
+  "functions": 574,
+  "states": {
+   "pass": 536,
+   "fail": 0,
+   "known-gap": 1,
+   "disputed-only": 3,
+   "stub": 0,
+   "volatile": 5,
+   "untested": 1,
+   "not-available": 28
+  },
+  "cases": 2432,
+  "verified": 2395,
+  "verified_passed": 2395,
+  "disputed": 36,
+  "disputed_passed": 30,
+  "known_gaps": 1
+ },
+ "functions": [
+  {
+   "fn": "ABS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ACCRINT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ACCRINTM",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ACOS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ACOSH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ACOT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ACOTH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ADD",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ADDRESS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 13,
+   "verified": 13,
+   "disputed": 0
+  },
+  {
+   "fn": "AGGREGATE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "AMORDEGRC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 1
+  },
+  {
+   "fn": "AMORLINC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "AND",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ARABIC",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "AREAS",
+   "group": "Lookup and reference",
+   "state": "known-gap",
+   "passed": 2,
+   "verified": 2,
+   "disputed": 0
+  },
+  {
+   "fn": "ARRAYFORMULA",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ARRAYTOTEXT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ARRAY_CONSTRAIN",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ASC",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ASIN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ASINH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ATAN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ATAN2",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "ATANH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "AVEDEV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "AVERAGE",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "AVERAGE.WEIGHTED",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "AVERAGEA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "AVERAGEIF",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "AVERAGEIFS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BAHTTEXT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "BASE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "BESSELI",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BESSELJ",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BESSELK",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BESSELY",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BETA.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "BETA.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BETADIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BETAINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BIN2DEC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BIN2HEX",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BIN2OCT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BINOM.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BINOM.DIST.RANGE",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BINOM.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BINOMDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BITAND",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BITLSHIFT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BITOR",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BITRSHIFT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BITXOR",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "BYCOL",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "BYROW",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CALL",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CEILING",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "CEILING.MATH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "CEILING.PRECISE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "CELL",
+   "group": "Information",
+   "state": "pass",
+   "passed": 8,
+   "verified": 8,
+   "disputed": 0
+  },
+  {
+   "fn": "CHAR",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHIDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHIINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHISQ.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "CHISQ.DIST.RT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHISQ.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHISQ.INV.RT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHISQ.TEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CHITEST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "CHOOSE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "CHOOSECOLS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "CHOOSEROWS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CLEAN",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "CODE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "COLUMN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "COLUMNS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COMBIN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COMBINA",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COMPLEX",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "CONCAT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CONCATENATE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CONFIDENCE",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "CONFIDENCE.NORM",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CONFIDENCE.T",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CONVERT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 8,
+   "verified": 8,
+   "disputed": 0
+  },
+  {
+   "fn": "CORREL",
+   "group": "Database",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "COSH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "COT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COTH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTBLANK",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTIF",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTIFS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTUNIQUE",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "COUNTUNIQUEIFS",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 1
+  },
+  {
+   "fn": "COUPDAYBS",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COUPDAYS",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COUPDAYSNC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COUPNCD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COUPNUM",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "COUPPCD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "COVAR",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "COVARIANCE.P",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "COVARIANCE.S",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CRITBINOM",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CSC",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CSCH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBEKPIMEMBER",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBEMEMBER",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBEMEMBERPROPERTY",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBERANKEDMEMBER",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBESET",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBESETCOUNT",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUBEVALUE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "CUMIPMT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "CUMPRINC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DATE",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "DATEDIF",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "DATEVALUE",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DAVERAGE",
+   "group": "Database",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DAY",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DAYS",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DAYS360",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DB",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "DBCS",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DCOUNT",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DCOUNTA",
+   "group": "Database",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DDB",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "DEC2BIN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "DEC2HEX",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DEC2OCT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DECIMAL",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DEGREES",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DELTA",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DETECTLANGUAGE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "DEVSQ",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DGET",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DISC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DIVIDE",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DMAX",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DMIN",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DOLLAR",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DOLLARDE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DOLLARFR",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "DPRODUCT",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DROP",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DSTDEV",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DSTDEVP",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DSUM",
+   "group": "Database",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DURATION",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "DVAR",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "DVARP",
+   "group": "Database",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ECMA.CEILING",
+   "group": "Text",
+   "state": "untested",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "EDATE",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "EFFECT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ENCODEURL",
+   "group": "Text",
+   "state": "disputed-only",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 3
+  },
+  {
+   "fn": "ENTITY",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "EOMONTH",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "EPOCHTODATE",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "EQ",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ERF",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "ERF.PRECISE",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "ERFC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ERFC.PRECISE",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ERROR.TYPE",
+   "group": "Information",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "EUROCONVERT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "EVEN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "EXACT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "EXP",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "EXPAND",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "EXPON.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "EXPONDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "F.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "F.DIST.RT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "F.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "F.INV.RT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "F.TEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FACT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "FACTDOUBLE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FALSE",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "FDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FIELDVALUE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "FILTER",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "FILTERXML",
+   "group": "Web",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "FIND",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "FINDB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "FINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FISHER",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FISHERINV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FIXED",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FLATTEN",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "FLOOR",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "FLOOR.MATH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FLOOR.PRECISE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST.ETS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST.ETS.CONFINT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST.ETS.SEASONALITY",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST.ETS.STAT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FORECAST.LINEAR",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FORMATNUMBER",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FORMULATEXT",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "FREQUENCY",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "FTEST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "FV",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "FVSCHEDULE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMA.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMA.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMADIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMAINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMALN",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GAMMALN.PRECISE",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GAUSS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GCD",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "GEOMEAN",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "GESTEP",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "GETPIVOTDATA",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "GOOGLEFINANCE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "GOOGLETRANSLATE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "GROUPBY",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "GROWTH",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 2
+  },
+  {
+   "fn": "GT",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "GTE",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "HARMEAN",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HAS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "HASALL",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HASANY",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "HEX2BIN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "HEX2DEC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HEX2OCT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HLOOKUP",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "HOUR",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HSTACK",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "HYPERLINK",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "HYPGEOM.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "HYPGEOMDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IF",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "IFERROR",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IFNA",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IFS",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMABS",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMAGE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMAGINARY",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMARGUMENT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCONJUGATE",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCOS",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCOSH",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCOT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCSC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMCSCH",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMDIV",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMEXP",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMLN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IMLOG10",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IMLOG2",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTCSV",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTDATA",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTFEED",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTHTML",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTRANGE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTTEXT",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPORTXML",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPOWER",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IMPRODUCT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMREAL",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSEC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSECH",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSIN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSINH",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSQRT",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSUB",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "IMSUM",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IMTAN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "INDEX",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "INDIRECT",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "INFO",
+   "group": "Information",
+   "state": "disputed-only",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 3
+  },
+  {
+   "fn": "INT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "INTERCEPT",
+   "group": "Database",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "INTRATE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "IPMT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "IRR",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "ISBETWEEN",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISBLANK",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISDATE",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISEMAIL",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISERR",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISERROR",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISEVEN",
+   "group": "Information",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISFORMULA",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISLOGICAL",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISNA",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISNONTEXT",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISNUMBER",
+   "group": "Information",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISO.CEILING",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "ISODD",
+   "group": "Information",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISOMITTED",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISOWEEKNUM",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISPMT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISREF",
+   "group": "Information",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ISTEXT",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ISURL",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "JIS",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "JOIN",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "KURT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LAMBDA",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LARGE",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LCM",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LEFT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LEFTB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "LEN",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LENB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "LET",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LINEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "LN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LOG",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LOG10",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LOGEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LOGINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LOGNORM.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LOGNORM.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "LOGNORMDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "LOOKUP",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "LOWER",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "LT",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "LTE",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "MAKEARRAY",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MAP",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MARGINOFERROR",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "MATCH",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "MAX",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MAXA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MAXIFS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MDETERM",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MDURATION",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MEDIAN",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MID",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MIDB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "MIN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MINA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MINIFS",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MINUS",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "MINUTE",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MINVERSE",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MIRR",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MMULT",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MOD",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "MODE",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MODE.MULT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 1
+  },
+  {
+   "fn": "MODE.SNGL",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MONTH",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MROUND",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "MULTINOMIAL",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "MULTIPLY",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "MUNIT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "N",
+   "group": "Information",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "NA",
+   "group": "Information",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NE",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NEGBINOM.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "NEGBINOMDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NETWORKDAYS",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "NETWORKDAYS.INTL",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 8,
+   "verified": 8,
+   "disputed": 0
+  },
+  {
+   "fn": "NOMINAL",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NORM.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "NORM.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NORM.S.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NORM.S.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NORMDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NORMINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NORMSDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NORMSINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NOT",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "NOW",
+   "group": "Date and time",
+   "state": "volatile",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "NPER",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "NPV",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "NUMBERVALUE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "OCT2BIN",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "OCT2DEC",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "OCT2HEX",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ODD",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ODDFPRICE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ODDFYIELD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ODDLPRICE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ODDLYIELD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "OFFSET",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "OR",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "PDURATION",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "PEARSON",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTILE",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTILE.EXC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTILE.INC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTOF",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTRANK",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTRANK.EXC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "PERCENTRANK.INC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "PERMUT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "PERMUTATIONA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "PHI",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PHONETIC",
+   "group": "Text",
+   "state": "pass",
+   "passed": 1,
+   "verified": 1,
+   "disputed": 2
+  },
+  {
+   "fn": "PI",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "PIVOTBY",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "PMT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 1
+  },
+  {
+   "fn": "POISSON",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "POISSON.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "POW",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 2,
+   "verified": 2,
+   "disputed": 1
+  },
+  {
+   "fn": "POWER",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "PPMT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PRICE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "PRICEDISC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PRICEMAT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "PROB",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "PRODUCT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "PROPER",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "PV",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "QUARTILE",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "QUARTILE.EXC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "QUARTILE.INC",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "QUERY",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 2
+  },
+  {
+   "fn": "QUOTIENT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RADIANS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "RAND",
+   "group": "Mathematical and trigonometry",
+   "state": "volatile",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "RANDARRAY",
+   "group": "Dynamic array",
+   "state": "volatile",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 2
+  },
+  {
+   "fn": "RANDBETWEEN",
+   "group": "Mathematical and trigonometry",
+   "state": "volatile",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "RANK",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RANK.AVG",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RANK.EQ",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RATE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RECEIVED",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "REDUCE",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "REGEXEXTRACT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "REGEXMATCH",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 1
+  },
+  {
+   "fn": "REGEXREPLACE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "REGEXTEST",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "REGISTER.ID",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "REPLACE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "REPLACEB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "REPT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "RIGHT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RIGHTB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ROMAN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ROUND",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ROUNDDOWN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ROUNDUP",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "ROW",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "ROWS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "RRI",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "RSQ",
+   "group": "Database",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "RTD",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "SCAN",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SEARCH",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SEARCHB",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "SEC",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SECH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SECOND",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SEQUENCE",
+   "group": "Dynamic array",
+   "state": "pass",
+   "passed": 7,
+   "verified": 7,
+   "disputed": 0
+  },
+  {
+   "fn": "SERIESSUM",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SHEET",
+   "group": "Information",
+   "state": "disputed-only",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 3
+  },
+  {
+   "fn": "SHEETS",
+   "group": "Information",
+   "state": "pass",
+   "passed": 2,
+   "verified": 2,
+   "disputed": 1
+  },
+  {
+   "fn": "SIGN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SIN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SINH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "SKEW",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SKEW.P",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SLN",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "SLOPE",
+   "group": "Database",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "SMALL",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "SORT",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SORTBY",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 2
+  },
+  {
+   "fn": "SORTN",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "SPARKLINE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "SPLIT",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 1
+  },
+  {
+   "fn": "SQRT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SQRTPI",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "STANDARDIZE",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEV.P",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEV.S",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEVA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEVP",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "STDEVPA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "STEYX",
+   "group": "Database",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "STOCKHISTORY",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "SUBSTITUTE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SUBTOTAL",
+   "group": "Engineering",
+   "state": "pass",
+   "passed": 15,
+   "verified": 15,
+   "disputed": 0
+  },
+  {
+   "fn": "SUM",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMIF",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMIFS",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMPRODUCT",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMSQ",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMX2MY2",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMX2PY2",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SUMXMY2",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SWITCH",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "SYD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "T",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "T.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "T.DIST.2T",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "T.DIST.RT",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "T.INV",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "T.INV.2T",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "T.TEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TAKE",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TAN",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TANH",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TBILLEQ",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TBILLPRICE",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TBILLYIELD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TDIST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TEXT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TEXTAFTER",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TEXTBEFORE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TEXTJOIN",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TEXTSPLIT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TIME",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TIMEVALUE",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TINV",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "TOCOL",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TODAY",
+   "group": "Date and time",
+   "state": "volatile",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TOROW",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TO_DATE",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TO_DOLLARS",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TO_PERCENT",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TO_PURE_NUMBER",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TO_TEXT",
+   "group": "Other spreadsheets",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TRANSLATE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "TRANSPOSE",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TREND",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TRIM",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TRIMMEAN",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TRIMRANGE",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TRUE",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "TRUNC",
+   "group": "Mathematical and trigonometry",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "TTEST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "TYPE",
+   "group": "Information",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "UMINUS",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "UNARY_PERCENT",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "UNICHAR",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "UNICODE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "UNIQUE",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "UPLUS",
+   "group": "Operators as functions",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "UPPER",
+   "group": "Text",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "VALUE",
+   "group": "Text",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "VALUETOTEXT",
+   "group": "Text",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "VAR",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "VAR.P",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "VAR.S",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "VARA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "VARP",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "VARPA",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "VDB",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "VLOOKUP",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "VSTACK",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "WEBSERVICE",
+   "group": "Not available",
+   "state": "not-available",
+   "passed": 0,
+   "verified": 0,
+   "disputed": 0
+  },
+  {
+   "fn": "WEEKDAY",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 7,
+   "verified": 7,
+   "disputed": 0
+  },
+  {
+   "fn": "WEEKNUM",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 7,
+   "verified": 7,
+   "disputed": 0
+  },
+  {
+   "fn": "WEIBULL",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "WEIBULL.DIST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "WORKDAY",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "WORKDAY.INTL",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 8,
+   "verified": 8,
+   "disputed": 0
+  },
+  {
+   "fn": "WRAPCOLS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "WRAPROWS",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "XIRR",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "XLOOKUP",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 11,
+   "verified": 11,
+   "disputed": 0
+  },
+  {
+   "fn": "XMATCH",
+   "group": "Lookup and reference",
+   "state": "pass",
+   "passed": 7,
+   "verified": 7,
+   "disputed": 0
+  },
+  {
+   "fn": "XNPV",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 3,
+   "verified": 3,
+   "disputed": 0
+  },
+  {
+   "fn": "XOR",
+   "group": "Logical",
+   "state": "pass",
+   "passed": 5,
+   "verified": 5,
+   "disputed": 0
+  },
+  {
+   "fn": "YEAR",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "YEARFRAC",
+   "group": "Date and time",
+   "state": "pass",
+   "passed": 6,
+   "verified": 6,
+   "disputed": 0
+  },
+  {
+   "fn": "YIELD",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 1
+  },
+  {
+   "fn": "YIELDDISC",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "YIELDMAT",
+   "group": "Financial",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "Z.TEST",
+   "group": "Statistical",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  },
+  {
+   "fn": "ZTEST",
+   "group": "Compatibility",
+   "state": "pass",
+   "passed": 4,
+   "verified": 4,
+   "disputed": 0
+  }
+ ]
+}

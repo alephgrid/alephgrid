@@ -1,55 +1,56 @@
 ---
 import SiteLayout from '../components/SiteLayout.astro';
-
-const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const url = (p: string) => `${base}${p}`;
-const repo = 'https://github.com/alephgrid/alephgrid';
+import Close from '../components/Close.astro';
+import { url, repo } from '../data/nav';
 ---
 
-<SiteLayout title="Support Alephgrid" description="How to help keep Alephgrid maintained.">
-  <main id="main">
-    <header class="ag-pagehead">
-      <div class="ag-container">
-        <h1>Help keep Alephgrid maintained</h1>
-        <p class="ag-lead">
-          Alephgrid is open source. Funding would pay for maintenance, release infrastructure,
-          compatibility testing and documentation. It never unlocks features: export, sign-in,
-          teams and everything else stay free for everyone.
-        </p>
-      </div>
-    </header>
+<SiteLayout page title="Support Alephgrid" description="How to help keep Alephgrid maintained.">
+  <header class="head">
+    <h1 class="h1">Help keep Alephgrid maintained</h1>
+    <p class="lead">Alephgrid is open source. Money never unlocks features: export, sign-in, teams and everything else stay free for everyone.</p>
+    <div class="act">
+      <a class="btn solid" href={url('/contribute/')}>How to contribute</a>
+      <a class="btn" href={repo}>Star the repository</a>
+    </div>
+  </header>
 
-    <section class="ag-page-section" aria-labelledby="ways-title">
-      <div class="ag-container">
-        <h2 id="ways-title" class="sr-only">Ways to help</h2>
-        <div class="ag-topics">
-          <div>
-            <h3>Sponsorship <span class="ag-tag">Being set up</span></h3>
-            <p>
-              A GitHub Sponsors profile is being set up, and this page will link it once the
-              recipient is verified. Until then there is deliberately no payment link here.
-            </p>
-          </div>
-          <div>
-            <h3>Help without money</h3>
-            <p>
-              Bug reports with files that reproduce them, documentation fixes, tests and design
-              review keep the project healthy. <a href={url('/contribute/')}>How to contribute</a>.
-            </p>
-          </div>
-          <div>
-            <h3>Tell people</h3>
-            <p>
-              Star the <a href={repo}>repository</a>, show a colleague, or write about a workflow
-              Alephgrid replaced for you.
-            </p>
-          </div>
-        </div>
-        <p class="ag-note" style="margin-top:2rem">
-          When sponsorship goes live, this page will say who receives the funds and publish regular
-          summaries of how they are used. Contributions are not tax-deductible donations.
-        </p>
-      </div>
-    </section>
-  </main>
+  <section class="block" aria-labelledby="work">
+    <div class="side"><h2 id="work">Help without money</h2><p>This keeps the project healthy, and you can start today.</p></div>
+    <div class="body">
+      <ul class="dl" data-sel="out">
+        <li><span>Bug reports</span><p>Send the file that reproduces the problem. <a href={`${repo}/issues`}>Report a problem</a></p></li>
+        <li><span>Documentation</span><p>Fix what is wrong or missing. Every docs page has an edit link.</p></li>
+        <li><span>Tests and design</span><p>Tests and design review count as much as code. <a href={url('/contribute/')}>How to contribute</a></p></li>
+        <li><span>Tell people</span><p>Star the <a href={repo}>repository</a>, show a colleague, or write about a workflow Alephgrid replaced for&nbsp;you.</p></li>
+      </ul>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="report">
+    <div class="side"><h2 id="report">A good bug report</h2><p>Four things let someone else see the problem.</p></div>
+    <div class="body">
+      <ol class="four" data-sel="out">
+        <li><h3>What happened</h3><p>What you saw on the screen, or the exact error.</p></li>
+        <li><h3>What you expected</h3><p>The result you thought you would get.</p></li>
+        <li><h3>Steps to see it</h3><p>A small file or SQL that shows it helps most.</p></li>
+        <li><h3>Version and setup</h3><p>What <code>alephgrid --version</code> prints, your system and your browser.</p></li>
+      </ol>
+      <p class="txt">Leave out data you cannot share, tokens and passwords. Security problems go through the private route in the <a href={`${repo}/blob/main/SECURITY.md`}>security policy</a>.</p>
+      <div class="act"><a class="btn" href={`${repo}/issues/new?template=bug_report.md`}>Open a bug report</a></div>
+    </div>
+  </section>
+
+  <section class="block" aria-labelledby="money">
+    <div class="side"><h2 id="money">Sponsorship</h2><span class="chip">Being set up</span></div>
+    <div class="body">
+      <p class="txt">A GitHub Sponsors profile is being set up. The payment link will appear here once the recipient is verified.</p>
+      <dl class="kinds wide lined" data-sel="out">
+        <div><dt>What it pays for</dt><dd>Maintenance, release infrastructure, compatibility testing and documentation.</dd></div>
+        <div><dt>Who receives it</dt><dd>This page will name them when sponsorship goes live, and publish regular summaries of how the money is used.</dd></div>
+        <div><dt>Tax</dt><dd>Contributions are not tax-deductible donations.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <Close />
 </SiteLayout>
