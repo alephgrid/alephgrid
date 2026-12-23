@@ -1336,6 +1336,8 @@ async fn import_upload(
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
     let h = open(&state, &id).await?;
+    // From here on it can be stopped, also while it waits for its turn.
+    let named = h.name_job(req.job.clone());
     state.check_workbook_size(&id)?;
     let u = state.upload(&id, &upload)?;
     {
@@ -1345,10 +1347,11 @@ async fn import_upload(
     let h2 = h.clone();
     let job = req.job.clone();
     let actor = p.actor();
+    let running = named.clone();
     let (file, bytes) = (u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), u.size_bytes);
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
         *h2.job.lock().unwrap() = job;
-        let out = wb.acting_as(&actor, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options())).and_then(|i| Ok((i, wb.revision()?)));
+        let out = wb.acting_as(&actor, |wb| wb.stoppable(&running.stop.import, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options()))).and_then(|i| Ok((i, wb.revision()?)));
         *h2.job.lock().unwrap() = None;
         // On the writer, so events go out in revision order.
         if let Ok((_, revision)) = &out {
@@ -1356,9 +1359,10 @@ async fn import_upload(
         }
         out
     }));
-    let result = h.run(http_job(Class::Bulk, &state), None, None, work).await;
+    let result = h.run(http_job(Class::Bulk, &state), Some(named.stop.cancel.subscribe()), None, work).await;
     count_import(&state, result.is_ok(), bytes);
-    let (imported, revision) = result?;
+    // Whatever the interrupt hit, a stopped import says that it was stopped.
+    let (imported, revision) = result.map_err(|e| if named.stop.import.stopped() { alephgrid_core::import::cancelled() } else { e })?;
     state.auth.record(&p, "data_imported", &space, &id, json!({ "file": file, "bytes": bytes, "revision": revision }));
     state.quota.forget(&space.id);
     state.remove_upload(&upload);
@@ -1388,17 +1392,17 @@ async fn job_status(State(state): State<Shared>,
     }))
 }
 
-/// Cancel a running job. Only the named job is interrupted, never someone else's work.
+/// Cancel a job, running or waiting for its turn. Only the named job is stopped, never someone
+/// else's work. Once accepted (202) the job leaves nothing behind.
 async fn cancel_job(State(state): State<Shared>,
     Extension(p): Extension<Principal>, Path((id, job)): Path<(String, String)>) -> ApiResult<impl IntoResponse> {
     allowed(&state, &p, &id, Cap::Edit).await?;
     let h = open(&state, &id).await?;
-    let current = h.job.lock().unwrap();
-    if current.as_deref() != Some(job.as_str()) {
-        return Err(ApiError::new(StatusCode::CONFLICT, "that job is not running"));
+    match h.stop_job(&job) {
+        Some(true) => Ok(StatusCode::ACCEPTED),
+        Some(false) => Err(ApiError::new(StatusCode::CONFLICT, "that job is already finishing")),
+        None => Err(ApiError::new(StatusCode::CONFLICT, "that job is not running")),
     }
-    h.interrupt.interrupt();
-    Ok(StatusCode::ACCEPTED)
 }
 
 #[derive(Deserialize)]

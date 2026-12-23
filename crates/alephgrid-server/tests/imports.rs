@@ -176,6 +176,83 @@ async fn a_running_import_reports_progress_and_can_be_cancelled() {
     server.stop().await;
 }
 
+/// A stop that arrives before the import has its turn on the writer counts too: it was refused
+/// ("not running"), and the import went on although the person had pressed Stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_can_be_stopped_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("early").await;
+    let (_, body) = stage(&server, &wb, "small.csv", b"a,b\n1,2\n".to_vec()).await;
+    let base = format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap());
+    // Keep the writer busy, so the import can only wait.
+    let h = server.state.controller.handle(&wb).unwrap();
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (free, wait) = std::sync::mpsc::channel::<()>();
+    let busy = std::thread::spawn(move || h.with_engine(|_| { held.send(()).unwrap(); let _ = wait.recv(); Ok(()) }));
+    is_held.recv().unwrap();
+    let req = server.request(Method::POST, &format!("{base}/import"));
+    let import = tokio::spawn(async move {
+        let res = req.json(&json!({ "job": "early" })).send().await.unwrap();
+        (res.status().as_u16(), res.json::<Value>().await.unwrap())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let accepted = loop {
+        let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/early"), None).await;
+        if status == 202 || Instant::now() > deadline {
+            break status == 202;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    // Another job's name stops nothing.
+    let (other, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/other"), None).await;
+    free.send(()).unwrap();
+    busy.join().unwrap().unwrap();
+    let (status, body) = import.await.unwrap();
+    assert!(accepted, "the waiting import could not be stopped; it answered {status} {body}");
+    assert_eq!(other, 409);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "Cancelled.");
+    assert!(tables(&server, &wb).await.is_empty());
+    // It is forgotten, and the upload is still there.
+    let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/early"), None).await;
+    assert_eq!(status, 409);
+    let (status, imported) = server.send(Method::POST, &format!("{base}/import"), Some(json!({ "job": "early" }))).await;
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["table"]["row_count"], 1);
+    server.stop().await;
+}
+
+/// A stop in the last moment, after the last statement an interrupt could hit: it is refused at
+/// the commit and leaves nothing. After the commit it is too late, and the stop says so.
+#[test]
+fn a_stop_in_the_last_moment_wins_or_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = alephgrid_core::Workbook::open(&dir.path().join("w.duckdb")).unwrap();
+    let csv = dir.path().join("t.csv");
+    std::fs::write(&csv, "a\n1\n2\n").unwrap();
+    let xlsx = dir.path().join("x.xlsx");
+    let mut src = alephgrid_core::Workbook::open_in_memory().unwrap();
+    src.with_sheets(|s| s.create("Only")).unwrap();
+    src.sheets().export_xlsx(&xlsx).unwrap();
+    for file in [&csv, &xlsx] {
+        let stop = std::sync::Arc::new(alephgrid_core::import::ImportStop::default());
+        let revision = wb.revision().unwrap();
+        // Stopped with no interrupt: every statement of the import runs.
+        let out = wb.stoppable(&stop, |wb| { assert!(stop.stop()); wb.import_any(file, None) });
+        assert_eq!(out.unwrap_err().to_string(), "Cancelled.");
+        assert!(wb.list_tables().unwrap().is_empty());
+        assert!(wb.sheets().list().is_empty(), "no sheet is left either");
+        assert_eq!(wb.revision().unwrap(), revision);
+    }
+    for file in [&csv, &xlsx] {
+        let stop = std::sync::Arc::new(alephgrid_core::import::ImportStop::default());
+        wb.stoppable(&stop, |wb| wb.import_any(file, None)).unwrap();
+        assert!(!stop.stop(), "a committed import cannot be stopped");
+    }
+    assert_eq!(wb.list_tables().unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn unclaimed_uploads_expire() {
     let dir = tempfile::tempdir().unwrap();

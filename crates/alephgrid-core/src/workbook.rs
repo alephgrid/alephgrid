@@ -102,6 +102,8 @@ pub struct Workbook {
     pub(crate) guard_sources: bool,
     /// What the history says of the change in progress, when it knows better than the caller.
     pub(crate) txn_summary: Option<String>,
+    /// While an import that can be stopped runs (see [`Workbook::stoppable`]).
+    stop: Option<Arc<import::ImportStop>>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -200,7 +202,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, guard_sources: false, txn_summary: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -364,6 +366,18 @@ impl Workbook {
         out
     }
 
+    /// Run the import `f`, which `stop` can stop until its first change commits. (An Excel file
+    /// takes several changes; stopping between them would leave half of it.)
+    pub fn stoppable<T>(&mut self, stop: &Arc<import::ImportStop>, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if stop.stopped() {
+            return Err(import::cancelled());
+        }
+        let before = self.stop.replace(stop.clone());
+        let out = f(self);
+        self.stop = before;
+        out
+    }
+
     pub(crate) fn run_mutation<T>(
         &mut self,
         m: &Mutation,
@@ -429,6 +443,9 @@ impl Workbook {
             let encoded = encode(&out);
             let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
             faults::check("commit")?;
+            if let Some(stop) = &self.stop {
+                stop.check_commit()?;
+            }
             Ok((rev, out))
         });
         self.txn_depth = 0;
@@ -452,7 +469,8 @@ impl Workbook {
                 self.typing = false;
                 // After a panic the sheet model may be half changed whatever its epoch says.
                 if self.sheet_epoch != epoch || panicked {
-                    match self.load_sheets() {
+                    // An interrupt meant for the change can still land on this read: read again.
+                    match self.load_sheets().or_else(|_| self.load_sheets()) {
                         Ok(s) => *self.shared.sheets.lock().unwrap_or_else(|e| e.into_inner()) = s,
                         Err(re) => eprintln!("alephgrid-core: could not reload sheets after a failed change: {re:#}"),
                     }

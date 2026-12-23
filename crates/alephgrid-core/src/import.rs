@@ -520,6 +520,46 @@ pub fn explain_error(raw: &str) -> ImportProblem {
     }
 }
 
+/// Stops an import from outside. Interrupting a statement is not enough: an interrupt that
+/// lands between two statements is lost, and the import would go on and commit. A stop that is
+/// accepted here always wins: the import's change is refused at its commit. Once the import has
+/// begun to commit it is too late, and the stop is refused instead.
+#[derive(Debug, Default)]
+pub struct ImportStop(std::sync::atomic::AtomicU8);
+
+impl ImportStop {
+    const RUNNING: u8 = 0;
+    const STOPPED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    fn settle(&self, to: u8) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.0.compare_exchange(Self::RUNNING, to, SeqCst, SeqCst) {
+            Ok(_) => true,
+            Err(now) => now == to,
+        }
+    }
+
+    /// Ask the import to stop. True: it will leave nothing behind. False: it is committing or done.
+    pub fn stop(&self) -> bool {
+        self.settle(Self::STOPPED)
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) == Self::STOPPED
+    }
+
+    /// The import is about to commit: an error when it was stopped.
+    pub(crate) fn check_commit(&self) -> Result<()> {
+        if self.settle(Self::COMMITTING) { Ok(()) } else { Err(cancelled()) }
+    }
+}
+
+/// What a stopped import says.
+pub fn cancelled() -> anyhow::Error {
+    import_error("INTERRUPT")
+}
+
 /// Wrap a DuckDB error from reading `path` as an [`ImportProblem`].
 pub(crate) fn import_error(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(explain_error(&e.to_string()))

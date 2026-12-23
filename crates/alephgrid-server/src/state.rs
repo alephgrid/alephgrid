@@ -142,6 +142,24 @@ impl Closed {
     }
 }
 
+/// How a named import is stopped: refused at its commit, and interrupted meanwhile.
+pub struct JobStop {
+    pub import: Arc<alephgrid_core::import::ImportStop>,
+    pub cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// See [`WorkbookHandle::name_job`].
+pub struct NamedJob {
+    handle: Arc<WorkbookHandle>,
+    pub stop: Arc<JobStop>,
+}
+
+impl Drop for NamedJob {
+    fn drop(&mut self) {
+        self.handle.named_jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, s)| !Arc::ptr_eq(s, &self.stop));
+    }
+}
+
 /// A live allocation of one workbook: the writer connection, reader connections that run
 /// alongside it, and a control connection for settings. Owned by the controller; sessions
 /// and requests hold clones while they use it.
@@ -160,8 +178,11 @@ pub struct WorkbookHandle {
     reader_progress: Vec<duckdb_handles::ProgressHandle>,
     /// Orders and bounds the work on this workbook (see `sched.rs`).
     pub sched: Arc<Scheduler>,
-    /// Client-chosen id of the long job running now (an import), for progress and cancel.
+    /// Client-chosen id of the long job running now (an import), for progress.
     pub job: Mutex<Option<String>>,
+    /// The imports asked for under a client-chosen id, waiting ones included, so that each can
+    /// be stopped from the moment its request arrives (see [`WorkbookHandle::name_job`]).
+    named_jobs: Mutex<Vec<(String, Arc<JobStop>)>>,
     /// Background recalculations of stored formula results, per table (F.09): the queue
     /// ticket and the channel that cancels it.
     recalcs: Mutex<std::collections::HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
@@ -297,6 +318,7 @@ impl WorkbookHandle {
             reader_interrupts,
             reader_progress: readers.iter().map(|r| r.progress_handle()).collect(),
             job: Mutex::new(None),
+            named_jobs: Mutex::new(Vec::new()),
             recalcs: Mutex::new(Default::default()),
             meta: Mutex::new(meta),
             engine: Mutex::new(Some(engine)),
@@ -609,6 +631,35 @@ impl WorkbookHandle {
             Lane::Write => self.progress.query_progress(),
             Lane::Read => self.reader_progress[slot.min(self.reader_progress.len() - 1)].query_progress(),
         }
+    }
+
+    /// Make an import stoppable under `id`, until the last copy of the returned guard is dropped.
+    pub fn name_job(self: &Arc<Self>, id: Option<String>) -> Arc<NamedJob> {
+        let stop = Arc::new(JobStop { import: Default::default(), cancel: tokio::sync::watch::channel(false).0 });
+        if let Some(id) = id {
+            self.named_jobs.lock().unwrap().push((id, stop.clone()));
+        }
+        Arc::new(NamedJob { handle: self.clone(), stop })
+    }
+
+    /// Stop the import named `id`, waiting or running, and nothing else. `None`: there is none;
+    /// false: it is already being committed.
+    pub fn stop_job(&self, id: &str) -> Option<bool> {
+        let jobs = self.named_jobs.lock().unwrap();
+        let mut found = None;
+        for (_, job) in jobs.iter().filter(|(name, _)| name == id) {
+            let stopped = job.import.stop();
+            if stopped {
+                job.cancel.send_replace(true);
+            }
+            found = Some(found.unwrap_or(false) || stopped);
+        }
+        // Its request may be gone (the browser was closed), and with it who interrupts it.
+        let running = self.job.lock().unwrap();
+        if found == Some(true) && running.as_deref() == Some(id) {
+            self.interrupt.interrupt();
+        }
+        found
     }
 
     /// Run a job through the scheduler: wait for a slot (until `deadline`, or `cancel`),

@@ -1,7 +1,7 @@
 // 2.05 and 2.03 in the browser: preview, type overrides, actionable errors with a one-click
 // fix, cancelling before and during an import, and xlsx compatibility notes.
 
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
@@ -85,11 +85,13 @@ test("a running import can be stopped and retried", async ({ page }) => {
   // because Playwright limits in-memory files to 50 MB.
   const lines = ["a,b,c,d"];
   for (let i = 0; i < 4_000_000; i++) lines.push(`${i},${(i * 7) % 1000},${i % 13},text ${i % 101}`);
-  const file = join(mkdtempSync(join(tmpdir(), "alephgrid-big-")), "big.csv");
+  const scratch = mkdtempSync(join(tmpdir(), "alephgrid-big-"));
+  const file = join(scratch, "big.csv");
   writeFileSync(file, lines.join("\n") + "\n");
   await getFile(page, file);
   const dialog = page.getByRole("dialog", { name: "Get data" });
   await dialog.getByRole("button", { name: "Add to workbook" }).click();
+  rmSync(scratch, { recursive: true }); // it is on the server now; 100 MB
   await expect(dialog.locator(".import-progress progress")).toBeVisible();
   await dialog.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(dialog.getByRole("alert")).toHaveText("Cancelled.");
@@ -100,6 +102,36 @@ test("a running import can be stopped and retried", async ({ page }) => {
   await expect(page.getByRole("tab", { name: /big/ })).toBeVisible({ timeout: 60_000 });
   info = await server.api<{ tables: { row_count: number }[] }>(`/api/workbooks/${wb}`);
   expect(info.tables).toEqual([expect.objectContaining({ row_count: 4_000_000 })]);
+});
+
+test("Stop counts even when it reaches the server before the import does", async ({ page }) => {
+  const wb = await newWorkbook(page, "Stop early");
+  await give(page, "early.csv", "a,b\n1,2\n3,4\n");
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  // The import's request is held until the server has refused to stop a job it does not know.
+  let refused = () => {};
+  const overtaken = new Promise<void>((r) => { refused = r; });
+  page.on("response", (r) => { if (r.request().method() === "DELETE" && r.url().includes("/jobs/") && r.status() === 409) refused(); });
+  // The writer is kept busy, so that a file this small is still waiting when Stop comes again.
+  const ws = await server.connect(wb);
+  let busy: Promise<unknown> = Promise.resolve();
+  await page.route("**/uploads/*/import", async (route) => {
+    await overtaken;
+    busy = ws.call("create_table_from_query", { name: "busy", sql: "SELECT count(*) AS n FROM range(1000000000) r(i) WHERE i % 7 = 3" });
+    await new Promise((r) => setTimeout(r, 100));
+    await route.continue();
+  }, { times: 1 });
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
+  await dialog.getByRole("button", { name: "Stop", exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveText("Cancelled.");
+  await busy;
+  ws.close();
+  let info = await server.api<{ tables: { name: string }[] }>(`/api/workbooks/${wb}`);
+  expect(info.tables.map((t) => t.name)).toEqual(["busy"]);
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
+  await expect(page.getByRole("tab", { name: /early/ })).toBeVisible();
+  info = await server.api<{ tables: { name: string }[] }>(`/api/workbooks/${wb}`);
+  expect(info.tables.map((t) => t.name).sort()).toEqual(["busy", "early"]);
 });
 
 test("xlsx import lists sheets and compatibility notes before importing", async ({ page }) => {
