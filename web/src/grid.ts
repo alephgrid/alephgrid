@@ -344,9 +344,9 @@ export class Grid {
       const html = e.clipboardData?.getData("text/html") ?? "";
       if (text || html) {
         e.preventDefault();
-        // A jump under way moves the active cell first.
+        // A jump or a select-all under way moves the active cell first.
         const paste = () => this.handlers.paste(this.active, text, html || undefined);
-        if (this.jumping) void this.jumping.then(paste); else paste();
+        if (this.waiting()) void this.jumping!.then((landed) => { if (landed) paste(); }); else paste();
       }
     }, { signal });
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
@@ -602,11 +602,31 @@ export class Grid {
   }
 
   /** Ctrl/Cmd+A: first the Table or filled block around the active cell, then (pressed
-   *  again, or from an empty cell) the whole grid. */
+   *  again, or from an empty cell) the whole grid. Keys pressed while the server is asked
+   *  wait for it: a copy or Delete must never act on the selection from before. */
   async contextSelectAll(): Promise<void> {
+    if (!this.handlers.region) { this.selectAll(); return; }
     const before = this.selection();
-    const region = this.handlers.region ? await this.handlers.region(this.active) : null;
-    if (!sameRange(before, this.selection())) return; // the user moved on meanwhile
+    const late = new Promise<"late">((done) => window.setTimeout(done, 5000, "late"));
+    const run = Promise.race([this.handlers.region(this.active), late]).then((region) => {
+      if (this.jumping !== run) return false; // asked again meanwhile: that one answers
+      this.jumping = this.selectingFrom = null;
+      const keys = this.held;
+      this.held = [];
+      // The user moved on meanwhile: the keys were meant for what is not selected.
+      if (this.disposed || !sameRange(before, this.selection())) return false;
+      if (region === "late") { this.showNote("Select all took too long, so nothing was selected. Press it again."); return false; }
+      this.selectRegion(region, before);
+      this.replay(keys);
+      return true;
+    });
+    this.jumping = run;
+    this.held = [];
+    this.selectingFrom = before;
+    await run;
+  }
+
+  private selectRegion(region: Range | null, before: Range): void {
     const single = region && region.r0 === region.r1 && region.c0 === region.c1;
     if (region && !single && !sameRange(region, before)) this.select({ r: region.r1, c: region.c1 }, { r: region.r0, c: region.c0 }, false);
     else this.selectAll();
@@ -1293,8 +1313,22 @@ export class Grid {
   }
 
   /** A jump waiting for its answer, and the keys pressed meanwhile: they follow it. */
-  private jumping: Promise<void> | null = null;
+  private jumping: Promise<boolean> | null = null;
   private held: KeyboardEvent[] = [];
+  /** The selection a waiting select-all started from (null for a jump). */
+  private selectingFrom: Range | null = null;
+
+  /** Whether keys wait: not once the user selected something else during a select-all. */
+  private waiting(): boolean {
+    return !!this.jumping && (!this.selectingFrom || sameRange(this.selectingFrom, this.selection()));
+  }
+
+  private replay(keys: KeyboardEvent[]): void {
+    for (const e of keys) {
+      if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
+      else this.onKey(e);
+    }
+  }
 
   /** Ctrl/Cmd and an arrow: to the edge of the filled cells (`extend`: the selection's
    *  active end goes there). */
@@ -1310,20 +1344,21 @@ export class Grid {
     const late = new Promise<null>((done) => window.setTimeout(done, 1500, null));
     this.jumping = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
       this.jumping = null;
-      if (this.disposed) return;
+      if (this.disposed) return false;
       // Not when the user selected something else meanwhile.
       if (sameRange(before, this.selection()) && from.r === this.active.r && from.c === this.active.c) land(to ?? this.model.edge(from, dr, dc));
       const keys = this.held;
       this.held = [];
-      for (const e of keys) {
-        if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
-        else this.onKey(e);
-      }
+      this.replay(keys);
+      return true;
     });
+    // Keys left from a select-all that was given up are not for this jump.
+    this.held = [];
+    this.selectingFrom = null;
   }
 
   private onKey(e: KeyboardEvent): void {
-    if (this.jumping && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
+    if (this.waiting() && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
       // The browser's paste event waits by itself (see the listener).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v" && !e.shiftKey) return;
       this.held.push(e);
