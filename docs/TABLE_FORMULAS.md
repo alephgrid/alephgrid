@@ -538,7 +538,9 @@ workbook's scratch database:
   so order and values agree; when newer results are installed, it is rebuilt on its next read.
 * **Recalculated in the background.** After a change commits, the server queues a bulk read job
   for each table whose results it made stale and sends `table_changed` (`origin: 0`) when the
-  job ends. A newer change cancels the job still running for that table. `cancel_recalculation`
+  job ends. A newer change cancels the job still running for that table. A change that lands
+  while results are built for the first time finds none to recalculate; the build looks again
+  when it is done and queues the job itself. `cancel_recalculation`
   cancels it on request and `recalculate` queues it again.
 * **Visibly stale.** Meanwhile, and after a failed or cancelled build, sorted and filtered views
   keep the last committed results and say why (`stale` on view info and row blocks:

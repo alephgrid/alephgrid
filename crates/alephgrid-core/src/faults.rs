@@ -8,6 +8,16 @@ use std::collections::HashMap;
 
 thread_local! {
     static ARMED: RefCell<HashMap<&'static str, u32>> = RefCell::new(HashMap::new());
+    #[cfg(test)]
+    static PAUSES: RefCell<HashMap<&'static str, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
+}
+
+/// Run `f` at the next check of `point` on this thread, to order it with other threads.
+#[cfg(test)]
+pub(crate) fn run_at(point: &'static str, f: impl FnOnce() + 'static) {
+    PAUSES.with(|p| {
+        p.borrow_mut().insert(point, Box::new(f));
+    });
 }
 
 /// Make the next `times` checks of `point` on this thread fail (default once).
@@ -27,6 +37,10 @@ pub fn reset() {
 }
 
 pub(crate) fn check(point: &'static str) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if let Some(f) = PAUSES.with(|p| p.borrow_mut().remove(point)) {
+        f();
+    }
     let fire = ARMED.with(|a| {
         let mut a = a.borrow_mut();
         match a.get_mut(point) {
