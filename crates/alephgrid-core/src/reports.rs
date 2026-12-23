@@ -117,6 +117,9 @@ fn aggregate_sql(db: &Db, table: &str, m: &Measure) -> Result<String> {
             if matches!(a, Aggregate::Sum | Aggregate::Average) && !c.kind.is_numeric() {
                 bail!("sum and average require a numeric column ({:?} is {})", name, c.sql_type);
             }
+            if a == Aggregate::CountDistinct {
+                return Ok(format!("count(DISTINCT {})", ident(name)));
+            }
             let op = match a { Aggregate::Sum => "sum", Aggregate::Average => "avg", Aggregate::Min => "min", _ => "max" };
             format!("{op}({})", ident(name))
         }

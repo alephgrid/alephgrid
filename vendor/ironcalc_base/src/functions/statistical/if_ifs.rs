@@ -44,7 +44,39 @@ impl<'a> Model<'a> {
             let arguments = vec![args[0].clone(), args[0].clone(), args[1].clone()];
             self.fn_averageifs(&arguments, cell)
         } else if args.len() == 3 {
-            let arguments = vec![args[2].clone(), args[0].clone(), args[1].clone()];
+            // average_range starts at its first cell and has the size of the criteria range
+            // (Alephgrid patch)
+            let mut average = args[2].clone();
+            if matches!(average, Node::ReferenceKind { .. } | Node::RangeKind { .. }) {
+                let criteria = match self.evaluate_node_with_reference(&args[0], cell) {
+                    CalcResult::Range { left, right } => (left, right),
+                    error @ CalcResult::Error { .. } => return error,
+                    _ => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected a range".to_string(),
+                        )
+                    }
+                };
+                let first = match self.get_reference(&args[2], cell) {
+                    Ok(range) => range.left,
+                    Err(error) => return error,
+                };
+                average = Node::RangeKind {
+                    sheet_name: None,
+                    sheet_index: first.sheet,
+                    absolute_row1: true,
+                    absolute_column1: true,
+                    row1: first.row,
+                    column1: first.column,
+                    absolute_row2: true,
+                    absolute_column2: true,
+                    row2: (first.row + criteria.1.row - criteria.0.row).min(LAST_ROW),
+                    column2: (first.column + criteria.1.column - criteria.0.column).min(LAST_COLUMN),
+                };
+            }
+            let arguments = vec![average, args[0].clone(), args[1].clone()];
             self.fn_averageifs(&arguments, cell)
         } else {
             CalcResult::new_args_number_error(cell)

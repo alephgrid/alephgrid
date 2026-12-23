@@ -474,6 +474,9 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
+        if r == 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Logarithm of zero".to_string());
+        }
         let a = f64::atan2(y, x);
 
         let complex = Complex {
@@ -493,6 +496,9 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
+        if r == 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Logarithm of zero".to_string());
+        }
         let a = f64::atan2(y, x);
 
         let complex = Complex {
@@ -512,6 +518,9 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
+        if r == 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Logarithm of zero".to_string());
+        }
         let a = f64::atan2(y, x);
 
         let complex = Complex {
@@ -569,29 +578,35 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_improduct(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 2 {
+        let Some((first, rest)) = args.split_first() else {
             return CalcResult::new_args_number_error(cell);
-        }
-
-        let (x1, y1, suffix) = match self.get_complex_number(&args[0], cell) {
+        };
+        let (mut x, mut y, mut suffix) = match self.get_complex_number(first, cell) {
             Ok(s) => s,
             Err(error) => return error,
         };
-
-        let (x2, y2, suffix2) = match self.get_complex_number(&args[1], cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-
-        if suffix != suffix2 {
-            return CalcResult::new_error(Error::VALUE, cell, "Different suffixes".to_string());
+        // A real number goes with either suffix
+        let mut real = y == 0.0;
+        for arg in rest {
+            let (x2, y2, suffix2) = match self.get_complex_number(arg, cell) {
+                Ok(s) => s,
+                Err(error) => return error,
+            };
+            if y2 != 0.0 {
+                if real {
+                    suffix = suffix2;
+                    real = false;
+                } else if suffix != suffix2 {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Different suffixes".to_string(),
+                    );
+                }
+            }
+            (x, y) = (x * x2 - y * y2, x * y2 + y * x2);
         }
-        let complex = Complex {
-            x: x1 * x2 - y1 * y2,
-            y: x1 * y2 + y1 * x2,
-            suffix,
-        };
-        CalcResult::String(complex.to_string())
+        CalcResult::String(Complex { x, y, suffix }.to_string())
     }
     pub(crate) fn fn_imreal(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
@@ -724,26 +739,36 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_imsum(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 2 {
+        let Some((first, rest)) = args.split_first() else {
             return CalcResult::new_args_number_error(cell);
-        }
-        let (x1, y1, suffix) = match self.get_complex_number(&args[0], cell) {
+        };
+        let (mut x, mut y, mut suffix) = match self.get_complex_number(first, cell) {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let (x2, y2, suffix2) = match self.get_complex_number(&args[1], cell) {
-            Ok(s) => s,
-            Err(error) => return error,
-        };
-        if suffix != suffix2 {
-            return CalcResult::new_error(Error::VALUE, cell, "Different suffixes".to_string());
+        // A real number goes with either suffix
+        let mut real = y == 0.0;
+        for arg in rest {
+            let (x2, y2, suffix2) = match self.get_complex_number(arg, cell) {
+                Ok(s) => s,
+                Err(error) => return error,
+            };
+            if y2 != 0.0 {
+                if real {
+                    suffix = suffix2;
+                    real = false;
+                } else if suffix != suffix2 {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Different suffixes".to_string(),
+                    );
+                }
+            }
+            x += x2;
+            y += y2;
         }
-        let complex = Complex {
-            x: x1 + x2,
-            y: y1 + y2,
-            suffix,
-        };
-        CalcResult::String(complex.to_string())
+        CalcResult::String(Complex { x, y, suffix }.to_string())
     }
 
     pub(crate) fn fn_imtan(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

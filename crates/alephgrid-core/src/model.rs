@@ -150,6 +150,14 @@ impl ViewSpec {
     pub fn is_identity(&self) -> bool {
         self.sort.is_empty() && self.filters.is_empty()
     }
+
+    /// Follow a renamed column.
+    pub(crate) fn rename_column(&mut self, from: &str, to: &str) {
+        let names = self.sort.iter_mut().map(|k| &mut k.column).chain(self.filters.iter_mut().map(|f| &mut f.column)).chain(self.hidden.iter_mut());
+        for name in names.filter(|n| *n == from) {
+            *name = to.to_string();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -341,6 +349,8 @@ pub enum ExportFormat {
     CsvExcel,
     Parquet,
     Json,
+    /// An Arrow IPC file (the file format, also called Feather).
+    Arrow,
 }
 
 impl ExportFormat {
@@ -349,6 +359,7 @@ impl ExportFormat {
             ExportFormat::Csv | ExportFormat::CsvExcel => "csv",
             ExportFormat::Parquet => "parquet",
             ExportFormat::Json => "jsonl",
+            ExportFormat::Arrow => "arrow",
         }
     }
 }

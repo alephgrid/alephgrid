@@ -40,8 +40,8 @@ impl<'a> Model<'a> {
         }
 
         let lambda_result = self.evaluate_node_in_context(&args[1], cell);
-        if lambda_result.is_error() {
-            return lambda_result;
+        if let Some(error) = self.lambda_error(&lambda_result, 1, cell) {
+            return error;
         }
 
         let num_cols = data[0].len();
@@ -75,8 +75,8 @@ impl<'a> Model<'a> {
         }
 
         let lambda_result = self.evaluate_node_in_context(&args[1], cell);
-        if lambda_result.is_error() {
-            return lambda_result;
+        if let Some(error) = self.lambda_error(&lambda_result, 1, cell) {
+            return error;
         }
 
         let mut results = Vec::with_capacity(data.len());
@@ -136,8 +136,8 @@ impl<'a> Model<'a> {
         }
 
         let lambda_result = self.evaluate_node_in_context(&args[2], cell);
-        if lambda_result.is_error() {
-            return lambda_result;
+        if let Some(error) = self.lambda_error(&lambda_result, 2, cell) {
+            return error;
         }
 
         let mut result = Vec::with_capacity(rows);

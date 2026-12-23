@@ -267,7 +267,7 @@ fn pasted_cells_keep_text_and_clear_and_undo() {
             }
         }
         drop(s);
-        prop_assert!(wb.with_sheets(|s| s.undo()).unwrap(), "one undo step");
+        prop_assert!(wb.undo_sheet_step(false).unwrap().changed, "one undo step");
         let s = wb.sheets();
         for r in 0..cells.len() as u32 {
             for c in 0..width {

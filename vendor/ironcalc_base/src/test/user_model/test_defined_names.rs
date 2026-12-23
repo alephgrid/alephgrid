@@ -580,6 +580,7 @@ fn cut_paste_defined_name_undo_restores_formula() {
 fn cut_paste_scoped_defined_name_updates() {
     let mut model = new_empty_user_model();
     model.new_sheet().unwrap();
+    model.set_selected_sheet(0).unwrap(); // a new sheet is selected
 
     // Sheet1!A1 = 10; scoped defined name on Sheet1: "Local" = Sheet1!$A$1
     model.set_user_input(0, 1, 1, "10").unwrap();
@@ -601,6 +602,34 @@ fn cut_paste_scoped_defined_name_updates() {
         "Local".to_string(),
         Some(0),
         "Sheet1!$B$2".to_string()
+    )));
+}
+
+#[test]
+fn cut_paste_to_another_sheet_moves_the_defined_name() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+
+    // Sheet1!A1 = 10; scoped defined name on Sheet1: "Local" = Sheet1!$A$1
+    model.set_user_input(0, 1, 1, "10").unwrap();
+    model
+        .new_defined_name("Local", Some(0), "Sheet1!$A$1")
+        .unwrap();
+
+    // Cut Sheet1!A1, paste to Sheet2!B2 (the new sheet is selected)
+    model.set_selected_cell(1, 1).unwrap();
+    model.set_selected_range(1, 1, 1, 1).unwrap();
+    let cp = model.copy_to_clipboard().unwrap();
+    model.set_selected_cell(2, 2).unwrap();
+    model
+        .paste_from_clipboard(0, (1, 1, 1, 1), &cp.data, true)
+        .unwrap();
+
+    // The name follows the cell to the other sheet
+    assert!(model.get_defined_name_list().contains(&(
+        "Local".to_string(),
+        Some(0),
+        "Sheet2!$B$2".to_string()
     )));
 }
 

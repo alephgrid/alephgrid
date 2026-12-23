@@ -78,7 +78,7 @@ fn sheet_cells_read_tables_and_follow_their_changes() {
     t.wb.with_sheets(|s| s.insert_rows(r, 0, 2)).unwrap();
     assert_eq!(shown(&t.wb, r, 2, 1).1.as_deref(), Some("=SUMIFS(orders[amount], orders[region], A3)"));
     assert_eq!(value(&t.wb, r, 2, 1), "70");
-    assert!(t.wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(shown(&t.wb, r, 0, 1).1.as_deref(), Some("=SUMIFS(orders[amount], orders[region], A1)"));
 
     // Renames follow; deleting what a table cell reads is refused.
@@ -95,10 +95,10 @@ fn sheet_cells_read_tables_and_follow_their_changes() {
     // Undo removes a table cell and redo brings it back with its formula.
     t.wb.set_sheet_cells(r, &[sheet_input(8, 1, "=SUMIFS(orders[total], orders[region], \"West\")")]).unwrap();
     assert_eq!(value(&t.wb, r, 8, 1), "125.5");
-    assert!(t.wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(value(&t.wb, r, 8, 1), "");
     // While it is gone, nothing reads the table through it: the column can be deleted…
-    assert!(t.wb.with_sheets(|s| s.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(value(&t.wb, r, 8, 1), "125.5");
     assert_eq!(shown(&t.wb, r, 8, 1).1.as_deref(), Some("=SUMIFS(orders[total], orders[region], \"West\")"));
 
@@ -119,7 +119,8 @@ fn sheet_cells_read_tables_and_follow_their_changes() {
     assert_eq!(notes.len(), 6, "{notes:?}");
     assert!(notes[0].starts_with("Report!B1: the table formula =SUMIFS(orders[total], orders[region], A1) is exported as its value \"80\""), "{notes:?}");
     let (sheets, _) = crate::sheets::Sheets::preview_xlsx(&path).unwrap();
-    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Report"]);
+    // The sheets the Tables live in are ordinary sheets; none of Alephgrid's own is in the file.
+    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["orders", "customers", "Report"]);
 }
 
 #[test]
@@ -154,8 +155,6 @@ fn table_formulas_that_cannot_work_in_a_sheet_are_refused_with_where() {
     let fails = |wb: &mut Workbook, f: &str| wb.set_sheet_cells(r, &[sheet_input(0, 0, f)]).unwrap_err().to_string();
     let e = fails(&mut t.wb, "=SUMIFS(orders[amount], orders[region], [@region])");
     assert!(e.starts_with("A1: [@region] reads a row of a table, and a sheet cell has no row"), "{e}");
-    let e = fails(&mut t.wb, "=SUM(orders[amount]) + SUM(B1:B3)");
-    assert!(e.contains("ranges such as Sheet1!A1:B4 are not available") && e.contains("at character 28"), "{e}");
     let e = fails(&mut t.wb, "=SUMIFS(orders[nope], orders[region], \"West\")");
     assert!(e.starts_with("A1: "), "{e}");
     // An unknown table is refused too.
@@ -169,8 +168,9 @@ fn table_formulas_that_cannot_work_in_a_sheet_are_refused_with_where() {
     assert!(t.wb.with_sheets(|s| s.define_name("x", None, "=_rf_links!$A$1")).unwrap_err().to_string().contains("reserved"));
     // The pre-save check gives the same problem, at the same place.
     let reader = t.wb.reader().unwrap();
-    let p = reader.check_sheet_formula(r, 0, 0, "=SUM(orders[amount]) + SUM(B1:B3)").unwrap().unwrap();
+    let p = reader.check_sheet_formula(r, 0, 0, "=SUM(orders[amount]) + SUM(orders[nope])").unwrap().unwrap();
     assert_eq!(p.position, 27, "{p:?}");
+    assert!(reader.check_sheet_formula(r, 0, 0, "=SUM(orders[amount]) + SUM(B1:B3)").unwrap().is_none(), "ranges of ordinary cells mix in");
     assert!(reader.check_sheet_formula(r, 0, 0, "=SUM(orders[amount]) + Report!B1").unwrap().is_none());
     assert!(reader.check_sheet_formula(r, 0, 0, "=SUM(B1:B3)").unwrap().is_none());
     assert!(reader.check_sheet_formula(r, 0, 0, "=SUM(B1:B3").unwrap().is_none(), "the sheet completes one missing )");
@@ -277,7 +277,8 @@ fn table_results_spill_into_sheets() {
     let notes = t.wb.sheets().export_xlsx(&path).unwrap();
     assert!(notes.iter().any(|n| n.starts_with("Report!C1:C2: the table formula =FILTER(orders[amount], orders[region]=\"West\") is exported as its 2×1 values")), "{notes:?}");
     let (sheets, _) = crate::sheets::Sheets::preview_xlsx(&path).unwrap();
-    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Report"]);
+    // The sheets the Tables live in are ordinary sheets; none of Alephgrid's own is in the file.
+    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["orders", "customers", "Report", "big"]);
 }
 
 /// F.10: named ranges feed dynamic arrays; renaming the name keeps them working. By hand
@@ -326,7 +327,7 @@ fn copied_table_cells_read_their_own_rows() {
     assert_eq!((value(&t.wb, r, 1, 1), value(&t.wb, r, 2, 1)), ("Bob".into(), "Ann".into()));
     assert_eq!(t.wb.sheets().cell_detail(r, 2, 1).unwrap().input, "=XLOOKUP(A3, customers[id], customers[name])");
     // One undo step takes the copies back.
-    t.wb.with_sheets(|s| s.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(value(&t.wb, r, 1, 1), "");
     assert_eq!(value(&t.wb, r, 0, 1), "Ann");
     // Drag fill C1 down to C3: $D$1 stays, so each is 100 + 25.5.

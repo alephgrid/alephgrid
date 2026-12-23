@@ -73,7 +73,7 @@ fn valuations_see_exactly_the_diff() {
     assert!(k.keys.iter().all(|x| (x.amount + 0.04).abs() < 1e-9), "{:?}", k.keys);
     assert_eq!(v("b3").amount, Some(0.0), "a table the change does not touch values at 0");
     // Inserted rows have no old side; deleted rows no new side.
-    let e = t.wb.preview_change_measured("agent:c1", &sql("INSERT INTO stock VALUES ('new', 3, 10.0, 1.0)"), 10, &[total.clone()]).unwrap();
+    let e = t.wb.preview_change_measured("agent:c1", &sql("INSERT INTO stock VALUES ('new', 3, 10.0, 1.0)"), 10, std::slice::from_ref(&total)).unwrap();
     assert_eq!(e.valuations[0].amount, Some(30.0));
     let e = t.wb.preview_change_measured("agent:c1", &sql("DELETE FROM stock WHERE sku = 'sku2'"), 10, &[total]).unwrap();
     assert_eq!(e.valuations[0].amount, Some(-(12.0 * 7.5)));

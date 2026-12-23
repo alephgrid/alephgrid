@@ -324,14 +324,20 @@ impl Reader {
         let db = self.db();
         db.snapshot(|| {
             let Some(m) = masking(&db, max)? else { return Ok(false) };
+            let places = crate::formula_route::Places::load(&db)?;
             for cell in storage::table_cells(db.conn)? {
                 let Ok(refs) = crate::table_formula::references(&cell.formula) else { return Ok(true) };
+                // An address inside a Table reads its columns too, and which records depends
+                // on the view: any column of it that is masked counts.
+                if places.columns_addressed(&refs).iter().any(|(t, _)| m.has_table(t)) {
+                    return Ok(true);
+                }
                 for r in refs {
                     use crate::table_formula::Reference;
                     let hit = match r {
                         Reference::Column { table, column, .. } => m.get(&table, &column).is_some(),
-                        Reference::Table { table, .. } => m.has_table(&table),
-                        Reference::Own { .. } | Reference::Cell { .. } => false,
+                        Reference::Table { table, .. } | Reference::Columns { table, .. } => m.has_table(&table),
+                        Reference::Own { .. } | Reference::Cell { .. } | Reference::Range { .. } => false,
                     };
                     if hit {
                         return Ok(true);
@@ -346,6 +352,9 @@ impl Reader {
     /// SQL, as a column it writes, or through `*`, a whole row, a position, a natural join or
     /// a pivot of a table with masked columns.
     pub fn check_proposal(&self, max: Label, op: &ChangeOp) -> Result<()> {
+        if let ChangeOp::Batch { ops } = op {
+            return self.check_batch_refs(max, ops);
+        }
         let db = self.db();
         db.snapshot(|| {
             let Some(m) = masking(&db, max)? else { return Ok(()) };
@@ -362,9 +371,36 @@ impl Reader {
                 // Descriptions are text about columns, not their values; a lake import names
                 // no workbook column.
                 ChangeOp::SetDescriptions { .. } | ChangeOp::ImportFile { .. } => {}
+                ChangeOp::SourceEdits { .. } => bail!(crate::NotAllowed("only a person sends changes to a source".into())),
+                ChangeOp::Batch { .. } => bail!("internal: a batch has its own check"),
             }
             Ok(())
         })
+    }
+
+    /// [`Reader::check_proposal`] for a batch: nothing it writes may be computed from masked
+    /// values, and no cell it writes may be masked (whether a write changed the cell would tell
+    /// what it holds).
+    fn check_batch_refs(&self, max: Label, ops: &[crate::SheetOp]) -> Result<()> {
+        let m = self.masking_for(max)?;
+        if m.is_empty() && !self.sheet_ranges_masked(max)? {
+            return Ok(());
+        }
+        check_batch(&m, ops)?;
+        for op in ops {
+            let crate::SheetOp::WriteCells { sheet, cells } = op else { continue };
+            let Some(info) = self.sheets().list().into_iter().find(|s| s.name.to_lowercase() == sheet.trim().to_lowercase()) else { continue };
+            let tables = self.sheet_tables(Some(info.index))?;
+            let ranges = self.sheet_masks(max, &info.name)?;
+            for c in cells {
+                if let Some(t) = tables.iter().find(|t| t.covers(c.column)) {
+                    check_written(&m, &t.table, Some(&[t.shown_columns()[(c.column - t.column) as usize].to_string()]))?;
+                } else if ranges.iter().any(|l| c.row >= l.r0 as u64 && c.row <= l.r1 as u64 && c.column >= l.c0 && c.column <= l.c1) {
+                    bail!(NotAllowed(format!("cells of {:?} this writes are masked for this agent connection", info.name)));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a query an agent proposes to save when it names a masked column (see
@@ -376,6 +412,29 @@ impl Reader {
             check_refs(&db, &m, sql)
         })
     }
+}
+
+/// Refuse a batch that could carry a masked value into cells an agent reads, or that names a
+/// masked column. While anything is masked for the agent it writes values only: a formula, a
+/// chart or a summary would compute from what it may not see.
+fn check_batch(m: &Masking, ops: &[crate::SheetOp]) -> Result<()> {
+    use crate::SheetOp::*;
+    let formula = |v: &str| v.trim_start().starts_with('=');
+    for op in ops {
+        match op {
+            WriteCells { cells, .. } if cells.iter().any(|c| formula(&c.value)) => {
+                bail!(NotAllowed("this agent does not see some columns of the workbook, so it writes values, not formulas".into()))
+            }
+            AddColumn { formula: Some(_), .. } => bail!(NotAllowed("this agent does not see some columns of the workbook, so it adds columns of values, not formulas".into())),
+            CreateSummary { .. } | CreateChart { .. } | UpdateChart { .. } => {
+                bail!(NotAllowed("this agent does not see some columns of the workbook, so it makes no summaries or charts".into()))
+            }
+            SetView { table, sort, filters } => check_written(m, table, Some(&sort.iter().map(|k| k.column.clone()).chain(filters.iter().map(|f| f.column.clone())).collect::<Vec<_>>()))?,
+            DeleteColumn { table, column } => check_written(m, table, Some(std::slice::from_ref(column)))?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ masking
@@ -402,11 +461,11 @@ fn sheet_reads(formula: &str, table: &str, layouts: &HashMap<String, Vec<String>
         match r {
             Reference::Own { column, .. } => out.push((table.to_string(), column.to_lowercase())),
             Reference::Column { table: t, column, .. } => out.push((t.to_lowercase(), column.to_lowercase())),
-            Reference::Table { table: t, .. } => {
+            Reference::Table { table: t, .. } | Reference::Columns { table: t, .. } => {
                 let t = t.to_lowercase();
                 out.extend(layouts.get(&t).into_iter().flatten().map(|c| (t.clone(), c.to_lowercase())));
             }
-            Reference::Cell { .. } => {}
+            Reference::Cell { .. } | Reference::Range { .. } => {}
         }
     }
     out
@@ -429,6 +488,7 @@ pub(crate) fn masking(db: &Db, max: Label) -> Result<Option<Masking>> {
         reads: Vec<(String, String)>,
     }
     let tables = storage::user_tables(db.conn)?;
+    #[allow(clippy::type_complexity)]
     let mut layouts: Vec<(String, Vec<String>, Vec<(String, String, bool)>)> = Vec::new();
     for t in &tables {
         let (order, formulas) = db.layout(t)?;

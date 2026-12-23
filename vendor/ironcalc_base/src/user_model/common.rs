@@ -423,6 +423,11 @@ impl<'a> UserModel<'a> {
         self.model.set_external_functions(hook);
     }
 
+    /// See [Model::set_guarded_columns].
+    pub fn set_guarded_columns(&mut self, columns: Vec<(u32, i32, i32)>) {
+        self.model.set_guarded_columns(columns);
+    }
+
     /// Returns the list of pending diffs and removes them from the queue
     ///
     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models
@@ -693,6 +698,9 @@ impl<'a> UserModel<'a> {
         // If we are deleting the last sheet we need to change the selected sheet
         if sheet == sheet_count - 1 && sheet_count > 1 {
             self.view.sheet = sheet_count - 2;
+        } else if self.view.sheet > sheet {
+            // Alephgrid: the selection stays on its sheet, which moved down one index.
+            self.view.sheet -= 1;
         }
 
         self.model.delete_sheet(sheet)?;
@@ -2373,6 +2381,12 @@ impl<'a> UserModel<'a> {
     /// Forget all undo and redo history (Alephgrid patch, SEC.12).
     pub fn clear_history(&mut self) {
         self.history.clear();
+    }
+
+    /// The undo history, which is left empty (Alephgrid patch, see `steps.rs`).
+    pub(super) fn take_history(&mut self) -> Vec<DiffList> {
+        self.history.redo_stack.clear();
+        std::mem::take(&mut self.history.undo_stack)
     }
 
     pub(super) fn evaluate_if_not_paused(&mut self) {

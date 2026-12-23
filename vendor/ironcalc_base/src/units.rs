@@ -1,7 +1,7 @@
 use crate::{
     expressions::{parser::Node, token::OpProduct, types::CellReferenceIndex},
     formatter::parser::{ParsePart, Parser},
-    functions::Function,
+    functions::{ExtraFunction, Function},
     model::Model,
 };
 
@@ -333,6 +333,13 @@ impl<'a> Model<'a> {
             Function::Date => self.units_fn_dates(args, cell),
             Function::Today => self.units_fn_dates(args, cell),
             Function::Now => self.units_fn_date_times(args, cell),
+            Function::Extra(ExtraFunction::ToDate) => self.units_fn_dates(args, cell),
+            Function::Extra(ExtraFunction::Epochtodate) => self.units_fn_date_times(args, cell),
+            Function::Extra(ExtraFunction::ToPercent) => self.units_fn_percentage_2(args, cell),
+            Function::Extra(ExtraFunction::ToDollars) => self.units_fn_currency(args, cell),
+            Function::Extra(ExtraFunction::Formatnumber) => {
+                Self::format_asked_for(args).and_then(get_units_from_format_string)
+            }
             _ => None,
         }
     }

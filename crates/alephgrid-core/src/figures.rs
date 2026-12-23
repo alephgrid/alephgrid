@@ -308,7 +308,7 @@ pub fn parse_cell(text: &str) -> Option<CellRef> {
     }
     let column = letters.to_ascii_uppercase().bytes().fold(0u32, |n, b| n * 26 + (b - b'A' + 1) as u32);
     let row: u32 = digits.parse().ok()?;
-    (row >= 1 && row <= crate::sheets::MAX_ROWS && column <= crate::sheets::MAX_COLUMNS).then_some(CellRef { sheet, row, column })
+    ((1..=crate::sheets::MAX_ROWS).contains(&row) && column <= crate::sheets::MAX_COLUMNS).then_some(CellRef { sheet, row, column })
 }
 
 /// A query result value as a number.
@@ -345,7 +345,8 @@ fn figure_number(db: &Db, cell: &dyn Fn(&CellRef) -> Option<CellValue>, f: &KeyF
                 Some(CellValue::Blank) => Ok(0.0),
                 Some(CellValue::Text(t)) => t.trim().parse::<f64>().map_err(|_| anyhow!("the cell holds text, not a number")),
                 Some(CellValue::Error(e)) => bail!("the cell shows {e}"),
-                Some(CellValue::Array(_)) => bail!("the cell holds a spilled table, not a number"),
+                Some(CellValue::Refused(why)) => bail!("the cell has no value: {why}"),
+                Some(CellValue::Array(_) | CellValue::Formula { .. }) => bail!("the cell holds a spilled table, not a number"),
             }
         }
     }
@@ -619,9 +620,8 @@ impl Workbook {
                 let mut refused = Vec::new();
                 let mut usable = true;
                 for &rev in &g.revisions {
-                    match wb.undo_in_txn(Some(rev), false) {
-                        Ok(Some(_)) => reverted.push(rev),
-                        Ok(None) => refused.push(RevertRefusal { revision: rev, reason: "nothing to take back".into() }),
+                    match wb.undo_rows(rev, &format!("revision {rev} cannot be undone")) {
+                        Ok(_) => reverted.push(rev),
                         Err(e) => {
                             refused.push(RevertRefusal { revision: rev, reason: format!("{e:#}") });
                             // A refusal leaves the transaction usable; an engine error does not.

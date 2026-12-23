@@ -11,6 +11,7 @@ pub(crate) mod binary_search;
 mod database;
 pub(crate) mod date_and_time;
 mod engineering;
+pub(crate) mod extra;
 mod financial;
 mod information;
 mod logical;
@@ -24,9 +25,13 @@ mod text;
 pub(crate) mod util;
 mod xlookup;
 
+pub use extra::ExtraFunction;
+
 /// List of all implemented functions
 #[derive(PartialEq, Clone, Debug)]
 pub enum Function {
+    /// A function added by Alephgrid; see `extra`.
+    Extra(ExtraFunction),
     // Logical
     And,
     False,
@@ -572,7 +577,7 @@ macro_rules! impl_function_lookup {
                         return Some(Function::$variant);
                     }
                 )*
-                None
+                ExtraFunction::lookup(&key).map(Function::Extra)
             }
         }
     }
@@ -1117,6 +1122,7 @@ impl Function {
     pub fn to_localized_name(&self, language: &Language) -> String {
         let functions = &language.functions;
         match self {
+            Function::Extra(extra) => extra.name().to_string(),
             Function::And => functions.and.clone(),
             Function::False => functions.r#false.clone(),
             Function::If => functions.r#if.clone(),
@@ -2127,6 +2133,7 @@ impl Function {
     /// See <https://learn.microsoft.com/en-us/openspecs/office_standards/ms-xlsx/3d025add-118d-4413-9856-ab65712ec1b0>
     pub fn to_xlsx_string(&self) -> String {
         match self {
+            Function::Extra(extra) => extra.xlsx_name(),
             Function::Concat => "_xlfn.CONCAT".to_string(),
             Function::Ifna => "_xlfn.IFNA".to_string(),
             Function::Ifs => "_xlfn.IFS".to_string(),
@@ -2316,7 +2323,12 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        // A union of references in a list of arguments is as good as its parts
+        if args.iter().any(extra::is_union) && kind.takes_a_list() {
+            return self.evaluate_function(kind, &extra::without_unions(args), cell);
+        }
         match kind {
+            Function::Extra(extra) => self.evaluate_extra(*extra, args, cell),
             Function::And => self.fn_and(args, cell),
             Function::False => self.fn_false(args, cell),
             Function::If => self.fn_if(args, cell),

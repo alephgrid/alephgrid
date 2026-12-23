@@ -117,7 +117,7 @@ pub struct StyledCell {
 
 /// Properties to set over an area; the ones left out stay as they are. An empty string
 /// for a colour, alignment or number format sets it back to the default.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
 #[ts(optional_fields)]
 pub struct StylePatch {
     pub b: Option<bool>,
@@ -299,7 +299,7 @@ impl Sheets {
     /// The names of hidden sheets (Alephgrid's own are not listed).
     pub fn hidden_sheets(&self) -> Vec<String> {
         let Ok(m) = self.model() else { return vec![] };
-        m.get_worksheets_properties().into_iter().filter(|p| p.state != "visible" && p.name != super::LINK_SHEET).map(|p| p.name).collect()
+        m.get_worksheets_properties().into_iter().filter(|p| p.state != "visible" && p.name != super::LINK_SHEET && !p.name.starts_with(super::links::SPILL_PREFIX)).map(|p| p.name).collect()
     }
 
     /// Show a hidden sheet again, by name. One undo step.

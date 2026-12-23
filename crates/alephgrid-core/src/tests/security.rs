@@ -84,6 +84,7 @@ fn a_tampered_sql_function_is_refused_before_it_becomes_a_macro() {
         name: "TWICE".into(),
         kind: FunctionKind::Sql,
         arguments: vec!["value".into()],
+        argument_types: vec![],
         source: "value * 2".into(),
         documentation: String::new(),
         dependencies: Default::default(),
@@ -276,26 +277,28 @@ fn deeply_nested_formulas_are_errors_not_stack_overflows() {
         .expect("no stack overflow");
 }
 
-/// SEC.12: the sheet undo history keeps a bounded number of steps, the engine keeps nothing
-/// for a remote copy, and the latest steps still undo.
+/// SEC.12: the undo log keeps a bounded number of steps, the engine keeps nothing between
+/// changes nor for a remote copy, and the latest steps still undo.
 #[test]
 fn sheet_history_and_change_queue_stay_bounded() {
-    let mut s = crate::sheets::Sheets::from_bytes(None).unwrap();
-    s.create("S").unwrap();
-    for i in 0..(crate::limits::SHEET_UNDO_STEPS + 50) {
-        s.set(0, &[sheet_input(0, 0, &i.to_string())]).unwrap();
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S")).unwrap();
+    let steps = crate::limits::UNDO_STEPS as usize;
+    for i in 0..steps + 20 {
+        t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, &i.to_string())])).unwrap();
     }
-    assert!(s.engine_undo_len() <= crate::limits::SHEET_UNDO_STEPS + 1, "{}", s.engine_undo_len());
-    assert_eq!(s.queued_changes(), 0);
-    assert!(s.undo().unwrap());
-    let v = s.fetch(0, 0, 1, 1).unwrap().rows[0][0].clone().map(|c| c.0);
-    assert_eq!(v.as_deref(), Some((crate::limits::SHEET_UNDO_STEPS + 48).to_string().as_str()));
-    // A big paste counts by its cells.
-    let big: Vec<SheetInput> = (0..(crate::limits::SHEET_UNDO_ENTRIES as u32 / 4)).map(|r| sheet_input(r, 1, "1")).collect();
-    for _ in 0..5 {
-        s.set(0, &big).unwrap();
+    assert_eq!(t.wb.sheets().engine_undo_len(), 0);
+    assert_eq!(t.wb.sheets().queued_changes(), 0);
+    assert_eq!(t.wb.steps(1000).unwrap().steps.len(), steps);
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
+    assert_eq!(cell_text(&t.wb, 0, 0, 0), Some((steps + 18).to_string()));
+    // A big paste counts by its cells: the steps before it go, itself stays.
+    let big: Vec<SheetInput> = (0..200_000).map(|r| sheet_input(r, 1, "1")).collect();
+    for _ in 0..4 {
+        t.wb.with_sheets(|s| s.set(0, &big)).unwrap();
     }
-    assert!(s.engine_undo_len() <= crate::limits::SHEET_UNDO_ENTRIES + big.len(), "{}", s.engine_undo_len());
+    assert!(t.wb.steps(1000).unwrap().steps.len() <= 3);
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
 }
 
 /// SEC.13: a CSV export is faithful by default; the CSV for spreadsheets prefixes text that

@@ -72,6 +72,7 @@ mod test;
 #[cfg(any(test, feature = "mock_time"))]
 pub mod mock_time;
 
+pub use functions::ExtraFunction;
 pub use locale::get_supported_locales;
 pub use merged_cells::MergeStructure;
 pub use model::get_milliseconds_since_epoch;
@@ -80,4 +81,5 @@ pub use model::Model;
 pub use user_model::BorderArea;
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;
+pub use user_model::{LineChange, StepCell, StepDiffs, StepFootprint, StepLines};
 pub use utils::get_all_timezones;

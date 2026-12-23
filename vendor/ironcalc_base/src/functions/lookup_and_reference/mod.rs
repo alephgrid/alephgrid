@@ -3,12 +3,25 @@ use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
-    utils::ParsedReference,
+    calc_result::{CalcResult, Range},
+    expressions::parser::Node, expressions::token::Error,
+    functions::Function, model::Model, utils::ParsedReference,
 };
 
 use super::binary_search::binary_search_on_array;
 use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
+
+/// Whether a node is itself an `INDIRECT` or `OFFSET`. What is inside other functions is read
+/// (Alephgrid patch, see `Model::guarded_columns`).
+fn is_computed_reference(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::FunctionKind {
+            kind: Function::Indirect | Function::Offset,
+            ..
+        }
+    )
+}
 
 mod address_areas;
 mod choosecols_chooserows;
@@ -254,9 +267,10 @@ impl<'a> Model<'a> {
         if !(2..=4).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        // area_num (4th argument). We only support references with a single area,
-        // so anything other than 1 is out of range.
-        if args.len() == 4 {
+        // area_num (4th argument): which part of a union of references.
+        let areas = crate::functions::extra::without_unions(&args[..1]);
+        let mut area = 1;
+        if args.len() == 4 && !matches!(args[3], Node::EmptyArgKind) {
             let area_num = match self.get_number(&args[3], cell) {
                 Ok(f) => f.floor() as i64,
                 Err(s) => return s,
@@ -268,14 +282,15 @@ impl<'a> Model<'a> {
                     message: "Argument must be >= 1".to_string(),
                 };
             }
-            if area_num != 1 {
-                return CalcResult::Error {
-                    error: Error::REF,
-                    origin: cell,
-                    message: "Area out of range".to_string(),
-                };
-            }
+            area = area_num as usize;
         }
+        let Some(area) = areas.get(area - 1) else {
+            return CalcResult::Error {
+                error: Error::REF,
+                origin: cell,
+                message: "Area out of range".to_string(),
+            };
+        };
         // A missing or empty argument evaluates to 0, which means "the whole
         // row/column". A negative index is an error.
         let row_num = match self.get_number(&args[1], cell) {
@@ -308,7 +323,7 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        match self.evaluate_node_in_context(&args[0], cell) {
+        match self.evaluate_node_in_context(area, cell) {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
                 let (row_eff, col_eff) =
@@ -755,7 +770,7 @@ impl<'a> Model<'a> {
         if args.is_empty() {
             return CalcResult::Number(cell.row as f64);
         }
-        match self.get_reference(&args[0], cell) {
+        match self.place_of(&args[0], cell) {
             Ok(c) => {
                 let first = c.left.row.min(c.right.row);
                 let last = c.left.row.max(c.right.row);
@@ -772,6 +787,19 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// The range a node refers to, for a function that asks where it is and reads no cell of
+    /// it (Alephgrid patch, see `Model::guarded_columns`).
+    fn place_of(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Range, CalcResult> {
+        let before = std::mem::replace(&mut self.place_only, is_computed_reference(node));
+        let found = self.get_reference(node, cell);
+        self.place_only = before;
+        found
+    }
+
     // rows_and_columns_shape returns the (rows, columns) dimensions of the
     // argument of ROWS or COLUMNS.
     //
@@ -783,7 +811,9 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<(usize, usize), CalcResult> {
+        let before = std::mem::replace(&mut self.place_only, is_computed_reference(node));
         let value = self.evaluate_node_with_reference(node, cell);
+        self.place_only = before;
         if value.is_error() {
             return Err(value);
         }
@@ -821,7 +851,7 @@ impl<'a> Model<'a> {
             return CalcResult::Number(cell.column as f64);
         }
 
-        match self.get_reference(&args[0], cell) {
+        match self.place_of(&args[0], cell) {
             Ok(range) => {
                 let first = range.left.column.min(range.right.column);
                 let last = range.left.column.max(range.right.column);
@@ -919,6 +949,8 @@ impl<'a> Model<'a> {
     // Returns the reference specified by 'ref_text'. It is read in A1 notation
     // unless 'a1' is FALSE, in which case it is read in R1C1 notation.
     pub(crate) fn fn_indirect(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        // The arguments are read, whatever is asked of the result.
+        let place_only = std::mem::take(&mut self.place_only);
         if args.len() > 2 || args.is_empty() {
             return CalcResult::new_args_number_error(cell);
         }
@@ -948,12 +980,14 @@ impl<'a> Model<'a> {
             })
         };
 
+        self.place_only = place_only;
         match parsed_reference {
-            Ok(ParsedReference::CellReference(reference)) => CalcResult::Range {
-                left: reference,
-                right: reference,
-            },
-            Ok(ParsedReference::Range(left, right)) => CalcResult::Range { left, right },
+            Ok(ParsedReference::CellReference(reference)) => {
+                self.computed_range("INDIRECT", reference, reference, cell)
+            }
+            Ok(ParsedReference::Range(left, right)) => {
+                self.computed_range("INDIRECT", left, right, cell)
+            }
             Err(message) => CalcResult::Error {
                 error: Error::REF,
                 origin: cell,
@@ -968,6 +1002,8 @@ impl<'a> Model<'a> {
     // You can specify the number of rows and the number of columns to be returned.
     pub(crate) fn fn_offset(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let l = args.len();
+        // The arguments are read, whatever is asked of the result.
+        let place_only = std::mem::take(&mut self.place_only);
         if !(3..=5).contains(&l) {
             return CalcResult::new_args_number_error(cell);
         }
@@ -1073,7 +1109,8 @@ impl<'a> Model<'a> {
             row: row_end,
             column: column_end,
         };
-        CalcResult::Range { left, right }
+        self.place_only = place_only;
+        self.computed_range("OFFSET", left, right, cell)
     }
 
     // FORMULATEXT(reference)

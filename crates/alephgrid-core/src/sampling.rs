@@ -549,6 +549,7 @@ fn draw_by_amount(conn: &duckdb::Connection, table: &str, plan: &SamplePlan, col
     let total: f64 = rows.iter().map(|r| r.2).sum();
     let n = plan.size.max(1);
     let interval = plan.certain_above.unwrap_or(total / n as f64);
+    #[allow(clippy::type_complexity)]
     let (certain, rest): (Vec<&(String, i64, f64)>, Vec<&(String, i64, f64)>) = rows.iter().partition(|r| r.2 >= interval);
     let certain_total: f64 = certain.iter().map(|r| r.2).sum();
     let quota = (n as usize).saturating_sub(certain.len());

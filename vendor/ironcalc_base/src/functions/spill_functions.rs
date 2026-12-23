@@ -16,7 +16,7 @@ use super::util::compare_values;
 /// Compare two sort keys following Excel's rules:
 ///   Numbers < Strings < Booleans < Errors < Empty cells
 /// Empty cells always sort last regardless of ascending/descending.
-fn sort_key_cmp(
+pub(crate) fn sort_key_cmp(
     a: &ArrayNode,
     b: &ArrayNode,
     ascending: bool,
@@ -70,7 +70,7 @@ fn array_node_is_truthy(node: &ArrayNode) -> bool {
 /// Numbers use bit-level identity (f64::to_bits), which is exact for all
 /// values that actually appear in spreadsheet cells.
 #[derive(Hash, Eq, PartialEq)]
-enum CellKey {
+pub(crate) enum CellKey {
     Number(u64),
     Boolean(bool),
     Str(String),
@@ -78,7 +78,7 @@ enum CellKey {
     Empty,
 }
 
-fn cell_key(node: &ArrayNode) -> CellKey {
+pub(crate) fn cell_key(node: &ArrayNode) -> CellKey {
     match node {
         ArrayNode::Number(n) => CellKey::Number(n.to_bits()),
         ArrayNode::Boolean(b) => CellKey::Boolean(*b),
@@ -106,7 +106,7 @@ fn error_discriminant(e: &crate::expressions::token::Error) -> u8 {
     }
 }
 
-fn row_key(row: &[ArrayNode]) -> Vec<CellKey> {
+pub(crate) fn row_key(row: &[ArrayNode]) -> Vec<CellKey> {
     row.iter().map(cell_key).collect()
 }
 
@@ -318,8 +318,7 @@ impl<'a> Model<'a> {
             return CalcResult::Array(vec![]);
         }
 
-        let num_rows = data.len();
-
+        let mut data = data;
         // Collect sort keys: (flat key column, ascending)
         let mut sort_keys: Vec<(Vec<ArrayNode>, bool)> = Vec::new();
 
@@ -328,6 +327,13 @@ impl<'a> Model<'a> {
             Ok(d) => d,
             Err(e) => return e,
         };
+        // A row to sort by, as wide as the array, puts the columns in order (Alephgrid patch)
+        let sideways =
+            key1.len() == 1 && key1[0].len() == data[0].len() && data.len() != key1[0].len();
+        if sideways {
+            data = transpose_array(data);
+        }
+        let num_rows = data.len();
         let key1_flat = match extract_key_column(&key1, num_rows) {
             Some(k) => k,
             None => {
@@ -408,7 +414,8 @@ impl<'a> Model<'a> {
             Ordering::Equal
         });
 
-        CalcResult::Array(row_indices.iter().map(|&r| data[r].clone()).collect())
+        let sorted = row_indices.iter().map(|&r| data[r].clone()).collect();
+        CalcResult::Array(if sideways { transpose_array(sorted) } else { sorted })
     }
 
     // ── UNIQUE ────────────────────────────────────────────────────────────────

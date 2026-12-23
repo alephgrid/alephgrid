@@ -26,8 +26,10 @@ use crate::limits;
 use crate::model::*;
 use crate::reads::{is_internal, Db};
 use crate::sheets::{SheetInfo, SheetInput, Sheets};
+use crate::sheettables::TableSource;
 use crate::sql::{formula_to_sql, id_list, ident, lit, sanitize_table_name};
 use crate::sqlpolicy::{self, QueryParam};
+use crate::steps::Part;
 use crate::storage::{self, HistoryEntry, OpenReport, ID, ORD, ORD_GAP};
 
 pub struct Workbook {
@@ -42,10 +44,30 @@ pub struct Workbook {
     /// Tables changed during the last mutation because of sheet cells they read (see
     /// `links.rs`), and whether their columns changed (type or formula text) too.
     pub(crate) linked: std::collections::BTreeMap<String, bool>,
-    /// Table cells changed by the last mutation (their values or formulas).
+    /// Table cells (their values or formulas) or tables' own sheets changed by the last mutation.
     pub(crate) derived_sheets: bool,
     /// Tables changed in the transaction in progress whose table cells are up to date.
     pub(crate) settled: std::collections::BTreeSet<String>,
+    /// The views each address-reading table cell was last computed for, by slot; `None` after
+    /// opening and after a change that was taken back.
+    pub(crate) routed: Option<std::collections::HashMap<u32, u64>>,
+    /// The sheet epoch and the Tables' places when formulas were last searched for ones that
+    /// point into a Table.
+    pub(crate) searched: Option<(u64, u64)>,
+    /// What the links were last brought up to date with (see `Workbook::sync_links`).
+    pub(crate) synced: Option<(u64, u64, u64, String)>,
+    /// The change in progress types cells, each checked already: no search is needed.
+    pub(crate) typing: bool,
+    /// Table cells that show an earlier result, with their tickets (see `recalc.rs`).
+    pub(crate) waiting: crate::recalc::Waiting,
+    /// See [`Workbook::put_off_results`].
+    pub(crate) put_off_above: Option<u64>,
+    /// Results stored in a row that made others wait, without a change by anyone between.
+    pub(crate) chained: usize,
+    /// The tables' data revisions before the change in progress.
+    pub(crate) revisions_before: HashMap<String, u64>,
+    /// Values read before the change in progress that hold after it.
+    pub(crate) carried: crate::formula_route::Carried,
     report: OpenReport,
     /// Who changes made without an explicit [`Mutation`] (imports, refreshes) are recorded as.
     pub(crate) actor: Option<String>,
@@ -71,6 +93,15 @@ pub struct Workbook {
     /// inputs, and with coverage the capture names rows the change touches but no read
     /// returned.
     pub(crate) read_scope: Option<crate::readproof::ReadScope>,
+    /// What the change in progress did, for the undo log (`steps.rs`).
+    pub(crate) step: crate::steps::StepDraft,
+    /// The client's name for the changes being made, and the agent (with its run) making them.
+    pub(crate) step_label: Option<String>,
+    pub(crate) agent: Option<(String, Option<String>)>,
+    /// Changes of rows are held to the rule for connected Tables (see `drafts.rs`).
+    pub(crate) guard_sources: bool,
+    /// What the history says of the change in progress, when it knows better than the caller.
+    pub(crate) txn_summary: Option<String>,
 }
 
 /// In-memory updates that may only happen once the transaction has committed.
@@ -167,16 +198,13 @@ impl Workbook {
         let _ = conn.execute_batch("SET TimeZone = 'UTC';");
         // Lets long statements (imports, sorts) report progress to the UI.
         conn.set_query_progress_tracking(true)?;
-        let bytes: Option<Vec<u8>> = conn.query_row("SELECT data FROM _rf_sheets LIMIT 1", [], |r| r.get(0)).ok();
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
-        let mut sheets = Sheets::from_bytes(bytes)?;
-        sheets.set_table_cells(storage::table_cells(&conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
-        let layouts = storage::meta_get(&conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
-        sheets.set_layouts(layouts, storage::revision(&conn)?);
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None };
+        let sheets = stored_sheets(&conn)?;
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, guard_sources: false, txn_summary: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
+        wb.load_waiting();
         Ok(wb)
     }
 
@@ -214,7 +242,8 @@ impl Workbook {
         self.db().recalculate(table, None)
     }
 
-    /// Whether the last mutation changed table cells' values (sheets read tables it changed).
+    /// Whether the last mutation changed sheets as a side effect: values of table cells that
+    /// read tables it changed, or the sheet of a table it made or dropped.
     pub fn changed_table_cells(&self) -> bool {
         self.derived_sheets
     }
@@ -335,7 +364,7 @@ impl Workbook {
         out
     }
 
-    fn run_mutation<T>(
+    pub(crate) fn run_mutation<T>(
         &mut self,
         m: &Mutation,
         view: Option<u64>,
@@ -355,6 +384,12 @@ impl Workbook {
         self.linked.clear();
         self.derived_sheets = false;
         self.settled.clear();
+        self.synced = None;
+        self.carried = Default::default();
+        self.note_routes()?;
+        self.revisions_before = storage::data_revisions(&self.conn)?;
+        let calculating = m.op == crate::recalc::OP;
+        self.chained = if calculating { self.chained + 1 } else { 0 };
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.txn_depth = 1;
         self.txn_actor = m.actor.map(str::to_string);
@@ -366,6 +401,8 @@ impl Workbook {
                 return Err(e);
             }
         };
+        self.begin_step();
+        self.txn_summary = None;
         // Readers wait for this transaction once it changes the sheet model; the guard is
         // dropped on return, after the commit or after a rollback reloaded the model.
         let _sheets = self.shared.begin_sheet_transaction();
@@ -383,8 +420,14 @@ impl Workbook {
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
             .and_then(|out| self.sync_links().map(|_| out)).and_then(|out| {
+            self.check_table_locks(m.op)?;
+            self.finish_step(m.op)?;
+            // Results that no Table reads change no input: not a revision.
+            if calculating && storage::changing_tables(&self.conn)?.is_empty() {
+                return Ok((self.txn_revision - 1, out));
+            }
             let encoded = encode(&out);
-            let rev = storage::record(&self.conn, m.id, m.op, m.actor, &m.summary, encoded.as_deref().unwrap_or(""))?;
+            let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
             faults::check("commit")?;
             Ok((rev, out))
         });
@@ -396,11 +439,17 @@ impl Workbook {
         match result {
             Ok(out) => {
                 self.apply_after_commit();
+                let carried = std::mem::take(&mut self.carried);
+                self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
                 Ok(out)
             }
             Err(e) => {
                 let _ = self.conn.execute_batch("ROLLBACK;");
                 self.after_commit.clear();
+                self.routed = None;
+                self.searched = None;
+                self.synced = None;
+                self.typing = false;
                 // After a panic the sheet model may be half changed whatever its epoch says.
                 if self.sheet_epoch != epoch || panicked {
                     match self.load_sheets() {
@@ -408,6 +457,7 @@ impl Workbook {
                         Err(re) => eprintln!("alephgrid-core: could not reload sheets after a failed change: {re:#}"),
                     }
                 }
+                self.load_waiting();
                 // Pins and the volatile epoch may have changed in memory: back to the committed ones.
                 let runtime = self.function_runtime.clone();
                 let disabled = self.shared.functions.disabled.read().unwrap().clone();
@@ -431,23 +481,7 @@ impl Workbook {
                     }
                 }
                 AfterCommit::RenameTable { from, to } => self.shared.rewrite_specs(&from, |s| s.table = to.clone()),
-                AfterCommit::RenameColumn { table, from, to } => self.shared.rewrite_specs(&table, |spec| {
-                    for k in &mut spec.sort {
-                        if k.column == from {
-                            k.column = to.clone();
-                        }
-                    }
-                    for f in &mut spec.filters {
-                        if f.column == from {
-                            f.column = to.clone();
-                        }
-                    }
-                    for h in &mut spec.hidden {
-                        if *h == from {
-                            *h = to.clone();
-                        }
-                    }
-                }),
+                AfterCommit::RenameColumn { table, from, to } => self.shared.rewrite_specs(&table, |spec| spec.rename_column(&from, &to)),
                 AfterCommit::PruneSpecs(table) => {
                     let Ok(cols) = self.db().columns(&table) else { continue };
                     let names: Vec<String> = cols.into_iter().map(|c| c.name).collect();
@@ -495,25 +529,37 @@ impl Workbook {
     /// Import a CSV/TSV/Parquet/JSON(L) file as a new table, with optional per-column
     /// types. Failures become [`import::ImportProblem`]s that say what to change.
     pub fn import_file_with(&mut self, path: &Path, table_name: Option<&str>, types: &[ColumnType]) -> Result<TableInfo> {
-        if path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx") {
-            bail!("use import_any for .xlsx files (they become sheets)");
+        self.import_file_as(path, table_name, types, &import::ImportOptions::default())
+    }
+
+    /// [`Workbook::import_file_with`], reading the file as `options` say.
+    pub fn import_file_as(&mut self, path: &Path, table_name: Option<&str>, types: &[ColumnType], options: &import::ImportOptions) -> Result<TableInfo> {
+        if Self::is_xlsx(path) {
+            bail!("use import_any for .xlsx and .ods files (they become sheets)");
         }
-        self.check_type_overrides(path, types)?;
-        let select = import::reader_select(path, types)?;
+        self.check_type_overrides(path, types, options)?;
+        let select = import::file_select(&self.db(), path, types, options).map_err(import::import_error)?;
         let name = self.unique_table_name(table_name.filter(|n| !n.trim().is_empty()).unwrap_or(&import::suggested_name(path)))?;
         self.mutating("import", None, |wb| {
             faults::check("import")?;
             wb.create_table_from_select(&name, &select).map_err(import::import_error)?;
+            wb.place_new_table(&name, &TableSource::file(path))?;
             wb.table_info(&name)
         })
     }
 
     /// Detected columns and the first rows of a file, as they would be imported.
     pub fn preview_file(&self, path: &Path, types: &[ColumnType]) -> Result<FilePreview> {
+        self.preview_file_as(path, types, &import::ImportOptions::default())
+    }
+
+    /// [`Workbook::preview_file`], reading the file as `options` say.
+    pub fn preview_file_as(&self, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> Result<FilePreview> {
         let db = self.db();
-        let detected = db.describe(&import::reader_select(path, &[])?).map_err(import::import_error)?;
-        self.check_type_overrides(path, types)?;
-        let select = import::reader_select(path, types)?;
+        let found = import::file_select(&db, path, &[], options).map_err(import::import_error)?;
+        let detected = db.describe(&found).map_err(import::import_error)?;
+        self.check_type_overrides(path, types, options)?;
+        let select = if types.is_empty() { found } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
         let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(import::import_error)?;
         let columns = rows
             .columns
@@ -534,14 +580,15 @@ impl Workbook {
             columns,
             rows: rows.rows,
             type_choices: import::TYPE_CHOICES.iter().map(|t| t.to_string()).collect(),
+            guessed_decimal: import::guessed_decimal(path, options).map(Into::into),
         })
     }
 
-    fn check_type_overrides(&self, path: &Path, types: &[ColumnType]) -> Result<()> {
+    fn check_type_overrides(&self, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> Result<()> {
         if types.is_empty() {
             return Ok(());
         }
-        let detected = self.db().describe(&import::reader_select(path, &[])?).map_err(import::import_error)?;
+        let detected = self.db().describe(&import::reader_select_with(path, &[], options)?).map_err(import::import_error)?;
         for t in types {
             if !detected.iter().any(|c| c.name == t.name) {
                 bail!("the file has no column {:?}", t.name);
@@ -553,22 +600,33 @@ impl Workbook {
     /// The sheets an .xlsx upload would add, without a workbook: the server runs this off
     /// the workbook's writer (SEC.08).
     pub fn preview_xlsx_file(path: &Path) -> Result<UploadPreview> {
+        if crate::ods::is_ods(path) {
+            let file = crate::ods::as_xlsx(path)?;
+            let (sheets, mut warnings) = Sheets::preview_xlsx(&file.path)?;
+            warnings.splice(0..0, file.notes);
+            return Ok(UploadPreview::Sheets { sheets, warnings });
+        }
         let (sheets, warnings) = Sheets::preview_xlsx(path)?;
         Ok(UploadPreview::Sheets { sheets, warnings })
     }
 
-    /// Whether an upload is an .xlsx (previewed and imported into sheets).
+    /// Whether an upload is a file of sheets, .xlsx or .ods (previewed and imported into sheets).
     pub fn is_xlsx(path: &Path) -> bool {
-        path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx")
+        path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx") || crate::ods::is_ods(path)
     }
 
     /// Preview any supported upload: a table preview, or the sheets an .xlsx would add.
     pub fn preview_any(&self, path: &Path, types: &[ColumnType]) -> Result<UploadPreview> {
-        if path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx") {
-            let (sheets, warnings) = Sheets::preview_xlsx(path)?;
-            Ok(UploadPreview::Sheets { sheets, warnings })
+        self.preview_any_as(path, types, &import::ImportOptions::default())
+    }
+
+    /// [`Workbook::preview_any`], reading the file as `options` say. An .xlsx always lists all
+    /// of its sheets: they are what is chosen from.
+    pub fn preview_any_as(&self, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> Result<UploadPreview> {
+        if Self::is_xlsx(path) {
+            Self::preview_xlsx_file(path)
         } else {
-            Ok(UploadPreview::Table { preview: self.preview_file(path, types)? })
+            Ok(UploadPreview::Table { preview: self.preview_file_as(path, types, options)? })
         }
     }
 
@@ -593,6 +651,7 @@ impl Workbook {
             let q = wb.db().expand_query(&checked)?;
             wb.create_table_from_user_query(&name, &q, params)?;
             crate::queries::record_materialized(&wb.conn, &name, sql, params, &q.sources, origin)?;
+            wb.place_new_table(&name, &TableSource::query())?;
             wb.table_info(&name)
         })
     }
@@ -659,11 +718,11 @@ impl Workbook {
                 "CREATE TABLE {table} AS
                  SELECT i::BIGINT AS {ID}, (i * {ORD_GAP})::BIGINT AS {ORD},
                    (DATE '2022-01-01' + CAST((i * 1096) // {rows} AS INTEGER)) AS flight_date,
-                   (['AA','DL','UA','WN','B6','AS','NK','F9'])[1 + (hash(i) % 8)::INTEGER] AS carrier,
+                   (['WN','WN','WN','WN','DL','DL','DL','DL','AA','AA','AA','UA','UA','UA','B6','B6','AS','AS','NK','F9'])[1 + (hash(i) % 20)::INTEGER] AS carrier,
                    carrier || CAST(100 + hash(i + 23) % 4900 AS VARCHAR) AS flight_number,
                    ({airports})[1 + (hash(i * 2 + 1) % 20)::INTEGER] AS origin,
                    ({airports})[1 + (hash(i * 3 + 7) % 20)::INTEGER] AS dest,
-                   ((hash(i + 11) % 180)::INTEGER - 30) AS dep_delay_min,
+                   (pow((hash(i + 11) % 1000) / 1000.0, 5) * 180)::INTEGER - 15 + ((ascii(carrier) * 5 + ascii(carrier[2])) % 13)::INTEGER AS dep_delay_min,
                    (200 + hash(i + 5) % 2500)::INTEGER AS distance_mi,
                    round(49 + (hash(i + 3) % 45000) / 100.0, 2) AS fare_usd,
                    (hash(i + 17) % 100) < 2 AS cancelled
@@ -671,6 +730,7 @@ impl Workbook {
                 table = ident(&name),
             ))?;
             storage::register_table(&wb.conn, &name, rows as i64)?;
+            wb.place_new_table(&name, &TableSource::default())?;
             wb.table_info(&name)
         })
     }
@@ -684,6 +744,7 @@ impl Workbook {
             bail!("{table:?} is read by formula column{} {}; change or delete {} first",
                 if users.len() == 1 { "" } else { "s" }, users.join(", "), if users.len() == 1 { "it" } else { "them" });
         }
+        self.expect_table_unlocked(table)?;
         // Period locks: a table with locked rows stays (locks.rs).
         self.refuse_schema_change(table, "dropped with the table")?;
         self.mutating("drop_table", None, |wb| {
@@ -694,8 +755,9 @@ impl Workbook {
                 lit(table)
             ))?;
             storage::forget_table(&wb.conn, table)?;
+            wb.block_step("a deleted table cannot be brought back");
             crate::sources::forget_table(&wb.conn, table)?;
-            wb.sync_links()?;
+            wb.remove_table_home(table)?;
             wb.after_commit.push(AfterCommit::ForgetTable(table.to_string()));
             Ok(())
         })
@@ -730,10 +792,13 @@ impl Workbook {
             }
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table(f, table, &new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             storage::rename_table(&wb.conn, table, &new_name)?;
+            crate::steps::rename_table(&wb.conn, table, &new_name, wb.is_flipping())?;
+            wb.note_part(Part::RenameTable { table: new_name.clone(), from: table.to_string(), to: new_name.clone() });
             crate::labels::rename_table(&wb.conn, table, &new_name)?;
             // Period locks follow the table (locks.rs).
             wb.locks_follow_table(table, &new_name)?;
             crate::sources::rename_table(&wb.conn, table, &new_name)?;
+            crate::sheetcharts::rename_table(&wb.conn, table, &new_name)?;
             wb.rewrite_saved_views(table, |spec, _| {
                 spec.table = new_name.clone();
                 Ok(())
@@ -749,11 +814,11 @@ impl Workbook {
         self.db().columns(table)
     }
 
-    fn formulas(&self, table: &str) -> Result<Vec<(String, String)>> {
+    pub(crate) fn formulas(&self, table: &str) -> Result<Vec<(String, String)>> {
         self.db().formulas(table)
     }
 
-    fn base_select(&self, table: &str) -> Result<String> {
+    pub(crate) fn base_select(&self, table: &str) -> Result<String> {
         self.db().base_select(table)
     }
 
@@ -767,7 +832,10 @@ impl Workbook {
         // Period locks: the locked rows keep their columns (locks.rs).
         self.refuse_schema_change(table, "added to")?;
         self.mutating("add_column", None, |wb| {
+            wb.make_table_room(table)?;
             wb.conn.execute_batch(&format!("ALTER TABLE {} ADD COLUMN {} {ty};", ident(table), ident(name)))?;
+            wb.check_table_room(table)?;
+            wb.note_part(Part::Column { table: table.to_string(), name: name.to_string(), now: name.to_string(), added: true, sql_type: Some(ty.to_string()), formula: None, order: Vec::new() });
             storage::update_table(&wb.conn, table, None, None)
         })
     }
@@ -782,14 +850,18 @@ impl Workbook {
     pub fn add_formula_column_as(&mut self, table: &str, name: &str, formula: &str, language: FormulaLanguage) -> Result<()> {
         self.ensure_new_column(table, name, None)?;
         self.check_formula(table, name, formula, language)?;
+        let part = Part::Column { table: table.to_string(), name: name.to_string(), now: name.to_string(), added: true, sql_type: None, formula: Some((formula.to_string(), language)), order: Vec::new() };
         let language = match language { FormulaLanguage::Sql => "sql", FormulaLanguage::Sheet => "sheet" };
         self.mutating("add_formula_column", None, |wb| {
+            wb.make_table_room(table)?;
+            wb.note_part(part);
             wb.conn.execute(
                 "INSERT INTO _rf_columns (table_name, name, formula, position, language) VALUES (?, ?, ?, (SELECT coalesce(max(position) + 1, 0) FROM _rf_columns WHERE table_name = ?), ?)",
                 duckdb::params![table, name, formula, table, language],
             )?;
             wb.sync_links()?;
             wb.db().describe(&wb.base_select(table)?).map_err(|e| anyhow!("formula error: {e}"))?;
+            wb.check_table_room(table)?;
             storage::update_table(&wb.conn, table, None, None)
         })
     }
@@ -843,7 +915,11 @@ impl Workbook {
             // Compile against the other columns: a formula cannot read itself.
             self.db().check_sheet_formula(table, formula, name)?;
         }
+        let before = self.formulas(table)?.into_iter().find(|(n, _)| n == name).map(|(_, f)| f).unwrap_or_default();
         self.mutating("update_formula", None, |wb| {
+            if before != formula {
+                wb.note_part(Part::Formula { table: table.to_string(), column: name.to_string(), before, after: formula.to_string() });
+            }
             wb.conn.execute(
                 "UPDATE _rf_columns SET formula = ? WHERE table_name = ? AND name = ?",
                 duckdb::params![formula, table, name],
@@ -881,7 +957,8 @@ impl Workbook {
         for (t, name, f) in self.all_sheet_formulas()? {
             let Ok(refs) = crate::table_formula::references(&f) else { continue };
             let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
+                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
+                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
                 (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
                 (Reference::Table { table: rt, positions, .. }, Some(_)) => {
                     rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p))
@@ -892,11 +969,13 @@ impl Workbook {
                 out.push(if t == table { format!("{name:?}") } else { format!("{t}.{name:?}") });
             }
         }
-        // Sheet cells that read tables.
+        // Sheet cells that name tables. Those that only point into one by address do not hold
+        // it: they read whatever is there, as any address does.
         for (place, f) in self.table_cells_in_use()? {
             let Ok(refs) = crate::table_formula::references(&f) else { continue };
             let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
+                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
+                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
                 (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
                 (Reference::Table { table: rt, positions, .. }, Some(_)) => rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p)),
                 _ => false,
@@ -944,12 +1023,20 @@ impl Workbook {
             bail!("{name:?} sorts or filters the saved view{} {}; change or delete {} first",
                 if in_views.len() == 1 { "" } else { "s" }, in_views.join(", "), if in_views.len() == 1 { "it" } else { "them" });
         }
-        let is_formula = self.formulas(table)?.iter().any(|(n, _)| n == name);
+        let text = self.formulas(table)?.into_iter().find(|(n, _)| n == name).map(|(_, f)| f);
+        let is_formula = text.is_some();
+        let formula = match text {
+            Some(f) => Some((f, self.language_of(table, name)?)),
+            None => None,
+        };
+        let sql_type = self.columns(table)?.into_iter().find(|c| c.name == name).map(|c| c.sql_type).filter(|_| !is_formula);
+        let home = self.sheet_table(table)?;
         if !is_formula {
             // Period locks: the locked rows keep their columns (locks.rs).
             self.refuse_schema_change(table, "removed")?;
         }
         self.mutating("drop_column", None, |wb| {
+            wb.note_dropped_column(table, name, sql_type, formula, home)?;
             wb.rewrite_saved_views(table, |spec, widths| {
                 spec.hidden.retain(|h| h != name);
                 widths.remove(name);
@@ -961,12 +1048,41 @@ impl Workbook {
             } else {
                 wb.conn.execute_batch(&format!("ALTER TABLE {} DROP COLUMN {};", ident(table), ident(name)))?;
             }
+            crate::sheettables::forget_column(&wb.conn, table, name)?;
+            wb.log_column_gone(table, name)?;
             faults::check("drop_column")?;
             wb.db().describe(&wb.base_select(table)?)?;
             storage::update_table(&wb.conn, table, None, None)?;
             wb.after_commit.push(AfterCommit::PruneSpecs(table.to_string()));
             Ok(())
         })
+    }
+
+    /// Record how to bring back a column that is about to be deleted: its values, its place
+    /// and its part in the table's view.
+    fn note_dropped_column(&mut self, table: &str, name: &str, sql_type: Option<String>, formula: Option<(String, FormulaLanguage)>, home: Option<crate::SheetTable>) -> Result<()> {
+        if self.is_flipping().is_some() {
+            return Ok(());
+        }
+        if let Some(home) = home {
+            let mut after = home.view.clone();
+            after.sort.retain(|k| k.column != name);
+            after.filters.retain(|f| f.column != name);
+            after.hidden.retain(|h| h != name);
+            if after != home.view {
+                self.note_part(Part::View { table: table.to_string(), before: home.view, after });
+            }
+            let rest = home.columns.iter().filter(|c| *c != name).cloned().collect();
+            self.note_part(Part::Order { table: table.to_string(), before: home.columns, after: rest });
+        }
+        if formula.is_none() {
+            match self.keep_column(self.txn_revision, table, name)? {
+                Some(rows) => self.note_kept(rows),
+                None => self.block_step(format!("{name:?} had too many values to keep")),
+            }
+        }
+        self.note_part(Part::Column { table: table.to_string(), name: name.to_string(), now: name.to_string(), added: false, sql_type, formula, order: Vec::new() });
+        Ok(())
     }
 
     /// Rename a column and rewrite every formula that refers to it, atomically.
@@ -1031,25 +1147,15 @@ impl Workbook {
             wb.rewrite_table_cells(|f| crate::table_formula::rename_table_column(f, table, name, new_name).map_err(|e| anyhow!("formula error: {e}")))?;
             crate::labels::rename_column(&wb.conn, table, name, new_name)?;
             crate::sources::rename_column(&wb.conn, table, name, new_name)?;
+            crate::sheetcharts::rename_column(&wb.conn, table, name, new_name)?;
             crate::provenance::rename_column(&wb.conn, table, name, new_name)?;
+            crate::sheettables::rename_column(&wb.conn, table, name, new_name)?;
+            wb.log_column(table, name, new_name)?;
+            wb.note_part(Part::Rename { table: table.to_string(), from: name.to_string(), to: new_name.to_string(), now: new_name.to_string() });
             // A lock on the renamed date column follows it (locks.rs).
             wb.locks_follow_column(table, name, new_name)?;
             wb.rewrite_saved_views(table, |spec, widths| {
-                for k in &mut spec.sort {
-                    if k.column == name {
-                        k.column = new_name.to_string();
-                    }
-                }
-                for f in &mut spec.filters {
-                    if f.column == name {
-                        f.column = new_name.to_string();
-                    }
-                }
-                for h in &mut spec.hidden {
-                    if h == name {
-                        *h = new_name.to_string();
-                    }
-                }
+                spec.rename_column(name, new_name);
                 if let Some(w) = widths.remove(name) {
                     widths.insert(new_name.to_string(), w);
                 }
@@ -1276,8 +1382,11 @@ impl Workbook {
                 }
             }
         }
+        // A connected Table with write-back keeps what is typed until it is sent (drafts.rs).
+        let drafting = self.drafting(&table)?;
         let max_row = cells.iter().filter_map(|c| if let Target::Position(p) = c.0 { Some(p) } else { None }).max();
         let appended = match max_row {
+            Some(_) if drafting.is_some() => 0,
             Some(r) if r >= m.row_count => {
                 if m.perm.is_some() {
                     bail!("clear sorting and filters to add rows");
@@ -1322,7 +1431,11 @@ impl Workbook {
                 )
                 .ok();
             if let Some(bad) = bad {
-                bail!("{bad:?} is not a valid {} for column {:?}", col.sql_type, col.name);
+                // Whole numbers and decimals were checked digit by digit above: only the size is wrong.
+                if col.kind == Kind::Int || crate::wire::decimal_scale(&col.sql_type).is_some() {
+                    bail!("{bad:?} is outside the range of numbers {:?} holds", col.name);
+                }
+                bail!("{bad:?} is not {}, which {:?} holds", crate::wire::type_words(&col.sql_type), col.name);
             }
         }
 
@@ -1350,7 +1463,7 @@ impl Workbook {
             }
             i = j + 1;
         }
-        let records: BTreeSet<i64> = cells.iter().filter_map(|c| if let Target::Record(r) = c.0 { Some(r) } else { None }).collect();
+        let records: BTreeSet<i64> = cells.iter().filter_map(|c| if let Target::Record(r) = c.0 { Some(r) } else { None }).filter(|r| drafting.is_none() || *r >= 0).collect();
         if !records.is_empty() {
             let list = id_list(&records);
             let found: i64 =
@@ -1358,6 +1471,18 @@ impl Workbook {
             if found as usize != records.len() {
                 bail!(Conflict::moved("a row being edited was deleted by someone else; nothing was changed"));
             }
+        }
+        if let Some(link) = drafting {
+            use crate::drafts::DraftTarget;
+            let at = |t: Target| match t {
+                Target::Record(r) => DraftTarget::Record(r),
+                Target::Position(p) if p < m.row_count => DraftTarget::Record(pos_to_id[&p]),
+                Target::Position(p) => DraftTarget::Below(p - m.row_count),
+            };
+            let cells: Vec<_> = cells.iter().map(|(t, c, v)| (at(*t), *c, *v)).collect();
+            let bases: Vec<_> = bases.iter().map(|(t, c, b)| (at(*t), *c, *b)).collect();
+            let (cells_changed, first_appended, rows_appended) = self.draft_cells(&link, &by_name, &cells, &bases)?;
+            return Ok(EditOutcome { table, cells_changed, rows_appended, first_appended });
         }
         // Cells someone else changed since the user saw them: refuse rather than overwrite.
         // One query per column, comparing in the column's own type.
@@ -1493,6 +1618,38 @@ impl Workbook {
         Ok(())
     }
 
+    /// Refuse a change that addresses rows of view `id` by position unless they were read under
+    /// its table's current sort and filters. Only a table's shared view needs this: a view a
+    /// client opened is changed by that client alone.
+    pub fn expect_view_rev(&self, id: u64, view_rev: Option<u64>) -> Result<()> {
+        let entry = self.shared.view(id)?;
+        if !entry.of_table {
+            return Ok(());
+        }
+        let table = entry.spec().table;
+        let now = self.sheet_table(&table)?.ok_or_else(|| anyhow!("unknown table {table:?}"))?.view_rev;
+        match view_rev {
+            None => bail!("rows of a shared view are addressed with the view_rev they were read at"),
+            Some(r) if r != now => bail!(Conflict::moved(format!("the sort or filters of {table:?} changed since you read these rows; refresh and try again"))),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Refuse a change that names existing rows of view `id` by position when that is not safe:
+    /// a sorted or filtered shared view is built again after a while, from the values the rows
+    /// have then, and its positions may name other records without any change to announce.
+    pub fn expect_fixed_positions(&self, id: u64) -> Result<()> {
+        let entry = self.shared.view(id)?;
+        if entry.of_table {
+            let table = entry.spec().table;
+            let view = self.sheet_table(&table)?.ok_or_else(|| anyhow!("unknown table {table:?}"))?.view;
+            if !view.sort.is_empty() || !view.filters.is_empty() {
+                bail!(Conflict::moved(format!("{table:?} is sorted or filtered, so its rows are named by record, not by position; refresh and try again (to add rows, clear the sort and the filters first)")));
+            }
+        }
+        Ok(())
+    }
+
     /// Insert `count` empty rows before view position `at` (clamped to the end). Only on
     /// unsorted, unfiltered views. No other row's id or data changes.
     pub fn insert_rows(&mut self, id: u64, at: u64, count: u64) -> Result<String> {
@@ -1504,6 +1661,10 @@ impl Workbook {
 
     fn insert_in_txn(&mut self, id: u64, at: u64, count: u64) -> Result<String> {
         let table = self.shared.view(id)?.spec().table;
+        if let Some(link) = self.drafting(&table)? {
+            self.draft_new_rows(&link, count)?;
+            return Ok(table);
+        }
         let next_id = storage::table_meta(&self.conn, &table)?.next_id;
         let capture = if count > 0 { self.undo_begin(&table, "false")? } else { None };
         let out = self.insert_rows_raw(id, at, count)?;
@@ -1609,6 +1770,14 @@ impl Workbook {
             if start >= end {
                 return Ok(table);
             }
+            if let Some(link) = wb.drafting(&table)? {
+                if end - start > crate::drafts::MAX_DRAFTS {
+                    bail!(limits::TooLarge(format!("at most {} rows can wait to be deleted", crate::drafts::MAX_DRAFTS)));
+                }
+                let ids = wb.db().ids_for_range(&m, start, end)?;
+                wb.draft_deletes(&link, &ids)?;
+                return Ok(table);
+            }
             // Read the index before deleting: built inside this transaction afterwards, it
             // would already reflect the delete.
             let index = if m.perm.is_none() { Some(wb.db().index(&table)?) } else { None };
@@ -1630,6 +1799,42 @@ impl Workbook {
         })
     }
 
+    /// Delete the records `ids` of view `id`'s table, wherever they are now; all of them or
+    /// none. `start` is the view position the first was read at: when the records still are
+    /// one run from there, the positions of the rest need no new index.
+    pub fn delete_records(&mut self, id: u64, start: u64, ids: &[i64]) -> Result<String> {
+        if ids.len() as u64 > crate::area::MAX_AREA_CELLS {
+            bail!(limits::TooLarge(format!("at most {} records can be deleted by name at once", crate::area::MAX_AREA_CELLS)));
+        }
+        self.mutating("delete_rows", Some(id), |wb| {
+            let entry = wb.shared.view(id)?;
+            let m = wb.db().materialize(&entry)?;
+            let table = m.spec.table.clone();
+            let wanted: BTreeSet<i64> = ids.iter().copied().collect();
+            if wanted.is_empty() {
+                return Ok(table);
+            }
+            if let Some(link) = wb.drafting(&table)? {
+                wb.draft_deletes(&link, ids)?;
+                return Ok(table);
+            }
+            let end = start.saturating_add(ids.len() as u64);
+            if m.perm.is_none() && end <= m.row_count && wb.db().ids_for_range(&m, start, end)? == ids {
+                return wb.delete_rows(id, start, ids.len() as u64);
+            }
+            let cond = format!("{ID} IN ({})", id_list(&wanted));
+            let capture = wb.undo_begin(&table, &cond)?;
+            let n = wb.conn.execute(&format!("DELETE FROM main.{} WHERE {cond}", ident(&table)), [])?;
+            if n != wanted.len() {
+                bail!(Conflict::moved("a row being deleted was already deleted by someone else; nothing was changed"));
+            }
+            wb.undo_finish(&table, capture, "false", Default::default())?;
+            // The position index is built again on next use.
+            storage::update_table(&wb.conn, &table, None, Some(false))?;
+            Ok(table)
+        })
+    }
+
     // ---------------------------------------------------------------- sheets
 
     /// Import any supported file; `.xlsx` becomes IronCalc sheets, the rest a table.
@@ -1638,21 +1843,41 @@ impl Workbook {
     }
 
     pub fn import_any_with(&mut self, path: &Path, table_name: Option<&str>, types: &[ColumnType]) -> Result<Imported> {
-        if path.to_string_lossy().to_ascii_lowercase().ends_with(".xlsx") {
-            let (sheets, mut warnings) = self.with_sheets(|s| s.import_xlsx(path))?;
+        self.import_any_as(path, table_name, types, &import::ImportOptions::default())
+    }
+
+    /// [`Workbook::import_any_with`], reading the file as `options` say.
+    pub fn import_any_as(&mut self, path: &Path, table_name: Option<&str>, types: &[ColumnType], options: &import::ImportOptions) -> Result<Imported> {
+        if crate::ods::is_ods(path) {
+            options.check(path)?;
+            let file = crate::ods::as_xlsx(path)?;
+            let made = self.import_any_as(&file.path, table_name, types, options)?;
+            return Ok(match made {
+                Imported::Sheets { sheets, mut warnings } => { warnings.splice(0..0, file.notes); Imported::Sheets { sheets, warnings } }
+                other => other,
+            });
+        }
+        if Self::is_xlsx(path) {
+            options.check(path)?;
+            let (sheets, mut warnings) = self.with_sheets(|s| s.import_xlsx_sheets(path, options.sheets.as_deref()))?;
             // A file exported here with its tables: those sheets become tables again, with
             // their calculated columns' formulas (xlsx.rs).
+            let names = Sheets::names_in_xlsx(path, options.sheets.as_deref())?;
+            let made: Vec<(String, u32)> = names.into_iter().zip(sheets.iter().map(|s| s.index)).collect();
+            warnings.extend(self.read_xlsx_parts(path, &made)?);
             let restored = self.restore_tables_from_xlsx()?;
             let sheets = if restored.is_empty() {
                 sheets
             } else {
                 warnings.extend(restored);
+                // The sheets the restored tables live in are reported with the tables, in the notes.
+                let homes: Vec<u32> = self.sheet_tables(None)?.into_iter().map(|t| t.sheet).collect();
                 let now = self.sheets().list();
-                sheets.into_iter().filter(|s| now.iter().any(|n| n.name == s.name)).collect()
+                now.into_iter().filter(|n| !homes.contains(&n.index) && sheets.iter().any(|s| s.name == n.name)).collect()
             };
             Ok(Imported::Sheets { sheets, warnings })
         } else {
-            Ok(Imported::Table { table: self.import_file_with(path, table_name, types)? })
+            Ok(Imported::Table { table: self.import_file_as(path, table_name, types, options)? })
         }
     }
 
@@ -1664,29 +1889,41 @@ impl Workbook {
     /// Run a change on the sheet model and persist it in the same transaction as the
     /// revision. If the change fails part-way, or anything later in the transaction fails,
     /// the model is reloaded from the file, so memory never runs ahead of what is durable
-    /// (undo history is lost in that case). Requests rejected before any change keep the
-    /// model and its history.
+    /// What it did becomes part of the change's undo step (`steps.rs`).
     pub fn with_sheets<T>(&mut self, f: impl FnOnce(&mut Sheets) -> Result<T>) -> Result<T> {
         self.mutating("sheets", None, |wb| {
-            let (result, changed, copied) = {
+            let (result, change, copied) = {
                 let mut sheets = wb.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
                 let before = sheets.changes();
-                sheets.begin(wb.txn_revision, wb.txn_actor.clone());
+                sheets.begin(wb.txn_revision);
                 let result = f(&mut sheets);
                 sheets.finish();
                 // Table cells made by copying one (fill, drag fill, paste): stored below, in
                 // this change, under the slots their references already name.
                 let copied = sheets.take_copied_table_cells();
-                (result, sheets.changes() != before, copied)
+                let change = (sheets.changes() != before).then(|| sheets.take_step());
+                (result, change, copied)
             };
+            let changed = change.is_some();
             if changed {
                 wb.sheet_epoch += 1;
             }
             let out = result?;
+            if let Some(change) = change {
+                let lines = change.diffs.lines();
+                if !change.replaced {
+                    wb.check_locks(&change.diffs, &lines)?;
+                } else {
+                    wb.check_locks_of_all()?;
+                }
+                wb.note_sheet_change(change);
+                wb.things_follow(&lines)?;
+            }
             for (slot, formula) in &copied {
                 storage::insert_table_cell(&wb.conn, *slot, formula)?;
             }
             if changed {
+                wb.check_table_sheets(&wb.sheets())?;
                 // A new sheet model (after deleting all sheets or importing XLSX) must
                 // receive the registry's exact pins. Registry pins take precedence over imported definitions.
                 let functions = crate::functions::list(&wb.conn)?;
@@ -1709,11 +1946,7 @@ impl Workbook {
     }
 
     fn load_sheets(&self) -> Result<Sheets> {
-        let bytes: Option<Vec<u8>> = self.conn.query_row("SELECT data FROM _rf_sheets LIMIT 1", [], |r| r.get(0)).ok();
-        let mut sheets = Sheets::from_bytes(bytes)?;
-        sheets.set_table_cells(storage::table_cells(&self.conn)?.into_iter().map(|c| (c.slot, c.formula)).collect());
-        let layouts = storage::meta_get(&self.conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
-        sheets.set_layouts(layouts, storage::revision(&self.conn)?);
+        let mut sheets = stored_sheets(&self.conn)?;
         sheets.set_external(Some(self.shared.external_hook()));
         sheets.set_cancel(self.shared.sheet_cancel.clone());
         Ok(sheets)
@@ -1721,17 +1954,7 @@ impl Workbook {
 
     /// Write the model (inside the caller's transaction).
     pub(crate) fn save_sheets(&self) -> Result<()> {
-        let (bytes, layouts) = {
-            let s = self.sheets();
-            (s.to_bytes(), serde_json::to_string(s.layouts())?)
-        };
-        storage::meta_set(&self.conn, SHEET_LAYOUTS, &layouts)?;
-        self.conn.execute_batch("DELETE FROM _rf_sheets;")?;
-        if let Some(bytes) = bytes {
-            faults::check("save_sheets")?;
-            self.conn.execute("INSERT INTO _rf_sheets VALUES (?)", duckdb::params![bytes])?;
-        }
-        Ok(())
+        store_sheets(&self.conn, &self.sheets())
     }
 
     /// Largest number of data rows copied into a sheet with `columns` columns: at most
@@ -1860,6 +2083,7 @@ impl Workbook {
                 ident(&stage)
             ))?;
             storage::register_table(&wb.conn, &table, rows as i64)?;
+            wb.place_new_table(&table, &TableSource::default())?;
             wb.table_info(&table)
         })
     }
@@ -1941,6 +2165,7 @@ impl Workbook {
             let m = wb.db().materialize(&entry)?;
             let select = wb.db().view_select(&m, None)?;
             wb.create_table_from_select(&name, &select)?;
+            wb.place_new_table(&name, &TableSource::default())?;
             wb.table_info(&name)
         })
     }
@@ -1964,6 +2189,9 @@ fn open_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
 
 fn update_view(db: &Db, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
     let entry = db.shared.view(id)?;
+    if entry.of_table {
+        bail!("this is the view everyone sees the table with; change it with table_view_set");
+    }
     db.validate_spec(&spec)?;
     *entry.spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
     db.view_info(id)
@@ -2042,13 +2270,6 @@ impl Reader {
             if charts > 0 {
                 notes.push(format!("sheet {}: {charts} chart(s) are not in the file; they stay in the workbook", info.name));
             }
-            let rules = self.sheet_rules(info.index).unwrap_or_default();
-            if !rules.colors.is_empty() || !rules.validations.is_empty() {
-                notes.push(format!(
-                    "sheet {}: {} colour rule(s) and {} allowed-value rule(s) are not in the file; values and fixed formats are",
-                    info.name, rules.colors.len(), rules.validations.len()
-                ));
-            }
             let comments = self.comments(info.index).map(|c| c.len()).unwrap_or(0);
             if comments > 0 {
                 notes.push(format!("sheet {}: {comments} comment(s) are not in the file; they stay in the workbook", info.name));
@@ -2106,6 +2327,10 @@ impl Reader {
 
     pub fn stats(&self, id: u64, column: &str, start: u64, end: u64) -> Result<Stats> {
         self.db().stats(id, column, start, end)
+    }
+
+    pub fn columns(&self, table: &str) -> Result<Vec<Column>> {
+        self.db().columns(table)
     }
 
     pub fn column_values(&self, spec: &ViewSpec, column: &str, search: &str, limit: usize) -> Result<ColumnValues> {
@@ -2265,12 +2490,36 @@ fn fits_double(text: &str) -> bool {
     text.chars().all(|c| c.is_ascii_digit() || "+-.".contains(c)) && significant.len() <= 15
 }
 
+/// The sheet model as the file holds it, with its table cells' formulas and layouts.
+pub(crate) fn stored_sheets(conn: &Connection) -> Result<Sheets> {
+    let bytes: Option<Vec<u8>> = conn.query_row("SELECT data FROM _rf_sheets LIMIT 1", [], |r| r.get(0)).ok();
+    let mut sheets = Sheets::from_bytes(bytes)?;
+    let cells = storage::table_cells(conn)?;
+    sheets.set_refusals(crate::links::refusals(&cells));
+    sheets.set_table_cells(cells.into_iter().map(|c| (c.slot, c.formula)).collect());
+    sheets.set_waiting(crate::recalc::waiting(conn)?.into_keys().collect());
+    let layouts = storage::meta_get(conn, SHEET_LAYOUTS)?.and_then(|v| serde_json::from_str(&v).ok());
+    sheets.set_layouts(layouts, storage::revision(conn)?);
+    Ok(sheets)
+}
+
+/// Write the sheet model and its layouts (inside the caller's transaction).
+pub(crate) fn store_sheets(conn: &Connection, sheets: &Sheets) -> Result<()> {
+    storage::meta_set(conn, SHEET_LAYOUTS, &serde_json::to_string(sheets.layouts())?)?;
+    conn.execute_batch("DELETE FROM _rf_sheets;")?;
+    if let Some(bytes) = sheets.to_bytes() {
+        faults::check("save_sheets")?;
+        conn.execute("INSERT INTO _rf_sheets VALUES (?)", duckdb::params![bytes])?;
+    }
+    Ok(())
+}
+
 /// `_rf_meta` key of the sheets' layouts (see [`SheetInfo::layout`]).
 const SHEET_LAYOUTS: &str = "sheet_layouts";
 
 /// SQL text literal of an edit's base value as fetched (see [`wire`](crate::wire)), cast
 /// to the column's type when compared.
-fn base_literal(v: &Value) -> String {
+pub(crate) fn base_literal(v: &Value) -> String {
     match v {
         Value::Null => "NULL::VARCHAR".into(),
         Value::String(s) => lit(s),

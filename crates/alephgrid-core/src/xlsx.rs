@@ -37,7 +37,7 @@ pub const ROUND_TRIP_LIMITS: &[&str] = &[
     "Tables larger than the export limit are cut: the sheet holds their first rows and a note says how many.",
     "Calculated columns written in SQL, and spreadsheet formulas that look up other tables or whole columns, are exported as values; they come back as formulas only when the file is imported here again.",
     "Table cells (sheet cells holding a table formula) and Python functions are exported as values.",
-    "Charts, conditional colors and allowed values of sheets, comments, column labels, period locks, checks, history and receipts stay in the workbook; they are not in the file.",
+    "Charts, comments, column labels, period locks, checks, history and receipts stay in the workbook; they are not in the file.",
     "Row ids are not exported: a table imported back is a new table with new row ids, so changesets and history refer to the original.",
 ];
 
@@ -53,7 +53,7 @@ pub struct TableRecord {
 }
 
 /// A sheet name Excel accepts (at most 31 characters, none of `[]:*?/\`), unique in `taken`.
-fn sheet_name(table: &str, taken: &mut Vec<String>) -> String {
+pub(crate) fn sheet_name(table: &str, taken: &mut Vec<String>) -> String {
     let base: String = table.chars().map(|c| if "[]:*?/\\".contains(c) { '_' } else { c }).collect::<String>().trim_matches('\'').chars().take(31).collect();
     let base = if base.trim().is_empty() || base.eq_ignore_ascii_case(RECORD_SHEET) { "Table".to_string() } else { base };
     let mut name = base.clone();
@@ -98,6 +98,12 @@ impl Reader {
     /// Export the sheets (cells calling `functions` as values, when given) and, with `tables`,
     /// every table as a sheet, to `path`. Returns the notes: what was cut or written as values.
     pub fn export_xlsx_round_trip(&self, path: &std::path::Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
+        let mut notes = self.export_xlsx_cells(path, functions, tables)?;
+        notes.extend(self.write_xlsx_parts(path)?);
+        Ok(notes)
+    }
+
+    pub(crate) fn export_xlsx_cells(&self, path: &std::path::Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
         let mut notes = if functions.is_empty() { self.sheets().export_xlsx(path)? } else { self.sheets().export_xlsx_cached(path, functions)? };
         if !tables {
             return Ok(notes);
@@ -118,8 +124,16 @@ impl Reader {
             let fit = (TABLE_CELLS.min(budget) / width).saturating_sub(1);
             let kept = info.row_count.min(fit);
             budget = budget.saturating_sub((kept + 1) * width);
-            let name = sheet_name(&info.name, &mut taken);
-            model.add_sheet(&name).map_err(|e| anyhow!(e))?;
+            // The table's own sheet, when nothing else is on it; otherwise a sheet beside it.
+            let home = self.sheet_table(&info.name)?.and_then(|t| self.sheets().info(t.sheet).ok()).filter(|s| s.rows == 0);
+            let name = match home.filter(|s| taken.contains(&s.name)) {
+                Some(sheet) => sheet.name,
+                None => {
+                    let name = sheet_name(&info.name, &mut taken);
+                    model.add_sheet(&name).map_err(|e| anyhow!(e))?;
+                    name
+                }
+            };
             let index = model.get_worksheets_properties().iter().position(|p| p.name == name).ok_or_else(|| anyhow!("the sheet {name:?} vanished"))? as u32;
             let positions: HashMap<String, u32> = cols.iter().enumerate().map(|(i, c)| (c.name.to_lowercase(), i as u32)).collect();
             for (i, c) in cols.iter().enumerate() {
@@ -237,6 +251,10 @@ impl Workbook {
             let idx = self.sheets().list().into_iter().find(|s| s.name == r.sheet).map(|s| s.index);
             if let Some(i) = idx {
                 self.delete_sheet(i)?;
+                // The new table's sheet takes the name the imported one had.
+                if let Some(home) = self.sheet_table(&made.name)? {
+                    self.with_sheets(|s| s.rename(home.sheet, &r.sheet))?;
+                }
             }
             let cut = if r.kept < r.rows { format!(" (the export held {} of its {} rows)", r.kept, r.rows) } else { String::new() };
             notes.push(format!("sheet {:?} is table {} again{cut}", r.sheet, made.name));

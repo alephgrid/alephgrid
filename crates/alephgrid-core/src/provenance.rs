@@ -207,6 +207,7 @@ impl Workbook {
     }
 
     /// The last writer of each column of row `id` of `table` (`*`: the row's adder).
+    #[allow(clippy::type_complexity)]
     pub fn provenance_of(&self, table: &str, id: i64) -> Result<Vec<(String, String, Option<String>, u64)>> {
         let mut s = self.conn.prepare("SELECT column_name, writer, changeset, at_ms FROM _rf_provenance WHERE table_name = ? AND row_id = ? ORDER BY column_name")?;
         let rows = s.query_map(params![table, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)? as u64)))?;

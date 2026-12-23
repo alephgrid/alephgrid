@@ -199,6 +199,19 @@ impl crate::table_formula::Relations for TableRelations<'_, '_> {
         }
         Ok(self.db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner()).cell_value(cell))
     }
+
+    /// For formula columns only: a sheet cell's custom functions are the sheet's to compute.
+    fn function(&self, name: &str) -> std::result::Result<Option<crate::functions::FunctionDefinition>, String> {
+        if self.own.is_empty() {
+            return Ok(None);
+        }
+        crate::functions::in_use(self.db.conn, name).map_err(|e| e.to_string())
+    }
+
+    fn sql_type(&self, expression: &str) -> std::result::Result<String, String> {
+        let columns = self.db.describe(&format!("SELECT {expression} AS v")).map_err(|e| e.to_string())?;
+        columns.into_iter().next().map(|c| c.sql_type).ok_or_else(|| "it returns nothing".into())
+    }
 }
 
 /// The hidden column holding the error codes of spreadsheet-formula column `name`.
@@ -238,6 +251,18 @@ pub(crate) struct PendingLookup {
     revisions: Vec<(String, u64)>,
     table: Arc<crate::catalog::Scratch>,
     rows: u64,
+}
+
+/// `columns` with those `order` names first, in its order; the others follow as they are.
+pub(crate) fn ordered(mut columns: Vec<Column>, order: &[String]) -> Vec<Column> {
+    columns.sort_by_key(|c| order.iter().position(|o| *o == c.name).unwrap_or(order.len()));
+    columns
+}
+
+/// Whether `columns` already have the places [`ordered`] gives them, except that the columns
+/// `order` does not name may be in any order.
+fn in_order(columns: &[Column], order: &[String]) -> bool {
+    columns.iter().map(|c| order.iter().position(|o| *o == c.name).unwrap_or(order.len())).is_sorted()
 }
 
 impl Db<'_> {
@@ -416,7 +441,7 @@ impl Db<'_> {
             let reader = reader.to_lowercase();
             let Ok(refs) = crate::table_formula::references(&formula) else { continue };
             for r in refs {
-                let (Reference::Column { table, .. } | Reference::Table { table, .. }) = r else { continue };
+                let (Reference::Column { table, .. } | Reference::Table { table, .. } | Reference::Columns { table, .. }) = r else { continue };
                 let read = table.to_lowercase();
                 if read != reader {
                     let list = out.entry(read).or_default();
@@ -444,8 +469,8 @@ impl Db<'_> {
                         out.extend(positions.iter().filter_map(|p| order.get(p - 1)).map(|c| (t.clone(), c.to_lowercase())));
                     }
                 }
-                // Sheet cells read nothing from tables (sheets cannot read tables yet).
-                Reference::Cell { .. } => {}
+                // Table formulas read single ordinary cells; ranges are for sheet cells only.
+                Reference::Cell { .. } | Reference::Range { .. } | Reference::Columns { .. } => {}
             }
         }
         Ok(out)
@@ -484,7 +509,7 @@ impl Db<'_> {
     }
 
     /// Whether scratch table `s` exists in this connection's snapshot.
-    fn scratch_visible(&self, s: &crate::catalog::Scratch) -> Result<bool> {
+    pub(crate) fn scratch_visible(&self, s: &crate::catalog::Scratch) -> Result<bool> {
         let n: i64 = self.conn.query_row(
             &format!("SELECT count(*) FROM duckdb_tables() WHERE database_name = {} AND table_name = {}", lit(crate::catalog::SCRATCH), lit(&s.name)),
             [],
@@ -640,7 +665,7 @@ impl Db<'_> {
     /// whole table columns and sheet cells but not `[@column]`. `Ok(Err(..))` for a formula
     /// that does not compile, with where; `live` as in [`TableRelations`].
     pub fn table_cell_value(&self, formula: &str, live: bool) -> Result<std::result::Result<crate::table_formula::CellValue, crate::table_formula::FormulaError>> {
-        use crate::table_formula::{CellValue, FormulaError, Reference, Ty};
+        use crate::table_formula::{FormulaError, Reference};
         if let Ok(refs) = crate::table_formula::references(formula) {
             if let Some(Reference::Own { column, span }) = refs.into_iter().find(|r| matches!(r, Reference::Own { .. })) {
                 return Ok(Err(FormulaError {
@@ -658,13 +683,35 @@ impl Db<'_> {
             Ok(Some(plan)) => return self.table_cell_array(&plan, live, formula),
             Ok(None) => {}
         }
-        let mut c = match crate::table_formula::compile_full(formula, &[], &[], &relations, "_rf_c_") {
+        let c = match crate::table_formula::compile_full(formula, &[], &[], &relations, "_rf_c_") {
             Ok(c) => c,
             Err(e) => return Ok(Err(e)),
         };
         if c.tables.is_empty() {
             return Ok(Err(FormulaError { message: "this formula reads no table; the sheet can compute it".into(), span: crate::table_formula::Span { start: 0, end: formula.chars().count() } }));
         }
+        Ok(Ok(self.compiled_cell(c)?))
+    }
+
+    /// Whether a sheet cell's table formula compiles to one value, computing nothing.
+    pub(crate) fn table_cell_compiles(&self, formula: &str, build: &Build) -> Result<bool> {
+        let own = "SELECT 0::BIGINT AS _rf_id, 0::BIGINT AS _rf_ord";
+        let relations = TableRelations { db: self, own: "", own_select: own.into(), build, live: true };
+        if !matches!(crate::table_formula::array_plan(formula, &relations), Ok(None)) {
+            return Ok(false);
+        }
+        Ok(crate::table_formula::compile_full(formula, &[], &[], &relations, "_rf_c_").is_ok_and(|c| !c.tables.is_empty()))
+    }
+
+    /// The relation of a table with its formula columns, and the tables it reads.
+    pub(crate) fn table_relation(&self, table: &str) -> Result<(String, Vec<String>)> {
+        self.base_select_tracked(table, &Build::new())
+    }
+
+    /// The value of a formula compiled for a sheet cell.
+    pub(crate) fn compiled_cell(&self, mut c: crate::table_formula::Compiled) -> Result<crate::table_formula::CellValue> {
+        use crate::table_formula::{CellValue, Ty};
+        let own = "SELECT 0::BIGINT AS _rf_id, 0::BIGINT AS _rf_ord";
         self.use_cached_stages(&mut c.stages)?;
         let value = match c.ty {
             // Dates reach the sheet as serial numbers, as the sheet engine stores them.
@@ -679,12 +726,12 @@ impl Db<'_> {
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        Ok(Ok(match (error, c.ty) {
+        Ok(match (error, c.ty) {
             (Some(e), _) => CellValue::Error(e),
             (None, Ty::Text) => text.map(CellValue::Text).unwrap_or(CellValue::Blank),
             (None, Ty::Bool) => num.map(|n| CellValue::Bool(n != 0.0)).unwrap_or(CellValue::Blank),
             (None, _) => num.map(CellValue::Number).unwrap_or(CellValue::Blank),
-        }))
+        })
     }
 
     /// Whether a sheet cell's table formula gives a table result that spills.
@@ -849,7 +896,7 @@ impl Db<'_> {
     /// filtered views write a permutation to the scratch database, so inside the writer's
     /// transaction they must already be built (see `Workbook::mutate`).
     pub fn materialize(&self, entry: &ViewEntry) -> Result<Arc<Materialized>> {
-        let spec = entry.spec();
+        let (spec, order) = self.current_spec(entry)?;
         let gen = storage::table_meta(self.conn, &spec.table)?.gen;
         let mut slot = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
         // A view built on stored results is rebuilt once newer results are installed.
@@ -858,10 +905,19 @@ impl Db<'_> {
             Some(r) => self.shared.committed_results(&spec.table).is_none_or(|c| c.id == r.id),
         };
         if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && current(m)) {
-            return Ok(m.clone());
+            if in_order(&m.columns, &order) {
+                return Ok(m.clone());
+            }
+            // Only the order of the columns changed: the rows keep their places.
+            let columns = ordered(m.columns.clone(), &order);
+            let m = Arc::new(Materialized { gen, spec, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
+            if !self.in_txn {
+                *slot = Some(m.clone());
+            }
+            return Ok(m);
         }
         let all = self.validate_spec(&spec)?;
-        let columns: Vec<Column> = all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect();
+        let columns = ordered(all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect(), &order);
         let built = if spec.is_identity() {
             let row_count = self.count_rows(&spec.table)?;
             Materialized { gen, spec: spec.clone(), columns, row_count, perm: None, results: None }
@@ -918,13 +974,26 @@ impl Db<'_> {
         Ok(built)
     }
 
+    /// A view's spec and the order of its columns (empty: the table's own) in this snapshot.
+    /// A table's shared view is read from where it is stored, so every connection uses the one
+    /// committed last.
+    fn current_spec(&self, entry: &ViewEntry) -> Result<(ViewSpec, Vec<String>)> {
+        let spec = entry.spec();
+        if !entry.of_table {
+            return Ok((spec, Vec::new()));
+        }
+        let home = crate::sheettables::home_of(self.conn, &spec.table)?.ok_or_else(|| anyhow!("unknown table {:?}", spec.table))?;
+        Ok((home.view, home.column_order))
+    }
+
     /// Run `f` with the view's materialization in a snapshot that matches it.
     pub fn with_view<T>(&self, id: u64, mut f: impl FnMut(&Materialized) -> Result<T>) -> Result<T> {
         let entry = self.shared.view(id)?;
         for _ in 0..8 {
             let m = self.materialize(&entry)?;
             let out = self.snapshot(|| {
-                if storage::table_meta(self.conn, &m.spec.table)?.gen != m.gen || entry.spec() != m.spec {
+                let (spec, order) = self.current_spec(&entry)?;
+                if storage::table_meta(self.conn, &spec.table)?.gen != m.gen || spec != m.spec || !in_order(&m.columns, &order) {
                     return Ok(None);
                 }
                 f(&m).map(Some)
@@ -1005,81 +1074,84 @@ impl Db<'_> {
     /// are clamped before anything is allocated, and the reply stops at
     /// [`limits::MAX_REPLY_BYTES`] (always at least one row).
     pub fn fetch(&self, id: u64, row_start: u64, row_count: u64, column_start: u32, column_count: Option<u32>) -> Result<RowBlock> {
-        self.with_view(id, |m| {
-            let total_cols = m.columns.len() as u32;
-            let c0 = column_start.min(total_cols);
-            let c1 = c0.saturating_add(column_count.unwrap_or(total_cols)).min(total_cols);
-            let cols = &m.columns[c0 as usize..c1 as usize];
-            let rows_allowed = limits::fetch_rows(row_count, cols.len());
-            let end = row_start.saturating_add(rows_allowed).min(m.row_count);
-            let stale = self.view_staleness(m)?;
-            let empty = RowBlock { row_start, rows: vec![], ids: vec![], column_start: c0, truncated: false, errors: vec![], stale: stale.clone(), generation: m.gen };
-            if row_start >= end {
-                return Ok(empty);
+        self.with_view(id, |m| self.fetch_page(m, row_start, row_count, column_start, column_count))
+    }
+
+    /// [`Self::fetch`] of a view already built, in the caller's snapshot.
+    pub(crate) fn fetch_page(&self, m: &Materialized, row_start: u64, row_count: u64, column_start: u32, column_count: Option<u32>) -> Result<RowBlock> {
+        let total_cols = m.columns.len() as u32;
+        let c0 = column_start.min(total_cols);
+        let c1 = c0.saturating_add(column_count.unwrap_or(total_cols)).min(total_cols);
+        let cols = &m.columns[c0 as usize..c1 as usize];
+        let rows_allowed = limits::fetch_rows(row_count, cols.len());
+        let end = row_start.saturating_add(rows_allowed).min(m.row_count);
+        let stale = self.view_staleness(m)?;
+        let empty = RowBlock { row_start, rows: vec![], ids: vec![], column_start: c0, truncated: false, errors: vec![], stale: stale.clone(), generation: m.gen };
+        if row_start >= end {
+            return Ok(empty);
+        }
+        let mut projection: Vec<String> = cols.iter().map(|c| wire::projection(c, &ident(&c.name))).collect();
+        let codecs: Vec<Codec> = cols.iter().map(|c| wire::codec(&c.sql_type)).collect();
+        // Error codes of visible spreadsheet-formula columns, read in the same scan.
+        let sheet = self.sheet_formulas(&m.spec.table)?;
+        let error_cols: Vec<u32> = cols.iter().enumerate().filter(|(_, c)| sheet.contains(&c.name)).map(|(i, _)| i as u32).collect();
+        projection.extend(error_cols.iter().map(|&i| ident(&error_column(&cols[i as usize].name))));
+        let projection = if projection.is_empty() { String::new() } else { format!(", {}", projection.join(", ")) };
+        let base = self.view_base(m, true)?;
+        // Identity views: one ordered range scan. Permutations: ids first, then rows by id.
+        let (ids, sql) = match &m.perm {
+            None => {
+                let cond = self.range_condition(m, row_start, end)?;
+                (None, format!("SELECT {ID}{projection} FROM ({base}) WHERE {cond} ORDER BY {ORD}"))
             }
-            let mut projection: Vec<String> = cols.iter().map(|c| wire::projection(c, &ident(&c.name))).collect();
-            let codecs: Vec<Codec> = cols.iter().map(|c| wire::codec(&c.sql_type)).collect();
-            // Error codes of visible spreadsheet-formula columns, read in the same scan.
-            let sheet = self.sheet_formulas(&m.spec.table)?;
-            let error_cols: Vec<u32> = cols.iter().enumerate().filter(|(_, c)| sheet.contains(&c.name)).map(|(i, _)| i as u32).collect();
-            projection.extend(error_cols.iter().map(|&i| ident(&error_column(&cols[i as usize].name))));
-            let projection = if projection.is_empty() { String::new() } else { format!(", {}", projection.join(", ")) };
-            let base = self.view_base(m, true)?;
-            // Identity views: one ordered range scan. Permutations: ids first, then rows by id.
-            let (ids, sql) = match &m.perm {
-                None => {
-                    let cond = self.range_condition(m, row_start, end)?;
-                    (None, format!("SELECT {ID}{projection} FROM ({base}) WHERE {cond} ORDER BY {ORD}"))
-                }
-                Some(_) => {
-                    let ids = self.ids_for_range(m, row_start, end)?;
-                    let list = id_list(&ids);
-                    (Some(ids), format!("SELECT {ID}{projection} FROM ({base}) WHERE {ID} IN ({list})"))
-                }
-            };
-            let mut stmt = self.conn.prepare(&sql)?;
-            let mut rows = stmt.query([])?;
-            let mut by_id: HashMap<i64, Vec<Value>> = HashMap::new();
-            let mut errors_by_id: HashMap<i64, Vec<(u32, String)>> = HashMap::new();
-            let mut in_order: Vec<i64> = Vec::new();
-            while let Some(row) = rows.next()? {
-                let rid: i64 = row.get(0)?;
-                let mut values = Vec::with_capacity(cols.len());
-                for (i, codec) in codecs.iter().enumerate() {
-                    values.push(wire::decode(*codec, row.get_ref(i + 1)?));
-                }
-                for (k, &col) in error_cols.iter().enumerate() {
-                    if let Some(code) = row.get::<_, Option<String>>(cols.len() + 1 + k)? {
-                        errors_by_id.entry(rid).or_default().push((col, code));
-                    }
-                }
-                by_id.insert(rid, values);
-                in_order.push(rid);
+            Some(_) => {
+                let ids = self.ids_for_range(m, row_start, end)?;
+                let list = id_list(&ids);
+                (Some(ids), format!("SELECT {ID}{projection} FROM ({base}) WHERE {ID} IN ({list})"))
             }
-            let ids = ids.unwrap_or(in_order);
-            if ids.len() as u64 != end - row_start {
-                bail!("expected {} rows at {row_start}, read {}; the table changed during the read", end - row_start, ids.len());
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
+        let mut by_id: HashMap<i64, Vec<Value>> = HashMap::new();
+        let mut errors_by_id: HashMap<i64, Vec<(u32, String)>> = HashMap::new();
+        let mut in_order: Vec<i64> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let rid: i64 = row.get(0)?;
+            let mut values = Vec::with_capacity(cols.len());
+            for (i, codec) in codecs.iter().enumerate() {
+                values.push(wire::decode(*codec, row.get_ref(i + 1)?));
             }
-            let mut out = Vec::with_capacity(ids.len());
-            let mut out_ids = Vec::with_capacity(ids.len());
-            let mut errors = Vec::new();
-            let mut bytes = 0usize;
-            for rid in &ids {
-                let values = by_id.remove(rid).ok_or_else(|| anyhow!("record {rid} vanished during the read"))?;
-                let size: usize = values.iter().map(limits::json_size).sum::<usize>() + 2 * values.len() + 16;
-                if !out.is_empty() && bytes + size > limits::MAX_REPLY_BYTES {
-                    break;
+            for (k, &col) in error_cols.iter().enumerate() {
+                if let Some(code) = row.get::<_, Option<String>>(cols.len() + 1 + k)? {
+                    errors_by_id.entry(rid).or_default().push((col, code));
                 }
-                bytes += size;
-                for (column, code) in errors_by_id.remove(rid).unwrap_or_default() {
-                    errors.push(CellErrorMark { row: out.len() as u32, column, code });
-                }
-                out.push(values);
-                out_ids.push(*rid);
             }
-            let truncated = out.len() < ids.len();
-            Ok(RowBlock { row_start, rows: out, ids: out_ids, column_start: c0, truncated, errors, stale, generation: m.gen })
-        })
+            by_id.insert(rid, values);
+            in_order.push(rid);
+        }
+        let ids = ids.unwrap_or(in_order);
+        if ids.len() as u64 != end - row_start {
+            bail!("expected {} rows at {row_start}, read {}; the table changed during the read", end - row_start, ids.len());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut out_ids = Vec::with_capacity(ids.len());
+        let mut errors = Vec::new();
+        let mut bytes = 0usize;
+        for rid in &ids {
+            let values = by_id.remove(rid).ok_or_else(|| anyhow!("record {rid} vanished during the read"))?;
+            let size: usize = values.iter().map(limits::json_size).sum::<usize>() + 2 * values.len() + 16;
+            if !out.is_empty() && bytes + size > limits::MAX_REPLY_BYTES {
+                break;
+            }
+            bytes += size;
+            for (column, code) in errors_by_id.remove(rid).unwrap_or_default() {
+                errors.push(CellErrorMark { row: out.len() as u32, column, code });
+            }
+            out.push(values);
+            out_ids.push(*rid);
+        }
+        let truncated = out.len() < ids.len();
+        Ok(RowBlock { row_start, rows: out, ids: out_ids, column_start: c0, truncated, errors, stale, generation: m.gen })
     }
 
     /// The distinct values of `column` in `spec`'s table with their counts, over the rows the
@@ -1096,11 +1168,12 @@ impl Db<'_> {
         }
         let limit = limit.clamp(1, crate::limits::MAX_COLUMN_VALUES);
         let c = ident(column);
+        let shown = value_text(col);
         let where_sql = if conditions.is_empty() { String::new() } else { format!("WHERE {}", conditions.join(" AND ")) };
         let search_sql = if search.is_empty() {
             "TRUE".to_string()
         } else {
-            format!("contains(lower(CAST({c} AS VARCHAR)), lower({}))", lit(search))
+            format!("contains(lower({shown}), lower({}))", lit(search))
         };
         self.snapshot(|| {
             let base = self.base_select(&spec.table)?;
@@ -1111,14 +1184,13 @@ impl Db<'_> {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let sql = format!(
-                "SELECT CAST({c} AS VARCHAR), count(*) FROM ({kept}) WHERE {search_sql} GROUP BY {c} ORDER BY {c} NULLS FIRST LIMIT {}",
+                "SELECT {shown}, count(*) FROM ({kept}) WHERE {search_sql} GROUP BY {c} ORDER BY {c} NULLS FIRST LIMIT {}",
                 limit
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let values: Vec<ValueCount> = stmt
                 .query_map([], |r| Ok(ValueCount { value: r.get(0)?, count: r.get::<_, i64>(1)? as u64 }))?
                 .collect::<Result<_, _>>()?;
-            let _ = col;
             Ok(ColumnValues { truncated: (values.len() as i64) < distinct, values, distinct: distinct as u64, rows: rows as u64 })
         })
     }
@@ -1474,7 +1546,12 @@ impl Db<'_> {
             let aliases: Vec<String> = (0..described.len()).map(|i| format!("_c{i}")).collect();
             let select = format!("SELECT {} FROM (\n{}\n) AS _q({})", keep.join(", "), q.sql, aliases.join(", "));
             let revision = storage::revision(self.conn)?;
-            let options = copy_options(format);
+            let Some(options) = copy_options(format) else {
+                let mut stmt = self.conn.prepare(&select).map_err(|e| user_error(e.into(), q.lines_before + 1))?;
+                let values = sqlpolicy::values(&stmt, params)?;
+                let rows = crate::arrowio::export(&mut stmt, values, path).map_err(|e| user_error(e, q.lines_before + 1))?;
+                return Ok((rows, revision));
+            };
             let copy = format!("COPY ({select}) TO {} ({options})", lit(&path.to_string_lossy()));
             let mut stmt = self.conn.prepare(&copy).map_err(|e| user_error(e.into(), q.lines_before + 1))?;
             sqlpolicy::bind(&mut stmt, params)?;
@@ -1508,7 +1585,10 @@ impl Db<'_> {
     }
 
     pub fn copy_to(&self, select: &str, path: &Path, format: ExportFormat) -> Result<()> {
-        let options = copy_options(format);
+        let Some(options) = copy_options(format) else {
+            crate::arrowio::export(&mut self.conn.prepare(select)?, vec![], path).with_context(|| format!("writing {}", path.display()))?;
+            return Ok(());
+        };
         let wrapped;
         let select = if format == ExportFormat::CsvExcel {
             let columns = self.describe(select)?;
@@ -1571,11 +1651,13 @@ fn is_text_type(sql_type: &str) -> bool {
     t == "VARCHAR" || t.starts_with("VARCHAR(") || t == "TEXT" || t == "STRING"
 }
 
-fn copy_options(format: ExportFormat) -> &'static str {
+/// DuckDB's `COPY` options for a format; none for Arrow, which `arrowio.rs` writes.
+fn copy_options(format: ExportFormat) -> Option<&'static str> {
     match format {
-        ExportFormat::Csv | ExportFormat::CsvExcel => "FORMAT csv, HEADER",
-        ExportFormat::Parquet => "FORMAT parquet, COMPRESSION zstd",
-        ExportFormat::Json => "FORMAT json",
+        ExportFormat::Csv | ExportFormat::CsvExcel => Some("FORMAT csv, HEADER"),
+        ExportFormat::Parquet => Some("FORMAT parquet, COMPRESSION zstd"),
+        ExportFormat::Json => Some("FORMAT json"),
+        ExportFormat::Arrow => None,
     }
 }
 
@@ -1610,6 +1692,21 @@ pub(crate) fn user_error(e: anyhow::Error, lines_before: usize) -> anyhow::Error
     }
     out.push_str(rest);
     anyhow!(out)
+}
+
+fn is_double(sql_type: &str) -> bool {
+    matches!(sql_type.trim().to_ascii_uppercase().as_str(), "DOUBLE" | "FLOAT" | "REAL")
+}
+
+/// SQL for a column's value as the grid writes it: a whole number in a floating-point column
+/// has no `.0`.
+fn value_text(col: &Column) -> String {
+    let c = ident(&col.name);
+    if is_double(&col.sql_type) {
+        format!("regexp_replace(CAST({c} AS VARCHAR), '\\.0$', '')")
+    } else {
+        format!("CAST({c} AS VARCHAR)")
+    }
 }
 
 pub(crate) fn filter_sql(col: &Column, f: &Filter) -> Result<String> {
@@ -1659,7 +1756,13 @@ pub(crate) fn filter_sql(col: &Column, f: &Filter) -> Result<String> {
             }
             let mut parts = Vec::new();
             if !texts.is_empty() {
-                parts.push(format!("CAST({c} AS VARCHAR) IN ({})", texts.join(", ")));
+                parts.push(if is_double(&col.sql_type) {
+                    // Compared as numbers: `52` and the `52.0` of older saved filters are one value.
+                    let numbers: Vec<String> = texts.iter().map(|t| format!("TRY_CAST({t} AS {})", col.sql_type)).collect();
+                    format!("{c} IN ({})", numbers.join(", "))
+                } else {
+                    format!("CAST({c} AS VARCHAR) IN ({})", texts.join(", "))
+                });
             }
             if null {
                 parts.push(format!("{c} IS NULL"));

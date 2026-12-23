@@ -66,7 +66,7 @@ fn a_late_bad_value_explains_itself_and_the_suggested_fix_works() {
     assert_eq!(problem.line, Some(120_002), "header is line 1");
     assert_eq!(problem.column.as_deref(), Some("n"));
     assert_eq!(problem.value.as_deref(), Some("oops"));
-    assert!(problem.message.contains("Import \"n\" as VARCHAR"), "{}", problem.message);
+    assert!(problem.message.contains("Import \"n\" as text"), "{}", problem.message);
     assert!(wb.list_tables().unwrap().is_empty(), "nothing was created");
 
     let fix = types(&[(problem.column.as_deref().unwrap(), problem.suggested_type.as_deref().unwrap())]);
@@ -157,4 +157,104 @@ fn long_imports_report_progress() {
     let seen = poller.join().unwrap();
     assert!(!seen.is_empty(), "progress was reported during the import");
     assert!(seen.iter().all(|p| (0.0..=100.0).contains(p)), "{seen:?}");
+}
+
+fn options(delimiter: Option<&str>, header: Option<bool>, encoding: Option<&str>) -> crate::ImportOptions {
+    crate::ImportOptions { delimiter: delimiter.map(Into::into), header, encoding: encoding.map(Into::into), decimal: None, sheets: None }
+}
+
+#[test]
+fn a_file_is_read_as_the_person_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    // The scan would take the comma; the person says it is a semicolon.
+    let path = write(&dir, "odd.csv", "a;b,c\n1;2,3\n");
+    let p = wb.preview_file_as(&path, &[], &options(Some(";"), None, None)).unwrap();
+    assert_eq!(p.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "b,c"]);
+    // Text everywhere: whether the first row is names cannot be worked out.
+    let path = write(&dir, "names.csv", "Ada,London\nGrace,New York\n");
+    let with = wb.preview_file_as(&path, &[], &options(None, Some(true), None)).unwrap();
+    assert_eq!((with.columns[0].name.as_str(), with.rows.len()), ("Ada", 1));
+    let without = wb.preview_file_as(&path, &[], &options(None, Some(false), None)).unwrap();
+    assert_eq!((without.columns.len(), without.rows.len()), (2, 2));
+    let t = wb.import_file_as(&path, Some("people"), &[], &options(None, Some(false), None)).unwrap();
+    assert_eq!(t.row_count, 2, "the import reads the file as the preview did");
+    let latin = dir.path().join("latin.csv");
+    std::fs::write(&latin, b"name,n\ncaf\xe9,1\n").unwrap();
+    let p = wb.preview_file_as(&latin, &[], &options(None, Some(true), Some("latin-1"))).unwrap();
+    assert_eq!(p.rows[0][0], json!("caf\u{e9}"));
+    assert!(wb.preview_file_as(&latin, &[], &options(None, None, Some("ebcdic"))).is_err());
+}
+
+#[test]
+fn chosen_sheets_of_an_xlsx_come_in_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut src = Workbook::open_in_memory().unwrap();
+    src.with_sheets(|s| {
+        for name in ["One", "Two", "Three"] {
+            let i = s.create(name)?.index;
+            s.set(i, &[sheet_input(0, 0, name)])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let path = dir.path().join("three.xlsx");
+    src.sheets().export_xlsx(&path).unwrap();
+    let pick = |names: &[&str]| crate::ImportOptions { sheets: Some(names.iter().map(|n| n.to_string()).collect()), ..Default::default() };
+    let mut wb = Workbook::open_in_memory().unwrap();
+    assert!(wb.import_any_as(&path, None, &[], &pick(&["Four"])).is_err());
+    assert!(wb.sheets().list().is_empty(), "a refused import adds nothing");
+    let crate::Imported::Sheets { sheets, warnings } = wb.import_any_as(&path, None, &[], &pick(&["One", "Three"])).unwrap() else { panic!("sheets expected") };
+    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["One", "Three"]);
+    assert!(warnings.iter().any(|w| w.contains("Two")), "{warnings:?}");
+}
+
+#[test]
+fn arrow_files_come_in_with_a_preview_and_go_out_again() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("src", "SELECT i::BIGINT AS id, 'n' || i AS name, (i * 1.25)::DECIMAL(12,2) AS amount, DATE '2026-01-01' + i::INT AS day FROM range(1000) r(i)").unwrap();
+    let path = t.dir.path().join("out.arrow");
+    t.wb.export_query("SELECT * EXCLUDE (_rf_id, _rf_ord) FROM src", &[], &path, crate::ExportFormat::Arrow).unwrap();
+    assert!(std::fs::read(&path).unwrap().starts_with(b"ARROW1"));
+    let back = t.wb.import_file(&path, Some("back")).unwrap();
+    assert_eq!(back.row_count, 1000);
+    let q = |t: &mut TempWb, table: &str| t.wb.run_query(&format!("SELECT sum(id), sum(amount), min(name), max(day) FROM {table}"), &[], 1).unwrap().rows;
+    assert_eq!(q(&mut t, "src"), q(&mut t, "back"));
+}
+
+#[test]
+fn a_damaged_arrow_file_is_refused_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = write(&dir, "old.feather", "FEA1 and then something else");
+    assert!(crate::arrowio::parquet_copy(&old).is_err());
+    let cut = write(&dir, "cut.arrow", "ARROW1\0\0 cut short");
+    assert!(crate::arrowio::parquet_copy(&cut).is_err());
+    assert!(!crate::arrowio::sidecar(&cut).exists(), "nothing half made is left");
+}
+
+#[test]
+fn a_decimal_comma_with_grouped_thousands_is_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let path = write(&dir, "de.csv", "name;total;pieces;day;code;mixed\nA;1.234,56;1.234;24.12.2026;1.2.3;1.234,5\nB;-12.000,00;2;01.02.2026;4.5.6;n/a\nC;7,5;12.345.678;03.02.2026;7;2\nD;;;;;\n");
+    let auto = crate::ImportOptions::default();
+    let p = wb.preview_file_as(&path, &[], &auto).unwrap();
+    assert_eq!(p.guessed_decimal.as_deref(), Some(","));
+    let ty = |p: &crate::FilePreview, n: &str| p.columns.iter().find(|c| c.name == n).unwrap().sql_type.clone();
+    assert_eq!((ty(&p, "total").as_str(), ty(&p, "pieces").as_str()), ("DOUBLE", "BIGINT"));
+    assert_eq!((ty(&p, "code").as_str(), ty(&p, "mixed").as_str()), ("VARCHAR", "VARCHAR"));
+    assert!(!["BIGINT", "DOUBLE"].contains(&ty(&p, "day").as_str()), "a date is never a number");
+    let t = wb.import_file_as(&path, Some("de"), &[], &auto).unwrap();
+    assert_eq!(t.row_count, 4);
+    let sums = wb.run_query("SELECT sum(total)::VARCHAR, sum(pieces)::VARCHAR FROM de", &[], 1).unwrap().rows;
+    assert_eq!(sums[0], [json!("-10757.94"), json!("12346914")]);
+    // A person's choice wins: text stays as written, an exact type is exact.
+    let as_type = |t: &str| vec![crate::ColumnType { name: "total".into(), sql_type: t.into() }];
+    let p = wb.preview_file_as(&path, &as_type("VARCHAR"), &auto).unwrap();
+    assert_eq!(p.rows[0][1], json!("1.234,56"));
+    let p = wb.preview_file_as(&path, &as_type("DECIMAL(18,2)"), &auto).unwrap();
+    assert_eq!((ty(&p, "total").as_str(), &p.rows[0][1]), ("DECIMAL(18,2)", &json!("1234.56")));
+    // With a decimal point said by the person, the values are left alone.
+    let point = crate::ImportOptions { decimal: Some(".".into()), ..Default::default() };
+    assert_eq!(ty(&wb.preview_file_as(&path, &[], &point).unwrap(), "total"), "VARCHAR");
 }

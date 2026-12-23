@@ -65,10 +65,24 @@ pub const XLSX_MIN_ALLOWANCE: u64 = 16 << 20;
 /// Cells an .xlsx import may bring into sheets.
 pub const XLSX_MAX_CELLS: usize = 2_000_000;
 
-/// Sheet undo history: at most this many steps, and this many cell changes in all; the
-/// oldest are forgotten first (SEC.12).
-pub const SHEET_UNDO_STEPS: usize = 200;
-pub const SHEET_UNDO_ENTRIES: usize = 500_000;
+/// The undo log (`steps.rs`) of people: at most this many steps, this many copied table rows and
+/// this many sheet cells in all. The steps used longest ago expire first; the newest always stays
+/// (SEC.12).
+pub const UNDO_STEPS: u64 = 200;
+pub const UNDO_ROWS: u64 = 5_000_000;
+pub const UNDO_CELLS: u64 = 500_000;
+/// What agents' steps may keep, counted apart from people's: an agent never makes a person's
+/// step expire. Their oldest steps stay in the log as a line that can no longer be undone.
+pub const UNDO_AGENT_STEPS: u64 = 1_000;
+pub const UNDO_AGENT_ROWS: u64 = 5_000_000;
+pub const UNDO_AGENT_CELLS: u64 = 1_000_000;
+/// An agent's change waits for a person when keeping it would take the undo of an agent's step
+/// younger than this.
+pub const UNDO_AGENT_KEEP_MS: u64 = 24 * 60 * 60 * 1000;
+/// The stored size of one step's sheet changes; a larger change cannot be undone.
+pub const UNDO_STEP_BYTES: usize = 64 << 20;
+/// Values of a deleted column kept to bring it back; a longer column cannot be brought back.
+pub const UNDO_COLUMN_ROWS: u64 = 20_000_000;
 
 #[cfg(test)]
 mod tests {

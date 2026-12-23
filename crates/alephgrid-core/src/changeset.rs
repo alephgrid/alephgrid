@@ -23,6 +23,10 @@
 //! that reached beyond its scope; the capture then runs again with whole-table copies. Both
 //! methods compute the same counts, samples and digest.
 
+mod batch;
+
+pub use batch::{AgentChange, CellSample, CellWrite, ChartPatch, EffectPlace, SheetEffect, SheetOp, MAX_BATCH_CELLS};
+
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::{params, OptionalExt};
 use serde::{Deserialize, Serialize};
@@ -50,6 +54,22 @@ pub enum ChangeOp {
     /// (a pinned lake read, docs/TARGET_ARCHITECTURE.md flow 4). Built only by the server, never
     /// from an agent's input; `source` records where the rows came from.
     ImportFile { path: String, name: String, #[serde(default)] source: Value },
+    /// Changes to the workbook itself: cells, formats, sheets, columns, views, charts
+    /// (`changeset/batch.rs`), as one change and one undo step.
+    Batch { ops: Vec<SheetOp> },
+    /// What a person typed in a connected Table, on its way to the source (`drafts.rs`). Built
+    /// only by the server from what waits, never from an agent's input.
+    SourceEdits {
+        table: String,
+        updates: Vec<crate::drafts::SourceCellEdit>,
+        inserts: Vec<Vec<crate::drafts::SourceValue>>,
+        #[ts(type = "number[]")]
+        deletes: Vec<i64>,
+        /// Everyone who typed some of it, as changes record people: none of them counts as
+        /// another person when a rule asks for one.
+        #[serde(default)]
+        authors: Vec<String>,
+    },
 }
 
 /// Most rows [`ChangeOp::AppendRows`] may carry.
@@ -87,6 +107,9 @@ struct Snap {
     /// Rows in the table before the change (`Append`, `Rows`).
     rows: u64,
 }
+
+/// Most runs of deleted records an effect names.
+const MAX_DELETED_RUNS: usize = 5_000;
 
 /// Where [`Workbook::scope_rows`] copies the rows an `UPDATE` or `DELETE` targets, while a
 /// capture runs.
@@ -132,6 +155,11 @@ pub struct TableEffect {
     pub sample_updated_before: Vec<Value>,
     pub sample_updated_after: Vec<Value>,
     pub sample_deleted: Vec<Value>,
+    /// Every deleted record, as runs of ids (first and last), so that people see them where
+    /// they stand. Empty when there are too many runs. Not part of the digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(type = "[number, number][]")]
+    pub deleted_records: Vec<(i64, i64)>,
 }
 
 /// The captured effect of a change.
@@ -169,6 +197,11 @@ pub struct Effect {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reads: Option<crate::readproof::ReadProof>,
+    /// What a batch did to the workbook beside table rows: cells, sheets, columns, charts. What
+    /// it found and left is part of the digest; these counts are for people and rules.
+    #[ts(optional)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sheet_effect: Option<SheetEffect>,
 }
 
 impl Effect {
@@ -241,6 +274,21 @@ impl std::fmt::Display for Held {
 
 impl std::error::Error for Held {}
 
+fn changesets(conn: &duckdb::Connection, state: Option<&str>, proposer: Option<&str>) -> Result<Vec<Changeset>> {
+    let mut s = conn.prepare(&format!(
+        "SELECT {COLS} FROM _rf_changesets WHERE (? IS NULL OR state = ?) AND (? IS NULL OR proposer = ?) ORDER BY created_at DESC LIMIT 500"
+    ))?;
+    let r = s.query_map(params![state, state, proposer, proposer], changeset_row)?;
+    Ok(r.map(|x| x.map(|(c, _)| c)).collect::<duckdb::Result<Vec<_>>>()?)
+}
+
+impl crate::workbook::Reader {
+    /// See [`Workbook::changesets`].
+    pub fn changesets(&self, state: Option<&str>, proposer: Option<&str>) -> Result<Vec<Changeset>> {
+        changesets(&self.conn, state, proposer)
+    }
+}
+
 const COLS: &str = "id, op, title, rationale, proposer, run, effect, taint, state, reason, decided_by, decided_at, applied_revision, supersedes, operation_id, created_at";
 
 fn changeset_row(r: &duckdb::Row) -> duckdb::Result<(Changeset, String)> {
@@ -282,9 +330,11 @@ impl Workbook {
         Ok(match op {
             ChangeOp::SqlChange { sql, .. } => vec![self.sql_change_target(sql)?],
             ChangeOp::CreateTableFromQuery { name, .. } => vec![name.clone()],
-            ChangeOp::AppendRows { table, .. } => vec![self.existing_table(table)?],
+            ChangeOp::AppendRows { table, .. } | ChangeOp::SourceEdits { table, .. } => vec![self.existing_table(table)?],
             ChangeOp::SetDescriptions { .. } => vec!["_rf_descriptions".to_string()],
             ChangeOp::ImportFile { name, .. } => vec![name.clone()],
+            // A batch keeps its own copies (`capture_batch`).
+            ChangeOp::Batch { .. } => vec![],
         })
     }
 
@@ -298,7 +348,12 @@ impl Workbook {
     /// Run `op` (inside a mutation).
     fn run_change(&mut self, op: &ChangeOp) -> Result<Value> {
         match op {
+            ChangeOp::Batch { .. } => bail!("internal: a batch is run by its own capture"),
             ChangeOp::SqlChange { sql, params } => Ok(serde_json::to_value(self.sql_change(sql, params)?)?),
+            ChangeOp::SourceEdits { table, updates, inserts, deletes, .. } => {
+                let table = self.existing_table(table)?;
+                self.run_source_edits(&table, updates, inserts, deletes)
+            }
             ChangeOp::CreateTableFromQuery { name, sql } => Ok(serde_json::to_value(self.create_table_from_query(name, sql)?)?),
             ChangeOp::ImportFile { path, name, .. } => Ok(serde_json::to_value(self.import_file(std::path::Path::new(path), Some(name))?)?),
             ChangeOp::SetDescriptions { items } => {
@@ -368,6 +423,17 @@ impl Workbook {
         keep: impl FnOnce(&Effect) -> bool,
         on_keep: impl FnOnce(&mut Self, &Effect, u64) -> Result<()>,
     ) -> Result<(Effect, Option<Committed>)> {
+        if let ChangeOp::Batch { ops } = op {
+            let decide = |wb: &mut Self, e: &Effect, rev: u64| -> Result<bool> {
+                let kept = keep(e);
+                if kept {
+                    on_keep(wb, e, rev)?;
+                }
+                Ok(kept)
+            };
+            let (effect, done) = self.capture_batch(m, ops, sample, measures, &[], decide)?;
+            return Ok((effect.ok_or_else(|| anyhow!("no effect was captured"))?, done));
+        }
         let targets = self.change_targets(op)?;
         let base_revision = storage::revision(&self.conn)?;
         let mut keep = Some(keep);
@@ -500,10 +566,11 @@ impl Workbook {
                         Err(_) => Scope::Full,
                     },
                     ChangeOp::AppendRows { .. } => Scope::Append,
+                    ChangeOp::SourceEdits { .. } => Scope::Rows,
                     // The table exists, so the change makes its table under another name and
                     // leaves this one as it is.
                     ChangeOp::CreateTableFromQuery { .. } | ChangeOp::ImportFile { .. } => Scope::Append,
-                    ChangeOp::SetDescriptions { .. } => Scope::Full,
+                    ChangeOp::SetDescriptions { .. } | ChangeOp::Batch { .. } => Scope::Full,
                 }
             };
             let copy = format!("_rf_preview_{i}_{}", self.new_id()?);
@@ -549,6 +616,16 @@ impl Workbook {
         let copy = hook.copy.clone();
         self.conn.execute_batch(&format!("CREATE TABLE {} AS SELECT * FROM main.{} WHERE {targets}", ident(&copy), ident(table)))?;
         Ok(())
+    }
+
+    /// The ids `rows` returns as runs of consecutive ones; empty when they make too many.
+    fn runs_of(&self, rows: &str) -> Result<Vec<(i64, i64)>> {
+        let mut s = self.conn.prepare(&format!(
+            "SELECT min({ID}), max({ID}) FROM (SELECT {ID}, {ID} - row_number() OVER (ORDER BY {ID}) AS run FROM ({rows})) GROUP BY run ORDER BY 1 LIMIT {}",
+            MAX_DELETED_RUNS + 1
+        ))?;
+        let runs = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<duckdb::Result<Vec<_>>>()?;
+        Ok(if runs.len() > MAX_DELETED_RUNS { vec![] } else { runs })
     }
 
     fn drop_snapshots(&mut self, snaps: &[Snap]) -> Result<()> {
@@ -663,7 +740,9 @@ impl Workbook {
                 sample_inserted: rows(&ins)?,
                 sample_updated_before: rows(&upd_b)?,
                 sample_updated_after: rows(&upd_a)?,
-                sample_deleted: rows(&del)?,
+                // In the order the Table keeps them.
+                sample_deleted: if deleted == 0 { vec![] } else { rows(&format!("{del} ORDER BY {ORD}"))? },
+                deleted_records: if deleted == 0 { vec![] } else { self.runs_of(&del)? },
             };
             parts.push(format!("{real}|{}|{}|{}|{}|{}", columns.join(";"), digest(&ins)?, digest(&del)?, digest(&upd_a)?, digest(&upd_b)?));
             effects.push(e);
@@ -682,7 +761,7 @@ impl Workbook {
             joined.push_str(&format!("\nreads|{}", scope.root));
         }
         let digest: String = self.conn.query_row("SELECT sha256(?)", params![joined], |r| r.get(0))?;
-        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![], overwrites: vec![], reads: None }, diffs))
+        Ok((Effect { tables: effects, digest, base_revision, checks: vec![], premises: vec![], figures: vec![], valuations: vec![], overwrites: vec![], reads: None, sheet_effect: None }, diffs))
     }
 
     /// The updated rows before the change and the deleted rows of one captured target, each
@@ -783,11 +862,7 @@ impl Workbook {
 
     /// Changesets, newest first; `state` filters.
     pub fn changesets(&self, state: Option<&str>, proposer: Option<&str>) -> Result<Vec<Changeset>> {
-        let mut s = self.conn.prepare(&format!(
-            "SELECT {COLS} FROM _rf_changesets WHERE (? IS NULL OR state = ?) AND (? IS NULL OR proposer = ?) ORDER BY created_at DESC LIMIT 500"
-        ))?;
-        let r = s.query_map(params![state, state, proposer, proposer], changeset_row)?;
-        Ok(r.map(|x| x.map(|(c, _)| c)).collect::<duckdb::Result<Vec<_>>>()?)
+        changesets(&self.conn, state, proposer)
     }
 
     /// Move a changeset between states outside an apply: `from` must match (a decision races
@@ -853,6 +928,7 @@ impl Workbook {
         let summary = format!("apply changeset {:?} proposed by {}", cs.title, cs.proposer);
         let m = Mutation { id: None, op: "apply_changeset", actor: Some(approver), summary };
         let cid = cs.id.clone();
+        let op = cs.op.clone();
         let who = approver.to_string();
         // The cells it sets are the proposing agent's, by this changeset (provenance.rs).
         self.txn_writer = Some((cs.proposer.clone(), Some(cs.id.clone())));
@@ -873,6 +949,19 @@ impl Workbook {
             )?;
             if n == 0 {
                 bail!("someone else decided this changeset");
+            }
+            if let ChangeOp::SourceEdits { table, .. } = &op {
+                // Exactly what waits now, or nothing: someone may have typed since.
+                if serde_json::to_string(&wb.source_edits(table)?)? != serde_json::to_string(&op)? {
+                    bail!(crate::Conflict::values("What waits to be sent changed since. Nothing was sent; review it and send it again."));
+                }
+                if commit.is_none() {
+                    bail!(crate::Conflict::values("Write-back is off for this Table. Nothing was sent."));
+                }
+                wb.drafts_sent(table)?;
+            }
+            if commit.is_some() {
+                wb.step_is_sent();
             }
             if let Some(commit) = commit {
                 // Last, so all that is left to fail once the source commits is keeping its

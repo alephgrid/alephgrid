@@ -96,7 +96,7 @@ fn importing_next_to_existing_sheets_copies_inputs_and_says_so() {
     assert_eq!(block.rows[2][0].as_ref().unwrap().0, "3.14159");
     assert_eq!(wb.sheets().list().len(), 3);
     // The whole import is one undo step.
-    assert!(wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(wb.sheets().list().len(), 1);
 }
 
@@ -126,14 +126,14 @@ fn unsupported_parts_are_reported() {
     rich_workbook().sheets().export_xlsx(&plain).unwrap();
     let bytes = with_parts(
         &std::fs::read(&plain).unwrap(),
-        &["xl/charts/chart1.xml", "xl/vbaProject.bin", "xl/drawings/drawing1.xml", "xl/comments1.xml"],
+        &["xl/charts/chart1.xml", "xl/vbaProject.bin", "xl/drawings/drawing1.xml", "xl/threadedComments/threadedComment1.xml"],
     );
     let path = dir.path().join("extras.xlsx");
     std::fs::write(&path, bytes).unwrap();
     let mut wb = Workbook::open_in_memory().unwrap();
     let Imported::Sheets { warnings, .. } = wb.import_any(&path, None).unwrap() else { panic!() };
     let joined = warnings.join("\n");
-    for expected in ["Charts", "Macros", "Pictures", "Comments"] {
+    for expected in ["Charts", "Macros", "Shapes and drawings", "Threaded comments"] {
         assert!(joined.contains(expected), "missing {expected}: {joined}");
     }
     assert!(!joined.contains("Pivot"), "only parts that exist are reported: {joined}");
@@ -174,4 +174,113 @@ fn corrupt_xlsx_fails_cleanly() {
     wb.with_sheets(|s| s.create("Keep")).unwrap();
     assert!(wb.import_any(&path, None).is_err());
     assert_eq!(wb.sheets().list().len(), 1, "a failed import adds nothing");
+}
+
+/// An .xlsx with one part put in the place of the one it has, or added.
+fn with_part(xlsx: &[u8], part: &str, change: impl Fn(String) -> String) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut done = false;
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        if name == part {
+            data = change(String::from_utf8(data).unwrap()).into_bytes();
+            done = true;
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    assert!(done, "the file has no {part}");
+    out.finish().unwrap().into_inner()
+}
+
+/// G3 of security review 2, for .xlsx: a text is in the file once, for any number of cells.
+#[test]
+fn a_long_text_shared_by_many_cells_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.xlsx");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    wb.with_sheets(|s| {
+        let i = s.create("S")?.index;
+        s.set(i, &[sheet_input(0, 0, "word")])
+    })
+    .unwrap();
+    wb.sheets().export_xlsx(&path).unwrap();
+    let plain = std::fs::read(&path).unwrap();
+    let long = with_part(&plain, "xl/sharedStrings.xml", |s| {
+        assert!(s.contains("word"), "{s}");
+        s.replacen("word", &"a".repeat(1 << 20), 1)
+    });
+    let many = with_part(&long, "xl/worksheets/sheet1.xml", |s| {
+        let (from, to) = (s.find("<sheetData").unwrap(), s.find("</sheetData>").unwrap());
+        let rows: String = (1..=300).map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="s"><v>0</v></c></row>"#)).collect();
+        format!("{}<sheetData>{rows}{}", &s[..from], &s[to..])
+    });
+    std::fs::write(&path, &many).unwrap();
+    let e = Workbook::preview_xlsx_file(&path).unwrap_err();
+    assert!(e.downcast_ref::<crate::limits::TooLarge>().is_some(), "{e:#}");
+    assert!(e.to_string().contains("text and formulas"), "{e:#}");
+    std::fs::write(&path, &plain).unwrap();
+    Workbook::preview_xlsx_file(&path).unwrap();
+}
+
+/// A column 0, which there is not, neither stops an import nor an export.
+#[test]
+fn a_column_zero_in_a_file_is_harmless() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("columns.xlsx");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    wb.with_sheets(|s| {
+        let i = s.create("S")?.index;
+        s.set(i, &[sheet_input(0, 0, "1"), sheet_input(0, 4, "2")])
+    })
+    .unwrap();
+    wb.sheets().export_xlsx(&path).unwrap();
+    let odd = with_part(&std::fs::read(&path).unwrap(), "xl/worksheets/sheet1.xml", |s| {
+        let s = match (s.find("<cols>"), s.find("</cols>")) {
+            (Some(a), Some(b)) => format!("{}{}", &s[..a], &s[b + 7..]),
+            _ => s,
+        };
+        s.replacen("<sheetData", r#"<cols><col min="0" max="1" width="12" customWidth="1" outlineLevel="1"/><col min="2" max="3" width="12" customWidth="1" outlineLevel="1"/></cols><sheetData"#, 1)
+    });
+    std::fs::write(&path, &odd).unwrap();
+    let mut other = Workbook::open_in_memory().unwrap();
+    other.import_any(&path, None).unwrap();
+    assert_eq!(cell_text(&other, 0, 0, 4).as_deref(), Some("2"));
+    other.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
+}
+
+/// A link that runs code is not shown, and does not come out again in an export.
+#[test]
+fn script_links_of_a_file_are_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("links.ods");
+    let cell = |to: &str| format!(r#"<table:table-cell office:value-type="string"><text:p><text:a xlink:href="{to}">x</text:a></text:p></table:table-cell>"#);
+    let content = format!(
+        r#"<office:document-content xmlns:office="o" xmlns:table="t" xmlns:text="x" xmlns:xlink="l"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row>{}{}{}</table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
+        cell("javascript:alert(1)"), cell(" JavaScript:alert(2)"), cell("https://example.com/a")
+    );
+    let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+    z.start_file("content.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(content.as_bytes()).unwrap();
+    z.finish().unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    wb.import_any(&path, None).unwrap();
+    assert_eq!(wb.sheets().outside_links().into_iter().collect::<Vec<_>>(), ["https://example.com/a"]);
+    let (ods, xlsx) = (dir.path().join("out.ods"), dir.path().join("out.xlsx"));
+    wb.reader().unwrap().export_ods(&ods, &[], false).unwrap();
+    wb.sheets().export_xlsx(&xlsx).unwrap();
+    for file in [ods, xlsx] {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(file).unwrap()).unwrap();
+        let mut all = String::new();
+        for i in 0..archive.len() {
+            let mut part = Vec::new();
+            archive.by_index(i).unwrap().read_to_end(&mut part).unwrap();
+            all += &String::from_utf8_lossy(&part);
+        }
+        assert!(all.contains("https://example.com/a") && !all.to_lowercase().contains("javascript"));
+    }
 }

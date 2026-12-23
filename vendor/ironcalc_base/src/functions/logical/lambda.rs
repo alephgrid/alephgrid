@@ -34,6 +34,28 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// The error of a function that would call a lambda with `count` arguments each time, if
+    /// the lambda takes another number: one error for the whole result, not one per element.
+    pub(crate) fn lambda_error(
+        &self,
+        lambda: &CalcResult,
+        count: usize,
+        cell: CellReferenceIndex,
+    ) -> Option<CalcResult> {
+        match lambda {
+            CalcResult::Error { .. } => Some(lambda.clone()),
+            CalcResult::Lambda(id) => {
+                let (parameters, _) = self.lambdas.get(id)?;
+                check_arg_count(parameters, count, cell).err()
+            }
+            _ => Some(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a LAMBDA".to_string(),
+            )),
+        }
+    }
+
     fn leave_lambda(&mut self) {
         self.evaluation.lambda_depth -= 1;
     }

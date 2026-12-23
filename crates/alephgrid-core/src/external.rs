@@ -118,6 +118,112 @@ impl ResultType {
     }
 }
 
+/// What an argument of a custom function takes. A value of another type is converted when
+/// it can be ([`coerce`]); otherwise the call is `#VALUE!`. A blank is always passed as blank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgumentType {
+    /// Whatever is passed, as it is.
+    #[default]
+    Any,
+    Number,
+    Text,
+    Boolean,
+    Date,
+}
+
+impl ArgumentType {
+    /// "takes …" in a message.
+    pub fn takes(self) -> &'static str {
+        match self {
+            ArgumentType::Any => "any value",
+            ArgumentType::Number => "a number",
+            ArgumentType::Text => "text",
+            ArgumentType::Boolean => "TRUE or FALSE",
+            ArgumentType::Date => "a date",
+        }
+    }
+
+    /// The SQL type of a value of this type, `None` for any.
+    pub(crate) fn sql(self) -> Option<&'static str> {
+        match self {
+            ArgumentType::Any => None,
+            ArgumentType::Number => Some("DOUBLE"),
+            ArgumentType::Text => Some("VARCHAR"),
+            ArgumentType::Boolean => Some("BOOLEAN"),
+            ArgumentType::Date => Some("DATE"),
+        }
+    }
+}
+
+/// `value` as an argument of type `ty` takes it, or `None` when it cannot be one. Ranges are
+/// converted value by value.
+pub fn coerce(value: WorkerValue, ty: ArgumentType) -> Option<WorkerValue> {
+    use WorkerValue as V;
+    let number = |s: &str| s.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    Some(match (ty, value) {
+        (ArgumentType::Any, v) | (_, v @ V::Null) => v,
+        (_, V::Array(rows)) => V::Array(rows.into_iter().map(|r| r.into_iter().map(|v| coerce(v, ty)).collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>()?),
+        (ArgumentType::Number, v @ (V::Number(_) | V::Integer(_) | V::Decimal(_))) => v,
+        (ArgumentType::Number, V::Boolean(b)) => V::Number(if b { 1.0 } else { 0.0 }),
+        (ArgumentType::Number, V::Text(s)) => V::Number(number(&s)?),
+        (ArgumentType::Number, V::Date(d)) => V::Number(day_number(&d)? as f64 + SERIAL_EPOCH as f64),
+        (ArgumentType::Text, v @ V::Text(_)) => v,
+        (ArgumentType::Text, V::Number(n)) => V::Text(CallResult::Number(n).display()),
+        (ArgumentType::Text, V::Integer(s) | V::Decimal(s) | V::Date(s)) => V::Text(s),
+        (ArgumentType::Text, V::Boolean(b)) => V::Text(CallResult::Boolean(b).display()),
+        (ArgumentType::Boolean, v @ V::Boolean(_)) => v,
+        (ArgumentType::Boolean, V::Number(n)) => V::Boolean(n != 0.0),
+        (ArgumentType::Boolean, V::Integer(s) | V::Decimal(s)) => V::Boolean(number(&s)? != 0.0),
+        (ArgumentType::Boolean, V::Text(s)) if s.trim().eq_ignore_ascii_case("true") => V::Boolean(true),
+        (ArgumentType::Boolean, V::Text(s)) if s.trim().eq_ignore_ascii_case("false") => V::Boolean(false),
+        (ArgumentType::Boolean, _) => return None,
+        (ArgumentType::Date, v @ V::Date(_)) => v,
+        // A sheet's date is its serial number.
+        (ArgumentType::Date, V::Number(n)) => V::Date(serial_day(n)?),
+        (ArgumentType::Date, V::Integer(s) | V::Decimal(s)) => V::Date(serial_day(number(&s)?)?),
+        (ArgumentType::Date, V::Text(s)) => V::Date(civil_date(day_number(s.trim())?)),
+        (ArgumentType::Date, V::Boolean(_)) => return None,
+    })
+}
+
+/// The serial number of 1970-01-01 in sheets.
+const SERIAL_EPOCH: i64 = 25_569;
+
+fn serial_day(n: f64) -> Option<String> {
+    (1.0..2_958_466.0).contains(&n).then(|| civil_date(n.floor() as i64 - SERIAL_EPOCH))
+}
+
+/// The day number since 1970-01-01 of `YYYY-MM-DD`, if it is a real date.
+fn day_number(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' || !b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit()) {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (text[..4].parse().ok()?, text[5..7].parse().ok()?, text[8..].parse().ok()?);
+    let year = if m <= 2 { y - 1 } else { y };
+    let era = year.div_euclid(400);
+    let yoe = year - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    (civil_date(days) == text).then_some(days)
+}
+
+/// A call's arguments converted to the types `function` declares (`types` empty: as they
+/// are), or the error the call then is.
+pub fn coerce_arguments(function: &str, names: &[String], types: &[ArgumentType], args: Vec<WorkerValue>) -> std::result::Result<Vec<WorkerValue>, CallResult> {
+    if types.is_empty() {
+        return Ok(args);
+    }
+    args.into_iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let ty = types.get(i).copied().unwrap_or_default();
+            coerce(v, ty).ok_or_else(|| CallResult::error("#VALUE!", format!("{function}: {} takes {}", names.get(i).map(String::as_str).unwrap_or("an argument"), ty.takes()), false))
+        })
+        .collect()
+}
+
 /// Where the calls of a job come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -189,13 +295,25 @@ pub trait FunctionRuntime: Send + Sync {
 
 // ------------------------------------------------------------------ cache
 
+/// What computes the calls of a function the hook evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Engine {
+    /// An isolated worker process (Python).
+    Worker,
+    /// A database of its own, in memory, without files or network (`functions::run_sql_calls`).
+    Sql,
+}
+
 /// A function the hook evaluates: its pinned version and how calls are keyed.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActiveFunction {
+    pub engine: Engine,
     pub version: u32,
     pub returns: ResultType,
     pub volatile: bool,
-    pub arity: usize,
+    pub arguments: Vec<String>,
+    /// Empty when the definition declares none.
+    pub types: Vec<ArgumentType>,
     /// Why new calls cannot be computed here (another runtime, Python off), if so.
     pub unavailable: Option<String>,
 }
@@ -257,16 +375,23 @@ impl ResultCache {
         std::mem::take(&mut *p).into_iter().map(|((function, version, key), args)| PendingCall { function, version, key, args }).collect()
     }
 
-    /// Names of the worker functions pinned now.
+    /// Whether sheet cells can call a SQL function here (they need no runtime).
+    pub fn has_sql_functions(&self) -> bool {
+        self.active.read().unwrap().values().any(|f| f.engine == Engine::Sql)
+    }
+
+    /// Names of the functions pinned now whose cells another program cannot compute
+    /// (Python and SQL functions).
     pub fn worker_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.active.read().unwrap().keys().cloned().collect();
         v.sort();
         v
     }
 
-    /// Whether `function` is evaluated by workers (the hook claims it).
+    /// Whether `function` is evaluated by workers. A SQL function is not: in a table it is
+    /// a macro DuckDB evaluates itself.
     pub fn is_worker_function(&self, function: &str) -> bool {
-        self.active.read().unwrap().contains_key(&function.to_uppercase())
+        self.active.read().unwrap().get(&function.to_uppercase()).is_some_and(|f| f.engine == Engine::Worker)
     }
 
     fn key_suffix(&self, f: &ActiveFunction) -> String {
@@ -317,7 +442,7 @@ fn to_worker(v: &ExternalValue) -> std::result::Result<WorkerValue, CellError> {
     })
 }
 
-/// The hook IronCalc calls for worker functions in sheet cells.
+/// The hook IronCalc calls for Python and SQL functions in sheet cells.
 pub(crate) struct SheetHook(pub Arc<ResultCache>);
 
 impl ExternalFunctions for SheetHook {
@@ -329,8 +454,8 @@ impl ExternalFunctions for SheetHook {
         let Some(f) = self.0.active.read().unwrap().get(name).cloned() else {
             return ExternalResult::Error { error: CellError::NAME, message: format!("Invalid function: {name}") };
         };
-        if args.len() != f.arity {
-            return ExternalResult::Error { error: CellError::ERROR, message: format!("{name} takes {} argument(s)", f.arity) };
+        if args.len() != f.arguments.len() {
+            return ExternalResult::Error { error: CellError::ERROR, message: format!("{name} takes {} argument(s)", f.arguments.len()) };
         }
         let mut values = Vec::with_capacity(args.len());
         for a in args {
@@ -340,6 +465,14 @@ impl ExternalFunctions for SheetHook {
                 Err(e) => return ExternalResult::Value(ExternalValue::Error(e)),
             }
         }
+        if f.engine == Engine::Sql && values.iter().any(|v| matches!(v, WorkerValue::Array(_))) {
+            return ExternalResult::Error { error: CellError::VALUE, message: format!("{name} is a SQL function: each argument is one value, not a range") };
+        }
+        let values = match coerce_arguments(name, &f.arguments, &f.types, values) {
+            Ok(v) => v,
+            Err(CallResult::Error { code, message, .. }) => return ExternalResult::Error { error: cell_error(&code), message },
+            Err(_) => return ExternalResult::Value(ExternalValue::Error(CellError::VALUE)),
+        };
         let key = sheet_key(&values) + &self.0.key_suffix(&f);
         if let Some(r) = self.0.get(name, f.version, &key) {
             return match r {
@@ -569,7 +702,7 @@ pub(crate) fn missing_table_calls(conn: &Connection, base: &str, call: &ColumnCa
     Ok(out)
 }
 
-fn db_value(v: DbValue) -> WorkerValue {
+pub(crate) fn db_value(v: DbValue) -> WorkerValue {
     match v {
         DbValue::Null => WorkerValue::Null,
         DbValue::Boolean(b) => WorkerValue::Boolean(b),
@@ -662,7 +795,7 @@ pub fn test_value(text: &str) -> WorkerValue {
 pub(crate) fn mentions_worker(formula: &str, cache: &ResultCache) -> Option<String> {
     let active = cache.active.read().unwrap();
     let upper = formula.to_uppercase();
-    active.keys().find(|name| {
+    active.iter().filter(|(_, f)| f.engine == Engine::Worker).map(|(name, _)| name).find(|name| {
         upper.match_indices(name.as_str()).any(|(i, _)| {
             let before = upper[..i].chars().next_back();
             let after = upper[i + name.len()..].trim_start().chars().next();

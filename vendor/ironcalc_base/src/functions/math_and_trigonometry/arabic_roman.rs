@@ -280,11 +280,17 @@ impl<'a> Model<'a> {
                 }
             }
         };
+        let roman_numeral = roman_numeral.trim();
+        // A numeral can have a sign: "-MMXI"
+        let (sign, roman_numeral) = match roman_numeral.strip_prefix('-') {
+            Some(rest) => (-1.0, rest),
+            None => (1.0, roman_numeral),
+        };
         if roman_numeral.is_empty() {
             return CalcResult::Number(0.0);
         }
-        match from_roman(&roman_numeral) {
-            Ok(value) => CalcResult::Number(value as f64),
+        match from_roman(roman_numeral) {
+            Ok(value) => CalcResult::Number(sign * value as f64),
             Err(e) => CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,

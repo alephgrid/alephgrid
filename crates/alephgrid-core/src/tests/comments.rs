@@ -46,27 +46,27 @@ fn comments_thread_and_follow_their_cells() {
 /// written; rules are kept with the sheet.
 #[test]
 fn sheet_validation_refuses_bad_inputs() {
-    use crate::sheetrules::{SheetColorRule, SheetRules, SheetValidation};
+    use crate::sheetrules::{SheetColorRule, SheetRules};
     use crate::sheets::CellArea;
     let mut t = TempWb::new();
     t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
     let area = CellArea { row: 0, column: 0, rows: 10, columns: 1 };
     let rules = SheetRules {
-        colors: vec![SheetColorRule { area, condition: "greater".into(), value: "5".into(), color: "#FFC7CE".into() }],
+        colors: vec![SheetColorRule { area, condition: "greater".into(), value: "5".into(), color: "#FFC7CE".into(), scale: None, bar: None }],
         validations: vec![
-            SheetValidation { area, list: vec!["yes".into(), "no".into()], min: None, max: None },
-            SheetValidation { area: CellArea { row: 0, column: 1, rows: 10, columns: 1 }, list: vec![], min: Some(0.0), max: Some(100.0) },
+            serde_json::from_value(serde_json::json!({ "area": area, "list": ["yes", "no"] })).unwrap(),
+            serde_json::from_value(serde_json::json!({ "area": { "row": 0, "column": 1, "rows": 10, "columns": 1 }, "min": 0, "max": 100 })).unwrap(),
         ],
     };
     t.wb.set_sheet_rules(0, rules).unwrap();
     assert!(t.wb.check_sheet_inputs(0, &[sheet_input(0, 0, "yes")]).is_ok());
-    assert!(t.wb.check_sheet_inputs(0, &[sheet_input(0, 0, "maybe")]).unwrap_err().to_string().contains("allowed values"));
+    assert!(t.wb.check_sheet_inputs(0, &[sheet_input(0, 0, "maybe")]).unwrap_err().to_string().contains("must be one of yes, no"));
     assert!(t.wb.check_sheet_inputs(0, &[sheet_input(1, 1, "101")]).is_err());
     assert!(t.wb.check_sheet_inputs(0, &[sheet_input(1, 1, "abc")]).is_err());
     assert!(t.wb.check_sheet_inputs(0, &[sheet_input(1, 1, "=A1"), sheet_input(20, 0, "anything")]).is_ok());
     t.reopen();
     assert_eq!(t.wb.sheet_rules(0).unwrap().validations.len(), 2);
-    let bad = SheetRules { colors: vec![SheetColorRule { area, condition: "huge".into(), value: String::new(), color: "#000000".into() }], validations: vec![] };
+    let bad = SheetRules { colors: vec![SheetColorRule { area, condition: "huge".into(), value: String::new(), color: "#000000".into(), scale: None, bar: None }], validations: vec![] };
     assert!(t.wb.set_sheet_rules(0, bad).is_err());
 }
 
@@ -91,6 +91,7 @@ fn sheet_charts_are_kept_and_noted_for_xlsx() {
     let chart = SheetChart {
         chart: "c1".into(), kind: "line".into(), title: "Sales".into(),
         data: CellArea { row: 0, column: 0, rows: 4, columns: 3 }, row: 6, column: 4, width: 420, height: 260,
+        options: None, source: None,
     };
     t.wb.set_sheet_charts(0, vec![chart.clone()]).unwrap();
     t.wb.with_sheets(|s| s.rename(0, "Renamed")).unwrap();
@@ -105,4 +106,43 @@ fn sheet_charts_are_kept_and_noted_for_xlsx() {
     assert!(t.wb.set_sheet_charts(0, vec![chart.clone(), chart.clone()]).is_err(), "ids are unique");
     t.wb.set_sheet_charts(0, vec![]).unwrap();
     assert!(t.wb.sheet_charts(0).unwrap().is_empty());
+}
+
+/// Options and the Table a chart reads are kept, checked, follow renames, and undo with it.
+#[test]
+fn chart_options_and_sources_are_kept_checked_and_undone() {
+    use crate::sheetcharts::{ChartOptions, ChartSource};
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("sales", "SELECT 'n' AS region, 5 AS amount").unwrap();
+    let sheet = t.wb.sheet_table("sales").unwrap().unwrap().sheet;
+    let measure = crate::reports::Measure { aggregate: crate::Aggregate::CountDistinct, value: Some("amount".into()), name: "Amounts".into() };
+    let chart = SheetChart {
+        chart: "c1".into(), kind: "bar".into(), title: "Sales".into(),
+        data: CellArea { row: 0, column: 0, rows: 2, columns: 2 }, row: 6, column: 4, width: 420, height: 260,
+        options: Some(ChartOptions { subtitle: Some("by region".into()), min: Some(0.0), zero: Some(false), hidden: Some(vec![1]), ..Default::default() }),
+        source: Some(ChartSource { table: "sales".into(), groups: vec!["region".into()], measures: vec![measure], filters: vec![] }),
+    };
+    t.wb.set_sheet_charts(sheet, vec![chart.clone()]).unwrap();
+    t.reopen();
+    assert_eq!(t.wb.sheet_charts(sheet).unwrap(), vec![chart.clone()]);
+    for bad in [
+        ChartOptions { subtitle: Some("x".repeat(201)), ..Default::default() },
+        ChartOptions { max: Some(f64::INFINITY), ..Default::default() },
+        ChartOptions { category: Some(10_000), ..Default::default() },
+    ] {
+        assert!(t.wb.set_sheet_charts(sheet, vec![SheetChart { options: Some(bad), ..chart.clone() }]).is_err());
+    }
+    assert!(serde_json::from_value::<ChartOptions>(serde_json::json!({ "script": "x" })).is_err(), "only options this version knows");
+
+    let bigger = SheetChart { width: 640, options: None, ..chart.clone() };
+    t.wb.set_sheet_charts(sheet, vec![bigger.clone()]).unwrap();
+    assert!(t.wb.undo_step(None, false).unwrap().is_some());
+    assert_eq!(t.wb.sheet_charts(sheet).unwrap(), vec![chart.clone()]);
+    assert!(t.wb.undo_step(None, true).unwrap().is_some());
+    assert_eq!(t.wb.sheet_charts(sheet).unwrap(), vec![bigger]);
+
+    t.wb.rename_column("sales", "region", "area").unwrap();
+    t.wb.rename_table("sales", "orders").unwrap();
+    let source = t.wb.sheet_charts(sheet).unwrap().remove(0).source.unwrap();
+    assert_eq!((source.table.as_str(), source.groups), ("orders", vec!["area".to_string()]));
 }

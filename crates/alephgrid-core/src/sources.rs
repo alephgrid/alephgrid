@@ -37,7 +37,7 @@ const DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_sources (
     source_schema VARCHAR NOT NULL, source_table VARCHAR NOT NULL, is_view BOOLEAN NOT NULL, columns VARCHAR NOT NULL,
     updated_column VARCHAR, snapshot VARCHAR, high_water VARCHAR, source_rows BIGINT NOT NULL,
     refreshed_at BIGINT NOT NULL, refreshed_by VARCHAR NOT NULL, refresh_mode VARCHAR NOT NULL,
-    created_at BIGINT NOT NULL, created_by VARCHAR NOT NULL)";
+    created_at BIGINT NOT NULL, created_by VARCHAR NOT NULL, source_query VARCHAR)";
 
 const COLS: &str = "id, table_name, connection, kind, source_schema, source_table, is_view, columns, updated_column, snapshot, high_water, source_rows, refreshed_at, refreshed_by, refresh_mode, created_at, created_by";
 
@@ -97,17 +97,28 @@ pub struct SourceLink {
     #[ts(type = "number")]
     pub created_at: u64,
     pub created_by: String,
+    /// The query this table is the result of, over tables of `schema` (none: `source_table`
+    /// itself). A refresh runs it again and replaces the rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub query: Option<String>,
 }
 
 impl SourceLink {
+    /// Whether write-back can be turned on at all: never for a view, the result of a query,
+    /// files, or a kind of connection the server only reads (`LakeConfig::is_read_only`).
+    pub fn can_write_back(&self) -> bool {
+        !self.view && self.query.is_none() && !matches!(self.kind.as_str(), "adbc" | "mysql" | "redshift" | "s3")
+    }
+
     /// Whether the source has a primary key (needed for merging and for write-back).
     pub fn has_key(&self) -> bool {
         self.columns.iter().any(|c| c.key)
     }
 
-    /// `schema.table`, as people read it.
+    /// `schema.table`, as people read it; `schema (query)` for the result of a query.
     pub fn qualified(&self) -> String {
-        format!("{}.{}", self.schema, self.source_table)
+        source_name(&self.schema, &self.source_table, self.query.is_some())
     }
 
     /// The write-back spec of this link (`max_rows`: most rows one changeset may write).
@@ -119,6 +130,10 @@ impl SourceLink {
             max_rows,
         }
     }
+}
+
+fn source_name(schema: &str, table: &str, query: bool) -> String {
+    if query { format!("{schema} (query)") } else { format!("{schema}.{table}") }
 }
 
 /// A new link: what the server read and how.
@@ -134,6 +149,8 @@ pub struct NewLink<'a> {
     pub snapshot: Option<&'a str>,
     pub high_water: Option<&'a str>,
     pub source_rows: u64,
+    /// The query that was read, when it is not a table of the source.
+    pub query: Option<&'a str>,
 }
 
 /// What a read brought, for the link record.
@@ -400,6 +417,14 @@ fn exists(conn: &Connection) -> Result<bool> {
     )? > 0)
 }
 
+fn has_query_column(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM duckdb_columns() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_rf_sources' AND column_name = 'source_query'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? > 0)
+}
+
 fn link_row(r: &duckdb::Row) -> duckdb::Result<SourceLink> {
     let columns: String = r.get(7)?;
     Ok(SourceLink {
@@ -420,6 +445,7 @@ fn link_row(r: &duckdb::Row) -> duckdb::Result<SourceLink> {
         refresh_mode: r.get(14)?,
         created_at: r.get::<_, i64>(15)?.max(0) as u64,
         created_by: r.get(16)?,
+        query: r.get(17)?,
     })
 }
 
@@ -427,7 +453,9 @@ pub(crate) fn links(conn: &Connection) -> Result<Vec<SourceLink>> {
     if !exists(conn)? {
         return Ok(vec![]);
     }
-    let mut s = conn.prepare(&format!("SELECT {COLS} FROM _rf_sources ORDER BY lower(table_name), id"))?;
+    // Workbooks linked before queries could be read have no such column until the next link.
+    let query = if has_query_column(conn)? { "source_query" } else { "CAST(NULL AS VARCHAR)" };
+    let mut s = conn.prepare(&format!("SELECT {COLS}, {query} FROM _rf_sources ORDER BY lower(table_name), id"))?;
     let r = s.query_map([], link_row)?;
     Ok(r.collect::<duckdb::Result<Vec<_>>>()?)
 }
@@ -455,6 +483,7 @@ pub(crate) fn rename_column(conn: &Connection, table: &str, from: &str, to: &str
         }
         if moved {
             save_columns(conn, &link.id, &link.columns)?;
+            crate::drafts::rename_column(conn, &link.id, from, to)?;
         }
     }
     Ok(())
@@ -467,6 +496,7 @@ pub(crate) fn forget_table(conn: &Connection, table: &str) -> Result<()> {
             if baseline_exists(conn, &l.id)? {
                 conn.execute("DELETE FROM _rf_source_rows WHERE link = ?", params![l.id])?;
             }
+            crate::drafts::forget(conn, &l.id)?;
         }
         conn.execute("DELETE FROM _rf_sources WHERE lower(table_name) = lower(?)", params![table])?;
     }
@@ -484,7 +514,7 @@ const BASELINE_DDL: &str = "CREATE TABLE IF NOT EXISTS _rf_source_rows (link VAR
 
 const SEP: char = '\u{1f}';
 
-fn key_expr(alias: &str, key: &[&str]) -> String {
+pub(crate) fn key_expr(alias: &str, key: &[&str]) -> String {
     format!("concat_ws(chr(31), {})", key.iter().map(|k| format!("CAST({alias}.{} AS VARCHAR)", ident(k))).collect::<Vec<_>>().join(", "))
 }
 
@@ -515,7 +545,7 @@ fn rebuild_baseline(conn: &Connection, link: &SourceLink, relation: &str) -> Res
 }
 
 /// One key as people read it, from its baseline text: `id=17` or `(region=EU, id=17)`.
-fn key_label(link: &SourceLink, k: &str) -> String {
+pub(crate) fn key_label(link: &SourceLink, k: &str) -> String {
     let names: Vec<&str> = link.columns.iter().filter(|c| c.key).map(|c| c.source.as_str()).collect();
     let parts: Vec<String> = names.iter().zip(k.split(SEP)).map(|(n, v)| format!("{n}={v}")).collect();
     if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(", ")) }
@@ -523,6 +553,7 @@ fn key_label(link: &SourceLink, k: &str) -> String {
 
 /// The rows the ledger's own write-backs left at the source for `link` lately (from
 /// `_rf_writebacks`): their images as the source returned them, and the keys they deleted.
+#[allow(clippy::type_complexity)]
 fn ledger_images(conn: &Connection, link: &SourceLink, since: u64) -> Result<(Vec<Vec<Option<String>>>, Vec<Vec<Option<String>>>)> {
     let (mut kept, mut gone) = (Vec::new(), Vec::new());
     if !writebacks_exist(conn)? {
@@ -674,7 +705,7 @@ impl Workbook {
         let id = self.conn.query_row("SELECT substr(replace(CAST(gen_random_uuid() AS VARCHAR), '-', ''), 1, 16)", [], |r| r.get::<_, String>(0))?;
         self.acting_as(by, |wb| {
             wb.mutating("link_source", None, |wb| {
-                let info = wb.import_file(path, Some(&table)).with_context(|| format!("bringing the read of {}.{} in", link.schema, link.source_table))?;
+                let info = wb.import_file(path, Some(&table)).with_context(|| format!("bringing the read of {} in", source_name(link.schema, link.source_table, link.query.is_some())))?;
                 let local: Vec<String> = wb.columns(&info.name)?.into_iter().filter(|c| !c.is_computed()).map(|c| c.name).collect();
                 if local.len() != link.columns.len() {
                     bail!("the read has {} columns but the table got {}", link.columns.len(), local.len());
@@ -686,9 +717,12 @@ impl Workbook {
                     .map(|((source, source_type, key), name)| SourceColumn { name, source: source.clone(), source_type: source_type.clone(), key: *key })
                     .collect();
                 wb.conn.execute_batch(DDL)?;
+                if !has_query_column(&wb.conn)? {
+                    wb.conn.execute_batch("ALTER TABLE _rf_sources ADD COLUMN source_query VARCHAR")?;
+                }
                 let now = storage::now_ms() as i64;
                 wb.conn.execute(
-                    &format!("INSERT INTO _rf_sources ({COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'link', ?, ?)"),
+                    &format!("INSERT INTO _rf_sources ({COLS}, source_query) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'link', ?, ?, ?)"),
                     params![
                         id,
                         info.name,
@@ -705,9 +739,11 @@ impl Workbook {
                         now,
                         by,
                         now,
-                        by
+                        by,
+                        link.query
                     ],
                 )?;
+                crate::sheettables::set_source(&wb.conn, &info.name, &crate::TableSource::connected(source_name(link.schema, link.source_table, link.query.is_some()), now as u64))?;
                 let info = wb.table_info(&info.name)?;
                 let saved = links(&wb.conn)?.into_iter().find(|l| l.id == id).ok_or_else(|| anyhow!("the link vanished"))?;
                 // The source as this read saw it: what later refreshes compare with (drift).
@@ -719,15 +755,15 @@ impl Workbook {
 
     /// Forget a link; the table stays as it is.
     pub fn unlink_source(&mut self, id: &str, by: &str) -> Result<bool> {
-        if self.source_link(id)?.is_none() {
-            return Ok(false);
-        }
+        let Some(link) = self.source_link(id)? else { return Ok(false) };
         self.acting_as(by, |wb| {
             wb.mutating("unlink_source", None, |wb| {
                 wb.conn.execute("DELETE FROM _rf_sources WHERE id = ?", params![id])?;
+                crate::sheettables::set_source(&wb.conn, &link.table, &crate::TableSource::default())?;
                 if baseline_exists(&wb.conn, id)? {
                     wb.conn.execute("DELETE FROM _rf_source_rows WHERE link = ?", params![id])?;
                 }
+                crate::drafts::forget(&wb.conn, id)?;
                 Ok(true)
             })
         })
@@ -843,12 +879,21 @@ impl Workbook {
                 if inserted + updated + deleted > 0 {
                     let dense = if deleted > 0 { Some(false) } else { None };
                     storage::update_table(&wb.conn, &table, Some(meta.next_id + inserted as i64), dense)?;
+                    wb.block_step("it read the table's rows from their source again");
                 }
                 let keep_high = if incremental || high_water.is_some() { high_water.clone().or(link.high_water.clone()) } else { None };
                 wb.conn.execute(
                     "UPDATE _rf_sources SET snapshot = ?, high_water = ?, source_rows = ?, refreshed_at = ?, refreshed_by = ?, refresh_mode = ? WHERE id = ?",
                     params![snapshot, keep_high, expect as i64, storage::now_ms() as i64, by, mode, id],
                 )?;
+                crate::sheettables::mark_refreshed(&wb.conn, &table)?;
+                // What waits to be sent stays, held against the new values.
+                crate::drafts::rebase(&wb.conn, &link)?;
+                // The history says what came in, not only that something ran.
+                wb.txn_summary = Some(match (inserted, updated, deleted) {
+                    (0, 0, 0) => format!("Refreshed from {}: no changes", link.qualified()),
+                    (i, u, d) => format!("Refreshed from {}: {i} added, {u} changed, {d} removed", link.qualified()),
+                });
                 Ok(RefreshOutcome { table: table.clone(), mode: mode.clone(), inserted, updated, deleted, rows, drift })
             })
         })

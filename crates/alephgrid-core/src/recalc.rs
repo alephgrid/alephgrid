@@ -1,0 +1,265 @@
+//! Working out formulas over Tables after the change that made them out of date (slice 9).
+//!
+//! A change of a large Table commits as soon as its data is saved. The sheet cells that read
+//! the Table keep their earlier result and are noted as *waiting*, each with the revision of
+//! the change that did it (its ticket). [`Reader::waiting_results`] then works them out
+//! beside the writer, all in one scan per Table and view, and [`Workbook::store_results`]
+//! saves those whose ticket still stands: a later change of the same cell gave it a new one,
+//! so its older result is dropped.
+//!
+//! The notes are in the file (`waiting_cells` of `_rf_meta`), written by the change itself:
+//! a workbook closed in between goes on where it was when it is opened again.
+//!
+//! What takes no scan is still done within the change (see [`Workbook::sync_links`]): results
+//! known from before, single cells, sums and counts moved by the difference an edit made (see
+//! `formula_route::carry`), and all of it when the Tables are small.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use anyhow::{bail, Result};
+use duckdb::Connection;
+
+use crate::formula_route::{gather, Carried, CellsSet, Inputs, Places, Reads, Router};
+use crate::storage::{self, TableCell};
+use crate::table_formula::{CellRef, CellValue};
+use crate::workbook::{Mutation, Reader, Workbook};
+
+/// Table rows times formulas that a change may read before it commits. More is put off.
+pub const READ_WITHIN_CHANGE: u64 = 1_000_000;
+/// As [`READ_WITHIN_CHANGE`], for cells that have no result yet: those are waited for a
+/// little longer, because there is nothing to show meanwhile.
+pub const READ_ON_ENTRY: u64 = 25_000_000;
+/// `_rf_meta` key of the waiting cells: `[[slot, ticket], …]`.
+const WAITING: &str = "waiting_cells";
+/// The operation storing results is recorded as, when it changed what a Table shows.
+pub(crate) const OP: &str = "calculate";
+
+pub(crate) type Waiting = BTreeMap<u32, u64>;
+
+/// The cells of the file that wait for a result.
+pub(crate) fn waiting(conn: &Connection) -> Result<Waiting> {
+    let list: Vec<(u32, u64)> = storage::meta_get(conn, WAITING)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    Ok(list.into_iter().collect())
+}
+
+/// Results worked out beside the writer, with the tickets they were asked with.
+pub struct WaitingResults {
+    tickets: Vec<(u32, u64)>,
+    values: Vec<(u32, CellValue, Inputs)>,
+    /// The hidden sheet's columns as they were: results that use some fit only those.
+    labels: BTreeMap<u32, (String, u32)>,
+    /// Statements that read rows.
+    pub scans: usize,
+}
+
+/// What [`Workbook::store_results`] did.
+#[derive(Debug, Default)]
+pub struct StoredCells {
+    /// Cells shown on the sheets have new values.
+    pub cells: bool,
+    /// The revision this made: when formula columns of Tables read those cells. `None`
+    /// otherwise, because no input changed.
+    pub revision: Option<u64>,
+    /// Cells still waiting: others changed since, or read these results.
+    pub waiting: usize,
+}
+
+/// The value of a formula that could not be worked out.
+pub(crate) fn settle(routed: std::result::Result<(CellValue, Inputs), crate::formula_route::Refusal>, reads: &Reads) -> (CellValue, Inputs) {
+    match routed {
+        Ok(found) => found,
+        Err(r) if r.large || reads.addressed => (CellValue::Refused(r.error.message), Inputs::default()),
+        // A formula that no longer compiles (what it read was renamed or deleted outside
+        // Alephgrid, or an undo brought back an old formula) shows #REF!.
+        Err(_) => (CellValue::Error("#REF!".into()), Inputs::default()),
+    }
+}
+
+/// Columns of the hidden sheet that the table cells in use read.
+pub(crate) fn block_columns_used(cells: &[TableCell], in_use: &BTreeSet<u32>) -> BTreeSet<u32> {
+    cells.iter().filter(|c| in_use.contains(&c.slot)).filter_map(|c| match &c.value {
+        Some(CellValue::Formula { content, .. }) => Some(crate::formula_route::block_columns(content)),
+        _ => None,
+    }).flatten().collect()
+}
+
+impl Reader {
+    /// How many cells wait for a result.
+    pub fn waiting_cells(&self) -> Result<usize> {
+        Ok(waiting(self.connection())?.len())
+    }
+
+    /// Work out every waiting cell from one snapshot; `None` when none waits. Interrupting
+    /// this connection stops it.
+    pub fn waiting_results(&self) -> Result<Option<WaitingResults>> {
+        let db = self.db_for_reports();
+        db.snapshot(|| {
+            let tickets = waiting(db.conn)?;
+            if tickets.is_empty() {
+                return Ok(None);
+            }
+            let places = Places::load(&db)?;
+            let cells = storage::table_cells(db.conn)?;
+            let placed = db.shared.committed_sheets().slot_cells();
+            let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).collect();
+            let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
+            let used = block_columns_used(&cells, &in_use);
+            let labels = db.shared.committed_sheets().block_labels();
+            let router = Router::new(&db, &places, false, Some(&used));
+            let wanted: Vec<&TableCell> = cells.iter().filter(|c| tickets.contains_key(&c.slot) && in_use.contains(&c.slot)).collect();
+            let place = |slot: u32| at.get(&slot).copied();
+            gather(&router, &wanted.iter().map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>())?;
+            let mut values = Vec::new();
+            for c in &wanted {
+                crate::faults::check("waiting_results")?;
+                let (value, inputs) = settle(router.route(&c.formula, c.slot, place(c.slot))?, &places.reads(&c.formula, place(c.slot)));
+                values.push((c.slot, value, inputs));
+            }
+            Ok(Some(WaitingResults { tickets: tickets.into_iter().collect(), values, labels, scans: router.scans() }))
+        })
+    }
+}
+
+impl Workbook {
+    /// Put off results that take reading more than `rows` rows times formulas until after the
+    /// change; `None` (the default) works out everything within it. Whoever sets this calls
+    /// [`Reader::waiting_results`] and [`Workbook::store_results`] after changes.
+    pub fn put_off_results(&mut self, rows: Option<u64>) {
+        self.put_off_above = rows;
+    }
+
+    /// How many cells wait for a result, as of the last committed change.
+    pub fn waiting_cells(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// The waiting cells, by slot, with the revision each has waited since.
+    pub fn waiting_tickets(&self) -> Vec<(u32, u64)> {
+        self.waiting.iter().map(|(slot, t)| (*slot, *t)).collect()
+    }
+
+    /// Save results whose tickets still stand. Not a step of the undo log, and a revision
+    /// only when Tables read the cells.
+    pub fn store_results(&mut self, r: WaitingResults) -> Result<StoredCells> {
+        self.calculated(move |wb| {
+            let same_blocks = wb.sheets().block_labels() == r.labels;
+            let asked: HashMap<u32, u64> = r.tickets.into_iter().collect();
+            let (mut values, mut inputs) = (Vec::new(), Vec::new());
+            for (slot, value, needs) in r.values {
+                let stands = wb.waiting.get(&slot).is_some_and(|t| asked.get(&slot) == Some(t));
+                // Its columns of the hidden sheet may be another formula's by now.
+                if stands && (same_blocks || needs.blocks.is_empty()) {
+                    values.push((slot, value));
+                    inputs.push((slot, needs));
+                }
+            }
+            wb.save_results(values, inputs)
+        })
+    }
+
+    /// Give up on waiting cells: they show an error that says `why`.
+    pub fn fail_results(&mut self, tickets: &[(u32, u64)], why: &str) -> Result<StoredCells> {
+        self.calculated(|wb| {
+            let values = tickets.iter().filter(|(slot, t)| wb.waiting.get(slot) == Some(t)).map(|(slot, _)| (*slot, CellValue::Refused(format!("this could not be calculated: {why}")))).collect();
+            wb.save_results(values, Vec::new())
+        })
+    }
+
+    fn calculated(&mut self, f: impl FnOnce(&mut Self) -> Result<bool>) -> Result<StoredCells> {
+        if self.in_txn() {
+            bail!("results cannot be stored inside a change");
+        }
+        let before = self.revision()?;
+        let m = Mutation { id: None, op: OP, actor: None, summary: "Calculated formulas over Tables".into() };
+        let (revision, cells) = self.run_mutation(&m, None, f, |_| None)?;
+        Ok(StoredCells { cells: cells || self.derived_sheets, revision: (revision > before).then_some(revision), waiting: self.waiting.len() })
+    }
+
+    fn save_results(&mut self, values: Vec<(u32, CellValue)>, inputs: Vec<(u32, Inputs)>) -> Result<bool> {
+        let mut left = self.waiting.clone();
+        let cells = storage::table_cells(&self.conn)?;
+        let had: HashMap<u32, &CellValue> = cells.iter().filter_map(|c| Some((c.slot, c.value.as_ref()?))).collect();
+        let (mut new, mut needs) = (Vec::new(), Vec::new());
+        for (slot, value) in values {
+            left.remove(&slot);
+            if had.get(&slot) != Some(&&value) {
+                storage::set_table_cell_value(&self.conn, slot, &value)?;
+                needs.extend(inputs.iter().position(|(s, _)| *s == slot));
+                new.push((slot, value));
+            }
+        }
+        let mut kept = Vec::new();
+        for (i, input) in inputs.into_iter().enumerate() {
+            if needs.contains(&i) {
+                kept.push(input);
+            }
+        }
+        self.set_waiting(left)?;
+        if !new.is_empty() {
+            let cells = storage::table_cells(&self.conn)?;
+            self.sheet_epoch += 1;
+            self.sheets().set_refusals(crate::links::refusals(&cells));
+            self.sheets().set_slot_values(&new, &kept)?;
+            self.save_sheets()?;
+        }
+        Ok(!new.is_empty())
+    }
+
+    /// Note which cells wait, inside the caller's transaction.
+    pub(crate) fn set_waiting(&mut self, waiting: Waiting) -> Result<()> {
+        if waiting == self.waiting {
+            return Ok(());
+        }
+        storage::meta_set(&self.conn, WAITING, &serde_json::to_string(&waiting.iter().collect::<Vec<_>>())?)?;
+        self.show_waiting(waiting);
+        // The marks changed, whether or not a value did.
+        self.derived_sheets = true;
+        Ok(())
+    }
+
+    /// Go by the notes in the file, as after opening it or taking a change back.
+    pub(crate) fn load_waiting(&mut self) {
+        let waiting = waiting(&self.conn).unwrap_or_default();
+        self.show_waiting(waiting);
+    }
+
+    fn show_waiting(&mut self, waiting: Waiting) {
+        self.sheets().set_waiting(waiting.keys().copied().collect());
+        self.waiting = waiting;
+    }
+
+    /// Whether working out `stale` cells reads too much to do it within the change. `fresh`
+    /// ones have no result yet.
+    pub(crate) fn put_off<'r>(&self, stale: impl Iterator<Item = &'r Reads>, fresh: bool) -> Result<bool> {
+        let Some(most) = self.put_off_above.map(|n| if fresh { n.saturating_mul(READ_ON_ENTRY / READ_WITHIN_CHANGE) } else { n }) else { return Ok(false) };
+        let db = self.db();
+        let mut rows: HashMap<&'r str, u64> = HashMap::new();
+        let mut total = 0u64;
+        for r in stale {
+            for t in &r.tables {
+                let n = match rows.get(t.as_str()) {
+                    Some(n) => *n,
+                    None => {
+                        // A formula may name a table that is gone.
+                        let n = db.count_rows(t).unwrap_or(0);
+                        rows.insert(t, n);
+                        n
+                    }
+                };
+                total = total.saturating_add(n);
+            }
+        }
+        Ok(total > most)
+    }
+
+    /// Values known from before the change in progress that it left right, or moved by a
+    /// difference: when all it did to a Table was to set cells of records it has.
+    pub(crate) fn carry_over(&self, places: &Places) -> Result<Carried> {
+        let Some((table, before, after, cells)) = crate::undo::cells_set(&self.conn, self.txn_revision)? else { return Ok(Carried::default()) };
+        let Some(revision) = self.revisions_before.get(&table).copied().filter(|r| *r > 0) else { return Ok(Carried::default()) };
+        if self.linked.keys().any(|t| t.eq_ignore_ascii_case(&table)) || !storage::changing_tables(&self.conn)?.contains(&table) {
+            return Ok(Carried::default());
+        }
+        crate::formula_route::carry(&self.db(), places, &CellsSet { table, before, after, columns: cells, revision })
+    }
+}

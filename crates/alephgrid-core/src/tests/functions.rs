@@ -5,6 +5,7 @@ fn definition(kind: FunctionKind, source: &str) -> FunctionDefinition {
         name: "MARGIN".into(),
         kind,
         arguments: vec!["revenue".into(), "cost".into()],
+        argument_types: vec![],
         source: source.into(),
         documentation: "Profit margin".into(),
         dependencies: Default::default(),
@@ -76,6 +77,7 @@ fn unary(name: &str, kind: FunctionKind, source: &str) -> FunctionDefinition {
         name: name.into(),
         kind,
         arguments: vec!["value".into()],
+        argument_types: vec![],
         source: source.into(),
         documentation: String::new(),
         tests: vec![],
@@ -94,7 +96,7 @@ fn ranges_nested_calls_edits_and_undo_use_engine_semantics() {
     assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("12"));
     t.wb.with_sheets(|s| s.set(0, &[sheet_input(1, 0, "5")])).unwrap();
     assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("16"));
-    t.wb.with_sheets(|s| s.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("12"));
     t.reopen();
     assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("12"));
@@ -210,6 +212,22 @@ fn incompatible_runtime_and_missing_pins_refuse_reopen() {
         drop(t.wb);
         assert!(Workbook::open(&path).is_err(), "{field}");
     }
+}
+
+#[test]
+fn a_function_whose_name_became_a_built_in_gets_no_new_version() {
+    let mut t = TempWb::new();
+    // As a file from before the engine had CONVERT.
+    t.wb.publish_function(unary("CONVERS", FunctionKind::Formula, "value+1")).unwrap();
+    let old = serde_json::to_string(&t.wb.functions().unwrap()).unwrap().replace("CONVERS", "CONVERT");
+    crate::storage::meta_set(&t.wb.conn, "function_registry", &old).unwrap();
+    let e = t.wb.publish_function(unary("CONVERT", FunctionKind::Formula, "value+2")).unwrap_err().to_string();
+    assert!(e.contains("is a built-in spreadsheet function now"), "{e}");
+    assert_eq!(t.wb.functions().unwrap()[0].versions.len(), 1);
+    // Another name frees it; no function takes the name of a built-in.
+    t.wb.rename_function("CONVERT", "MYCONVERT").unwrap();
+    t.wb.publish_function(unary("MYCONVERT", FunctionKind::Formula, "value+2")).unwrap();
+    assert!(t.wb.rename_function("MYCONVERT", "CONVERT").is_err());
 }
 
 #[test]
@@ -448,4 +466,106 @@ fn usage_lists_cells_columns_and_dependent_functions() {
     assert!(t.wb.function_usage("NOPE").is_err());
     // No Python runtime here, and nothing turned off.
     assert!(u.runtime.is_none() && u.python_unavailable.is_none());
+}
+
+// ---- Rename, delete, argument types, SQL in cells, custom functions in Tables ----------
+
+#[test]
+fn a_function_in_use_is_not_renamed_or_deleted() {
+    let mut t = TempWb::new();
+    t.wb.publish_function(unary("BUMP", FunctionKind::Formula, "value+1")).unwrap();
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "=BUMP(1)"), sheet_input(1, 0, "=BUMP(2)")])).unwrap();
+    let before = fingerprint(&t.wb);
+    for err in [t.wb.delete_function("bump").unwrap_err(), t.wb.rename_function("BUMP", "RAISE").unwrap_err()] {
+        assert!(err.to_string().contains("2 cells"), "{err}");
+    }
+    assert_eq!(fingerprint(&t.wb), before);
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, ""), sheet_input(1, 0, "")])).unwrap();
+    let renamed = t.wb.rename_function("BUMP", "raise").unwrap();
+    assert_eq!((renamed.name.as_str(), renamed.pinned), ("RAISE", 1));
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "=RAISE(1)")])).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 0).as_deref(), Some("2"));
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "")])).unwrap();
+    t.wb.delete_function("RAISE").unwrap();
+    assert!(t.wb.functions().unwrap().is_empty());
+    assert!(t.wb.delete_function("RAISE").is_err());
+    t.reopen();
+    t.wb.publish_function(unary("RAISE", FunctionKind::Formula, "value+5")).unwrap();
+}
+
+#[test]
+fn a_function_other_functions_or_columns_call_stays() {
+    let mut t = TempWb::new();
+    t.wb.publish_function(unary("BUMP", FunctionKind::Formula, "value+1")).unwrap();
+    t.wb.publish_function(unary("TWICEBUMP", FunctionKind::Formula, "BUMP(value)*2")).unwrap();
+    t.wb.publish_function(unary("SQLBUMP", FunctionKind::Sql, "value + 1")).unwrap();
+    let table = t.wb.create_demo_table(5).unwrap().name;
+    t.wb.add_formula_column(&table, "bumped", "SQLBUMP(fare_usd)").unwrap();
+    assert!(t.wb.delete_function("BUMP").unwrap_err().to_string().contains("TWICEBUMP"));
+    assert!(t.wb.delete_function("SQLBUMP").is_err());
+    t.wb.delete_function("TWICEBUMP").unwrap();
+    t.wb.delete_function("BUMP").unwrap();
+}
+
+#[test]
+fn argument_types_are_stored_checked_and_applied() {
+    use crate::external::ArgumentType;
+    let mut t = TempWb::new();
+    let mut d = unary("NEXTDAY", FunctionKind::Sql, "value + 1");
+    d.argument_types = vec![ArgumentType::Number, ArgumentType::Text];
+    assert!(t.wb.publish_function(d.clone()).is_err(), "one type per argument");
+    d.argument_types = vec![ArgumentType::Number];
+    t.wb.publish_function(d).unwrap();
+    t.reopen();
+    assert_eq!(t.wb.functions().unwrap()[0].versions[0].definition.argument_types, [ArgumentType::Number]);
+    // Text that is a number is taken as one; without the type SQL would refuse to add to it.
+    t.wb.create_table_from_query("t", "SELECT * FROM (VALUES ('4'), ('x')) v(a)").unwrap();
+    t.wb.add_formula_column("t", "b", "NEXTDAY(a)").unwrap();
+    let rows = t.wb.run_query("SELECT b FROM t ORDER BY a", &[], 10).unwrap().rows;
+    assert_eq!(rows[0][0].as_f64().or_else(|| rows[0][0].as_str().and_then(|s| s.parse().ok())), Some(5.0));
+    assert!(rows[1][0].is_null());
+}
+
+/// What the server does for queued SQL calls.
+fn run_sql(wb: &mut Workbook) -> usize {
+    let calls = wb.shared.functions.take_pending();
+    let items = wb.functions().unwrap();
+    for c in &calls {
+        let out = run_sql_calls(&items, &c.function, std::slice::from_ref(c), Default::default()).unwrap();
+        wb.store_function_results(&c.function, c.version, &[(c.key.clone(), out[0].clone())]).unwrap();
+    }
+    calls.len()
+}
+
+#[test]
+fn a_sql_function_works_in_a_cell() {
+    let mut t = TempWb::new();
+    let mut d = definition(FunctionKind::Sql, "ROUND(revenue * (1 + cost), 2)");
+    d.name = "WITH_TAX".into();
+    d.tests.clear();
+    t.wb.publish_function(d).unwrap();
+    // Only a formula function makes the first sheet, for its name.
+    t.wb.with_sheets(|s| s.create("Sheet1")).unwrap();
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "80"), sheet_input(0, 1, "=WITH_TAX(A1,0.25)"), sheet_input(0, 2, "=WITH_TAX(A1:A2,1)")])).unwrap();
+    assert_eq!(run_sql(&mut t.wb), 1, "a range is refused, not computed");
+    assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("100"));
+    assert!(cell_text(&t.wb, 0, 0, 2).unwrap().starts_with('#'));
+    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "8")])).unwrap();
+    assert_eq!(run_sql(&mut t.wb), 1);
+    assert_eq!(cell_text(&t.wb, 0, 0, 1).as_deref(), Some("10"));
+}
+
+#[test]
+fn formula_and_sql_functions_work_in_a_table_formula() {
+    let mut t = TempWb::new();
+    t.wb.publish_function(unary("BUMP", FunctionKind::Formula, "IF(value>2,value+1,0)")).unwrap();
+    t.wb.publish_function(unary("SQLTWICE", FunctionKind::Sql, "value * 2")).unwrap();
+    t.wb.create_table_from_query("t", "SELECT i::INTEGER AS n FROM range(1, 4) r(i)").unwrap();
+    t.wb.add_formula_column_as("t", "a", "=BUMP([@n])+1", crate::FormulaLanguage::Sheet).unwrap();
+    t.wb.add_formula_column_as("t", "b", "=SQLTWICE(BUMP([@n]))", crate::FormulaLanguage::Sheet).unwrap();
+    let v = t.wb.shared.table_view("t").id;
+    let got: Vec<Vec<f64>> = t.wb.fetch(v, 0, 3).unwrap().rows.iter().map(|r| r.iter().map(|c| c.as_f64().or_else(|| c.as_str().and_then(|s| s.parse().ok())).unwrap()).collect()).collect();
+    assert_eq!(got, [[1.0, 1.0, 0.0], [2.0, 1.0, 0.0], [3.0, 5.0, 8.0]]);
+    let err = t.wb.add_formula_column_as("t", "c", "=BUMP([@n],1)", crate::FormulaLanguage::Sheet).unwrap_err().to_string();
+    assert!(err.contains("BUMP"), "{err}");
 }

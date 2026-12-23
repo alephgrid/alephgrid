@@ -23,7 +23,7 @@ fn linked() -> (TempWb, String) {
     let mut t = TempWb::new();
     let file = parquet(&t, "first.parquet", "SELECT i::BIGINT AS id, CASE WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount FROM range(1, 101) r(i)");
     let cols = columns();
-    let link = NewLink { connection: "c1", kind: "postgres", schema: "public", source_table: "orders", view: false, columns: &cols, updated_column: None, snapshot: Some("10:12:"), high_water: None, source_rows: 100 };
+    let link = NewLink { connection: "c1", kind: "postgres", schema: "public", source_table: "orders", view: false, columns: &cols, updated_column: None, snapshot: Some("10:12:"), high_water: None, source_rows: 100, query: None };
     let (info, saved) = t.wb.link_source(&file, "orders", link, "user:owner").unwrap();
     assert_eq!((info.name.as_str(), info.row_count), ("orders", 100));
     assert_eq!(saved.columns.iter().filter(|c| c.key).map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["id"]);
@@ -289,4 +289,41 @@ fn a_workbook_commit_that_fails_after_the_source_committed_is_reported_loudly() 
     let after = t.wb.changeset(&cs.id).unwrap().unwrap();
     assert_eq!(after.state, "failed");
     assert!(after.reason.as_deref().is_some_and(|r| r.contains("transaction 99") && r.contains("next refresh")), "{:?}", after.reason);
+}
+
+/// The result of a query is a link too: named so, read whole, with no key to write back by. A
+/// workbook whose links were made before queries existed opens, and takes one.
+#[test]
+fn a_query_is_kept_with_its_link() {
+    let (mut t, first) = linked();
+    t.wb.conn.execute_batch("ALTER TABLE _rf_sources DROP COLUMN source_query").unwrap();
+    assert_eq!(t.wb.source_link(&first).unwrap().unwrap().query, None);
+    let sql = "SELECT status, count(*) AS n FROM orders GROUP BY status";
+    let file = parquet(&t, "q1.parquet", "SELECT * FROM (VALUES ('open', 50), ('closed', 50)) v(status, n)");
+    let cols: Vec<(String, String, bool)> = vec![("status".into(), "VARCHAR".into(), false), ("n".into(), "INTEGER".into(), false)];
+    let link = NewLink { connection: "c1", kind: "postgres", schema: "public", source_table: "query", view: true, columns: &cols, updated_column: None, snapshot: Some("1:2:"), high_water: None, source_rows: 2, query: Some(sql) };
+    let (info, saved) = t.wb.link_source(&file, "by status", link, "user:owner").unwrap();
+    assert_eq!((saved.query.as_deref(), saved.qualified().as_str(), saved.has_key()), (Some(sql), "public (query)", false));
+    let file = parquet(&t, "q2.parquet", "SELECT * FROM (VALUES ('open', 49)) v(status, n)");
+    let out = t.wb.refresh_source(&saved.id, &file, RefreshFacts { mode: "full", snapshot: Some("3:4:"), high_water: None, source_rows: 1 }, "user:owner").unwrap();
+    assert_eq!(out.rows, 1);
+    t.reopen();
+    let again = t.wb.source_link_for_table(&info.name).unwrap().unwrap();
+    assert_eq!((again.query.as_deref(), again.source_rows), (Some(sql), 1));
+    assert_eq!(t.wb.source_link(&first).unwrap().unwrap().qualified(), "public.orders");
+}
+
+#[test]
+fn an_editable_copy_holds_every_record_whatever_filter_the_sheet_has() {
+    let (mut t, _) = linked();
+    let filtered = crate::ViewSpec { table: "orders".into(), filters: vec![crate::Filter { column: "status".into(), op: crate::FilterOp::Eq, value: json!("open") }], ..Default::default() };
+    t.wb.set_table_view("orders", filtered.clone()).unwrap();
+    // What the browser does: a view of its own without the filter, unless the person asks for
+    // the filtered rows.
+    let all = t.wb.open_view(crate::ViewSpec { filters: vec![], ..filtered }).unwrap().view_id;
+    assert_eq!(t.wb.table_from_view(all, "all_rows").unwrap().row_count, 100);
+    let shared = t.wb.shared.table_view("orders").id;
+    assert_eq!(t.wb.table_from_view(shared, "shown_rows").unwrap().row_count, 50);
+    // The copy is an ordinary table: it can be edited.
+    t.wb.sql_change("UPDATE all_rows SET status = 'held' WHERE id = 1", &[]).unwrap();
 }

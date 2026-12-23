@@ -1,6 +1,6 @@
 //! File import: preview before import, per-column type overrides and errors that say
-//! what to change. Readers are DuckDB's own (CSV/TSV, Parquet, JSON); `.xlsx` goes to
-//! sheets instead (see `sheets.rs`).
+//! what to change. Readers are DuckDB's own (CSV/TSV, Parquet, JSON); Arrow files are
+//! read through a Parquet copy (`arrowio.rs`); `.xlsx` goes to sheets instead (see `sheets.rs`).
 
 use std::path::Path;
 
@@ -20,6 +20,8 @@ pub enum Format {
     Csv,
     Parquet,
     Json,
+    /// Arrow IPC, the file format (Feather) or the stream format (`arrowio.rs`).
+    Arrow,
 }
 
 impl Format {
@@ -30,6 +32,8 @@ impl Format {
             Format::Parquet
         } else if stripped.ends_with(".json") || stripped.ends_with(".jsonl") || stripped.ends_with(".ndjson") {
             Format::Json
+        } else if [".arrow", ".arrows", ".feather", ".ipc"].iter().any(|e| lower.ends_with(e)) {
+            Format::Arrow
         } else {
             Format::Csv
         }
@@ -40,7 +44,90 @@ impl Format {
             Format::Csv => "CSV",
             Format::Parquet => "Parquet",
             Format::Json => "JSON",
+            Format::Arrow => "Arrow",
         }
+    }
+}
+
+/// What a person said about how to read a file, where the reader would otherwise work it out.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImportOptions {
+    /// CSV: the one character between fields.
+    pub delimiter: Option<String>,
+    /// CSV: whether the first row holds the column names.
+    pub header: Option<bool>,
+    /// CSV: one of [`ENCODINGS`].
+    pub encoding: Option<String>,
+    /// CSV: the mark before the decimals, `.` or `,`.
+    pub decimal: Option<String>,
+    /// XLSX: the names of the sheets to bring in (all when absent).
+    pub sheets: Option<Vec<String>>,
+}
+
+/// Text encodings a CSV file can be read as: the ones DuckDB decodes without an extension.
+pub const ENCODINGS: &[&str] = &["utf-8", "utf-16", "latin-1"];
+
+impl ImportOptions {
+    /// Whether something was said that only a CSV file has.
+    fn for_csv(&self) -> bool {
+        self.delimiter.is_some() || self.header.is_some() || self.encoding.is_some() || self.decimal.is_some()
+    }
+
+    /// Refuse options that do not belong to the file, and values that are not on the lists.
+    /// What passes is put into the reader's SQL as literals.
+    pub fn check(&self, path: &Path) -> Result<()> {
+        if crate::Workbook::is_xlsx(path) {
+            if self.for_csv() {
+                bail!("the delimiter, header, encoding and decimal mark are for CSV files");
+            }
+            if self.sheets.as_ref().is_some_and(Vec::is_empty) {
+                bail!("choose at least one sheet");
+            }
+            return Ok(());
+        }
+        if self.sheets.is_some() {
+            bail!("only Excel and OpenDocument files have sheets to choose from");
+        }
+        if Format::from_path(path) != Format::Csv && self.for_csv() {
+            bail!("the delimiter, header, encoding and decimal mark are for CSV files");
+        }
+        if let Some(d) = &self.delimiter {
+            let mut chars = d.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c == '\t' || (c.is_ascii() && !c.is_ascii_control() && !c.is_ascii_alphanumeric() && !matches!(c, '"' | '\'' | '\\')) => {}
+                _ => bail!("the delimiter is one character, such as a comma, a semicolon, a tab or |"),
+            }
+        }
+        if let Some(d) = &self.decimal {
+            if d != "." && d != "," {
+                bail!("the decimal mark is a point or a comma");
+            }
+            if self.delimiter.as_ref() == Some(d) {
+                bail!("the decimal mark and the separator cannot be the same character");
+            }
+        }
+        if let Some(e) = &self.encoding {
+            if !ENCODINGS.contains(&e.as_str()) {
+                bail!("the encoding is one of {}", ENCODINGS.join(", "));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The encoding to try for a file nobody has described yet: `utf-16` for one that starts with
+/// its mark; else, once reading it as UTF-8 failed, `latin-1` for a CSV file.
+pub fn guess_encoding(path: &Path, failed: bool) -> Option<&'static str> {
+    use std::io::Read;
+    if Format::from_path(path) != Format::Csv {
+        return None;
+    }
+    let mut start = [0u8; 2];
+    let marked = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut start)).is_ok() && matches!(start, [0xFF, 0xFE] | [0xFE, 0xFF]);
+    match (marked, failed) {
+        (true, _) => Some("utf-16"),
+        (false, true) => Some("latin-1"),
+        (false, false) => None,
     }
 }
 
@@ -64,7 +151,7 @@ pub struct PreviewColumn {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct FilePreview {
-    /// "CSV", "Parquet" or "JSON".
+    /// "CSV", "Parquet", "JSON" or "Arrow".
     pub format: String,
     pub suggested_name: String,
     pub columns: Vec<PreviewColumn>,
@@ -73,6 +160,11 @@ pub struct FilePreview {
     pub rows: Vec<Vec<Value>>,
     /// Types a user can choose from.
     pub type_choices: Vec<String>,
+    /// The decimal mark worked out from a CSV file's numbers, when it is a comma and nobody
+    /// said so: the preview shows the guess and the person can change it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub guessed_decimal: Option<String>,
 }
 
 /// An import failure with enough structure for the UI to offer a fix.
@@ -126,6 +218,12 @@ pub fn valid_override_type(t: &str) -> bool {
 /// format: CSV types are set in the reader (so `007` read as text stays `007`); other
 /// formats are cast after reading.
 pub(crate) fn reader_select(path: &Path, overrides: &[ColumnType]) -> Result<String> {
+    reader_select_with(path, overrides, &ImportOptions::default())
+}
+
+/// [`reader_select`] with what the person said about the file.
+pub(crate) fn reader_select_with(path: &Path, overrides: &[ColumnType], options: &ImportOptions) -> Result<String> {
+    options.check(path)?;
     for o in overrides {
         if !valid_override_type(&o.sql_type) {
             bail!("{:?} is not a type you can import as", o.sql_type);
@@ -143,13 +241,21 @@ pub(crate) fn reader_select(path: &Path, overrides: &[ColumnType]) -> Result<Str
             // When our own scan settles the delimiter it read the file with standard quoting
             // (`"…"`, `""` inside), so DuckDB is told the same: its sniffer, left to guess the
             // quote, can take `'` (from a value like `"'"`) and then misread the header.
-            let delim = csv_delimiter(path)
-                .map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d.to_string())))
+            let delimiter = settled_delimiter(path, options);
+            let decimal = if comma_decimals(path, options) { ", decimal_separator = ','" } else { "" };
+            let delim = delimiter
+                .map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d)))
                 .unwrap_or_default();
-            format!("SELECT * FROM read_csv({file}, auto_detect = true, sample_size = 100000{delim}{types})")
+            let header = options.header.map(|h| format!(", header = {h}")).unwrap_or_default();
+            let encoding = options.encoding.as_deref().map(|e| format!(", encoding = {}", lit(e))).unwrap_or_default();
+            format!("SELECT * FROM read_csv({file}, auto_detect = true, sample_size = 100000{delim}{decimal}{header}{encoding}{types})")
         }
         format => {
-            let reader = if format == Format::Parquet { format!("read_parquet({file})") } else { format!("read_json_auto({file})") };
+            let reader = match format {
+                Format::Parquet => format!("read_parquet({file})"),
+                Format::Arrow => format!("read_parquet({})", lit(&crate::arrowio::parquet_copy(path)?.to_string_lossy())),
+                _ => format!("read_json_auto({file})"),
+            };
             if overrides.is_empty() {
                 format!("SELECT * FROM {reader}")
             } else {
@@ -159,6 +265,127 @@ pub(crate) fn reader_select(path: &Path, overrides: &[ColumnType]) -> Result<Str
             }
         }
     })
+}
+
+/// Whether a CSV file's numbers have a decimal comma: chosen, or worked out.
+fn comma_decimals(path: &Path, options: &ImportOptions) -> bool {
+    Format::from_path(path) == Format::Csv
+        && match options.decimal.as_deref() {
+            Some(d) => d == ",",
+            None => guessed_decimal(path, options).is_some(),
+        }
+}
+
+/// Rows looked at to tell a column of grouped numbers, as many as the CSV reader looks at.
+const SAMPLE_ROWS: usize = 100_000;
+
+/// [`reader_select_with`], reading columns such as `1.234,56` as numbers when the file has a
+/// decimal comma. The reader itself takes them as text; its option for a thousands mark would
+/// drop every point in any value, and make a number of `24.12.2026`.
+pub(crate) fn file_select(db: &crate::reads::Db<'_>, path: &Path, overrides: &[ColumnType], options: &ImportOptions) -> Result<String> {
+    if !comma_decimals(path, options) {
+        return reader_select_with(path, overrides, options);
+    }
+    let numeric = |t: &str| {
+        let t = t.trim().to_ascii_uppercase();
+        ["BIGINT", "DOUBLE", "INTEGER", "HUGEINT", "SMALLINT", "TINYINT", "FLOAT"].contains(&t.as_str()) || t.starts_with("DECIMAL")
+    };
+    let wanted = |name: &str| overrides.iter().find(|o| o.name == name);
+    let detected = db.describe(&reader_select_with(path, &[], options)?)?;
+    let texts: Vec<&str> = detected.iter().filter(|c| c.sql_type == "VARCHAR" && wanted(&c.name).is_none_or(|o| numeric(&o.sql_type))).map(|c| c.name.as_str()).collect();
+    if texts.is_empty() {
+        return reader_select_with(path, overrides, options);
+    }
+    // As the file writes them: points only between groups of three, no zeros in front.
+    const WHOLE: &str = "[+-]?(0|[1-9][0-9]*|[1-9][0-9]{0,2}([.][0-9]{3})+)";
+    const GROUPED: &str = "[+-]?[1-9][0-9]{0,2}([.][0-9]{3})+(,[0-9]*)?";
+    let looks: Vec<String> = texts
+        .iter()
+        .map(|c| {
+            let v = format!("nullif(trim({}), '')", ident(c));
+            format!(
+                "coalesce(bool_and({v} IS NULL OR regexp_full_match({v}, {})), false) AND coalesce(bool_or(regexp_full_match({v}, {})), false), coalesce(bool_or(contains({v}, ',')), false) OR coalesce(max(length({v})), 0) > 23",
+                lit(&format!("{WHOLE}(,[0-9]*)?")),
+                lit(GROUPED)
+            )
+        })
+        .collect();
+    let raw: Vec<ColumnType> = overrides.iter().filter(|o| !texts.contains(&o.name.as_str())).cloned().collect();
+    let sample = format!("SELECT {} FROM (SELECT * FROM ({}) LIMIT {SAMPLE_ROWS})", looks.join(", "), reader_select_with(path, &raw, options)?);
+    let found: Vec<(bool, bool)> = db.conn.query_row(&sample, [], |r| (0..texts.len()).map(|i| Ok((r.get(i * 2)?, r.get(i * 2 + 1)?))).collect())?;
+    let grouped: Vec<(&str, bool)> = texts.iter().zip(found).filter(|(_, (yes, _))| *yes).map(|(c, (_, fraction))| (*c, fraction)).collect();
+    if grouped.is_empty() {
+        return reader_select_with(path, overrides, options);
+    }
+    let kept: Vec<ColumnType> = overrides.iter().filter(|o| !grouped.iter().any(|(c, _)| *c == o.name)).cloned().collect();
+    let numbers: Vec<String> = grouped
+        .iter()
+        .map(|(c, fraction)| {
+            let ty = wanted(c).map(|o| o.sql_type.as_str()).unwrap_or(if *fraction { "DOUBLE" } else { "BIGINT" });
+            // A fraction would be rounded away by a whole-number type: that is an error too.
+            let whole = !(ty.starts_with("DECIMAL") || ["DOUBLE", "FLOAT"].contains(&ty.to_ascii_uppercase().as_str()) || ty.to_ascii_uppercase().starts_with("DECIMAL"));
+            let pattern = if whole { WHOLE.to_string() } else { format!("{WHOLE}(,[0-9]*)?") };
+            let v = format!("nullif(trim({}), '')", ident(c));
+            let problem = lit(&format!("\" in column \"{c}\" is not a number written like 1.234,56. Import \"{c}\" as text, or fix the value in the file."));
+            format!(
+                "CASE WHEN {v} IS NULL THEN NULL WHEN regexp_full_match({v}, {}) THEN CAST(rtrim(replace(replace({v}, '.', ''), ',', '.'), '.') AS {ty}) ELSE error('\"' || {v} || {problem}) END AS {}",
+                lit(&pattern),
+                ident(c)
+            )
+        })
+        .collect();
+    Ok(format!("SELECT * REPLACE ({}) FROM ({})", numbers.join(", "), reader_select_with(path, &kept, options)?))
+}
+
+/// The delimiter that was chosen, or that the start of the file settles. The scan looks at
+/// ASCII marks only, so it can read UTF-8 and Latin-1 alike; in UTF-16 the choice is DuckDB's.
+fn settled_delimiter(path: &Path, options: &ImportOptions) -> Option<String> {
+    let scans = options.encoding.as_deref() != Some("utf-16");
+    options.delimiter.clone().or_else(|| csv_delimiter(path).filter(|_| scans).map(|d| d.to_string()))
+}
+
+/// The decimal mark to read a CSV file with when nobody chose one: a comma when its numbers
+/// say so ([`decimal_comma`]); `None` leaves the point.
+pub(crate) fn guessed_decimal(path: &Path, options: &ImportOptions) -> Option<&'static str> {
+    if options.decimal.is_some() || Format::from_path(path) != Format::Csv || options.encoding.as_deref() == Some("utf-16") {
+        return None;
+    }
+    let delimiter = settled_delimiter(path, options)?.chars().next()?;
+    decimal_comma(path, delimiter).then_some(",")
+}
+
+/// Whether the numbers in the start of a CSV file are written with a decimal comma (`12,5`,
+/// or `1.234,56` with points between the thousands). Never for a comma-separated file, nor
+/// when a decimal point is in use (`1.234` is no proof of one: in a file with decimal commas
+/// it is a thousand), nor when every comma stands before exactly three digits:
+/// `1,234` may be a thousand.
+fn decimal_comma(path: &Path, delimiter: char) -> bool {
+    use std::io::Read;
+    if delimiter == ',' {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if std::fs::File::open(path).and_then(|f| f.take(64 * 1024).read_to_end(&mut bytes)).is_err() {
+        return false;
+    }
+    let mut commas = false;
+    for line in String::from_utf8_lossy(&bytes).lines() {
+        for field in line.split(delimiter) {
+            let field = field.trim().trim_matches('"').trim_start_matches(['+', '-']);
+            let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+            let split = |mark: char| field.split_once(mark).filter(|(a, b)| digits(a) && digits(b));
+            // 1.234,56: groups of three between points, then a comma and the decimals.
+            let grouped = field.split_once(',').is_some_and(|(whole, decimals)| {
+                let mut groups = whole.split('.');
+                groups.next().is_some_and(|g| digits(g) && g.len() <= 3) && whole.contains('.') && groups.all(|g| digits(g) && g.len() == 3) && digits(decimals)
+            });
+            if split('.').is_some_and(|(whole, rest)| rest.len() != 3 || whole.len() > 3 || whole.starts_with('0')) {
+                return false;
+            }
+            commas |= grouped || split(',').is_some_and(|(_, decimals)| decimals.len() != 3);
+        }
+    }
+    commas
 }
 
 /// The delimiter of a CSV file when its start settles it: the one candidate (`,`, `;`, tab,
@@ -266,8 +493,9 @@ pub fn explain_error(raw: &str) -> ImportProblem {
     match conversion {
         Some((column, value, ty)) => ImportProblem {
             message: format!(
-                "{}\"{value}\" in column \"{column}\" is not a valid {ty}. Import \"{column}\" as VARCHAR (text), or fix the value in the file.",
-                line.map(|l| format!("Line {l}: ")).unwrap_or_default()
+                "{}\"{value}\" in column \"{column}\" is not {}. Import \"{column}\" as text, or fix the value in the file.",
+                line.map(|l| format!("Line {l}: ")).unwrap_or_default(),
+                crate::wire::type_words(&ty)
             ),
             line,
             column: Some(column),
@@ -321,6 +549,53 @@ mod tests {
     }
 
     #[test]
+    fn the_decimal_comma_is_guessed_from_the_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("d.csv");
+        let latin = ImportOptions { encoding: Some("latin-1".into()), ..Default::default() };
+        let auto = ImportOptions::default();
+        let cases: [(&[u8], &ImportOptions, Option<&str>); 10] = [
+            (b"name;price\nCoffee;12,5\nTea;7,25\n", &auto, Some(",")),
+            (b"name;price\nCaf\xe9;12,5\nTea;7,25\n", &latin, Some(",")),
+            (b"name;total\nA;1.234,56\nB;12.000,00\n", &auto, Some(",")),
+            (b"name;price\nCoffee;12.5\nTea;7,25\n", &auto, None),
+            (b"name;count\nCoffee;1,234\nTea;7,250\n", &auto, None),
+            (b"name,price\nCoffee,12\nTea,7\n", &auto, None),
+            (b"name;price\nCoffee;12\nTea;7\n", &auto, None),
+            (b"name\tprice\nCoffee\t-0,5\n", &auto, Some(",")),
+            (b"name;total;sold\nA;1.234,56;1.234\n", &auto, Some(",")),
+            (b"name;weight\nA;1.234\nB;2.500\n", &auto, None),
+        ];
+        for (bytes, options, expected) in cases {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(guessed_decimal(&path, options), expected, "{:?}", String::from_utf8_lossy(bytes));
+        }
+        // Said by the person: nothing is guessed.
+        std::fs::write(&path, "a;b\n1;2,5\n").unwrap();
+        assert_eq!(guessed_decimal(&path, &ImportOptions { decimal: Some(".".into()), ..Default::default() }), None);
+    }
+
+    #[test]
+    fn options_are_allow_listed_and_belong_to_the_file() {
+        let csv = Path::new("a.csv");
+        let with = |delimiter: Option<&str>, encoding: Option<&str>| ImportOptions { delimiter: delimiter.map(Into::into), encoding: encoding.map(Into::into), ..Default::default() };
+        for d in [",", ";", "\t", "|", "^", ":"] {
+            assert!(with(Some(d), None).check(csv).is_ok(), "{d:?}");
+        }
+        for d in ["", ",,", "'", "\"", "\\", "\n", "a", "1", "é", "', header = true"] {
+            assert!(with(Some(d), None).check(csv).is_err(), "{d:?}");
+        }
+        assert!(with(None, Some("latin-1")).check(csv).is_ok());
+        assert!(with(None, Some("utf-7', x = '")).check(csv).is_err());
+        assert!(with(Some(","), None).check(Path::new("a.parquet")).is_err());
+        assert!(with(Some(","), None).check(Path::new("a.xlsx")).is_err());
+        let sheets = |s: &[&str]| ImportOptions { sheets: Some(s.iter().map(|x| x.to_string()).collect()), ..Default::default() };
+        assert!(sheets(&["One"]).check(Path::new("a.XLSX")).is_ok());
+        assert!(sheets(&[]).check(Path::new("a.xlsx")).is_err());
+        assert!(sheets(&["One"]).check(csv).is_err());
+    }
+
+    #[test]
     fn explains_conversion_errors() {
         let raw = "Conversion Error: CSV Error on Line: 30002\nOriginal Line: oops,x\nError when converting column \"n\". Could not convert string \"oops\" to 'BIGINT'\nColumn n is being converted as type BIGINT";
         let p = explain_error(raw);
@@ -328,7 +603,7 @@ mod tests {
         assert_eq!(p.column.as_deref(), Some("n"));
         assert_eq!(p.value.as_deref(), Some("oops"));
         assert_eq!(p.suggested_type.as_deref(), Some("VARCHAR"));
-        assert_eq!(p.message, "Line 30002: \"oops\" in column \"n\" is not a valid BIGINT. Import \"n\" as VARCHAR (text), or fix the value in the file.");
+        assert_eq!(p.message, "Line 30002: \"oops\" in column \"n\" is not a whole number. Import \"n\" as text, or fix the value in the file.");
         assert_eq!(explain_error("INTERRUPT Error: Interrupted!").message, "Cancelled.");
         let other = explain_error("IO Error: something odd\nmore detail");
         assert_eq!((other.message.as_str(), other.column), ("IO Error: something odd", None));

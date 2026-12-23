@@ -66,17 +66,17 @@ fn edits_store_exact_values_and_reject_lossy_input() {
     assert_eq!((rows[0][4].clone(), rows[0][0].clone(), rows[1][0].clone()), (json!("1.23"), json!(7), json!(8)));
 
     let before = all_rows(&t.wb, v);
-    for (column, bad) in [
-        ("k", "1.5"),                   // would round to 2
-        ("money", "1.234"),             // would round to 1.23
-        ("money", "123456789.00"),      // overflows DECIMAL(10,2)
-        ("big", "9223372036854775808"), // overflows BIGINT
-        ("ubig", "-1"),
-        ("k", "1e3"),
-        ("money", "abc"),
+    for (column, bad, why) in [
+        ("k", "1.5", "holds whole numbers"),                    // would round to 2
+        ("money", "1.234", "at most 2 decimal places"),         // would round to 1.23
+        ("money", "123456789.00", "outside the range"),         // overflows DECIMAL(10,2)
+        ("big", "9223372036854775808", "outside the range"),    // overflows BIGINT
+        ("ubig", "-1", "outside the range"),
+        ("k", "1e3", "holds whole numbers"),
+        ("money", "abc", "holds numbers"),
     ] {
         let err = t.wb.edit(v, &[edit(1, "dbl", "3"), edit(0, column, bad)]).unwrap_err();
-        assert!(err.to_string().contains("not a valid"), "{column} = {bad}: {err}");
+        assert!(err.to_string().contains(why), "{column} = {bad}: {err}");
         assert_eq!(all_rows(&t.wb, v), before, "{column} = {bad} must not change anything");
     }
 }

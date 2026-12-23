@@ -110,6 +110,19 @@ fn float(f: f64) -> Value {
     serde_json::Number::from_f64(f).map(Value::Number).unwrap_or_else(|| Value::String(f.to_string()))
 }
 
+/// What a column of this type holds, for messages: people do not read SQL type names.
+pub(crate) fn type_words(sql_type: &str) -> &'static str {
+    match Kind::from_sql_type(sql_type) {
+        Kind::Int => "a whole number",
+        Kind::Number => "a number",
+        Kind::Bool => "true or false",
+        Kind::Date => "a date",
+        Kind::Datetime => "a date and time",
+        Kind::Time => "a time",
+        _ => "a value this column takes",
+    }
+}
+
 /// Reject text that DuckDB would silently round when cast to `column`'s type:
 /// fractional values for integer columns and extra digits for decimal columns.
 /// Range and format errors are left to DuckDB's own `TRY_CAST`.
@@ -128,18 +141,15 @@ pub(crate) fn check_exact_input(column: &Column, text: &str) -> Result<(), Strin
     if column.kind == Kind::Int {
         let frac_is_zero = frac.is_none_or(|f| f.chars().all(|c| c == '0'));
         if !plain || whole.is_empty() || !frac_is_zero {
-            return Err(format!("{text:?} is not a valid {} for column {:?} (whole numbers only)", column.sql_type, column.name));
+            return Err(format!("{:?} holds whole numbers, and {text:?} is not one", column.name));
         }
     } else if let Some(scale) = decimal_scale(&column.sql_type) {
         let significant = frac.map(|f| f.trim_end_matches('0').len()).unwrap_or(0) as u32;
         if !plain {
-            return Err(format!("{text:?} is not a valid {} for column {:?}", column.sql_type, column.name));
+            return Err(format!("{:?} holds numbers, and {text:?} is not one", column.name));
         }
         if significant > scale {
-            return Err(format!(
-                "{text:?} is not a valid {} for column {:?} (at most {scale} decimal places)",
-                column.sql_type, column.name
-            ));
+            return Err(format!("{:?} keeps at most {scale} decimal places, and {text:?} has more", column.name));
         }
     }
     Ok(())

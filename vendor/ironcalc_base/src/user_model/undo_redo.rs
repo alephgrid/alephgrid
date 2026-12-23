@@ -826,6 +826,9 @@ impl<'a> UserModel<'a> {
                     self.model.delete_sheet(*sheet)?;
                     if *sheet > 0 {
                         self.set_selected_sheet(*sheet - 1)?;
+                    } else if self.view.sheet > 0 {
+                        // Alephgrid: the selection stays on its sheet (see `delete_sheet`).
+                        self.view.sheet -= 1;
                     }
                 }
                 Diff::NewSheet { index, name } => {

@@ -6,26 +6,19 @@ fn xlsx_downloads_say_what_they_leave_out_or_replace() {
     let mut t = TempWb::new();
     t.wb.create_table_from_query("orders", "SELECT * FROM (VALUES (1, 100.0), (2, 50.0)) v(id, amount)").unwrap();
     let s = t.wb.with_sheets(|sh| sh.create("Report")).unwrap().index;
-    let catalog: serde_json::Value = serde_json::from_str(include_str!("../../data/function_catalog.json")).unwrap();
-    // A function the sheet engine knows that Excel does not (by the catalog's sources).
-    let foreign = catalog["functions"].as_array().unwrap().iter()
-        .find(|f| f["sheet_status"] == "registered" && !f["sources"].as_array().unwrap().iter().any(|x| x == "excel"))
-        .map(|f| f["name"].as_str().unwrap().to_string());
-    let mut inputs = vec![sheet_input(0, 1, "=SUM(orders[amount])"), sheet_input(1, 0, "=SORT(A10:A12)"), sheet_input(9, 0, "3"), sheet_input(10, 0, "1"), sheet_input(11, 0, "2")];
-    if let Some(f) = &foreign {
-        inputs.push(sheet_input(20, 0, &format!("={f}(1)")));
-    }
+    let inputs = vec![sheet_input(0, 1, "=SUM(orders[amount])"), sheet_input(1, 0, "=SORT(A10:A12)"), sheet_input(9, 0, "3"), sheet_input(10, 0, "1"), sheet_input(11, 0, "2"),
+        // One name Excel does not have, and ones it has: also as the end of a longer name.
+        sheet_input(20, 0, "=JOIN(\"-\",A10:A12)"), sheet_input(21, 0, "=AVERAGE(A10:A12)+SUM(A10:A12)"), sheet_input(22, 0, "=TEXTJOIN(\"-\",TRUE,A10:A12)")];
     t.wb.set_sheet_cells(s, &inputs).unwrap();
     let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
     let has = |needle: &str| notes.iter().any(|n| n.contains(needle));
     assert!(has("Report!B1: the table formula =SUM(orders[amount]) is exported as its value \"150\""), "{notes:?}");
     assert!(has("Report!A2: =SORT(A10:A12) is a dynamic array formula"), "{notes:?}");
     assert!(has("1 table(s) are in the file only when you include tables"), "{notes:?}");
-    if let Some(f) = foreign {
-        assert!(has(&format!("Report!A21: {f} is not an Excel function")), "{notes:?}");
-    }
+    let unknown: Vec<&String> = notes.iter().filter(|n| n.contains("is not an Excel function")).collect();
+    assert!(unknown.len() == 1 && unknown[0].starts_with("Report!A21: JOIN "), "{unknown:?}");
     // Nothing is written where the user would see it.
-    assert!(t.wb.sheets().list().iter().all(|i| i.name == "Report"));
+    assert!(t.wb.sheets().list().iter().all(|i| ["orders", "Report"].contains(&i.name.as_str())));
 }
 
 /// The sample workbook (docs/samples/analyst-sample.xlsx): sheets only, so it opens anywhere.
@@ -78,14 +71,12 @@ fn the_published_sample_workbook_opens_with_its_documented_values() {
     }
 }
 
-/// F.14: defects proposed upstream that are not catalog cases; each assertion is the
-/// current (wrong) result, so an upgrade that fixes one fails here and is relabelled.
-/// See docs/UPSTREAM.md.
+/// F.14: TEXTJOIN and CONCAT take the arrays that other functions give (fixed in the vendored
+/// engine; upstream answers #N/IMPL!). See docs/UPSTREAM.md, proposal 5.
 #[test]
-fn upstream_reproducers_still_reproduce() {
+fn text_is_joined_from_arrays() {
     let mut t = TempWb::new();
     let s = t.wb.with_sheets(|sh| sh.create("Repro")).unwrap().index;
     t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "3"), sheet_input(1, 0, "1"), sheet_input(2, 0, "2"), sheet_input(0, 2, "=TEXTJOIN(\",\",TRUE,SORT(A1:A3))")]).unwrap();
-    // Proposal 5: TEXTJOIN does not accept arrays from functions (expected "1,2,3").
-    assert_eq!(cell_text(&t.wb, s, 0, 2).as_deref(), Some("#N/IMPL!"));
+    assert_eq!(cell_text(&t.wb, s, 0, 2).as_deref(), Some("1,2,3"));
 }

@@ -9,6 +9,7 @@ use crate::{
     },
     formatter::format::{format_number, parse_formatted_number},
     functions::{
+        date_and_time::parse_time_of_day,
         text::util::{substitute, text_after, text_before, Case},
         util::from_wildcard_to_regex,
     },
@@ -354,7 +355,17 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                CalcResult::Array(array) => {
+                    for value in array.iter().flatten() {
+                        match array_node_to_string(value) {
+                            Ok(text) => result.push_str(&text),
+                            Err(error) => {
+                                return CalcResult::new_error(error, cell, "Error in array".to_string())
+                            }
+                        }
+                    }
+                }
+                CalcResult::Lambda(_) => {
                     return CalcResult::Error {
                         error: Error::NIMPL,
                         origin: cell,
@@ -795,7 +806,7 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let instance_num = if arg_count > 2 {
+        let instance_num = if arg_count > 2 && !matches!(args[2], Node::EmptyArgKind) {
             match self.get_number(&args[2], cell) {
                 Ok(f) => f.floor() as i32,
                 Err(s) => return s,
@@ -870,7 +881,7 @@ impl<'a> Model<'a> {
                         return CalcResult::String(text);
                     }
                 }
-                if arg_count == 6 {
+                if arg_count == 6 && !matches!(args[5], Node::EmptyArgKind) {
                     // An empty cell is converted to empty string (not 0)
                     match self.evaluate_node_in_context(&args[5], cell) {
                         CalcResult::EmptyCell => CalcResult::String("".to_string()),
@@ -900,7 +911,7 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let instance_num = if arg_count > 2 {
+        let instance_num = if arg_count > 2 && !matches!(args[2], Node::EmptyArgKind) {
             match self.get_number(&args[2], cell) {
                 Ok(f) => f.floor() as i32,
                 Err(s) => return s,
@@ -975,7 +986,7 @@ impl<'a> Model<'a> {
                         return CalcResult::String(text);
                     }
                 }
-                if arg_count == 6 {
+                if arg_count == 6 && !matches!(args[5], Node::EmptyArgKind) {
                     // An empty cell is converted to empty string (not 0)
                     match self.evaluate_node_in_context(&args[5], cell) {
                         CalcResult::EmptyCell => CalcResult::String("".to_string()),
@@ -1080,7 +1091,18 @@ impl<'a> Model<'a> {
                     }
                 }
                 CalcResult::EmptyArg => {}
-                CalcResult::Array(_) | CalcResult::Lambda(_) => {
+                CalcResult::Array(array) => {
+                    for value in array.iter().flatten() {
+                        match array_node_to_string(value) {
+                            Ok(text) if ignore_empty && text.is_empty() => {}
+                            Ok(text) => values.push(text),
+                            Err(error) => {
+                                return CalcResult::new_error(error, cell, "Error in array".to_string())
+                            }
+                        }
+                    }
+                }
+                CalcResult::Lambda(_) => {
                     return CalcResult::Error {
                         error: Error::NIMPL,
                         origin: cell,
@@ -1180,6 +1202,12 @@ impl<'a> Model<'a> {
                 if let Ok((value, _)) = parse_formatted_number(&text, &currencies, self.locale) {
                     return CalcResult::Number(value);
                 };
+                // A time, "16:48:00" (Alephgrid patch)
+                if text.contains(':') {
+                    if let Some(time) = parse_time_of_day(&text) {
+                        return CalcResult::Number(time);
+                    }
+                }
                 CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
@@ -1223,10 +1251,30 @@ impl<'a> Model<'a> {
         }
     }
 
-    // VALUETOTEXT(value)
+    // VALUETOTEXT(value, [format]): format 1 writes the value as it is typed in a formula
     pub(crate) fn fn_valuetotext(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() != 1 {
+        if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
+        }
+        let strict = match args.get(1) {
+            None => false,
+            Some(arg) => match self.get_number(arg, cell) {
+                Ok(n) if n.trunc() == 0.0 => false,
+                Ok(n) if n.trunc() == 1.0 => true,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "format must be 0 or 1".to_string(),
+                    )
+                }
+                Err(error) => return error,
+            },
+        };
+        if strict {
+            if let CalcResult::String(s) = self.evaluate_node_in_context(&args[0], cell) {
+                return CalcResult::String(format!("\"{}\"", s.replace('"', "\"\"")));
+            }
         }
         let text = match self.get_string(&args[0], cell) {
             Ok(s) => s,

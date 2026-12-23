@@ -319,6 +319,7 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(n) => vec![Some(n)],
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -344,6 +345,7 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(n) => vec![Some(n)],
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,

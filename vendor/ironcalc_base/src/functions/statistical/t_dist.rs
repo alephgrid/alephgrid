@@ -322,6 +322,7 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(n) => vec![Some(n)],
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -346,6 +347,7 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(n) => vec![Some(n)],
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -390,6 +392,14 @@ impl<'a> Model<'a> {
             }
             Err(e) => return e,
         };
+
+        if matches!(test_type, TTestType::Paired) && values1_opts.len() != values2_opts.len() {
+            return CalcResult::new_error(
+                Error::NA,
+                cell,
+                "For paired T.TEST, both samples must have the same length".to_string(),
+            );
+        }
 
         let (values1, values2): (Vec<f64>, Vec<f64>) = if matches!(test_type, TTestType::Paired) {
             values1_opts

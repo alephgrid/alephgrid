@@ -31,7 +31,7 @@ f_args  => e (',' e)*
 
 use std::collections::HashMap;
 
-use crate::functions::Function;
+use crate::functions::{extra, ExtraFunction, Function};
 use crate::language::get_default_language;
 use crate::language::get_language;
 use crate::language::Language;
@@ -494,6 +494,15 @@ impl<'a> Parser<'a> {
         None
     }
 
+    /// Whether a function added by Alephgrid has the name of a LAMBDA of the workbook, which was
+    /// there first and wins.
+    fn is_name_of_the_workbook(&self, function: &Function) -> bool {
+        let Function::Extra(extra) = function else {
+            return false;
+        };
+        self.defined_names.iter().any(|(name, ..)| name.eq_ignore_ascii_case(extra.name()))
+    }
+
     fn parse_expr(&mut self) -> Node {
         if self.depth >= MAX_NESTING {
             return self.limit_error(&format!("The formula nests more than {MAX_NESTING} levels deep"));
@@ -798,9 +807,35 @@ impl<'a> Parser<'a> {
         let next_token = self.lexer.next_token();
         match next_token {
             TokenType::LeftParenthesis => {
-                let t = self.parse_expr();
+                let mut t = self.parse_expr();
                 if let Node::ParseErrorKind { .. } = t {
                     return t;
+                }
+                // `(A1,C3)` is a union of references (Alephgrid patch)
+                let separator = self.get_argument_separator_token();
+                if extra::can_be_a_reference(&t) && self.lexer.peek_token() == separator {
+                    let mut args = vec![t];
+                    while self.lexer.peek_token() == separator {
+                        self.lexer.advance_token();
+                        let position = self.lexer.get_position() as usize;
+                        let next = self.parse_expr();
+                        if let Node::ParseErrorKind { .. } = next {
+                            return next;
+                        }
+                        if !extra::can_be_a_reference(&next) {
+                            return Node::ParseErrorKind {
+                                formula: self.lexer.get_formula(),
+                                expecting: vec![ExpectedTokens::Other],
+                                position,
+                                message: "Expected a reference".to_string(),
+                            };
+                        }
+                        args.push(next);
+                    }
+                    t = Node::FunctionKind {
+                        kind: Function::Extra(ExtraFunction::Union),
+                        args,
+                    };
                 }
 
                 if let Err(err) = self.lexer.expect(TokenType::RightParenthesis) {
@@ -1052,6 +1087,7 @@ impl<'a> Parser<'a> {
                         .language
                         .functions
                         .lookup(name.trim_start_matches("_xlfn._xlws."))
+                        .filter(|f| !self.is_name_of_the_workbook(f))
                     {
                         return Node::FunctionKind {
                             kind: function_kind,
@@ -1063,6 +1099,7 @@ impl<'a> Parser<'a> {
                         .language
                         .functions
                         .lookup(name.trim_start_matches("_xlfn."))
+                        .filter(|f| !self.is_name_of_the_workbook(f))
                     {
                         return Node::FunctionKind {
                             kind: function_kind,
@@ -1100,7 +1137,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 // xlpm: Excel Lambda Parameter
-                let name = name.trim_start_matches("_xlpm.").to_string();
+                // `_xleta.` marks the name of a function given to another, as in `BYROW(A1:B2,SUM)`
+                let name = name
+                    .trim_start_matches("_xlpm.")
+                    .trim_start_matches("_xleta.")
+                    .to_string();
                 Node::NamedVariableKind { name, id: None }
             }
             TokenType::Error(kind) => Node::ErrorKind(kind),

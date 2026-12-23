@@ -5,6 +5,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
+    functions::math_and_trigonometry::array_size::check_array_size,
     model::Model,
 };
 
@@ -30,19 +31,17 @@ impl<'a> Model<'a> {
         let src_rows = data.len();
         let src_cols = data.first().map(|r| r.len()).unwrap_or(0);
 
-        let target_rows = match self.get_number(&args[1], cell) {
-            Ok(n) => n as usize,
-            Err(e) => return e,
-        };
-
-        let target_cols = if args.len() >= 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(n) => n as usize,
-                Err(e) => return e,
+        // A size that is left out, `EXPAND(A1:B2,,3)`, stays as it is
+        let mut sizes = [src_rows, src_cols];
+        for (size, arg) in sizes.iter_mut().zip(&args[1..]) {
+            if !matches!(arg, Node::EmptyArgKind) {
+                *size = match self.get_number(arg, cell) {
+                    Ok(n) => n as usize,
+                    Err(e) => return e,
+                };
             }
-        } else {
-            src_cols
-        };
+        }
+        let [target_rows, target_cols] = sizes;
 
         if target_rows < src_rows {
             return CalcResult::new_error(
@@ -59,7 +58,11 @@ impl<'a> Model<'a> {
             );
         }
 
-        let pad = if args.len() == 4 {
+        if let Some((error, message)) = check_array_size(target_rows, target_cols) {
+            return CalcResult::new_error(error, cell, message);
+        }
+
+        let pad = if args.len() == 4 && !matches!(args[3], Node::EmptyArgKind) {
             let v = self.evaluate_node_in_context(&args[3], cell);
             match v {
                 CalcResult::Number(n) => ArrayNode::Number(n),

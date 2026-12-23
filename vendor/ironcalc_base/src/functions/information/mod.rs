@@ -336,6 +336,15 @@ impl<'a> Model<'a> {
                     message: format!("Name not found: {name}"),
                 }
             }
+            // A reference: the sheet it is on (Alephgrid patch)
+            arg if crate::functions::extra::can_be_a_reference(arg)
+                && !matches!(arg, Node::FunctionKind { .. }) =>
+            {
+                return match self.get_reference(arg, cell) {
+                    Ok(range) => CalcResult::Number(range.left.sheet as f64 + 1.0),
+                    Err(error) => error,
+                };
+            }
             arg => {
                 // Now it should be the name of a sheet
                 let sheet_name = match self.get_string(arg, cell) {
@@ -396,10 +405,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         if arg_count == 1 {
-            return CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Sheets function with an argument is not implemented".to_string(),
+            // A reference stays within one sheet: there are none over several sheets
+            return match self.get_reference(&args[0], cell) {
+                Ok(_) => CalcResult::Number(1.0),
+                Err(error) => error,
             };
         }
         let sheet_count = self.workbook.worksheets.len() as f64;
@@ -534,6 +543,12 @@ impl<'a> Model<'a> {
                     .collect();
                 CalcResult::Array(list)
             }
+            // No longer answered, as documented
+            "MEMAVAIL" | "MEMUSED" | "TOTMEM" => CalcResult::new_error(
+                Error::NA,
+                cell,
+                "This type_text is no longer supported".to_string(),
+            ),
             _ => CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,

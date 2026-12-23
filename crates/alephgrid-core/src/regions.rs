@@ -1,3 +1,7 @@
+//! **Deprecated**: replaced by `sheettables.rs`, where a table lives in a sheet. Kept only until
+//! the server and web client stop using it; add nothing here. A region stores its sheet's index,
+//! so deleting or moving an earlier sheet leaves it on the wrong one.
+//!
 //! Regions: one grid (docs/TARGET_ARCHITECTURE.md §6.3, backlog E8.1).
 //!
 //! A sheet can host **regions**: a relation shown at an anchor cell, next to free cells. The

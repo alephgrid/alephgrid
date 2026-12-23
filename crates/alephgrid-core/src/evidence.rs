@@ -92,6 +92,7 @@ impl Reader {
                 at_ms: r.get::<_, i64>(4)? as u64,
                 summary: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                 undo: None,
+                step: None,
             })
         })?;
         out.history = rows.collect::<Result<_, _>>()?;

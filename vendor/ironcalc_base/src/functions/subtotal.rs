@@ -79,7 +79,7 @@ impl<'a> Model<'a> {
     }
 
     // FIXME(TD): This is too much
-    fn cell_is_subtotal(&self, sheet_index: u32, row: i32, column: i32) -> bool {
+    pub(super) fn cell_is_subtotal(&self, sheet_index: u32, row: i32, column: i32) -> bool {
         let cell = match self.workbook.worksheets[sheet_index as usize].cell(row, column) {
             Some(c) => c,
             None => {
@@ -93,7 +93,8 @@ impl<'a> Model<'a> {
                 matches!(
                     node,
                     Node::FunctionKind {
-                        kind: Function::Subtotal,
+                        kind: Function::Subtotal
+                            | Function::Extra(crate::functions::ExtraFunction::Aggregate),
                         args: _
                     }
                 )

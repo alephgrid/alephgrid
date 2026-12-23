@@ -15,6 +15,7 @@ use ironcalc::base::types::{Cell, FormulaValue};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::series::{Series, SeriesCell};
 use super::{SheetInput, Sheets, MAX_BULK_CELLS, MAX_COLUMNS, MAX_ROWS};
 
 /// A named cell or range. `scope` is the sheet index of a sheet-level name, `null` for a
@@ -269,7 +270,9 @@ impl Sheets {
         let m = self.model()?;
         let (r, c) = (row as i32 + 1, column as i32 + 1);
         let display = m.get_formatted_cell_value(index, r, c).map_err(|e| anyhow!(e))?;
-        let input = self.shown_input(index, m.get_cell_content(index, r, c).map_err(|e| anyhow!(e))?);
+        let content = m.get_cell_content(index, r, c).map_err(|e| anyhow!(e))?;
+        let refusal = self.refusal(&content).cloned();
+        let input = self.shown_input(index, content);
         let cell = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?.cell(r, c).map(|c| c.into_owned());
         let error = match cell {
             Some(Cell::CellFormula { v: FormulaValue::Error { d, .. }, .. } | Cell::ArrayFormula { v: FormulaValue::Error { d, .. }, .. }) => {
@@ -277,6 +280,11 @@ impl Sheets {
             }
             Some(Cell::ErrorCell { .. }) => Some(CellError { code: display.clone(), origin: String::new(), message: "Typed error value".into() }),
             _ => None,
+        };
+        // A refused formula says why, in place of what the sheet engine makes of its slot.
+        let error = match (error, refusal) {
+            (Some(e), Some(message)) => Some(CellError { origin: String::new(), message, ..e }),
+            (e, _) => e,
         };
         Ok(CellDetail { input, display, error })
     }
@@ -347,7 +355,7 @@ impl Sheets {
 
     /// The formula `input`, typed at source cell `from`, as it reads when copied to `to`
     /// (sheet, row, column). The source sheet does not matter: see below.
-    pub(super) fn translate(&self, input: &str, from: (u32, u32), to: (u32, u32, u32)) -> Result<String> {
+    pub(crate) fn translate(&self, input: &str, from: (u32, u32), to: (u32, u32, u32)) -> Result<String> {
         let Some(body) = input.strip_prefix('=') else { return Ok(input.to_string()) };
         let m = self.model()?.get_model();
         let wb = &m.workbook;
@@ -480,56 +488,18 @@ impl Sheets {
         let style = |line: u32, k: usize| -> &ironcalc::base::types::Style {
             if vertical { &source_styles[k][line as usize] } else { &source_styles[line as usize][k] }
         };
-        enum Plan { Trend(f64, f64), Count(String, u64, usize), Names(&'static [&'static str], usize, usize, Case), Months(i64, u32, i64), Repeat }
-        let mut plans = Vec::with_capacity(lines as usize);
-        for line in 0..lines {
-            let numbers: Option<Vec<f64>> = (0..n as usize).map(|k| plain_number(cell(line, k))).collect();
-            let dates = numbers.is_some()
-                && (0..n as usize).all(|k| ironcalc::base::formatter::lexer::is_likely_date_number_format(&style(line, k).num_fmt));
-            let names: Option<Vec<(&'static [&'static str], usize, Case)>> = (0..n as usize)
-                .map(|k| { let s = cell(line, k); if s.is_text { s.input.as_deref().and_then(series_name) } else { None } })
-                .collect();
-            let plan = match (numbers, names) {
-                (Some(ys), _) if dates && ys.len() == 1 => Plan::Trend(ys[0], 1.0),
-                (Some(ys), _) if dates && month_step(&ys).is_some() => {
-                    let (y, m, d) = civil_from_serial(ys[0] as i64);
-                    Plan::Months(y * 12 + m as i64 - 1, d, month_step(&ys).unwrap_or(1))
-                }
-                (_, Some(names)) => {
-                    let (list, first, case) = names[0];
-                    let len = list.len();
-                    let steps: Vec<usize> = names.windows(2).map(|w| (w[1].1 + len - w[0].1) % len).collect();
-                    let same_list = names.iter().all(|(l, _, _)| std::ptr::eq(*l, list));
-                    match steps.first().copied() {
-                        None => Plan::Names(list, first, 1, case),
-                        Some(step) if same_list && step != 0 && steps.iter().all(|s| *s == step) => Plan::Names(list, first, step, case),
-                        _ => Plan::Repeat,
-                    }
-                }
-                (Some(ys), _) if ys.len() >= 2 => {
-                    // Least-squares line through (0, y0), (1, y1), …: exact for evenly spaced runs.
-                    let m = ys.len() as f64;
-                    let mean_x = (m - 1.0) / 2.0;
-                    let mean_y = ys.iter().sum::<f64>() / m;
-                    let (mut sxy, mut sxx) = (0.0, 0.0);
-                    for (i, y) in ys.iter().enumerate() {
-                        let dx = i as f64 - mean_x;
-                        sxy += dx * (y - mean_y);
-                        sxx += dx * dx;
-                    }
-                    let slope = sxy / sxx;
-                    Plan::Trend(mean_y - slope * mean_x, slope)
-                }
-                _ => match (n, cell(line, 0)) {
-                    (1, s) if s.is_text => match s.input.as_deref().and_then(trailing_number) {
-                        Some((prefix, number, width)) => Plan::Count(prefix, number, width),
-                        None => Plan::Repeat,
-                    },
-                    _ => Plan::Repeat,
-                },
-            };
-            plans.push(plan);
-        }
+        let plans: Vec<Series> = (0..lines)
+            .map(|line| {
+                let cells: Vec<SeriesCell> = (0..n as usize)
+                    .map(|k| {
+                        let s = cell(line, k);
+                        SeriesCell { text: s.input.as_deref().filter(|_| s.is_text), number: plain_number(s) }
+                    })
+                    .collect();
+                let dates = (0..n as usize).all(|k| ironcalc::base::formatter::lexer::is_likely_date_number_format(&style(line, k).num_fmt));
+                Series::of(&cells, dates)
+            })
+            .collect();
         let mut inputs = Vec::new();
         let mut styles = vec![vec![ironcalc::base::types::Style::default(); target.columns as usize]; target.rows as usize];
         for dr in 0..target.rows {
@@ -544,23 +514,9 @@ impl Sheets {
                     continue;
                 }
                 let s = &sources[sr][sc];
-                let (value, text) = match &plans[line as usize] {
-                    Plan::Trend(a, b) => (format_number(a + b * k as f64), false),
-                    Plan::Count(prefix, number, width) => {
-                        let v = (*number as i64 + k).unsigned_abs();
-                        (format!("{prefix}{v:0width$}"), true)
-                    }
-                    Plan::Names(list, first, step, case) => {
-                        let len = list.len() as i64;
-                        let at = (*first as i64 + *step as i64 * k).rem_euclid(len) as usize;
-                        (case.apply(list[at]), true)
-                    }
-                    Plan::Months(first, day, step) => {
-                        let month = first + step * k;
-                        let (y, m) = (month.div_euclid(12), month.rem_euclid(12) as u32 + 1);
-                        (format!("{}", serial_from_civil(y, m, (*day).min(days_in_month(y, m)))), false)
-                    }
-                    Plan::Repeat => match s.input.clone() {
+                let (value, text) = match plans[line as usize].at(k) {
+                    Some(v) => v,
+                    None => match s.input.clone() {
                         Some(i) => {
                             let from = (source.row + sr as u32, source.column + sc as u32);
                             (self.copy_input(&i, from, (index, row, column))?, s.is_text)
@@ -620,6 +576,13 @@ impl Sheets {
     /// columns of the source (a filter's hidden rows included) are left out, so the shown
     /// cells land next to each other.
     pub fn paste(&mut self, from: u32, source: CellArea, index: u32, at: (u32, u32), mode: PasteMode, transpose: bool) -> Result<CellArea> {
+        self.paste_over(from, source, index, at, mode, transpose, None)
+    }
+
+    /// As [`Sheets::paste`]; with a size (rows, columns) the copied cells are repeated until
+    /// they fill it, and cut off at its edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paste_over(&mut self, from: u32, source: CellArea, index: u32, at: (u32, u32), mode: PasteMode, transpose: bool, size: Option<(u32, u32)>) -> Result<CellArea> {
         self.check_index(from)?;
         self.check_index(index)?;
         source.check("copied")?;
@@ -628,20 +591,18 @@ impl Sheets {
             bail!("every copied cell is hidden: show the rows or columns first");
         }
         let (n_rows, n_columns) = (rows.len() as u32, columns.len() as u32);
-        let target = if transpose {
-            CellArea { row: at.0, column: at.1, rows: n_columns, columns: n_rows }
-        } else {
-            CellArea { row: at.0, column: at.1, rows: n_rows, columns: n_columns }
-        };
+        let once = if transpose { (n_columns, n_rows) } else { (n_rows, n_columns) };
+        let (t_rows, t_columns) = size.unwrap_or(once);
+        let target = CellArea { row: at.0, column: at.1, rows: t_rows, columns: t_columns };
         target.check("paste")?;
         let sources = self.read_area(from, &source)?;
         let source_styles = if matches!(mode, PasteMode::All | PasteMode::Formats) { Some(self.style_grid(from, &source)?) } else { None };
         let mut inputs = Vec::new();
         let mut styles = vec![vec![ironcalc::base::types::Style::default(); target.columns as usize]; target.rows as usize];
-        for (i, &dr) in rows.iter().enumerate() {
-            for (j, &dc) in columns.iter().enumerate() {
-                let (i, j) = (i as u32, j as u32);
-                let (tr, tc) = if transpose { (j, i) } else { (i, j) };
+        for tr in 0..target.rows {
+            for tc in 0..target.columns {
+                let (i, j) = if transpose { (tc % n_rows, tr % n_columns) } else { (tr % n_rows, tc % n_columns) };
+                let (dr, dc) = (rows[i as usize], columns[j as usize]);
                 if let Some(st) = &source_styles {
                     styles[tr as usize][tc as usize] = st[dr as usize][dc as usize].clone();
                 }
@@ -843,122 +804,6 @@ fn plain_number(s: &Source) -> Option<f64> {
         return None;
     }
     s.value.as_deref()?.parse::<f64>().ok().filter(|v| v.is_finite())
-}
-
-/// Names that continue as a series when dragged (F.04c).
-const SERIES_NAMES: [&[&str]; 5] = [
-    &["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-    &["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
-    &["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
-    &["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"],
-    &["Q1", "Q2", "Q3", "Q4"],
-];
-
-/// How a series name was written, so the names after it are written the same way.
-#[derive(Clone, Copy)]
-enum Case { Upper, Lower, AsListed }
-
-impl Case {
-    fn apply(self, name: &str) -> String {
-        match self {
-            Case::Upper => name.to_uppercase(),
-            Case::Lower => name.to_lowercase(),
-            Case::AsListed => name.to_string(),
-        }
-    }
-}
-
-/// `"wed"` → (the short weekday names, 2, lower case).
-fn series_name(text: &str) -> Option<(&'static [&'static str], usize, Case)> {
-    SERIES_NAMES.iter().find_map(|list| {
-        let at = list.iter().position(|n| n.eq_ignore_ascii_case(text))?;
-        let letters = || text.chars().filter(|c| c.is_alphabetic());
-        let case = if text == list[at] {
-            Case::AsListed
-        } else if letters().all(|c| c.is_uppercase()) {
-            Case::Upper
-        } else if letters().all(|c| c.is_lowercase()) {
-            Case::Lower
-        } else {
-            Case::AsListed
-        };
-        Some((*list, at, case))
-    })
-}
-
-/// Serial numbers of the dates the sheet engine numbers like other spreadsheets
-/// (1900-03-01 to 9999-12-31).
-const DATES: std::ops::RangeInclusive<i64> = 61..=2_958_465;
-
-/// The month step of dates that share their day of the month (2024-01-31, 2024-02-29
-/// do not; 2023-12-31, 2024-01-31 do) and are evenly spaced in months.
-fn month_step(serials: &[f64]) -> Option<i64> {
-    if serials.len() < 2 || serials.iter().any(|v| v.fract() != 0.0 || !DATES.contains(&(*v as i64))) {
-        return None;
-    }
-    let dates: Vec<(i64, u32, u32)> = serials.iter().map(|v| civil_from_serial(*v as i64)).collect();
-    if dates.iter().any(|d| d.2 != dates[0].2) {
-        return None;
-    }
-    let months: Vec<i64> = dates.iter().map(|(y, m, _)| y * 12 + *m as i64).collect();
-    let step = months[1] - months[0];
-    (step != 0 && months.windows(2).all(|w| w[1] - w[0] == step)).then_some(step)
-}
-
-fn days_in_month(year: i64, month: u32) -> u32 {
-    match month {
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
-/// Serial 25569 is 1970-01-01; civil dates from and to days since then use the
-/// proleptic Gregorian algorithms of H. Hinnant ("chrono-Compatible Low-Level Date
-/// Algorithms").
-const SERIAL_1970: i64 = 25_569;
-
-fn civil_from_serial(serial: i64) -> (i64, u32, u32) {
-    let z = serial - SERIAL_1970 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
-}
-
-fn serial_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = month as i64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468 + SERIAL_1970
-}
-
-/// `"Item 07"` → (`"Item "`, 7, 2): text that ends in a whole number, and its digit width.
-fn trailing_number(text: &str) -> Option<(String, u64, usize)> {
-    let digits = text.bytes().rev().take_while(|b| b.is_ascii_digit()).count();
-    if digits == 0 || digits == text.len() || digits > 15 {
-        return None;
-    }
-    let (prefix, number) = text.split_at(text.len() - digits);
-    Some((prefix.to_string(), number.parse().ok()?, digits))
-}
-
-/// A series value as typed input: whole numbers without a decimal point, others to 12
-/// decimals so that 0.1 steps do not show binary noise.
-fn format_number(v: f64) -> String {
-    if v == v.trunc() && v.abs() < 1e15 {
-        return format!("{}", v as i64);
-    }
-    let s = format!("{v:.12}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]
