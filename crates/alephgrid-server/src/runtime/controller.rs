@@ -135,6 +135,8 @@ pub struct Controller {
     hook: Option<StageHook>,
     /// Grace period for draining before an allocation is stopped.
     pub drain_grace: Duration,
+    /// How long a background job of an allocation may take (`--job-timeout`).
+    pub job_timeout: Duration,
     /// Where worker (Python) functions run (phase 8).
     pub function_runtime: Option<Arc<dyn alephgrid_core::external::FunctionRuntime>>,
     /// Disk kept back for a full disk (3.T03); given back when a record cannot be written.
@@ -187,6 +189,7 @@ impl Controller {
             changed: Condvar::new(),
             hook,
             drain_grace: Duration::from_secs(30),
+            job_timeout: crate::state::DEFAULT_JOB_TIMEOUT,
             function_runtime: None,
             disk_reserve: crate::reserve::DiskReserve::disabled(),
             metrics: Arc::new(crate::metrics::Metrics::new()),
@@ -502,6 +505,7 @@ impl Controller {
             .unwrap_or_else(|_| Err(RuntimeFailure::new(FailureKind::StartupFailed, "the workbook could not be opened (the engine stopped unexpectedly)")));
         if let Ok(h) = &ensured {
             let _ = h.metrics.set(self.metrics.clone());
+            let _ = h.job_timeout.set(self.job_timeout);
         }
         let started = ensured.and_then(|h| {
             // A cancel that arrived while the engine was opening still wins.

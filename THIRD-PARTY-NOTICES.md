@@ -425,7 +425,7 @@ its text is under the libduckdb-sys crate above). Its source bundles these libra
 
 | Component | Version | Licence | Text |
 |---|---|---|---|
-| vite (module-preload helper inserted into the bundle) | 6.4.5 | MIT | [3c2afa7f2e1b](#3c2afa7f2e1b) |
+| vite (module-preload helper inserted into the bundle) | 6.4.6 | MIT | [3c2afa7f2e1b](#3c2afa7f2e1b) |
 | Geist and Geist Mono (web/public/fonts/Geist-Variable.woff2, web/public/fonts/GeistMono-Variable.woff2) | - | OFL-1.1 | [05d27e17d7bd](#05d27e17d7bd) |
 | IBM Plex Sans and IBM Plex Mono (web/public/fonts/ibm-plex-sans-latin-400-normal.woff2, web/public/fonts/ibm-plex-sans-latin-500-normal.woff2, web/public/fonts/ibm-plex-sans-latin-600-normal.woff2, web/public/fonts/ibm-plex-mono-latin-400-normal.woff2, web/public/fonts/ibm-plex-mono-latin-500-normal.woff2) | - | OFL-1.1 | [e2ff586d1c65](#e2ff586d1c65) |
 | Source Serif 4 (web/public/fonts/source-serif-4-latin-wght-normal.woff2) | - | OFL-1.1 | [34a3c71092da](#34a3c71092da) |

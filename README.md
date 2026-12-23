@@ -34,10 +34,6 @@
 
 It runs on your computer or your server, as one program. Your data stays there.
 
-> **Status.** This page shows the code in this repository, which is not released yet. The
-> published 0.1.0 is older: big tables and sheets are in separate tabs, and agents only read.
-> To get what you see here, [build it from source](#quick-start).
-
 <div align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/explainer-dark.svg">
@@ -101,7 +97,7 @@ claude mcp add --transport http alephgrid http://127.0.0.1:7878/mcp \
 
 `alephgrid --help` lists every option. What an agent reads goes to its model provider, under that provider's terms.
 
-**The published 0.1.0**, for macOS and Linux (on Windows, use Docker or WSL):
+**The published release**, for macOS and Linux (on Windows, use Docker or WSL):
 
 ```sh
 npx alephgrid        # or: uvx alephgrid

@@ -136,6 +136,77 @@ fn an_interrupted_recalculation_is_cancelled_and_installs_nothing() {
     assert_eq!(t.wb.stale_results().unwrap(), ["orders"]);
 }
 
+/// Run `build` on a reader in its own thread, and `meanwhile` here once the new results are
+/// computed in the build's snapshot and before they are installed.
+fn during_a_build<T: Send + 'static>(t: &mut TempWb, build: impl FnOnce(&Reader) -> T + Send + 'static, meanwhile: impl FnOnce(&mut Workbook)) -> T {
+    let reader = t.wb.reader().unwrap();
+    let (built, wait_built) = std::sync::mpsc::channel();
+    let (resume, wait_resume) = std::sync::mpsc::channel::<()>();
+    let job = std::thread::spawn(move || {
+        crate::faults::run_at("recalculate", move || {
+            built.send(()).unwrap();
+            let _ = wait_resume.recv();
+        });
+        build(&reader)
+    });
+    wait_built.recv().unwrap();
+    meanwhile(&mut t.wb);
+    resume.send(()).unwrap();
+    job.join().unwrap()
+}
+
+#[test]
+fn a_change_during_the_first_build_queues_a_recalculation() {
+    let mut t = shop();
+    let c = t.wb.open_view(spec("customers")).unwrap();
+    let v = during_a_build(&mut t, |r| r.open_view(by_who(false)).unwrap(), |wb| {
+        wb.edit(c.view_id, &[edit(1, "name", "Zed")]).unwrap();
+        assert!(wb.stale_results().unwrap().is_empty(), "nothing is installed that the commit could find stale");
+    });
+    // The view shows the order of its snapshot, and that a new one is on its way.
+    assert_eq!(v.stale.as_deref(), Some("recalculating"));
+    assert_eq!(read(&t.wb, v.view_id).0[0], "11:Ann");
+    let queued = t.wb.shared().take_overtaken();
+    assert_eq!(queued.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["orders"]);
+    assert!(t.wb.shared().take_overtaken().is_empty(), "handed out once");
+    let reader = t.wb.reader().unwrap();
+    assert!(reader.recalculate("orders", Some(queued[0].1)).unwrap());
+    assert_eq!(read(&t.wb, v.view_id), (["12:Bo", "10:Cy", "15:Cy", "11:Zed", "14:Zed", "13:none"].map(String::from).to_vec(), None));
+    assert_eq!(t.wb.shared().results_activity("orders"), ResultsActivity::Idle);
+    assert!(t.wb.shared().take_overtaken().is_empty(), "a build nothing overtook queues nothing");
+}
+
+#[test]
+fn a_change_that_queued_a_recalculation_itself_is_not_queued_twice() {
+    let mut t = shop();
+    let v = t.wb.open_view(by_who(false)).unwrap();
+    let c = t.wb.open_view(spec("customers")).unwrap().view_id;
+    t.wb.edit(c, &[edit(1, "name", "Zed")]).unwrap();
+    // With a ticket (the server's builds) and without (a view's own).
+    for (ticket, name) in [(Some(t.wb.shared().results_queued("orders")), "Abe"), (None, "Zoe")] {
+        let mut newer = 0;
+        during_a_build(&mut t, move |r| r.recalculate("orders", ticket).unwrap(), |wb| {
+            wb.edit(c, &[edit(1, "name", name)]).unwrap();
+            assert_eq!(wb.stale_results().unwrap(), ["orders"]);
+            newer = wb.shared().results_queued("orders");
+        });
+        assert!(t.wb.shared().take_overtaken().is_empty());
+        assert_eq!(read(&t.wb, v.view_id).1.as_deref(), Some("recalculating"), "the newer build is still to come");
+        assert!(t.wb.reader().unwrap().recalculate("orders", Some(newer)).unwrap());
+        assert_eq!(read(&t.wb, v.view_id).1, None);
+        t.wb.edit(c, &[edit(1, "name", "Zed")]).unwrap();
+    }
+    // Somebody cancelled the newer one: it stays cancelled.
+    let old = t.wb.shared().results_queued("orders");
+    during_a_build(&mut t, move |r| r.recalculate("orders", Some(old)).unwrap(), |wb| {
+        wb.edit(c, &[edit(1, "name", "Ann")]).unwrap();
+        let newer = wb.shared().results_queued("orders");
+        wb.shared().results_failed("orders", newer, "cancelled");
+    });
+    assert!(t.wb.shared().take_overtaken().is_empty());
+    assert_eq!(read(&t.wb, v.view_id).1.as_deref(), Some("recalculation failed: cancelled"));
+}
+
 /// Lookup tables built in a snapshot are shared once it commits, and a snapshot checks that a
 /// cached table is visible to it before using it: a build that fails part-way leaves other
 /// connections reading correctly, and so does a table cached after a snapshot began. (The

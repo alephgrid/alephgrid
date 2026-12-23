@@ -2,7 +2,7 @@
 
 A release is built, tested and packaged by CircleCI from a version tag, waits in CircleCI
 for a maintainer's approval, and only then becomes public. Nothing runs on a push. The last
-release is 0.1.0.
+release is 0.5.0.
 
 | Channel | What users run | Built by |
 |---|---|---|

@@ -16,6 +16,10 @@
 //!   the new results, never a mix.
 //! * **Cancellable.** Building runs as an interruptible statement; an interrupted or failed
 //!   build installs nothing and leaves the last committed results as they were.
+//! * **Never left behind.** A commit finds what it made stale among the installed results, so
+//!   one that lands during a first build finds nothing. Each build therefore looks again once
+//!   it has installed its results, and asks for one recalculation if they are already stale
+//!   ([`Shared::take_overtaken`]).
 //! * **Visibly stale.** A sorted or filtered view built on stale results says so (`stale` on
 //!   its rows and info: recalculating, failed with why, or cancelled) instead of evaluating
 //!   every row while it waits. Unsorted views read pages live, which is cheap and exact.
@@ -69,6 +73,9 @@ pub(crate) struct ResultsSlot {
     /// Ticket of the latest queued build; an older build finishing does not change
     /// `activity` (it was superseded, and its cancellation is not a failure to show).
     ticket: u64,
+    /// Build `ticket` was queued by a build that found its own results stale; the server has
+    /// not taken it yet (see [`Shared::take_overtaken`]).
+    overtaken: bool,
 }
 
 #[derive(Default)]
@@ -118,13 +125,39 @@ impl Shared {
         let slot = slots.entry(table.to_lowercase()).or_default();
         slot.activity = Some(ResultsActivity::Recalculating);
         slot.ticket = ticket;
+        slot.overtaken = false;
         ticket
     }
 
-    fn results_done(&self, table: &str, ticket: Option<u64>, outcome: std::result::Result<Option<Arc<StoredResults>>, String>) {
+    /// Queue a build of `table` because the one that just finished was overtaken by a commit,
+    /// unless the commit queued one itself or somebody cancelled that one.
+    fn results_overtaken(&self, table: &str) {
+        let ticket = self.results.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let mut slots = self.results_slots();
         let slot = slots.entry(table.to_lowercase()).or_default();
-        let latest = ticket.is_none_or(|t| t >= slot.ticket);
+        if slot.activity.is_none() {
+            slot.activity = Some(ResultsActivity::Recalculating);
+            slot.ticket = ticket;
+            slot.overtaken = true;
+        }
+    }
+
+    /// The builds queued since the last call because a commit overtook the build before them,
+    /// with their tickets for [`crate::Reader::recalculate`]. Whoever runs reads must ask after
+    /// each one and run these: nothing else will.
+    pub fn take_overtaken(&self) -> Vec<(String, u64)> {
+        self.results_slots().iter_mut().filter_map(|(t, s)| std::mem::take(&mut s.overtaken).then(|| (t.clone(), s.ticket))).collect()
+    }
+
+    /// Ticket of the latest queued build of `table`.
+    fn latest_ticket(&self, table: &str) -> u64 {
+        self.results_slots().get(&table.to_lowercase()).map_or(0, |s| s.ticket)
+    }
+
+    fn results_done(&self, table: &str, ticket: u64, outcome: std::result::Result<Option<Arc<StoredResults>>, String>) {
+        let mut slots = self.results_slots();
+        let slot = slots.entry(table.to_lowercase()).or_default();
+        let latest = ticket >= slot.ticket;
         match outcome {
             Ok(Some(r)) => {
                 if slot.committed.as_ref().is_none_or(|c| c.revision <= r.revision) {
@@ -204,6 +237,9 @@ impl Db<'_> {
         if self.in_txn {
             bail!("stored results are built outside changes");
         }
+        // A build nobody queued (a view's first) counts as the latest one queued before it, so
+        // it does not end one that is queued while it runs.
+        let ticket = ticket.unwrap_or_else(|| self.shared.latest_ticket(table));
         let built = self.snapshot(|| {
             if let Some(r) = self.shared.committed_results(table) {
                 if self.results_fresh(&r)? {
@@ -240,6 +276,11 @@ impl Db<'_> {
                     self.shared.results.builds.fetch_add(1, Ordering::Relaxed);
                 }
                 self.shared.results_done(table, ticket, Ok(r));
+                // Installed first, looked at after: a commit from here on finds these results
+                // itself. If the look fails, a recalculation that finds them fresh costs little.
+                if changed && self.installed_are_stale(table).unwrap_or(true) {
+                    self.shared.results_overtaken(table);
+                }
                 Ok(changed)
             }
             Err(e) => {
@@ -254,6 +295,14 @@ impl Db<'_> {
                 Err(e)
             }
         }
+    }
+
+    /// Whether the installed results of `table` are stale in a new snapshot.
+    fn installed_are_stale(&self, table: &str) -> Result<bool> {
+        self.snapshot(|| match self.shared.committed_results(table) {
+            Some(r) if self.table_exists(table)? => Ok(!self.results_fresh(&r)?),
+            _ => Ok(false),
+        })
     }
 
     /// The results a sorted or filtered view of `table` reads, with why they are stale

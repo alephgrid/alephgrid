@@ -618,6 +618,52 @@ async fn stored_results_are_recalculated_in_the_background() {
     server.stop().await;
 }
 
+/// F.09: a change that lands while a large table's results are built for the first time finds
+/// no results to recalculate. The build's own read queues the recalculation then, and the view
+/// opened on the first results becomes current without anybody asking.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_during_the_first_build_of_stored_results_is_recalculated_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("first build").await;
+    let mut a = server.ws(&wb).await;
+    let mut b = server.ws(&wb).await;
+    a.ok("create_table_from_query", json!({ "name": "customers", "sql": "SELECT i AS id, 'c' || lpad(CAST(i AS VARCHAR), 6, '0') AS name FROM range(200000) t(i)" })).await;
+    let c = a.ok("open_view", json!({ "spec": { "table": "customers" } })).await["view_id"].as_u64().unwrap();
+    // The build takes long enough to edit during it; should an edit miss it, a new table with a
+    // first build of its own is tried with another delay.
+    let mut hit = None;
+    for (n, delay) in [100, 40, 250, 10, 600].into_iter().enumerate() {
+        let (table, name) = (format!("orders{n}"), format!("a{n}"));
+        a.ok("create_table_from_query", json!({ "name": table, "sql": "SELECT i AS id, (i * 7919) % 200000 AS cid FROM range(1500000) t(i)" })).await;
+        a.ok("add_formula_column", json!({ "table": table, "name": "who", "formula": "=XLOOKUP([@cid],customers[id],customers[name])", "language": "sheet" })).await;
+        let opening = b.send("open_view", json!({ "spec": { "table": table, "sort": [{ "column": "who", "desc": false }] } })).await;
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        a.ok("edit", json!({ "view_id": c, "edits": [{ "row": 199_999, "column": "name", "value": name }] })).await;
+        let v = b.reply(opening).await.unwrap()["result"].clone();
+        if let Some(why) = v.get("stale") {
+            assert_eq!(why, "recalculating", "{v}");
+            hit = Some((v["view_id"].clone(), name));
+            break;
+        }
+    }
+    let (view, name) = hit.expect("an edit during a first build");
+    // Reading the open view never builds results: only a recalculation makes it current.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let page = loop {
+        let page = b.ok("fetch", json!({ "view_id": view, "row_start": 0, "row_count": 1 })).await;
+        if page.get("stale").is_none() {
+            break page;
+        }
+        assert!(std::time::Instant::now() < deadline, "still stale: {page}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    assert_eq!(page["rows"][0][2], json!(name), "the renamed customer sorts first now");
+    a.close().await;
+    b.close().await;
+    server.stop().await;
+}
+
 /// A CSV file in another encoding is previewed in it and says so; with the options, the import
 /// reads what the preview showed.
 #[tokio::test(flavor = "multi_thread")]

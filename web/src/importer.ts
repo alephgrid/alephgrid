@@ -72,6 +72,8 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
   let left = false;
   let staged: UploadCreated | null = null;
   let job: string | null = null;
+  /** The import that was asked to stop. */
+  let stopping: string | null = null;
   let imported = false;
 
   const bar = el("progress", { max: 1, value: 0, "aria-label": `Uploading ${file.name}` }) as HTMLProgressElement;
@@ -287,7 +289,10 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
         try {
           const st = await api.jobStatus(workbookId, id);
           const seconds = `${((performance.now() - started) / 1000).toFixed(0)} s`;
-          if (st.running && st.percentage !== undefined) {
+          if (stopping === id) {
+            progressBar.removeAttribute("value");
+            progressText.textContent = "Stopping…";
+          } else if (st.running && st.percentage !== undefined) {
             progressBar.value = st.percentage;
             progressText.textContent = `${Math.round(st.percentage)}% · ${seconds}`;
           } else {
@@ -338,17 +343,28 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     if (!nameInput) other.focus();
   }
 
+  /** Stop the running import. The request to stop can overtake the import's own, and is then
+   *  refused: ask again until it is accepted or the import has ended. */
+  async function stopImport(id: string): Promise<void> {
+    if (stopping === id) return;
+    stopping = id;
+    while (job === id) {
+      try { return await api.cancelJob(workbookId, id); } catch { /* not there yet, or already finishing */ }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
   return {
     leave: () => {
       left = true;
-      if (job) api.cancelJob(workbookId, job).catch(() => {});
+      if (job) void stopImport(job);
       if (!staged) upload.abort();
       else if (!imported) api.cancelUpload(workbookId, staged.upload_id).catch(() => {});
     },
     // Stop the running import; the preview stays, to retry or leave.
     cancel: () => {
       if (!job) return false;
-      api.cancelJob(workbookId, job).catch(() => {});
+      void stopImport(job);
       return true;
     },
   };

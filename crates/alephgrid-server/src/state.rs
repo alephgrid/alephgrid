@@ -142,6 +142,24 @@ impl Closed {
     }
 }
 
+/// How a named import is stopped: refused at its commit, and interrupted meanwhile.
+pub struct JobStop {
+    pub import: Arc<alephgrid_core::import::ImportStop>,
+    pub cancel: tokio::sync::watch::Sender<bool>,
+}
+
+/// See [`WorkbookHandle::name_job`].
+pub struct NamedJob {
+    handle: Arc<WorkbookHandle>,
+    pub stop: Arc<JobStop>,
+}
+
+impl Drop for NamedJob {
+    fn drop(&mut self) {
+        self.handle.named_jobs.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, s)| !Arc::ptr_eq(s, &self.stop));
+    }
+}
+
 /// A live allocation of one workbook: the writer connection, reader connections that run
 /// alongside it, and a control connection for settings. Owned by the controller; sessions
 /// and requests hold clones while they use it.
@@ -160,8 +178,11 @@ pub struct WorkbookHandle {
     reader_progress: Vec<duckdb_handles::ProgressHandle>,
     /// Orders and bounds the work on this workbook (see `sched.rs`).
     pub sched: Arc<Scheduler>,
-    /// Client-chosen id of the long job running now (an import), for progress and cancel.
+    /// Client-chosen id of the long job running now (an import), for progress.
     pub job: Mutex<Option<String>>,
+    /// The imports asked for under a client-chosen id, waiting ones included, so that each can
+    /// be stopped from the moment its request arrives (see [`WorkbookHandle::name_job`]).
+    named_jobs: Mutex<Vec<(String, Arc<JobStop>)>>,
     /// Background recalculations of stored formula results, per table (F.09): the queue
     /// ticket and the channel that cancels it.
     recalcs: Mutex<std::collections::HashMap<String, (u64, tokio::sync::watch::Sender<bool>)>>,
@@ -193,6 +214,8 @@ pub struct WorkbookHandle {
     pub ownership: OwnershipAssignment,
     /// Where its jobs are counted (9.13); set by the controller once it opened.
     pub metrics: std::sync::OnceLock<Arc<crate::metrics::Metrics>>,
+    /// How long a recalculation may take that no request asked for; set like `metrics`.
+    pub job_timeout: std::sync::OnceLock<Duration>,
 }
 
 /// A use of a live allocation: while any lease is held the workbook is not closed as idle
@@ -297,6 +320,7 @@ impl WorkbookHandle {
             reader_interrupts,
             reader_progress: readers.iter().map(|r| r.progress_handle()).collect(),
             job: Mutex::new(None),
+            named_jobs: Mutex::new(Vec::new()),
             recalcs: Mutex::new(Default::default()),
             meta: Mutex::new(meta),
             engine: Mutex::new(Some(engine)),
@@ -318,6 +342,7 @@ impl WorkbookHandle {
             temp_dir,
             ownership,
             metrics: std::sync::OnceLock::new(),
+            job_timeout: std::sync::OnceLock::new(),
         })
     }
 
@@ -330,8 +355,16 @@ impl WorkbookHandle {
         static N: AtomicU64 = AtomicU64::new(1);
         for (table, ticket) in queued {
             let (tx, rx) = tokio::sync::watch::channel(false);
-            if let Some((_, older)) = self.recalcs.lock().unwrap_or_else(|e| e.into_inner()).insert(table.clone(), (ticket, tx)) {
-                let _ = older.send(true);
+            {
+                let mut running = self.recalcs.lock().unwrap_or_else(|e| e.into_inner());
+                // Tickets are given in order but can arrive here out of it: the newer build
+                // reads everything this one would.
+                if running.get(&table).is_some_and(|(newer, _)| *newer > ticket) {
+                    continue;
+                }
+                if let Some((_, older)) = running.insert(table.clone(), (ticket, tx)) {
+                    let _ = older.send(true);
+                }
             }
             let h = self.clone();
             tokio::spawn(async move {
@@ -611,6 +644,35 @@ impl WorkbookHandle {
         }
     }
 
+    /// Make an import stoppable under `id`, until the last copy of the returned guard is dropped.
+    pub fn name_job(self: &Arc<Self>, id: Option<String>) -> Arc<NamedJob> {
+        let stop = Arc::new(JobStop { import: Default::default(), cancel: tokio::sync::watch::channel(false).0 });
+        if let Some(id) = id {
+            self.named_jobs.lock().unwrap().push((id, stop.clone()));
+        }
+        Arc::new(NamedJob { handle: self.clone(), stop })
+    }
+
+    /// Stop the import named `id`, waiting or running, and nothing else. `None`: there is none;
+    /// false: it is already being committed.
+    pub fn stop_job(&self, id: &str) -> Option<bool> {
+        let jobs = self.named_jobs.lock().unwrap();
+        let mut found = None;
+        for (_, job) in jobs.iter().filter(|(name, _)| name == id) {
+            let stopped = job.import.stop();
+            if stopped {
+                job.cancel.send_replace(true);
+            }
+            found = Some(found.unwrap_or(false) || stopped);
+        }
+        // Its request may be gone (the browser was closed), and with it who interrupts it.
+        let running = self.job.lock().unwrap();
+        if found == Some(true) && running.as_deref() == Some(id) {
+            self.interrupt.interrupt();
+        }
+        found
+    }
+
     /// Run a job through the scheduler: wait for a slot (until `deadline`, or `cancel`),
     /// run `work` on that slot's connection on the blocking pool, interrupt it if the
     /// deadline passes or it is cancelled while running. The slot stays taken until the
@@ -694,7 +756,20 @@ impl WorkbookHandle {
             let _ticket = ticket;
             match work {
                 Work::Write(f) => h.with_engine(f),
-                Work::Read(f) => h.with_reader_slot(slot, f),
+                Work::Read(f) => {
+                    let mut overtaken = Vec::new();
+                    let out = h.with_reader_slot(slot, |r| {
+                        let out = f(r);
+                        overtaken = r.shared().take_overtaken();
+                        out
+                    });
+                    // Results this read built that a change overtook meanwhile: that change
+                    // did not see them, so nobody else recalculates them.
+                    if !overtaken.is_empty() {
+                        h.recalculate_later(overtaken, 0, h.job_timeout.get().copied().unwrap_or(DEFAULT_JOB_TIMEOUT));
+                    }
+                    out
+                }
             }
         });
         let mut stopped: Option<JobError> = None;
@@ -958,6 +1033,8 @@ impl<T> Work<T> {
     }
 }
 
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(3600);
+
 pub struct Config {
     pub data_dir: PathBuf,
     /// Most rows copied from a table or query into a sheet.
@@ -1207,7 +1284,7 @@ impl Config {
             backup_every: None,
             backup_s3: None,
             request_timeout: Duration::from_secs(30),
-            job_timeout: Duration::from_secs(3600),
+            job_timeout: DEFAULT_JOB_TIMEOUT,
             outbox_pause_bytes: 16 << 20,
             outbox_max_bytes: 64 << 20,
             metrics_token: None,
@@ -1499,6 +1576,7 @@ impl AppState {
         let mut controller = Controller::with_spec(&config.data_dir, budget, policy, config.stage_hook.clone(), crate::runtime::RuntimeSpec::current().with_python(python_id.as_deref()))?;
         controller.function_runtime = python.clone().map(|p| p as Arc<dyn alephgrid_core::external::FunctionRuntime>);
         controller.drain_grace = config.shutdown_grace;
+        controller.job_timeout = config.job_timeout;
         let metrics = controller.metrics.clone();
         // Before reconciling, which writes records: on a full disk the reserve is given back.
         controller.disk_reserve = crate::reserve::DiskReserve::new(&control, config.disk_reserve);

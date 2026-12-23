@@ -61,7 +61,7 @@ interface Plan {
   title?: string;
   headings?: string[];
 }
-interface Written { block: CellArea; chart: CellArea | null; live: boolean; title: string }
+interface Written { sheet: SheetInfo; block: CellArea; chart: CellArea | null; live: boolean; title: string }
 
 const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -162,11 +162,12 @@ export class SummarizePanel {
           status.replaceChildren(el("p", {}, `The chart is on this sheet. It updates when ${area.name} changes.`));
           return;
         }
-        const { block, chart, live, title } = await this.write(plan);
-        this.host.show(block);
+        const { sheet, block, chart, live, title } = await this.write(plan);
+        const shown = () => this.host.sheet()?.id === sheet.id;
+        if (shown()) this.host.show(block);
         status.replaceChildren(
           el("p", {}, `${plan.place === "sheet" ? "Added on a new sheet." : `Added beside ${area.name}.`} ${live ? `It updates when ${area.name} changes.` : `It holds values: summarize again after ${area.name} changes.`}`),
-          chart ? el("button", { class: "btn", type: "button", onclick: () => this.host.chart(chart, title) }, icon("chart"), "Make a chart") : "");
+          chart ? el("button", { class: "btn", type: "button", onclick: async () => { if (!shown()) await this.host.openSheet(sheet); if (shown()) this.host.chart(chart, title); } }, icon("chart"), "Make a chart") : "");
       } catch (e) {
         status.replaceChildren(el("p", { class: "side-error", role: "alert" }, (e as Error).message));
       } finally {
@@ -202,6 +203,9 @@ export class SummarizePanel {
   private async write(plan: Plan): Promise<Written> {
     const { rpc } = this.host;
     const { area, groups, values } = plan;
+    // The sheet the Table is on: another one may be opened while the server counts.
+    const from = this.host.sheet();
+    if (!from) throw new Error("Open a sheet first.");
     const { result } = await rpc.call("analyze", { spec: {
       kind: "report", table: area.name, groups: groups.map((g) => g.name),
       // Names of our own, so that they never meet a column's.
@@ -215,10 +219,13 @@ export class SummarizePanel {
     const names = plan.headings?.slice(groups.length) ?? this.names(values);
     const width = first + values.length, height = body.length + 2 + (total ? 1 : 0);
 
-    const open = this.host.sheet();
-    if (!open) throw new Error("Open a sheet first.");
     const added = plan.place === "sheet";
+    // The sheet as it is now, and still in view once a free place on it is found.
+    const open = this.host.sheet() ?? from;
+    const stays = () => { if (!added && this.host.sheet()?.id !== from.id) throw new Error(`Nothing was written: another sheet was opened. Go back to ${from.name} and try again.`); };
+    stays();
     const at = { row: 0, column: added ? 0 : await this.free(open, area, width, height) };
+    stays();
 
     const formats = values.map((v, i) => {
       if (v.aggregate === "count" || v.aggregate === "count_distinct") return "#,##0";
@@ -272,7 +279,7 @@ export class SummarizePanel {
     const apart = largest.findIndex((m) => m > largest[0] * 20 || m * 20 < largest[0]);
     const chart = body.length > 1 && body.length <= 1000 && !(first > 1)
       ? { row: at.row + 1, column: at.column, rows: body.length + 1, columns: 1 + (apart < 0 ? values.length : apart) } : null;
-    return { block, chart, live, title: heading };
+    return { sheet, block, chart, live, title: heading };
   }
 
   /** Formulas over the Table that give the block's values, or none when they cannot. */
