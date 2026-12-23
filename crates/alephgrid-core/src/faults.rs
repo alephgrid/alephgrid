@@ -6,10 +6,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+/// What a test runs at a point (see [`run_at`]).
+#[cfg(test)]
+type Pause = Box<dyn FnOnce()>;
+
 thread_local! {
     static ARMED: RefCell<HashMap<&'static str, u32>> = RefCell::new(HashMap::new());
     #[cfg(test)]
-    static PAUSES: RefCell<HashMap<&'static str, Box<dyn FnOnce()>>> = RefCell::new(HashMap::new());
+    static PAUSES: RefCell<HashMap<&'static str, Pause>> = RefCell::new(HashMap::new());
 }
 
 /// Run `f` at the next check of `point` on this thread, to order it with other threads.
