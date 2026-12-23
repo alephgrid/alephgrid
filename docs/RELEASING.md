@@ -1,8 +1,8 @@
 # Releasing
 
 A release is built, tested and packaged by CircleCI from a version tag, waits in CircleCI
-for a maintainer's approval, and only then becomes public. Nothing runs on a push. No release
-has been made yet, so none of the channels below is published.
+for a maintainer's approval, and only then becomes public. Nothing runs on a push. The last
+release is 0.1.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
@@ -78,7 +78,7 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
    * writes CycloneDX SBOMs (`release-sbom`): `alephgrid-VERSION-TARGET.cdx.json` for the Rust
      crates linked into each binary (cargo-cyclonedx, pinned) and `alephgrid-VERSION-web.cdx.json`
      for the web bundle (`npm sbom` production dependencies, none today, plus vite's
-     module-preload helper and the Manrope font, added by `tools/release/web_sbom.mjs`). The
+     module-preload helper and the font files, added by `tools/release/web_sbom.mjs`). The
      C/C++ libraries inside DuckDB are not in cargo's graph; they are listed in
      `THIRD-PARTY-NOTICES.md`;
    * creates a **draft** GitHub release with the archives, the SBOMs and `SHA256SUMS` (drafts
@@ -104,9 +104,9 @@ draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
 The packaging scripts run anywhere, with a binary standing in for a release build:
 
 ```bash
-tools/release/smoke.sh target/debug/alephgrid 0.1.0
-tools/release/package.sh 0.1.0 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.1.0 dist npm-out      # needs all four archives in dist
-python3 tools/release/pypi.py 0.1.0 dist wheels --target aarch64-apple-darwin   # default: all four
+tools/release/smoke.sh target/debug/alephgrid 0.5.0
+tools/release/package.sh 0.5.0 aarch64-apple-darwin target/debug/alephgrid dist
+node tools/release/npm.mjs 0.5.0 dist npm-out      # needs all four archives in dist
+python3 tools/release/pypi.py 0.5.0 dist wheels --target aarch64-apple-darwin   # default: all four
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```

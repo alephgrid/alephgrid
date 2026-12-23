@@ -129,6 +129,13 @@ catalog marks as supported in table formulas, and a test keeps the two lists equ
 Conditional aggregates are described below; formulas reading sheet cells under
 [Sheet cells](#sheet-cells).
 
+### Custom functions
+
+A spreadsheet formula can call the workbook's own formula and SQL functions, alone or inside a
+larger formula: `=BUMP([@n])+1`. The body of a formula function follows the rules of this page.
+Python functions are refused here; make one the whole formula of a SQL expression column
+([FUNCTIONS.md](FUNCTIONS.md)).
+
 ## Conditional aggregates
 
 ```text
@@ -316,6 +323,22 @@ formulas (other text is kept); deleting a column that a formula reads is refused
 cannot read its own column. **Add column** offers *Spreadsheet formula* (the default) and *SQL
 formula*; the formula bar edits either kind in its own language.
 
+**Typing a formula beside a table** makes a calculated column. In the first column right of the
+table, on the row of any record, `=H2/G2` becomes `=[@fare]/[@distance]` for every record. The
+column is named after the formula (or "Column N") and can be renamed. It is computed when it is
+read, and stored only when the table is sorted or filtered by it. Typing a formula into any cell
+of such a column changes the whole column; each is one undo step. Rules:
+
+- An address on the record's own row becomes a column of that record; a whole column, or all its
+  records, becomes `table[column]`; a cell outside the table needs a fixed row (`$H$1`).
+- An address on another record's row is refused: records have no fixed neighbours.
+- A function that cannot run over a table is refused by name. Nothing falls back to computing
+  record by record in the sheet engine.
+- A value typed into a calculated column is refused. **Convert to values** replaces the formula
+  with its results; errors become empty cells.
+- Ordinary cells in the way are moved right when that is safe, and otherwise the message says
+  what blocks the column.
+
 
 ## Sheet cells
 
@@ -369,29 +392,80 @@ A sheet cell can compute over tables with the same formulas:
 =SUM(orders[amount]) * 1.2
 ```
 
-The sheet engine cannot read tables, so when it reports a name it does not know before `[`
-(IronCalc's "Table not found"), Alephgrid compiles the whole formula as a table formula over a
-row of nothing: whole columns, lookups, aggregates and sheet cells (on the same sheet, `A1`
-needs no sheet name), but not `[@column]`, and not sheet ranges (`SUM(B1:B3)`) mixed in. A
-formula that does not compile is refused with the place it goes wrong, before it is saved and
-in the formula bar's check. Other formulas stay sheet formulas.
+The sheet engine holds no cells for a Table, so it cannot read one. A formula that names a table,
+or points into one by address or through a defined name, becomes a *table cell*: Alephgrid
+works it out (`formula_route.rs`). `[@column]` is refused: a sheet cell has no row. A formula
+that cannot work is refused with the place it goes wrong, before it is saved and in the formula
+bar's check. Other formulas stay sheet formulas.
+
+**By address or by name.** Both read the same Table, but not the same rows:
+
+| Written | Reads |
+|---|---|
+| `G3`, `G2:G500`, `flights!G3` | The cells as shown: it follows the Table's sort and filter. Row 1 is the header. |
+| `G:G` | The whole column as shown, with the header (`SUM` skips it, `COUNTA` counts it) |
+| `F:K`, `A1:K10` | Across the Table's edge: its cells and the ordinary cells beside it, as one range |
+| `flights[fare]`, `flights[[fare]:[distance]]` | Every record, whatever the sort and filter |
+
+While a formula is being written, a click on a Table's cell inserts its address; a click on a
+column's name or letter inserts `flights[fare]`.
+
+**How it is computed.**
+
+1. `SUM`, `COUNT`, `COUNTA`, `COUNTBLANK`, `MIN`, `MAX`, `AVERAGE`, `SUBTOTAL`, statistics of one
+   column (`MEDIAN`, `PRODUCT`, `STDEV`, `VAR` and their variants), `SUMIFS`, `COUNTIFS`,
+   `AVERAGEIFS`, `MINIFS`, `MAXIFS` and their one-criterion forms, `XLOOKUP`, `VLOOKUP`, `MATCH`,
+   `XMATCH` and `INDEX` become SQL over the rows. No row is fetched, so there is no size limit.
+   Everything one recalculation needs from the same rows of a Table is read in one scan.
+2. Any other function gets the values of its range. One formula may read at most 100,000 cells
+   this way. A larger one is refused when it is typed: "SUMPRODUCT would read 1,000,000 cells of
+   flights at once, more than the 100,000 it can. Use a shorter range, or a function that reads
+   whole columns, such as SUMIFS, COUNTIFS, AVERAGEIFS or XLOOKUP." A formula that outgrows the
+   limit later (a filter was cleared, or the formula was filled down) shows `#CALC!`, and its cell
+   gives the same reason.
+3. The rest of the formula, with the ordinary cells it names, is left to the sheet engine.
+
+Values read from a Table are kept until its data or its view changes. A formula that crosses the
+edge is looked at after every change.
+
+**Limits.** References move with inserted sheet rows and columns, not with records added inside a
+Table. `OFFSET` from a Table and `INDIRECT("G3")` into one
+are refused. An address put together from other cells that ends up inside a Table shows `#REF!`,
+and the cell says why: write the address itself, or use `INDEX` with a Table range.
+Dates arrive as serial numbers; give the cell a date format to see a date.
 
 Such a *table cell* keeps its formula in `_rf_table_cells` with a result slot; the sheet engine
 holds `=_rf_links!$B$<slot>`, a reference to the slot's value in the hidden link sheet, so
 other sheet formulas read it like any cell (`=B1*2`). The formula bar and the grid show the
 table formula instead (same-sheet cells without the sheet name). Moving, copying or undoing the
 cell moves, copies or undoes that reference; slots are never reused, so redo finds the formula
-again. A copy refers to the same formula: the cells it reads are not shifted. Values reach the
+again. A copy, a fill and a paste shift relative references, as in any cell. Values reach the
 sheet with sheet types: numbers, text, logical values, errors, dates as serial numbers, and an
 empty result as an empty cell (which reads as 0, as an empty lookup result does in sheets).
 
-**Atomic recalculation.** Table cells are recomputed inside the transaction of every change
-that could alter them: a change to a table they read (or that a table they read looks up), to
-a sheet cell they read, or to their formula. A table cell's new value can change sheet cells
-that table formulas read, so recalculation runs in rounds until nothing changes (bounded by the
-number of table cells). If any step fails, the whole change is rolled back: tables, sheets and
-values stay as they were committed. After a change that altered table cells the server tells
-every session to refetch the sheets (`sheet_changed`, `sheet: null`, `origin: 0`).
+**Recalculation.** A change saves its data first. Then the cells that read what it changed are
+worked out: a cell over a table it changed, over a sheet cell it changed, or with a new formula.
+Results that need no long read are part of the same change:
+
+- results known from before (a filter that is taken off again);
+- formulas that read other columns than the ones an edit set: they stay as they are;
+- `SUM`, `COUNT`, `AVERAGE` and their `IFS` forms after an edit of records: they are moved by the
+  difference the edit made;
+- everything, when the read is short: up to 1,000,000 records times formulas, and up to
+  25,000,000 for cells that have no result yet.
+
+The others are **waiting**. They show their last result with a small dot, a new cell shows
+nothing, and the status bar says "Calculating…". The server works them out in the background, in
+one read per table and view, however many formulas there are, and sends `calculating` to every
+session as results arrive. A later change of the same cell replaces the earlier request, and a
+read nobody waits for is stopped. When a result cannot be worked out, the cell shows an error
+with the reason. Waiting cells are noted in the file, so a workbook that was closed goes on when
+it is opened. Exports, agents and saved results that read a waiting cell get its last result;
+`sheet_fetch` lists such cells as `stale`.
+
+A new value can change sheet cells that table formulas read, so recalculation runs in rounds
+until nothing changes (bounded by the number of table cells). If a step inside the change fails,
+the whole change is rolled back.
 
 **Circular references across sheets and tables** are refused, with the cells involved:
 `Report!B1` reading `orders`, whose formula reads `Settings!B1`, which is `=Report!B1/1000`,

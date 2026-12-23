@@ -1,6 +1,6 @@
-# Release 0.2.0 checklist
+# Release 0.5.0 checklist
 
-What must be true before `v0.2.0` is tagged. The mechanics of a release (tag, pipeline,
+What must be true before `v0.5.0` is tagged. The mechanics of a release (tag, pipeline,
 approval, channels) are in [RELEASING.md](RELEASING.md); this page is the gate in front of
 them. Tick an item only with the evidence it names: a green run, a written result, or a
 recorded decision.
@@ -19,11 +19,11 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 - [ ] Server unit tests: `cargo test -p alephgrid-server --lib` (governance: postgres, targets,
       writeback, policy, sampling, trust, premises, exposure, ledger), and once more with
       `--features realms`.
-- [ ] Every server integration suite, one at a time: `analysis`, `api`, `auth_migrate`,
-      `auth_realm`, `backup`, `collaboration`, `compute`, `crash`,
+- [ ] Every server integration suite, one at a time: `analysis`, `api`, `area`, `assistant`,
+      `auth_migrate`, `auth_realm`, `backup`, `collaboration`, `compute`, `crash`, `direct`,
       `functions`, `gate7`, `health`, `imports`, `journey`, `mcp`, `protocol`, `python`, `runtime`,
-      `scheduling`, `security`, `sheetcomments`, `shutdown`, `sqlworkspace`, `storage_faults`,
-      `teams`.
+      `scheduling`, `security`, `sheetcomments`, `sheettables`, `shutdown`, `sources`,
+      `sqlworkspace`, `storage_faults`, `teams`, `wrap`.
 - [ ] Wire types current: `UPDATE_BINDINGS=1 cargo test -p alephgrid-server --test protocol`
       leaves `web/src/protocol.ts` unchanged.
 - [ ] Web: `npx tsc --noEmit`, then the whole Playwright suite, including `golden.spec.ts` (an
@@ -76,7 +76,7 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
       public https address.
 - [ ] The guided tour from start to end in local mode and with `--auth accounts`.
 - [ ] Upgrade from 0.1.0: a data directory made by 0.1.0 with workbooks, users, sessions and
-      an editor service token. Start 0.2.0: workbooks migrate to format 12 with `.bak` files
+      an editor service token. Start 0.5.0: workbooks migrate to format 14 with `.bak` files
       kept, the control database moves to schema 2, nobody is signed out, the token only reads,
       and a 0.1.0 backup restores.
 - [ ] The Docker image builds, and `tools/install.sh` installs on a clean Linux host.
@@ -91,7 +91,7 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 - [ ] SEC.01–SEC.15 fixed and tested: the October 2026 audit findings, each with its
       regression test green in CI, the owner checks run once on a disposable deployment
       ([IMPLEMENTATION_CHECKLIST.md](IMPLEMENTATION_CHECKLIST.md), "SEC.15").
-- [ ] A scoped review of the boundaries new in 0.2.0: the OAuth server and consent page, the
+- [ ] A scoped review of the boundaries new in 0.5.0: the OAuth server and consent page, the
       MCP propose path, Postgres connections and write-back (network checks, credentials, the
       SQL the server builds), evidence packs, the SCIM endpoint and the realms dispatcher.
 - [ ] `python3 tools/licenses.py` run, `NOTICE` and `THIRD-PARTY-NOTICES.md` committed.
@@ -111,29 +111,29 @@ Still to decide before the tag:
 - [ ] Realms: the code calls them a paid module and builds them only with `--features realms`.
       Under the pricing line above, do they ship in the release binaries, stay a build
       feature, or belong to the hosted or enterprise offer?
-- [ ] Automatic approval tied to earned trust: ship 0.2.0 with it, or with today's rule that
+- [ ] Automatic approval tied to earned trust: ship 0.5.0 with it, or with today's rule that
       names the agents it covers.
 - [ ] The Postgres write-back gaps (read set inside the source transaction, marker table
       required, current transaction-status functions and a transaction timeout, revert rows in
       backups) and the local reconciler are built on this branch, with the outcome-unknown
       state, drift detection and three-way revert; their tests are written but have not run.
-      Ship them in 0.2.0 once the test phase passes, or hold them for 0.3.0.
-- [ ] `--legacy-writing-tokens` is promised for this release only: confirm it goes in 0.3.0.
+      Ship them in 0.5.0 once the test phase passes, or hold them for 0.6.0.
+- [ ] `--legacy-writing-tokens` is promised for this release only: confirm it goes in 0.6.0.
 - [ ] npm publishing moves off tokens that bypass two-factor authentication before January
       2027 ([RELEASING.md](RELEASING.md)).
 
 ## 7. On release day (not on this branch)
 
 - [ ] Merge `agent-accountability` into `main` through a pull request.
-- [ ] Set `version = "0.2.0"` in `Cargo.toml`; rename the changelog heading
-      `## 0.2.0 - not yet released` to `## 0.2.0 - YYYY-MM-DD`.
-- [ ] README: remove the status note, point the release badge at v0.2.0, add screenshots of
+- [ ] Set `version = "0.5.0"` in `Cargo.toml`; rename the changelog heading
+      `## 0.5.0 - not yet released` to `## 0.5.0 - YYYY-MM-DD`.
+- [ ] README: remove the status note, point the release badge at v0.5.0, add screenshots of
       the review redline and the receipt card (`web/scripts/readme-screenshots.mjs`).
 - [ ] Versions in `deploy/team/.env.example` (still 0.1.0), `deploy/hosted/.env.example` and
       `deploy/fly/fly.toml`.
 - [ ] [ROADMAP.md](ROADMAP.md) and [LAUNCH.md](LAUNCH.md) still describe 0.1.0: refresh them.
-- [ ] Tag, then `tools/ci.sh release v0.2.0`, approve `approve-publish`, check every channel.
+- [ ] Tag, then `tools/ci.sh release v0.5.0`, approve `approve-publish`, check every channel.
 - [ ] The website: `site/src/data/releases.json` and the install pages.
 - [ ] The MCP registry listing (`dev.alephgrid/alephgrid`): new version, and a description
-      that says agents read and propose.
+      that says agents edit, and that larger changes wait for a person.
 - [ ] A short video of the loop: propose, redline, sign, receipt, revert.

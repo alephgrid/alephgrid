@@ -49,7 +49,9 @@ archive someone else made or from a data directory someone else could write to.
 | A formula | at most 8,192 characters, 100 levels of nesting and 1,000 operators, in both the sheet engine and table formulas |
 | LAMBDA calls | at most 1,000 inside one another and within the evaluation's stack limit (a lambda that calls itself is `#CALC!`, not a crash); each call counts against the evaluation's budget |
 | An .xlsx import | parts may expand to at most 256 MiB and 100× the file's size (at least 16 MiB is always allowed); at most 2 M cells; the preview is parsed off the workbook's writer, two at a time per server, once per upload |
-| Sheet undo | the newest 200 steps and 500,000 cell changes; the engine keeps no queue of changes for remote copies |
+| Text in the cells of an .xlsx or .ods | at most 256 MiB, with a text counted once for each cell that shows it; an .ods is counted before repeated cells and rows are copied |
+| Goal seek | one at a time in a workbook, at most 200 tries and 10 seconds, sheets of at most 500,000 cells |
+| Undo | the newest 200 steps of people, with 500,000 cell changes, and beside them the newest 1,000 steps of agents, with 1,000,000 cell changes. An agent's steps never push out a person's; the engine keeps no queue of changes for remote copies |
 | A workbook's database | `--max-workbook-size` (no limit by default): past it, operations that add data are refused (imports, agent proposals, linking or refreshing a source table included) and deleting stays possible; shown in `/api/admin/resources` |
 | Demo tables | 3 per workbook and 10 M rows each over the protocol (`--demo-rows` is the operator's and not capped) |
 | Online backups | one at a time, not more often than once a minute, only with free disk for them, and only the newest five kept; they can be listed and deleted |
@@ -75,7 +77,9 @@ also offers a CSV export for spreadsheet apps (`csv_excel`): text starting with 
 tab or a carriage return gets a leading `'`, column names in the header row included; numbers
 are unchanged. Hand that one to people
 who will open it in a spreadsheet. Text copied from a table into a sheet always stays text,
-even when it looks like a formula.
+even when it looks like a formula, and so does text in HTML from another page or app. Plain text
+pasted into ordinary cells is different: what starts with `=` is entered as if it was typed.
+Formulas read this workbook only and never reach the network.
 
 Faithful CSV by default, neutralized CSV on request, is the project's current stance.
 
@@ -89,6 +93,57 @@ Faithful CSV by default, neutralized CSV on request, is the project's current st
   secrets, identities, URLs and paths only as `set` / `not set`, and cut configured secrets,
   tokens, cookies and emails out of the log lines they include
   ([OPERATIONS.md](OPERATIONS.md#support-diagnostics)).
+
+## What agents may change
+
+`governance/direct.rs` is the only place that commits an agent's change without a person. The
+rules it keeps, against a hostile agent:
+
+* **The agent does not choose.** No argument of a tool says whether a change applies or waits,
+  and none lowers what is measured. The change runs inside a transaction, the server counts the
+  filled cells it overwrote and what it deleted, and only then commits or takes it back. The
+  command layer refuses the commit without a pass that only this module can make.
+* **Splitting does not help.** Overwritten cells (at most 1,000) and newly filled cells (at most
+  1,000,000) add up over ten minutes per person and workbook. All keys and connections of one
+  person share the count. It is stored in the workbook, in the same transaction as the change.
+  An undo does not give cells back. Formatted cells add up too, at most 500,000 in ten minutes.
+* **The undo stays.** Agents' steps have their own room in the undo log. A change waits when
+  keeping its undo would push out the undo of an agent's step of the last 24 hours, so an agent
+  cannot bury an overwrite under many later steps.
+* **A format cannot lie.** A number format that shows digits or a text of its own in place of
+  the value waits.
+* **Retries do not help.** An `operation_id` applies once and counts once.
+* **A new run label does not help.** The count belongs to the person. A stop and having read free
+  text belong to the connection. None of them belongs to the label the agent chose.
+* **Text can carry instructions.** The server records that an agent read text, until it has been
+  idle for 30 minutes. Text is any value with more than three letters, in any script, with or
+  without spaces; numbers, dates and short codes are not. It counts from every read: rows,
+  ranges, samples in `describe_workbook`, stored results, descriptions, titles of changes, and
+  names that read like a sentence. If the server cannot tell, the call fails. On a team server its changes wait then. In local
+  mode they still apply within the limits, by default: the protection there is that a change is
+  small, adds rather than deletes, and can be undone, and that the feed shows what the agent had
+  read. An agent that follows an instruction in a cell can therefore make such small changes at
+  once. An owner can choose `wait`; then an agent that read text cannot undo either. The mark belongs
+  to one connection: a second key of the same person does not carry it. It goes when the connection
+  was idle for 30 minutes. The built-in assistant keeps it for as long as its chat lives, on every
+  connection: the chat still holds the text. Clearing the chat clears it. An error message that
+  quotes a cell counts too, and so does a query plan with words in it that the agent did not write.
+* **Data does not leave through a direct change.** After reading text, a change that writes a
+  formula with an outside address (`HYPERLINK`, `IMAGE`, `WEBSERVICE`, `RTD`, `IMPORT…`) waits,
+  whatever the setting: a person who clicks it, or a program that opens an exported file, would
+  send what the address contains. A plain web or mail address that the sheet turns into a link of its
+  cell waits too, unless a cell links to the same address already. For formulas the check reads the
+  formula, not what it refers to. A defined name in an imported file that builds such a link is not
+  seen, and neither is a new value for a cell that a link formula reads.
+* **Formulas are a person's formulas.** They pass the same routing and limits. None can reach
+  the network.
+* **Roles.** The connection needs the `propose` scope, and its person must be able to edit the
+  workbook at that moment. Service tokens never write. A workbook the connection cannot see is
+  "not found".
+* **Masked columns.** A change may not name a column masked for the connection, and nothing it
+  gets back shows the cells before the change.
+* **What is not covered.** Two people have two counts. A calculated column that a change adds
+  counts as one addition, not as cells filled.
 
 ## What agents may read
 
@@ -133,6 +188,52 @@ depend on the agent's cooperation:
   formula columns are folded to NULL before they are computed, which keeps this out of reach in
   practice.
 
+## The built-in assistant
+
+The assistant (`governance/assistant.rs`) is an agent of the person who writes to it. It runs on the
+API key that person enters. Anthropic is the only provider now.
+
+**What is sent.** Nothing, until a person has added a key and sends a message or a question. Then a
+request goes to `api.anthropic.com` with:
+
+- the fixed instructions, today's date and the descriptions of the tools;
+- the person's messages in this chat, the name of the open sheet and the selected range;
+- the results of the tools the assistant called: names, columns, types, descriptions and sample
+  values, and the cells and rows it read;
+- its own earlier answers and tool calls in this chat.
+
+The question box of the SQL workspace sends the question, and the names, columns, types, descriptions
+and a few sample values of the Tables. The key goes in a header. Alephgrid adds
+no name or email address of the person, and nothing of other workbooks. What the provider keeps is between the person and the provider. Claude Opus 5.6 is
+not available to organizations with zero data retention.
+
+**What holds it.**
+
+* **The same gate as any agent.** It calls the handlers behind `/mcp`, so masked columns, read
+  budgets, the feed, receipts and `governance/direct.rs` apply. It has no tool that approves a change,
+  and no argument that says how a change is treated. Text in a cell can mislead the model. It cannot
+  widen what the server allows: a deletion still waits for a person.
+* **Never more than its person.** Each message and each step checks the person's access again. A
+  viewer's assistant gets no tool that writes. Service tokens and agents cannot use it.
+* **The key** is sealed under the master key and bound to its person and provider. The client learns
+  its last four characters. It is taken out of the provider's error texts. Disabling a user deletes it.
+* **Fixed addresses.** The provider's address is in the code. Redirects are not followed. No request
+  or setting names a URL.
+* **Answers are text.** The client makes no web links and loads no pictures from an answer, so an
+  answer cannot carry data out that way.
+* **Written queries are not run.** The server checks a query and hands it over. A statement that
+  changes data is not handed over.
+* **Limits.** 25 rounds and 64,000 answer tokens for a message, one message at a time in a chat, and a stop
+  20 seconds after the last window closes. Chats are kept in memory only, and end with the server.
+* **Off.** `--no-assistant` stops it for the server, and an owner stops it in a workbook. Both are
+  checked before each request to the provider. Space owners see people's assistants among the agent
+  connections. Revoking one ends that person's assistant in that workbook, until an owner turns the
+  assistant on there again. A person keeps at most ten chats; a new one takes the place of their
+  oldest. With accounts, a workbook starts off.
+
+**What is not covered.** The provider sees what the assistant reads. Mask a column to keep it from
+every agent, or leave the assistant off.
+
 ## Linked sources and write-back
 
 Linked Postgres tables ([GOVERNED_SCALE_PLAN.md](GOVERNED_SCALE_PLAN.md), track E) widen the
@@ -151,13 +252,27 @@ server's network surface. What holds:
   TLS is required by default (`verify-full`): rustls checks the certificate chain against the
   system's roots, or only against the CA the owner gave, and the host name. Plain connections
   (`sslmode disable`) need the same operator flag.
+  One exception, for Postgres, MySQL and Redshift: a server without accounts that listens only on loopback, with
+  no public URL and no cluster, may reach loopback and private (RFC 1918, unique-local) addresses,
+  and those without TLS. The person using it could reach them anyway. The check is on the
+  resolved addresses, with IPv4 inside IPv6 unwrapped, so another spelling does not change the
+  answer; link-local and metadata addresses stay refused, and every address of a name must pass.
+* **S3 and Iceberg look a name up twice.** Every address of the name is checked before a read. The
+  reader process then resolves the name again itself. So whoever
+  controls the name can answer with a public address first and a private one after. Only owners make
+  such connections. Use egress rules where that is not enough ([OPERATIONS.md](OPERATIONS.md)).
+* **A read is limited.** One read takes at most 10 million rows; reads through the server's own
+  clients (MySQL, Redshift, warehouses, online sheets) also at most 16 GB of data.
 * **Post-quantum key exchange.** Every outbound TLS connection (sources, warehouses, sign-in
   providers, webhooks, cluster peers, backup copies) uses the aws-lc-rs provider, which offers
   the hybrid group X25519MLKEM768 (RFC 10024) first and X25519 after it, so a recorded session
   with a peer that supports it cannot be read later by a quantum computer. Certificates are
   checked as before. The diagnostics bundle lists the groups offered (`outbound_tls_groups`).
 * **Only the server's SQL.** Agents and people never send SQL to a source: `query_lake` refuses
-  Postgres connections. The server's statements quote every identifier, pass every value as a
+  Postgres connections. A person may link the result of a query over one schema's tables. That
+  query passes the SQL policy as one `SELECT` over unqualified table names, the server reads the
+  tables it names in one snapshot with its own statements, and the query runs over those copies
+  in the reader process, which has no network and a memory and time limit. The source never sees it. The server's statements quote every identifier, pass every value as a
   parameter, and use a source type name in a cast only after a strict check (words, quoted names,
   one `(digits)` group, `[]`; nothing that ends a cast, starts a comment or a string). Each
   session sets `search_path` to `pg_catalog` so an object in a user schema cannot stand in for a
@@ -183,6 +298,9 @@ server's network surface. What holds:
   `alephgrid.applied`, or the transaction's status), so a change is applied at most once and is
   either receipted or settled. A revert is a compensating change through the same path, taken
   back only where each row still holds what the change wrote.
+* **Trying settings.** `POST /api/spaces/{id}/lake/test` signs in with settings that are not
+  stored. It needs the space owner role, takes the same structured fields, runs the same address
+  checks and leaves an audit event without the secret.
 * **Not covered**: DNS answers are checked per connection, not pinned across connections;
   labels are not carried from the source; a write role with more rights than the linked tables
   can be used by nobody but the server, yet still holds those rights.
@@ -207,6 +325,37 @@ The same holds for Snowflake, BigQuery, Salesforce, Google Sheets and Excel onli
   operator's OAuth clients with PKCE; the state is sealed by the server, names the owner who
   started it and expires in ten minutes. A person's own identity (`on_behalf_of`) is used only
   for reads, as a token this server signs for that person.
+
+## MySQL, MariaDB and Redshift
+
+The rules for Postgres above hold: structured fields only, every address checked and only the
+checked address dialled, TLS by default, sealed passwords, ten tries a minute. In addition:
+
+* **Read only.** There is no write path. A write credential is refused, and so is turning write-back
+  on. Every session is read only at the source as well.
+* **One database per MySQL connection.** Tables of other databases are "not found".
+* **MySQL sign-in.** A password is never sent in the clear: a server that asks for that without TLS is
+  refused. The server cannot ask for a file of this machine (`LOCAL INFILE` is off).
+* **Cancelling** in MySQL needs a second connection that sends `KILL` for the server's own connection.
+  It first checks that it reached the same server, so it cannot end a statement elsewhere.
+* **MD5 for Redshift.** The sign-in cannot use Redshift's SHA-256 passwords, so the user needs an MD5
+  one. Keep TLS on: without it, what a listener records can be attacked offline.
+
+## ADBC drivers
+
+ADBC drivers ([ADBC_AND_ARROW.md](ADBC_AND_ARROW.md)) are native libraries. What holds:
+
+* **Only the operator's list.** A driver loads only when `--adbc-driver` named it at start. A
+  request carries a name from that list, never a path or an option. The list is empty by default.
+* **Administrators only.** With accounts on, adding a connection or trying its settings needs an
+  administrator of the server who owns the space.
+* **A process per read.** The driver loads in a child process with an empty environment and a
+  deadline. The password arrives on standard input and is removed from error messages. The child
+  has the server's own rights to files: it contains crashes, not a hostile driver.
+* **The same address rule as Postgres**, checked before each read. The Postgres driver is given
+  the checked address. A Flight SQL driver resolves the name again and may be sent to other hosts
+  by the database, so pair it with egress rules.
+* **Uploaded Arrow files** are decoded in the same kind of child process.
 
 ## Integrations
 

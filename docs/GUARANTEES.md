@@ -1,20 +1,21 @@
 # What Alephgrid guarantees, and what it does not
 
-Alephgrid is a ledger for the changes AI agents make to business data. An agent proposes a
-change. A person signs off on the exact rows. The change commits only if that data is
-unchanged, and it carries a signed receipt and an undo.
+Alephgrid is a spreadsheet that agents can work in, with a ledger of what they change. A small
+change that can be undone applies at once. For any other, a person signs off on the exact
+effect, and it commits only if that data is unchanged. Both carry a signed receipt and an undo.
 
 This page says how far each part of that sentence holds, for each place a change can be
 written, and where it stops. If a promise here and the code disagree, the code is the bug
 report: please open an issue.
 
-Status: written for 0.2.0. The local workbook and Postgres are built. Snowflake, BigQuery,
+Status: written for 0.5.0. The local workbook and Postgres are built. Snowflake, BigQuery,
 Salesforce, Google Sheets and Excel online are built but have not yet run against the real
 services (see "Built, not yet tested" below). HubSpot is planned.
 
 ## Words used on this page
 
-- **Changeset**: what an agent proposes. The server runs it once inside a transaction that it
+- **Direct change**: a small change of an agent that applied at once, as one undoable step.
+- **Changeset**: a change that waits for a person. The server runs it once inside a transaction that it
   then rolls back, so the person sees the real effect without anything being written.
 - **Effect digest**: a SHA-256 over the effect: every row the change inserts, updates or
   deletes, with its values. The person approves this digest.
@@ -36,8 +37,24 @@ services (see "Built, not yet tested" below). HubSpot is planned.
 
 ## Who decides
 
-- By default a person decides every change. An agent never commits: MCP tools read or
-  propose, and service tokens only read.
+- An agent's change applies at once only when the server's policy says it is small, additive
+  and undoable as one step. Everything else waits for a person. The agent cannot choose the
+  path. Service tokens only read. The agent of a person who can only view never writes.
+- The server measures the change by running it in a transaction. A direct change deletes
+  nothing, overwrites at most 1,000 filled cells and fills at most 1,000,000 empty ones, counted
+  per person and workbook over ten minutes, whatever keys the person's agents use. A repeated
+  `operation_id` applies once. [MCP.md](MCP.md) has the full list.
+- When an agent has read free text, the step says so. On a team server its changes wait then,
+  unless an owner chooses otherwise. In local mode they still apply within the same limits. With
+  either setting a change that writes a formula with an outside address, or a new web or mail
+  address that becomes a link, waits.
+- On a team server every change waits until an owner of the space allows direct changes in that
+  workbook. An owner can lower the limit or make everything wait, and nobody can raise it.
+- A direct change is one step. It can be undone until later work is in the way or it is older
+  than the undo steps the workbook keeps. Its receipt says `direct`, with the step, the agent,
+  the person it works for, what changed and the effect digest.
+- What a direct change does not promise: nobody read it first. It can be wrong within its
+  limits, and formulas that read its cells show the result at once.
 - The person an agent acts for cannot approve its proposals, unless a space owner allows
   self-approval. Local mode has one person, so there it is that person.
 - Deciding needs a recent sign-in (`--step-up-minutes`, 60 by default). A person with a
@@ -48,7 +65,7 @@ services (see "Built, not yet tested" below). HubSpot is planned.
   record: a kept rate and a least number of decided outcomes, which the proposing agent's
   earned record must meet on every column the change touches (with decay, when the space
   sets a half-life). An agent below it goes to the next rule. The rule never applies to
-  deletes, to runs that read free text, to changes that fail a check, to changes above its
+  deletes, to changes to sheets, to runs that read free text, to changes that fail a check, to changes above its
   row ceiling (1,000 by default, at most 100,000), to changes past an exposure budget, or to
   changes written back to an external source. Its receipt names the rule, the rule's digest,
   the bar and the records that met it, and a person can revert what it applied.
@@ -96,8 +113,8 @@ name at that exact snapshot, each step with a receipt. It creates new tables onl
 changes existing rows, and Revert does not apply to it.
 
 The local workbook path has run in the test suites since the changeset work began. The
-Postgres path is new in 0.2.0; its end-to-end test against a real Postgres is a release gate
-([RELEASE_0.2_CHECKLIST.md](RELEASE_0.2_CHECKLIST.md)). How to set it up:
+Postgres path is new in 0.5.0; its end-to-end test against a real Postgres is a release gate
+([RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). How to set it up:
 [OPERATIONS.md](OPERATIONS.md#linked-postgres-tables).
 
 ### Built, not yet tested

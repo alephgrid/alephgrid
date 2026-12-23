@@ -80,31 +80,35 @@ replaced.
 
 ## Undo
 
-**Table changes** (`undo`, `docs/PROTOCOL.md`): cell edits, inserted, appended and deleted rows,
-and SQL `INSERT`/`UPDATE`/`DELETE`. How each part works:
+A workbook has one undo log. Each change is one step in it, whatever it touched: ordinary cells,
+a table's records, both at once (a paste across a table's edge), a sort or filter, an added,
+renamed or deleted column, a move of a table on its sheet. The log is stored in the workbook file
+(`_rf_steps`), in the same transaction as the change, so it survives a restart.
 
-* **What is kept:** each change keeps copies of the rows it touched as they were before and after
-  it, in hidden tables of the workbook (storage format 8).
-* **Taking a change back** is a new change, in the history, that restores the "before" copy:
-  rows it added are deleted, rows it deleted come back with their ids and places, and cells it set
-  get their old values.
-* **When undo is refused:** if anything it would take back changed since, it is refused
-  (`conflict`) and nothing changes. That means a cell it set holds another value, a row it added
-  was edited or deleted, a row it deleted is back or another row took its place, or the table's
-  columns changed. Later work by others is never undone as a side effect.
-* **Redo:** the undo's own entry swaps the two copies, so undoing an undo is redo.
-* **⌘Z / ⌘⇧Z** in a table take back the caller's own latest change and redo their latest undo.
-  Redo is only available until they make another change. In `--auth local` every connection is
-  the same person.
-* **Undoing a specific change:** **History** lists everyone's recent changes. Any change still
-  kept can be undone there by revision, under the same rules. An undone change says which revision
-  took it back and cannot be undone twice.
-* **What is kept, and what is not undoable here:** the last 50 undoable changes are kept,
-  across restarts. A change touching more than 1,000,000 rows is made but cannot be undone.
-  Column, table and sheet changes are not undoable here: sheets have their own undo, and
-  find-and-replace has its own.
+* **What a step holds:** for records, copies of the rows as they were before and after; for
+  ordinary cells, the sheet engine's own differences; for views, columns, table places and
+  comments, the value before and after. It also holds who made it, and the agent and run if an
+  agent made it for them.
+* **Undo** (`step_undo`) takes back the caller's own latest step, in both engines, in one
+  transaction. It is a new change in the history. **Redo** (`step_redo`) puts back the caller's
+  own step that was undone last, until they make another change. Someone else's step is never
+  taken back this way. In `--auth local` every connection is the same person.
+* **One step from History:** the list shows everyone's recent changes. An editor can undo or redo
+  any one of them there, under the same rules.
+* **When it is refused:** when something it would take back changed since, it is refused
+  (`conflict`) and nothing changes. Examples: a cell holds another value now; a row it added was
+  edited or deleted; the sort is another one now; rows, columns or cells of the sheet moved since,
+  so its addresses are out of date; a column it set was deleted. Undo the later change first.
+* **What does not block it:** a column added or renamed since, a table's sheet added or removed,
+  and changes elsewhere in the workbook. A new column that holds values in a row that undo would
+  delete does block it: those values are someone's work.
+* **What cannot be undone:** making or deleting a table, refreshing a table from its source, a
+  change of more than 1,000,000 rows, a sheet change of more than 64 MB, and deleting a column of
+  more than 20,000,000 rows. These are in the log with the reason. Undo passes over them to the
+  caller's step before.
+* **How long steps are kept:** the 200 used last, and at most 5,000,000 copied rows and 500,000
+  sheet cells in all. The oldest go first; the newest always stays. A step that is gone does not
+  block the others.
 
-**Sheets** keep one shared undo history in memory: IronCalc's own, grouped into user steps.
-Undo and redo take back only the caller's own step. If the latest step is someone else's, they
-are refused until that person takes it back. Their effect may be anywhere, so they change every
-sheet's layout.
+`undo` (table changes only) and `sheet_undo` / `sheet_redo` (steps that changed sheet cells) use
+the same log and the same rules.

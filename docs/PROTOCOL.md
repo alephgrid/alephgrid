@@ -35,6 +35,10 @@ the Rust types and are the precise definition of every request, event and result
 { "event": "sheet_changed",  "sheet": 0, "origin": 3, "revision": 15 }  // sheet: null after undo/redo
 { "event": "views_changed", "table": "flights", "origin": 3, "revision": 16 }  // saved views of a table changed
 { "event": "queries_changed", "origin": 3, "revision": 17 }  // saved queries were added, changed or removed
+{ "event": "source_refresh", "link": "…", "phase": "reading", "scheduled": false, "rows": 100000 }  // a refresh of a connected table: started, reading, changed ([added, changed, removed]), unchanged, failed (error), cancelled
+{ "event": "source_changed", "link": "…", "table": "orders" }  // its schedule or write-back changed
+{ "event": "agents_changed", "origin": 3, "revision": 17 }  // how agents may write changed, or one was stopped or resumed
+{ "event": "agent_activity", "connection": "…", "agent": "…", "tool": "read_range", "ok": true, "done": false, "sheet": "Q1", "range": "B2:C9" }  // a call started; again with done: true when it ends
 { "event": "workbook_deleted", "origin": 0 }  // moved to the trash; the server then closes the socket
 { "event": "workbook_closed", "reason": "idle" | "stopped" | "shutdown" }  // reconnect to reopen
 { "event": "committed", "origin": 3, "revision": 18 }  // a change with nothing to refresh
@@ -76,6 +80,7 @@ reads. Changes run one at a time. Interactive jobs go before bulk ones (imports,
 
 * At most 32 requests per connection and 256 per workbook may wait or run; beyond that the reply is
   `code: "overloaded"` (try again shortly).
+* `step_label` names a change in the undo list ("paste"); at most 60 bytes are kept.
 * `timeout_ms` caps how long a request may take, waiting included; the server caps it at
   `--request-timeout` (interactive, default 30 s) or `--job-timeout` (bulk, default 1 h). A request
   past its deadline fails with `deadline_exceeded`; a running one is interrupted.
@@ -146,9 +151,13 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `close_view` | `view_id` | `null` |
 | `fetch` | `view_id, row_start, row_count, column_start?, column_count?` | `{row_start, rows, ids, column_start, truncated, generation}`; `ids` are stable record ids, `generation` the arrangement the positions belong to (also on `ViewInfo`) |
 | `edit` | `view_id, edits: [{row, column, value, record?, base?}], generation?` (`null` value clears the cell; `record` targets a record id from a fetch, so the edit lands on that row even if rows moved, and fails if it was deleted; `base` is the value the user saw, `null` for empty; `generation` checks rows addressed by position, such as appends) | `{table, cells_changed, rows_appended, first_appended?}` (`first_appended`: record id of the first new row; the others follow in order). All-or-nothing: every value is validated first; typing below the last row appends rows in the same transaction; a repeated cell takes its last value; an empty list changes nothing. `conflict` when a cell no longer holds its `base` or the generation moved |
+| `source_drafts` | `table` | `SourceDrafts {cells, inserts, deletes, rows, conflicts}`: what people changed in a connected table with write-back on and have not sent. `fetch` shows the copy of the source without these |
+| `source_drafts_resolve` | `table, items?: [{record, column?}], keep_mine` | `SourceDrafts` that are left: drop waiting changes, or keep them over what the source holds now |
 | `insert_rows` | `view_id, at, count, generation?` | `null` |
 | `delete_rows` | `view_id, start, count, generation?` | `null` |
 | `undo` | `revision?, redo?` | `UndoOutcome {table, undone, kind, rows}` or `null` when there is nothing to take back. Without `revision`: the caller's own latest table change (`redo`: their latest undo). `conflict` when anything it would take back changed since |
+| `steps` | `limit?` (default 20) | `StepList {undo, redo, steps}`: what `step_undo` and `step_redo` would do for the caller (`null`: nothing), and the latest steps of everyone, newest first |
+| `step_undo` / `step_redo` | `step?` | `StepOutcome {step, label, kind, …}` with what changed, or `null` when there is nothing. Without `step`: the caller's own latest. Covers tables, sheets, views and columns ([COLLABORATION.md](COLLABORATION.md)). `conflict` when later work is in the way |
 | `stats` | `view_id, column, start, end` | `{rows, count, sum?, avg?, min?, max?}`; `sum`, `min`, `max` follow the exact-value rules below |
 | `add_column` | `table, name, sql_type` | `null` |
 | `add_formula_column` | `table, name, formula` | `null` |
@@ -165,7 +174,7 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `sheet_rename` / `sheet_delete` | `sheet[, name]` | `null` |
 | `sheet_fetch` | `sheet, row_start, row_count, column_count` (0-based) | `{row_start, rows}`; each cell `null` or `[display, align, input?]` |
 | `sheet_set` | `sheet, inputs: [{row, column, value, base?}], layout?` (`""` clears; `=` starts a formula; `base` is the input the user saw). Changes that address sheet cells by position take `layout` (see `sheets`) | `SheetInfo`. All-or-nothing; one batch is one undo step |
-| `sheet_undo` / `sheet_redo` | – | `bool` (whether anything changed). History is shared by everyone in the workbook and kept in memory only; a step can be undone or redone only by whoever made it (`conflict` otherwise) |
+| `sheet_undo` / `sheet_redo` | – | `bool` (whether anything changed): the caller's own latest step that changed sheet cells |
 | `sheet_insert_rows` / `sheet_delete_rows` / `sheet_insert_columns` / `sheet_delete_columns` | `sheet, at, count` | `null` |
 | `create_sheet_from_query` | `name, sql, params?, allow_truncation?` | `SheetCopy {sheet, rows_copied, total_rows?, truncated, row_limit}`. At most `--sheet-copy-rows` (default 100,000) rows, fewer for wide results; a larger result fails with `too_large` and creates nothing unless `allow_truncation` |
 | `table_to_sheet` | `view_id, name` | `SheetCopy`; copies the view's first rows in its sort and filter |
@@ -174,9 +183,9 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `save_view` | `saved?, name, spec, widths?` | `SavedView`; creates, or updates the view with id `saved`. Names are unique per table |
 | `rename_saved_view` / `delete_saved_view` | `saved[, name]` | `SavedView` / `null` |
 | `sheet_to_table` | `sheet, name` | `TableInfo`. Reads every used row; column types come from the cells |
-| `history` | `after?, limit?` (≤ 1000) | `HistoryEntry[]` (`{revision, mutation_id?, op, actor?, at_ms, summary, undo?}`), oldest first; `undo` (`{table, kind, undoes?, undone_by?}`) is present for table changes that can still be taken back |
+| `history` | `after?, limit?` (≤ 1000) | `HistoryEntry[]` (`{revision, mutation_id?, op, actor?, at_ms, summary, undo?, step?}`), oldest first; `step` (`{step, label, done, current, blocked?}`) is the undo step it made or flipped; `undo` (`{table, kind, undoes?, undone_by?}`) is present for table changes that can still be taken back |
 | `schema` | – | `TableSchema[]` (`{name, row_count, columns}`), user tables only |
-| `export_query` | `sql, params?, format?` (`csv` default, `csv_excel`, `parquet`, `json`; `csv_excel` puts a `'` before text starting with `=`, `+`, `-`, `@`, tab or carriage return, for opening in a spreadsheet application) | `QueryExport {download, file_name, rows, bytes, revision}`: the complete result, from one snapshot, written server-side; fetch it once from `GET /api/workbooks/{id}/downloads/{download}` within an hour |
+| `export_query` | `sql, params?, format?` (`csv` default, `csv_excel`, `parquet`, `json`, `arrow`; `csv_excel` puts a `'` before text starting with `=`, `+`, `-`, `@`, tab or carriage return, for opening in a spreadsheet application) | `QueryExport {download, file_name, rows, bytes, revision}`: the complete result, from one snapshot, written server-side; fetch it once from `GET /api/workbooks/{id}/downloads/{download}` within an hour |
 | `sql_change` | `sql, params?` | `SqlChangeOutcome {table, kind, rows}`: `INSERT INTO t [(cols)] <query or VALUES>`, `UPDATE t SET col = expr, … [WHERE …]` or `DELETE FROM t [WHERE …]` as one change (record ids, revision, history); anything else is `not_allowed` |
 | `saved_queries` | – | `SavedQuery[]` (`{id, name, kind, version, sql, params, created_at, updated_at}`), latest version each |
 | `query_versions` | `saved` | `QueryVersion[]` (`{version, sql, params, created_at, revision}`) |
@@ -184,6 +193,11 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `rename_query` / `delete_query` | `saved[, name]` | `SavedQuery` / `null` |
 | `materialized` | – | `MaterializedTable[]` (`{table, query?, query_version?, sql, params, sources: [{table, data_rev, current_rev?}], revision, refreshed_at, stale, edited}`) |
 | `refresh_materialized` | `table` | `MaterializedTable`; recomputes all rows in one change, or fails without changing anything |
+| `assistant_state` | – | `AssistantState`: whether it is on, the person's key (last four characters, model) and the chat so far. The `assistant_*` operations are for people only |
+| `assistant_send` | `text, look?` (`{sheet?, range?}`, what is selected) | the message is taken; steps and text arrive as `assistant` events, to the windows of that person only |
+| `assistant_stop` / `assistant_clear` | – | stop the answer / begin a new chat |
+| `assistant_sql` | `question` | `AssistantSql {sql?, note?, problem?}`: a query that was checked and not run. `cancel` works on it |
+| `assistant_set` | `on` | turn the assistant on or off in this workbook (owners) |
 | `cancel` | `request` | `boolean` (see above) |
 
 Filter `op`: `eq neq gt gte lt lte contains not_contains starts_with is_empty not_empty in`.
@@ -241,19 +255,23 @@ integer column, more decimals than a DECIMAL's scale, or a value out of range.
 
 | Method | Path | Notes |
 |--------|------|-------|
-| GET | `/api/config` | `{version, auth, setup_required, sso, allow_sql, sheet_copy_rows, max_message_bytes, max_upload_bytes, max_edit_cells, profiles}` (no auth) |
+| GET | `/api/config` | `{version, auth, setup_required, sso, allow_sql, sheet_copy_rows, max_message_bytes, max_upload_bytes, max_edit_cells, profiles, features, adbc_drivers}` (no auth). `adbc_drivers` lists `{name, protocol}` of each allowed driver; `features` then has `adbc` |
 | GET/POST | `/api/workbooks` | list (with `size_bytes`, `summary`, `starred`, `space`, `role`, `opened_at`, and `compute`: `sleeping`, `queued`, `starting`, `ready` or `stopping`, read from memory without opening the workbook), or create `{name, space?}` |
 | GET/PATCH/DELETE | `/api/workbooks/{id}` | info with tables and sheets; patch `{name?, space?, starred?}`; delete moves it to the trash |
 | GET/DELETE | `/api/trash` | list trashed workbooks (with `deleted_at`), or empty the trash permanently |
 | DELETE | `/api/trash/{id}` | delete one trashed workbook permanently |
 | POST | `/api/trash/{id}/restore` | move it back; returns `WorkbookMeta` |
+| GET | `/api/assistant` | `AssistantSettings`: the providers, their models, and which key is set (last four characters) |
+| PUT/DELETE | `/api/assistant/keys/{provider}` | set `{key}` or remove the person's own key |
+| PUT | `/api/assistant/model` | choose the model |
+| GET | `/api/workbooks/{id}/thumbnail` | the first cells of the first sheet, for the home screen, or `null`; it never opens the workbook |
 | POST | `/api/workbooks/{id}/duplicate` | copies tables, formulas and sheets |
 | GET | `/api/workbooks/{id}/export.xlsx` | all sheets as one Excel file |
 | POST | `/api/workbooks/{id}/import?filename=x.parquet[&table=name]` | raw body, streamed to a private scratch directory (limited by `--max-upload` and the temp budget); returns `{kind: "table", table}` or `{kind: "sheets", sheets}` for .xlsx. A failed or interrupted upload leaves no file and no table |
-| GET | `/api/workbooks/{id}/export?spec=<json ViewSpec>&format=csv\|csv_excel\|parquet\|json` | honours sort, filters and hidden columns |
-| POST | `/api/workbooks/{id}/uploads?filename=x.csv` | raw body; stages the file and returns `UploadCreated {upload_id, filename, size_bytes, preview}`. Nothing is imported yet. Unclaimed uploads expire after an hour |
+| GET | `/api/workbooks/{id}/export?spec=<json ViewSpec>&format=csv\|csv_excel\|parquet\|json\|arrow` | honours sort, filters and hidden columns |
+| POST | `/api/workbooks/{id}/uploads?filename=x.csv` | raw body; stages the file and returns `UploadCreated {upload_id, filename, size_bytes, preview, encoding?}` (`encoding` when a CSV file was not UTF-8; send it back with the import). Nothing is imported yet. Unclaimed uploads expire after an hour |
 | POST | `/api/workbooks/{id}/uploads/{upload}/preview` | `ImportRequest {types?}` → `UploadPreview` with the given column types |
-| POST | `/api/workbooks/{id}/uploads/{upload}/import` | `ImportRequest {table?, types?, job?}` → `Imported`. On failure the upload is kept for a retry, and the error body carries `problem {message, line?, column?, value?, suggested_type?}` |
+| POST | `/api/workbooks/{id}/uploads/{upload}/import` | `ImportRequest {table?, types?, job?, delimiter?, header?, encoding?, sheets?}` → `Imported`. `delimiter`, `header` and `encoding` (`utf-8`, `utf-16`, `latin-1`) are for CSV files, `sheets` (names) for Excel files; the preview takes the same request. With a decimal comma, chosen or guessed (`guessed_decimal`), a column whose values are all written like `1.234,56` is read as numbers; a column with any other text stays text. On failure the upload is kept for a retry, and the error body carries `problem {message, line?, column?, value?, suggested_type?}` |
 | DELETE | `/api/workbooks/{id}/uploads/{upload}` | discard a staged upload |
 | GET | `/api/workbooks/{id}/downloads/{download}` | a finished `export_query` file, once; 404 once taken or expired |
 | GET/DELETE | `/api/workbooks/{id}/jobs/{job}` | progress `{running, percentage?, rows_processed, total_rows}` of a running import, or cancel it (only that job; 409 if it is not running) |
@@ -289,6 +307,8 @@ and audit routes are described in [TEAMS.md](TEAMS.md); agent connections (`/api
 | `functions` | none | `WorkbookFunction[]` |
 | `test_function` | `definition: FunctionDefinition` | `FunctionTestResult[]` |
 | `publish_function` | `definition: FunctionDefinition` | `WorkbookFunction` |
+| `delete_function` | `name: string` | `null`; refused while anything uses it, with the counts (needs `publish`) |
+| `rename_function` | `name: string`, `new_name: string` | `WorkbookFunction`; refused while anything uses it, with the counts (needs `publish`) |
 | `pin_functions` | `pins: Record<string, number>` | `WorkbookFunction[]` |
 | `refresh_functions` | — | `number` (the new refresh epoch): compute volatile Python functions again and retry calls that ran out of time, memory or a worker (needs `edit`) |
 
@@ -300,7 +320,8 @@ events with origin 0. `GET /api/workbooks/{id}/export.xlsx?values=python` writes
 them as their current values.
 
 `FunctionDefinition` has `name`, `kind` (`formula`, `sql` or `python`), `arguments` (names), `source`,
-`documentation`, `tests` (`{arguments: string[], expected: string}`), and optional `dependencies`
+`documentation`, `tests` (`{arguments: string[], expected: string}`), optional `argument_types` (one of
+`any`, `number`, `text`, `boolean`, `date` per argument) and optional `dependencies`
 (a function-name/version map; omitted entries capture the active pin). Replies include canonical
 names, immutable versions, exact dependency pins, adapter/DuckDB versions and the active `pinned` version.
 

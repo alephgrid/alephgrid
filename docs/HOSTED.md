@@ -115,8 +115,10 @@ space roles until granted. SCIM provisioning is at `https://<domain>/scim/v2`. D
   unless you start the server with `--allow-static-agent-tokens-remote`; leave it off.
 - Jobs and workers use a headless agent: a key pair, a short assertion per one-hour token,
   optionally bound to the key with DPoP ([MCP.md](MCP.md#headless-agents-ci-jobs-workers)).
-- Agents only read and propose. Deciding needs a person who signed in within
-  `--step-up-minutes` (60).
+- Every change of an agent waits for a person until an owner allows direct changes in a workbook
+  ([MCP.md](MCP.md)). Deciding needs a person who signed in within `--step-up-minutes` (60).
+- The built-in assistant is off in each workbook until an owner turns it on. `--no-assistant` turns it
+  off for the whole server ([SECURITY.md](SECURITY.md#the-built-in-assistant)).
 
 ### 6. Backups
 

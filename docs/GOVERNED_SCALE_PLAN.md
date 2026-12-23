@@ -12,7 +12,7 @@ piece is built so that it still works on billion-row tables and on a cluster. Fe
 - Policy and governance state that must agree across nodes lives in the control database
   (`store.rs`; shared in a cluster). Workbook-local facts (locks, checks, labels) live in the
   workbook, so they travel with backups and history.
-- Agents still never commit. Every new path that applies a change goes through
+- Agents commit only through `governance/direct.rs` (small, undoable changes). Every other path that applies a change goes through
   `capture_change` and leaves a receipt.
 - Defaults keep today's behavior: no policy rules means one person decides, with separation of
   duties.
@@ -605,7 +605,8 @@ E1, live reads (`governance/postgres.rs`, `governance/sources.rs`,
   `ca_cert` (PEM), and the read password sealed like every lake secret. Never a URI: the host
   field takes a host name or an IP address and nothing else. Private, loopback and link-local
   addresses are refused at creation and again before every connection unless the server runs
-  with `--allow-private-lake-endpoints`; `sslmode disable` needs that flag too. The host is
+  with `--allow-private-lake-endpoints`; `sslmode disable` needs that flag too (a server
+  without accounts on loopback may reach its own private addresses, see SECURITY.md). The host is
   resolved once per connection, every address checked, and the TCP connection made to the
   checked address, so DNS cannot move it in between. Each session sets `search_path` to
   `pg_catalog`, UTC, a statement timeout (120 s), a lock timeout (10 s) and, for reads,
@@ -626,6 +627,15 @@ E1, live reads (`governance/postgres.rs`, `governance/sources.rs`,
   table, columns with source types and key, snapshot marker, source row count, when and by whom.
   A `read` receipt pins the source, snapshot and row count. The link follows renamed tables and
   columns and goes with a dropped table.
+- Query (`query` in place of `table`, Postgres only, needs SQL to be allowed): the result of one
+  `SELECT` over the tables of one schema. The query is checked by the SQL policy and never sent
+  to the source: the server reads the tables it names in one snapshot and runs it over those
+  copies in the reader process. Such a link has no key: it is refreshed whole and never written
+  back.
+- Files (an `s3` connection): `schema` is the bucket and `table` a Parquet file or `folder/*.parquet`
+  as the listing gives it. Read whole at each refresh, never written back.
+- Preview (`POST /api/workbooks/{id}/sources/preview {connection, schema, table | query}`,
+  editors, people only): the columns with their types and at most 50 rows; nothing is added.
 - Refresh (`POST /api/workbooks/{id}/sources/{link}/refresh {full?}`, editors, people): the
   source's columns must still match the link (else: link it again). With a key, only changed
   rows are read when possible: by the owner's updated-at column (`>=` the last read's largest

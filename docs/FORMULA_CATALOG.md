@@ -8,7 +8,7 @@ known differences from Excel are in [FORMULA_GAPS.md](FORMULA_GAPS.md).
 
 ## The function catalog
 
-Choose **Formula help** (Shift+F3) in a workbook to search the catalog: 562 function names, with
+Choose **Formula help** (Shift+F3) in a workbook to search the catalog: 602 function names, with
 categories, descriptions, signatures, examples, limitations and test evidence. Filters show
 names the engine recognizes and, for table formulas, only supported functions. Lists show at
 most 40 entries per page. Help is read-only and works with SQL turned off.
@@ -19,12 +19,19 @@ examples, so there is no second hand-maintained list.
 
 | What | Count |
 |---|---|
-| Names in the catalog | 562 |
-| Registered by IronCalc 0.9.1 under that name | 486 (the other 76 are functions from other spreadsheet products with no Excel counterpart; their Excel equivalents, such as `TEXTSPLIT`, cover the need) |
+| Names in the catalog | 602 |
+| Registered: the engine calculates them | 546 |
+| Not available: the engine knows the name and always answers with an error that says why, because the function needs the network or another program | 28 |
+| Not registered | 28 functions of other spreadsheet programs that no Excel function matches by name |
 | Reviewed signature, description and examples (44 P0 + 32 P1) | 76, offered by formula-bar autocomplete |
-| Not reviewed | 486, marked "Signature not yet reviewed" and not suggested |
+| Not reviewed | 526, marked "Signature not yet reviewed" and not suggested |
 | Supported in table formulas | 54, each with its modes and the tests that exercise it |
-| Verification cases | 351: 344 verified, 7 accepted gaps (P0 alone: 277 cases, 273 verified, 4 gaps) |
+| Verification cases | 351: 347 verified, 4 accepted gaps (P0 alone: 277 cases, 273 verified, 4 gaps) |
+
+**The scoreboard.** [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) checks every function the engine
+knows, reviewed or not, with one shared set of cases (`crates/alephgrid-core/data/function_cases.jsonl`).
+It is a separate set: its cases are not added to the 351 here. `cargo test -p alephgrid-core scoreboard`
+runs it, and `tools/scoreboard/render.py` writes the page.
 
 **Verification cases.** Each reviewed function has cases that pin one mode: exact and
 approximate lookups, first and last duplicate matches, sorted binary search, missing values,

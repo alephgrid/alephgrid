@@ -50,7 +50,7 @@ invitation lookup/accept routes:
   uses another scheme is refused, not answered from its session cookie.
 * **Only people change data and decide.** A service token reads: whatever role it was made
   with, it acts as a viewer, and deciding on what an agent proposes needs a signed-in person.
-  Tokens made as `editor` before 0.2.0 keep writing only while the server runs with
+  Tokens made as `editor` before 0.5.0 keep writing only while the server runs with
   `--legacy-writing-tokens` (for one release). Each change they make is recorded in the audit log
   with `"unreviewed_automation": true`, and the server warns at start.
 
@@ -274,7 +274,8 @@ workbook they came from; their versions never change.
 | use one: copy it into a workbook of the space, to run or adapt | `edit` on that workbook; for a function, `publish` there (it becomes that workbook's next version) | `POST /api/workbooks/{id}/library` |
 | rename or retire an entry | its publisher, or an owner | `PATCH /api/spaces/{id}/library/{entry}` |
 
-The publish role also governs `publish_function` and `pin_functions` in the space's workbooks, so
+The publish role also governs `publish_function`, `pin_functions`, `rename_function` and
+`delete_function` in the space's workbooks, so
 publication stays separate from editing; owners set it with `PATCH /api/spaces/{id}`
 (`publish_role`). Executing a function needs only the right to read the workbook its formulas are
 in. Libraries do not cross spaces: publishing from, or using in, a workbook of another space is

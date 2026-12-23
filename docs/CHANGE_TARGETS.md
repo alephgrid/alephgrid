@@ -22,6 +22,9 @@ Tests for these targets compile but have not run against the real services yet (
 | Google Sheets | Yes for one request (a batch update) | Checked by a read just before the write; no conditional write exists | With an `_alephgrid` sheet (in the same batch) | The request; a digest of the values read |
 | Excel online | Yes for one rectangle of cells (one request) | Checked by a read just before the write, and the file's change tag again right before it; no conditional write exists | With an `_alephgrid` sheet (written after the data, so it proves a write but its absence proves nothing) | The request; the file's change tag |
 
+MySQL, MariaDB and Redshift are read only ([MYSQL.md](MYSQL.md), [REDSHIFT.md](REDSHIFT.md)): the server has no
+code that writes to them, takes no write credential for them, and refuses to turn write-back on.
+
 What none of them does: undo an irreversible action, write schema changes, or see writes that
 skipped the ledger.
 
@@ -230,3 +233,10 @@ Example: `ALEPHGRID_TEST_SNOWFLAKE='{"account":"acme-dev","warehouse":"WH","data
 - Images after a warehouse write: the receipt keeps the reviewed after-images; a revert of a
   column the workbook keeps as text may then be refused as moved when the warehouse spells the
   value differently.
+
+## Optional: another tool in front of the database
+
+Write-back works by itself; nothing else is needed. If your database already sits behind a
+separate change gate such as Chopmark, leave write-back off, make an editable copy of the table,
+and hand the changed rows to that gate as its own instructions describe. Alephgrid does not
+include, start or check such a tool.

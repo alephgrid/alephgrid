@@ -121,3 +121,22 @@ upstream ([UPSTREAM.md](UPSTREAM.md)): pin the sheet behaviour upstream (last du
 `INDEX(range, 0)` in a sheet returns the whole column, which spills. A table formula cell holds
 one value, so table `INDEX` with row 0 (or a fraction below 1) gives `#VALUE!`, as for negative
 rows. Accepted difference; not an engine defect.
+
+## Omitted arguments (fixed)
+
+`=TAKE(A1:C1,,2)`, `=TEXTBEFORE("abc","-",,,,"none")` and `=TEXTAFTER("abc","-",,,,"none")` were
+accepted gaps (`take-03`, `textbefore-03`, `textafter-03`). The vendored engine reads the omitted
+arguments as their defaults since 23 December 2026, and the cases are verified.
+
+## Gaps of the scoreboard
+
+[FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) lists them with every disputed case.
+
+- **Intersection by a space**, as in `=AREAS(B2:D4 B2)`: the formula reader has no such operator.
+- **PRICE and YIELD with basis 3** differ a little from a calculation by the actual days to the next
+  coupon: 104.051 instead of 104.065 in the case. The sources disagree, so the cases are disputed.
+- **FORECAST.ETS** is checked on clean series and on its errors. For noisy series, other programs do
+  not publish how they fit the smoothing, so digits can differ.
+- **GROUPBY and PIVOTBY** name generated headers `Row Field 1`, `Column Field 1` and `Value 1`. No
+  published reference states these names.
+- **QUERY** has no `pivot` clause, and ignores `format`.

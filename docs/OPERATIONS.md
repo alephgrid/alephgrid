@@ -180,9 +180,9 @@ Two ways for a server you run yourself: the install script (a service on the hos
 checks its SHA-256, installs the binary and runs it as a service:
 
 ```bash
-sh tools/install.sh --version 0.1.0                      # Linux: accounts on 127.0.0.1:7878
-sh tools/install.sh --version 0.1.0 --host 0.0.0.0 --public-url https://grid.example.com
-sh tools/install.sh --version 0.1.0 --dry-run            # print every step, change nothing
+sh tools/install.sh --version 0.5.0                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.5.0 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.5.0 --dry-run            # print every step, change nothing
 ```
 
 - **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
@@ -217,8 +217,8 @@ as [tools/release/package.sh](../tools/release/package.sh) writes them:
 
 ```bash
 cargo build --release -p alephgrid-server
-tools/release/package.sh 0.1.0 aarch64-apple-darwin target/release/alephgrid dist
-sh tools/install.sh --version 0.1.0 --archive dist/alephgrid-0.1.0-aarch64-apple-darwin.tar.gz
+tools/release/package.sh 0.5.0 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.5.0 --archive dist/alephgrid-0.5.0-aarch64-apple-darwin.tar.gz
 ```
 
 To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
@@ -495,6 +495,8 @@ the UI. An instance admin who lost theirs:
   then revoke the old one.
 - **Agent connections**: create a new connection, update the MCP client, then revoke the old
   connection.
+- **Assistant keys**: each person replaces or removes their own under **Assistant** (Home, or the
+  account menu), and revokes the old key at the provider.
 - **Passwords**: users change their own under their account; changing it ends their other
   sessions. A lost admin password: see above.
 - **A user who should lose access at once**: an instance admin disables the account, which ends
@@ -675,8 +677,13 @@ keeps it fresh, and can write approved changes back
 3. **Link a table** (editors): in a workbook, File → *Link a Postgres table…*. Name an
    updated-at column if the table has one: refreshes then read only changed rows. Without one,
    a table on Postgres 13 or later is read incrementally by transaction id, else whole.
-4. **Keep it fresh**: *Linked tables…* → *Schedule…* (every 5 minutes to every 7 days), or
-   *Refresh* by hand. Failures show in the dialog and in the footer badge.
+4. **Keep it fresh**: click the source's name at the right of the formula bar. *Refresh now* reads
+   the source at once; *Refresh* sets a schedule: every so many minutes (5 to 10,080), or daily at
+   a time in a time zone. Schedules run only while the server runs, at most two refreshes at a
+   time, and as the person who set them. When that person loses access, the schedule pauses until
+   someone sets it again. A refresh that fails is tried again after twice the time, up to a day.
+   A running refresh shows the rows read and can be cancelled. A source has 30 minutes to send
+   its rows. A workbook in the trash loses its schedules.
 5. **Write-back** (space owners): *Linked tables…* → *Turn on write-back…*. From then on an
    approved change to the table is written to Postgres first. The dialog asks how the rows a
    change only read are guarded: by default they are locked `FOR SHARE` in the write
@@ -692,10 +699,41 @@ keeps it fresh, and can write approved changes back
    Transaction ids come from `pg_current_xact_id()` (Postgres 13 and later; `txid_current()`
    before), and the reconciler asks `pg_xact_status()` (`txid_status()` before).
 
+**A person's own edits.** A connected table is read-only, on the server too, until write-back is
+on. An owner turns it on from the source's name: Alephgrid asks for the write user when there is
+none, and shows the statements for the marker table, or runs them with the write user. From then
+on what people type waits in the workbook, marked, and Postgres does not change. *Review and send*
+lists changed cells, new rows and deleted rows. *Send* writes all of them in one transaction, each
+row only if it is still as it was, or none of them. If a row changed in Postgres, nothing is
+written; the table is refreshed and the row shows both values to choose from. A refresh keeps what
+waits. The key of an existing row cannot be edited. At most 50,000 cells wait per table. The
+person who sends needs the right to approve changes; the space's approval rules still apply.
+Agents cannot send, and cannot change a connected table's waiting edits.
+
 Network: private, loopback and link-local addresses are refused unless the server runs with
 `--allow-private-lake-endpoints` (needed for a database on the same host or a private
 network, and for `sslmode disable`). For a database in a private network, prefer giving the
 server that flag together with egress rules that let it reach only that database.
+
+Egress rules are worth having without the flag too. For S3, Iceberg, Lance and Flight SQL the
+reading process looks a host name up again after the server checked it, so a name that changes its
+address in between is not caught. A firewall that keeps the server away from private and metadata
+addresses closes that. One person can try at most ten connections a minute.
+
+The server's own AWS identity: with accounts on, a connection cannot use it (`credential_chain`,
+S3 Tables and Glue catalogs), and cannot read Lance files on the server's disk. Everything the
+server's role can read would be open to the space. To allow it, start the server with
+`--allow-lake-server-identity`; then only an administrator of the server can add such a connection.
+Connections of this kind that were added earlier stop working until the flag is set. Without
+accounts, the person's own AWS identity is used as before.
+
+A server without accounts that listens only on this computer (the default when you run
+`alephgrid`) reaches Postgres, MySQL and Redshift on this computer and on private networks without the flag, and
+without TLS there. Link-local addresses stay refused. This is for these databases only, and it ends as
+soon as accounts are on, a public URL is set, or the server is part of a cluster.
+
+MySQL, MariaDB and Redshift tables are linked, refreshed and scheduled the same way, but are never
+written to: see [MYSQL.md](MYSQL.md) and [REDSHIFT.md](REDSHIFT.md).
 
 When something goes wrong:
 
@@ -753,7 +791,7 @@ To try it locally:
 
 ```sh
 docker run --rm -d --name pg -e POSTGRES_PASSWORD=secret -p 127.0.0.1:5432:5432 postgres:16
-alephgrid --allow-private-lake-endpoints   # 127.0.0.1 is a loopback address
+alephgrid   # with accounts on, add --allow-private-lake-endpoints: 127.0.0.1 is a loopback address
 ```
 
 Then add a Postgres connection with host `127.0.0.1`, user `postgres`, password `secret`,
@@ -778,8 +816,8 @@ and BigQuery) needs it too: it is the issuer the source trusts.
 
 ## Limits
 
-- One process and one machine. Workbooks are distributed only in a cluster deployment (not part
-  of this release).
+- Each workbook runs in one process on one machine. A [cluster](#cluster-mode) shares the control
+  database; it does not spread one workbook over servers.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.

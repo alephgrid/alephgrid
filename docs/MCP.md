@@ -1,11 +1,11 @@
 # Agents and MCP
 
-Alephgrid lets an AI agent read workbooks and propose changes to them through the
+Alephgrid lets an AI agent read and change workbooks through the
 [Model Context Protocol](https://modelcontextprotocol.io). Agents use the same services as
-people, under the same authorization; there is no separate execution path. An agent never
-commits a change: each proposal waits until a person signs it off, and is applied only if the
-data is still as the person reviewed it (see "Agents propose, people decide" below, and
-[GUARANTEES.md](GUARANTEES.md)).
+people, under the same authorization. A small change that can be undone applies at once, as one
+step. Everything else waits until a person approves it, and is applied only if the data is
+still as the person saw it. The server decides which, not the agent (see "Changing a workbook"
+below, and [GUARANTEES.md](GUARANTEES.md)).
 
 ## Connect an agent
 
@@ -52,6 +52,7 @@ only the workbooks it needs.
 | `describe_workbook` | Schema cards: columns, types, row counts and five sample values per column; sheets; saved queries; analyses |
 | `preview_table` | Up to 500 rows of a table from an offset, with chosen columns, filters and sort |
 | `read_sheet` | Shown values of a sheet range (at most 5,000 cells) and its formulas |
+| `read_range` | The cells of a sheet range as people see them: ordinary cells with their formulas, and a Table's cells in the sort and filters everyone sees |
 | `run_query` | Read-only DuckDB SQL (up to 10,000 rows kept behind the handle); optional `tolerance` for a one-row numeric result (see Evidence below) |
 | `explain_query` | The engine's plan for a read-only query, without running it |
 | `run_saved_query`, `run_analysis` | A saved query or analysis, by name or id |
@@ -60,9 +61,79 @@ only the workbooks it needs.
 | `job_status`, `cancel_job` | Requests still running after `wait_seconds` (default 20) |
 | `propose_saved_query`, `proposal_status` | Ask to save a query; it is saved only when a person approves it (Agent connections → Proposals), as their change noted as proposed by the agent. `operation_id` makes retries safe; at most 50 proposals wait per connection |
 
+The tools that change a workbook are listed under "Changing a workbook". `propose_saved_query`
+and `proposal_status` show only with `--features governance`.
+
 Resources: `alephgrid://guide` and `alephgrid://workbooks/{id}` (the schema cards).
 
 Replies show the first 100 rows with the row count, a truncation flag and a **handle**.
+
+## Changing a workbook
+
+These tools need the `propose` scope, and a person behind the connection who may edit the
+workbook. The agent of someone who can only view never changes anything. Service tokens only
+read.
+
+| Tool | What it does |
+| --- | --- |
+| `write_cells` | Types values and formulas into cells, up to 100,000 at a time |
+| `format_range` | Sets the format of ordinary cells |
+| `add_sheet`, `add_column` | Adds a sheet, or a column to a Table (empty, or calculated from a formula) |
+| `set_view` | Sets the sort and filters everyone sees a Table with |
+| `create_chart`, `update_chart` | Places a chart, or changes one |
+| `create_summary` | Groups a Table and writes the result |
+| `delete_rows`, `delete_columns`, `delete_sheet` | Deletes. These always wait for a person |
+| `undo_step` | Takes back a step this connection made |
+
+Each call takes a `label`, which people read, and an `operation_id`. Send the same
+`operation_id` when you retry: the change applies once. The answer is one of these:
+
+```json
+{ "status": "applied", "step": 42 }
+{ "status": "waiting", "changeset": "…", "reason": "it deletes 3 records of “orders”" }
+```
+
+A change applies at once only when all of this holds. The server runs the change in a
+transaction and measures it; what the call says about itself does not count.
+
+- It can be undone as one step.
+- It deletes no rows, columns, sheets, Tables or charts.
+- It overwrites at most 1,000 filled cells and fills at most 1,000,000 empty ones. Both count
+  together with what all agents of the same person did in this workbook in the last ten minutes,
+  whatever keys and connections they used. So do formatted cells, at most 500,000.
+- It sets no number format that shows something else than the value, such as a fixed number.
+- Its undo has room: it does not push out the undo of an agent's step of the last 24 hours.
+- If the agent read text (any value with more than three letters, such as names, notes or mail),
+  the workbook allows changes after that. See "After reading text" below.
+- No approval rule, exposure budget or overwrite guard of the space asks for a person, and no
+  check of the workbook fails.
+
+Everything else waits as a changeset. A person approves or rejects it. On approval the change
+runs again, and is refused as stale if what it touches has moved.
+
+**After reading text.** Free text can carry instructions to an agent, so the server notes when
+an agent reads some. A new `run` label does not clear this; 30 minutes without a call does. What
+happens then is a setting of the workbook (`when_tainted`):
+
+- `apply`, the default on your own computer: changes within the limits above still apply. The
+  step in the feed and its receipt say what the agent had read.
+- `wait`, the default on a team server: every change waits for a person.
+
+`describe_workbook` shows sample values, so an agent has usually read text after its first call.
+With `wait`, an agent that read text cannot undo its steps either; a person can.
+
+With either setting a change waits if it could carry data out of the workbook: a formula with
+`HYPERLINK`, `IMAGE`, `WEBSERVICE`, `RTD` or an `IMPORT…` function. Deletions, renames, changes
+of a type and overwrites above the limit always wait, whether the agent read text or not.
+
+**The setting.** In a workbook on your own computer, agents write directly. In a workbook on a
+team server every change waits until an owner of the space allows direct changes. An owner can
+also lower the limit of 1,000 cells, choose what happens after an agent read text, or make
+everything wait. Nobody can raise the limits.
+
+**Undo and stop.** An agent's change is one step in the undo list, with its label and the
+agent's name. Your own undo takes back the latest step made by you or by your agent. Stop ends
+what an agent is doing in the workbook and refuses its changes until someone resumes it.
 
 ## Receipts
 
@@ -86,8 +157,7 @@ the result was issued.
 
 ## Limits and safety
 
-- Connections read as a viewer. Changes are only proposed (changesets and saved queries) and
-  applied when a person approves them. Changing statements, file access and network access in
+- Connections read as a viewer. They change a workbook only through the tools above. Changing statements, file access and network access in
   the SQL an agent reads with are refused by the server's SQL policy. `--disable-sql` turns off
   `run_query`, `explain_query`, `query_lake` with `sql`, and proposals written in SQL
   (`propose_saved_query`, `propose_sql_change`, `propose_table_from_query`); a SQL changeset
@@ -220,8 +290,10 @@ Known limits:
 
 ## Agents propose, people decide (changesets)
 
-Agents never change data directly. A connection has scopes: `read` (the tools above) and
-`propose`. Proposal tools preview the real change (it runs and is rolled back) and record a
+A server started with `--features governance` also shows the `propose_…` tools and
+`request_approval`. Without it an agent sees one way to write, the tools under "Changing a
+workbook". The other tools below are always there. A connection has scopes: `read`,
+and `propose` for every tool that changes something or asks to. Proposal tools preview the real change (it runs and is rolled back) and record a
 **changeset** that a person approves or rejects at its `review_link`:
 
 | Tool | Proposes |
@@ -270,7 +342,7 @@ Agents never change data directly. A connection has scopes: `read` (the tools ab
   finds a failing check writes nothing. Revise the change and propose it again with `supersedes`.
 - Approval rules: a space may route changes. Some need several people (`changeset_status`
   shows `policy`: the rule, approvals needed and so far), some are refused at proposal, and
-  small, safe ones may apply at once (`auto_approve`) when this connection's earned record on
+  small, safe changes to rows may apply at once (`auto_approve`) when this connection's earned record on
   every column the change touches meets the rule's bar (never deletes, tainted runs or failing
   checks). A proposal applied by a rule returns state `applied` with `policy.auto_approved`.
 - Read proof: every read (`run_query`, `run_saved_query`, `preview_table`, `run_analysis`)
