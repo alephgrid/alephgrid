@@ -118,6 +118,27 @@ fn invalid_cell_in_a_batch_changes_nothing() {
     assert_eq!(cell_text(&t.wb, s, 0, 0).as_deref(), Some("keep"));
 }
 
+/// A cell outside the grid is refused before the sheet model is touched, with a message that
+/// names the cell and the limits. Without the check the sheet engine refuses part-way through
+/// the batch, or the address overflows.
+#[test]
+fn cells_outside_the_grid_are_refused_before_anything_is_written() {
+    use crate::sheets::{MAX_COLUMNS, MAX_ROWS};
+    let mut t = TempWb::new();
+    let s = t.wb.with_sheets(|s| s.create("S")).unwrap().index;
+    // The last cell of the grid is inside it.
+    t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(MAX_ROWS - 1, MAX_COLUMNS - 1, "corner")])).unwrap();
+    let revision = t.wb.revision().unwrap();
+    for (row, column) in [(MAX_ROWS, 0), (0, MAX_COLUMNS), (i32::MAX as u32, 0), (0, i32::MAX as u32), (u32::MAX - 1, 0), (0, u32::MAX - 1)] {
+        let before = t.wb.sheets().changes();
+        let err = t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 0, "x"), sheet_input(row, column, "bad")])).unwrap_err().to_string();
+        assert!(err.contains(&format!("cell row {} column {} is outside the sheet", row + 1, column + 1)), "{err}");
+        assert_eq!(t.wb.sheets().changes(), before, "row {row} column {column} reached the sheet model");
+        assert_eq!(cell_text(&t.wb, s, 0, 0), None);
+    }
+    assert_eq!(t.wb.revision().unwrap(), revision);
+}
+
 #[test]
 fn failed_save_rolls_memory_back_to_disk() {
     let mut t = TempWb::new();

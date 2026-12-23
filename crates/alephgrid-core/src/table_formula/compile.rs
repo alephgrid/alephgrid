@@ -1405,7 +1405,9 @@ pub fn unqualify_cells(formula: &str, home: &str) -> String {
     splice(formula, edits)
 }
 
-/// Everything a formula reads, without compiling it.
+/// Everything a formula reads, without compiling it. Takes formulas of Table columns and of
+/// sheet cells, so it also reads what only a cell may hold (ranges, array constants): that a
+/// formula has references does not mean a column accepts it; [`parse`] and [`compile`] say that.
 pub fn references(formula: &str) -> Result<Vec<Reference>, FormulaError> {
     let mut refs = references_of(&parse_cell(formula, None)?);
     let chars: Vec<char> = formula.chars().collect();

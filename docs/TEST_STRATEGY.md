@@ -74,8 +74,11 @@ failure, coordinate validation, grouped undo, the dependency check, rename rewri
 and typed conversion. Two initially survived because a second safeguard masked them. The tests
 were then strengthened, and one of them exposed a real defect: undo history was lost after
 rejected requests. On 7 Nov four mutants no longer applied (the code had moved) and were
-re-pointed; each search text must now occur once. All ten are killed (the empty-batch
-mutant since an empty edit stopped committing a revision).
+re-pointed; each search text must now occur once. The empty-batch mutant is killed since an
+empty edit stopped committing a revision. On 24 Dec, after 0.5.0 moved undo into one log, two
+were re-pointed: reload after failure (`run_mutation`) and grouped undo (`replay_step` in the
+vendored sheet engine). Coordinate validation had survived because the sheet engine also refuses
+such cells; a test now requires the refusal before the model is touched.
 
 ## Tiers
 
