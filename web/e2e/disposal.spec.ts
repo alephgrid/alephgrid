@@ -3,7 +3,7 @@
 // WebSockets are counted, then a workbook is opened and closed repeatedly.
 
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -90,13 +90,13 @@ test("opening and leaving a workbook does not accumulate listeners, observers or
     await page.locator(".grid-host").focus();
     await page.keyboard.press("ArrowDown");
     // Menus closed by Escape and by choosing an item must not leave listeners behind.
-    await page.getByRole("button", { name: "New table or sheet" }).click();
+    await page.getByRole("button", { name: "New sheet", exact: true }).click();
     await page.keyboard.press("Escape");
-    await page.getByRole("button", { name: /Export/ }).click();
+    await moreTool(page, "Export");
     await page.getByRole("menuitem").first().press("Escape");
-    // The Functions panel listens for window resizes while open; leaving must remove that.
-    await page.getByRole("button", { name: "Functions", exact: true }).click();
-    await expect(page.getByRole("complementary", { name: "Functions" })).toBeVisible();
+    // The Custom functions panel listens for window resizes while open; leaving must remove that.
+    await page.getByRole("button", { name: "Custom functions", exact: true }).click();
+    await expect(page.getByRole("complementary", { name: "Custom functions" })).toBeVisible();
     await page.locator("button.brand").click();
     await expect(page.locator(".wb-row", { hasText: "Leak check" })).toBeVisible();
   }

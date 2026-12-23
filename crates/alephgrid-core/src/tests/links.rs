@@ -48,7 +48,7 @@ fn table_formulas_read_sheet_cells_and_follow_them() {
         "3|null|0.0|\"EUR 3\"|\"none\"",
     ]);
     // The link sheet is internal: not listed, not addressable.
-    assert_eq!(t.wb.sheets().list().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Settings"]);
+    assert_eq!(t.wb.sheets().list().iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["orders", "Settings"]);
     assert!(t.wb.sheets().fetch(s + 1, 0, 1, 1).is_err());
     assert!(t.wb.with_sheets(|sh| sh.set(s + 1, &[sheet_input(0, 0, "x")])).is_err());
 
@@ -71,16 +71,16 @@ fn table_formulas_read_sheet_cells_and_follow_them() {
     t.wb.with_sheets(|sh| sh.insert_rows(s, 0, 1)).unwrap();
     assert_eq!(formulas(&t.wb), at_b2);
     assert_eq!(rows(&mut t.wb, "orders")[0], "1|\"100.0\"|120.0|\"EUR 1\"|\"set\"");
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(formulas(&t.wb), at_b1);
-    assert!(t.wb.with_sheets(|sh| sh.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(formulas(&t.wb), at_b2);
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(formulas(&t.wb), at_b1);
     // Undo still undoes the user's own changes, not the link bookkeeping.
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 5, 5), None);
-    assert!(t.wb.with_sheets(|sh| sh.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 5, 5).as_deref(), Some("unrelated"));
 
     // A renamed sheet is renamed in the formulas; a sheet they read cannot be deleted.
@@ -102,7 +102,7 @@ fn table_formulas_read_sheet_cells_and_follow_them() {
     assert_eq!(rows(&mut t.wb, "orders")[1], "2|\"50.0\"|#REF!|\"EUR 2\"|\"set\"");
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 1, "USD")])).unwrap();
     assert_eq!(rows(&mut t.wb, "orders")[1], "2|\"50.0\"|#REF!|\"USD 2\"|\"set\"");
-    assert_eq!(t.wb.sheets().list().len(), 1);
+    assert_eq!(t.wb.sheets().list().len(), 2);
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn value_types_and_formula_changes_keep_links_exact() {
     t.wb.add_formula_column_as("orders", "again", "=Settings!B1*2", FormulaLanguage::Sheet).unwrap();
     t.wb.sheets().export_xlsx(&path).unwrap();
     let (sheets, _) = crate::sheets::Sheets::preview_xlsx(&path).unwrap();
-    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Settings"]);
+    assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["orders", "Settings"]);
 }
 
 fn scalar_raw(wb: &Workbook, sql: &str) -> String {
@@ -206,6 +206,21 @@ fn moved_cells_take_their_readers_along() {
     t.wb.with_sheets(|sh| sh.move_cells(s, b1, s, (4, 3))).unwrap();
     assert_eq!(formula(&t.wb, "orders", "gross"), "=[@amount]*(1+Settings!$D$5)");
     assert_eq!(rows(&mut t.wb, "orders")[0], "1|\"100.0\"|110.00000000000001|\"EUR 1\"|\"none\"");
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(formula(&t.wb, "orders", "gross"), "=[@amount]*(1+Settings!$B$1)");
+}
+
+/// Hidden sheets, the workbook's own and a person's, take an index: the marks on what an agent
+/// changed must still find every sheet after them.
+#[test]
+fn places_are_found_past_hidden_sheets() {
+    let (mut t, s) = settings();
+    let last = t.wb.with_sheets(|sh| sh.create("Notes")).unwrap().index;
+    t.wb.with_sheets(|sh| sh.set(last, &[sheet_input(0, 0, "hello")])).unwrap();
+    t.wb.with_sheets(|sh| sh.hide_sheet(s)).unwrap();
+    let id = t.wb.sheets().sheet_ids()[last as usize];
+    let place = |sheet: &str, sheet_id| crate::changeset::EffectPlace { sheet: sheet.into(), range: Some("A1".into()), sheet_id, table: None, columns: vec![], records: vec![] };
+    let now = t.wb.reader().unwrap().places_now(None, &[place("Notes", Some(id)), place("Notes", None), place("Settings", None)]).unwrap();
+    assert_eq!(now.iter().map(|p| p.sheet.as_str()).collect::<Vec<_>>(), ["Notes", "Notes", "Settings"]);
+    assert!(now.iter().all(|p| p.range.as_deref() == Some("A1")));
 }

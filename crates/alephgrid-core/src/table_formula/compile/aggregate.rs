@@ -271,6 +271,56 @@ fn matches(c: &Criterion, s: &Source) -> String {
     )
 }
 
+/// Whether a cell (its value `x`, its error code `xe`) matches a criterion written as a
+/// constant: the filter of SUMIFS and its relatives, for `formula_route.rs`.
+pub(crate) fn constant_match(criterion: &ExprKind, x: &str, xe: Option<&str>, ty: Ty) -> String {
+    let (op, n, t) = classify_literal(criterion);
+    // The usual comparisons in few words: one scan may carry many of these filters.
+    let short = match (ty, n, &t) {
+        (Ty::Number | Ty::Date, Some(n), _) => {
+            let v = if ty == Ty::Date { serial(x) } else { format!("CAST({x} AS DOUBLE)") };
+            let symbol = match op.as_str() { "ltn" => "<", "len" => "<=", "gtn" => ">", "gen" => ">=", _ => "" };
+            if op == "eqn" { Some(format!("abs({v} - {}) < {EPS}", num_lit(n))) }
+            else if !symbol.is_empty() { Some(format!("{v} {symbol} {}", num_lit(n))) }
+            else { None }
+        }
+        (Ty::Text, _, Some(t)) if op == "eqs" && !t.is_empty() => Some(format!("lower({x}) = {}", lit(t))),
+        _ => None,
+    };
+    if let Some(short) = short {
+        return match xe { Some(e) => format!("({e} IS NULL AND {short})"), None => format!("({short})") };
+    }
+    let c = Criterion {
+        op: lit(&op),
+        n: n.map(num_lit).unwrap_or_else(|| "CAST(NULL AS DOUBLE)".into()),
+        t: t.map(|t| lit(&t)).unwrap_or_else(|| "CAST(NULL AS VARCHAR)".into()),
+        constant: true,
+        equality_only: true,
+    };
+    matches(&c, &Source { x: x.to_string(), xe: xe.map(str::to_string), ty })
+}
+
+/// Whether a cell equals a constant as an exact lookup compares them (`lookup_join`): numbers
+/// at 15 digits, text in any letter case, and never across types. `None` for a value whose
+/// match needs more than that: a blank, 0, FALSE, empty text, or text with wildcards when
+/// `wildcards` have a meaning.
+pub(crate) fn exact_match(value: &ExprKind, wildcards: bool, x: &str, xe: Option<&str>, ty: Ty) -> Option<String> {
+    let test = match (value, ty) {
+        (ExprKind::Number(n), _) if *n == 0.0 => return None,
+        (ExprKind::Number(n), Ty::Number) => {
+            let (near, v) = (n.abs() * 1e-14, format!("CAST({x} AS DOUBLE)"));
+            format!("({v} BETWEEN {} AND {} AND {} = {})", num_lit(n - near), num_lit(n + near), p15(&v), p15(&num_lit(*n)))
+        }
+        (ExprKind::Number(n), Ty::Date) => format!("({} = {})", serial(x), num_lit(*n)),
+        (ExprKind::Text(t), _) if t.is_empty() || (wildcards && t.contains(['*', '?', '~'])) => return None,
+        (ExprKind::Text(t), Ty::Text) => format!("(upper({x}) = upper({}))", lit(t)),
+        (ExprKind::Bool(true), Ty::Bool) => format!("({x} = TRUE)"),
+        (ExprKind::Number(_) | ExprKind::Text(_) | ExprKind::Bool(true), _) => "FALSE".to_string(),
+        _ => return None,
+    };
+    Some(match xe { Some(e) => format!("({e} IS NULL AND {test})"), None => test })
+}
+
 /// Length-prefixed concatenation, so distinct tuples never share an encoding.
 fn combine(parts: &[String]) -> String {
     if parts.len() == 1 {

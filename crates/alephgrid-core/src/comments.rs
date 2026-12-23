@@ -184,15 +184,23 @@ impl Workbook {
     /// deleted (`count < 0`) at `at` on a sheet. Comments on deleted cells go with them.
     pub fn shift_comments(&mut self, sheet: u32, axis: Axis, at: u32, count: i64) -> Result<()> {
         let key = self.sheet_key(sheet)?;
-        let col = if axis == Axis::Rows { "row_ix" } else { "col_ix" };
+        let set = if axis == Axis::Rows { "row_ix" } else { "col_ix" };
+        // Ordinary rows move beside a table; the table's own cells stay where they are.
+        let mut keep = String::new();
+        if axis == Axis::Rows {
+            for (_, first, end) in self.table_spans(sheet)? {
+                keep += &format!("NOT (col_ix >= {first} AND col_ix < {end}) AND ");
+            }
+        }
+        let col = format!("{keep}{set}");
         self.mutating("shift_comments", None, |wb| {
             ensure(&wb.conn)?;
             if count < 0 {
                 let end = at as i64 - count;
-                wb.conn.execute(&format!("DELETE FROM _rf_comments WHERE sheet = ? AND {col} >= ? AND {col} < ?"), duckdb::params![key, at as i64, end])?;
-                wb.conn.execute(&format!("UPDATE _rf_comments SET {col} = {col} + ? WHERE sheet = ? AND {col} >= ?"), duckdb::params![count, key, end])?;
+                wb.conn.execute(&format!("DELETE FROM _rf_comments WHERE sheet = ? AND {col} >= ? AND {set} < ?"), duckdb::params![key, at as i64, end])?;
+                wb.conn.execute(&format!("UPDATE _rf_comments SET {set} = {set} + ? WHERE sheet = ? AND {col} >= ?"), duckdb::params![count, key, end])?;
             } else {
-                wb.conn.execute(&format!("UPDATE _rf_comments SET {col} = {col} + ? WHERE sheet = ? AND {col} >= ?"), duckdb::params![count, key, at as i64])?;
+                wb.conn.execute(&format!("UPDATE _rf_comments SET {set} = {set} + ? WHERE sheet = ? AND {col} >= ?"), duckdb::params![count, key, at as i64])?;
             }
             Ok(())
         })
@@ -243,26 +251,23 @@ impl Workbook {
         if steps.is_empty() {
             return Ok(());
         }
-        let note = if steps.len() == 1 { serde_json::to_string(&steps[0])? } else { serde_json::to_string(&steps)? };
-        self.sheets().note_step(note);
+        self.note_part(crate::steps::Part::Comments { steps });
         Ok(())
     }
 
-    /// After undoing (or redoing) a step with a comment note: put the comments where they
-    /// were before (or after) it. Comments added since stay; text edited since is kept.
-    pub fn restore_comment_step(&mut self, note: &str, undo: bool) -> Result<()> {
-        // One sheet's anchors, or (a cut to another sheet) several.
-        let steps: Vec<AnchorStep> = if note.trim_start().starts_with('[') { serde_json::from_str(note)? } else { vec![serde_json::from_str(note)?] };
+    /// After undoing (or redoing) a step that moved comments: put them where they were before
+    /// (or after) it. Comments added since stay; text edited since is kept.
+    pub(crate) fn restore_comment_step(&mut self, steps: &[AnchorStep], undo: bool) -> Result<()> {
         self.mutating("restore_comments", None, |wb| {
             ensure(&wb.conn)?;
             // Removals first: a comment moving between sheets leaves one before it lands on the other.
-            for step in &steps {
+            for step in steps {
                 let (target, other) = if undo { (&step.before, &step.after) } else { (&step.after, &step.before) };
                 for c in other.iter().filter(|c| !target.iter().any(|t| t.id == c.id)) {
                     wb.conn.execute("DELETE FROM _rf_comments WHERE id = ? AND sheet = ?", duckdb::params![c.id, step.key])?;
                 }
             }
-            for step in &steps {
+            for step in steps {
                 let target = if undo { &step.before } else { &step.after };
                 let key = step.key;
                 for c in target {
@@ -281,9 +286,9 @@ impl Workbook {
     }
 }
 
-/// Comment anchors around one sheet change (kept with its undo step).
-#[derive(Serialize, Deserialize)]
-struct AnchorStep {
+/// Comment anchors around one sheet change (part of its undo step).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct AnchorStep {
     key: i64,
     before: Vec<CellComment>,
     after: Vec<CellComment>,

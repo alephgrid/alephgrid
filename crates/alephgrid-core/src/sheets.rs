@@ -10,7 +10,7 @@ use ironcalc::base::cell::CellValue;
 use ironcalc::base::formatter::dates::from_excel_date;
 use ironcalc::base::formatter::lexer::is_likely_date_number_format;
 use ironcalc::base::types::CellType;
-use ironcalc::base::UserModel;
+use ironcalc::base::{StepCell, StepDiffs, UserModel};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -18,14 +18,17 @@ mod editing;
 mod find;
 mod format;
 mod layout;
-pub use layout::{Axis, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT};
+pub(crate) mod series;
+pub use layout::{Axis, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
 pub use find::{SheetMatches, SheetSearch, SortBy};
 mod links;
 mod r1c1;
+pub(crate) mod trace;
+pub(crate) mod weblinks;
 pub use format::{CellStyle, StyledCell, StylePatch};
 pub(crate) use format::is_hex_color;
 pub use links::{Anchor, SlotCell, LINK_SHEET, MAX_SPILL_CELLS};
-pub(crate) use links::{slot_input, slot_of};
+pub(crate) use links::{mentions_link_sheet, slot_input, slot_of, BLANK_CELL, BLOCK_SHEET, POINT_COLUMN};
 pub use editing::{CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedCell, PasteMode};
 
 const LANG: &str = "en";
@@ -40,6 +43,9 @@ pub const MAX_CONVERT_CELLS: u64 = 20_000_000;
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct SheetInfo {
     pub index: u32,
+    /// The sheet's stable id: it stays when sheets are moved, renamed or deleted.
+    #[serde(default)]
+    pub id: u32,
     pub name: String,
     /// Used range, 0-based exclusive bounds.
     pub rows: u32,
@@ -59,6 +65,11 @@ pub struct SheetInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub color: Option<String>,
+    /// The tables in this sheet, left to right. Only the list of all sheets (`sheets`) has
+    /// them; replies about one sheet leave the field out, meaning nothing about them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tables: Option<Vec<crate::sheettables::SheetTableInfo>>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS)]
@@ -77,16 +88,29 @@ pub struct SheetCell(pub String, pub Align, #[serde(default, skip_serializing_if
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct SheetBlock {
     pub row_start: u32,
-    /// `rows[i][j]` is `null` for empty cells.
+    /// `rows[i][j]` is the cell in sheet column `column_start + j`, `null` when empty.
     #[ts(type = "(SheetCell | null)[][]")]
     pub rows: Vec<Vec<Option<SheetCell>>>,
     /// As [`SheetInfo::layout`]: the layout these addresses were read at.
     #[serde(default)]
     pub layout: u64,
-    /// Cells of this block whose style is not the default (S.01), empty cells included.
+    #[serde(default)]
+    pub column_start: u32,
+    /// Cells of this block whose style is not the default (S.01), empty cells included, by
+    /// their row and column in the sheet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<StyledCell>>")]
     pub styles: Vec<StyledCell>,
+    /// Cells of this block, as `[row, column]` in the sheet, that show an earlier result
+    /// while a new one is calculated (see `recalc.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<(u32, u32)>>")]
+    pub stale: Vec<(u32, u32)>,
+    /// Numbers their text does not tell exactly (a format rounds or dresses them), as
+    /// `[row, column, number]`: colour rules and bars go by them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<(u32, u32, f64)>>")]
+    pub numbers: Vec<(u32, u32, f64)>,
 }
 
 #[derive(Debug, Clone, Deserialize, TS)]
@@ -107,7 +131,8 @@ pub struct SheetInput {
 pub struct Sheets {
     model: Option<UserModel<'static>>,
     /// IronCalc keeps one history entry per primitive change; these group them into
-    /// user-level steps so one paste is one undo.
+    /// user-level steps so one paste is one undo. They cover the change in progress: once it
+    /// is made, the workbook takes its entries into the undo log (see `steps.rs`).
     undo_groups: Vec<u32>,
     redo_groups: Vec<u32>,
     /// Bumped whenever the model is about to change (after validation), so a caller can
@@ -119,24 +144,22 @@ pub struct Sheets {
     /// Table cells made by copying one (fill, drag fill, paste) and not yet stored: the
     /// workbook stores them with these slots in the same change (see `take_copied_table_cells`).
     copied_table_cells: Vec<(u32, String)>,
-    /// Who made each undo and redo step, parallel to the groups (see [`Sheets::begin`]).
-    undo_actors: Vec<Option<String>>,
-    redo_actors: Vec<Option<String>>,
-    /// A stable id per undo and redo step, parallel to the groups, so the workbook can attach
-    /// what it must restore beside the cells (comment anchors, S.11) to a step.
-    undo_ids: Vec<u64>,
-    redo_ids: Vec<u64>,
-    /// Whether each undo and redo step moved rows, columns, cells or sheets (changed a
-    /// layout), parallel to the groups. Taking back a step that moved nothing leaves the
-    /// layouts alone, so positional changes made right after it are not refused.
-    undo_moves: Vec<bool>,
-    redo_moves: Vec<bool>,
+    /// Why table cells show `#CALC!`, by slot.
+    refusals: std::collections::HashMap<u32, String>,
+    /// Table cells whose result is out of date, by slot (see `recalc.rs`).
+    waiting: std::collections::HashSet<u32>,
+    /// Them and every cell that reads one, worked out when asked (see `trace.rs`).
+    waiting_cells: std::sync::OnceLock<std::collections::HashSet<(u32, i32, i32)>>,
+    /// Where the Tables are and the names pointing into them (see `reads_table_area`).
+    table_areas: Vec<(String, u32, u32)>,
+    table_names: Vec<String>,
     /// The layouts when the change in progress began (see [`Sheets::begin`]).
     layouts_at_begin: Vec<u64>,
-    next_step: u64,
-    step_notes: std::collections::HashMap<u64, String>,
-    /// The actor and revision of the change in progress.
-    actor: Option<String>,
+    /// The sheets' stable ids then.
+    ids_at_begin: Vec<u32>,
+    /// The change in progress made or dropped the model as a whole: no step describes that.
+    replaced: bool,
+    /// The revision of the change in progress.
     stamp: u64,
     /// [`SheetInfo::layout`] of every worksheet, by index (the hidden link sheet included).
     layouts: Vec<u64>,
@@ -144,6 +167,16 @@ pub struct Sheets {
     external: Option<ironcalc::base::external::ExternalHook>,
     /// Set from outside (a deadline or cancel) to stop a running evaluation (SEC.07).
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// What one change did to the sheet model, for the undo log.
+#[derive(Default)]
+pub(crate) struct SheetChange {
+    pub diffs: StepDiffs,
+    /// Sheets, by stable id, whose rows, columns or cells (or index) moved.
+    pub moved: std::collections::BTreeSet<u32>,
+    /// The model was made, adopted from a file, or dropped as a whole.
+    pub replaced: bool,
 }
 
 /// A sheet column converted for a table: its inferred SQL type and canonical text values.
@@ -166,16 +199,14 @@ impl Sheets {
             changes: 0,
             table_cells: Default::default(),
             copied_table_cells: Vec::new(),
-            undo_actors: vec![],
-            undo_moves: vec![],
-            redo_moves: vec![],
+            refusals: Default::default(),
+            waiting: Default::default(),
+            waiting_cells: Default::default(),
+            table_areas: Vec::new(),
+            table_names: Vec::new(),
             layouts_at_begin: vec![],
-            redo_actors: vec![],
-            undo_ids: vec![],
-            redo_ids: vec![],
-            next_step: 1,
-            step_notes: Default::default(),
-            actor: None,
+            ids_at_begin: vec![],
+            replaced: false,
             stamp: 0,
             layouts: vec![],
             external: None,
@@ -203,6 +234,7 @@ impl Sheets {
             // Nothing reads the engine's queue of changes for a remote copy: keep none (SEC.12).
             m.set_queue_changes(false);
         }
+        self.guard_tables();
     }
 
     /// Evaluate every formula again (worker results arrived). No input changes, nothing
@@ -219,57 +251,55 @@ impl Sheets {
         }
     }
 
-    /// Start a change made by `actor` that will commit as revision `stamp`.
-    pub fn begin(&mut self, stamp: u64, actor: Option<String>) {
+    /// Start a change that will commit as revision `stamp`.
+    pub fn begin(&mut self, stamp: u64) {
         if let Some(c) = &self.cancel {
             c.store(false, std::sync::atomic::Ordering::SeqCst);
         }
-        self.sync_history();
-        self.actor = actor;
+        self.forget_history();
         self.stamp = stamp;
+        self.replaced = false;
         self.layouts_at_begin = self.layouts.clone();
+        self.ids_at_begin = self.sheet_ids();
     }
 
-    /// After a change: attribute new undo steps and give new worksheets a layout.
+    /// After a change: give new worksheets a layout.
     pub fn finish(&mut self) {
-        // Layouts first, so a worksheet added by the change counts as a move of its step.
         self.settle_layouts();
-        self.sync_history();
     }
 
-    fn sync_history(&mut self) {
-        self.undo_actors.truncate(self.undo_groups.len());
-        while self.undo_actors.len() < self.undo_groups.len() {
-            self.undo_actors.push(self.actor.clone());
+    /// What the change in progress did, taken out of the engine's history for the undo log.
+    pub(crate) fn take_step(&mut self) -> SheetChange {
+        self.undo_groups.clear();
+        self.redo_groups.clear();
+        let before = std::mem::take(&mut self.ids_at_begin);
+        let diffs = match self.model.as_mut() {
+            Some(m) if !self.replaced => m.take_step(before.clone()),
+            _ => StepDiffs::default(),
+        };
+        let was: std::collections::HashMap<u32, u64> = before.into_iter().zip(self.layouts_at_begin.iter().copied()).collect();
+        let moved = self.sheet_ids().into_iter().zip(self.layouts.iter()).filter(|(id, l)| was.get(id).is_some_and(|w| w != *l)).map(|(id, _)| id).collect();
+        SheetChange { diffs, moved, replaced: self.replaced }
+    }
+
+    /// Undo or redo a step of the log. `moves`: it moves rows, columns, cells or sheets, so
+    /// addresses read before now name other content.
+    pub(crate) fn replay(&mut self, diffs: &StepDiffs, undo: bool, moves: bool) -> Result<()> {
+        self.model_mut()?.replay_step(diffs, undo).map_err(|e| anyhow!(crate::Conflict::moved(e)))?;
+        if moves {
+            self.moved_all();
         }
-        self.redo_actors.truncate(self.redo_groups.len());
-        while self.redo_actors.len() < self.redo_groups.len() {
-            self.redo_actors.push(self.actor.clone());
-        }
-        self.undo_ids.truncate(self.undo_groups.len());
-        while self.undo_ids.len() < self.undo_groups.len() {
-            self.undo_ids.push(self.next_step);
-            self.next_step += 1;
-        }
-        self.redo_ids.truncate(self.redo_groups.len());
-        while self.redo_ids.len() < self.redo_groups.len() {
-            self.redo_ids.push(self.next_step);
-            self.next_step += 1;
-        }
-        // A new step moved something when the change changed a layout.
-        let moved = self.layouts != self.layouts_at_begin;
-        self.undo_moves.truncate(self.undo_groups.len());
-        while self.undo_moves.len() < self.undo_groups.len() {
-            self.undo_moves.push(moved);
-        }
-        self.redo_moves.truncate(self.redo_groups.len());
-        while self.redo_moves.len() < self.redo_groups.len() {
-            self.redo_moves.push(true);
-        }
-        if self.step_notes.len() > self.undo_ids.len() + self.redo_ids.len() {
-            let live: std::collections::HashSet<u64> = self.undo_ids.iter().chain(&self.redo_ids).copied().collect();
-            self.step_notes.retain(|k, _| live.contains(k));
-        }
+        Ok(())
+    }
+
+    /// Marks of what cells hold now (see `UserModel::cell_marks`). A table cell has two forms
+    /// of the same reference, by the shape of its result.
+    pub(crate) fn cell_marks(&self, cells: &[(StepCell, bool)]) -> Vec<u64> {
+        let Some(m) = &self.model else { return vec![0; cells.len()] };
+        m.cell_marks(cells, |text| match links::slot_of(&text) {
+            Some(slot) => links::slot_input(slot, false),
+            None => text,
+        })
     }
 
     fn worksheet_count(&self) -> usize {
@@ -329,57 +359,15 @@ impl Sheets {
         Ok(())
     }
 
-    /// Undo and redo take back only the caller's own step: refuse when the step is someone
-    /// else's.
-    fn check_owner(&self, owner: Option<&Option<String>>, what: &str) -> Result<()> {
-        if let (Some(Some(owner)), Some(me)) = (owner, &self.actor) {
-            if owner != me {
-                bail!(crate::Conflict::values(format!("the last sheet change was made by someone else; you can only {what} your own changes")));
-            }
-        }
-        Ok(())
-    }
-
     /// Record that the last user operation added `entries` IronCalc history entries.
     fn record(&mut self, entries: u32) {
         if entries > 0 {
             self.undo_groups.push(entries);
             self.redo_groups.clear();
         }
-        self.trim_history();
     }
 
-    /// Keep the undo history within [`crate::limits::SHEET_UNDO_STEPS`] steps and
-    /// [`crate::limits::SHEET_UNDO_ENTRIES`] cell changes, forgetting the oldest (SEC.12).
-    fn trim_history(&mut self) {
-        let mut dropped = false;
-        while self.undo_groups.len() > 1
-            && (self.undo_groups.len() > crate::limits::SHEET_UNDO_STEPS
-                || self.undo_groups.iter().map(|&n| n as usize).sum::<usize>() > crate::limits::SHEET_UNDO_ENTRIES)
-        {
-            self.undo_groups.remove(0);
-            if !self.undo_actors.is_empty() {
-                self.undo_actors.remove(0);
-            }
-            if !self.undo_moves.is_empty() {
-                self.undo_moves.remove(0);
-            }
-            if !self.undo_ids.is_empty() {
-                let id = self.undo_ids.remove(0);
-                self.step_notes.remove(&id);
-            }
-            dropped = true;
-        }
-        if dropped {
-            let kept: usize = self.undo_groups.iter().map(|&n| n as usize).sum();
-            if let Some(m) = self.model.as_mut() {
-                let extra = m.undo_len().saturating_sub(kept);
-                m.forget_oldest_undo(extra);
-            }
-        }
-    }
-
-    /// Undo steps the engine keeps (for tests of the trim).
+    /// Undo steps the engine keeps (none between changes: the undo log has them).
     #[cfg(test)]
     pub fn engine_undo_len(&self) -> usize {
         self.model.as_ref().map(|m| m.undo_len()).unwrap_or(0)
@@ -399,7 +387,7 @@ impl Sheets {
         self.model.as_ref().is_some_and(|m| m.get_model().workbook.defined_names.iter().any(|n| n.name.eq_ignore_ascii_case(&d.name) && n.sheet_id.is_none() && n.formula == crate::functions::canonical_lambda(d)) && !m.get_model().workbook.defined_names.iter().any(|n| n.name.eq_ignore_ascii_case(&d.name) && n.sheet_id.is_some()))
     }
 
-    /// Registry changes clear cell undo history so undo cannot change a function pin.
+    /// Registry changes stay out of the undo log so undo cannot change a function pin.
     pub fn install_function(&mut self, d: &crate::functions::FunctionDefinition) -> Result<()> {
         if self.model.as_ref().is_some_and(|m| m.get_model().workbook.defined_names.iter().any(|n| n.name.eq_ignore_ascii_case(&d.name) && n.sheet_id.is_some())) {
             bail!("sheet-local imported name conflicts with workbook function {}", d.name);
@@ -412,11 +400,67 @@ impl Sheets {
         if exists { model.update_defined_name(&d.name, None, &d.name, None, &formula).map_err(|e| anyhow!(e))?; }
         else { model.new_defined_name(&d.name, None, &formula).map_err(|e| anyhow!(e))?; }
         model.evaluate();
-        // The engine's history would otherwise keep steps no undo group reaches (SEC.12).
-        model.clear_history();
-        self.undo_groups.clear(); self.undo_ids.clear(); self.redo_ids.clear(); self.redo_groups.clear();
-        self.undo_actors.clear(); self.redo_actors.clear();
+        self.forget_history();
         Ok(())
+    }
+
+    /// Take a formula function's name out of the sheets.
+    pub(crate) fn remove_function(&mut self, name: &str) -> Result<()> {
+        let Some(found) = self.model.as_ref().and_then(|m| m.get_model().workbook.defined_names.iter().find(|n| n.name.eq_ignore_ascii_case(name) && n.sheet_id.is_none()).map(|n| n.name.clone())) else {
+            return Ok(());
+        };
+        let model = self.model_mut()?;
+        model.delete_defined_name(&found, None).map_err(|e| anyhow!(e))?;
+        model.evaluate();
+        self.forget_history();
+        Ok(())
+    }
+
+    /// Defined names, other than `name` itself, whose formula calls it.
+    pub(crate) fn names_using(&self, name: &str) -> Vec<String> {
+        let Ok(m) = self.model() else { return vec![] };
+        m.get_model().workbook.defined_names.iter().filter(|n| !n.name.eq_ignore_ascii_case(name) && crate::functions::formula_calls(&n.formula, name)).map(|n| n.name.clone()).collect()
+    }
+
+    /// Cells calling `name` on sheets a person hid (Alephgrid's own hidden sheets hold only
+    /// copies of what stands in visible cells).
+    pub(crate) fn hidden_cells_using(&self, name: &str) -> usize {
+        let Ok(m) = self.model() else { return 0 };
+        let mut n = 0;
+        for (i, p) in m.get_worksheets_properties().iter().enumerate() {
+            if p.state == "visible" || p.name == LINK_SHEET || p.name.starts_with(links::SPILL_PREFIX) {
+                continue;
+            }
+            let Ok(sheet) = m.get_model().workbook.worksheet(i as u32) else { continue };
+            n += sheet.sheet_data.cells().filter(|(row, column, _)| m.get_cell_content(i as u32, *row, *column).is_ok_and(|c| c.starts_with('=') && crate::functions::formula_calls(&c, name))).count();
+        }
+        n
+    }
+
+    /// Forget what the engine recorded of the change in progress.
+    fn forget_history(&mut self) {
+        if let Some(m) = self.model.as_mut() {
+            m.clear_history();
+        }
+        self.undo_groups.clear();
+        self.redo_groups.clear();
+    }
+
+    /// Add the sheet a new table lives in, after the others, and return its stable id.
+    pub(crate) fn add_table_sheet(&mut self, table: &str) -> Result<u32> {
+        let mut taken: Vec<String> = self.model.as_ref().map(|m| m.get_worksheets_properties().into_iter().map(|p| p.name).collect()).unwrap_or_default();
+        let sheet = self.create(&crate::xlsx::sheet_name(table, &mut taken))?;
+        self.sheet_id(sheet.index)
+    }
+
+    /// The stable id of every worksheet, by index (hidden ones included).
+    pub(crate) fn sheet_ids(&self) -> Vec<u32> {
+        self.every_sheet().into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Id and name of every sheet by index, hidden ones included ([`Self::list`] leaves them out).
+    pub(crate) fn every_sheet(&self) -> Vec<(u32, String)> {
+        self.model.as_ref().map(|m| m.get_model().workbook.worksheets.iter().map(|w| (w.sheet_id, w.name.clone())).collect()).unwrap_or_default()
     }
 
     /// The result of calling `d` with `args` as cell inputs, as displayed, and its kind.
@@ -457,7 +501,7 @@ impl Sheets {
         self.model.as_ref().map(|m| m.to_bytes())
     }
 
-    fn model(&self) -> Result<&UserModel<'static>> {
+    pub(crate) fn model(&self) -> Result<&UserModel<'static>> {
         self.model.as_ref().ok_or_else(|| anyhow!("this workbook has no sheets"))
     }
 
@@ -471,6 +515,7 @@ impl Sheets {
 
     fn model_mut(&mut self) -> Result<&mut UserModel<'static>> {
         self.changes += 1;
+        self.waiting_cells.take();
         self.clear_cancel();
         self.attach();
         self.model.as_mut().ok_or_else(|| anyhow!("this workbook has no sheets"))
@@ -502,7 +547,8 @@ impl Sheets {
                 let frozen_columns = ws.map(|w| w.frozen_columns.max(0) as u32).unwrap_or(0);
                 let frozen_rows = ws.map(|w| w.frozen_rows.max(0) as u32).unwrap_or(0);
                 let color = ws.and_then(|w| format::rgb(&w.color));
-                SheetInfo { index: i as u32, name: p.name, rows, columns, layout: self.layout_of(i as u32), frozen_columns, frozen_rows, color }
+                let id = ws.map(|w| w.sheet_id).unwrap_or(0);
+                SheetInfo { index: i as u32, id, name: p.name, rows, columns, layout: self.layout_of(i as u32), frozen_columns, frozen_rows, color, tables: None }
             })
             .collect()
     }
@@ -519,7 +565,8 @@ impl Sheets {
             None => {
                 self.model = Some(UserModel::new_empty("workbook", "en", "UTC", LANG).map_err(|e| anyhow!(e))?);
                 self.attach();
-                self.undo_groups.clear(); self.undo_ids.clear(); self.redo_ids.clear();
+                self.replaced = true;
+                self.undo_groups.clear();
                 self.redo_groups.clear();
                 self.moved_all();
                 0
@@ -584,10 +631,15 @@ impl Sheets {
     pub fn delete(&mut self, index: u32) -> Result<()> {
         self.check_index(index)?;
         if self.list().len() == 1 {
+            let hidden = self.hidden_sheets().len();
+            if hidden > 0 {
+                bail!("this is the last sheet shown, and deleting it would also delete {}; show one of them first", if hidden == 1 { "a hidden sheet".into() } else { format!("{hidden} hidden sheets") });
+            }
             // IronCalc needs at least one worksheet; drop the whole model instead.
             self.changes += 1;
             self.model = None;
-            self.undo_groups.clear(); self.undo_ids.clear(); self.redo_ids.clear();
+            self.replaced = true;
+            self.undo_groups.clear();
             self.redo_groups.clear();
             self.layouts.clear();
             return Ok(());
@@ -606,33 +658,43 @@ impl Sheets {
     }
 
     pub fn fetch(&self, index: u32, row_start: u32, row_count: u32, column_count: u32) -> Result<SheetBlock> {
+        self.fetch_from(index, row_start, row_count, 0, column_count)
+    }
+
+    /// The cells of a range; rows and columns past the grid's edge are left out.
+    pub fn fetch_from(&self, index: u32, row_start: u32, row_count: u32, column_start: u32, column_count: u32) -> Result<SheetBlock> {
         self.check_index(index)?;
         let m = self.model()?;
         let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         // Clamp before allocating: rows by the fetch limits for this width, the range at
         // the grid's edge.
-        let columns = column_count.min(MAX_COLUMNS);
+        let columns = column_count.min(MAX_COLUMNS.saturating_sub(column_start));
         let row_count = crate::limits::fetch_rows(row_count as u64, columns as usize) as u32;
         let end = row_start.saturating_add(row_count).min(MAX_ROWS);
         let mut rows = Vec::with_capacity(end.saturating_sub(row_start) as usize);
         let mut styles = Vec::new();
+        let mut stale = Vec::new();
+        let mut numbers = Vec::new();
+        let waiting = self.waiting_cells();
         for r in row_start..end {
             let mut out: Vec<Option<SheetCell>> = Vec::new();
             let mut any = false;
             for (c, _) in ws.sheet_data.cells_in_row(r as i32 + 1) {
-                let ci = (c - 1) as u32;
-                if ci >= columns {
-                    continue;
-                }
+                let column = (c - 1) as u32;
+                let Some(ci) = column.checked_sub(column_start).filter(|i| *i < columns) else { continue };
                 let (row, col) = (r as i32 + 1, c);
                 if let Ok(st) = m.get_cell_style(index, row, col) {
                     let style = CellStyle::of(&st);
                     if !style.is_default() {
-                        styles.push(StyledCell { row: r, column: ci, style });
+                        styles.push(StyledCell { row: r, column, style });
                     }
                 }
                 let display = m.get_formatted_cell_value(index, row, col).unwrap_or_default();
-                let input = self.shown_input(index, m.get_cell_content(index, row, col).unwrap_or_default());
+                let content = m.get_cell_content(index, row, col).unwrap_or_default();
+                if !waiting.is_empty() && waiting.contains(&(index, row, col)) {
+                    stale.push((r, column));
+                }
+                let input = self.shown_input(index, content);
                 if display.is_empty() && input.is_empty() {
                     continue;
                 }
@@ -641,6 +703,13 @@ impl Sheets {
                     Ok(CellType::LogicalValue) | Ok(CellType::ErrorValue) => Align::Center,
                     _ => Align::Left,
                 };
+                if matches!(align, Align::Right) {
+                    if let Ok(ironcalc::base::cell::CellValue::Number(n)) = m.get_model().get_cell_value_by_index(index, row, col) {
+                        if display.parse::<f64>().ok() != Some(n) {
+                            numbers.push((r, column, n));
+                        }
+                    }
+                }
                 let input = (input != display).then_some(input);
                 // Rows are only as wide as their last cell; the client pads.
                 if out.len() <= ci as usize {
@@ -651,13 +720,22 @@ impl Sheets {
             }
             rows.push(if any { out } else { vec![] });
         }
-        Ok(SheetBlock { row_start, rows, layout: self.layout_of(index), styles })
+        Ok(SheetBlock { row_start, rows, layout: self.layout_of(index), column_start, styles, stale, numbers })
     }
 
     /// Write cell inputs as one undoable step. Every coordinate is validated before the
     /// first change; if IronCalc still fails part-way, the caller (`Workbook::with_sheets`)
     /// restores the last saved model, so a batch is all-or-nothing.
     pub fn set(&mut self, index: u32, inputs: &[SheetInput]) -> Result<()> {
+        // Whatever points into a Table must have become a slot (`Workbook::set_sheet_cells`):
+        // the sheet engine would read blanks there. Copies, imports and replaced text are
+        // looked through afterwards (`Workbook::sync_links`).
+        #[cfg(debug_assertions)]
+        if let Ok(info) = self.info(index) {
+            for i in inputs {
+                debug_assert!(!self.reads_table_area(&info.name, &i.value), "an unrouted formula reached the sheet engine: {}", i.value);
+            }
+        }
         self.set_inputs(index, inputs, &[])
     }
 
@@ -708,7 +786,6 @@ impl Sheets {
             }
             m.evaluate();
             self.redo_groups.clear();
-            self.redo_actors.clear();
             bail!(crate::limits::TooLarge(format!("this edit was not applied: {reason}")));
         }
         self.record(entries);
@@ -750,7 +827,7 @@ impl Sheets {
             .map(|(i, _)| SheetInput { value: format!("'{}", i.value), base: None, ..i.clone() })
             .collect();
         if !fix.is_empty() {
-            self.set(index, &fix)?;
+            self.set_inputs(index, &fix, &[])?;
             // Both writes form one user step.
             let second = self.undo_groups.pop().unwrap_or(0);
             if let Some(first) = self.undo_groups.last_mut() {
@@ -781,78 +858,26 @@ impl Sheets {
         Ok(())
     }
 
-    /// The id of the step the next undo takes back (after [`Sheets::finish`]).
-    pub fn undo_step(&self) -> Option<u64> {
-        self.undo_ids.last().copied().filter(|_| self.undo_ids.len() == self.undo_groups.len())
-    }
-
-    /// The id of the step the next redo puts back.
-    pub fn redo_step(&self) -> Option<u64> {
-        self.redo_ids.last().copied().filter(|_| self.redo_ids.len() == self.redo_groups.len())
-    }
-
-    /// Attach what the workbook restores beside the cells to the last step (see
-    /// [`Sheets::undo_step`]).
-    pub fn note_step(&mut self, note: String) {
-        self.sync_history();
-        if let Some(id) = self.undo_ids.last().copied() {
-            self.step_notes.insert(id, note);
-        }
-    }
-
-    pub fn step_note(&self, id: u64) -> Option<&String> {
-        self.step_notes.get(&id)
-    }
-
-    /// Take back the last step, if it was the caller's (see [`Sheets::begin`]). Steps are
-    /// shared by everyone editing the workbook; someone else's last step blocks undo
-    /// until they take it back themselves.
+    /// Take back the last group of the change in progress. Steps already made are undone
+    /// through the workbook's undo log (`Workbook::undo_step`).
     pub fn undo(&mut self) -> Result<bool> {
-        self.sync_history();
-        let Some(&n) = self.undo_groups.last() else { return Ok(false) };
-        self.check_owner(self.undo_actors.last(), "undo")?;
-        self.undo_groups.pop();
-        let owner = self.undo_actors.pop().flatten();
-        let id = self.undo_ids.pop();
-        // Unknown counts as moved: the safe answer.
-        let moves = self.undo_moves.pop().unwrap_or(true);
-        let m = self.model_mut()?;
-        for _ in 0..n {
-            m.undo().map_err(|e| anyhow!(e))?;
-        }
-        m.evaluate();
-        self.redo_groups.push(n);
-        self.redo_actors.push(owner);
-        if let Some(id) = id { self.redo_ids.push(id); }
-        self.redo_moves.push(moves);
-        // Taking back a step that moved rows, columns, cells or sheets moves them again;
-        // one that only changed values or formats leaves every address where it was.
-        if moves {
-            self.moved_all();
-        }
-        Ok(true)
+        self.replay_group(true)
     }
 
     pub fn redo(&mut self) -> Result<bool> {
-        self.sync_history();
-        let Some(&n) = self.redo_groups.last() else { return Ok(false) };
-        self.check_owner(self.redo_actors.last(), "redo")?;
-        self.redo_groups.pop();
-        let owner = self.redo_actors.pop().flatten();
-        let id = self.redo_ids.pop();
-        let moves = self.redo_moves.pop().unwrap_or(true);
+        self.replay_group(false)
+    }
+
+    fn replay_group(&mut self, undo: bool) -> Result<bool> {
+        let from = if undo { &mut self.undo_groups } else { &mut self.redo_groups };
+        let Some(n) = from.pop() else { return Ok(false) };
         let m = self.model_mut()?;
         for _ in 0..n {
-            m.redo().map_err(|e| anyhow!(e))?;
+            if undo { m.undo() } else { m.redo() }.map_err(|e| anyhow!(e))?;
         }
         m.evaluate();
-        self.undo_groups.push(n);
-        self.undo_actors.push(owner);
-        if let Some(id) = id { self.undo_ids.push(id); }
-        self.undo_moves.push(moves);
-        if moves {
-            self.moved_all();
-        }
+        if undo { &mut self.redo_groups } else { &mut self.undo_groups }.push(n);
+        self.moved_all();
         Ok(true)
     }
 
@@ -903,13 +928,21 @@ impl Sheets {
     /// is adopted as-is (styles kept); otherwise cell inputs are copied into new sheets.
     /// Returns the new sheets and plain-language notes about what did not come across.
     pub fn import_xlsx(&mut self, path: &std::path::Path) -> Result<(Vec<SheetInfo>, Vec<String>)> {
+        self.import_xlsx_sheets(path, None)
+    }
+
+    /// [`Sheets::import_xlsx`], bringing in only the sheets named in `only`. A formula that
+    /// reads a sheet that was left out shows `#REF!`; the notes say so.
+    pub fn import_xlsx_sheets(&mut self, path: &std::path::Path, only: Option<&[String]>) -> Result<(Vec<SheetInfo>, Vec<String>)> {
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "import".into());
         let bytes = std::fs::read(path)?;
         check_xlsx_size(&bytes)?;
         let mut warnings = xlsx_part_warnings(&bytes);
-        let workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", "UTC")
+        let bytes = crate::xlsxparts::without_comments(&bytes)?.unwrap_or(bytes);
+        let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", "UTC")
             .map_err(|e| anyhow!("could not read xlsx: {e}"))?;
         drop(bytes);
+        weblinks::drop_script_links(&mut workbook);
         let cells: usize = workbook.worksheets.iter().map(|w| w.sheet_data.cells().count()).sum();
         if cells > crate::limits::XLSX_MAX_CELLS {
             bail!(crate::limits::TooLarge(format!(
@@ -917,7 +950,11 @@ impl Sheets {
                 crate::limits::XLSX_MAX_CELLS
             )));
         }
-        let imported = ironcalc::base::Model::from_workbook(workbook, LANG).map_err(|e| anyhow!(e))?;
+        check_shared_text(&workbook)?;
+        let mut imported = ironcalc::base::Model::from_workbook(workbook, LANG).map_err(|e| anyhow!(e))?;
+        if let Some(only) = only {
+            warnings.extend(keep_sheets(&mut imported, only)?);
+        }
         let mut imported = UserModel::from_model(imported);
         imported.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, self.cancel.clone());
         imported.evaluate();
@@ -929,7 +966,8 @@ impl Sheets {
             self.changes += 1;
             self.model = Some(imported);
             self.attach();
-            self.undo_groups.clear(); self.undo_ids.clear(); self.redo_ids.clear();
+            self.replaced = true;
+            self.undo_groups.clear();
             self.redo_groups.clear();
             self.moved_all();
             return Ok((self.list(), warnings));
@@ -967,7 +1005,7 @@ impl Sheets {
                     }
                 }
             }
-            self.set(target, &inputs)?;
+            self.set_inputs(target, &inputs, &[])?;
             created.push(self.info(target)?);
         }
         // The whole import is one undo step.
@@ -975,6 +1013,12 @@ impl Sheets {
         self.record(total);
         warnings.push("Cell values and formulas were copied into new sheets; formatting is kept only when importing into a workbook without sheets.".into());
         Ok((created, warnings))
+    }
+
+    /// The names in the file of the sheets an import brings in, in the order it returns them.
+    pub(crate) fn names_in_xlsx(path: &std::path::Path, only: Option<&[String]>) -> Result<Vec<String>> {
+        let names = crate::xlsxparts::sheet_names(path)?;
+        Ok(names.into_iter().filter(|n| only.is_none_or(|o| o.contains(n)) || n == crate::xlsx::RECORD_SHEET).collect())
     }
 
     /// The sheets an .xlsx file would add, and its compatibility notes, without importing.
@@ -1135,10 +1179,6 @@ impl Sheets {
         let _ = std::fs::remove_file(&path);
         let mut notes = notes?;
         let m = self.model()?;
-        let catalog: serde_json::Value = serde_json::from_str(include_str!("../data/function_catalog.json"))?;
-        let not_excel: Vec<String> = catalog["functions"].as_array().into_iter().flatten()
-            .filter(|f| f["sheet_status"] == "registered" && !f["sources"].as_array().is_some_and(|s| s.iter().any(|x| x == "excel")))
-            .filter_map(|f| f["name"].as_str().map(str::to_string)).collect();
         for info in self.list() {
             let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
             for (row, column, cell) in ws.sheet_data.cells() {
@@ -1155,7 +1195,7 @@ impl Sheets {
                     notes.push(format!("{at}: {content} is a dynamic array formula; Excel 365 or 2021 spills it, older versions show one value"));
                 }
                 let upper = content.to_uppercase();
-                for f in &not_excel {
+                for f in NOT_IN_EXCEL {
                     let hit = upper.match_indices(&format!("{f}(")).any(|(i, _)| i == 0 || !upper.as_bytes()[i - 1].is_ascii_alphanumeric() && upper.as_bytes()[i - 1] != b'.' && upper.as_bytes()[i - 1] != b'_');
                     if hit {
                         notes.push(format!("{at}: {f} is not an Excel function; Excel will show #NAME?"));
@@ -1260,11 +1300,10 @@ impl Sheets {
 const UNSUPPORTED_PARTS: &[(&str, &str)] = &[
     ("xl/charts/", "Charts are not shown and are left out when you export."),
     ("xl/pivotTables/", "Pivot tables were imported as their last calculated values; they no longer refresh."),
-    ("xl/drawings/", "Pictures, shapes and drawings are not shown and are left out when you export."),
+    ("xl/drawings/", "Shapes and drawings are not shown and are left out when you export. PNG, JPEG, GIF and WebP pictures are kept."),
     ("xl/vbaProject.bin", "Macros (VBA) were ignored; Alephgrid never runs them."),
     ("xl/externalLinks/", "Links to other workbooks were not followed; their cells keep the last saved values."),
     ("xl/connections.xml", "Data connections and queries were ignored."),
-    ("xl/comments", "Comments and notes were not imported."),
     ("xl/threadedComments/", "Threaded comments were not imported."),
     ("xl/slicers/", "Slicers were not imported."),
 ];
@@ -1272,7 +1311,7 @@ const UNSUPPORTED_PARTS: &[(&str, &str)] = &[
 /// Refuse an .xlsx before it is parsed when its parts would expand beyond what a sheet
 /// import may hold (SEC.08): the archive must state its sizes, and they must stay within
 /// [`crate::limits::XLSX_MAX_EXPANDED_BYTES`] and a ratio of the file's own size.
-fn check_xlsx_size(bytes: &[u8]) -> Result<()> {
+pub(crate) fn check_xlsx_size(bytes: &[u8]) -> Result<()> {
     let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("could not read xlsx: {e}"))?;
     let Some(expanded) = archive.decompressed_size() else {
         bail!("could not read xlsx: the archive does not state the size of its parts");
@@ -1289,14 +1328,58 @@ fn check_xlsx_size(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Refuse an .xlsx whose cells share so much text that writing each cell out would not fit: a
+/// text or a formula is in the file once, for any number of cells.
+fn check_shared_text(workbook: &ironcalc::base::types::Workbook) -> Result<()> {
+    use ironcalc::base::types::Cell;
+    let len = |list: &[String], i: i32| usize::try_from(i).ok().and_then(|i| list.get(i)).map_or(0, String::len) as u64;
+    let mut bytes = 0u64;
+    for ws in &workbook.worksheets {
+        for (_, _, cell) in ws.sheet_data.cells() {
+            bytes = bytes.saturating_add(match &*cell {
+                Cell::SharedString { si, .. } => len(&workbook.shared_strings, *si),
+                Cell::CellFormula { f, .. } | Cell::ArrayFormula { f, .. } => len(&ws.shared_formulas, *f),
+                _ => 0,
+            });
+        }
+    }
+    if bytes > crate::limits::XLSX_MAX_EXPANDED_BYTES {
+        bail!(crate::limits::TooLarge(format!(
+            "the cells of this .xlsx hold {} MB of text and formulas, more than a sheet import may hold ({} MB); import large data as a table from CSV or Parquet",
+            bytes >> 20,
+            crate::limits::XLSX_MAX_EXPANDED_BYTES >> 20
+        )));
+    }
+    Ok(())
+}
+
 fn xlsx_part_warnings(bytes: &[u8]) -> Vec<String> {
     let Ok(archive) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else { return vec![] };
     let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|n| n.into_owned())).collect();
+    // The .vml drawings are only the boxes that notes are shown in.
     UNSUPPORTED_PARTS
         .iter()
-        .filter(|(prefix, _)| names.iter().any(|n| n.starts_with(prefix)))
+        .filter(|(prefix, _)| names.iter().any(|n| n.starts_with(prefix) && !n.ends_with(".vml")))
         .map(|(_, msg)| msg.to_string())
         .collect()
+}
+
+/// Take every sheet out of `m` that is not named in `only` (the record of which sheets were
+/// tables stays: `xlsx.rs` reads and removes it). Returns a note when any went.
+fn keep_sheets(m: &mut ironcalc::base::Model<'static>, only: &[String]) -> Result<Option<String>> {
+    let names: Vec<String> = m.get_worksheets_properties().into_iter().map(|p| p.name).collect();
+    if let Some(missing) = only.iter().find(|o| !names.contains(o)) {
+        bail!("the file has no sheet {missing:?}");
+    }
+    let left: Vec<usize> = (0..names.len()).filter(|&i| !only.contains(&names[i]) && names[i] != crate::xlsx::RECORD_SHEET).collect();
+    for &i in left.iter().rev() {
+        m.delete_sheet(i as u32).map_err(|e| anyhow!(e))?;
+    }
+    Ok(match left.len() {
+        0 => None,
+        1 => Some(format!("The sheet {:?} was left out; formulas that read it show an error.", names[left[0]])),
+        n => Some(format!("{n} sheets were left out; formulas that read them show an error.")),
+    })
 }
 
 /// Cells that evaluate to #NAME? usually call a function the engine does not have.
@@ -1412,6 +1495,16 @@ fn used_size(m: &UserModel<'static>, index: u32) -> (u32, u32) {
         _ => (0, 0),
     }
 }
+
+/// Functions of other spreadsheets that Excel does not have. Named one by one: the catalog's
+/// `sources` say where a description came from, not who has the function.
+const NOT_IN_EXCEL: &[&str] = &[
+    "ADD", "AI", "ARRAYFORMULA", "ARRAY_CONSTRAIN", "AVERAGE.WEIGHTED", "COUNTUNIQUE", "COUNTUNIQUEIFS", "DETECTLANGUAGE", "DIVIDE",
+    "EPOCHTODATE", "EQ", "FLATTEN", "GOOGLEFINANCE", "GOOGLETRANSLATE", "GT", "GTE", "IMCOTH", "IMLOG", "IMPORTDATA", "IMPORTFEED",
+    "IMPORTHTML", "IMPORTRANGE", "IMPORTXML", "IMTANH", "ISBETWEEN", "ISDATE", "ISEMAIL", "ISURL", "JOIN", "LT", "LTE", "MARGINOFERROR",
+    "MINUS", "MULTIPLY", "NE", "POW", "QUERY", "REGEXMATCH", "SORTN", "SPARKLINE", "SPLIT", "TO_DATE", "TO_DOLLARS", "TO_PERCENT",
+    "TO_PURE_NUMBER", "TO_TEXT", "UMINUS", "UNARY_PERCENT", "UPLUS",
+];
 
 /// `A`, `Z`, `AA`, … for a 0-based column index.
 /// Literal text as a cell input that keeps it text: a leading apostrophe would otherwise be

@@ -1,22 +1,41 @@
-// U.16: the column header filter popup for tables. Lists the column's distinct values with
+// U.16: the column header filter popup of a Table. Lists the column's distinct values with
 // their counts (bounded, counted on the server over the whole table, honouring the other
 // columns' filters), with search, select all, sort and clear. Condition filters ("greater
 // than", "contains", …) stay available as the advanced option.
 
-import type { Column, ColumnValues, Filter, ViewSpec } from "./protocol";
+import type { Column, ColumnValues, Filter, FilterOp, ViewSpec } from "./protocol";
+import { selectBox } from "./shell/dropdown";
+import { icon } from "./icons";
 import { el } from "./ui";
-import { formatCount } from "./format";
+import { formatCount, isNumericKind } from "./format";
 
 export interface FilterPopupHost {
   values(spec: ViewSpec, column: string, search: string): Promise<ColumnValues>;
   apply(spec: ViewSpec): Promise<void>;
-  /** Condition filters ("greater than", …); the button is left out without it. */
-  condition?(): void;
+  /** The conditions a column can be filtered by ("is greater than", …), shown under the values. */
+  conditions?: { value: FilterOp; label: string; needsValue: boolean }[];
+  /** A value as its column shows it; left out, as it is stored. */
+  show?(value: string): string;
+  /** More about the filter, behind the question mark. */
+  help?: string;
 }
 
 const EMPTY = "\u0000empty";
 
 let open: { close: () => void } | null = null;
+
+/** What a sort up and down is called for this kind of values, everywhere. */
+export function sortWords(kind: Column["kind"]): [string, string] {
+  return isNumericKind(kind) ? ["Smallest first", "Largest first"]
+    : kind === "date" || kind === "datetime" ? ["Oldest first", "Newest first"]
+    : kind === "bool" ? ["False first", "True first"] : ["A to Z", "Z to A"];
+}
+
+/** The same inside a sentence or after "Sort:". */
+export function sortPhrase(kind: Column["kind"], desc: boolean): string {
+  const word = sortWords(kind)[desc ? 1 : 0];
+  return / to /.test(word) ? word : word.toLowerCase();
+}
 
 export function closeFilterPopup(): void {
   open?.close();
@@ -35,20 +54,32 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
   const search = el("input", { type: "search", class: "fp-search", placeholder: "Search values", "aria-label": `Search values of ${column.name}` }) as HTMLInputElement;
   const all = el("input", { type: "checkbox", "aria-label": "Select all" }) as HTMLInputElement;
   const list = el("div", { class: "fp-list", role: "group", "aria-label": `Values of ${column.name}` });
-  const note = el("p", { class: "fp-note", "aria-live": "polite" });
-  const sortAsc = el("button", { class: "btn btn-ghost fp-sort", type: "button" }, "Sort A → Z");
-  const sortDesc = el("button", { class: "btn btn-ghost fp-sort", type: "button" }, "Sort Z → A");
-  const condition = el("button", { class: "btn btn-ghost", type: "button" }, "Condition…");
-  const clear = el("button", { class: "btn", type: "button", disabled: !spec.filters.some((f) => f.column === column.name) }, "Clear");
+  const note = el("span", { "aria-live": "polite" });
+  const [up, down] = sortWords(column.kind);
+  const sorted = spec.sort[0]?.column === column.name ? spec.sort[0].desc : null;
+  const sortAsc = el("button", { class: "btn fp-sort", type: "button", "aria-pressed": String(sorted === false) }, icon("arrowUp", 14), up);
+  const sortDesc = el("button", { class: "btn fp-sort", type: "button", "aria-pressed": String(sorted === true) }, icon("arrowDown", 14), down);
+  // A condition of this column that is on already shows here, to be changed.
+  const was = spec.filters.find((f) => f.column === column.name && f.op !== "in");
+  const conditions = host.conditions ?? [];
+  const op = selectBox({ "aria-label": "Condition" }, el("option", { value: "" }, "No condition"), ...conditions.map((c) => el("option", { value: c.value }, c.label)));
+  const operand = el("input", { type: "text", "aria-label": "Value of the condition", placeholder: "Value", autocomplete: "off", spellcheck: "false" });
+  const needs = () => conditions.find((c) => c.value === op.value)?.needsValue ?? false;
+  if (was) { op.value = was.op; operand.value = was.value === null || was.value === undefined ? "" : String(was.value); }
+  operand.disabled = !needs();
+  op.addEventListener("change", () => { operand.disabled = !needs(); if (needs()) operand.focus(); });
+  const clear = el("button", { class: "btn btn-ghost", type: "button", disabled: !spec.filters.some((f) => f.column === column.name) }, "Clear filter");
+  const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
   const apply = el("button", { class: "btn btn-primary", type: "button" }, "Apply");
 
   const popup = el("div", { class: "filter-popup", role: "dialog", "aria-label": `Filter ${column.name}`, "aria-modal": "false" },
+    el("h2", { class: "fp-title", title: column.name }, `Filter ${column.name}`),
     el("div", { class: "fp-sorts" }, sortAsc, sortDesc),
     search,
-    el("label", { class: "fp-all" }, all, el("span", {}, "Select all")),
-    list,
-    note,
-    el("div", { class: "fp-actions" }, condition, el("span", { class: "fp-spacer" }), clear, apply),
+    el("div", { class: "fp-values" }, el("label", { class: "fp-all" }, all, el("span", {}, "Select all")), list),
+    el("div", { class: "fp-note" }, note, host.help ? el("button", { class: "fp-help", type: "button", title: host.help, "aria-label": host.help }, icon("help", 14)) : null),
+    conditions.length ? el("div", { class: "fp-condition" }, el("span", {}, "Or by condition"), op, operand) : null,
+    el("div", { class: "fp-actions" }, clear, el("span", { class: "fp-spacer" }), cancel, apply),
   );
 
   const isChosen = (key: string) => allChosen || chosen.has(key);
@@ -60,7 +91,11 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
   };
   const render = () => {
     const values = loaded?.values ?? [];
-    list.replaceChildren(...values.map((v) => {
+    // As the cells show them. Two values that would read the same are written in full.
+    const shown = values.map((v) => (v.value === null ? "(Empty)" : v.value === "" ? "(Blank text)" : host.show?.(v.value) ?? v.value));
+    const seen = new Map<string, number>();
+    for (const t of shown) seen.set(t, (seen.get(t) ?? 0) + 1);
+    list.replaceChildren(...values.map((v, i) => {
       const key = v.value === null ? EMPTY : v.value;
       const box = el("input", { type: "checkbox", checked: isChosen(key) }) as HTMLInputElement;
       box.addEventListener("change", () => {
@@ -72,7 +107,7 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
         syncAll();
       });
       return el("label", { class: "fp-item" }, box,
-        el("span", { class: v.value === null ? "fp-value fp-empty" : "fp-value" }, v.value === null ? "(Empty)" : v.value === "" ? "(Blank text)" : v.value),
+        el("span", { class: v.value === null ? "fp-value fp-empty" : "fp-value" }, seen.get(shown[i])! > 1 && v.value ? v.value : shown[i]),
         el("span", { class: "fp-count" }, formatCount(v.count)));
     }));
     if (!loaded) note.textContent = "Loading values…";
@@ -118,9 +153,12 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
   sortAsc.addEventListener("click", () => finish({ ...spec, sort: [{ column: column.name, desc: false }] }));
   sortDesc.addEventListener("click", () => finish({ ...spec, sort: [{ column: column.name, desc: true }] }));
   clear.addEventListener("click", () => finish({ ...spec, filters: spec.filters.filter((f) => f.column !== column.name) }));
-  condition.addEventListener("click", () => { close(); host.condition?.(); });
-  if (!host.condition) condition.hidden = true;
+  cancel.addEventListener("click", () => close());
   apply.addEventListener("click", () => {
+    if (needs() && !operand.value.trim()) { operand.focus(); operand.setAttribute("aria-invalid", "true"); return; }
+    // The condition shown takes the place of the one this popup opened with.
+    const others = spec.filters.filter((f) => f !== was && !(f.column === column.name && f.op === "in"));
+    if (op.value) others.push({ column: column.name, op: op.value as FilterOp, value: (needs() ? operand.value.trim() : null) as Filter["value"] });
     if (allChosen && !search.value) return finish({ ...spec, filters: others });
     const keys = allChosen ? (loaded?.values ?? []).map((v) => (v.value === null ? EMPTY : v.value)) : [...chosen];
     const value = keys.map((k) => (k === EMPTY ? null : k));
@@ -130,7 +168,7 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
 
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
-    if (e.key === "Enter" && e.target === search) { e.preventDefault(); apply.click(); }
+    if (e.key === "Enter" && (e.target === search || e.target === operand)) { e.preventDefault(); apply.click(); }
     if (e.key === "Tab") {
       const f = [...popup.querySelectorAll<HTMLElement>("button:not([disabled]), input")];
       const i = f.indexOf(document.activeElement as HTMLElement);
@@ -138,7 +176,7 @@ export function filterPopup(column: Column, spec: ViewSpec, x: number, y: number
       else if (!e.shiftKey && i === f.length - 1) { e.preventDefault(); f[0].focus(); }
     }
   };
-  const onDown = (e: MouseEvent) => { if (!popup.contains(e.target as Node)) close(); };
+  const onDown = (e: MouseEvent) => { if (!popup.contains(e.target as Node) && !(e.target as Element).closest?.(".menu")) close(); };
   popup.addEventListener("keydown", onKey);
   let listenTimer = 0;
   const close = () => {

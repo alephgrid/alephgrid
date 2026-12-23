@@ -21,6 +21,8 @@ pub struct TestServer {
     task: Option<tokio::task::JoinHandle<()>>,
     janitor: Option<tokio::task::JoinHandle<()>>,
     pub http: reqwest::Client,
+    /// The local session (`--auth local`), redeemed as the browser the server opens would.
+    pub local: Option<String>,
 }
 
 /// A test that fails before `stop()` drops its server here. Stop the server's work then:
@@ -43,6 +45,8 @@ impl TestServer {
     }
 
     pub async fn start_with(data_dir: &Path, configure: impl FnOnce(&mut Config)) -> TestServer {
+        // Reader processes are the program itself, which these tests are not.
+        let _ = alephgrid_server::governance::lake::READER_PROGRAM.set(env!("CARGO_BIN_EXE_alephgrid").into());
         let mut config = Config::new(data_dir);
         config.memory_budget = Some(1 << 30);
         config.threads = Some(2);
@@ -59,14 +63,15 @@ impl TestServer {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            axum::serve(listener, app)
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .with_graceful_shutdown(async {
                     let _ = rx.await;
                 })
                 .await
                 .unwrap();
         });
-        TestServer { addr, state, data_dir: data_dir.to_path_buf(), shutdown: Some(tx), task: Some(task), janitor: Some(janitor), http: reqwest::Client::builder().timeout(REPLY_WITHIN).build().unwrap() }
+        let local = state.auth.local.as_ref().map(|l| l.redeem(&l.mint()).unwrap());
+        TestServer { addr, state, data_dir: data_dir.to_path_buf(), shutdown: Some(tx), task: Some(task), janitor: Some(janitor), http: reqwest::Client::builder().timeout(REPLY_WITHIN).build().unwrap(), local }
     }
 
     /// Graceful stop, as on SIGTERM: stop admitting, drain and close every workbook (which
@@ -104,15 +109,24 @@ impl TestServer {
         format!("http://{}{}", self.addr, path)
     }
 
+    /// A request carrying the local session, if any.
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.request(method, self.url(path));
+        match &self.local {
+            Some(s) => req.header(alephgrid_server::auth::local::HEADER, s),
+            None => req,
+        }
+    }
+
     pub async fn get(&self, path: &str) -> (u16, Value) {
-        let res = self.http.get(self.url(path)).send().await.unwrap();
+        let res = self.request(reqwest::Method::GET, path).send().await.unwrap();
         let status = res.status().as_u16();
         let text = res.text().await.unwrap();
         (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
     }
 
     pub async fn send(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
-        let mut req = self.http.request(method, self.url(path));
+        let mut req = self.request(method, path);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -130,8 +144,7 @@ impl TestServer {
 
     pub async fn upload(&self, workbook: &str, filename: &str, bytes: Vec<u8>) -> (u16, Value) {
         let res = self
-            .http
-            .post(self.url(&format!("/api/workbooks/{workbook}/import?filename={}", urlencode(filename))))
+            .request(reqwest::Method::POST, &format!("/api/workbooks/{workbook}/import?filename={}", urlencode(filename)))
             .body(bytes)
             .send()
             .await
@@ -142,14 +155,17 @@ impl TestServer {
     }
 
     pub async fn download(&self, path: &str) -> (u16, reqwest::header::HeaderMap, Vec<u8>) {
-        let res = self.http.get(self.url(path)).send().await.unwrap();
+        let res = self.request(reqwest::Method::GET, path).send().await.unwrap();
         let status = res.status().as_u16();
         let headers = res.headers().clone();
         (status, headers, res.bytes().await.unwrap().to_vec())
     }
 
     pub async fn ws(&self, workbook: &str) -> Ws {
-        Ws::connect(self.addr, workbook).await
+        match &self.local {
+            Some(s) => Ws::try_connect_with(self.addr, workbook, &[("Sec-WebSocket-Protocol".to_string(), format!("{}{s}", alephgrid_server::auth::local::SUBPROTOCOL))]).await.unwrap(),
+            None => Ws::connect(self.addr, workbook).await,
+        }
     }
 }
 
@@ -176,6 +192,14 @@ pub struct Ws {
 const REPLY_WITHIN: Duration = Duration::from_secs(180);
 
 impl Ws {
+    /// [`Ws::connect`] carrying a local session (`--auth local`), when there is one.
+    pub async fn connect_local(addr: SocketAddr, workbook: &str, local: Option<&str>) -> Ws {
+        match local {
+            Some(s) => Ws::try_connect_with(addr, workbook, &[("Sec-WebSocket-Protocol".to_string(), format!("{}{s}", alephgrid_server::auth::local::SUBPROTOCOL))]).await.unwrap(),
+            None => Ws::connect(addr, workbook).await,
+        }
+    }
+
     pub async fn connect(addr: SocketAddr, workbook: &str) -> Ws {
         Self::try_connect(addr, workbook).await.expect("websocket connect")
     }
@@ -403,7 +427,7 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
 
 /// One sample request of every operation, in an order that runs on a workbook holding table
 /// `t` (`n,s` with 3 rows). Ids written as `PLACEHOLDER`, `QUERY`, `ANALYSIS`, `DASHBOARD`,
-/// `PREVIEW_REV` and `UNDO_REV` are filled in by the caller from earlier replies.
+/// `PREVIEW_REV`, `UNDO_REV` and `RECORDS` are filled in by the caller from earlier replies.
 pub fn operation_script() -> Vec<(&'static str, Value)> {
     vec![
         ("tables", json!({})),
@@ -418,6 +442,9 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         // Take the delete back and redo it: the state that follows is unchanged.
         ("undo", json!({})),
         ("undo", json!({ "redo": true })),
+        ("steps", json!({})),
+        ("step_undo", json!({})),
+        ("step_redo", json!({})),
         ("stats", json!({ "view_id": 1, "column": "n", "start": 0, "end": 3 })),
         ("find_in_view", json!({ "view_id": 1, "text": "1", "count": true })),
         ("column_values", json!({ "spec": { "table": "t" }, "column": "n" })),
@@ -432,8 +459,36 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("create_demo_table", json!({ "rows": 10 })),
         ("rename_table", json!({ "table": "copy", "new_name": "copy2" })),
         ("drop_table", json!({ "table": "copy2" })),
+        // The tables' sheets are 0 and 1; the new one goes first and is the plain sheet 0 below.
         ("sheet_create", json!({ "name": "S" })),
+        ("sheet_reorder", json!({ "sheet": 2, "to": 0 })),
         ("sheets", json!({})),
+        ("sheet_table_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 5 })),
+        ("table_view_set", json!({ "table": "t", "sort": [{ "column": "n", "desc": true }], "filters": [], "base_view_rev": 0 })),
+        ("view_records", json!({ "view_id": 1, "start": 0, "count": 2 })),
+        ("table_fill", json!({ "view_id": 1, "column": "s", "source": "RECORDS", "target": "RECORDS" })),
+        ("area_write", json!({ "sheet": 1, "view_id": 1, "edits": [{ "row": 0, "column": "s", "value": "y" }], "cells": [{ "row": 1, "column": 6, "value": "5" }] })),
+        ("area_read", json!({ "sheet": 1, "range": { "row": 0, "column": 0, "rows": 5, "columns": 8 } })),
+        ("area_stats", json!({ "sheet": 1, "range": { "row": 0, "column": 0, "rows": 5, "columns": 8 } })),
+        ("area_edge", json!({ "sheet": 1, "row": 0, "column": 0, "direction": "down" })),
+        ("record_places", json!({ "table": "t", "records": [0, 999] })),
+        ("table_buckets", json!({ "table": "t", "column": "n" })),
+        // A formula typed beside the table makes a column of it; then its results become values.
+        ("calculated_column", json!({ "sheet": 1, "input": { "row": 1, "column": 3, "value": "=ROUND(A2,1)" } })),
+        ("convert_to_values", json!({ "table": "t", "name": "round_n" })),
+        ("drop_column", json!({ "table": "t", "name": "round_n" })),
+        ("source_drafts", json!({ "table": "t" })),
+        ("source_drafts_resolve", json!({ "table": "t", "keep_mine": false })),
+        ("agent_writing_set", json!({ "writing": { "mode": "direct", "limit": 500 } })),
+        ("agent_stop", json!({ "connection": "AGENT" })),
+        ("agent_resume", json!({ "connection": "AGENT" })),
+        ("agent_feed", json!({})),
+        ("assistant_set", json!({ "on": true })),
+        ("assistant_state", json!({})),
+        ("assistant_send", json!({ "text": "Hello" })),
+        ("assistant_sql", json!({ "question": "How many rows?" })),
+        ("assistant_stop", json!({})),
+        ("assistant_clear", json!({})),
         ("sheet_rename", json!({ "sheet": 0, "name": "Sheet A" })),
         ("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "1" }, { "row": 1, "column": 0, "value": "=A1+1" }] })),
         ("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 5, "column_count": 3 })),
@@ -481,13 +536,14 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("create_sheet_from_query", json!({ "name": "Q", "sql": "SELECT * FROM t" })),
         ("open_view", json!({ "spec": { "table": "t" } })),
         ("table_to_sheet", json!({ "view_id": 2, "name": "Copy" })),
-        ("sheet_delete", json!({ "sheet": 2 })),
+        // Sheets now: S, the two tables, Q and Copy.
+        ("sheet_delete", json!({ "sheet": 4 })),
         ("save_view", json!({ "name": "Top", "spec": { "table": "t", "sort": [{ "column": "n", "desc": true }], "filters": [], "hidden": ["s"] }, "widths": { "n": 120.0 } })),
         ("saved_views", json!({ "table": "t" })),
         ("table_from_view", json!({ "view_id": 2, "name": "snap" })),
-        ("sheet_set", json!({ "sheet": 1, "inputs": [{ "row": 0, "column": 0, "value": "h" }, { "row": 1, "column": 0, "value": "1" }] })),
-        ("sheet_to_table", json!({ "sheet": 1, "name": "from_sheet" })),
-        ("sheet_delete", json!({ "sheet": 1 })),
+        ("sheet_set", json!({ "sheet": 3, "inputs": [{ "row": 0, "column": 0, "value": "h" }, { "row": 1, "column": 0, "value": "1" }] })),
+        ("sheet_to_table", json!({ "sheet": 3, "name": "from_sheet" })),
+        ("sheet_delete", json!({ "sheet": 3 })),
         ("rename_saved_view", json!({ "saved": "PLACEHOLDER", "name": "Top two" })),
         ("delete_saved_view", json!({ "saved": "PLACEHOLDER" })),
         ("close_view", json!({ "view_id": 1 })),
@@ -532,14 +588,44 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("function_usage", json!({ "name": "PLUSONE" })),
         ("pin_functions", json!({ "pins": { "PLUSONE": 1 } })),
         ("refresh_functions", json!({})),
+        ("rename_function", json!({ "name": "PLUSONE", "new_name": "ADDONE" })),
+        ("delete_function", json!({ "name": "ADDONE" })),
         ("cancel", json!({ "request": 1 })),
         ("recalculate", json!({ "table": "t" })),
         ("cancel_recalculation", json!({ "table": "t" })),
         ("sheet_duplicate", json!({ "sheet": 0 })),
         ("set_sheet_charts", json!({ "sheet": 0, "charts": [{ "chart": "c1", "kind": "column", "title": "T", "data": { "row": 0, "column": 0, "rows": 3, "columns": 2 }, "row": 5, "column": 3, "width": 400, "height": 260 }] })),
         ("sheet_charts", json!({ "sheet": 0 })),
+        ("sheet_place_summary", json!({ "sheet": 0, "row": 0, "column": 60, "cells": [[{ "value": "t by a" }], [{ "value": "a" }, { "value": "Count" }], [{ "value": "x" }, { "value": "2" }]], "formulas": [{ "row": 2, "column": 61, "value": "=1+1" }], "widths": [120, 0], "total": true })),
         ("set_sheet_rules", json!({ "sheet": 0, "rules": { "colors": [{ "area": { "row": 0, "column": 0, "rows": 5, "columns": 1 }, "condition": "greater", "value": "5", "color": "#FFC7CE" }], "validations": [{ "area": { "row": 30, "column": 30, "rows": 2, "columns": 1 }, "list": ["yes", "no"] }] } })),
         ("sheet_rules", json!({ "sheet": 0 })),
+        ("sheet_rule_list", json!({ "sheet": 0, "row": 0, "column": 1 })),
+        ("sheet_rule_problems", json!({ "sheet": 0, "area": { "row": 0, "column": 0, "rows": 5, "columns": 2 } })),
+        ("sheet_rule_scales", json!({ "sheet": 0 })),
+        ("sheet_group", json!({ "sheet": 0, "axis": "rows", "start": 80, "count": 4, "on": true })),
+        ("sheet_fold", json!({ "sheet": 0, "axis": "rows", "start": 80, "count": 4, "collapsed": true })),
+        ("sheet_fold_level", json!({ "sheet": 0, "axis": "rows", "level": 2 })),
+        ("sheet_link_set", json!({ "sheet": 0, "row": 110, "column": 0, "target": "https://example.com", "text": "Example" })),
+        ("sheet_links", json!({ "sheet": 0 })),
+        ("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 112, "column": 0, "value": "2" }, { "row": 112, "column": 1, "value": "=A113*3" }] })),
+        ("goal_seek", json!({ "cell": { "sheet": 0, "row": 112, "column": 1 }, "goal": 12, "by": { "sheet": 0, "row": 112, "column": 0 } })),
+        ("sheet_sparklines_set", json!({ "sheet": 0, "into": { "row": 111, "column": 5, "rows": 1, "columns": 1 }, "data": { "row": 111, "column": 0, "rows": 1, "columns": 4 }, "kind": "bars" })),
+        ("sheet_sparklines", json!({ "sheet": 0 })),
+        ("sheet_image_add", json!({ "sheet": 0, "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgqQgHAAFXANQWXYekAAAAAElFTkSuQmCC", "place": { "row": 113, "column": 0, "width": 40, "height": 40, "alt": "a dot" } })),
+        ("sheet_images", json!({ "sheet": 0 })),
+        ("image_data", json!({ "file": "4c2e34e9ab47032c166d74de7af3ee34b4e91d1f543a02cc25bd5fd60d5770ed" })),
+        ("sheet_image_set", json!({ "sheet": 0, "image": "p1", "place": { "row": 114, "column": 1, "width": 60, "height": 40 } })),
+        ("sheet_note_set", json!({ "sheet": 0, "row": 110, "column": 0, "text": "a note" })),
+        ("sheet_notes", json!({ "sheet": 0 })),
+        ("sheet_trace", json!({ "sheet": 0, "row": 0, "column": 0 })),
+        ("count_repeats", json!({ "place": { "in": "table", "table": "t", "columns": ["n"] } })),
+        ("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 100, "column": 0, "value": "a-b" }, { "row": 101, "column": 0, "value": "a-b" }] })),
+        ("remove_repeats", json!({ "place": { "in": "cells", "sheet": 0, "area": { "row": 100, "column": 0, "rows": 2, "columns": 1 }, "columns": [0], "header": false } })),
+        ("preview_split", json!({ "place": { "in": "cells", "sheet": 0, "area": { "row": 100, "column": 0, "rows": 2, "columns": 1 } }, "by": { "by": "delimiter", "text": "-" } })),
+        ("split_column", json!({ "place": { "in": "cells", "sheet": 0, "area": { "row": 100, "column": 0, "rows": 2, "columns": 1 } }, "by": { "by": "delimiter", "text": "-" }, "replace": true })),
+        ("sheet_outline", json!({ "sheet": 0 })),
+        ("set_sheet_locks", json!({ "sheet": 0, "locks": { "sheet": false, "ranges": [{ "area": { "row": 90, "column": 0, "rows": 1, "columns": 1 } }] } })),
+        ("sheet_locks", json!({})),
         ("sheet_reorder", json!({ "sheet": 1, "to": 0 })),
         ("sheet_hide", json!({ "sheet": 1 })),
         ("hidden_sheets", json!({})),
@@ -650,7 +736,7 @@ impl Session {
 
     fn credentials(&self, mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(c) = &self.cookie {
-            req = req.header("Cookie", format!("alephgrid_session={c}"));
+            req = req.header("Cookie", format!("alephgrid_session={c}")).header(alephgrid_server::auth::csrf::HEADER, "1");
         }
         if let Some(b) = &self.bearer {
             req = req.header("Authorization", format!("Bearer {b}"));

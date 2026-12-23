@@ -84,7 +84,7 @@ for (const theme of ["light", "dark"] as const) {
     await expect.poll(() => shown(page, 1, 0)).toBe("West");
     await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
     await page.getByRole("menuitem", { name: /^Filter by column A/ }).click();
-    await page.getByRole("button", { name: "Clear", exact: true }).click();
+    await page.getByRole("button", { name: "Clear filter" }).last().click();
     await expect.poll(() => shown(page, 1, 0)).toBe("East");
 
     // Freeze the header row.
@@ -100,8 +100,7 @@ for (const theme of ["light", "dark"] as const) {
     for (let i = 0; i < 5; i++) await page.keyboard.press("Shift+ArrowDown");
     await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
     await page.getByRole("menuitem", { name: "Insert chart" }).click();
-    await page.getByRole("region", { name: "Chart preview" }).getByRole("button", { name: "Create chart" }).click();
-    const chart = page.getByRole("region", { name: "Chart of A1:B6" });
+    const chart = page.getByRole("region", { name: "Chart", exact: true });
     await expect(chart.getByRole("table", { name: "Chart values" })).toContainText("East50");
 
     // Comment on a cell.
@@ -117,7 +116,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.reload();
     await page.getByRole("tab", { name: /^Sales/ }).click();
     await expect.poll(() => shown(page, 1, 1)).toBe("$50.00");
-    await expect(page.getByRole("region", { name: "Chart of A1:B6" }).getByRole("table", { name: "Chart values" })).toContainText("East50");
+    await expect(page.getByRole("region", { name: "Chart", exact: true }).getByRole("table", { name: "Chart values" })).toContainText("East50");
     expect((await ws.call("sheet_layout", { sheet: 0 })).frozen_rows).toBe(1);
     expect((await ws.call("comments", { sheet: 0 })).map((c: { text: string }) => c.text)).toEqual(["Check the East figure"]);
 

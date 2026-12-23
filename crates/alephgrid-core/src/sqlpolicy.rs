@@ -370,6 +370,15 @@ fn visit(v: &Value, f: &mut impl FnMut(&serde_json::Map<String, Value>)) {
 /// the statement's parameter indexes, from [`duckdb::Statement::parameter_name`]). Every
 /// placeholder needs a value and every value a placeholder.
 pub(crate) fn bind(stmt: &mut duckdb::Statement<'_>, params: &[QueryParam]) -> Result<()> {
+    for (i, v) in values(stmt, params)?.into_iter().enumerate() {
+        stmt.raw_bind_parameter(i + 1, v)?;
+    }
+    Ok(())
+}
+
+/// The value of each placeholder of a prepared statement, in the order of their indexes.
+pub(crate) fn values(stmt: &duckdb::Statement<'_>, params: &[QueryParam]) -> Result<Vec<DbValue>> {
+    let mut out = Vec::new();
     let mut used = vec![false; params.len()];
     for i in 1..=stmt.parameter_count() {
         let name = stmt.parameter_name(i)?;
@@ -377,12 +386,12 @@ pub(crate) fn bind(stmt: &mut duckdb::Statement<'_>, params: &[QueryParam]) -> R
             bail!(BadParameter(format!("parameter ${name} has no value")));
         };
         used[k] = true;
-        stmt.raw_bind_parameter(i, to_db_value(&params[k])?)?;
+        out.push(to_db_value(&params[k])?);
     }
     if let Some(k) = used.iter().position(|u| !u) {
         bail!(BadParameter(format!("the query does not use the parameter ${}", params[k].name)));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Check that `params` name exactly the placeholders `wanted` and that every value parses.

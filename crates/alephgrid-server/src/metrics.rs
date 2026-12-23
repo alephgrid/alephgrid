@@ -54,7 +54,38 @@ const HELP: &[(&str, &str, &str)] = &[
     ("alephgrid_imports_total", "counter", "File imports, by result."),
     ("alephgrid_import_bytes_total", "counter", "Bytes of files imported successfully."),
     ("alephgrid_disk_reserve_releases_total", "counter", "Times the disk reserve was given back because the disk filled up."),
+    ("alephgrid_mcp_tool_calls_total", "counter", "Agent tool calls, by tool and outcome."),
+    ("alephgrid_changesets_total", "counter", "Changesets by what happened: proposed, applied, rejected, stale, withdrawn, reverted."),
+    ("alephgrid_changeset_decision_seconds", "histogram", "Time from a changeset's proposal to a person's decision."),
+    ("alephgrid_backups_total", "counter", "Online backups attempted, by trigger (schedule, manual) and result (ok, failed)."),
+    ("alephgrid_backup_seconds", "histogram", "Time an online backup took."),
+    ("alephgrid_token_cache_total", "counter", "Agent token checks answered by the verified cache (hit) or the store (miss)."),
+    ("alephgrid_hook_decisions_total", "counter", "Gateway hook answers, by decision (allow, deny, pending)."),
+    ("alephgrid_ledger_verifications_total", "counter", "Self-verifications of the receipts, log, signatures and anchors, by result (ok, failed)."),
 ];
+
+/// Changeset events counted in `alephgrid_changesets_total`.
+pub const CHANGESET_EVENTS: [&str; 6] = ["proposed", "applied", "rejected", "stale", "withdrawn", "reverted"];
+
+/// A changeset state as a fixed label (anything else is `other`).
+pub fn changeset_label(state: &str) -> &'static str {
+    match state {
+        "pending" | "proposed" => "proposed",
+        "applied" => "applied",
+        "rejected" => "rejected",
+        "stale" => "stale",
+        "withdrawn" => "withdrawn",
+        "reverted" => "reverted",
+        _ => "other",
+    }
+}
+
+/// A tool name as a fixed label: one of the server's tools, or `unknown`.
+pub fn tool_label(name: &str) -> &'static str {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    let names = NAMES.get_or_init(|| crate::mcp::tool_list().iter().filter_map(|t| t["name"].as_str()).map(|n| &*Box::leak(n.to_string().into_boxed_str())).collect());
+    names.iter().copied().find(|n| *n == name).unwrap_or("unknown")
+}
 
 pub fn failure_label(kind: FailureKind) -> &'static str {
     match kind {
@@ -139,6 +170,19 @@ impl Metrics {
         }
         m.add("alephgrid_import_bytes_total", &[], 0);
         m.add("alephgrid_disk_reserve_releases_total", &[], 0);
+        for e in CHANGESET_EVENTS {
+            m.add("alephgrid_changesets_total", &[("event", e)], 0);
+        }
+        m.histogram("alephgrid_changeset_decision_seconds", &[]);
+        for t in ["schedule", "manual"] {
+            for r in ["ok", "failed"] {
+                m.add("alephgrid_backups_total", &[("trigger", t), ("result", r)], 0);
+            }
+        }
+        m.histogram("alephgrid_backup_seconds", &[]);
+        for r in ["ok", "failed"] {
+            m.add("alephgrid_ledger_verifications_total", &[("result", r)], 0);
+        }
         m
     }
 
@@ -246,6 +290,9 @@ fn b(v: bool) -> f64 {
 
 /// Everything read at scrape time (blocking: readiness writes a small file).
 pub fn gauges(state: &Shared) -> Vec<Gauge> {
+    let (hits, misses) = state.auth.tokens.stats();
+    state.metrics.set("alephgrid_token_cache_total", &[("result", "hit")], hits);
+    state.metrics.set("alephgrid_token_cache_total", &[("result", "miss")], misses);
     let c = &state.controller;
     let ready = crate::health::readiness(state);
     let (budget, reserved, uploads, upload_budget) = c.budget_use();
@@ -286,11 +333,33 @@ pub fn gauges(state: &Shared) -> Vec<Gauge> {
         gauge("alephgrid_jobs_running", "Jobs running.", running as f64),
         gauge("alephgrid_websocket_connections", "Open WebSocket sessions.", state.sessions.lock().unwrap().len() as f64),
     ];
-    let newest = crate::backup::list(&state.config.data_dir.join(crate::state::BACKUPS)).ok().and_then(|l| l.first().map(|b| b.created_at_ms));
+    let newest = crate::backup::list(&crate::backup::root(&state.config)).ok().and_then(|l| l.first().map(|b| b.created_at_ms));
     g.push(gauge(
         "alephgrid_last_backup_timestamp_seconds",
-        "When the newest online backup in the data directory was made (Unix time; 0: none).",
+        "When the newest online backup in the backup directory was made (Unix time; 0: none).",
         newest.unwrap_or(0) as f64 / 1000.0,
+    ));
+    let failed = state.backup_status.lock().unwrap().consecutive_failures > 0;
+    g.push(gauge("alephgrid_backup_last_failed", "1 when the last online backup attempt failed.", b(failed)));
+    g.push(gauge("alephgrid_backup_interval_seconds", "Seconds between scheduled backups (--backup-every; 0: none).", state.config.backup_every.map(|d| d.as_secs_f64()).unwrap_or(0.0)));
+    g.push(Gauge {
+        name: "alephgrid_backup_state",
+        help: "Scheduled backups: off, ok, failed or stale (one of them is 1).",
+        values: ["off", "ok", "failed", "stale"].iter().map(|s| (vec![("state", *s)], b(ready.backups == *s))).collect(),
+    });
+    // Self-verification of the receipts (docs/SECURITY.md, "Self-verification").
+    g.push(Gauge {
+        name: "alephgrid_ledger_verification_state",
+        help: "Self-verification of the receipts: off, pending, ok, failed or stale (one of them is 1).",
+        values: ["off", "pending", "ok", "failed", "stale"].iter().map(|s| (vec![("state", *s)], b(ready.ledger == *s))).collect(),
+    });
+    let last = crate::governance::selfcheck::last(state);
+    g.push(gauge("alephgrid_ledger_verification_ok", "1 when the last self-verification found nothing wrong.", b(last.as_ref().is_some_and(|o| o.ok))));
+    g.push(gauge("alephgrid_ledger_verified_receipts", "The newest receipt the last self-verification reached.", last.as_ref().map(|o| o.head as f64).unwrap_or(0.0)));
+    g.push(gauge(
+        "alephgrid_ledger_last_verification_timestamp_seconds",
+        "When the last self-verification that found nothing wrong ended (Unix time; 0: none).",
+        last.and_then(|o| o.last_ok_ms).unwrap_or(0) as f64 / 1000.0,
     ));
     g
 }

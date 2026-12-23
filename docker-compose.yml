@@ -16,7 +16,21 @@ services:
       # ALEPHGRID_OIDC_CLIENT_SECRET: ...
       ALEPHGRID_MEMORY_BUDGET: 4GB        # DuckDB memory budget; spills to disk beyond it
       # ALEPHGRID_DISABLE_SQL: "true"     # turn off the SQL console for untrusted users
+      # Scheduled online backups into their own volume (docs/OPERATIONS.md, "Backups"). Copy
+      # them off this host too: alephgrid backup verify checks a copy against its manifest.
+      ALEPHGRID_BACKUP_DIR: /backups
+      ALEPHGRID_BACKUP_EVERY: 6h
+      ALEPHGRID_BACKUP_KEEP: "7"
     volumes:
       - alephgrid-data:/data
+      - alephgrid-backups:/backups
+    healthcheck:
+      test: ["CMD", "alephgrid", "health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    stop_grace_period: 60s
 volumes:
   alephgrid-data:
+  alephgrid-backups:

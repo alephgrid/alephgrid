@@ -69,6 +69,12 @@ result (the function is pure). A test shows the same message, and the editor mar
 worker crash, becomes `#CALC!` with the reason; those are not cached for good: **Refresh**
 (`refresh_functions`) tries again. In a table, a pending call or an error is `NULL`.
 
+An argument can have a type (`argument_types`: `any`, `number`, `text`, `boolean` or `date`), applied
+before the call. A value that cannot be converted gives `#VALUE!` and the function is not called.
+
+`GET /api/config` says whether this server can run Python: `python: {available, version}`, or
+`{available: false, reason}` where the reason is `not_set_up` or `failed`.
+
 **Where they can be called.** In sheet cells, anywhere in a formula. In a table, as the whole
 formula of a calculated column (SQL language), `=NORMALIZE_SKU([sku])`, whose arguments may be
 any SQL expressions over the row; a formula that uses the call inside a larger expression is

@@ -201,7 +201,68 @@ fn parse_change(sql: &str) -> Result<Change> {
     bail!(refuse("only INSERT INTO, UPDATE and DELETE FROM can change data from SQL"))
 }
 
+/// What a change statement writes and reads, for checks made before it runs (columns masked
+/// for an agent, `labels.rs`).
+pub(crate) struct ChangeShape {
+    /// The target table, as written.
+    pub table: String,
+    /// The columns it writes; `None`: every column (an INSERT without a column list).
+    pub written: Option<Vec<String>>,
+    /// Queries holding every expression it evaluates, over the target and its alias.
+    pub selects: Vec<String>,
+}
+
+/// The [`ChangeShape`] of an `INSERT`, `UPDATE` or `DELETE`.
+pub(crate) fn change_shape(sql: &str) -> Result<ChangeShape> {
+    let sql = sqllex::trim_statement(sql).to_string();
+    Ok(match parse_change(&sql)? {
+        Change::Insert { table, columns, query } => ChangeShape { table, written: columns, selects: vec![query] },
+        Change::Update { table, alias, sets, cond } => {
+            let alias = alias.unwrap_or_else(|| table.clone());
+            let mut select = format!("SELECT {}", sets.iter().map(|(_, e)| format!("(\n{e}\n)")).collect::<Vec<_>>().join(", "));
+            select.push_str(&format!("\nFROM {} AS {}", ident(&table), ident(&alias)));
+            if let Some(c) = &cond {
+                select.push_str(&format!("\nWHERE (\n{c}\n)"));
+            }
+            ChangeShape { table, written: Some(sets.into_iter().map(|(c, _)| c).collect()), selects: vec![select] }
+        }
+        Change::Delete { table, alias, cond } => {
+            let alias = alias.unwrap_or_else(|| table.clone());
+            let mut select = format!("SELECT 1\nFROM {} AS {}", ident(&table), ident(&alias));
+            if let Some(c) = &cond {
+                select.push_str(&format!("\nWHERE (\n{c}\n)"));
+            }
+            ChangeShape { table, written: Some(Vec::new()), selects: vec![select] }
+        }
+    })
+}
+
 impl Workbook {
+    /// Whether a statement is an `insert`, `update` or `delete` (changesets scope their
+    /// capture by it, crate::changeset).
+    pub(crate) fn sql_change_kind(&self, sql: &str) -> Result<&'static str> {
+        Ok(match parse_change(sqllex::trim_statement(sql))? {
+            Change::Insert { .. } => "insert",
+            Change::Update { .. } => "update",
+            Change::Delete { .. } => "delete",
+        })
+    }
+
+    /// The table an `INSERT`, `UPDATE` or `DELETE` would change (changesets, crate::changeset).
+    pub fn sql_change_target(&self, sql: &str) -> Result<String> {
+        let sql = sqllex::trim_statement(sql).to_string();
+        let name = match parse_change(&sql)? {
+            Change::Insert { table, .. } | Change::Update { table, .. } | Change::Delete { table, .. } => table,
+        };
+        if name.to_lowercase().starts_with("_rf_") {
+            bail!(refuse(format!("{name} is internal to Alephgrid and cannot be changed")));
+        }
+        storage::user_tables(&self.conn)?
+            .into_iter()
+            .find(|t| t.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| refuse(format!("there is no table named {name:?} in this workbook")))
+    }
+
     /// Apply an `INSERT`, `UPDATE` or `DELETE` as one Alephgrid change. See the module docs.
     pub fn sql_change(&mut self, sql: &str, params: &[QueryParam]) -> Result<SqlChangeOutcome> {
         let sql = sqllex::trim_statement(sql).to_string();
@@ -240,7 +301,7 @@ impl Workbook {
                     let next_id = storage::table_meta(&wb.conn, &table)?.next_id;
                     let capture = wb.undo_begin(&table, "false")?;
                     let n = wb.append_staged(&table, &pairs)?;
-                    wb.undo_finish(capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + n as i64), Default::default())?;
+                    wb.undo_finish(&table, capture, &format!("{ID} >= {next_id} AND {ID} < {}", next_id + n as i64), Default::default())?;
                     Ok(SqlChangeOutcome { table: table.clone(), kind: "insert".into(), rows: n })
                 })
             }
@@ -267,6 +328,7 @@ impl Workbook {
                     let assignments: Vec<String> =
                         pairs.iter().map(|(c, v)| format!("{} = CAST(s.{v} AS {})", ident(&c.name), c.sql_type)).collect();
                     let targets = format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})");
+                    wb.scope_rows(&table, &targets)?;
                     let capture = wb.undo_begin(&table, &targets)?;
                     let n = wb.conn.execute(
                         &format!(
@@ -278,7 +340,7 @@ impl Workbook {
                     )?;
                     crate::faults::check("sql_change")?;
                     storage::update_table(&wb.conn, &table, None, None)?;
-                    wb.undo_finish(capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
+                    wb.undo_finish(&table, capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
                     wb.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;
                     Ok(SqlChangeOutcome { table: table.clone(), kind: "update".into(), rows: n as u64 })
                 })
@@ -295,12 +357,13 @@ impl Workbook {
                 self.mutating("sql_change", None, |wb| {
                     let q = wb.db().expand_query(&checked)?;
                     wb.stage(&q.sql, q.lines_before, params)?;
+                    wb.scope_rows(&table, &format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})"))?;
                     let capture = wb.undo_begin(&table, &format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})"))?;
                     let n = wb.conn.execute(
                         &format!("DELETE FROM main.{} WHERE {ID} IN (SELECT _rf_target FROM temp.{STAGE})", ident(&table)),
                         [],
                     )?;
-                    wb.undo_finish(capture, "false", Default::default())?;
+                    wb.undo_finish(&table, capture, "false", Default::default())?;
                     crate::faults::check("sql_change")?;
                     storage::update_table(&wb.conn, &table, None, Some(false))?;
                     wb.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;

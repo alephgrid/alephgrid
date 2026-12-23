@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "catalog_version": "2026-10-30.2",
+  "catalog_version": "2026-12-23.1",
   "engine": "ironcalc-0.9.1",
   "sources": {
     "google": "https://support.google.com/docs/table/25273?hl=en"
@@ -373,10 +373,10 @@
       "name": "ADD",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The sum of two numbers, as the + operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -387,8 +387,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -411,6 +411,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "AGGREGATE",
+      "category": "Math",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Sum, average, count or another total that can skip errors, hidden rows and other subtotals",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -618,6 +638,26 @@
       "verification_cases": []
     },
     {
+      "name": "AREAS",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "How many separate ranges a reference has",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
       "name": "ARRAY",
       "category": "Other",
       "priority": "P1",
@@ -641,10 +681,10 @@
       "name": "ARRAYFORMULA",
       "category": "Google",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Calculates a formula over whole ranges",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -655,18 +695,38 @@
       "sources": [
         "google"
       ],
-      "implementation": "Array/reference adapter with shape rules and bounded spills; map only proven equivalent operations",
-      "upstream": "Discuss pure array semantics upstream; table binding stays local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "ARRAYTOTEXT",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "All values of a range as one text",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
       "verification_cases": []
     },
     {
       "name": "ARRAY_CONSTRAIN",
       "category": "Array",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The first rows and columns of a range",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -677,8 +737,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Array/reference adapter with shape rules and bounded spills; map only proven equivalent operations",
-      "upstream": "Discuss pure array semantics upstream; table binding stays local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -966,10 +1026,10 @@
       "name": "AVERAGE.WEIGHTED",
       "category": "Statistical",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The average of values with weights",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -980,8 +1040,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure sheet function plus batched distinct/aggregate/ranking plan for tables; specify ties/blanks",
-      "upstream": "Yes, candidate after current-main and issue audit",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -1226,10 +1286,10 @@
       "name": "BAHTTEXT",
       "category": "Other",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number in Thai words, in baht and satang",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -1238,8 +1298,8 @@
       "evidence": [],
       "examples": [],
       "sources": [],
-      "implementation": "Pure evaluator implementation with independent domain-specific golden cases",
-      "upstream": "Yes, bounded upstream function candidate",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -1872,6 +1932,26 @@
           ]
         }
       ]
+    },
+    {
+      "name": "CALL",
+      "category": "Other",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never run code of other programs.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
     },
     {
       "name": "CEILING",
@@ -3399,10 +3479,10 @@
       "name": "COUNTUNIQUE",
       "category": "Math",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "How many different values there are",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -3413,18 +3493,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure sheet function plus batched distinct/aggregate/ranking plan for tables; specify ties/blanks",
-      "upstream": "Yes, candidate after current-main and issue audit",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "COUNTUNIQUEIFS",
       "category": "Other",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "How many different values there are in the rows that meet the conditions",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -3433,8 +3513,8 @@
       "evidence": [],
       "examples": [],
       "sources": [],
-      "implementation": "Pure sheet function plus batched distinct/aggregate/ranking plan for tables; specify ties/blanks",
-      "upstream": "Yes, candidate after current-main and issue audit",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -3699,6 +3779,146 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBEKPIMEMBER",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBEMEMBER",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBEMEMBERPROPERTY",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBERANKEDMEMBER",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBESET",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBESETCOUNT",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "CUBEVALUE",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no connection to a data cube.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -4137,6 +4357,26 @@
       "verification_cases": []
     },
     {
+      "name": "DBCS",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Half-width letters and katakana as full-width ones",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
       "name": "DCOUNT",
       "category": "Database",
       "priority": "P2",
@@ -4338,10 +4578,10 @@
       "name": "DETECTLANGUAGE",
       "category": "Google",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -4352,8 +4592,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Optional provider integration with credentials, cost/privacy policy and cached versioned results",
-      "upstream": "No: service integration, not deterministic formula core",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -4426,10 +4666,10 @@
       "name": "DIVIDE",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "One number divided by another, as the / operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -4440,8 +4680,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -4794,6 +5034,26 @@
       "verification_cases": []
     },
     {
+      "name": "ECMA.CEILING",
+      "category": "Math",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Rounds up to a multiple",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
       "name": "EDATE",
       "category": "Date",
       "priority": "P0",
@@ -4943,6 +5203,26 @@
       "verification_cases": []
     },
     {
+      "name": "ENTITY",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: cells hold plain values, not records.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
       "name": "EOMONTH",
       "category": "Date",
       "priority": "P0",
@@ -5050,10 +5330,10 @@
       "name": "EPOCHTODATE",
       "category": "Date",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A date and time from a Unix time stamp",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -5064,18 +5344,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Typed date/time helper; define units, serial conversion and timezone contract",
-      "upstream": "Yes for general-purpose pure date functions",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "EQ",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether two values are equal",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -5086,8 +5366,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -5198,6 +5478,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "EUROCONVERT",
+      "category": "Engineering",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Converts between the euro and the currencies it replaced, at the fixed rates",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -5549,6 +5849,26 @@
       "verification_cases": []
     },
     {
+      "name": "FIELDVALUE",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: cells hold plain values, not records.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
       "name": "FILTER",
       "category": "Filter",
       "priority": "P1",
@@ -5645,6 +5965,26 @@
           ]
         }
       ]
+    },
+    {
+      "name": "FILTERXML",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Values from XML text by an XPath expression (a subset of XPath 1.0)",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
     },
     {
       "name": "FIND",
@@ -5782,10 +6122,10 @@
       "name": "FLATTEN",
       "category": "Array",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "All values of one or more ranges in one column",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -5796,8 +6136,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Array/reference adapter with shape rules and bounded spills; map only proven equivalent operations",
-      "upstream": "Discuss pure array semantics upstream; table binding stays local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -5889,6 +6229,86 @@
       "verification_cases": []
     },
     {
+      "name": "FORECAST.ETS",
+      "category": "Statistical",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "A forecast by exponential smoothing with trend and season",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "FORECAST.ETS.CONFINT",
+      "category": "Statistical",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "The confidence interval of an exponential smoothing forecast",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "FORECAST.ETS.SEASONALITY",
+      "category": "Statistical",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "The length of the season that the forecast finds",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "FORECAST.ETS.STAT",
+      "category": "Statistical",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "A statistic of the exponential smoothing forecast",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
       "name": "FORECAST.LINEAR",
       "category": "Statistical",
       "priority": "P2",
@@ -5908,6 +6328,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "FORMATNUMBER",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "A number as text in a format",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -6266,10 +6706,10 @@
       "name": "GETPIVOTDATA",
       "category": "Lookup",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: use PIVOTBY, GROUPBY or SUMIFS.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6280,18 +6720,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Bind stable pivot identity, field/value filters and refresh revision; expose typed aggregate access",
-      "upstream": "Coordinate pivot-reference API; Alephgrid pivot integration local",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "GOOGLEFINANCE",
       "category": "Google",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6302,18 +6742,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Optional provider integration with credentials, cost/privacy policy and cached versioned results",
-      "upstream": "No: service integration, not deterministic formula core",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "GOOGLETRANSLATE",
       "category": "Google",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6324,8 +6764,28 @@
       "sources": [
         "google"
       ],
-      "implementation": "Optional provider integration with credentials, cost/privacy policy and cached versioned results",
-      "upstream": "No: service integration, not deterministic formula core",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "GROUPBY",
+      "category": "Array",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Totals of values by the groups in one or more columns",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -6354,10 +6814,10 @@
       "name": "GT",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether the first value is greater",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6368,18 +6828,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "GTE",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether the first value is greater or equal",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6390,8 +6850,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -6414,6 +6874,66 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "HAS",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Whether each value is in a list",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "HASALL",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Whether a list has all of the values",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "HASANY",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Whether a list has any of the values",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -7247,10 +7767,10 @@
       "name": "IMAGE",
       "category": "Google",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7261,8 +7781,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Image renderer with controlled fetching, size limits and export behavior",
-      "upstream": "No: renderer/network integration",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -7596,13 +8116,33 @@
       "verification_cases": []
     },
     {
+      "name": "IMPORTCSV",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never read files. Import the file as a table instead.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
       "name": "IMPORTDATA",
       "category": "Web",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7613,18 +8153,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Authorized connectors and refresh jobs; preserve S3-first sequence, no formula network bypass",
-      "upstream": "No: Alephgrid connector/auth layer",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "IMPORTFEED",
       "category": "Web",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7635,18 +8175,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Authorized connectors and refresh jobs; preserve S3-first sequence, no formula network bypass",
-      "upstream": "No: Alephgrid connector/auth layer",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "IMPORTHTML",
       "category": "Web",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7657,18 +8197,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Authorized connectors and refresh jobs; preserve S3-first sequence, no formula network bypass",
-      "upstream": "No: Alephgrid connector/auth layer",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "IMPORTRANGE",
       "category": "Web",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: a formula reads only its own workbook.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7679,18 +8219,38 @@
       "sources": [
         "google"
       ],
-      "implementation": "Authorized connectors and refresh jobs; preserve S3-first sequence, no formula network bypass",
-      "upstream": "No: Alephgrid connector/auth layer",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
+    },
+    {
+      "name": "IMPORTTEXT",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never read files. Import the file as a table instead.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "IMPORTXML",
       "category": "Web",
       "priority": "Deferred",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: formulas never reach the network.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7701,8 +8261,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Authorized connectors and refresh jobs; preserve S3-first sequence, no formula network bypass",
-      "upstream": "No: Alephgrid connector/auth layer",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -8117,6 +8677,26 @@
       "verification_cases": []
     },
     {
+      "name": "INFO",
+      "category": "Info",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Facts about the workbook and the program",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
       "name": "INT",
       "category": "Math",
       "priority": "P2",
@@ -8233,10 +8813,10 @@
       "name": "ISBETWEEN",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether a value lies between two others",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -8247,8 +8827,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure predicates with explicit coercion and parsing policies",
-      "upstream": "Yes, if maintainers accept target compatibility",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -8281,10 +8861,10 @@
       "name": "ISDATE",
       "category": "Info",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether a value is a date",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -8295,18 +8875,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure predicates with explicit coercion and parsing policies",
-      "upstream": "Yes, if maintainers accept target compatibility",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "ISEMAIL",
       "category": "Info",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether a text has the form of an email address",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -8317,8 +8897,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure predicates with explicit coercion and parsing policies",
-      "upstream": "Yes, if maintainers accept target compatibility",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -8558,6 +9138,26 @@
       "verification_cases": []
     },
     {
+      "name": "ISOMITTED",
+      "category": "Info",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Whether an argument of a LAMBDA was left out",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
       "name": "ISOWEEKNUM",
       "category": "Date",
       "priority": "P2",
@@ -8673,10 +9273,10 @@
       "name": "ISURL",
       "category": "Web",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether a text has the form of a web address",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -8687,18 +9287,38 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure predicates with explicit coercion and parsing policies",
-      "upstream": "Yes, if maintainers accept target compatibility",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "JIS",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Half-width letters and katakana as full-width ones",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "JOIN",
       "category": "Text",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Joins values with a delimiter",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -8709,8 +9329,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility adapter to regex/text engine; verify dialect, split defaults and array shape",
-      "upstream": "Yes, propose aliases/semantics; no assumed equivalence",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -9558,10 +10178,10 @@
       "name": "LT",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether the first value is smaller",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -9572,18 +10192,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "LTE",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether the first value is smaller or equal",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -9594,8 +10214,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -9776,10 +10396,10 @@
       "name": "MARGINOFERROR",
       "category": "Statistical",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The margin of error of values at a confidence level",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -9790,8 +10410,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure evaluator implementation with independent domain-specific golden cases",
-      "upstream": "Yes, bounded upstream function candidate",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -10500,10 +11120,10 @@
       "name": "MINUS",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The difference of two numbers, as the - operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -10514,8 +11134,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -10862,10 +11482,10 @@
       "name": "MULTIPLY",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The product of two numbers, as the * operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -10876,8 +11496,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -10950,10 +11570,10 @@
       "name": "NE",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether two values differ",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -10964,8 +11584,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -12013,6 +12633,26 @@
       "verification_cases": []
     },
     {
+      "name": "PERCENTOF",
+      "category": "Math",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "The share of a part in the whole",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
       "name": "PERCENTRANK",
       "category": "Statistical",
       "priority": "P2",
@@ -12145,6 +12785,26 @@
       "verification_cases": []
     },
     {
+      "name": "PHONETIC",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "The text of a cell; reading aids (furigana) are not kept",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
       "name": "PI",
       "category": "Math",
       "priority": "P2",
@@ -12164,6 +12824,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "PIVOTBY",
+      "category": "Array",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Totals of values by row groups and column groups",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -12236,10 +12916,10 @@
       "name": "POW",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number raised to a power, as the ^ operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -12250,8 +12930,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -12522,10 +13202,10 @@
       "name": "QUERY",
       "category": "Google",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Selects, groups and sorts a range by a short query text. The pivot clause is not supported and the format clause is ignored",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -12536,8 +13216,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Keep existing SQL workspace; design separate Google query-language translator only with demand",
-      "upstream": "No: Alephgrid query integration, no claim SQL equals Google QUERY",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -12862,10 +13542,10 @@
       "name": "REGEXMATCH",
       "category": "Text",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Whether a text matches a regular expression",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -12876,8 +13556,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility adapter to regex/text engine; verify dialect, split defaults and array shape",
-      "upstream": "Yes, propose aliases/semantics; no assumed equivalence",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -12920,6 +13600,26 @@
       "sources": [],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "REGISTER.ID",
+      "category": "Other",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never run code of other programs.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -13556,6 +14256,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "RTD",
+      "category": "Lookup",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: there is no real-time data server.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -14318,10 +15038,10 @@
       "name": "SORTN",
       "category": "Filter",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The first rows of a sorted range, with rules for ties",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -14332,18 +15052,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Pure sheet function plus batched distinct/aggregate/ranking plan for tables; specify ties/blanks",
-      "upstream": "Yes, candidate after current-main and issue audit",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "SPARKLINE",
       "category": "Google",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Not available: add a chart instead.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -14354,18 +15074,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Bounded in-cell chart renderer and options schema",
-      "upstream": "No evaluator-only contribution; coordinate value/render contract",
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
       "name": "SPLIT",
       "category": "Text",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Splits a text into cells at a delimiter",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -14376,8 +15096,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility adapter to regex/text engine; verify dialect, split defaults and array shape",
-      "upstream": "Yes, propose aliases/semantics; no assumed equivalence",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -14598,6 +15318,26 @@
       ],
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
+    },
+    {
+      "name": "STOCKHISTORY",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never reach the network.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -15566,8 +16306,8 @@
           "mode": "columns",
           "formula": "=TAKE(A1:C1,,2)",
           "expected": "1,10",
-          "status": "known_gap",
-          "note": "IronCalc 0.9.1 reads the omitted rows argument as 0 and returns #CALC!; Excel takes all rows (Microsoft TAKE reference). Upstream proposal in F.14.",
+          "status": "verified",
+          "note": "Upstream IronCalc 0.9.1 misreads the omitted arguments; fixed in the vendored engine.",
           "group": "modes",
           "oracle": "Microsoft Excel function reference: omitted arguments take their defaults.",
           "spill": true
@@ -15849,8 +16589,8 @@
           "mode": "not found",
           "formula": "=TEXTAFTER(\"abc\",\"-\",,,,\"none\")",
           "expected": "none",
-          "status": "known_gap",
-          "note": "IronCalc 0.9.1 returns #VALUE! when instance_num, match_mode and match_end are omitted before if_not_found; Excel returns if_not_found. Upstream proposal in F.14.",
+          "status": "verified",
+          "note": "Upstream IronCalc 0.9.1 misreads the omitted arguments; fixed in the vendored engine.",
           "group": "modes",
           "oracle": "Microsoft Excel function reference: omitted arguments take their defaults."
         }
@@ -15952,8 +16692,8 @@
           "mode": "not found",
           "formula": "=TEXTBEFORE(\"abc\",\"-\",,,,\"none\")",
           "expected": "none",
-          "status": "known_gap",
-          "note": "IronCalc 0.9.1 returns #VALUE! when instance_num, match_mode and match_end are omitted before if_not_found; Excel returns if_not_found. Upstream proposal in F.14.",
+          "status": "verified",
+          "note": "Upstream IronCalc 0.9.1 misreads the omitted arguments; fixed in the vendored engine.",
           "group": "modes",
           "oracle": "Microsoft Excel function reference: omitted arguments take their defaults."
         }
@@ -16501,10 +17241,10 @@
       "name": "TO_DATE",
       "category": "Parser",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number shown as a date",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -16515,18 +17255,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Conversion/display adapter distinguishing raw value from formatting; test locale",
-      "upstream": "Discuss conversion semantics; UI formats stay local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "TO_DOLLARS",
       "category": "Parser",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number shown as an amount of money",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -16537,18 +17277,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Conversion/display adapter distinguishing raw value from formatting; test locale",
-      "upstream": "Discuss conversion semantics; UI formats stay local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "TO_PERCENT",
       "category": "Parser",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number shown as a percentage",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -16559,18 +17299,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Conversion/display adapter distinguishing raw value from formatting; test locale",
-      "upstream": "Discuss conversion semantics; UI formats stay local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "TO_PURE_NUMBER",
       "category": "Parser",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A date, amount or percentage as a plain number",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -16581,18 +17321,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Conversion/display adapter distinguishing raw value from formatting; test locale",
-      "upstream": "Discuss conversion semantics; UI formats stay local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "TO_TEXT",
       "category": "Parser",
       "priority": "P1",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A value as the text it shows",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -16603,8 +17343,28 @@
       "sources": [
         "google"
       ],
-      "implementation": "Conversion/display adapter distinguishing raw value from formatting; test locale",
-      "upstream": "Discuss conversion semantics; UI formats stay local",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": []
+    },
+    {
+      "name": "TRANSLATE",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never reach the network.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
       "verification_cases": []
     },
     {
@@ -17002,10 +17762,10 @@
       "name": "UMINUS",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number with its sign changed",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -17016,18 +17776,18 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
       "name": "UNARY_PERCENT",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "A number divided by 100, as the % operator",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -17038,8 +17798,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -17166,10 +17926,10 @@
       "name": "UPLUS",
       "category": "Operator",
       "priority": "P2",
-      "sheet_status": "not_registered",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The value as it is",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -17180,8 +17940,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Compatibility alias to typed operator AST; test coercion/errors, not text rewriting",
-      "upstream": "Optional alias proposal; Alephgrid adapter first",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -17281,6 +18041,26 @@
           ]
         }
       ]
+    },
+    {
+      "name": "VALUETOTEXT",
+      "category": "Text",
+      "priority": "P2",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "A value as text",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Reuse IronCalc in sheets; cases in function_cases.jsonl",
+      "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
+      "verification_cases": []
     },
     {
       "name": "VAR",
@@ -17682,6 +18462,26 @@
           ]
         }
       ]
+    },
+    {
+      "name": "WEBSERVICE",
+      "category": "Web",
+      "priority": "P2",
+      "sheet_status": "not_available",
+      "table_status": "not_supported",
+      "signature": null,
+      "summary": "Not available: formulas never reach the network.",
+      "argument_modes": "Not reviewed.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+      ],
+      "evidence": [],
+      "examples": [],
+      "sources": [],
+      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
+      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "verification_cases": []
     },
     {
       "name": "WEEKDAY",

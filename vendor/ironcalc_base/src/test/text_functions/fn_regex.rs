@@ -50,10 +50,13 @@ fn test_regextest_case_sensitive() {
 fn test_regextest_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXTEST(\"text\")");
-    model._set("A2", "=REGEXTEST(\"text\", \".\", \"extra\")");
+    model._set("A2", "=REGEXTEST(\"text\", \".\", 0, \"extra\")");
+    // The third argument is case_sensitivity, a number
+    model._set("A3", "=REGEXTEST(\"text\", \".\", \"extra\")");
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");
+    assert_eq!(model._get_text("A3"), "#VALUE!");
 }
 
 // ── REGEXEXTRACT ──────────────────────────────────────────────────────────────
@@ -68,13 +71,20 @@ fn test_regexextract_full_match() {
 
 #[test]
 fn test_regexextract_capture_group() {
+    // The whole match by default, as documented; the groups with return_mode 2
     let mut model = new_empty_model();
     model._set(
         "A1",
         "=REGEXEXTRACT(\"2024-01-15\", \"(\\d{4})-\\d{2}-\\d{2}\")",
     );
+    model._set(
+        "A2",
+        "=REGEXEXTRACT(\"2024-01-15\", \"(\\d{4})-(\\d{2})\", 2)",
+    );
     model.evaluate();
-    assert_eq!(model._get_text("A1"), "2024");
+    assert_eq!(model._get_text("A1"), "2024-01-15");
+    assert_eq!(model._get_text("A2"), "2024");
+    assert_eq!(model._get_text("B2"), "01");
 }
 
 #[test]
@@ -97,7 +107,7 @@ fn test_regexextract_invalid_regex() {
 fn test_regexextract_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXEXTRACT(\"text\")");
-    model._set("A2", "=REGEXEXTRACT(\"text\", \".\", \"0\", \"extra\")");
+    model._set("A2", "=REGEXEXTRACT(\"text\", \".\", \"0\", 0, 0)");
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");
@@ -169,7 +179,7 @@ fn test_regexreplace_invalid_regex() {
 fn test_regexreplace_wrong_arg_count() {
     let mut model = new_empty_model();
     model._set("A1", "=REGEXREPLACE(\"text\", \".\")");
-    model._set("A2", "=REGEXREPLACE(\"text\", \".\", \"x\", \"extra\")");
+    model._set("A2", "=REGEXREPLACE(\"text\", \".\", \"x\", 0, 0, 0)");
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
     assert_eq!(model._get_text("A2"), "#ERROR!");

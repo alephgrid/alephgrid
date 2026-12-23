@@ -1,18 +1,30 @@
 import { RevisionTracker } from "./revisions";
-import type { ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
+import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
 import type {
-  AgentActivity, AgentConnection, AgentProposal,
+  AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
   AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
   PublicUser, Results, ServerEvent, SheetInfo, Space, SpaceMember, SpaceRole, TableInfo, Token, UploadCreated, UploadPreview,
-  WorkbookListing, WorkbookMeta, WorkbookPatch, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
+  WorkbookListing, WorkbookMeta, WorkbookPatch, WorkbookPreview, QuotaLimits, SpaceUsage, LibraryEntry, LibraryKind, SavedQuery, SavedView, WorkbookFunction,
 } from "./types";
 
+/** What an agent connection may read: its highest column label and its daily read budget (0: no limit; null: the server's default). */
+/** What to change of a connection. `scopes` can only lose some. */
+export type AgentLimits = { scopes?: string[]; max_label?: Label; read_rows_per_day?: number | null; read_bytes_per_day?: number | null };
+
 /** A space as listed for the signed-in principal. */
-export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole };
+export type SpaceListing = { id: string; name: string; org_id: string; org_name: string | null; created_at: number; role: SpaceRole; publish_role: SpaceRole; public_receipt_names?: boolean };
+
+/** A sign-in session as the device list shows it. */
+export type SessionListing = { id: string; created_at: number; expires_at: number; auth_time: number; last_seen: number; amr: string; ua_label?: string; current: boolean };
+
+/** Whether an error asks the person to confirm it is them (step-up, `step_up_required`). */
+export function needsStepUp(e: unknown): boolean {
+  return e instanceof HttpError && e.status === 403 && /^confirm it is you/i.test(e.message);
+}
 
 /** Who is signed in (`/api/me`). */
 export type Me = {
-  kind: "local" | "user" | "token";
+  kind: "local" | "local_reader" | "user" | "token";
   user?: PublicUser;
   instance_admin: boolean;
   orgs: { org: Org; role: OrgRole }[];
@@ -35,11 +47,55 @@ export function isRuntimeFailure(e: unknown): e is HttpError {
   return e instanceof HttpError && (e.status === 409 || e.status === 423 || e.status === 503);
 }
 
+/** Where this origin keeps the local session secret (`--auth local`, see auth/local.rs). */
+const LOCAL_KEY = "ag.local";
+
+/** Call `run` when another window of this browser opens the server again (a new session). */
+export function onLocalSession(run: () => void): () => void {
+  const heard = (e: StorageEvent) => { if (e.key === LOCAL_KEY && e.newValue) run(); };
+  window.addEventListener("storage", heard);
+  return () => window.removeEventListener("storage", heard);
+}
+
+/** The local session secret, if this browser holds one. */
+export function localSecret(): string | null {
+  try { return localStorage.getItem(LOCAL_KEY); } catch { return null; }
+}
+
+/** Headers that carry the local session. */
+function localHeaders(): Record<string, string> {
+  const s = localSecret();
+  // X-Alephgrid-CSRF: a cross-site form cannot set it, so cookie-authenticated changes carry it (auth/csrf.rs).
+  return s ? { "X-Alephgrid-Local": s, "X-Alephgrid-CSRF": "1" } : { "X-Alephgrid-CSRF": "1" };
+}
+
+/**
+ * Redeem a launch ticket the server put in the address (`#launch=…`, from the page it opened or
+ * from `alephgrid open`) for the local session. The ticket leaves the address bar first. True
+ * when this page was opened that way.
+ */
+export async function redeemLaunch(): Promise<boolean> {
+  const m = location.hash.match(/(?:^#|&)launch=([^&]+)/);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname + location.search);
+  try {
+    const res = await fetch("/api/auth/local/redeem", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket: decodeURIComponent(m[1]) }),
+    });
+    if (!res.ok) return false;
+    const body = await res.json() as { secret: string };
+    try { localStorage.setItem(LOCAL_KEY, body.secret); } catch { /* storage refused: this window only reads */ }
+    return true;
+  } catch { return false; /* offline: this window only reads */ }
+}
+
 /** A JSON request; a failure throws HttpError with the server's message. */
 export async function http<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
-    headers: body ? { "Content-Type": "application/json" } : {},
+    headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...localHeaders() },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) {
@@ -54,6 +110,29 @@ export async function http<T>(method: string, path: string, body?: unknown): Pro
   }
   if (res.status === 204) return undefined as T;
   return res.json();
+}
+
+/**
+ * Download a file the server makes (an evidence pack, a report) with this window's
+ * credentials, under the name the server gives. Returns the response's headers.
+ */
+export async function downloadFile(path: string, fallbackName: string): Promise<Headers> {
+  const res = await fetch(path, { headers: localHeaders() });
+  if (!res.ok) {
+    let msg = res.statusText;
+    try { msg = (await res.json()).error ?? msg; } catch { /* not json */ }
+    throw new HttpError(res.status, msg);
+  }
+  const name = /filename="([^"]+)"/.exec(res.headers.get("content-disposition") ?? "")?.[1] ?? fallbackName;
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return res.headers;
 }
 
 /** Thrown for an id that is not a plain path segment (SEC.06). */
@@ -71,19 +150,47 @@ export function seg(id: string | number): string {
   return encodeURIComponent(s);
 }
 
+/** What `POST /api/tour/sample` made. */
+export interface TourSample {
+  workbook: string;
+  workbook_name: string;
+  space: string;
+  space_name: string;
+  changeset: string;
+  state: string;
+  agent: string;
+  self_approval: boolean;
+  /** The person's sample workbook from an earlier tour was used again. */
+  reused?: boolean;
+  review_path: string;
+}
+
 export const api = {
   config: () => http<{
     version: string; auth: AuthMode; setup_required: boolean; sso: { label: string } | null; allow_sql: boolean; sheet_copy_rows?: number;
     max_message_bytes?: number; max_upload_bytes?: number; max_edit_cells?: number; profiles?: ComputeProfile[];
+    /** Whether Python functions can run on this server; `reason` when not: no runtime was set up, or it did not start. */
+    python?: { available: boolean; version?: string; reason?: "not_set_up" | "failed" };
+    /** Feature groups to show (features.ts), as the operator chose them. */
+    features?: string[];
+    /** The built-in assistant may be used on this server. */
+    assistant?: boolean;
   }>("GET", "/api/config"),
   me: () => http<Me>("GET", "/api/me"),
   login: (email: string, password: string) => http<Me>("POST", "/api/auth/login", { email, password }),
-  logout: () => http<void>("POST", "/api/auth/logout"),
+  /** Ends this browser's session; `logout_url` is where to sign out of the identity provider too. */
+  logout: () => http<{ logout_url?: string } | undefined>("POST", "/api/auth/logout"),
   setup: (code: string, email: string, name: string, password: string) => http<Me>("POST", "/api/auth/setup", { code, email, name, password }),
   changePassword: (current: string, next: string) => http<void>("POST", "/api/me/password", { current, new: next }),
+  reauth: (password: string) => http<void>("POST", "/api/auth/reauth", { password }),
+  mySessions: () => http<SessionListing[]>("GET", "/api/me/sessions"),
+  endSession: (id: string) => http<void>("DELETE", `/api/me/sessions/${seg(id)}`),
+  endOtherSessions: () => http<void>("DELETE", "/api/me/sessions?others=1"),
   lookupInvite: (code: string) => http<InviteInfo>("POST", "/api/invites/lookup", { code }),
   acceptInvite: (code: string, name: string, password: string) => http<Me>("POST", "/api/invites/accept", { code, name, password }),
   // A listing entry whose id is not a plain segment is dropped, never linked (SEC.06).
+  /** The first cells of a workbook's first sheet, or null. Asking does not open the workbook. */
+  thumbnail: (id: string) => http<WorkbookPreview | null>("GET", `/api/workbooks/${seg(id)}/thumbnail`),
   list: () => http<WorkbookListing[]>("GET", "/api/workbooks").then((ws) => ws.filter((w) => isId(w.id))),
   create: (name: string, space?: string | null) => http<WorkbookMeta>("POST", "/api/workbooks", { name, space: space ?? null }),
   get: (id: string) => http<{ workbook: WorkbookMeta; role: SpaceRole; tables: TableInfo[]; sheets: SheetInfo[] }>("GET", `/api/workbooks/${seg(id)}`),
@@ -110,9 +217,27 @@ export const api = {
   createToken: (space: string, name: string, role: SpaceRole, days: number) =>
     http<{ token: Token; secret: string }>("POST", `/api/spaces/${seg(space)}/tokens`, { name, role, days }),
   revokeToken: (space: string, token: string) => http<void>("DELETE", `/api/spaces/${seg(space)}/tokens/${seg(token)}`),
+  /** The person's own settings of the built-in assistant. The key itself never comes back. */
+  assistant: () => http<AssistantSettings>("GET", "/api/assistant"),
+  setAssistantKey: (provider: string, key: string, model: string) => http<AssistantSettings>("PUT", `/api/assistant/keys/${seg(provider)}`, { key, model }),
+  removeAssistantKey: (provider: string) => http<AssistantSettings>("DELETE", `/api/assistant/keys/${seg(provider)}`),
+  setAssistantModel: (model: string) => http<AssistantSettings>("PUT", "/api/assistant/model", { model }),
   agents: () => http<AgentConnection[]>("GET", "/api/agents"),
-  createAgent: (name: string, space: string, workbooks: string[] | null, days: number) =>
-    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, space, days, ...(workbooks ? { workbooks } : {}) }),
+  /** With the connections of people's built-in assistants. */
+  agentsAndAssistants: () => http<AgentConnection[]>("GET", "/api/agents?assistants=true"),
+  /** The guided tour's sample: a small workbook and a pending change from the built-in Sample
+   *  agent (docs/LAUNCH.md). `self_approval`: it went into a space of the person's own where
+   *  they may approve it (accounts mode). */
+  tourSample: () => http<TourSample>("POST", "/api/tour/sample"),
+  /** Without `scopes` the server gives read and propose; without a space, the default one. */
+  createAgent: (name: string, space: string | null, workbooks: string[] | null, days: number, limits: AgentLimits & { scopes?: string[] } = {}) =>
+    http<{ connection: AgentConnection; secret: string }>("POST", "/api/agents", { name, days, ...(space ? { space } : {}), ...(workbooks ? { workbooks } : {}), ...limits }),
+  /** Change what a connection may read (its label, its daily read budget; `null` budget: the server's default). */
+  updateAgent: (id: string, limits: AgentLimits) => http<AgentConnection>("PATCH", `/api/agents/${seg(id)}`, limits),
+  agentUsage: (id: string) => http<AgentReadUsage>("GET", `/api/agents/${seg(id)}/usage`),
+  /** A headless agent: bind a client's public key (JWK) to a grant; it signs assertions for 1-hour tokens. */
+  createKeyClient: (b: { name: string; space: string; workbooks?: string[]; scopes: string[]; days: number; jwk: unknown; dpop?: boolean }) =>
+    http<{ client_id: string; alg: string; connection: AgentConnection; token_endpoint: string; dpop: boolean }>("POST", "/api/agents/key-clients", b),
   revokeAgent: (id: string) => http<void>("DELETE", `/api/agents/${seg(id)}`),
   agentActivity: (id: string) => http<AgentActivity[]>("GET", `/api/agents/${seg(id)}/activity`),
   agentProposals: (id: string) => http<AgentProposal[]>("GET", `/api/agents/${seg(id)}/proposals`),
@@ -133,6 +258,7 @@ export const api = {
   useLibraryEntry: (workbook: string, entry: string) => http<{ result: unknown; revision: number }>("POST", `/api/workbooks/${seg(workbook)}/library`, { entry }),
   shareable: (workbook: string) => http<{ queries: SavedQuery[]; views: SavedView[]; functions: WorkbookFunction[] }>("GET", `/api/workbooks/${seg(workbook)}/shareable`),
   setPublishRole: (space: string, role: SpaceRole) => http<Space>("PATCH", `/api/spaces/${seg(space)}`, { publish_role: role }),
+  setPublicReceiptNames: (space: string, on: boolean) => http<Space>("PATCH", `/api/spaces/${seg(space)}`, { public_receipt_names: on }),
   usage: (org: string) => http<SpaceUsage[]>("GET", `/api/orgs/${seg(org)}/usage`),
   setQuota: (space: string, limits: QuotaLimits) => http<SpaceUsage | null>("PUT", `/api/spaces/${seg(space)}/quota`, limits),
   setSpaceProfiles: (space: string, profiles: string[]) => http<SpaceUsage | null>("PUT", `/api/spaces/${seg(space)}/profiles`, { profiles }),
@@ -149,8 +275,10 @@ export const api = {
   jobStatus: (id: string, job: string) => http<JobStatus>("GET", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   cancelJob: (id: string, job: string) => http<void>("DELETE", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   // Downloads are authorized by the session cookie; no secret goes into these URLs.
-  xlsxUrl(id: string): string {
-    return `/api/workbooks/${seg(id)}/export.xlsx`;
+  /** `tables`: every table becomes a sheet too (live formulas where a calculated column reads
+   *  only its own row); importing the file here makes them tables again. */
+  xlsxUrl(id: string, tables = false, ods = false): string {
+    return `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}${tables ? "?tables=1" : ""}`;
   },
   /** A finished `export_query` file; it can be downloaded once. */
   downloadUrl(id: string, download: string): string {
@@ -171,6 +299,7 @@ export function stageUpload(
   const xhr = new XMLHttpRequest();
   const done = new Promise<UploadCreated>((resolve, reject) => {
     xhr.open("POST", `/api/workbooks/${seg(workbookId)}/uploads?filename=${encodeURIComponent(file.name)}`);
+    for (const [k, v] of Object.entries(localHeaders())) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded / e.total);
     xhr.onload = () => {
       let body: (UploadCreated & { error?: string; problem?: ImportProblem }) | null = null;
@@ -188,11 +317,14 @@ export function stageUpload(
 /** Operations that change nothing: never given a mutation id, retried when the server is busy.
  *  Keep in step with the reads (`(false, _)`) of classify() in crates/alephgrid-server/src/ws.rs. */
 const READS = new Set<OpName>([
-  "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch",
-  "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "cancel", "schema", "saved_queries", "query_versions", "materialized",
-  "sheet_names", "comments", "sheet_layout", "sheet_charts", "sheet_rules", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
+  "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch", "sheet_table_fetch",
+  "view_records", "area_read", "area_stats", "area_edge",
+  "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
+  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
   "sheet_cell_detail", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
   "xlsx_compatibility", "drill", "sheet_column_texts", "sheet_range_values", "sheet_numbers",
+  // The assistant: never kept, or a message would be answered twice.
+  "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
   // Writes a file to download but changes no data: never kept and resent after a reconnect.
   "export_query",
 ]);
@@ -200,6 +332,9 @@ const READS = new Set<OpName>([
 const OVERLOAD_RETRIES = [200, 400, 800];
 /** Changes kept across a dropped connection: how long, and how many. */
 const MUTATION_KEEP_MS = 30_000;
+/** On this computer the server comes back when its owner starts it again: wait longer for it. The
+ *  workbook remembers every change by its id, so a late second try still applies once. */
+const LOCAL_KEEP_MS = 60 * 60_000;
 const MUTATION_KEEP_MAX = 100;
 
 /** A failed request; `code` says why when the server knows (see `ErrorCode`). */
@@ -225,6 +360,8 @@ export type CallOptions = {
   onProgress?: (percentage: number) => void;
   /** How long the server should keep working on it. */
   timeoutMs?: number;
+  /** What the person did ("paste"), to name the change in the undo list. */
+  label?: string;
 };
 
 type Pending = {
@@ -280,7 +417,7 @@ export class Rpc {
   get saveState(): SaveState {
     const unacked = [...this.pending.values()].filter((p) => p.mutation).length
       + this.kept.length + this.connecting.filter((p) => p.mutation).length;
-    if (unacked) return this.ws?.readyState === WebSocket.OPEN ? "saving" : "unsaved";
+    if (unacked) return this.ws?.readyState === WebSocket.OPEN && !(this.held && this.kept.length) ? "saving" : "unsaved";
     return this.lostChange ? "failed" : "saved";
   }
 
@@ -300,6 +437,12 @@ export class Rpc {
   /** Called when a (re)connect attempt fails before the socket opened. */
   onConnectFailed: () => void = () => {};
 
+  /** Asked after a reconnect: whether this window may still make changes. While it may not, kept
+   *  changes wait (a server that restarted refuses them until the person opens it again). */
+  mayChange: () => Promise<boolean> = async () => true;
+  /** Kept changes wait for the person to open the server again. */
+  private held = false;
+
   constructor(private workbookId: string) {}
 
   connect(): Promise<void> {
@@ -307,7 +450,8 @@ export class Rpc {
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const url = `${proto}://${location.host}/ws/${seg(this.workbookId)}`;
       this.onStatus("connecting");
-      const ws = new WebSocket(url);
+      const local = localSecret();
+      const ws = local ? new WebSocket(url, [`alephgrid-local.${local}`]) : new WebSocket(url);
       let opened = false;
       ws.onopen = async () => {
         if (this.closed) return;
@@ -320,8 +464,9 @@ export class Rpc {
         this.notifySave();
         resolve();
         if (!reconnecting) return;
+        try { this.held = !await this.mayChange(); } catch { /* asked again at the next reconnect */ }
         try { await this.onReconnect(); } catch { /* the screen reports its own errors */ }
-        if (this.ws === ws) this.resendKept();
+        if (this.ws === ws && !this.held) this.resendKept();
       };
       ws.onmessage = (m) => !this.closed && this.receive(m.data);
       ws.onclose = () => {
@@ -336,7 +481,7 @@ export class Rpc {
           this.onConnectFailed();
         }
         if (!this.closed && !this.paused) {
-          const delay = Math.min(10_000, 500 * 2 ** this.retry++);
+          const delay = Math.min(3_000, 500 * 2 ** this.retry++);
           this.retryTimer = window.setTimeout(() => !this.closed && this.connect().catch(() => {}), delay);
         }
       };
@@ -350,6 +495,14 @@ export class Rpc {
     if (this.closed || this.ws) return;
     clearTimeout(this.retryTimer);
     this.connect().catch(() => {});
+  }
+
+  /** Connect again with the session this browser holds now. */
+  renew(): void {
+    const ws = this.ws;
+    if (!ws) { this.reconnectNow(); return; }
+    this.retry = 0;
+    ws.close();
   }
 
   /** Stop reconnecting by itself until `reconnectNow`: the server closed an idle workbook. */
@@ -404,6 +557,7 @@ export class Rpc {
     const frame: Record<string, unknown> = { op, ...params };
     if (mutation) frame.mutation_id = mutationId();
     if (opts.timeoutMs) frame.timeout_ms = opts.timeoutMs;
+    if (opts.label) frame.step_label = opts.label;
     return new Promise<Results[O]>((resolve, reject) => {
       const p: Pending = { frame, mutation, attempt: 0, opts, resolve, reject };
       if (this.ws?.readyState === WebSocket.OPEN) this.send(p);
@@ -448,7 +602,7 @@ export class Rpc {
         this.lose(p, "connection lost: the change could not be saved");
         this.notifySave();
       }
-    }, Math.max(0, p.keptAt + MUTATION_KEEP_MS - Date.now()));
+    }, Math.max(0, p.keptAt + (localSecret() ? LOCAL_KEEP_MS : MUTATION_KEEP_MS) - Date.now()));
     this.timers.add(t);
   }
 

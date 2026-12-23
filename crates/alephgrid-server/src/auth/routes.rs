@@ -24,12 +24,16 @@ fn with_cookie(cookie: String, body: Value) -> Response {
 fn new_session(state: &Shared, user: super::User, via: &str) -> anyhow::Result<(Principal, String)> {
     let (secret, expires) = state.auth.start_session(&user, via)?;
     let cookie = state.auth.session_cookie(Some((&secret, expires)));
-    Ok((Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires }, cookie))
+    Ok((Principal::User { user: std::sync::Arc::new(user), session: state.auth.store.hash(&secret), expires_at: expires }, cookie))
 }
 
 fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
     let auth = &state.auth;
     Ok(match p {
+        Principal::LocalReader => {
+            let orgs: Vec<Value> = auth.store.orgs()?.into_iter().map(|o| json!({ "org": o, "role": OrgRole::Member })).collect();
+            json!({ "kind": "local_reader", "instance_admin": false, "orgs": orgs })
+        }
         Principal::Local => {
             let orgs: Vec<Value> = auth.store.orgs()?.into_iter().map(|o| json!({ "org": o, "role": OrgRole::Admin })).collect();
             json!({ "kind": "local", "instance_admin": true, "orgs": orgs })
@@ -43,7 +47,7 @@ fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
             json!({ "kind": "user", "user": user.public(), "instance_admin": user.instance_admin, "orgs": orgs, "expires_at": expires_at })
         }
         Principal::Token { id, name, space, role, expires_at } => {
-            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": role, "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
+            json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": auth.token_role(*role), "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
         }
     })
 }
@@ -78,7 +82,9 @@ pub struct LoginBody {
     password: String,
 }
 
-pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> ApiResult<Response> {
+pub async fn login(State(state): State<Shared>, headers: HeaderMap, Json(b): Json<LoginBody>) -> ApiResult<Response> {
+    // A session this browser already had ends at sign-in, so a planted one cannot be kept.
+    let presented = super::session_secret(&headers).map(str::to_string);
     if state.auth.mode() != super::AuthMode::Accounts {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "this server does not use accounts"));
     }
@@ -91,30 +97,45 @@ pub async fn login(State(state): State<Shared>, Json(b): Json<LoginBody>) -> Api
                 return Err(e);
             }
         };
+        if let Some(old) = &presented {
+            let _ = state.auth.end_session(old);
+        }
         let (secret, expires) = state.auth.start_session(&user, "password")?;
         state.auth.store.record_login(&user.id, None)?;
-        let p = Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires };
+        let p = Principal::User { user: std::sync::Arc::new(user), session: state.auth.store.hash(&secret), expires_at: expires };
         state.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "password" }));
         Ok(with_cookie(state.auth.session_cookie(Some((&secret, expires))), describe(&state, &p)?))
     })
     .await
 }
 
-/// End the session of this browser (connections using it close at once).
+/// End the session of this browser (connections using it close at once). A person who
+/// signed in through the identity provider gets `{logout_url}` to sign out there too
+/// (RP-initiated logout, EA.7.4); otherwise 204.
 pub async fn logout(State(state): State<Shared>, headers: HeaderMap) -> ApiResult<Response> {
-    let cookie = super::cookie(&headers, super::SESSION_COOKIE).map(str::to_string);
+    let cookie = super::session_secret(&headers).map(str::to_string);
     let s = state.clone();
-    blocking(move || {
+    let via_sso = blocking(move || {
+        let mut sso = false;
         if let Some(c) = cookie.filter(|c| !c.is_empty()) {
             if let Ok(p) = s.auth.authenticate(&headers) {
+                if let Principal::User { user, .. } = &p {
+                    sso = user.oidc_subject.is_some();
+                }
                 s.auth.audit(&p, "signed_out", None, None, None, json!({}));
             }
             s.auth.end_session(&c)?;
         }
-        Ok(())
+        Ok(sso)
     })
     .await?;
-    Ok(([(header::SET_COOKIE, state.auth.session_cookie(None))], StatusCode::NO_CONTENT).into_response())
+    let clear = state.auth.session_cookie(None);
+    if let (true, Some(oidc), Some(base)) = (via_sso, state.auth.oidc(), state.auth.config.public_url.as_deref()) {
+        if let Some(url) = oidc.logout_url(&format!("{base}/login")).await {
+            return Ok(([(header::SET_COOKIE, clear)], Json(json!({ "logout_url": url }))).into_response());
+        }
+    }
+    Ok(([(header::SET_COOKIE, clear)], StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]
@@ -147,11 +168,16 @@ pub async fn change_password(State(state): State<Shared>, Extension(p): Extensio
 pub struct StartQuery {
     #[serde(default)]
     next: String,
+    /// `1`: a step-up for the person already signed in (EA.7.2): the provider asks them to
+    /// sign in again and the session is marked as recently authenticated.
+    #[serde(default)]
+    reauth: Option<String>,
 }
 
 pub async fn oidc_start(State(state): State<Shared>, Query(q): Query<StartQuery>) -> ApiResult<Response> {
-    let Some(oidc) = state.auth.oidc.as_ref() else { return Err(ApiError::new(StatusCode::NOT_FOUND, "single sign-on is not configured")) };
-    let (url, flow) = oidc.begin(&q.next).await.map_err(ApiError::from)?;
+    let Some(oidc) = state.auth.oidc() else { return Err(ApiError::new(StatusCode::NOT_FOUND, "single sign-on is not configured")) };
+    let reauth = q.reauth.as_deref().is_some_and(|r| r == "1" || r == "true");
+    let (url, flow) = oidc.begin(&state.auth.store, &q.next, reauth).await.map_err(ApiError::from)?;
     Ok(([(header::SET_COOKIE, oidc.flow_cookie(Some(&flow))), (header::CACHE_CONTROL, "no-store".to_string())], Redirect::to(&url)).into_response())
 }
 
@@ -161,6 +187,9 @@ pub struct CallbackQuery {
     code: String,
     #[serde(default)]
     state: String,
+    /// RFC 9207 issuer identifier.
+    #[serde(default)]
+    iss: Option<String>,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -174,8 +203,8 @@ fn to_login(message: &str) -> Response {
 /// The identity provider sends the browser back here; sign in and go on. The sign-in's
 /// cookie is cleared whatever happens: a state is good for one attempt.
 pub async fn oidc_callback(State(state): State<Shared>, Query(q): Query<CallbackQuery>, headers: HeaderMap) -> Response {
-    let Some(oidc) = state.auth.oidc.as_ref() else { return to_login("single sign-on is not configured") };
-    let mut reply = oidc_finish(&state, oidc, q, &headers).await;
+    let Some(oidc) = state.auth.oidc() else { return to_login("single sign-on is not configured") };
+    let mut reply = oidc_finish(&state, &oidc, q, &headers).await;
     if let Ok(clear) = header::HeaderValue::from_str(&oidc.flow_cookie(None)) {
         reply.headers_mut().append(header::SET_COOKIE, clear);
     }
@@ -186,7 +215,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
     if let Some(e) = q.error {
         return to_login(&format!("the identity provider did not sign you in ({})", q.error_description.unwrap_or(e)));
     }
-    let (claims, next) = match oidc.finish(&q.code, &q.state, super::cookie(headers, super::oidc::FLOW_COOKIE)).await {
+    let finished = match oidc.finish(&state.auth.store, &q.code, &q.state, q.iss.as_deref(), super::cookie(headers, super::oidc::FLOW_COOKIE)).await {
         Ok(v) => v,
         Err(e) => {
             tracing::info!("single sign-on refused: {e:#}");
@@ -196,11 +225,39 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
             });
         }
     };
+    let super::oidc::Finished { claims, next, reauth } = finished;
+    if reauth {
+        // A step-up: the provider's person must be the one signed in here.
+        let s = state.clone();
+        let h = headers.clone();
+        let done = blocking(move || {
+            let p = s.auth.authenticate(&h)?;
+            let Principal::User { user, session, .. } = &p else { return Err(refused("sign in first")) };
+            let fresh = s.auth.store.user(&user.id)?.ok_or_else(|| anyhow::Error::new(Denied::Unauthenticated))?;
+            if fresh.oidc_issuer.as_deref() != Some(claims.issuer.as_str()) || fresh.oidc_subject.as_deref() != Some(claims.subject.as_str()) {
+                return Err(refused("the identity provider signed in someone else; sign out and in again"));
+            }
+            s.auth.store.reauthenticated(session, "sso")?;
+            s.auth.store.idp_seen(&user.id)?;
+            s.auth.audit(&p, "reauthenticated", None, None, None, json!({ "via": "sso" }));
+            Ok(())
+        })
+        .await;
+        return match done {
+            Ok(()) => Redirect::to(&next).into_response(),
+            Err(e) => to_login(&e.1),
+        };
+    }
     let s = state.clone();
+    let presented = super::session_secret(headers).map(str::to_string);
     let signed = blocking(move || {
         let user = oidc_user(&s, &claims)?;
+        s.auth.store.idp_seen(&user.id)?;
+        if let Some(old) = &presented {
+            let _ = s.auth.end_session(old);
+        }
         let (secret, expires) = s.auth.start_session(&user, "sso")?;
-        let p = Principal::User { user: std::sync::Arc::new(user), session: super::hash(&secret), expires_at: expires };
+        let p = Principal::User { user: std::sync::Arc::new(user), session: s.auth.store.hash(&secret), expires_at: expires };
         s.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "sso", "groups": claims.groups.len() }));
         Ok(s.auth.session_cookie(Some((&secret, expires))))
     })
@@ -216,7 +273,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
 /// Groups are taken from every sign-in; invitations for the verified email are applied.
 fn oidc_user(state: &Shared, c: &super::oidc::Claims) -> anyhow::Result<super::User> {
     let auth = &state.auth;
-    let join = auth.oidc.as_ref().map(|o| o.config.join).unwrap_or(super::oidc::OidcJoin::Invite);
+    let join = auth.oidc().map(|o| o.config.join).unwrap_or(super::oidc::OidcJoin::Invite);
     let verified = c.email.clone().filter(|_| c.email_verified);
     let invites = match &verified {
         Some(e) => auth.store.open_invites_for(e)?,
@@ -273,7 +330,7 @@ fn open_invite(state: &Shared, code: &str) -> anyhow::Result<Invite> {
     let invalid = || not_found("this invitation is not valid; ask for a new one");
     let (id, secret) = parse_code(code).ok_or_else(invalid)?;
     let (inv, stored) = state.auth.store.invite(id)?.ok_or_else(invalid)?;
-    if !super::same(&super::hash(secret), &stored) {
+    if !state.auth.store.verify(secret, &stored) {
         return Err(invalid());
     }
     if inv.accepted_at.is_some() || inv.revoked_at.is_some() || inv.expires_at <= super::now_ms() {
@@ -306,7 +363,7 @@ pub async fn lookup_invite(State(state): State<Shared>, Json(b): Json<CodeBody>)
                 "space_role": inv.space_role,
                 "expires_at": inv.expires_at,
                 "existing_user": existing.is_some(),
-                "sso": state.auth.oidc.is_some(),
+                "sso": state.auth.oidc().is_some(),
             }))
         })
         .await?,
@@ -417,7 +474,7 @@ pub async fn create_invite(State(state): State<Shared>, Extension(p): Extension<
                 accepted_at: None,
                 revoked_at: None,
             };
-            state.auth.store.create_invite(&inv, &super::hash(&secret))?;
+            state.auth.store.create_invite(&inv, &state.auth.store.hash(&secret))?;
             state.auth.audit(&p, "invitation_created", Some(&org), inv.space_id.as_deref(), None, json!({ "invitation": inv.id, "email": inv.email, "org_role": inv.org_role, "space_role": inv.space_role }));
             let code = format!("{}.{secret}", inv.id);
             // The code goes in the fragment: browsers do not send it to servers or in Referer.
@@ -628,7 +685,7 @@ pub async fn list_spaces(State(state): State<Shared>, Extension(p): Extension<Pr
                 .auth
                 .visible_spaces(&p)?
                 .into_iter()
-                .map(|(s, r)| json!({ "id": s.id, "name": s.name, "org_id": s.org_id, "org_name": orgs.get(&s.org_id), "created_at": s.created_at, "role": r, "publish_role": s.publish_role, "python": s.python }))
+                .map(|(s, r)| json!({ "id": s.id, "name": s.name, "org_id": s.org_id, "org_name": orgs.get(&s.org_id), "created_at": s.created_at, "role": r, "publish_role": s.publish_role, "python": s.python, "public_receipt_names": s.public_receipt_names }))
                 .collect::<Vec<_>>())
         })
         .await?,
@@ -681,6 +738,15 @@ pub struct SpacePatch {
     /// Whether Python functions may run (organization admins).
     #[serde(default)]
     python: Option<bool>,
+    /// The least role that decides on agent proposals: `editor` or `owner` (owners).
+    #[serde(default)]
+    decide_role: Option<SpaceRole>,
+    /// Whether the person an agent acts for may approve its proposals (owners).
+    #[serde(default)]
+    allow_self_approval: Option<bool>,
+    /// Whether the public receipt page names workbooks, tables and approval rules (owners).
+    #[serde(default)]
+    public_receipt_names: Option<bool>,
 }
 
 /// Rename a space, or change who may publish in it (owners).
@@ -693,12 +759,31 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 state.auth.audit(&p, "space_renamed", Some(&space.org_id), Some(&id), None, json!({ "from": space.name, "to": renamed.name }));
             }
             if let Some(role) = b.publish_role {
-                if role == SpaceRole::Viewer {
+                if role.read_only() {
                     return Err(bad("publishing needs at least an editor"));
                 }
                 state.auth.store.set_publish_role(&id, role)?;
                 state.auth.bump();
                 state.auth.audit(&p, "space_publish_role_changed", Some(&space.org_id), Some(&id), None, json!({ "role": role }));
+            }
+            if b.decide_role.is_some() || b.allow_self_approval.is_some() {
+                if !p.is_person() {
+                    return Err(forbidden("change who decides on agent proposals with a token"));
+                }
+                if b.decide_role.is_some_and(SpaceRole::read_only) {
+                    return Err(bad("deciding on agent proposals needs at least an editor"));
+                }
+                state.auth.store.set_space_decisions(&id, b.decide_role, b.allow_self_approval)?;
+                state.auth.bump();
+                state.auth.audit(&p, "space_decisions_changed", Some(&space.org_id), Some(&id), None, json!({ "decide_role": b.decide_role, "allow_self_approval": b.allow_self_approval }));
+            }
+            if let Some(on) = b.public_receipt_names {
+                if !p.is_person() {
+                    return Err(forbidden("change what public receipts show with a token"));
+                }
+                state.auth.store.set_space_public_receipt_names(&id, on)?;
+                state.auth.bump();
+                state.auth.audit(&p, "space_public_receipts_changed", Some(&space.org_id), Some(&id), None, json!({ "public_receipt_names": on }));
             }
             if let Some(allowed) = b.python {
                 state.auth.require_org_admin(&p, &space.org_id)?;
@@ -811,7 +896,11 @@ pub async fn list_tokens(State(state): State<Shared>, Extension(p): Extension<Pr
     Ok(Json(
         blocking(move || {
             state.auth.require_space(&p, &id, Cap::ManageMembers)?;
-            state.auth.store.tokens_of_space(&id)
+            // The role each token acts with now: read-only unless --legacy-writing-tokens.
+            Ok(state.auth.store.tokens_of_space(&id)?.into_iter().map(|mut t| {
+                t.role = state.auth.token_role(t.role);
+                t
+            }).collect::<Vec<_>>())
         })
         .await?,
     ))
@@ -825,13 +914,21 @@ pub struct TokenBody {
     days: u64,
 }
 
-/// Create a service token for one space (`viewer` or `editor`). Its secret is shown once.
+/// Create a service token for one space. Its secret is shown once. Tokens are `viewer`:
+/// they read, and only people change data. `editor` is accepted only under
+/// `--legacy-writing-tokens`.
 pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Json(b): Json<TokenBody>) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         blocking(move || {
             let (space, _) = state.auth.require_space(&p, &id, Cap::ManageMembers)?;
             if b.role == SpaceRole::Owner {
                 return Err(bad("a service token can be a viewer or an editor, not an owner"));
+            }
+            if b.role == SpaceRole::Auditor {
+                return Err(bad("auditor is a role for people; a service token is a viewer"));
+            }
+            if b.role == SpaceRole::Editor && !state.auth.config.legacy_writing_tokens {
+                return Err(bad("service tokens only read; changes are made by people (start the server with --legacy-writing-tokens to keep editor tokens for one release)"));
             }
             if !(1..=super::MAX_TOKEN_DAYS).contains(&b.days) {
                 return Err(bad(format!("a token lasts 1 to {} days", super::MAX_TOKEN_DAYS)));
@@ -841,7 +938,7 @@ pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<P
                 return Err(bad("name the token after what uses it"));
             }
             let (tid, secret) = (super::random_id(), super::secret());
-            let token = state.auth.store.create_token(&tid, &super::hash(&secret), name, &id, b.role, &p.actor(), super::now_ms() + b.days * 86_400_000)?;
+            let token = state.auth.store.create_token(&tid, &state.auth.store.hash(&secret), name, &id, b.role, &p.actor(), super::now_ms() + b.days * 86_400_000)?;
             state.auth.audit(&p, "token_created", Some(&space.org_id), Some(&id), None, json!({ "token": tid, "name": name, "role": b.role }));
             Ok(json!({ "token": token, "secret": format!("{}{tid}_{secret}", super::TOKEN_PREFIX) }))
         })
@@ -945,4 +1042,104 @@ pub async fn set_space_quota(
         })
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+pub struct RedeemBody {
+    ticket: String,
+}
+
+/// `POST /api/auth/local/redeem`: exchange a launch ticket (from the page the server opened, or
+/// from `alephgrid open`) for the local session secret. Only in `--auth local`.
+pub async fn redeem_local(State(state): State<Shared>, Json(b): Json<RedeemBody>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        blocking(move || {
+            let local = state.auth.local.as_ref().filter(|_| state.auth.mode() == super::AuthMode::Local).ok_or_else(|| not_found("no local session on this server"))?;
+            let secret = local.redeem(&b.ticket)?;
+            state.auth.audit(&Principal::Local, "local_session_started", None, None, None, json!({}));
+            Ok(json!({ "secret": secret, "header": super::local::HEADER, "subprotocol": super::local::SUBPROTOCOL }))
+        })
+        .await?,
+    ))
+}
+
+// ------------------------------------------------------------- devices (EA.3.3)
+
+/// `GET /api/me/sessions`: the signed-in person's sessions (devices), newest first.
+pub async fn my_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
+    Ok(Json(
+        blocking(move || {
+            let Principal::User { user, session, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+            state.auth.store.sessions_of(&user.id, session)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct EndSessionsQuery {
+    #[serde(default)]
+    others: Option<u8>,
+}
+
+/// `DELETE /api/me/sessions?others=1`: end every session of this person but this one.
+pub async fn end_other_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>, Query(q): Query<EndSessionsQuery>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        let Principal::User { user, session, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+        if q.others != Some(1) {
+            return Err(bad("pass others=1 to end your other sessions, or end one by its id"));
+        }
+        state.auth.store.delete_sessions_except(&user.id, session)?;
+        state.auth.bump();
+        state.auth.audit(&p, "sessions_ended", None, None, None, json!({ "others": true }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/me/sessions/{id}`: end one of this person's sessions.
+pub async fn end_session(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        let Principal::User { user, .. } = &p else { return Err(bad("only a signed-in person has sessions")) };
+        if !state.auth.store.delete_session_by_id(&user.id, &id)? {
+            return Err(not_found("session not found"));
+        }
+        state.auth.bump();
+        state.auth.audit(&p, "session_ended", None, None, None, json!({ "session": id }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `DELETE /api/users/{id}/sessions`: an instance admin ends every session of a user.
+pub async fn end_user_sessions(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        state.auth.store.user(&id)?.ok_or_else(|| not_found("user not found"))?;
+        state.auth.store.delete_sessions_except(&id, "")?;
+        state.auth.bump();
+        state.auth.audit(&p, "user_sessions_ended", None, None, None, json!({ "user": id }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct ReauthBody {
+    password: String,
+}
+
+/// `POST /api/auth/reauth`: confirm it is you with your password before a sensitive action
+/// (deciding on agent proposals, EA.3.5). Single sign-on users sign in again instead.
+pub async fn reauth(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<ReauthBody>) -> ApiResult<impl IntoResponse> {
+    blocking(move || {
+        state.auth.reauthenticate(&p, &b.password)?;
+        state.auth.audit(&p, "reauthenticated", None, None, None, json!({ "via": "password" }));
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

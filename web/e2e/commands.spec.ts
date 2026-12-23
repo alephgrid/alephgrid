@@ -11,7 +11,7 @@ test.afterAll(async () => server.dispose());
 const noop = () => {};
 const stub: WorkbookActions = {
   isSheet: () => true, allowSql: () => true, undo: noop, redo: noop, copy: noop, cut: noop, pasteSpecial: noop, fill: noop,
-  selectAll: noop, selectEntire: noop, goTo: noop, names: noop, formulaHelp: noop, sql: noop, palette: noop, shortcuts: noop,
+  selectAll: noop, selectEntire: noop, goTo: noop, names: noop, formulaHelp: noop, sql: noop, palette: noop, shortcuts: noop, tour: noop,
 };
 const key = (init: Partial<KeyboardEvent>) => ({ key: "", code: "", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, isComposing: false, keyCode: 0, ...init }) as KeyboardEvent;
 
@@ -219,19 +219,19 @@ test("command palette, shortcut help, table context and other keyboard layouts",
   await expect(page.locator(".toast").last()).toContainText("Copied");
   expect(await send({ key: "d", code: "KeyD", ctrlKey: true, isComposing: true })).toBe(false);
 
-  // In a table, sheet-only commands explain why they are unavailable.
+  // Over a Table, commands for ordinary cells explain why they are unavailable.
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 1 AS n" });
   await page.reload();
   await page.getByRole("tab", { name: /^▦?\s*t$/ }).click();
-  await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   await page.locator(".grid-host").focus();
-  expect(await send({ key: "d", code: "KeyD", ctrlKey: true })).toBe(true);
-  await expect(page.locator(".toast").last()).toContainText("Fill down works in sheets");
+  expect(await send({ key: "r", code: "KeyR", ctrlKey: true })).toBe(true);
+  await expect(page.locator(".toast").last()).toContainText("Fill right needs ordinary cells");
   await page.keyboard.press("ControlOrMeta+k");
   await page.keyboard.type("paste special");
   await expect(palette.getByRole("option")).toHaveAttribute("aria-disabled", "true");
   await page.keyboard.press("Enter");
-  await expect(palette.getByRole("status")).toContainText("Paste special works in sheets");
+  await expect(palette.getByRole("status")).toContainText("Paste special needs ordinary cells");
   ws.close();
 });
 

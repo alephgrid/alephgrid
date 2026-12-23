@@ -169,6 +169,42 @@ pub(crate) fn materialized(db: &Db) -> Result<Vec<MaterializedTable>> {
     })
 }
 
+/// Before every table's data revision moves on because custom functions changed (their
+/// results may differ now): keep what is known about Tables made from queries. No one edited
+/// their rows, and their query's result is what it was unless it uses one of `functions`,
+/// in its own text or in a formula column of a source.
+pub(crate) fn recalculated(conn: &duckdb::Connection, functions: &[String]) -> Result<()> {
+    let next = storage::revision(conn)? + 1;
+    let data = storage::data_revisions(conn)?;
+    let calls = |text: &str| functions.iter().any(|f| crate::functions::formula_calls(text, f) || text.to_uppercase().contains(&format!("\"{f}\"")));
+    let mut calling: std::collections::BTreeSet<String> = Default::default();
+    let mut stmt = conn.prepare("SELECT table_name, formula FROM _rf_columns")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (table, formula) = row?;
+        if calls(&formula) {
+            calling.insert(table);
+        }
+    }
+    let mut stmt = conn.prepare("SELECT table_name, sql, sources, own_rev FROM _rf_materialized")?;
+    let rows: Vec<(String, String, String, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<std::result::Result<_, _>>()?;
+    for (table, sql, sources, own_rev) in rows {
+        if own_rev >= 0 && data.get(&table).is_some_and(|&now| now as i64 <= own_rev) {
+            conn.execute("UPDATE _rf_materialized SET own_rev = -1 WHERE table_name = ?", [&table])?;
+        }
+        if calls(&sql) {
+            continue;
+        }
+        let mut sources: Vec<MaterializedSource> = serde_json::from_str(&sources)?;
+        for s in &mut sources {
+            if data.get(&s.table) == Some(&s.data_rev) && !calling.contains(&s.table) {
+                s.data_rev = next;
+            }
+        }
+        conn.execute("UPDATE _rf_materialized SET sources = ? WHERE table_name = ?", duckdb::params![serde_json::to_string(&sources)?, table])?;
+    }
+    Ok(())
+}
+
 impl Workbook {
     pub fn saved_queries(&self) -> Result<Vec<SavedQuery>> {
         saved_queries(&self.db())
@@ -281,6 +317,8 @@ impl Workbook {
             let meta = storage::table_meta(&wb.conn, table)?;
             let cols: Vec<String> = data_columns.iter().map(|c| ident(&c.name)).collect();
             let aliases: Vec<String> = (0..produced.len()).map(|i| format!("_c{i}")).collect();
+            // Period locks: the locked rows' values must come back as they were (locks.rs).
+            let locked_before = wb.lock_state(table)?;
             wb.conn.execute_batch(&format!("DELETE FROM main.{t};"))?;
             let insert = format!(
                 "INSERT INTO main.{t} ({ID}, {ORD}, {cols}) SELECT {next} + _rf_n, _rf_n * {ORD_GAP}, {aliases} FROM (
@@ -295,7 +333,10 @@ impl Workbook {
             sqlpolicy::bind(&mut stmt, &rec.params)?;
             let n = stmt.raw_execute().map_err(|e| crate::reads::user_error(e.into(), q.lines_before + 2))? as i64;
             crate::faults::check("refresh_materialized")?;
+            wb.refuse_locked_values_changed(table, &locked_before, "refreshing this table")?;
             storage::update_table(&wb.conn, table, Some(meta.next_id + n), Some(true))?;
+            crate::sheettables::mark_refreshed(&wb.conn, table)?;
+            wb.block_step("it replaced the table's rows with a new result of its query");
             record_materialized(&wb.conn, table, &rec.sql, &rec.params, &q.sources, rec.query.as_deref().zip(rec.query_version))?;
             Ok(())
         })?;

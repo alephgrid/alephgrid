@@ -24,7 +24,8 @@ async fn a_backup_taken_during_edits_restores_exactly_one_revision() {
     let mut q = server.ws(&quiet).await;
     q.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 'unchanged' AS s" })).await;
     q.ok("sheet_create", json!({ "name": "S" })).await;
-    q.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
+    // The table's own sheet is the first.
+    q.ok("sheet_set", json!({ "sheet": 1, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
     q.close().await;
     let mut ws = server.ws(&wb).await;
     ws.ok("create_table_from_query", json!({ "name": "log", "sql": "SELECT 0 AS k WHERE false" })).await;
@@ -72,7 +73,7 @@ async fn a_backup_taken_during_edits_restores_exactly_one_revision() {
         // The quiet workbook, sheets included.
         let mut r = restored.ws(&quiet).await;
         assert_eq!(r.ok("query", json!({ "sql": "SELECT s FROM t" })).await["rows"], json!([["unchanged"]]));
-        let cells = r.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
+        let cells = r.ok("sheet_fetch", json!({ "sheet": 1, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
         assert_eq!(cells["rows"][0][1][0], "42");
         r.close().await;
         restored.stop().await;
@@ -155,8 +156,8 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     let (s, v) = admin.send_bytes(Method::POST, &format!("/api/workbooks/{wb}/import?filename=cities.csv"), b"city,people\nPune,7\nOslo,3\n".to_vec()).await;
     assert_eq!(s, 200, "{v}");
     let mut ws = admin.ws(&wb).await.unwrap();
-    ws.ok("sheet_create", json!({ "name": "S" })).await;
-    ws.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
+    let sheet = ws.ok("sheet_create", json!({ "name": "S" })).await["index"].clone();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": "6" }, { "row": 0, "column": 1, "value": "=A1*7" }] })).await;
     ws.close().await;
     let code = admin.invite(&org, "editor@example.com", Some(&space), Some("editor")).await;
     let editor = server.accept(&code, "editor", PASSWORD).await;
@@ -178,6 +179,8 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
         .unwrap();
     assert!(out.status.success(), "--backup-to: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).contains("backed up 1 workbook(s)"));
+    // The operator keeps the master key apart from the backups.
+    let key = std::fs::read(original.path().join(".control").join("keys").join("master.key")).unwrap();
     // The original host is gone.
     drop(original);
 
@@ -195,6 +198,9 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
         .output()
         .unwrap();
     assert!(!out.status.success(), "a second restore into the same directory must fail");
+    assert!(!std::fs::read_dir(&backup).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().contains("key")), "a backup holds no master key");
+    // ... and puts it back before the first start.
+    std::fs::write(data.join(".control").join("keys").join("master.key"), &key).unwrap();
 
     let restored = TestServer::start_accounts(&data, |_| {}).await;
     assert_eq!(restored.get("/readyz").await.0, 200);
@@ -206,7 +212,7 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     assert_eq!(v["workbook"]["space"], space.as_str());
     assert_eq!(editor_again.get(&export).await, (200, before));
     let mut ws = editor_again.ws(&wb).await.unwrap();
-    let cells = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
+    let cells = ws.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await;
     assert_eq!(cells["rows"][0][1][0], "42");
     ws.close().await;
     // The service token carries over, still read-only.
@@ -218,4 +224,62 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
     let old = Session { addr: restored.addr, ..editor.clone() };
     assert_eq!(old.get("/api/me").await.0, 200);
     restored.stop().await;
+}
+
+/// Track D1: scheduled backups go to --backup-dir, keep the newest --backup-keep, are recorded
+/// (status, readiness, metrics, audit), and `backup verify` finds a damaged one.
+#[tokio::test(flavor = "multi_thread")]
+async fn scheduled_backups_rotate_are_recorded_and_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let backups = elsewhere.path().join("backups");
+    let b2 = backups.clone();
+    let server = TestServer::start_with(dir.path(), move |c| {
+        c.backup_dir = Some(b2);
+        c.backup_every = Some(std::time::Duration::from_secs(1));
+        c.backups_kept = 2;
+    })
+    .await;
+    let wb = server.create_workbook("ledger").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 42 AS n" })).await;
+    ws.close().await;
+    let schedule = alephgrid_server::backup::start_schedule(&server.state).expect("a schedule");
+    let listed = || alephgrid_server::backup::list(&backups).unwrap_or_default();
+    eventually("three scheduled backups", || server.state.metrics.counter("alephgrid_backups_total", &[("trigger", "schedule"), ("result", "ok")]) >= 3).await;
+    schedule.abort();
+    assert_eq!(listed().len(), 2, "only the newest two are kept");
+    assert!(!dir.path().join(".backups").exists(), "nothing went to the data directory");
+    let (s, status) = server.get("/api/admin/backups/status").await;
+    assert_eq!(s, 200, "{status}");
+    assert_eq!(status["last_trigger"], "schedule");
+    assert_eq!(status["consecutive_failures"], 0);
+    assert_eq!(status["every_seconds"], 1);
+    let (_, ready) = server.get("/readyz").await;
+    assert_eq!(ready["checks"]["backups"], "ok", "{ready}");
+    let (_, list) = server.get("/api/admin/backups").await;
+    let name = list[0]["name"].as_str().unwrap().to_string();
+    let (s, v) = server.get(&format!("/api/admin/backups/{name}/verify")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["problems"], json!([]), "{v}");
+    let (_, audit) = server.get("/api/admin/audit?limit=50").await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "backup_created" && e["actor"] == "system" && e["detail"]["trigger"] == "schedule"), "{audit}");
+    let metrics = server.request(Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
+    assert!(metrics.contains("alephgrid_backup_state{state=\"ok\"} 1"), "{metrics}");
+
+    // Every backup in the folder checks out, deep too; a changed file is found.
+    let verified = alephgrid_server::backup::verify(&backups.join(&name), true).unwrap();
+    assert!(verified.ok(), "{:?}", verified.problems);
+    assert_eq!(verified.workbooks, 1);
+    let db = backups.join(&name).join(&wb).join("data.duckdb");
+    let mut bytes = std::fs::read(&db).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&db, bytes).unwrap();
+    let damaged = alephgrid_server::backup::verify(&backups.join(&name), false).unwrap();
+    assert!(damaged.problems.iter().any(|p| p.contains("damaged")), "{:?}", damaged.problems);
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_alephgrid")).args(["backup", "verify", backups.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success(), "backup verify must fail on a damaged backup: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("DAMAGED"));
+    server.stop().await;
 }

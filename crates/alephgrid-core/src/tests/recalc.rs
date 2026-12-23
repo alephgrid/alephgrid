@@ -1,0 +1,140 @@
+//! Results of formulas over Tables worked out after the change (`recalc.rs`), and results a
+//! change keeps or moves without reading the Table.
+use super::*;
+
+/// sales (region, amount, cost), 1,000 records, and an ordinary sheet `Report`. Every read
+/// of a Table is put off.
+fn report() -> (TempWb, u32) {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("sales", "SELECT 'r' || (i % 20) AS region, (i % 97)::DOUBLE AS amount, i AS cost FROM range(1000) t(i)").unwrap();
+    let s = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.put_off_results(Some(0));
+    (t, s)
+}
+
+fn set(t: &mut TempWb, s: u32, cells: &[(u32, u32, &str)]) {
+    t.wb.set_sheet_cells(s, &cells.iter().map(|(r, c, v)| sheet_input(*r, *c, v)).collect::<Vec<_>>()).unwrap();
+}
+
+fn shown(t: &TempWb, s: u32, row: u32, column: u32) -> String {
+    t.wb.sheets().fetch_from(s, row, 1, column, 1).unwrap().rows[0][0].as_ref().map(|c| c.0.clone()).unwrap_or_default()
+}
+
+fn stale(t: &TempWb, s: u32) -> Vec<(u32, u32)> {
+    t.wb.sheets().fetch(s, 0, 60, 10).unwrap().stale
+}
+
+/// Work out what waits, as the server's task does; the statements that read rows.
+fn calculate(t: &mut TempWb) -> usize {
+    let results = t.wb.reader().unwrap().waiting_results().unwrap().expect("something waits");
+    let scans = results.scans;
+    t.wb.store_results(results).unwrap();
+    scans
+}
+
+fn edit_record(t: &mut TempWb, row: u64, column: &str, value: &str) {
+    let view = t.wb.shared.table_view("sales").id;
+    t.wb.edit(view, &[edit(row, column, value)]).unwrap();
+}
+
+#[test]
+fn many_averages_share_one_scan() {
+    let (mut t, s) = report();
+    let formulas: Vec<String> = (0..20).map(|i| format!("=AVERAGEIFS(sales[amount],sales[region],\"r{i}\")")).collect();
+    set(&mut t, s, &formulas.iter().enumerate().map(|(i, f)| (i as u32, 0, f.as_str())).collect::<Vec<_>>());
+    assert_eq!((stale(&t, s).len(), t.wb.waiting_cells()), (20, 20));
+    assert_eq!(calculate(&mut t), 1);
+    assert_eq!((stale(&t, s).len(), t.wb.waiting_cells()), (0, 0));
+    let want = t.wb.reader().unwrap().run_query("SELECT avg(amount) FROM sales WHERE region = 'r3'", &[], 1).unwrap().rows[0][0].as_f64().unwrap();
+    assert!((shown(&t, s, 3, 0).parse::<f64>().unwrap() - want).abs() < 1e-6);
+}
+
+/// A formula over waiting cells would say 0: it waits as well, however far down the chain.
+#[test]
+fn formulas_over_waiting_cells_wait_too() {
+    let (mut t, s) = report();
+    t.wb.with_sheets(|x| x.create("Other")).unwrap();
+    let other = t.wb.sheets().list().into_iter().find(|i| i.name == "Other").unwrap().index;
+    set(&mut t, s, &[(0, 0, "=SUM(sales[amount])"), (1, 0, "5"), (2, 0, "=SUM(A1:A2)"), (3, 0, "=A3*2"), (4, 0, "=A2*2")]);
+    set(&mut t, other, &[(0, 0, "=Report!$A$4")]);
+    assert_eq!(stale(&t, s), vec![(0, 0), (2, 0), (3, 0)]);
+    assert_eq!(stale(&t, other), vec![(0, 0)]);
+    calculate(&mut t);
+    assert!(stale(&t, s).is_empty() && stale(&t, other).is_empty());
+}
+
+#[test]
+fn an_old_result_stays_until_the_new_one_is_stored() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])")]);
+    calculate(&mut t);
+    assert_eq!(shown(&t, s, 0, 0), "96");
+    edit_record(&mut t, 0, "amount", "500");
+    assert_eq!((shown(&t, s, 0, 0).as_str(), stale(&t, s)), ("96", vec![(0, 0)]));
+
+    // Asked before a later change of the same cell: not stored.
+    let late = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+    edit_record(&mut t, 0, "amount", "700");
+    t.wb.store_results(late).unwrap();
+    assert_eq!((shown(&t, s, 0, 0).as_str(), t.wb.waiting_cells()), ("96", 1));
+
+    // Closed in between: it goes on where it was.
+    t.reopen();
+    assert_eq!((stale(&t, s), t.wb.waiting_cells()), (vec![(0, 0)], 1));
+    let before = t.wb.revision().unwrap();
+    calculate(&mut t);
+    assert_eq!((shown(&t, s, 0, 0).as_str(), t.wb.waiting_cells()), ("700", 0));
+    assert_eq!(t.wb.revision().unwrap(), before, "no input changed");
+}
+
+#[test]
+fn sums_counts_and_averages_move_with_an_edit() {
+    let (mut t, s) = report();
+    let formulas = ["=SUM(sales[amount])", "=COUNT(sales[amount])", "=AVERAGE(sales[amount])", "=SUMIFS(sales[amount],sales[region],\"r1\")", "=SUM(sales[cost])"];
+    set(&mut t, s, &formulas.iter().enumerate().map(|(i, f)| (i as u32, 0, *f)).collect::<Vec<_>>());
+    calculate(&mut t);
+    let all = |t: &TempWb| (0..5).map(|r| shown(t, s, r, 0).parse::<f64>().unwrap()).collect::<Vec<_>>();
+    for (row, column, value) in [(1, "amount", "1000.5"), (1, "region", "r2"), (2, "amount", ""), (2, "amount", "3"), (5, "cost", "-9")] {
+        edit_record(&mut t, row, column, value);
+        assert_eq!(t.wb.waiting_cells(), 0, "{column} = {value}: nothing is read again");
+        let sql = "SELECT sum(amount), count(amount), avg(amount), sum(amount) FILTER (region = 'r1'), sum(cost) FROM sales";
+        let want: Vec<f64> = t.wb.reader().unwrap().run_query(sql, &[], 1).unwrap().rows[0].iter().map(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()).unwrap()).collect();
+        for (got, want) in all(&t).iter().zip(&want) {
+            assert!((got - want).abs() < 1e-6, "{column} = {value}: {got} is not {want}");
+        }
+    }
+}
+
+#[test]
+fn an_edit_leaves_formulas_over_other_columns_alone() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])"), (1, 0, "=MAX(sales[cost])")]);
+    calculate(&mut t);
+    edit_record(&mut t, 0, "cost", "5000");
+    assert_eq!(stale(&t, s), [(1, 0)]);
+}
+
+#[test]
+fn a_failure_is_an_error_with_a_reason() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])")]);
+    let tickets = t.wb.waiting_tickets();
+    t.wb.fail_results(&tickets, "it took too long").unwrap();
+    assert!(shown(&t, s, 0, 0).starts_with('#'), "{}", shown(&t, s, 0, 0));
+    assert_eq!(t.wb.waiting_cells(), 0);
+}
+
+#[test]
+fn undo_takes_waiting_results_along() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 0, "=MAX(sales[amount])")]);
+    calculate(&mut t);
+    edit_record(&mut t, 0, "amount", "500");
+    calculate(&mut t);
+    assert_eq!(shown(&t, s, 0, 0), "500");
+    t.wb.undo_step(None, false).unwrap().unwrap();
+    if t.wb.waiting_cells() > 0 {
+        calculate(&mut t);
+    }
+    assert_eq!(shown(&t, s, 0, 0), "96");
+}

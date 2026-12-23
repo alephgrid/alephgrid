@@ -1,9 +1,22 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Agent, setGlobalDispatcher } from "undici";
+
+// One keep-alive HTTP client for the whole test process: every fetch (the fixture's and the
+// specs') reuses a few pooled connections instead of opening and closing one per request,
+// which left thousands of sockets in TIME_WAIT and exhausted the machine's local ports.
+setGlobalDispatcher(new Agent({ connections: 8, keepAliveTimeout: 30_000, keepAliveMaxTimeout: 60_000 }));
+
+// Every server this process started, so none outlives it (a crashed or timed-out worker
+// included).
+const live = new Set<ChildProcess>();
+const killAll = () => { for (const p of live) { try { p.kill("SIGKILL"); } catch { /* gone */ } } live.clear(); };
+process.once("exit", killAll);
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => { killAll(); process.exit(130); });
 
 const BIN = process.env.ALEPHGRID_BIN ?? resolve(fileURLToPath(new URL(".", import.meta.url)), "../../target/debug/alephgrid");
 
@@ -23,11 +36,18 @@ export class Server {
   port = 0;
   private proc: ChildProcess | null = null;
 
+  /** Where this server's own launch page leads: an address with a ticket, used once. */
+  launchUrl(): string {
+    const page = execFileSync(BIN, ["open", "--data-dir", this.dataDir, "--print"], { encoding: "utf8" }).trim();
+    return readFileSync(page, "utf8").match(/href="([^"]+)"/)![1].replaceAll("&amp;", "&");
+  }
+
   /** What the server printed on its console (the setup code, for instance). */
   output = "";
 
-  /** `extraArgs` are added to the command line of every start; `env` to its environment. */
-  constructor(private extraArgs: string[] = [], private env: Record<string, string> = {}) {}
+  /** `extraArgs` are added to the command line of every start; `env` to its environment. Without
+   *  `trusted` only a browser opened with `launchUrl()` can make changes, as for a person. */
+  constructor(private extraArgs: string[] = [], private env: Record<string, string> = {}, private trusted = true) {}
 
   get url(): string {
     return `http://127.0.0.1:${this.port}`;
@@ -35,8 +55,17 @@ export class Server {
 
   async start(): Promise<void> {
     if (!this.port) this.port = await freePort();
-    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", ...this.extraArgs],
+    // No shutdown grace: a stop or teardown ends the server at once, never lingers.
+    const grace = this.extraArgs.includes("--shutdown-grace") ? [] : ["--shutdown-grace", "0"];
+    this.proc = spawn(BIN, ["--data-dir", this.dataDir, "--port", String(this.port), "--threads", "2", "--sheet-copy-rows", "1000", "--no-browser", ...grace,
+      // Scripted browsers have no launch ticket; the local-session gate has its own Rust tests.
+      // A server as a person starts it (not trusted) has the features of a normal start: none.
+      ...(this.extraArgs.includes("--features") || !this.trusted ? [] : ["--features", "all"]),
+      ...(this.extraArgs.includes("accounts") || !this.trusted ? [] : ["--unsafe-trust-loopback"]), ...this.extraArgs],
       { stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...this.env } });
+    const child = this.proc;
+    live.add(child);
+    child.once("exit", () => live.delete(child));
     this.proc.stdout?.on("data", (d: Buffer) => { this.output = (this.output + d.toString()).slice(-16_384); });
     const deadline = Date.now() + 30_000;
     for (;;) {
@@ -55,7 +84,11 @@ export class Server {
     if (!p || p.exitCode !== null) return;
     const exited = new Promise((r) => p.once("exit", r));
     p.kill(signal);
+    // A graceful stop that does not finish in 5 s becomes a kill: teardown never lingers.
+    const escalate = signal === "SIGTERM" ? setTimeout(() => { try { p.kill("SIGKILL"); } catch { /* gone */ } }, 5_000) : null;
     await exited;
+    if (escalate) clearTimeout(escalate);
+    live.delete(p);
     this.proc = null;
   }
 
@@ -121,4 +154,57 @@ export type WsClient = {
 export async function menuCommand(page: import("@playwright/test").Page, menu: string, item: string | RegExp): Promise<void> {
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: menu, exact: true }).click();
   await page.getByRole("menuitem", { name: item }).click();
+}
+
+/** Press a tool that stands in the panel behind "More tools" (Explorer, Find, Names, SQL, Export). */
+export async function moreTool(page: import("@playwright/test").Page, name: string): Promise<void> {
+  await page.getByRole("button", { name: "More tools", exact: true }).click();
+  await page.getByRole("group", { name: "More tools" }).getByRole("button", { name, exact: true }).click();
+}
+
+/** Select a cell, range or name through Edit > Go to…. */
+export async function goToCell(page: import("@playwright/test").Page, target: string): Promise<void> {
+  await menuCommand(page, "Edit", /^Go to…/);
+  const box = page.getByRole("dialog", { name: "Go to" }).getByLabel("Cell, range or name");
+  await box.fill(target);
+  await box.press("Enter");
+}
+
+/** Bring files into the open workbook through Get data; returns the dialog with the preview. */
+export async function getFile(page: import("@playwright/test").Page, files: Parameters<import("@playwright/test").Locator["setInputFiles"]>[0]): Promise<import("@playwright/test").Locator> {
+  await page.getByRole("button", { name: "Get data", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await dialog.locator('input[type="file"]').setInputFiles(files);
+  return dialog;
+}
+
+/** Choose the option shown as `option` in one dropdown. */
+export async function choose(box: import("@playwright/test").Locator, option: string | RegExp): Promise<void> {
+  await box.click();
+  await box.page().getByRole("listbox").getByRole("option", typeof option === "string" ? { name: option, exact: true } : { name: option }).click();
+}
+
+/** Choose from a dropdown (shell/dropdown.ts `selectBox`) by its label. */
+export async function pick(scope: import("@playwright/test").Locator, label: string, option: string): Promise<void> {
+  await scope.getByRole("combobox", { name: label, exact: true }).click();
+  await scope.page().getByRole("option", { name: option, exact: true }).click();
+}
+
+/** Open the Custom functions panel of the workbook on the page. */
+export async function openFunctions(page: import("@playwright/test").Page): Promise<import("@playwright/test").Locator> {
+  await page.getByRole("button", { name: "Custom functions", exact: true }).click();
+  const panel = page.getByRole("complementary", { name: "Custom functions" });
+  await panel.waitFor();
+  return panel;
+}
+
+/** Filter the open Table by a condition, through the dialog of the toolbar's Filter. */
+export async function filterBy(page: import("@playwright/test").Page, column: string, condition: string, value: string): Promise<void> {
+  await page.getByRole("button", { name: "Filter", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Filter rows" });
+  await pick(dialog, "Column", column);
+  await pick(dialog, "Condition", condition);
+  await dialog.getByLabel("Value").fill(value);
+  await dialog.getByRole("button", { name: "Apply filter" }).click();
+  await dialog.waitFor({ state: "hidden" });
 }

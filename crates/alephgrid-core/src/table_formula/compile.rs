@@ -6,14 +6,15 @@
 //! All SQL that could fail at run time (casts, date arithmetic, string slicing) is guarded:
 //! invalid inputs produce a spreadsheet error value, never a failed query.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::parse::{parse, BinaryOp, CellRef, ErrorCode, Expr, ExprKind, FormulaError, Span, UnaryOp};
+use super::parse::{parse, parse_cell, RangeForm, RangeRef, BinaryOp, CellRef, ErrorCode, Expr, ExprKind, FormulaError, Span, UnaryOp};
 use crate::sql::{ident, lit};
 
 mod aggregate;
 mod approx;
 use aggregate::wildcard_regex;
+pub(crate) use aggregate::{constant_match, exact_match};
 use approx::{Nearest, Returns, NOT_FOUND};
 
 /// Static type of a table formula value.
@@ -86,6 +87,11 @@ pub enum CellValue {
     Error(String),
     /// Rows of values: a table result that spills into a sheet (F.10).
     Array(Vec<Vec<CellValue>>),
+    /// The sheet engine computes the rest (see `formula_route.rs`): the formula its result
+    /// slot holds, and a digest of the Table values that formula reads.
+    Formula { content: String, inputs: u64 },
+    /// A formula that cannot be computed, and why: shown as `#CALC!`.
+    Refused(String),
 }
 
 /// Resolves table names in `Table[column]` references, and sheet cells.
@@ -94,6 +100,14 @@ pub trait Relations {
     /// The value of a sheet cell, or `None` when there is no such sheet.
     fn cell(&self, _cell: &CellRef) -> Result<Option<CellValue>, String> {
         Ok(None)
+    }
+    /// The workbook's own function `name` (capitals), in the version in use.
+    fn function(&self, _name: &str) -> Result<Option<crate::functions::FunctionDefinition>, String> {
+        Ok(None)
+    }
+    /// The SQL type of an expression that reads no column.
+    fn sql_type(&self, _expression: &str) -> Result<String, String> {
+        Err("custom functions are not available here".into())
     }
 }
 
@@ -194,7 +208,15 @@ struct Compiler<'a> {
     steps: Vec<(String, String)>,
     prefix: String,
     refs: BTreeSet<String>,
+    /// The arguments of the custom formula functions being compiled, innermost last, by name
+    /// in capitals.
+    arguments: Vec<BTreeMap<String, V>>,
 }
+
+/// Custom functions calling custom functions, at most this deep.
+const MAX_CALLS: usize = 16;
+/// Steps one formula may compile to, so nested custom functions cannot grow without end.
+const MAX_STEPS: usize = 4000;
 
 fn fail<T>(message: impl Into<String>, span: Span) -> Result<T, FormulaError> {
     Err(FormulaError { message: message.into(), span })
@@ -332,10 +354,13 @@ impl Compiler<'_> {
                 format!("{table}[{column}] is a whole column; use it inside a lookup or conditional aggregate, or [@{column}] for this row"),
                 span,
             ),
+            ExprKind::Table { table } if self.arguments.last().is_some_and(|a| a.contains_key(&table.to_uppercase())) => Ok(self.arguments.last().unwrap()[&table.to_uppercase()].clone()),
             ExprKind::Table { table } => fail(
                 format!("{table} is not a function call or a column; write [@{table}] for a column of this row, or use a whole table inside VLOOKUP"),
                 span,
             ),
+            ExprKind::Range(_) | ExprKind::Columns { .. } => fail("a range of cells is not available here; use Table[column]", span),
+            ExprKind::Opaque => fail("array constants are not available in table formulas", span),
             ExprKind::Unary { op, expr } => {
                 let x = self.expr(expr)?;
                 let (n, ne) = self.num(&x);
@@ -377,6 +402,8 @@ impl Compiler<'_> {
             CellValue::Text(t) => (lit(&t), None, Ty::Text),
             CellValue::Bool(b) => (if b { "TRUE" } else { "FALSE" }.to_string(), None, Ty::Bool),
             CellValue::Error(code) => ("CAST(NULL AS DOUBLE)".to_string(), Some(lit(&code)), Ty::Number),
+            // Only result slots hold these; a cell has its value.
+            CellValue::Formula { .. } | CellValue::Refused(_) => ("CAST(NULL AS DOUBLE)".to_string(), Some(lit("#CALC!")), Ty::Number),
         };
         Ok(V { v, e, ty, is_ref: true, empty_text: false, span })
     }
@@ -869,8 +896,101 @@ impl Compiler<'_> {
                 format!("{name_upper} counts whole columns here, e.g. {name_upper}(Orders[amount]); COUNTIFS counts rows that match criteria"),
                 span,
             ),
-            _ => fail(format!("{name_upper} is not available in table formulas; see the list in TABLE_FORMULAS.md"), span),
+            _ => match self.relations.function(&name_upper).map_err(|m| FormulaError { message: m, span })? {
+                Some(d) => self.custom(&d, args, span),
+                None => fail(format!("{name_upper} is not available in table formulas; {}", instead_of(&name_upper)), span),
+            },
         }
+    }
+
+    /// A call of one of the workbook's own functions.
+    fn custom(&mut self, d: &crate::functions::FunctionDefinition, args: &[Expr], span: Span) -> Result<V, FormulaError> {
+        use crate::functions::FunctionKind;
+        let name = &d.name;
+        Self::arity(name, args, d.arguments.len(), d.arguments.len(), span)?;
+        match d.kind {
+            FunctionKind::Python => fail(format!("{name} is a Python function; a column calls it as its whole formula, of the type SQL expression: {name}([column])"), span),
+            FunctionKind::Sql => self.custom_sql(d, args, span),
+            FunctionKind::Formula => self.custom_formula(d, args, span),
+        }
+    }
+
+    /// A formula function: its body, compiled with the arguments in place of their names.
+    fn custom_formula(&mut self, d: &crate::functions::FunctionDefinition, args: &[Expr], span: Span) -> Result<V, FormulaError> {
+        let name = &d.name;
+        // Places in the body mean nothing to who wrote the call: the call is what is marked.
+        let at_call = |e: FormulaError| FormulaError { message: format!("{name}: {}", e.message), span };
+        let steps = self.steps.len() + self.stages.iter().map(|s| if let Stage::Steps(x) = s { x.len() } else { 1 }).sum::<usize>();
+        if self.arguments.len() >= MAX_CALLS || steps > MAX_STEPS {
+            return fail(format!("{name}: the custom functions call each other too often for one column; use another column for a part"), span);
+        }
+        let mut body = super::parse(d.source.trim().trim_start_matches('=')).map_err(at_call)?;
+        // Whole columns stand in the body as they are, for SUM and the like; the rest is computed once.
+        let (mut whole, mut values) = (BTreeMap::new(), BTreeMap::new());
+        for (a, x) in d.arguments.iter().zip(args) {
+            if matches!(x.kind, ExprKind::TableColumn { .. }) {
+                whole.insert(a.to_uppercase(), x.kind.clone());
+            } else {
+                values.insert(a.to_uppercase(), self.expr(x)?);
+            }
+        }
+        own_arguments_only(&body, &d.arguments).map_err(|m| FormulaError { message: format!("{name}: {m}"), span })?;
+        put_columns(&mut body, &whole);
+        self.arguments.push(values);
+        let v = self.expr(&body).map_err(at_call);
+        self.arguments.pop();
+        // A name in the body is a reference to its argument, but the result is a value.
+        Ok(V { span, ..v? })
+    }
+
+    /// A SQL function: its macro, on values as a cell would pass them. A call that fails is
+    /// `#VALUE!` in its row only.
+    fn custom_sql(&mut self, d: &crate::functions::FunctionDefinition, args: &[Expr], span: Span) -> Result<V, FormulaError> {
+        use crate::external::ArgumentType;
+        let name = &d.name;
+        let (mut list, mut probe, mut errors) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, a) in args.iter().enumerate() {
+            let x = self.expr(a)?;
+            errors.push(x.e.clone());
+            let declared = d.argument_types.get(i).copied().unwrap_or_default();
+            let (ty, v, e) = match declared {
+                _ if x.ty == Ty::Blank => (declared.sql(), "NULL".to_string(), None),
+                ArgumentType::Any => (Some(x.ty.sql_type()), x.v.clone(), None),
+                ArgumentType::Number => { let (v, e) = self.num(&x); (declared.sql(), v, e) }
+                ArgumentType::Text if x.ty == Ty::Date => (declared.sql(), format!("CAST({} AS VARCHAR)", x.v), None),
+                ArgumentType::Text => { let (v, e) = self.text(&x)?; (declared.sql(), v, e) }
+                ArgumentType::Boolean if x.ty == Ty::Date => return fail(format!("{name}: {} takes TRUE or FALSE, not a date", d.arguments[i]), x.span),
+                ArgumentType::Boolean => { let (v, e) = self.cond(&x); (declared.sql(), v, e) }
+                ArgumentType::Date => match x.ty {
+                    Ty::Date => (declared.sql(), x.v.clone(), None),
+                    Ty::Text => (declared.sql(), format!("TRY_CAST({} AS DATE)", x.v), Some(format!("CASE WHEN TRY_CAST({} AS DATE) IS NULL THEN '#VALUE!' END", x.v))),
+                    Ty::Bool => return fail(format!("{name}: {} takes a date, not a logical", d.arguments[i]), x.span),
+                    _ => { let (n, _) = self.num(&x); let n = self.bind(n); let (v, _) = serial_date(&n); (declared.sql(), v, Some(format!("CASE WHEN NOT ({n} >= 1 AND {n} < 2958466) THEN '#VALUE!' END"))) }
+                },
+            };
+            // A blank stays a blank (NULL), whatever its type.
+            let blank = format!("{} IS NULL", x.v);
+            let v = if v == "NULL" || v == x.v { v } else { format!("CASE WHEN {blank} THEN NULL ELSE {v} END") };
+            errors.push(e.map(|e| format!("CASE WHEN NOT ({blank}) THEN {e} END")));
+            let ty = ty.unwrap_or("VARCHAR");
+            list.push(self.bind(format!("CAST({v} AS {ty})")));
+            probe.push(format!("CAST(NULL AS {ty})"));
+        }
+        let call = |a: &[String]| format!("{}({})", ident(name), a.join(", "));
+        let sql_type = self.relations.sql_type(&call(&probe)).map_err(|m| FormulaError { message: format!("{name}: {m}"), span })?;
+        let raw = self.bind(format!("TRY({})", call(&list)));
+        errors.push(Some(self.bind(format!("CASE WHEN TRY({} IS NULL) IS NULL THEN '#VALUE!' END", call(&list)))));
+        let (v, ty) = match column_type(&sql_type) {
+            Some(Ty::Number) => (format!("CAST({raw} AS DOUBLE)"), Ty::Number),
+            Some(ty) => (raw.clone(), ty),
+            // A time is its serial number, as in a cell.
+            None if sql_type.to_ascii_uppercase().starts_with("TIMESTAMP") => (format!("(epoch({raw}) / 86400.0 + 25569)"), Ty::Number),
+            None => return fail(format!("{name} returns {sql_type}, which a formula cannot use"), span),
+        };
+        if ty == Ty::Number {
+            errors.push(Some(format!("CASE WHEN NOT isfinite({v}) THEN '#NUM!' END")));
+        }
+        Ok(self.make(v, first_error(errors), ty, span))
     }
 
     /// The relation of another table named in a lookup.
@@ -1134,6 +1254,38 @@ impl Compiler<'_> {
     }
 }
 
+/// Refuse a function body that reads anything but its arguments. Publishing checks this too;
+/// a file can hold any text.
+fn own_arguments_only(e: &Expr, arguments: &[String]) -> Result<(), String> {
+    match &e.kind {
+        ExprKind::Table { table } if arguments.iter().any(|a| a.eq_ignore_ascii_case(table)) => Ok(()),
+        ExprKind::Number(_) | ExprKind::Text(_) | ExprKind::Bool(_) | ExprKind::Error(_) | ExprKind::Empty => Ok(()),
+        ExprKind::Unary { expr, .. } => own_arguments_only(expr, arguments),
+        ExprKind::Binary { left, right, .. } => own_arguments_only(left, arguments).and_then(|()| own_arguments_only(right, arguments)),
+        ExprKind::Call { args, .. } => args.iter().try_for_each(|a| own_arguments_only(a, arguments)),
+        ExprKind::Opaque => Err("its body has an array constant, which Table formulas cannot use".into()),
+        _ => Err("its body may use only its own arguments".into()),
+    }
+}
+
+/// Put whole columns in the places of the arguments they were passed as.
+fn put_columns(e: &mut Expr, columns: &BTreeMap<String, ExprKind>) {
+    match &mut e.kind {
+        ExprKind::Table { table } => {
+            if let Some(k) = columns.get(&table.to_uppercase()) {
+                e.kind = k.clone();
+            }
+        }
+        ExprKind::Unary { expr, .. } => put_columns(expr, columns),
+        ExprKind::Binary { left, right, .. } => {
+            put_columns(left, columns);
+            put_columns(right, columns);
+        }
+        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| put_columns(a, columns)),
+        _ => {}
+    }
+}
+
 /// Shortest round-trip decimal text of a double, without exponent for integers below 1e15.
 fn number_text(n: &str) -> String {
     format!(
@@ -1161,7 +1313,7 @@ pub fn compile_full(formula: &str, columns: &[(String, String)], errors: &[(Stri
 /// [`compile_full`] for a parsed formula.
 pub(crate) fn compile_ast(ast: &Expr, columns: &[(String, String)], errors: &[(String, String)], relations: &dyn Relations, prefix: &str) -> Result<Compiled, FormulaError> {
     let ast = ast.clone();
-    let mut c = Compiler { columns, errors, relations, stages: Vec::new(), tables: BTreeSet::new(), steps: Vec::new(), prefix: prefix.to_string(), refs: BTreeSet::new() };
+    let mut c = Compiler { columns, errors, relations, stages: Vec::new(), tables: BTreeSet::new(), steps: Vec::new(), prefix: prefix.to_string(), refs: BTreeSet::new(), arguments: Vec::new() };
     let top = c.expr(&ast)?;
     let ty = match top.ty {
         Ty::Blank => return fail("the formula always returns an empty value", top.span),
@@ -1189,6 +1341,10 @@ pub enum Reference {
     Table { table: String, positions: Vec<usize>, span: Span },
     /// A sheet cell, with its `$` markers as typed.
     Cell { cell: CellRef, fixed: (bool, bool), span: Span },
+    /// A rectangle of a sheet, in a sheet cell's formula.
+    Range { range: RangeRef, span: Span },
+    /// Neighbouring whole columns of a table, `T[[a]:[b]]`, in a sheet cell's formula.
+    Columns { table: String, first: String, last: String, span: Span },
 }
 
 /// A sheet cell's table formula with its bare cells (`A1`) qualified by their sheet
@@ -1196,7 +1352,13 @@ pub enum Reference {
 pub fn qualify_cells(formula: &str, sheet: &str) -> Result<(String, impl Fn(usize) -> usize), FormulaError> {
     let chars: Vec<char> = formula.chars().collect();
     let mut edits = Vec::new();
-    for r in references_of(&super::parse::parse_in(formula, Some(sheet))?) {
+    for mut r in references_of(&parse_cell(formula, Some(sheet))?) {
+        r.trim(&chars);
+        if let Reference::Range { range, span } = &r {
+            if !chars[span.start..span.end].contains(&'!') {
+                edits.push((*span, range.text()));
+            }
+        }
         if let Reference::Cell { cell, fixed, span } = r {
             if !chars[span.start..span.end].contains(&'!') {
                 edits.push((span, cell.text(fixed)));
@@ -1237,6 +1399,7 @@ pub fn unqualify_cells(formula: &str, home: &str) -> String {
         Reference::Cell { cell, fixed, span } if cell.sheet.to_lowercase() == home.to_lowercase() => {
             Some((span, format!("{}{}{}{}", if fixed.0 { "$" } else { "" }, super::column_letters(cell.column), if fixed.1 { "$" } else { "" }, cell.row)))
         }
+        Reference::Range { range, span } if range.sheet.to_lowercase() == home.to_lowercase() => Some((span, range.local_text())),
         _ => None,
     }).collect();
     splice(formula, edits)
@@ -1244,7 +1407,23 @@ pub fn unqualify_cells(formula: &str, home: &str) -> String {
 
 /// Everything a formula reads, without compiling it.
 pub fn references(formula: &str) -> Result<Vec<Reference>, FormulaError> {
-    Ok(references_of(&parse(formula)?))
+    let mut refs = references_of(&parse_cell(formula, None)?);
+    let chars: Vec<char> = formula.chars().collect();
+    refs.iter_mut().for_each(|r| r.trim(&chars));
+    Ok(refs)
+}
+
+impl Reference {
+    /// A parsed reference in parentheses covers them too; a rewrite must leave them alone.
+    fn trim(&mut self, chars: &[char]) {
+        let (Reference::Own { span, .. } | Reference::Column { span, .. } | Reference::Table { span, .. } | Reference::Cell { span, .. } | Reference::Range { span, .. } | Reference::Columns { span, .. }) = self;
+        while span.end - span.start > 2 && chars[span.start] == '(' && chars[span.end - 1] == ')' {
+            span.start += 1;
+            span.end -= 1;
+            while chars[span.start].is_whitespace() { span.start += 1; }
+            while chars[span.end - 1].is_whitespace() { span.end -= 1; }
+        }
+    }
 }
 
 fn references_of(ast: &Expr) -> Vec<Reference> {
@@ -1254,6 +1433,8 @@ fn references_of(ast: &Expr) -> Vec<Reference> {
             ExprKind::TableColumn { table, column } => out.push(Reference::Column { table: table.clone(), column: column.clone(), span: e.span }),
             ExprKind::Table { table } => out.push(Reference::Table { table: table.clone(), positions: Vec::new(), span: e.span }),
             ExprKind::Cell { cell, fixed } => out.push(Reference::Cell { cell: cell.clone(), fixed: *fixed, span: e.span }),
+            ExprKind::Range(range) => out.push(Reference::Range { range: range.clone(), span: e.span }),
+            ExprKind::Columns { table, first, last } => out.push(Reference::Columns { table: table.clone(), first: first.clone(), last: last.clone(), span: e.span }),
             ExprKind::Unary { expr, .. } => walk(expr, out),
             ExprKind::Binary { left, right, .. } => { walk(left, out); walk(right, out); }
             ExprKind::Call { name, args } => {
@@ -1308,12 +1489,31 @@ pub fn valid_table_name(name: &str) -> bool {
         && parse(&format!("={name}")).is_ok_and(|e| matches!(e.kind, ExprKind::Table { .. }))
 }
 
-fn escape_column(name: &str) -> String {
+pub(crate) fn escape_column(name: &str) -> String {
     name.chars().flat_map(|c| if "[]#'".contains(c) { vec!['\'', c] } else { vec![c] }).collect()
 }
 
+/// What does the work of a function that table formulas do not have.
+fn instead_of(name: &str) -> &'static str {
+    match name {
+        "SQRT" => "write x^0.5",
+        "POWER" => "write x^y",
+        "CONCATENATE" | "TEXTJOIN" => "join text with & or CONCAT",
+        "CHOOSE" | "SWITCH" => "use IFS",
+        "SUMPRODUCT" => "compute the product in a calculated column and SUM that, or use SUMIFS",
+        "OFFSET" | "INDIRECT" => "name the column itself, as in Table[column]",
+        "TRUNC" => "use ROUNDDOWN(x, 0)",
+        "DAYS" | "DATEDIF" => "subtract one date from the other",
+        "XOR" => "combine AND, OR and NOT",
+        "FIND" | "SEARCH" | "TEXT" | "VALUE" | "REPLACE" | "REGEXEXTRACT" | "LN" | "LOG" | "LOG10" | "EXP" | "WEEKDAY" | "HOUR" | "MINUTE" | "SECOND" | "RANK" => {
+            "add a column with an SQL formula for this, or see the list at https://alephgrid.dev/docs/table-formulas/"
+        }
+        _ => "see the list at https://alephgrid.dev/docs/table-formulas/",
+    }
+}
+
 /// Replace `spans` of `formula` (any order) with the given texts.
-fn splice(formula: &str, mut edits: Vec<(Span, String)>) -> String {
+pub(crate) fn splice(formula: &str, mut edits: Vec<(Span, String)>) -> String {
     let mut out: Vec<char> = formula.chars().collect();
     edits.sort_by_key(|(s, _)| std::cmp::Reverse(s.start));
     for (s, text) in edits {
@@ -1330,6 +1530,11 @@ pub fn rename_table_column(formula: &str, table: &str, old: &str, new: &str) -> 
             let typed: String = chars[span.start..span.start + t.chars().count()].iter().collect();
             Some((span, format!("{typed}[{}]", escape_column(new))))
         }
+        Reference::Columns { table: t, first, last, span } if t.eq_ignore_ascii_case(table) && (first.eq_ignore_ascii_case(old) || last.eq_ignore_ascii_case(old)) => {
+            let typed: String = chars[span.start..span.start + t.chars().count()].iter().collect();
+            let name = |c: &str| escape_column(if c.eq_ignore_ascii_case(old) { new } else { c });
+            Some((span, format!("{typed}[[{}]:[{}]]", name(&first), name(&last))))
+        }
         _ => None,
     }).collect();
     Ok((!edits.is_empty()).then(|| splice(formula, edits)))
@@ -1339,7 +1544,7 @@ pub fn rename_table_column(formula: &str, table: &str, old: &str, new: &str) -> 
 /// when there are none. `new` must be a [`valid_table_name`].
 pub fn rename_table(formula: &str, old: &str, new: &str) -> Result<Option<String>, FormulaError> {
     let edits: Vec<(Span, String)> = references(formula)?.into_iter().filter_map(|r| match r {
-        Reference::Column { table, span, .. } | Reference::Table { table, span, .. } if table.eq_ignore_ascii_case(old) => {
+        Reference::Column { table, span, .. } | Reference::Table { table, span, .. } | Reference::Columns { table, span, .. } if table.eq_ignore_ascii_case(old) => {
             let n = table.chars().count();
             Some((Span { start: span.start, end: span.start + n }, new.to_string()))
         }
@@ -1361,6 +1566,46 @@ pub fn rewrite_cells(formula: &str, map: impl Fn(&CellRef) -> Option<Option<Cell
     Ok((!edits.is_empty()).then(|| splice(formula, edits)))
 }
 
+/// A range moved as copying its formula moves it, or `None` when it leaves the sheet.
+fn shift_range(r: &RangeRef, rows: i64, columns: i64) -> Option<RangeRef> {
+    use super::parse::{MAX_SHEET_COLUMN, MAX_SHEET_ROW, MAX_TABLE_ROW};
+    let last_row = if r.end_row > MAX_SHEET_ROW { MAX_TABLE_ROW } else { MAX_SHEET_ROW };
+    let place = |v: u32, fixed: bool, by: i64, max: u32| -> Option<u32> {
+        let to = if fixed { v as i64 } else { v as i64 + by };
+        (1..=max as i64).contains(&to).then_some(to as u32)
+    };
+    let mut out = r.clone();
+    if r.form != RangeForm::Rows {
+        out.column = place(r.column, r.fixed[0], columns, MAX_SHEET_COLUMN)?;
+        out.end_column = place(r.end_column, r.fixed[2], columns, MAX_SHEET_COLUMN)?;
+    }
+    if r.form != RangeForm::Columns {
+        out.row = place(r.row, r.fixed[1], rows, last_row)?;
+        out.end_row = place(r.end_row, r.fixed[3], rows, last_row)?;
+    }
+    // A fixed corner may now be on the other side of the one that moved.
+    if out.column > out.end_column {
+        std::mem::swap(&mut out.column, &mut out.end_column);
+        out.fixed.swap(0, 2);
+    }
+    if out.row > out.end_row {
+        std::mem::swap(&mut out.row, &mut out.end_row);
+        out.fixed.swap(1, 3);
+    }
+    Some(out)
+}
+
+/// Replace a formula's ranges, in the order they are written, with where they are now
+/// (`None`: gone, written `#REF!`). `None` when nothing changes.
+pub fn rewrite_ranges(formula: &str, now: &[Option<RangeRef>]) -> Result<Option<String>, FormulaError> {
+    let ranges = references(formula)?.into_iter().filter_map(|r| match r { Reference::Range { range, span } => Some((range, span)), _ => None });
+    let edits: Vec<(Span, String)> = ranges.zip(now).filter_map(|((range, span), to)| match to {
+        Some(to) => (*to != range).then(|| (span, to.text())),
+        None => Some((span, "#REF!".to_string())),
+    }).collect();
+    Ok((!edits.is_empty()).then(|| splice(formula, edits)))
+}
+
 /// Shift relative sheet cell references by `rows` and `columns`, as copying or filling a
 /// formula does; a `$` keeps its part. A reference pushed off the grid becomes `#REF!`.
 /// `None` when nothing changes.
@@ -1377,6 +1622,10 @@ pub fn shift_cells(formula: &str, rows: i64, columns: i64) -> Result<Option<Stri
                 return Some((span, "#REF!".to_string()));
             }
             Some((span, CellRef { sheet: cell.sheet, row: row as u32, column: column as u32 }.text(fixed)))
+        }
+        Reference::Range { range, span } => {
+            let moved = shift_range(&range, rows, columns);
+            (moved.as_ref() != Some(&range)).then(|| (span, moved.map_or_else(|| "#REF!".to_string(), |m| m.text())))
         }
         _ => None,
     }).collect();

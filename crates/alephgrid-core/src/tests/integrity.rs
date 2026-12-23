@@ -51,7 +51,7 @@ fn failed_append_leaves_no_rows_and_no_cells() {
         .wb
         .edit(v, &[edit(0, "name", "Changed"), edit(5, "name", "New"), edit(6, "age", "not a number")])
         .unwrap_err();
-    assert!(err.to_string().contains("not a valid"), "{err}");
+    assert!(err.to_string().contains("holds whole numbers"), "{err}");
     assert_eq!(t.wb.view_info(v).unwrap().row_count, 3);
     assert_eq!(snapshot(&t, v), before);
 

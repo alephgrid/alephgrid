@@ -26,6 +26,19 @@
 //! * **8** (7.09): `_rf_undo`, how to take back recent table changes, with copies of the
 //!   rows each one touched in hidden `_rf_undo_<revision>_b` / `_a` tables (see `undo.rs`).
 //!
+//! * **11** (docs/GOVERNED_SCALE_PLAN.md track B): `_rf_checks`, tie-out checks every
+//!   changeset must pass; `_rf_period_locks`, periods of a table that no change may touch.
+//!
+//! * **12** (docs/GOVERNED_SCALE_PLAN.md G2): `_rf_provenance`, the last writer of each cell a
+//!   table change set; `_rf_outcomes`, what happened to what writers wrote (see `provenance.rs`).
+//!
+//! * **13**: `_rf_sheet_tables`, the sheet each table lives in, with its view, column order and
+//!   source (see `sheettables.rs`). Tables of older workbooks each get a new sheet.
+//!
+//! * **14**: `_rf_steps`, one undo log for tables and sheets (see `steps.rs`), with the values
+//!   of deleted columns in hidden `_rf_undo_<step>_c` tables. Table changes of older workbooks
+//!   that could be undone still can.
+//!
 //! Opening an older file keeps a copy of it (`<file>.v<N>.bak`) and migrates it in one
 //! transaction. There is no downgrade: the copy is the only way back. Opening a file
 //! written by a newer format is refused.
@@ -36,10 +49,12 @@ use anyhow::{bail, Context, Result};
 use duckdb::{Connection, OptionalExt};
 
 use crate::faults;
+use crate::sheettables::V13_SCHEMA;
+use crate::steps::V14_SCHEMA;
 use crate::sql::{ident, lit};
 
 /// The format this build writes.
-pub const FORMAT: u32 = 9;
+pub const FORMAT: u32 = 14;
 /// Spacing of `_rf_ord` values for rows written in order, leaving room for inserts.
 pub const ORD_GAP: i64 = 1 << 20;
 /// History entries kept; a mutation id older than this many revisions can be applied again.
@@ -295,9 +310,46 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Format 10: changesets, proposals of agents that people decide on (crate::changeset).
+const V10_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_changesets(
+    id VARCHAR PRIMARY KEY, op VARCHAR NOT NULL, title VARCHAR NOT NULL, rationale VARCHAR NOT NULL DEFAULT '',
+    proposer VARCHAR NOT NULL, run VARCHAR, effect VARCHAR NOT NULL, taint VARCHAR NOT NULL DEFAULT '[]',
+    state VARCHAR NOT NULL, reason VARCHAR, decided_by VARCHAR, decided_at BIGINT, applied_revision BIGINT,
+    supersedes VARCHAR, operation_id VARCHAR, created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_regions(
+    id VARCHAR PRIMARY KEY, sheet BIGINT NOT NULL, anchor_row BIGINT NOT NULL, anchor_col BIGINT NOT NULL,
+    relation VARCHAR NOT NULL, view VARCHAR NOT NULL DEFAULT 'null', overlay VARCHAR NOT NULL DEFAULT '{}', created_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_descriptions(
+    _rf_id VARCHAR PRIMARY KEY, _rf_ord BIGINT NOT NULL DEFAULT 0, table_name VARCHAR NOT NULL, column_name VARCHAR,
+    description VARCHAR NOT NULL, source VARCHAR NOT NULL, author VARCHAR NOT NULL, updated_at BIGINT NOT NULL);
+";
+
+/// Format 11: workbook controls of governed changes (crate::checks, crate::locks). No primary
+/// keys (see [`V2_SCHEMA`]).
+const V11_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_checks(
+    id VARCHAR NOT NULL, name VARCHAR NOT NULL, sql VARCHAR NOT NULL, description VARCHAR NOT NULL DEFAULT '',
+    author VARCHAR NOT NULL, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_period_locks(
+    id VARCHAR NOT NULL, table_name VARCHAR NOT NULL, date_column VARCHAR NOT NULL, through DATE NOT NULL,
+    rows BIGINT NOT NULL, digest VARCHAR NOT NULL, note VARCHAR NOT NULL DEFAULT '', author VARCHAR NOT NULL, created_at BIGINT NOT NULL);
+";
+
+/// Format 12: who wrote each cell and what happened to it (crate::provenance). No primary keys
+/// (see [`V2_SCHEMA`]).
+const V12_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _rf_provenance(
+    table_name VARCHAR NOT NULL, row_id BIGINT NOT NULL, column_name VARCHAR NOT NULL, writer VARCHAR NOT NULL,
+    changeset VARCHAR, at_ms BIGINT NOT NULL, revision BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS _rf_outcomes(
+    revision BIGINT NOT NULL, at_ms BIGINT NOT NULL, writer VARCHAR NOT NULL, changeset VARCHAR, table_name VARCHAR NOT NULL,
+    column_name VARCHAR NOT NULL, outcome VARCHAR NOT NULL, cells BIGINT NOT NULL, prev_revision BIGINT, prev_at_ms BIGINT);
+";
+
 fn create_fresh(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
-        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA}
+        "BEGIN TRANSACTION; {BASE_SCHEMA} {V2_SCHEMA} {V3_SCHEMA} {V7_SCHEMA} {V8_SCHEMA} {V9_SCHEMA} {V10_SCHEMA} {V11_SCHEMA} {V12_SCHEMA} {V13_SCHEMA} {V14_SCHEMA}
          ALTER TABLE _rf_tables ADD COLUMN data_rev BIGINT NOT NULL DEFAULT 0;
          INSERT INTO _rf_meta VALUES ('format', '{FORMAT}'), ('revision', '0');
          COMMIT;"
@@ -340,6 +392,26 @@ fn migrate(conn: &Connection, from: u32) -> Result<()> {
         if from < 9 {
             conn.execute_batch(V9_SCHEMA)?;
             meta_set(conn, "format", "9")?;
+        }
+        if from < 10 {
+            conn.execute_batch(V10_SCHEMA)?;
+            meta_set(conn, "format", "10")?;
+        }
+        if from < 11 {
+            conn.execute_batch(V11_SCHEMA)?;
+            meta_set(conn, "format", "11")?;
+        }
+        if from < 12 {
+            conn.execute_batch(V12_SCHEMA)?;
+            meta_set(conn, "format", "12")?;
+        }
+        if from < 13 {
+            crate::sheettables::migrate(conn)?;
+            meta_set(conn, "format", "13")?;
+        }
+        if from < 14 {
+            crate::steps::migrate(conn)?;
+            meta_set(conn, "format", "14")?;
         }
         faults::check("migrate")?;
         Ok(())
@@ -476,6 +548,13 @@ fn decode_value(kind: &str, num: Option<f64>, text: Option<String>) -> crate::ta
         "number" => CellValue::Number(num.unwrap_or(0.0)),
         "text" => CellValue::Text(text.unwrap_or_default()),
         "bool" => CellValue::Bool(num.unwrap_or(0.0) != 0.0),
+        "refused" => CellValue::Refused(text.unwrap_or_default()),
+        "formula" => {
+            // `digest|content` (see `formula_route.rs`).
+            let text = text.unwrap_or_default();
+            let (inputs, content) = text.split_once('|').unwrap_or(("0", ""));
+            CellValue::Formula { content: content.to_string(), inputs: inputs.parse().unwrap_or(0) }
+        }
         "error" => CellValue::Error(text.unwrap_or_else(|| "#REF!".into())),
         "array" => {
             let rows: Vec<Vec<serde_json::Value>> = text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
@@ -495,6 +574,8 @@ fn encode_value(v: &crate::table_formula::CellValue) -> (&'static str, Option<f6
         CellValue::Text(t) => ("text", None, Some(t.clone())),
         CellValue::Bool(b) => ("bool", Some(if *b { 1.0 } else { 0.0 }), None),
         CellValue::Error(e) => ("error", None, Some(e.clone())),
+        CellValue::Refused(why) => ("refused", None, Some(why.clone())),
+        CellValue::Formula { content, inputs } => ("formula", None, Some(format!("{inputs}|{content}"))),
         // Rows of [kind, value] pairs.
         CellValue::Array(rows) => {
             let json: Vec<Vec<serde_json::Value>> = rows.iter().map(|r| r.iter().map(|v| {
@@ -541,6 +622,12 @@ pub fn set_table_cell_formula(conn: &Connection, slot: u32, formula: &str) -> Re
     Ok(())
 }
 
+/// Forget a table cell's result, so that it is worked out again when the cell comes back.
+pub fn clear_table_cell_value(conn: &Connection, slot: u32) -> Result<()> {
+    conn.execute("UPDATE _rf_table_cells SET kind = NULL, num = NULL, text = NULL WHERE slot = ?", [slot as i32])?;
+    Ok(())
+}
+
 pub fn set_table_cell_value(conn: &Connection, slot: u32, value: &crate::table_formula::CellValue) -> Result<()> {
     let (kind, num, text) = encode_value(value);
     conn.execute("UPDATE _rf_table_cells SET kind = ?, num = ?, text = ? WHERE slot = ?", duckdb::params![kind, num, text.as_deref(), slot as i32])?;
@@ -580,6 +667,8 @@ pub fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<()> {
     conn.execute("UPDATE _rf_tables SET table_name = ?, gen = gen + 1 WHERE table_name = ?", duckdb::params![to, from])?;
     conn.execute("UPDATE _rf_materialized SET table_name = ? WHERE table_name = ?", duckdb::params![to, from])?;
     conn.execute("UPDATE _rf_undo SET table_name = ? WHERE table_name = ?", duckdb::params![to, from])?;
+    crate::sheettables::rename_table(conn, from, to)?;
+    crate::provenance::rename_table(conn, from, to)?;
     Ok(())
 }
 
@@ -587,6 +676,8 @@ pub fn forget_table(conn: &Connection, table: &str) -> Result<()> {
     conn.execute("DELETE FROM _rf_tables WHERE table_name = ?", [table])?;
     conn.execute("DELETE FROM _rf_materialized WHERE table_name = ?", [table])?;
     conn.execute("DELETE FROM _rf_undo WHERE table_name = ?", [table])?;
+    crate::steps::forget_table(conn, table)?;
+    crate::provenance::forget(conn, table)?;
     crate::undo::drop_unused(conn)?;
     Ok(())
 }
@@ -611,18 +702,41 @@ pub struct HistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub undo: Option<crate::undo::UndoState>,
+    /// The step of the undo log this change made, undid or redid, while it is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub step: Option<HistoryStep>,
+}
+
+/// The undo step a history entry belongs to (see `steps`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct HistoryStep {
+    #[ts(type = "number")]
+    pub step: u64,
+    pub label: String,
+    /// The step is in force now.
+    pub done: bool,
+    /// This entry is the latest that made, undid or redid it: offer to undo (`done`) or redo
+    /// the step here.
+    pub current: bool,
+    /// Why it cannot be undone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub blocked: Option<String>,
 }
 
 pub const SUMMARY_BYTES: usize = 512;
 /// Results longer than this are not kept for replay; a replay then returns `null`.
 pub const RESULT_BYTES: usize = 64 * 1024;
 
-/// The revision and result recorded for `mutation_id`, if it is in the history.
-pub fn find_mutation(conn: &Connection, mutation_id: &str) -> Result<Option<(u64, Option<String>)>> {
+/// The revision and result recorded for `mutation_id` by `actor`, if it is in the history.
+/// Ids are scoped to their actor (backlog EA.2.9): one principal reusing another's id gets
+/// its own change applied, never the other's recorded outcome.
+pub fn find_mutation(conn: &Connection, mutation_id: &str, actor: Option<&str>) -> Result<Option<(u64, Option<String>)>> {
     Ok(conn
         .query_row(
-            "SELECT revision, result FROM _rf_history WHERE mutation_id = ? ORDER BY revision DESC LIMIT 1",
-            [mutation_id],
+            "SELECT revision, result FROM _rf_history WHERE mutation_id = ? AND actor IS NOT DISTINCT FROM ? ORDER BY revision DESC LIMIT 1",
+            duckdb::params![mutation_id, actor],
             |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?)
@@ -647,6 +761,8 @@ pub fn record(conn: &Connection, mutation_id: Option<&str>, op: &str, actor: Opt
     conn.execute("UPDATE _rf_query_versions SET revision = ? WHERE revision = -1", [next as i64])?;
     if next > HISTORY_KEEP {
         conn.execute("DELETE FROM _rf_history WHERE revision <= ?", [(next - HISTORY_KEEP) as i64])?;
+        // Outcomes the server has not read by then are dropped with the history (provenance.rs).
+        conn.execute("DELETE FROM _rf_outcomes WHERE revision <= ?", [(next - HISTORY_KEEP) as i64])?;
     }
     Ok(next)
 }
@@ -675,9 +791,15 @@ pub fn history(conn: &Connection, after: u64, limit: usize) -> Result<Vec<Histor
             at_ms: r.get::<_, i64>(4)? as u64,
             summary: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
             undo,
+            step: None,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut entries: Vec<HistoryEntry> = rows.collect::<Result<_, _>>()?;
+    let mut steps = crate::steps::by_revision(conn, after)?;
+    for e in &mut entries {
+        e.step = steps.remove(&e.revision);
+    }
+    Ok(entries)
 }
 
 fn truncate(s: &str, max: usize) -> &str {

@@ -68,3 +68,23 @@ test("the app runs under its content security policy without violations", async 
   await expect(page.getByRole("tab", { name: /t/ }).first()).toBeVisible();
   expect(violations).toEqual([]);
 });
+
+test("a backup listed with a dot-segment name cannot turn Delete into another request", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", (r) => requests.push(`${r.method()} ${new URL(r.url()).pathname}`));
+  // The listing as a crafted backup directory could produce it.
+  await page.route("**/api/admin/backups", async (route) => {
+    if (route.request().method() !== "GET") return route.continue();
+    await route.fulfill({ json: [{ name: "..", created_at_ms: Date.now(), workbooks: 1, bytes: 1 }] });
+  });
+  await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
+  await page.goto(server.url);
+  await page.getByRole("button", { name: "Administration" }).click();
+  const dialog = page.getByRole("dialog", { name: "Server administration" });
+  await dialog.getByRole("tab", { name: "Backups" }).click();
+  await dialog.getByRole("tabpanel").getByRole("button", { name: "Delete backup .." }).click();
+  const confirm = page.getByRole("alertdialog");
+  await confirm.getByRole("button", { name: "Delete" }).click();
+  await expect(confirm.getByRole("alert")).toContainText("invalid id");
+  expect(requests.filter((r) => r.startsWith("DELETE"))).toEqual([]);
+});

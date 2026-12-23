@@ -106,6 +106,32 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
+    /// The number in an argument that is not a number, a range or an array (Alephgrid patch).
+    /// Text and booleans typed into the formula count, text that is no number is an error. In a
+    /// cell they do not count, except for the functions whose name ends in A (`in_cells`).
+    pub(crate) fn typed_argument(
+        &self,
+        arg: &Node,
+        value: CalcResult,
+        in_cells: bool,
+        cell: CellReferenceIndex,
+    ) -> Result<Option<f64>, CalcResult> {
+        let in_a_cell = matches!(arg, Node::ReferenceKind { .. });
+        match value {
+            CalcResult::Boolean(b) if !in_a_cell || in_cells => Ok(Some(f64::from(u8::from(b)))),
+            CalcResult::String(_) if in_a_cell => Ok(in_cells.then_some(0.0)),
+            CalcResult::String(s) => match self.cast_number(&s) {
+                Some(f) => Ok(Some(f)),
+                None => Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Argument cannot be cast into number".to_string(),
+                )),
+            },
+            _ => Ok(None),
+        }
+    }
+
     fn for_each_value_a<F>(
         &mut self,
         args: &[Node],
@@ -687,15 +713,8 @@ impl<'a> Model<'a> {
         }) {
             return e;
         }
-        if let Some(mina) = mina {
-            CalcResult::Number(mina)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No numeric values for MINA".to_string(),
-            }
-        }
+        // The documented result with no values at all is 0
+        CalcResult::Number(mina.unwrap_or(0.0))
     }
 
     pub(crate) fn fn_maxa(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -712,15 +731,8 @@ impl<'a> Model<'a> {
         }) {
             return e;
         }
-        if let Some(maxa) = maxa {
-            CalcResult::Number(maxa)
-        } else {
-            CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "No numeric values for MAXA".to_string(),
-            }
-        }
+        // The documented result with no values at all is 0
+        CalcResult::Number(maxa.unwrap_or(0.0))
     }
 
     pub(crate) fn fn_skew(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -784,11 +796,11 @@ impl<'a> Model<'a> {
         }
 
         let n = values.len();
-        if n < 2 {
+        if n < 3 {
             return CalcResult::Error {
                 error: Error::DIV,
                 origin: cell,
-                message: "SKEW.P requires at least 2 data points".to_string(),
+                message: "SKEW.P requires at least 3 data points".to_string(),
             };
         }
 

@@ -119,6 +119,55 @@ impl CellRef {
     }
 }
 
+/// The last row a formula of a sheet cell may name. Ordinary cells stop at [`MAX_SHEET_ROW`];
+/// a Table goes on below it.
+pub const MAX_TABLE_ROW: u32 = 2_000_000_000;
+
+/// Which bounds of a range were typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RangeForm {
+    /// `A1:B4`.
+    Cells,
+    /// `A:B`, every row.
+    Columns,
+    /// `1:4`, every column.
+    Rows,
+    /// One cell below the last ordinary row, which only a Table can have.
+    Deep,
+}
+
+/// A rectangle of a sheet as a sheet cell's formula names it. Rows and columns count from 1;
+/// the first corner is above and left of the second.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RangeRef {
+    pub sheet: String,
+    pub row: u32,
+    pub column: u32,
+    pub end_row: u32,
+    pub end_column: u32,
+    /// `$` markers: column, row, end column, end row.
+    pub fixed: [bool; 4],
+    pub form: RangeForm,
+}
+
+impl RangeRef {
+    /// The rectangle without its sheet: `$A$1:B4`, `A:B`, `1:4`.
+    pub fn local_text(&self) -> String {
+        let d = |i: usize| if self.fixed[i] { "$" } else { "" };
+        let (c1, c2) = (column_letters(self.column), column_letters(self.end_column));
+        match self.form {
+            RangeForm::Cells => format!("{}{c1}{}{}:{}{c2}{}{}", d(0), d(1), self.row, d(2), d(3), self.end_row),
+            RangeForm::Columns => format!("{}{c1}:{}{c2}", d(0), d(2)),
+            RangeForm::Rows => format!("{}{}:{}{}", d(1), self.row, d(3), self.end_row),
+            RangeForm::Deep => format!("{}{c1}{}{}", d(0), d(1), self.row),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        format!("{}!{}", sheet_name_text(&self.sheet), self.local_text())
+    }
+}
+
 /// `A`, `Z`, `AA`, … for a column number from 1.
 pub fn column_letters(mut column: u32) -> String {
     let mut out = Vec::new();
@@ -156,6 +205,12 @@ pub enum ExprKind {
     Table { table: String },
     /// A single sheet cell; `fixed` records the `$` markers as typed (column, row).
     Cell { cell: CellRef, fixed: (bool, bool) },
+    /// A rectangle of a sheet: only in formulas of sheet cells ([`parse_cell`]).
+    Range(RangeRef),
+    /// Neighbouring whole columns of a table, `T[[a]:[b]]`: only in formulas of sheet cells.
+    Columns { table: String, first: String, last: String },
+    /// Something only the sheet engine reads, such as `{1,2}`: only in formulas of sheet cells.
+    Opaque,
     Unary { op: UnaryOp, expr: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
     Call { name: String, args: Vec<Expr> },
@@ -176,6 +231,8 @@ enum Tok {
     Ident(String),
     Error(ErrorCode),
     Cell(CellRef, (bool, bool)),
+    Range(RangeRef),
+    Opaque,
     /// `[...]` after a table name or alone: the raw bracket contents, parsed later.
     Brackets(Vec<BracketItem>),
     Op(&'static str),
@@ -191,6 +248,8 @@ enum BracketItem {
     Column(String),
     ThisRow,
     Special(String),
+    /// The `:` of `[[a]:[b]]`.
+    To,
 }
 
 struct Lexer<'a> {
@@ -199,6 +258,15 @@ struct Lexer<'a> {
     _text: &'a str,
     /// The sheet a bare cell such as `A1` is on, when the formula belongs to a sheet cell.
     home: Option<String>,
+    /// Reading a sheet cell's formula: ranges, `T[[a]:[b]]` and array constants are allowed.
+    cells: bool,
+}
+
+/// One corner of a range as typed: a column, a row, or both, with their `$` markers.
+struct Corner {
+    column: Option<u32>,
+    row: Option<u32>,
+    fixed: (bool, bool),
 }
 
 impl<'a> Lexer<'a> {
@@ -218,6 +286,10 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let Some(c) = self.peek(0) else { return Ok((Tok::End, Span { start, end: start })) };
         let tok = match c {
+            '0'..='9' if self.row_range_ahead() => {
+                let home = self.home.clone().unwrap_or_default();
+                self.cell(home, start)?
+            }
             '0'..='9' | '.' => self.number()?,
             '"' => self.text()?,
             '#' => self.error_literal()?,
@@ -255,7 +327,8 @@ impl<'a> Lexer<'a> {
                         && name.chars().all(|c| c.is_ascii_alphabetic())
                         && self.peek(0) == Some('$')
                         && self.peek(1).is_some_and(|c| c.is_ascii_digit());
-                    (looks_like_cell(&name) || mixed) && !matches!(self.peek(0), Some('(' | '['))
+                    let column = self.cells && (1..=3).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphabetic()) && self.peek(0) == Some(':');
+                    (looks_like_cell(&name) || mixed || column) && !matches!(self.peek(0), Some('(' | '['))
                 }) {
                     self.pos = start;
                     self.cell(home, start)?
@@ -284,6 +357,20 @@ impl<'a> Lexer<'a> {
                 self.cell(name, start)?
             }
             ':' => return err("ranges such as A1:B4 are not available in table formulas; use Table[column]", start, start + 1),
+            '{' if self.cells => {
+                // An array constant holds no references; its text is kept as typed.
+                let mut quoted = false;
+                loop {
+                    match self.peek(0) {
+                        None => return err("this array has no closing }", start, self.pos),
+                        Some('"') => quoted = !quoted,
+                        Some('}') if !quoted => { self.pos += 1; break; }
+                        _ => {}
+                    }
+                    self.pos += 1;
+                }
+                Tok::Opaque
+            }
             '{' => return err("array constants are not available in table formulas", start, start + 1),
             '$' if self.home.is_some() => {
                 let home = self.home.clone().unwrap_or_default();
@@ -297,8 +384,79 @@ impl<'a> Lexer<'a> {
         Ok((tok, Span { start, end: self.pos }))
     }
 
-    /// The cell after `Sheet!`: `B2`, `$B$2`. Ranges are refused.
+    /// Whether `2:10` starts here, in the formula of a cell on a known sheet.
+    fn row_range_ahead(&self) -> bool {
+        let digits = self.chars[self.pos..].iter().take_while(|c| c.is_ascii_digit()).count();
+        self.cells && self.home.is_some() && self.peek(digits) == Some(':')
+    }
+
+    fn corner(&mut self) -> ParseResult<Corner> {
+        let at = self.pos;
+        let first = self.peek(0) == Some('$');
+        if first { self.pos += 1; }
+        let from = self.pos;
+        while self.peek(0).is_some_and(|c| c.is_ascii_alphabetic()) { self.pos += 1; }
+        let letters: String = self.chars[from..self.pos].iter().collect::<String>().to_ascii_uppercase();
+        let second = !letters.is_empty() && self.peek(0) == Some('$');
+        if second { self.pos += 1; }
+        let from = self.pos;
+        while self.peek(0).is_some_and(|c| c.is_ascii_digit()) { self.pos += 1; }
+        let digits: String = self.chars[from..self.pos].iter().collect();
+        if letters.len() > 3 || (letters.is_empty() && digits.is_empty()) || (second && digits.is_empty()) || self.peek(0).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            return err("expected a cell such as A1 or $B$2 after the sheet name", at, at + 1);
+        }
+        let column = (!letters.is_empty()).then(|| letters.bytes().fold(0u32, |n, b| n * 26 + (b - b'A' + 1) as u32));
+        let row = if digits.is_empty() { None } else { Some(digits.parse::<u32>().unwrap_or(0)) };
+        if column.is_some_and(|c| c > MAX_SHEET_COLUMN) || row.is_some_and(|r| r == 0 || r > MAX_TABLE_ROW) {
+            return err(format!("{letters}{digits} is outside the sheet"), at, self.pos);
+        }
+        let fixed = if column.is_some() { (first, second) } else { (false, first) };
+        Ok(Corner { column, row, fixed })
+    }
+
+    /// The cell or range after `Sheet!` in a sheet cell's formula.
+    fn cell_or_range(&mut self, sheet: String, start: usize) -> ParseResult<Tok> {
+        let at = self.pos;
+        let a = self.corner()?;
+        let end = self.pos;
+        self.skip_space();
+        if self.peek(0) != Some(':') {
+            self.pos = end;
+            return match (a.column, a.row) {
+                (Some(column), Some(row)) if row <= MAX_SHEET_ROW => Ok(Tok::Cell(CellRef { sheet, row, column }, a.fixed)),
+                (Some(column), Some(row)) => Ok(Tok::Range(RangeRef {
+                    sheet, row, column, end_row: row, end_column: column, fixed: [a.fixed.0, a.fixed.1, a.fixed.0, a.fixed.1], form: RangeForm::Deep,
+                })),
+                _ => err("expected a cell such as A1 or $B$2 after the sheet name", at, at + 1),
+            };
+        }
+        self.pos += 1;
+        self.skip_space();
+        let b = self.corner()?;
+        // Corners in any order name the same rectangle; the `$` markers stay with their values.
+        let order = |x: (u32, bool), y: (u32, bool)| if x.0 <= y.0 { (x, y) } else { (y, x) };
+        let (form, columns, rows) = match (a.column, a.row, b.column, b.row) {
+            (Some(c1), Some(r1), Some(c2), Some(r2)) => (RangeForm::Cells, order((c1, a.fixed.0), (c2, b.fixed.0)), order((r1, a.fixed.1), (r2, b.fixed.1))),
+            (Some(c1), None, Some(c2), None) => (RangeForm::Columns, order((c1, a.fixed.0), (c2, b.fixed.0)), ((1, true), (MAX_TABLE_ROW, true))),
+            (None, Some(r1), None, Some(r2)) => (RangeForm::Rows, ((1, true), (MAX_SHEET_COLUMN, true)), order((r1, a.fixed.1), (r2, b.fixed.1))),
+            _ => return err("the two ends of a range must both be cells, both columns or both rows", start, self.pos),
+        };
+        Ok(Tok::Range(RangeRef {
+            sheet,
+            row: rows.0 .0,
+            column: columns.0 .0,
+            end_row: rows.1 .0,
+            end_column: columns.1 .0,
+            fixed: [columns.0 .1, rows.0 .1, columns.1 .1, rows.1 .1],
+            form,
+        }))
+    }
+
+    /// The cell after `Sheet!`: `B2`, `$B$2`. Table formulas refuse ranges here.
     fn cell(&mut self, sheet: String, start: usize) -> ParseResult<Tok> {
+        if self.cells {
+            return self.cell_or_range(sheet, start);
+        }
         let at = self.pos;
         let fixed_column = self.peek(0) == Some('$');
         if fixed_column { self.pos += 1; }
@@ -420,6 +578,7 @@ impl<'a> Lexer<'a> {
                 self.skip_space();
                 match self.peek(0) {
                     Some(',') => { self.pos += 1; }
+                    Some(':') if self.cells => { self.pos += 1; items.push(BracketItem::To); }
                     Some(']') => { self.pos += 1; break; }
                     _ => return err("expected , or ] in a structured reference", self.pos, self.pos + 1),
                 }
@@ -470,11 +629,21 @@ pub fn parse(formula: &str) -> ParseResult<Expr> {
 /// Like [`parse`], for a formula of a sheet cell on sheet `home`: bare cells (`A1`, `$B$2`)
 /// are on that sheet.
 pub fn parse_in(formula: &str, home: Option<&str>) -> ParseResult<Expr> {
+    parse_with(formula, home, false)
+}
+
+/// Like [`parse_in`], for the formula of a sheet cell, which may also name ranges of cells
+/// (`A1:B4`, `G:G`), rows below the last ordinary one, and `T[[a]:[b]]`.
+pub fn parse_cell(formula: &str, home: Option<&str>) -> ParseResult<Expr> {
+    parse_with(formula, home, true)
+}
+
+fn parse_with(formula: &str, home: Option<&str>, cells: bool) -> ParseResult<Expr> {
     let chars: Vec<char> = formula.chars().collect();
     if chars.len() > MAX_FORMULA_CHARS {
         return err(format!("the formula is longer than {MAX_FORMULA_CHARS} characters"), 0, chars.len());
     }
-    let mut lexer = Lexer { chars, pos: 0, _text: formula, home: home.map(str::to_string) };
+    let mut lexer = Lexer { chars, pos: 0, _text: formula, home: home.map(str::to_string), cells };
     lexer.skip_space();
     if lexer.peek(0) == Some('=') { lexer.pos += 1; }
     let mut p = Parser { lexer, tok: Tok::End, span: Span { start: 0, end: 0 }, depth: 0, operators: 0 };
@@ -608,6 +777,8 @@ impl Parser<'_> {
             Tok::Text(s) => done(self, ExprKind::Text(s)),
             Tok::Error(e) => done(self, ExprKind::Error(e)),
             Tok::Cell(cell, fixed) => done(self, ExprKind::Cell { cell, fixed }),
+            Tok::Range(range) => done(self, ExprKind::Range(range)),
+            Tok::Opaque => done(self, ExprKind::Opaque),
             Tok::Brackets(items) => {
                 self.advance()?;
                 let kind = this_table_reference(items, span)?;
@@ -697,6 +868,7 @@ fn table_reference(table: &str, items: Vec<BracketItem>, span: Span) -> ParseRes
         [] => Ok(ExprKind::Table { table: table.to_string() }),
         [BracketItem::Special(s)] if s.eq_ignore_ascii_case("#data") => Ok(ExprKind::Table { table: table.to_string() }),
         [BracketItem::Column(c)] => Ok(ExprKind::TableColumn { table: table.to_string(), column: c.clone() }),
+        [BracketItem::Column(a), BracketItem::To, BracketItem::Column(b)] => Ok(ExprKind::Columns { table: table.to_string(), first: a.clone(), last: b.clone() }),
         // This row of a named table: only meaningful for the formula's own table; checked when binding.
         [BracketItem::ThisRow, BracketItem::Column(c)] => Ok(ExprKind::Call {
             name: "\u{0}THISROW".into(),
@@ -727,6 +899,9 @@ mod tests {
             ExprKind::TableColumn { table, column } => format!("{table}[{column}]"),
             ExprKind::Table { table } => format!("{table}[#Data]"),
             ExprKind::Cell { cell, fixed } => format!("<{}>", cell.text(*fixed)),
+            ExprKind::Range(r) => format!("<{}>", r.text()),
+            ExprKind::Columns { table, first, last } => format!("{table}[{first}..{last}]"),
+            ExprKind::Opaque => "{}".into(),
             ExprKind::Unary { op, expr } => format!("({op:?} {})", shape(expr)),
             ExprKind::Binary { op, left, right } => format!("({op:?} {} {})", shape(left), shape(right)),
             ExprKind::Call { name, args } => format!("{}({})", name.replace('\u{0}', ""), args.iter().map(shape).collect::<Vec<_>>().join(",")),
@@ -791,6 +966,23 @@ mod tests {
         assert!(parse_in("=B$", Some("Report")).is_err());
         // Without a home sheet, the cell needs its sheet name.
         assert!(parse("=B$1").unwrap_err().message.contains("sheet name"));
+    }
+
+    #[test]
+    fn ranges_in_a_sheet_cell() {
+        let cell = |s: &str| shape(&parse_cell(s, Some("Report")).unwrap_or_else(|e| panic!("{s}: {e}")));
+        assert_eq!(cell("=SUM(G2:G500)"), "SUM(<Report!G2:G500>)");
+        assert_eq!(cell("=SUM($G$2:g$500)"), "SUM(<Report!$G$2:G$500>)");
+        assert_eq!(cell("=SUM(G500:F2)"), "SUM(<Report!F2:G500>)");
+        assert_eq!(cell("=SUM(G:G,$A:B)"), "SUM(<Report!G:G>,<Report!$A:B>)");
+        assert_eq!(cell("=SUM(2:$10)"), "SUM(<Report!2:$10>)");
+        assert_eq!(cell("=COUNTA('Q1 plan'!A:A)"), "COUNTA(<'Q1 plan'!A:A>)");
+        assert_eq!(cell("=flights!G1500000"), "<flights!G1500000>");
+        assert_eq!(cell("=SUM(flights!E2:E1000001)*2"), "(Mul SUM(<flights!E2:E1000001>) 2)");
+        assert_eq!(cell("=SUM(T[[a]:[b c]])"), "SUM(T[a..b c])");
+        assert_eq!(cell("=SUMPRODUCT({1,2;\"}\",4})"), "SUMPRODUCT({})");
+        assert!(parse_cell("=SUM(A1:B)", Some("Report")).is_err());
+        assert!(parse_cell("=G2000000001", Some("Report")).unwrap_err().message.contains("outside the sheet"));
     }
 
     #[test]

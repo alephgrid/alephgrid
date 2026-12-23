@@ -4,7 +4,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -23,14 +23,15 @@ test("M.07: create an agent connection, see what the agent did, revoke it", asyn
   await expect(dialog).toContainText("model provider");
   await expect(dialog).toContainText("No agent connections yet.");
   await dialog.getByRole("textbox", { name: "Connection name" }).fill("Laptop agent");
-  await dialog.getByRole("combobox", { name: "Workbooks it may read" }).selectOption("some");
+  await choose(dialog.getByRole("combobox", { name: "Workbooks it may read" }), "Only these workbooks…");
   await dialog.getByRole("checkbox", { name: "Agent book" }).check();
   await dialog.getByRole("button", { name: "Create connection" }).click();
   const token = await dialog.getByRole("textbox", { name: "Token", exact: true }).inputValue();
   expect(token).toMatch(/^agc_/);
   await expect(dialog.getByRole("textbox", { name: "Claude Code" })).toHaveValue(new RegExp(`claude mcp add --transport http alephgrid ${server.url}/mcp`));
   await expect(dialog.getByRole("textbox", { name: /stdio clients/ })).toHaveValue(/"ALEPHGRID_AGENT_TOKEN"/);
-  await expect(dialog.getByRole("row")).toContainText("reads Agent book");
+  // A new connection reads and may propose changes (a person approves them); it never writes.
+  await expect(dialog.getByRole("row")).toContainText("reads and proposes changes to Agent book");
   const axe = await new AxeBuilder({ page }).include(".agents-dialog").analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical").map((v) => v.id)).toEqual([]);
 
@@ -68,4 +69,26 @@ test("M.07: create an agent connection, see what the agent did, revoke it", asyn
   await expect(dialog.getByRole("row")).toContainText("revoked");
   expect((await call("list_workbooks", {})).status).toBe(401);
   ws.close();
+});
+
+test("the title row names an agent once it has called, and its button opens the panel", async ({ page }) => {
+  const wb = await server.createWorkbook("Pill book"), ws = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "t", sql: "SELECT i AS n FROM range(3) r(i)" });
+  await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
+  await page.goto(`${server.url}/w/${wb}`);
+  // What the agent does is told to pages that are connected, so the page connects first.
+  await expect(page.locator(".toolbar[data-open]")).toBeVisible();
+  const pill = page.locator(".agent-pill");
+  await expect(pill).toHaveText("Connect agent");
+  const made = await fetch(`${server.url}/api/agents`, { method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" },
+    body: JSON.stringify({ name: "Title agent", days: 7, scopes: ["read"], workbooks: [wb] }) }).then((r) => r.json()) as { secret: string };
+  await fetch(`${server.url}/mcp`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${made.secret}` },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "describe_workbook", arguments: { workbook: wb } } }) });
+  await expect(pill).toHaveText("Title agent");
+  await pill.click();
+  const panel = page.getByRole("complementary", { name: "Agent" });
+  await expect(panel).toContainText("read only");
+  await expect(panel).toContainText("Looked over the workbook");
+  await pill.click();
+  await expect(panel).toHaveCount(0);
 });

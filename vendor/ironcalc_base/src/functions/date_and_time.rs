@@ -808,6 +808,15 @@ impl<'a> Model<'a> {
             }
         };
 
+        // There are no dates before 1900
+        if months < 0 && native_date.year() < 1900 {
+            return CalcResult::Error {
+                error: Error::NUM,
+                origin: cell,
+                message: "EOMONTH out of bounds".to_string(),
+            };
+        }
+
         // Instead of calculating the end of month we compute the first day of the following month
         // and take one day.
         let mut month = native_date.month() + 1;

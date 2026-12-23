@@ -4,6 +4,7 @@
  * context and enabled state. Keys the browser or OS keeps (new tab, close tab, Spotlight,
  * input-source switching) are never bound; see docs/KEYBOARD.md.
  */
+import { icon, type IconName } from "./icons";
 import { el, openModal } from "./ui";
 
 /** Where focus is when the key is pressed. `grid`: the spreadsheet grid; `editor`: a cell
@@ -115,42 +116,104 @@ export class CommandRegistry {
   }
 }
 
-/** Searchable list of every command, with shortcuts and the reason a command is unavailable. */
-export function commandPalette(registry: CommandRegistry): () => void {
-  const search = el("input", { type: "search", "aria-label": "Search commands", placeholder: "Type a command", autocomplete: "off",
+/** Somewhere the palette goes: a sheet or a table. */
+export interface PalettePlace { group: "Sheets" | "Tables"; icon: IconName; name: string; detail: string; run: () => void | Promise<void> }
+
+/** What an empty search offers first. */
+const SUGGESTED = ["app.getData", "data.filter", "data.summarize", "data.addColumn", "nav.goTo", "agent.connect"];
+const ICONS: Record<string, IconName> = { "app.askSettings": "key",
+  "app.getData": "upload", "app.sources": "database", "app.sql": "database", "app.agent": "plug", "app.ask": "comment", "agent.connect": "plug", "app.history": "clock", "app.compute": "cpu",
+  "data.filter": "filter", "data.summarize": "sigma", "data.addColumn": "columnPlus", "nav.goTo": "target", "insert.chart": "chart", "select.chart": "chart", "functions.manage": "fx",
+  "names.manage": "tag", "edit.undo": "undo", "edit.redo": "redo", "edit.copy": "copy", "edit.find": "search", "edit.replace": "search", "format.bold": "bold", "format.italic": "italic",
+  "format.underline": "underline", "format.painter": "brush", "sheet.delete": "trash", "sheet.rename": "pencil",
+};
+const GROUP_ICONS: Record<string, IconName> = { Sheet: "sheet", Help: "help", Formulas: "fx", Workbook: "file", Format: "textColor", Edit: "pencil", Select: "table" };
+/** Places shown before anything is typed. */
+const FEW = 8;
+
+interface PaletteRow { id: string; group: string; icon: IconName; name: string; detail: string; keys: string; reason: string | null; run: () => void | Promise<void> }
+
+/** Search over every command, sheet and table; with nothing typed, what is wanted most often. */
+export function commandPalette(registry: CommandRegistry, places: () => PalettePlace[] = () => []): () => void {
+  const search = el("input", { type: "text", "aria-label": "Search commands", placeholder: "Search commands, sheets and tables", autocomplete: "off", spellcheck: "false",
     role: "combobox", "aria-expanded": "true", "aria-controls": "command-list", "aria-autocomplete": "list" });
-  const list = el("ul", { id: "command-list", role: "listbox", "aria-label": "Commands", class: "command-list" });
-  let shown: Command[] = [];
+  const list = el("div", { id: "command-list", role: "listbox", "aria-label": "Commands", class: "command-list" });
+  const chosen = el("span", { class: "command-chosen" });
+  const status = el("span", { role: "status", class: "sr-only" });
+  const mac = isMac();
+  const all = registry.list().filter((c) => c.run);
+  const ofCommand = (c: Command, group: string): PaletteRow => ({ id: `command-${c.id.replace(/\W/g, "-")}`, group, icon: ICONS[c.id] ?? GROUP_ICONS[c.group] ?? "chevron", name: c.label, detail: "",
+    keys: c.shortcuts[0] ? shortcutLabel(c.shortcuts[0], mac) : "", reason: c.unavailable?.() ?? null, run: () => c.run!() });
+  const there = places().map((p, i): PaletteRow => ({ id: `command-place-${i}`, group: p.group, icon: p.icon, name: p.name, detail: p.detail, keys: "", reason: null, run: p.run }));
+  let shown: PaletteRow[] = [];
   let active = 0;
-  const render = () => {
+
+  const rows = (): PaletteRow[] => {
     const q = search.value.trim().toLowerCase();
-    shown = registry.list().filter((c) => c.run && `${c.label} ${c.group}`.toLowerCase().includes(q));
-    active = Math.min(active, Math.max(0, shown.length - 1));
-    list.replaceChildren(...shown.map((c, i) => {
-      const reason = c.unavailable?.() ?? null;
-      return el("li", { id: `command-${c.id.replace(/\W/g, "-")}`, role: "option", "aria-selected": i === active ? "true" : "false",
-        "aria-disabled": reason ? "true" : "false", class: `command-item${i === active ? " active" : ""}`,
-        onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => { active = i; void runActive(); } },
-        el("span", {}, c.label), el("span", { class: "muted" }, reason ?? c.shortcuts.map((s) => shortcutLabel(s)).join(" or ")));
-    }));
-    search.setAttribute("aria-activedescendant", shown[active] ? `command-${shown[active].id.replace(/\W/g, "-")}` : "");
+    if (!q) {
+      const first = SUGGESTED.flatMap((id) => all.filter((c) => c.id === id));
+      return [...first.map((c) => ofCommand(c, "Suggested")),
+        ...["Sheets", "Tables"].flatMap((g) => there.filter((p) => p.group === g).slice(0, FEW)),
+        ...all.filter((c) => !SUGGESTED.includes(c.id)).map((c) => ofCommand(c, c.group))];
+    }
+    // A name that starts with the words comes before one that only holds them.
+    const rank = (name: string) => { const n = name.toLowerCase(); return n.startsWith(q) ? 0 : n.includes(` ${q}`) ? 1 : 2; };
+    const by = <T>(items: T[], name: (x: T) => string) => items.map((x, i) => ({ x, i, r: rank(name(x)) })).sort((a, b) => a.r - b.r || a.i - b.i).map(({ x }) => x);
+    return [...by(all.filter((c) => `${c.label} ${c.group}`.toLowerCase().includes(q)), (c) => c.label).map((c) => ofCommand(c, "Commands")),
+      ...by(there.filter((p) => p.name.toLowerCase().includes(q)), (p) => p.name).slice(0, 40).sort((a, b) => a.group.localeCompare(b.group))];
   };
-  const status = el("p", { role: "status", class: "muted" });
+  const mark = () => {
+    [...list.querySelectorAll<HTMLElement>(".command-item")].forEach((li, i) => {
+      li.classList.toggle("active", i === active);
+      li.setAttribute("aria-selected", String(i === active));
+      if (i === active) li.scrollIntoView({ block: "nearest" });
+    });
+    if (!active) list.scrollTop = 0;
+    const row = shown[active];
+    if (row) search.setAttribute("aria-activedescendant", row.id); else search.removeAttribute("aria-activedescendant");
+    chosen.textContent = row ? row.name : "";
+    chosen.classList.toggle("off", !!row?.reason);
+  };
+  const render = () => {
+    shown = rows();
+    active = Math.min(active, Math.max(0, shown.length - 1));
+    const groups = [...new Set(shown.map((r) => r.group))];
+    // The rows stand in the order of their groups.
+    shown = groups.flatMap((g) => shown.filter((r) => r.group === g));
+    let i = 0;
+    list.replaceChildren(...groups.map((g, n) => el("div", { role: "group", "aria-labelledby": `command-group-${n}` },
+      el("div", { class: "command-group", id: `command-group-${n}` }, g),
+      ...shown.filter((r) => r.group === g).map((r) => {
+        const at = i++;
+        return el("div", { id: r.id, role: "option", "aria-disabled": r.reason ? "true" : "false", class: "command-item",
+          onmousedown: (e: MouseEvent) => e.preventDefault(), onmousemove: () => { if (active !== at) { active = at; hover(); } }, onclick: () => { active = at; void runActive(); } },
+          icon(r.icon), el("span", { class: "command-name" }, r.name), r.detail ? el("span", { class: "command-detail" }, `· ${r.detail}`) : null,
+          r.reason ? el("span", { class: "command-reason" }, r.reason) : r.keys ? el("kbd", {}, r.keys) : null);
+      }))));
+    if (!shown.length) list.replaceChildren(el("p", { class: "command-none" }, `Nothing is called “${search.value.trim()}”.`));
+    status.textContent = search.value.trim() ? `${shown.length} result${shown.length === 1 ? "" : "s"}` : "";
+    mark();
+  };
+  /** The pointer moved to another row: mark it without scrolling the list under the pointer. */
+  const hover = () => { const top = list.scrollTop; mark(); list.scrollTop = top; };
   const runActive = async () => {
-    const c = shown[active];
-    if (!c) return;
-    const reason = c.unavailable?.();
-    if (reason) { status.textContent = reason; return; }
+    const row = shown[active];
+    if (!row) return;
+    if (row.reason) { status.textContent = row.reason; mark(); return; }
     modal.close();
-    await c.run!();
+    await row.run();
   };
   search.addEventListener("input", () => { active = 0; render(); });
   search.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown") { e.preventDefault(); active = Math.min(shown.length - 1, active + 1); render(); }
-    else if (e.key === "ArrowUp") { e.preventDefault(); active = Math.max(0, active - 1); render(); }
+    if (e.isComposing) return;
+    if (e.key === "ArrowDown") { e.preventDefault(); active = Math.min(shown.length - 1, active + 1); mark(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); active = Math.max(0, active - 1); mark(); }
     else if (e.key === "Enter") { e.preventDefault(); void runActive(); }
   });
-  const panel = el("section", { class: "dialog command-palette" }, el("h2", {}, "Commands"), search, list, status);
+  const key = (...keys: string[]) => keys.map((k) => el("kbd", {}, k));
+  const panel = el("section", { class: "dialog command-palette" }, el("h2", {}, "Commands"),
+    el("div", { class: "command-find" }, icon("search"), search), list,
+    el("div", { class: "command-foot" }, chosen, el("span", { class: "command-keys", "aria-hidden": "true" }, ...key("↑", "↓"), "move", ...key("↵"), "run", ...key("esc"), "close")), status);
   const modal = openModal(panel, () => modal.close());
   render();
   search.focus();

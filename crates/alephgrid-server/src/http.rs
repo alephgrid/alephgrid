@@ -42,9 +42,20 @@ impl ApiError {
     }
 }
 
+/// A message as people read it: a sentence that starts with a capital letter. The server writes
+/// messages in lower case so they compose (`context: cause`); the reply is where they become
+/// sentences.
+pub fn sentence(message: &str) -> String {
+    let mut chars = message.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => message.to_string(),
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut body = json!({ "error": self.1 });
+        let mut body = json!({ "error": sentence(&self.1) });
         if let Some(p) = self.2 {
             body["problem"] = json!(p);
         }
@@ -68,6 +79,7 @@ impl From<anyhow::Error> for ApiError {
                 Denied::NotFound(_) => StatusCode::NOT_FOUND,
                 Denied::BadRequest(_) => StatusCode::BAD_REQUEST,
                 Denied::Conflict(_) => StatusCode::CONFLICT,
+                Denied::StepUp(_) => StatusCode::FORBIDDEN,
             };
             return ApiError::new(status, d.to_string());
         }
@@ -81,6 +93,13 @@ impl From<anyhow::Error> for ApiError {
                 crate::sched::JobError::Cancelled => StatusCode::CONFLICT,
             };
             return ApiError::new(status, j.to_string());
+        }
+        if let Some(u) = e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::sources::SourceUnavailable>()) {
+            // A linked table's source cannot be reached now; nothing was changed.
+            return ApiError::new(StatusCode::SERVICE_UNAVAILABLE, sentence(&u.0));
+        }
+        if e.chain().any(|c| c.downcast_ref::<alephgrid_core::sources::SourceCommitted>().is_some()) {
+            return ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, sentence(&format!("{e:#}")));
         }
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::limits::TooLarge>().is_some()) {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("{e:#}"));
@@ -109,6 +128,10 @@ pub struct UploadCreated {
     pub filename: String,
     pub size_bytes: u64,
     pub preview: UploadPreview,
+    /// The encoding the preview was read in, when it is not UTF-8. The import has to name it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub encoding: Option<String>,
 }
 
 /// Body of a preview or import request for a staged upload.
@@ -121,6 +144,22 @@ pub struct ImportRequest {
     pub types: Vec<ColumnType>,
     /// Client-chosen id for `GET/DELETE /api/workbooks/{id}/jobs/{job}` while it runs.
     pub job: Option<String>,
+    /// CSV: the one character between fields; worked out when absent.
+    pub delimiter: Option<String>,
+    /// CSV: whether the first row holds the column names; worked out when absent.
+    pub header: Option<bool>,
+    /// CSV: `utf-8`, `utf-16` or `latin-1`.
+    pub encoding: Option<String>,
+    /// CSV: the mark before the decimals, `.` or `,`; worked out when absent.
+    pub decimal: Option<String>,
+    /// Excel: the names of the sheets to bring in; all when absent.
+    pub sheets: Option<Vec<String>>,
+}
+
+impl ImportRequest {
+    fn options(&self) -> alephgrid_core::ImportOptions {
+        alephgrid_core::ImportOptions { delimiter: self.delimiter.clone(), header: self.header, encoding: self.encoding.clone(), decimal: self.decimal.clone(), sheets: self.sheets.clone() }
+    }
 }
 
 /// Progress of a running job.
@@ -198,10 +237,16 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
     let api = Router::new()
         .route("/api/me", get(crate::auth::routes::me))
         .route("/api/me/password", post(crate::auth::routes::change_password))
+        .route("/api/me/sessions", get(crate::auth::routes::my_sessions).delete(crate::auth::routes::end_other_sessions))
+        .route("/api/me/sessions/{id}", axum::routing::delete(crate::auth::routes::end_session))
+        .route("/api/users/{id}/sessions", axum::routing::delete(crate::auth::routes::end_user_sessions))
+        .route("/api/auth/reauth", post(crate::auth::routes::reauth))
         .route("/api/workbooks", get(list_workbooks).post(create_workbook))
         .route("/api/workbooks/{id}", get(get_workbook).patch(update_workbook).delete(delete_workbook))
         .route("/api/workbooks/{id}/duplicate", post(duplicate_workbook))
+        .route("/api/workbooks/{id}/thumbnail", get(workbook_thumbnail))
         .route("/api/workbooks/{id}/export.xlsx", get(export_xlsx))
+        .route("/api/workbooks/{id}/export.ods", get(export_ods))
         .route("/api/trash", get(list_trash).delete(empty_trash))
         .route("/api/trash/{id}", axum::routing::delete(purge_workbook))
         .route("/api/trash/{id}/restore", post(restore_workbook))
@@ -211,6 +256,40 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/members/{kind}/{principal}", axum::routing::delete(crate::auth::routes::remove_space_member))
         .route("/api/spaces/{id}/tokens", get(crate::auth::routes::list_tokens).post(crate::auth::routes::create_token))
         .route("/api/spaces/{id}/tokens/{token}", axum::routing::delete(crate::auth::routes::revoke_token))
+        .route("/api/spaces/{id}/lake", get(crate::governance::lake::routes::list).post(crate::governance::lake::routes::create))
+        .route("/api/spaces/{id}/policy", get(crate::governance::policy::routes::get).put(crate::governance::policy::routes::put))
+        .route("/api/spaces/{id}/trust", get(crate::governance::trust::routes::get).put(crate::governance::trust::routes::put))
+        .route("/api/spaces/{id}/hooks", get(crate::integrations::hooks::list).post(crate::integrations::hooks::create))
+        .route("/api/spaces/{id}/hooks/{hook}", axum::routing::put(crate::integrations::hooks::update).delete(crate::integrations::hooks::revoke))
+        .route("/api/spaces/{id}/issuers", get(crate::integrations::issuers::list).post(crate::integrations::issuers::create))
+        .route("/api/spaces/{id}/issuers/{issuer}", axum::routing::delete(crate::integrations::issuers::revoke))
+        .route("/api/spaces/{id}/issuers/{issuer}/mappings", post(crate::integrations::issuers::add_mapping))
+        .route("/api/spaces/{id}/issuers/{issuer}/mappings/{mapping}", axum::routing::delete(crate::integrations::issuers::remove_mapping))
+        .route("/api/spaces/{id}/approvals", get(crate::integrations::approvals::get).put(crate::integrations::approvals::put))
+        .route("/api/approval-requests", get(crate::integrations::approvals::mine))
+        .route("/api/approval-requests/{id}", get(crate::integrations::approvals::one))
+        .route("/api/approval-requests/{id}/decline", post(crate::integrations::approvals::decline))
+        .route("/api/spaces/{id}/approvers", get(crate::governance::trust::routes::approvers))
+        .route("/api/spaces/{id}/people/{user}/exposure", get(crate::governance::exposure::routes::person_get).put(crate::governance::exposure::routes::person_put))
+        .route("/api/spaces/{id}/lake/test", post(crate::governance::lake::routes::test_settings))
+        .route("/api/spaces/{id}/lake/{conn}", axum::routing::delete(crate::governance::lake::routes::revoke))
+        .route("/api/spaces/{id}/lake/{conn}/test", post(crate::governance::lake::routes::test))
+        .route("/api/spaces/{id}/lake/{conn}/labels", get(crate::governance::lakelabels::routes::get).put(crate::governance::lakelabels::routes::put))
+        .route("/api/spaces/{id}/lake/{conn}/write-credential", axum::routing::put(crate::governance::lake::routes::set_write_credential))
+        .route("/api/spaces/{id}/lake/{conn}/oauth/start", post(crate::governance::connectors::routes::oauth_start))
+        .route("/api/lake/oauth/callback", get(crate::governance::connectors::routes::oauth_callback))
+        .route("/api/workbooks/{id}/sources", get(crate::governance::sources::routes::list).post(crate::governance::sources::routes::link))
+        .route("/api/workbooks/{id}/sources/connections", get(crate::governance::sources::routes::connections))
+        .route("/api/workbooks/{id}/sources/browse", get(crate::governance::sources::routes::browse))
+        .route("/api/workbooks/{id}/sources/preview", post(crate::governance::sources::routes::preview))
+        .route("/api/workbooks/{id}/sources/{link}", axum::routing::delete(crate::governance::sources::routes::unlink))
+        .route("/api/workbooks/{id}/sources/{link}/refresh", post(crate::governance::sources::routes::refresh))
+        .route("/api/workbooks/{id}/sources/{link}/writeback", axum::routing::put(crate::governance::sources::routes::writeback).get(crate::governance::sources::routes::writeback_check))
+        .route("/api/workbooks/{id}/sources/{link}/marker", post(crate::governance::sources::routes::marker))
+        .route("/api/workbooks/{id}/sources/{link}/send", post(crate::governance::sources::routes::send))
+        .route("/api/workbooks/{id}/sources/{link}/cancel", post(crate::governance::sources::routes::cancel))
+        .route("/api/workbooks/{id}/sources/{link}/schedule", axum::routing::put(crate::governance::sources::routes::schedule))
+        .route("/api/workbooks/{id}/sources/{link}/drift", axum::routing::delete(crate::governance::sources::routes::dismiss_drift))
         .route("/api/orgs", get(crate::auth::routes::list_orgs).post(crate::auth::routes::create_org))
         .route("/api/orgs/{id}", patch(crate::auth::routes::rename_org))
         .route("/api/orgs/{id}/members", get(crate::auth::routes::org_members))
@@ -246,33 +325,157 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/admin/resources", get(resources))
         .route("/api/admin/sessions", get(sessions))
         .route("/api/admin/backups", post(create_backup).get(list_backups))
+        .route("/api/admin/backups/status", get(backup_status))
         .route("/api/admin/backups/{name}", axum::routing::delete(delete_backup))
+        .route("/api/admin/backups/{name}/verify", get(verify_backup))
+        .route("/api/admin/controls", get(crate::controls_report::instance))
+        .route("/api/orgs/{id}/controls", get(crate::controls_report::org))
+        .route("/api/workbooks/{id}/evidence", get(crate::governance::evidence::workbook_pack))
+        .route("/api/spaces/{id}/evidence", get(crate::governance::evidence::space_pack))
+        .route("/api/spaces/{id}/assurance", get(crate::governance::assurance::space_report))
         .route("/api/admin/audit", get(crate::auth::routes::instance_audit))
         .route("/api/admin/diagnostics", get(crate::diagnostics::endpoint))
         .route("/api/agents", get(crate::mcp::list).post(crate::mcp::create))
-        .route("/api/agents/{id}", axum::routing::delete(crate::mcp::revoke))
+        .route("/api/assistant", get(crate::governance::assistant::routes::get))
+        .route("/api/assistant/model", axum::routing::put(crate::governance::assistant::routes::put_model))
+        .route("/api/assistant/keys/{provider}", axum::routing::put(crate::governance::assistant::routes::put_key).delete(crate::governance::assistant::routes::delete_key))
+        .route("/api/agents/key-clients", post(crate::auth::keyclient::create))
+        .route("/api/agents/{id}", axum::routing::delete(crate::mcp::revoke).patch(crate::mcp::update))
         .route("/api/agents/{id}/activity", get(crate::mcp::activity))
+        .route("/api/agents/{id}/usage", get(crate::mcp::usage))
+        .route("/api/agents/{id}/exposure", get(crate::governance::exposure::routes::get).put(crate::governance::exposure::routes::put))
+        .route("/api/agents/{id}/trust", get(crate::mcp::trust))
         .route("/api/agents/{id}/proposals", get(crate::mcp::proposals))
         .route("/api/agents/{id}/proposals/{proposal}", post(crate::mcp::decide))
-        .route("/ws/{id}", get(websocket))
-        .route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
+        .route("/api/changesets", get(crate::governance::changesets::routes::inbox))
+        .route("/api/tour/sample", post(crate::tour::sample))
+        .route("/api/changesets/approve", post(crate::governance::changesets::routes::approve_batch))
+        .route("/api/runs/revert/plan", post(crate::governance::changesets::routes::run_plan))
+        .route("/api/runs/revert", post(crate::governance::changesets::routes::revert_run))
+        .route("/api/publish/{id}", post(crate::governance::publish::routes::decide))
+        .route("/api/oauth/requests/{id}", get(crate::auth::oauth::request_info))
+        .route("/api/oauth/consent", post(crate::auth::oauth::consent))
+        .route("/api/passkeys", get(crate::auth::passkeys::list))
+        .route("/api/passkeys/{id}", axum::routing::delete(crate::auth::passkeys::remove))
+        .route("/api/passkeys/register/start", post(crate::auth::passkeys::register_start))
+        .route("/api/passkeys/register/finish", post(crate::auth::passkeys::register_finish))
+        .route("/api/passkeys/decision-challenge", post(crate::auth::passkeys::decision_challenge))
+        .route("/api/passkeys/batch-challenge", post(crate::auth::passkeys::batch_challenge))
+        .route("/api/admin/receipts", get(admin_receipts))
+        .route("/api/receipt-feeds", get(crate::integrations::feed::list).post(crate::integrations::feed::create))
+        .route("/api/receipt-feeds/{id}", axum::routing::delete(crate::integrations::feed::revoke))
+        .route("/api/admin/receipts/{seq}/proof", get(crate::governance::tlog::routes::admin_receipt))
+        .route("/api/admin/log", get(crate::governance::tlog::routes::status))
+        .route("/api/admin/log/verify", post(crate::governance::selfcheck::verify_now))
+        .route("/api/admin/keys/rotate", post(rotate_key))
+        .route("/api/admin/scim/token", post(crate::auth::scim::new_token))
+        .route("/api/workbooks/{id}/changesets", get(crate::governance::changesets::routes::list))
+        .route("/api/workbooks/{id}/checks", get(crate::governance::controls::list_checks).post(crate::governance::controls::add_check))
+        .route("/api/workbooks/{id}/checks/run", post(crate::governance::controls::run_checks))
+        .route("/api/workbooks/{id}/checks/{check}", axum::routing::put(crate::governance::controls::update_check).delete(crate::governance::controls::delete_check))
+        .route("/api/workbooks/{id}/locks", get(crate::governance::controls::list_locks).post(crate::governance::controls::add_lock))
+        .route("/api/workbooks/{id}/locks/{lock}", axum::routing::delete(crate::governance::controls::remove_lock))
+        .route("/api/workbooks/{id}/locks/{lock}/verify", get(crate::governance::controls::verify_lock))
+        .route("/api/workbooks/{id}/figures", get(crate::governance::figures::list).post(crate::governance::figures::add))
+        .route("/api/workbooks/{id}/figures/ai-off", get(crate::governance::figures::ai_off))
+        .route("/api/workbooks/{id}/figures/{figure}", axum::routing::put(crate::governance::figures::update).delete(crate::governance::figures::remove))
+        .route("/api/workbooks/{id}/figures/{figure}/explain", get(crate::governance::figures::explain))
+        .route("/api/workbooks/{id}/descriptions", get(crate::governance::changesets::descriptions::get).put(crate::governance::changesets::descriptions::put))
+        .route("/api/workbooks/{id}/descriptions/dbt", post(crate::governance::changesets::descriptions::dbt))
+        .route("/api/workbooks/{id}/labels", get(crate::governance::labels::get).put(crate::governance::labels::put))
+        .route("/api/workbooks/{id}/sheet-labels", get(crate::governance::labels::sheet_get).put(crate::governance::labels::sheet_put))
+        .route("/api/workbooks/{id}/regions", get(crate::governance::changesets::regions::list).post(crate::governance::changesets::regions::add))
+        .route("/api/workbooks/{id}/regions/{region}", patch(crate::governance::changesets::regions::update).delete(crate::governance::changesets::regions::remove))
+        .route("/api/workbooks/{id}/regions/{region}/rows", get(crate::governance::changesets::regions::rows))
+        .route("/api/workbooks/{id}/regions/{region}/refresh", post(crate::governance::changesets::regions::refresh))
+        .route("/api/workbooks/{id}/changesets/{changeset}", get(crate::governance::changesets::routes::get))
+        .route("/api/workbooks/{id}/changesets/{changeset}/decide", post(crate::governance::changesets::routes::decide))
+        .route("/api/workbooks/{id}/changesets/{changeset}/revert", post(crate::governance::changesets::routes::revert))
+        .route("/api/workbooks/{id}/changesets/{changeset}/revert-plan", get(crate::governance::changesets::routes::revert_plan))
+        .route("/api/workbooks/{id}/changesets/{changeset}/receipt", get(crate::governance::tlog::routes::changeset_receipt))
+        .route("/api/workbooks/{id}/changesets/{changeset}/sample", post(crate::governance::sampling::routes::draw).put(crate::governance::sampling::routes::marks))
+        .route("/api/workbooks/{id}/changesets/{changeset}/reads", get(crate::governance::readproof::route))
+        .route("/api/workbooks/{id}/changesets/{changeset}/sample/expand", post(crate::governance::sampling::routes::expand))
+        .route("/ws/{id}", get(websocket));
+    // Single sign-on saved by an instance admin (EA.14.2), per server or per realm.
+    let api = api.route("/api/admin/sso", get(crate::auth::oidc::admin::get).put(crate::auth::oidc::admin::put).delete(crate::auth::oidc::admin::delete));
+    // Realms beyond `default` (EA.8, paid module): created by this realm's instance admins.
+    #[cfg(feature = "realms")]
+    let api = api
+        .route("/api/admin/realms", get(crate::realms::list).post(crate::realms::create))
+        .route("/api/admin/realms/{slug}/state", post(crate::realms::set_state))
+        .route("/api/admin/realms/move-org", post(crate::realms::move_org));
+    let api = api.route_layer(middleware::from_fn_with_state(state.clone(), authenticate));
 
     // Reachable without signing in.
     let public = Router::new()
         .route("/api/config", get(config))
+        .route("/api/openapi.json", get(crate::openapi::endpoint))
         .route("/healthz", get(crate::health::healthz))
         .route("/readyz", get(crate::health::readyz))
         // Instance admins or the metrics token; checked by the handler (9.13).
         .route("/metrics", get(crate::metrics::endpoint))
         .route("/api/auth/setup", post(crate::auth::routes::setup))
         .route("/api/auth/login", post(crate::auth::routes::login))
+        .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
+        .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
+        // Backup and recovery tools pull receipts with their feed token.
+        .route("/feeds/receipts", get(crate::integrations::feed::pull))
+        .route("/.well-known/alephgrid/log.pub", get(crate::governance::tlog::routes::log_pub))
+        .route("/.well-known/alephgrid/evidence.pub", get(evidence_pub))
+        .route("/.well-known/alephgrid/signing-keys.json", get(signing_keys))
+        // The receipt log (C2SP checkpoint and tiles); hashes and signatures only.
+        .route("/log/checkpoint", get(crate::governance::tlog::routes::checkpoint))
+        // The public receipt page and its data: no sign-in (governance/verify.rs).
+        .route("/api/verify/{hash}", get(crate::governance::verify::route))
+        .route("/verify/r/{hash}", get({
+            let dir = web_dir.clone();
+            move || web_page(dir.clone(), "verify.html")
+        }))
+        .route("/log/tile/{*path}", get(crate::governance::tlog::routes::tile))
+        .route("/log/proof/inclusion", get(crate::governance::tlog::routes::inclusion))
+        .route("/log/proof/consistency", get(crate::governance::tlog::routes::consistency))
+        // A polling witness posts its cosignature; only configured witness keys count.
+        .route("/log/cosign", post(crate::governance::witness::cosign_route))
+        .route("/.well-known/alephgrid/keys.json", get(ticket_keys))
+        .route("/internal/cluster/epoch", post(crate::cluster::epoch))
+        .route("/.well-known/jwks.json", get(jwks))
+        .route("/.well-known/oauth-authorization-server", get(crate::auth::oauth::as_metadata))
+        .route("/.well-known/oauth-protected-resource", get(crate::auth::oauth::resource_metadata))
+        .route("/.well-known/oauth-protected-resource/mcp", get(crate::auth::oauth::resource_metadata))
+        .route("/oauth/authorize", get(crate::auth::oauth::authorize))
+        .route("/oauth/token", post(crate::auth::oauth::token))
+        .route("/oauth/revoke", post(crate::auth::oauth::revoke))
+        .route("/oauth/bc-authorize", post(crate::integrations::approvals::bc_authorize))
         .route("/api/auth/logout", post(crate::auth::routes::logout))
         .route("/api/auth/oidc/start", get(crate::auth::routes::oidc_start))
         .route("/api/auth/oidc/callback", get(crate::auth::routes::oidc_callback))
         .route("/api/invites/lookup", post(crate::auth::routes::lookup_invite))
         .route("/api/invites/accept", post(crate::auth::routes::accept_invite))
+        // SCIM 2.0 provisioning: the identity provider's SCIM token, checked by each handler.
+        .route("/scim/v2/ServiceProviderConfig", get(crate::auth::scim::service_provider_config))
+        .route("/scim/v2/ResourceTypes", get(crate::auth::scim::resource_types))
+        .route("/scim/v2/Schemas", get(crate::auth::scim::schemas))
+        .route("/scim/v2/Users", get(crate::auth::scim::list_users).post(crate::auth::scim::create_user))
+        .route("/scim/v2/Users/{id}", get(crate::auth::scim::get_user).put(crate::auth::scim::replace_user).patch(crate::auth::scim::patch_user).delete(crate::auth::scim::delete_user))
+        .route("/scim/v2/Groups", get(crate::auth::scim::list_groups).post(crate::auth::scim::create_group))
+        .route("/scim/v2/Groups/{id}", get(crate::auth::scim::get_group).put(crate::auth::scim::replace_group).patch(crate::auth::scim::patch_group).delete(crate::auth::scim::delete_group))
         // L.04: agents authenticate with their own connection token, in every auth mode.
-        .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete));
+        .route("/mcp", post(crate::mcp::post).get(crate::mcp::get).delete(crate::mcp::delete))
+        // Gateways ask before a tool runs; each hook checks its own credential (docs/INTEGRATIONS.md).
+        .route("/hooks/{id}", post(crate::integrations::hooks::call))
+        .route("/hooks/{id}/{phase}", post(crate::integrations::hooks::call_phase).get(crate::integrations::hooks::health))
+        // `alephgrid wrap` asks with its wrap hook's token.
+        .route("/wrap/v1/tools", post(crate::integrations::wrap::tools))
+        .route("/wrap/v1/call", post(crate::integrations::wrap::call))
+        .route("/wrap/v1/status", post(crate::integrations::wrap::status));
+    // Each realm authenticates its own requests behind the dispatcher.
+    #[cfg(feature = "realms")]
+    let public = public
+        .route("/realms/{slug}", axum::routing::any(crate::realms::dispatch))
+        .route("/realms/{slug}/{*rest}", axum::routing::any(crate::realms::dispatch))
+        .route("/.well-known/oauth-authorization-server/realms/{slug}", get(crate::realms::as_metadata))
+        .route("/.well-known/oauth-protected-resource/realms/{slug}/mcp", get(crate::realms::resource_metadata));
 
     let app = public.merge(api);
     let app = match web_dir {
@@ -282,7 +485,9 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         ),
         None => app.fallback(static_asset),
     };
-    app.layer(middleware::from_fn_with_state(state.clone(), guard))
+    // Cluster mode: requests for a workbook another node holds go to that node (E11.1).
+    app.layer(middleware::from_fn_with_state(state.clone(), crate::cluster::route))
+        .layer(middleware::from_fn_with_state(state.clone(), guard))
         .layer(middleware::from_fn(browser_headers))
         .with_state(state)
         .layer(tower_http::compression::CompressionLayer::new())
@@ -347,25 +552,13 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
             return ApiError::new(StatusCode::MISDIRECTED_REQUEST, "this server does not answer to that host name").into_response();
         }
     }
-    let method = req.method().clone();
-    let upgrade = headers.get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
-    let changes = !matches!(method, axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS);
-    if changes || upgrade {
-        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
-        let own = |o: &str| {
-            let authority = o.split_once("://").map(|(_, a)| a).unwrap_or("");
-            authority.eq_ignore_ascii_case(host) || state.config.auth.public_url.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(o))
-        };
-        match origin {
-            Some(o) if !own(o) => return ApiError::new(StatusCode::FORBIDDEN, "requests from other sites are refused").into_response(),
-            None if changes && crate::auth::cookie(headers, crate::auth::SESSION_COOKIE).is_some() && headers.get(header::AUTHORIZATION).is_none() => {
-                let same = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) == Some("same-origin");
-                if !same {
-                    return ApiError::new(StatusCode::FORBIDDEN, "a change made with a session cookie must come from this server's pages").into_response();
-                }
-            }
-            _ => {}
-        }
+    // OAuth clients post to the token and revocation endpoints from their own origin, with no
+    // cookies (EA.5.5).
+    let oauth_client = matches!(req.uri().path(), "/oauth/token" | "/oauth/revoke") && crate::auth::session_secret(headers).is_none();
+    if !oauth_client {
+        if let Err(why) = crate::auth::csrf::check(headers, req.method(), state.config.auth.public_url.as_deref()) {
+        return ApiError::new(StatusCode::FORBIDDEN, why).into_response();
+    }
     }
     let res = next.run(req).await;
     if !(res.status().is_client_error() || res.status().is_server_error()) {
@@ -395,18 +588,43 @@ async fn authenticate(State(state): State<Shared>, mut req: Request, next: Next)
 
 async fn config(State(state): State<Shared>) -> Json<serde_json::Value> {
     let auth = &state.auth;
+    // Allowed ADBC drivers, by name and protocol; where their libraries are stays here.
+    let adbc: Vec<_> = crate::governance::adbc::drivers().into_iter().map(|d| json!({ "name": d.name, "protocol": d.protocol })).collect();
+    let mut features = state.config.features.clone();
+    features.extend((!adbc.is_empty()).then(|| "adbc".to_string()));
     Json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "auth": auth.mode(),
         "setup_required": auth.needs_setup(),
-        "sso": auth.oidc.as_ref().map(|o| json!({ "label": o.config.label })),
+        "sso": auth.oidc().map(|o| json!({ "label": o.config.label })),
         "allow_sql": state.config.allow_sql,
+        // The built-in assistant may be used on this server.
+        "assistant": state.config.assistant,
+        // Whether Python functions can run here at all, and if not, why. A space can still
+        // turn them off (`python`), which `function_usage` tells for its workbooks.
+        "python": python_config(&state),
+        // Groups of screens the web client shows (features.ts). Hiding is not a security
+        // control: every request is authorized as before.
+        "features": features,
+        "adbc_drivers": adbc,
         "sheet_copy_rows": state.config.sheet_copy_rows,
         "max_message_bytes": state.config.max_message_bytes,
         "max_upload_bytes": state.config.max_upload_bytes,
         "max_edit_cells": alephgrid_core::limits::MAX_EDIT_CELLS,
         "profiles": state.controller.policy.profiles,
+        // Whether this server can host more than one realm (the paid `realms` module).
+        "realms": cfg!(feature = "realms"),
     }))
+}
+
+/// The Python part of `/api/config`. Anyone may read the config, so it says that the runtime
+/// did not start, never why in detail (that names folders); the server's log does.
+fn python_config(state: &Shared) -> serde_json::Value {
+    match &state.controller.function_runtime {
+        Some(rt) => json!({ "available": true, "version": rt.identity().version }),
+        None if state.python_problem.is_some() => json!({ "available": false, "reason": "failed" }),
+        None => json!({ "available": false, "reason": "not_set_up" }),
+    }
 }
 
 /// The workbook's space, if `p` may do `cap` with it (off the async threads).
@@ -416,7 +634,9 @@ async fn allowed(state: &Shared, p: &Principal, id: &str, cap: Cap) -> ApiResult
 }
 
 /// Workbooks in spaces the principal can see, each with its role there.
-async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
+async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Principal>, headers: HeaderMap) -> ApiResult<impl IntoResponse> {
+    // Cluster mode: the other nodes' workbooks too (each node checks the principal itself).
+    let others = crate::cluster::peer_workbooks(&state, &headers).await;
     let list = blocking(move || {
         let spaces: HashMap<String, crate::auth::SpaceRole> = state.auth.visible_spaces(&p)?.into_iter().map(|(s, r)| (s.id, r)).collect();
         Ok(state
@@ -429,7 +649,18 @@ async fn list_workbooks(State(state): State<Shared>, Extension(p): Extension<Pri
             .collect::<Vec<_>>())
     })
     .await?;
-    Ok(Json(list))
+    if others.is_empty() {
+        return Ok(Json(serde_json::to_value(list).map_err(anyhow::Error::from)?));
+    }
+    let mut all: Vec<serde_json::Value> = serde_json::from_value(serde_json::to_value(list).map_err(anyhow::Error::from)?).map_err(anyhow::Error::from)?;
+    let mut seen: std::collections::HashSet<String> = all.iter().filter_map(|w| w["meta"]["id"].as_str().map(str::to_string)).collect();
+    for w in others {
+        if w["meta"]["id"].as_str().is_some_and(|id| seen.insert(id.to_string())) {
+            all.push(w);
+        }
+    }
+    all.sort_by_key(|w| std::cmp::Reverse(w["meta"]["opened_at"].as_u64().unwrap_or(0).max(w["meta"]["created_at"].as_u64().unwrap_or(0))));
+    Ok(Json(serde_json::Value::Array(all)))
 }
 
 #[derive(Deserialize)]
@@ -485,6 +716,13 @@ async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Princ
     })
     .await?;
     Ok(Json(json!({ "workbook": meta, "role": role, "tables": tables, "sheets": sheets })))
+}
+
+/// The first cells of the first sheet, for the home screen; `null` when there is none to show.
+/// Asking never opens a workbook (`preview.rs`).
+async fn workbook_thumbnail(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
+    allowed(&state, &p, &id, Cap::View).await?;
+    Ok(Json(crate::preview::of(&state, &id).await))
 }
 
 async fn runtime_status_handler(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
@@ -589,7 +827,10 @@ async fn runtime_action(
                     } else {
                         // Reply once the start is visible (its record is live) or over.
                         let (tx, rx) = std::sync::mpsc::channel();
+                        // The workbook's background tasks start on the server's runtime.
+                        let runtime = tokio::runtime::Handle::try_current().ok();
                         std::thread::spawn(move || {
+                            let _runtime = runtime.as_ref().map(|r| r.enter());
                             let _ = tx.send(run());
                         });
                         let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -621,51 +862,51 @@ async fn runtime_action(
     Ok(Json(status))
 }
 
-/// Back up every workbook into `<data-dir>/.backups/<time>/`, each from one snapshot while
-/// work continues. The path is chosen by the server, never by the client.
+/// Back up every workbook into `<backup dir>/backup-<time>/`, each from one snapshot while
+/// work continues. The path is chosen by the server, never by the client. One at a time, not
+/// too often, only with room for it, and only the newest few kept (SEC.11).
 async fn create_backup(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
     state.auth.require_instance_admin(&p)?;
     let out = blocking(move || {
-        // One at a time, not too often, only with room for it, and only the newest few kept (SEC.11).
-        let Ok(_running) = state.backup_running.try_lock() else {
-            return Err(crate::auth::conflict("a backup is already running; wait for it to finish"));
-        };
-        if let Some(at) = *state.last_backup.lock().unwrap() {
-            let wait = state.config.backup_interval.saturating_sub(at.elapsed());
-            if !wait.is_zero() {
-                return Err(crate::auth::conflict(format!("the last backup finished moments ago; try again in {} s", wait.as_secs().max(1))));
-            }
-        }
-        let root = backups_root(&state);
-        std::fs::create_dir_all(&root)?;
-        let needed: u64 = state.list()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
-        if let Some(free) = crate::backup::free_bytes(&root) {
-            if free < needed + needed / 10 + (64 << 20) {
-                bail!(alephgrid_core::limits::TooLarge(format!(
-                    "not enough free disk for a backup: it needs about {} MiB, {} MiB are free",
-                    needed >> 20,
-                    free >> 20
-                )));
-            }
-        }
-        let dest = root.join(format!("backup-{}", alephgrid_core::storage::now_ms()));
-        let manifest = crate::backup::backup_online(&state, &dest);
-        *state.last_backup.lock().unwrap() = Some(std::time::Instant::now());
-        let manifest = manifest?;
-        let removed = crate::backup::prune(&root, state.config.backups_kept)?;
-        state.auth.audit(&p, "backup_created", None, None, None, json!({ "workbooks": manifest.workbooks.len(), "removed": removed }));
-        Ok(json!({ "path": dest, "name": dest.file_name().map(|n| n.to_string_lossy().to_string()), "manifest": manifest }))
+        let made = crate::backup::run_online(&state, "manual", Some(&p))?;
+        Ok(json!({ "path": made.path, "name": made.name, "manifest": made.manifest }))
     })
     .await?;
     Ok(Json(out))
 }
 
-/// Where online backups go: `<data-dir>/.backups`.
+/// Where online backups go: `--backup-dir`, or `<data-dir>/.backups`.
 fn backups_root(state: &Shared) -> std::path::PathBuf {
-    state.config.data_dir.join(crate::state::BACKUPS)
+    crate::backup::root(&state.config)
 }
 
-/// The online backups under `<data-dir>/.backups`, newest first.
+/// `GET /api/admin/backups/status`: the schedule and the last attempt.
+async fn backup_status(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<Json<crate::backup::BackupStatus>> {
+    state.auth.require_instance_admin(&p)?;
+    let status = state.backup_status.lock().unwrap().clone();
+    Ok(Json(status))
+}
+
+/// `GET /api/admin/backups/{name}/verify`: check one backup against its manifest.
+async fn verify_backup(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(name): Path<String>) -> ApiResult<Json<crate::backup::Verified>> {
+    state.auth.require_instance_admin(&p)?;
+    Ok(Json(
+        blocking(move || {
+            if !name.starts_with("backup-") || !crate::state::valid_id(&name) {
+                bail!(crate::auth::not_found("backup not found"));
+            }
+            let dir = backups_root(&state).join(&name);
+            if !dir.join("manifest.json").exists() {
+                bail!(crate::auth::not_found("backup not found"));
+            }
+            let key = state.auth.ledger.as_ref().map(|l| l.evidence_public());
+            crate::backup::verify_with(&dir, false, key.as_ref())
+        })
+        .await?,
+    ))
+}
+
+/// The online backups in the backup directory, newest first.
 async fn list_backups(State(state): State<Shared>, Extension(p): Extension<Principal>) -> ApiResult<impl IntoResponse> {
     state.auth.require_instance_admin(&p)?;
     Ok(Json(blocking(move || crate::backup::list(&backups_root(&state))).await?))
@@ -963,6 +1204,11 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
         }
         file.flush().await.map_err(io_error)?;
         file.sync_all().await.map_err(io_error)?;
+        drop(file);
+        // Arrow files are decoded in a process of their own; the engine reads its Parquet copy.
+        if alephgrid_core::import::Format::from_path(&path) == alephgrid_core::import::Format::Arrow {
+            crate::governance::adbc::copy_arrow_file(&path).await?;
+        }
         Ok::<(), ApiError>(())
     }
     .await;
@@ -1008,10 +1254,26 @@ async fn stage_upload(
     let (dir, path, size_bytes) = receive(&state, &id, &file_name, &headers, body).await?;
     let p = path.clone();
     let xlsx = alephgrid_core::Workbook::is_xlsx(&path);
+    let mut encoding = None;
     let preview = if xlsx {
         preview_xlsx(path.clone()).await
     } else {
-        h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.preview_any(&p, &[])))).await.map_err(ApiError::from)
+        let read = |encoding: Option<&'static str>| {
+            let p = p.clone();
+            let options = alephgrid_core::ImportOptions { encoding: encoding.map(str::to_string), ..Default::default() };
+            h.run(http_job(Class::Bulk, &state), None, None, Work::Write(Box::new(move |wb| wb.preview_any_as(&p, &[], &options))))
+        };
+        encoding = alephgrid_core::guess_encoding(&path, false);
+        let mut first = read(encoding).await;
+        // A file in another encoding would be refused here, before anyone could say so.
+        if first.is_err() && encoding.is_none() {
+            if let Some(other) = alephgrid_core::guess_encoding(&path, true) {
+                if let Ok(preview) = read(Some(other)).await {
+                    (first, encoding) = (Ok(preview), Some(other));
+                }
+            }
+        }
+        first.map_err(ApiError::from)
     };
     match preview {
         Ok(preview) => {
@@ -1023,7 +1285,7 @@ async fn stage_upload(
                 touched: std::time::Instant::now(),
                 preview: xlsx.then(|| preview.clone()),
             });
-            Ok(Json(UploadCreated { upload_id, filename: file_name, size_bytes, preview }))
+            Ok(Json(UploadCreated { upload_id, filename: file_name, size_bytes, preview, encoding: encoding.map(str::to_string) }))
         }
         Err(e) => {
             let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -1047,7 +1309,7 @@ async fn preview_upload(
     if let Some(preview) = u.preview {
         return Ok(Json(preview));
     }
-    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| wb.preview_any(&u.path, &req.types)));
+    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| wb.preview_any_as(&u.path, &req.types, &req.options())));
     Ok(Json(h.run(http_job(Class::Bulk, &state), None, None, work).await?))
 }
 
@@ -1086,7 +1348,7 @@ async fn import_upload(
     let (file, bytes) = (u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), u.size_bytes);
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
         *h2.job.lock().unwrap() = job;
-        let out = wb.acting_as(&actor, |wb| wb.import_any_with(&u.path, req.table.as_deref(), &req.types)).and_then(|i| Ok((i, wb.revision()?)));
+        let out = wb.acting_as(&actor, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options())).and_then(|i| Ok((i, wb.revision()?)));
         *h2.job.lock().unwrap() = None;
         // On the writer, so events go out in revision order.
         if let Ok((_, revision)) = &out {
@@ -1228,53 +1490,83 @@ struct XlsxQuery {
     /// `python`: cells calling Python functions are written as their current values (8.11).
     #[serde(default)]
     values: Option<String>,
+    /// `1`: every table becomes a sheet too, up to the export's size limits, with live
+    /// formulas where a calculated column reads only its own row (`alephgrid_core::xlsx`).
+    #[serde(default)]
+    tables: Option<String>,
 }
 
-async fn export_xlsx(State(state): State<Shared>,
-    Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<XlsxQuery>) -> ApiResult<Response> {
+async fn export_xlsx(state: State<Shared>, p: Extension<Principal>, id: Path<String>, q: Query<XlsxQuery>) -> ApiResult<Response> {
+    export_sheets(state, p, id, q, false).await
+}
+
+/// The same as an OpenDocument spreadsheet.
+async fn export_ods(state: State<Shared>, p: Extension<Principal>, id: Path<String>, q: Query<XlsxQuery>) -> ApiResult<Response> {
+    export_sheets(state, p, id, q, true).await
+}
+
+async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<XlsxQuery>, ods: bool) -> ApiResult<Response> {
     let cached = match q.values.as_deref() {
         None | Some("") => false,
         Some("python") => true,
         Some(other) => return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("values is \"python\" or absent, not {other:?}"))),
     };
+    let tables = matches!(q.tables.as_deref(), Some("1") | Some("true"));
     let (space, _) = allowed(&state, &p, &id, Cap::Export).await?;
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
     let h = open(&state, &id).await?;
     let name = h.meta.lock().unwrap().name.replace(['"', '/', '\\', '\r', '\n'], "");
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
-    let path = scratch.join("sheets.xlsx");
+    let path = scratch.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
     let out = path.clone();
     let written = h
         .run(http_job(Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
-            if cached {
-                let names = r.shared().function_results().worker_names();
-                r.sheets().export_xlsx_cached(&out, &names).map(|_| ())
-            } else {
-                r.sheets().export_xlsx(&out).map(|_| ())
-            }
+            let names = if cached { r.shared().function_results().worker_names() } else { Vec::new() };
+            if ods { r.export_ods(&out, &names, tables) } else { r.export_xlsx_round_trip(&out, &names, tables) }.map(|_| ())
         })))
         .await
         .map_err(ApiError::from);
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
-    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "xlsx", "bytes": len }));
-    Ok(file_response(file, len, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", &format!("{name}.xlsx")))
+    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables }));
+    let (kind, ext) = if ods { ("application/vnd.oasis.opendocument.spreadsheet", "ods") } else { ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx") };
+    Ok(file_response(file, len, kind, &format!("{name}.{ext}")))
 }
 
 async fn websocket(
     State(state): State<Shared>,
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> ApiResult<Response> {
     let (space, role) = allowed(&state, &p, &id, Cap::View).await?;
     let handle = open(&state, &id).await?;
+    // A local session offered as a subprotocol is echoed back, as the protocol requires.
+    let offered: Vec<String> = crate::auth::local::presented(&headers).map(|s| format!("{}{s}", crate::auth::local::SUBPROTOCOL)).into_iter().collect();
     Ok(upgrade
+        .protocols(offered)
         .max_message_size(state.config.max_message_bytes)
         .on_upgrade(move |socket| ws::serve_socket(socket, state, handle, p, role, space)))
 }
 
+/// One page of the web client by file name, from `web_dir` or the embedded build.
+async fn web_page(web_dir: Option<PathBuf>, name: &'static str) -> Response {
+    let bytes = match web_dir {
+        Some(dir) => tokio::fs::read(dir.join(name)).await.ok().map(std::borrow::Cow::Owned),
+        None => Assets::get(name).map(|f| f.data),
+    };
+    match bytes {
+        Some(b) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], b.into_owned()).into_response(),
+        None => (StatusCode::NOT_FOUND, "Web UI not built. Run `npm install && npm run build` in web/, then rebuild.").into_response(),
+    }
+}
+
 async fn static_asset(uri: axum::http::Uri) -> Response {
+    // An unknown API address is "not found", never the web app's page with 200.
+    if ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/", "/log/"].iter().any(|p| uri.path().starts_with(p)) {
+        return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
+    }
     let path = uri.path().trim_start_matches('/');
     let (path, file) = match Assets::get(path) {
         Some(f) if !path.is_empty() => (path, f),
@@ -1327,4 +1619,98 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
         .await
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(ApiError::from)
+}
+
+/// `/.well-known/alephgrid/receipts.pub`: the receipt public key (alg, kid, hex).
+/// `/.well-known/alephgrid/keys.json`: the ticket key other nodes trust (EA.14.4).
+async fn ticket_keys(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let t = state.auth.tickets.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no ticket key"))?;
+    let issuer = state.config.cluster.as_ref().map(|c| c.node.clone()).or_else(|| state.auth.config.public_url.clone()).unwrap_or_default();
+    Ok(Json(t.keys_json(&issuer)))
+}
+
+async fn receipts_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
+    Ok(Json(l.public()))
+}
+
+/// `/.well-known/alephgrid/evidence.pub`: the key that signs evidence pack and backup manifests.
+async fn evidence_pub(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let l = state.auth.ledger.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no receipt ledger"))?;
+    Ok(Json(l.evidence_public()))
+}
+
+/// `/.well-known/alephgrid/signing-keys.json`: every signing key and its use, signed by the
+/// root key (SLH-DSA), with retired keys.
+async fn signing_keys(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let doc = blocking(move || {
+        let l = state.auth.ledger.as_ref().ok_or_else(|| crate::auth::not_found("no receipt ledger"))?;
+        l.manifest()
+    })
+    .await?;
+    Ok(Json(doc))
+}
+
+#[derive(Deserialize)]
+struct ReceiptsQuery {
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+/// `GET /api/admin/receipts[?after=SEQ&format=jsonl|openlineage]`: the ledger as JSON lines
+/// (instance admins), for `alephgrid receipts verify` or a SIEM.
+async fn admin_receipts(State(state): State<Shared>, Extension(p): Extension<Principal>, Query(q): Query<ReceiptsQuery>) -> ApiResult<Response> {
+    let body = blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        let entries = crate::governance::ledger::entries(&state.auth.store, q.after.unwrap_or(0), 100_000)?;
+        let mut out = String::new();
+        for e in &entries {
+            let line = match q.format.as_deref() {
+                Some("openlineage") => crate::governance::ledger::openlineage(e, concat!("https://alephgrid.dev/", env!("CARGO_PKG_VERSION"))).to_string(),
+                _ => serde_json::to_string(e)?,
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Ok(out)
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct RotateBody {
+    purpose: String,
+}
+
+/// `POST /api/admin/keys/rotate {purpose}` (instance admins, recent sign-in; EA.12.1): a new
+/// version of `mac` (ends sign-ins in progress), `enc` (seals every stored secret again) or
+/// `wid` (the previous key stays published). Writes an audit event and bumps the epoch.
+async fn rotate_key(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<RotateBody>) -> ApiResult<Json<serde_json::Value>> {
+    let r = blocking(move || {
+        state.auth.require_instance_admin(&p)?;
+        state.auth.require_recent_auth(&p, "rotating keys")?;
+        let rotated = if b.purpose == "wid" {
+            let w = state.auth.wid.as_ref().ok_or_else(|| anyhow::anyhow!(crate::auth::Denied::BadRequest("this server has no workload identity key".into())))?;
+            let kid = w.rotate()?;
+            serde_json::json!({ "purpose": "wid", "kid": kid })
+        } else {
+            serde_json::to_value(state.auth.store.rotate(&b.purpose)?)?
+        };
+        state.auth.tokens.clear();
+        state.auth.bump();
+        state.auth.audit(&p, "key_rotated", None, None, None, rotated.clone());
+        Ok(rotated)
+    })
+    .await?;
+    Ok(Json(r))
+}
+
+/// `/.well-known/jwks.json`: the workload identity key that third parties (AWS STS, catalogs)
+/// trust for on-behalf-of reads.
+async fn jwks(State(state): State<Shared>) -> ApiResult<Json<serde_json::Value>> {
+    let w = state.auth.wid.as_ref().ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "no workload identity key"))?;
+    Ok(Json(w.jwks()))
 }

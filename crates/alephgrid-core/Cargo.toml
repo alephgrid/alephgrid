@@ -9,13 +9,20 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 duckdb.workspace = true
+# Arrow IPC files in and out (arrowio.rs), with the two compressions the format allows.
+arrow-ipc = { version = "60", default-features = false, features = ["lz4", "zstd"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ironcalc = "0.9.1"
 ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+# The parts of an .xlsx file the sheet engine does not read or write (xlsxparts.rs).
+quick-xml = "0.42"
+# Read proof (readproof.rs): compressed row-id bitmaps and the Merkle tree over reads.
+roaring = "0.10"
+sha2 = "0.10"
+tempfile = "3"
 
 [dev-dependencies]
 proptest = "1"
-tempfile = "3"

@@ -16,7 +16,8 @@ What ships, and where its licence comes from:
   upgrade gets reviewed.
 * The web bundle (embedded in the binary): its production npm dependencies from
   web/package-lock.json (none today; their licence files are read from web/node_modules), the
-  module-preload helper Vite inserts, and the Manrope font.
+  module-preload helper Vite inserts, and the fonts in web/public/fonts (FONTS below). The
+  script fails when a font file there is not listed.
 
 Only the Python standard library and cargo are needed. A licence outside ALLOWED stops the
 script: decide, then add it here deliberately.
@@ -98,7 +99,16 @@ The Apache Software Foundation (http://www.apache.org/)."""
 
 VITE = ("vite (module-preload helper inserted into the bundle)", "MIT",
         "Copyright (c) 2019-present, VoidZero Inc. and Vite contributors")
-MANROPE = ("Manrope font (web/public/fonts/Manrope-variable.woff2)", "OFL-1.1", "web/public/fonts/OFL-Manrope.txt")
+# (name, its files in web/public/fonts, its licence file there); all under the OFL-1.1.
+FONTS = [
+    ("Geist and Geist Mono", ["Geist-Variable.woff2", "GeistMono-Variable.woff2"], "OFL-Geist.txt"),
+    ("IBM Plex Sans and IBM Plex Mono", [
+        "ibm-plex-sans-latin-400-normal.woff2", "ibm-plex-sans-latin-500-normal.woff2",
+        "ibm-plex-sans-latin-600-normal.woff2", "ibm-plex-mono-latin-400-normal.woff2",
+        "ibm-plex-mono-latin-500-normal.woff2"], "IBM-Plex-OFL.txt"),
+    ("Source Serif 4", ["source-serif-4-latin-wght-normal.woff2"], "Source-Serif-4-OFL.txt"),
+]
+FONT_DIR = "web/public/fonts"
 
 MIT_TEXT = """Permission is hereby granted, free of charge, to any person obtaining a copy of this
 software and associated documentation files (the "Software"), to deal in the Software without
@@ -176,6 +186,19 @@ TEMPLATES = {
     "BSD-3-Clause": BSD_HEAD + BSD_3 + BSD_TAIL,
     "Zlib": ZLIB_TEXT,
     "BSL-1.0": BSL_TEXT,
+}
+
+
+# Crates published without a licence file whose repository has one: its licence and notice as of
+# the commit the crate was published from (`.cargo_vcs_info.json`), kept in tools/licence-texts/.
+# By crate and version, so an upgrade stops the script until the files are looked at again.
+# arrow-adbc: the rest of its LICENSE.txt is about C, C++ and Python code the Rust crates lack.
+ARROW_ADBC = ["arrow-adbc-LICENSE.txt", "arrow-adbc-NOTICE.txt"]
+REPOSITORY_TEXTS = {
+    ("adbc_core", "0.25.0"): ARROW_ADBC,
+    ("adbc_ffi", "0.25.0"): ARROW_ADBC,
+    ("adbc_driver_manager", "0.25.0"): ARROW_ADBC,
+    ("flatbuffers", "25.12.19"): ["flatbuffers-LICENSE"],
 }
 
 
@@ -282,6 +305,8 @@ def crate_texts(pkg, chosen, crates):
     crate's listed authors."""
     folder = os.path.dirname(pkg["manifest_path"])
     files = find_licence_files(folder)
+    if not files and (pkg["name"], pkg["version"]) in REPOSITORY_TEXTS:
+        return [(f, read(os.path.join(ROOT, "tools", "licence-texts", f))) for f in REPOSITORY_TEXTS[pkg["name"], pkg["version"]]]
     if not files and not pkg.get("license_file"):
         sibling = next((s for s in crates if s is not pkg and repo_key(s) and repo_key(s) == repo_key(pkg)
                         and find_licence_files(os.path.dirname(s["manifest_path"]))), None)
@@ -350,6 +375,23 @@ def lock_version(name):
     return lock["packages"].get(f"node_modules/{name}", {}).get("version", "?")
 
 
+def fonts():
+    """(name, files, licence text) of the fonts in the web bundle, checked against the folder."""
+    shipped = {f for f in os.listdir(os.path.join(ROOT, FONT_DIR)) if f.endswith((".woff2", ".woff", ".ttf", ".otf"))}
+    listed = {f for _, files, _ in FONTS for f in files}
+    if shipped != listed:
+        fail(f"fonts in {FONT_DIR} and FONTS differ: {', '.join(sorted(shipped ^ listed))}")
+    return [(name, files, read(os.path.join(ROOT, FONT_DIR, licence))) for name, files, licence in FONTS]
+
+
+def font_rows(add_text):
+    rows = []
+    for name, files, text in fonts():
+        key = add_text(text, f"{name} font{'s' if len(files) > 1 else ''}")
+        rows.append(f"| {name} ({', '.join(f'{FONT_DIR}/{f}' for f in files)}) | - | OFL-1.1 | [{key}](#{key}) |")
+    return rows
+
+
 # ------------------------------------------------------------------ output
 def generate():
     crates = shipped_crates()
@@ -388,7 +430,7 @@ def generate():
             continue
         web_rows.append((name, version, expr, [add_text(t, f"npm {name} {version}") for _, t in files]))
     vite_key = add_text(f"{VITE[2]}\n\n{MIT_TEXT}", "vite")
-    manrope_key = add_text(read(os.path.join(ROOT, MANROPE[2])), "Manrope font")
+    web_fonts = font_rows(add_text)
 
     if problems:
         fail("licences that need a decision before they can ship:\n  " + "\n  ".join(problems))
@@ -429,7 +471,7 @@ def generate():
     md += [f"| npm {n} | {v} | {e} | {', '.join(f'[{k}](#{k})' for k in ks)} |" for n, v, e, ks in web_rows]
     md += [
         f"| {VITE[0]} | {lock_version('vite')} | MIT | [{vite_key}](#{vite_key}) |",
-        f"| {MANROPE[0]} | - | OFL-1.1 | [{manrope_key}](#{manrope_key}) |",
+        *web_fonts,
         "",
         "## Licence texts",
         "",
@@ -456,10 +498,11 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This product includes third-party software: {len(rows)} Rust crates, DuckDB {duckdb_version} with the
 libraries bundled in its source, IronCalc (MIT OR Apache-2.0, vendored in vendor/ironcalc_base,
-with Unicode CLDR locale data under the Unicode License v3), the Manrope font (SIL Open Font
-License 1.1) and a module-preload helper from Vite (MIT). Their licences and copyright notices
-are in THIRD-PARTY-NOTICES.md, which accompanies every release archive, container image and
-npm package.
+with Unicode CLDR locale data under the Unicode License v3), the Geist, Geist Mono, IBM Plex
+Sans, IBM Plex Mono and Source Serif 4 fonts (SIL Open Font License 1.1) and a
+module-preload helper from Vite (MIT). Their licences and copyright notices are in
+THIRD-PARTY-NOTICES.md, which accompanies every release archive, container image and npm
+package.
 
 {APACHE_NOTICES}
 """

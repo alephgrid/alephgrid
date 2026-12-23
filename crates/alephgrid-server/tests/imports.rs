@@ -10,9 +10,9 @@ use reqwest::Method;
 use serde_json::{json, Value};
 
 async fn stage(server: &TestServer, wb: &str, filename: &str, bytes: Vec<u8>) -> (u16, Value) {
+    // The local session: in local mode only the person at this machine changes workbooks.
     let res = server
-        .http
-        .post(server.url(&format!("/api/workbooks/{wb}/uploads?filename={}", urlencode(filename))))
+        .request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename={}", urlencode(filename)))
         .body(bytes)
         .send()
         .await
@@ -61,7 +61,7 @@ async fn stage_preview_override_and_import() {
     // The upload is consumed.
     let (status, err) = server.send(Method::POST, &format!("{base}/import"), Some(json!({}))).await;
     assert_eq!(status, 400);
-    assert!(err["error"].as_str().unwrap().contains("expired"), "{err}");
+    assert!(err["error"].as_str().unwrap().to_lowercase().contains("expired"), "{err}");
     assert!(files_under(&dir.path().join(".uploads")).is_empty());
     server.stop().await;
 }
@@ -120,7 +120,7 @@ async fn uploads_are_private_to_their_workbook_and_can_be_cancelled() {
     src.sheets().export_xlsx(&x).unwrap();
     let (status, body) = stage(&server, &a, "x.xlsx", std::fs::read(&x).unwrap()).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["preview"], json!({ "kind": "sheets", "sheets": [{ "index": 0, "name": "Only", "rows": 0, "columns": 0, "layout": 0, "frozen_columns": 0, "frozen_rows": 0 }], "warnings": [] }));
+    assert_eq!(body["preview"], json!({ "kind": "sheets", "sheets": [{ "index": 0, "id": 1, "name": "Only", "rows": 0, "columns": 0, "layout": 0, "frozen_columns": 0, "frozen_rows": 0 }], "warnings": [] }));
     server.stop().await;
 }
 
@@ -139,10 +139,9 @@ async fn a_running_import_reports_progress_and_can_be_cancelled() {
 
     let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/jobs/j1"), None).await;
     assert_eq!(status, 409, "nothing to cancel yet");
-    let http = server.http.clone();
-    let url = server.url(&format!("/api/workbooks/{wb}/uploads/{upload}/import"));
+    let req = server.request(Method::POST, &format!("/api/workbooks/{wb}/uploads/{upload}/import"));
     let import = tokio::spawn(async move {
-        let res = http.post(url).json(&json!({ "job": "j1" })).send().await.unwrap();
+        let res = req.json(&json!({ "job": "j1" })).send().await.unwrap();
         (res.status().as_u16(), res.json::<Value>().await.unwrap())
     });
     // Wait until the job runs and reports progress.
@@ -198,5 +197,32 @@ async fn unclaimed_uploads_expire() {
         .send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", fresh["upload_id"].as_str().unwrap()), Some(json!({})))
         .await;
     assert_eq!(status, 200);
+    server.stop().await;
+}
+
+/// An Arrow file through the whole path: out as an export, in through the reader process.
+#[tokio::test(flavor = "multi_thread")]
+async fn arrow_files_go_out_and_come_back_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("arrow").await;
+    server.upload(&wb, "codes.csv", b"code,amount\nA7,1.50\nB2,2.25\n".to_vec()).await;
+    let spec = urlencode(&json!({ "table": "codes", "filters": [{ "column": "code", "op": "eq", "value": "B2" }] }).to_string());
+    let (status, _, bytes) = server.download(&format!("/api/workbooks/{wb}/export?spec={spec}&format=arrow")).await;
+    assert_eq!(status, 200);
+    assert!(bytes.starts_with(b"ARROW1"));
+    let (status, body) = stage(&server, &wb, "back.arrow", bytes).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["preview"]["preview"]["rows"], json!([["B2", 2.25]]), "only the rows of the view");
+    let base = format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap());
+    let (status, imported) = server.send(Method::POST, &format!("{base}/import"), Some(json!({}))).await;
+    assert_eq!(status, 200, "{imported}");
+    assert_eq!(imported["table"]["row_count"], 1);
+
+    // A damaged file is refused, and the server goes on.
+    let (status, err) = stage(&server, &wb, "bad.arrow", b"ARROW1\0\0 cut short".to_vec()).await;
+    assert_eq!(status, 400, "{err}");
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    assert_eq!(server.get(&format!("/api/workbooks/{wb}")).await.0, 200);
     server.stop().await;
 }

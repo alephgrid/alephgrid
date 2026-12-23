@@ -1,45 +1,120 @@
 # Workbook functions
 
-Workbook functions are reusable calculations written as a sheet formula, a SQL scalar expression or
-[Python](PYTHON_FUNCTIONS.md). Open a workbook and choose **Functions**: a side panel opens beside
-the grid with **Code**, **Tests**, **Docs** and **Versions** tabs. Definitions belong to that
-workbook. Space libraries share saved queries and views, not functions ([TEAMS.md](TEAMS.md)).
+A workbook can define its own functions, written as a sheet formula, a SQL scalar expression or
+[Python](PYTHON_FUNCTIONS.md). Definitions belong to that workbook. Space libraries share saved
+queries and views, not functions ([TEAMS.md](TEAMS.md)).
 
-## Create and call
+## Where to find them
 
-1. Choose **New**, set **Language** to **Formula**, name `MARGIN`, and arguments `revenue, cost`.
-2. Enter `IF(revenue=0,0,(revenue-cost)/revenue)` and describe its purpose on the **Docs** tab.
-3. On the **Tests** tab, **Add test** with inputs `100` and `60` and expected result `0.4`. (Tests
-   can also be edited as JSON under Advanced: `[{"arguments":["100","60"],"expected":"0.4"}]`.)
-4. Choose **Run tests** (or Mod+Enter in the panel), then **Publish version**. Failed expected values
-   prevent publication. Opening the panel or an example never runs code. While tests run, **Cancel**
-   stops them on the server (a Python worker is killed, a SQL test interrupted); the panel says
-   **Cancelled** only once the server has stopped, and a cancelled run leaves the draft a draft.
-5. In a sheet enter `=MARGIN(B2,C2)`. Cells and ranges are passed to IronCalc's named LAMBDA evaluator, with no source substitution.
+Open **Custom functions** from **Tools**, the toolbar, command search (⌘K), the explorer or
+Formula help (**Open function**). It is a panel beside the grid. In narrow windows (900 px and
+below) it covers the grid.
 
-The formula bar suggests active functions: type `=MAR`, press Tab to insert `MARGIN(`, and see its signature, documentation and an example made from its first test (`Example: =MARGIN(100, 60) → 0.4`). Sheet tabs suggest formula functions; table tabs suggest SQL functions. Suggestions refresh when the formula bar receives focus. Calling a function never opens the panel.
+The list shows each function's signature, language, description and where it is used. A workbook
+with none offers two examples to insert.
 
-### The code editor
+The editor has three tabs:
 
-The **Code** tab colours the source (keywords, text, numbers, function calls, arguments, comments)
-and lists problems by line in the gutter and under the code: brackets never closed or closed by the
-wrong bracket, text never closed, Python indentation that mixes tabs and spaces, and, after a run,
-the line a Python exception or syntax error points at. Choosing a problem selects its line. Enter
-keeps the line's indentation (one level deeper after a Python `:` or an open bracket), Tab and
-Shift+Tab indent and outdent the line or selection, and press Escape, then Tab, to leave the
-editor. Undo and redo (Mod+Z, Shift+Mod+Z or Mod+Y) are the editor's own and never undo the grid.
-The highlighting is drawn from text nodes: source is never interpreted as markup.
+| Tab | Holds |
+|---|---|
+| **Function** | Name, language, arguments, description, body, **Try it**, **Use it** |
+| **Tests** | Test cases and **Run tests**; also the tests as JSON |
+| **Versions** | Saved versions and which one is in use |
 
-The results strip under the panel resizes by its top edge (drag, or the arrow keys on it) and keeps
-its height.
+Name and language are fixed once saved. **Try it** takes one value per argument and shows the
+result and its kind. Nothing is saved and no cell changes. A result can be kept as a test.
 
-For SQL, set **Language** to **SQL** (offered only when the server allows SQL) and use a scalar expression, for example:
+**Save** (⌘S or Ctrl+S) publishes a new version and puts it in use. The tests run first; a
+failing test stops the save. ⌘↵ or Ctrl+Enter runs Try it, or the tests on the Tests tab.
+**Cancel** stops a run on the server. Unsaved drafts are kept while you move between the list,
+other panels and the grid, and when the connection drops. **Discard** drops a draft. **Make a
+copy** is in the function's menu.
+
+## Examples
+
+These are the two starter examples. Choose **Insert**, then **Save**.
+
+### SQL
+
+Name `WITH_TAX`, arguments `net, rate`. "Adds tax to a net price and rounds to cents."
 
 ```sql
-(CAST(revenue AS DOUBLE) - CAST(cost AS DOUBLE)) / CAST(revenue AS DOUBLE)
+ROUND(
+  CAST(net AS DOUBLE)
+  * (1 + CAST(rate AS DOUBLE)), 2)
 ```
 
-Then call `SELECT MARGIN(100, 60)` in the SQL workspace, or `MARGIN([revenue],[cost])` in a calculated table column. SQL and sheet functions use separate evaluators and cannot call across engines. They share a workbook name namespace, so use different names if both implementations are needed.
+`WITH_TAX(80, 0.25)` gives `100`. Use it as a Table column of the type SQL expression, for
+example `WITH_TAX([net], 0.25)`, or in a SQL query. SQL must be allowed on the server.
+
+### Python
+
+Name `CLEAN_CODE`, arguments `code`, returns text. "Trims a product code, removes dashes and
+writes it in capitals."
+
+```python
+def clean_code(code):
+    if code is None:
+        return None
+    return str(code).strip().replace("-", "").upper()
+```
+
+`CLEAN_CODE(" ab-12 ")` gives `AB12`. In a cell, type `=CLEAN_CODE(A2)`. In a Table, make it the
+whole formula of a calculated column.
+
+Python needs a runtime on the server: make one with `alephgrid python-runtime create` and start
+with `--python-runtime`. Without one the editor says why and how to turn it on.
+
+## Where each language works
+
+| Language | Sheet cell | Table column | SQL query |
+|---|---|---|---|
+| Formula | Yes | Yes, in a spreadsheet formula | No |
+| SQL | Yes | Yes, in a spreadsheet formula or a SQL expression | Yes |
+| Python | Yes | Yes, as the whole formula | Reads results already computed |
+
+A formula function is written without the `=`, for example `IF(revenue=0,0,(revenue-cost)/revenue)`
+with arguments `revenue, cost`, and called as `=MARGIN(B2,C2)`. Cells and ranges are passed to the
+sheet engine's named LAMBDA evaluator, with no source substitution. SQL and formula functions use
+separate engines and cannot call each other in their bodies. A formula may nest them. All languages share one set of names in a workbook.
+
+**SQL functions in cells.** `=WITH_TAX(A2, 0.25)` takes single values, not ranges; write
+`WITH_TAX(SUM(A2:A9), 0.25)`. The server computes the result outside the workbook, in a separate
+empty database with no access to files, the network or the workbook's Tables. The cell shows
+`#CALC!` until then. Dates arrive as day numbers unless the argument has the type date. Results are
+kept, so the same call is computed once.
+
+**In Table columns.** A formula function called from a spreadsheet formula in a Table must use only
+what [Table formulas](TABLE_FORMULAS.md) support; other functions are refused by name. A Python
+function must be the whole formula of a SQL expression column.
+
+The formula bar and cell editor suggest functions: type `=MAR`, press Tab to insert `MARGIN(`, and
+see the arguments, description and an example made from the first test. Calling a function never
+opens the panel.
+
+## Argument types
+
+An argument can have a type: any, number, text, logical or date. Write it after the name in the
+arguments field, for example `net: number, rate: number`. Help and suggestions show it.
+
+For SQL and Python functions the type is applied: text such as `4` becomes a number, and a value
+that cannot be converted gives `#VALUE!` in a cell and a blank in a Table. For formula functions
+the type is a note to the reader; the sheet engine converts values as it does in any formula.
+
+## Rename and delete
+
+Both are in the function's menu and need the space's publish role. A function in use is not renamed
+or deleted: the message counts the cells, Table columns, functions, saved queries, checks and names
+that use it. Change those first. Renaming does not rewrite formulas. Renaming keeps every version;
+deleting removes them all.
+
+## The body editor
+
+It colours the source and lists problems by line: brackets or text never closed, Python
+indentation that mixes tabs and spaces, and, after a run, the line of a Python error. Enter keeps
+the indentation, Tab and Shift+Tab indent and outdent, and Escape then Tab leaves the editor. Its
+undo and redo are its own and never undo the grid. The panel's width can be changed by dragging
+its edge or with the arrow keys.
 
 ### Test values
 
@@ -55,7 +130,7 @@ Each test input and expected result has a type, chosen under it on the **Tests**
 An **As typed** expected result compares the displayed text, as before. A typed expected result also
 compares the kind of value: **Text** `#N/A` fails against the error `#N/A`, **Blank** passes only
 for SQL NULL, **Error** only for that error. Results say when the kind matters (`#N/A (error)`,
-`0.4 (text)`, `empty text`). The **Advanced: tests as JSON** view reads and writes the same forms;
+`0.4 (text)`, `empty text`). The **Tests as JSON** view reads and writes the same forms;
 older workbooks, whose tests are all text, load unchanged.
 
 Cast SQL arguments explicitly when numeric or date semantics matter. A formula test previews the
@@ -64,20 +139,41 @@ syntax and registration but do not prove behavior across argument types; publish
 
 ## Versions and dependencies
 
-The uppercase function name is its stable identity within a workbook. Names cannot be renamed or deleted in this release. Publishing creates an immutable, sequential version. A new function activates version 1; publishing a subsequent version leaves its existing pin unchanged. On the **Versions** tab, choose **Activate in this workbook** next to a version to upgrade or roll back. Before anything changes, the panel shows what the switch affects (`function_usage`): the version it replaces, the sheet cells that call the function (count and the first addresses) and the calculated table columns, other functions whose active version calls a different version of this one (activating alone is then refused; use the version map below), and for Python whether the version's runtime is the one this server has. **Activate vN** confirms; **Cancel** leaves the workbook as it was. Other workbooks never change.
+The uppercase function name is its identity within a workbook. Each save makes an immutable,
+numbered version and puts it in use. On the **Versions** tab, **Open** shows an older version and
+**Use this** puts it back in use. Before anything changes, the panel lists what would recalculate:
+sheet cells and Table columns. It also warns when another function calls a different version, or
+when a Python version needs a runtime this server does not have. **Use version N** confirms;
+**Cancel** leaves the workbook as it was. Other workbooks never change.
 
-Calls to workbook functions capture exact dependency versions at publication. Indirect recursion and incompatible dependency graphs are rejected. A dependency cannot be upgraded underneath an active dependent.
+Calls to workbook functions capture the exact versions they call. Recursion and incompatible
+dependency graphs are refused. A dependency cannot be changed underneath a function in use. If the
+server refuses to put a new version in use for this reason, the version is saved and the panel
+says which version the workbook still uses.
 
-For a coordinated upgrade:
+To change functions that call each other together:
 
-1. Publish `BASE` v2 (v1 remains active).
-2. Edit `DERIVED`, set Dependency versions (Versions tab, Advanced) to `{"BASE":2}`, and publish its v2.
-3. Under Advanced on the **Versions** tab, set Active versions to `{"BASE":2,"DERIVED":2}` and choose **Activate version map**.
-4. Roll back with `{"BASE":1,"DERIVED":1}`.
+1. Save `BASE` as version 2.
+2. In `DERIVED`, on **Versions** under **Functions that call each other**, set the versions of the
+   functions it calls to `{"BASE":2}`, and save.
+3. Under the same heading, set the versions in use to `{"BASE":2,"DERIVED":2}` and choose **Use
+   these versions**.
+4. To go back, use `{"BASE":1,"DERIVED":1}`.
 
-The map changes all requested pins in one transaction or changes nothing. Registry, persistent SQL macros, sheet definitions, recalculated cells, revision and history commit together. Activating changed sheet definitions resets the cell undo history; use version pins for function rollback. Publishing an inactive version preserves cell undo history.
+The change applies all versions in one transaction or none. Registry, SQL macros, sheet
+definitions, recalculated cells, revision and history commit together. Changing sheet definitions
+resets the cell undo history; use versions to roll a function back.
 
-Each version records the function adapter (`alephgrid-functions-v1/ironcalc-0.9.1`), actual DuckDB version and dependency pins. RuntimeSpec includes the adapter alongside DuckDB and IronCalc. Incompatible runtimes, missing pins or dependencies fail before serving calculations. There is no fallback to the latest available version. Older workbooks migrate on open, keeping a copy of the old file. Engine upgrades need an explicit migration and compatibility review.
+Each version records the function adapter (`alephgrid-functions-v1/ironcalc-0.9.1`), the DuckDB
+version and the dependency versions. Incompatible runtimes and missing versions fail before any
+calculation; there is no fallback to the latest version. Older workbooks migrate on open, keeping
+a copy of the old file.
+
+## Not there yet
+
+- Ranges as arguments of SQL functions.
+- Python functions inside a larger Table formula. Their results come from a separate process, so a
+  larger formula would have to be computed in two passes.
 
 ## Supported semantics
 

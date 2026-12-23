@@ -297,14 +297,14 @@ fn a_failure_after_the_change_rolls_back_data_history_and_memory() {
         assert_eq!(t.wb.view_info(v).unwrap().row_count, 1);
         t.wb.verify_index("p").unwrap();
     }
-    // A sheet change: memory follows the rollback.
+    // A sheet change: memory follows the rollback. Sheet 0 is the table's own.
     t.wb.with_sheets(|s| s.create("S")).unwrap();
-    t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "1")])).unwrap();
+    t.wb.with_sheets(|s| s.set(1, &[sheet_input(0, 0, "1")])).unwrap();
     faults::fail_next("history");
-    assert!(t.wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, "2")])).is_err());
-    assert_eq!(cell_text(&t.wb, 0, 0, 0).as_deref(), Some("1"));
+    assert!(t.wb.with_sheets(|s| s.set(1, &[sheet_input(0, 0, "2")])).is_err());
+    assert_eq!(cell_text(&t.wb, 1, 0, 0).as_deref(), Some("1"));
     t.reopen();
-    assert_eq!(cell_text(&t.wb, 0, 0, 0).as_deref(), Some("1"));
+    assert_eq!(cell_text(&t.wb, 1, 0, 0).as_deref(), Some("1"));
 }
 
 // ----------------------------------------------- readers, scratch, backup

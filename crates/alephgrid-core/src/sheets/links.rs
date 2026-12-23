@@ -44,7 +44,9 @@ impl Sheets {
     /// The index and actual name of the visible sheet called `name` (case-insensitive).
     pub fn visible_sheet(&self, name: &str) -> Option<(u32, String)> {
         let wanted = name.to_lowercase();
-        self.list().into_iter().find(|s| s.name.to_lowercase() == wanted).map(|s| (s.index, s.name))
+        // Not through `list`, which measures every sheet: this runs once for each reference.
+        let sheets = self.model.as_ref()?.get_worksheets_properties();
+        sheets.into_iter().enumerate().find(|(_, p)| p.state == "visible" && p.name.to_lowercase() == wanted).map(|(i, p)| (i as u32, p.name))
     }
 
     pub fn anchor(&self, anchor: u32) -> Anchor {
@@ -80,9 +82,13 @@ impl Sheets {
     /// The computed value of a cell on a visible sheet; `None` when there is no such sheet.
     pub fn cell_value(&self, cell: &CellRef) -> Option<CellValue> {
         let (index, _) = self.visible_sheet(&cell.sheet)?;
+        self.value_at(index, cell.row, cell.column)
+    }
+
+    fn value_at(&self, index: u32, row: u32, column: u32) -> Option<CellValue> {
         let m = self.model.as_ref()?;
         let model = m.get_model();
-        let (row, column) = (cell.row as i32, cell.column as i32);
+        let (row, column) = (row as i32, column as i32);
         let present = model.workbook.worksheet(index).ok()?.cell(row, column).is_some_and(|c| !matches!(*c, Cell::EmptyCell { .. }));
         if !present {
             return Some(CellValue::Blank);
@@ -99,6 +105,16 @@ impl Sheets {
 
 /// Column of the link sheet holding table-cell results; anchors are in column A.
 const RESULT_COLUMN: i32 = 2;
+/// Column holding, for a slot whose formula names ranges, a formula that names the same
+/// ranges: the sheet engine moves it as rows and columns move (see `formula_route::tracker`).
+const TRACK_COLUMN: i32 = 3;
+/// A cell of the link sheet that is never filled: column D stays empty.
+pub(crate) const BLANK_CELL: &str = "_rf_links!$D$1";
+/// First column of the link sheet holding single Table cells a slot's formula reads.
+pub(crate) const POINT_COLUMN: u32 = 5;
+/// Very hidden sheet holding the values of small Table ranges, side by side. Row 1 labels
+/// each: `width|height|range`.
+pub(crate) const BLOCK_SHEET: &str = "_rf_spill_blocks";
 
 /// A sheet cell holding a table formula, and its result slot.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,12 +152,13 @@ fn array_constant(rows: &[Vec<CellValue>]) -> String {
         CellValue::Text(t) => format!("\"{}\"", t.replace('"', "\"\"")),
         CellValue::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
         CellValue::Error(e) => e.clone(),
-        CellValue::Blank | CellValue::Array(_) => "\"\"".into(),
+        CellValue::Refused(_) => "#CALC!".into(),
+        CellValue::Blank | CellValue::Array(_) | CellValue::Formula { .. } => "\"\"".into(),
     };
     format!("={{{}}}", rows.iter().map(|r| r.iter().map(one).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";"))
 }
 
-fn tokens(formula: &str) -> Vec<TokenType> {
+pub(super) fn tokens(formula: &str) -> Vec<TokenType> {
     let (Ok(locale), Ok(language)) = (ironcalc::base::locale::get_locale("en"), ironcalc::base::language::get_language("en")) else { return Vec::new() };
     let body = formula.trim_start().strip_prefix('=').unwrap_or(formula);
     let mut lexer = Lexer::new(body, LexerMode::A1, locale, language);
@@ -151,6 +168,20 @@ fn tokens(formula: &str) -> Vec<TokenType> {
             TokenType::EOF | TokenType::Illegal(_) => return out,
             t => out.push(t),
         }
+    }
+}
+
+/// What a value is typed as, so that the sheet engine holds exactly it.
+fn typed(v: &CellValue) -> String {
+    match v {
+        CellValue::Blank | CellValue::Array(_) => String::new(),
+        // Shortest text that reads back as the same number.
+        CellValue::Number(n) => format!("{n}"),
+        CellValue::Text(t) => format!("'{t}"),
+        CellValue::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
+        CellValue::Error(e) => format!("={e}"),
+        CellValue::Refused(_) => "=#CALC!".into(),
+        CellValue::Formula { content, .. } => content.clone(),
     }
 }
 
@@ -171,6 +202,155 @@ impl Sheets {
     /// Table-cell formulas by slot, shown in place of their slot references.
     pub(crate) fn set_table_cells(&mut self, formulas: HashMap<u32, String>) {
         self.table_cells = formulas;
+    }
+
+    /// Why table cells show `#CALC!`, by slot.
+    pub(crate) fn set_refusals(&mut self, refusals: HashMap<u32, String>) {
+        self.refusals = refusals;
+    }
+
+    /// The table cells that wait for a new result, by slot.
+    pub(crate) fn set_waiting(&mut self, slots: HashSet<u32>) {
+        self.waiting = slots;
+        self.waiting_cells.take();
+    }
+
+    /// Why the cell holding `content` has no value, if its formula was refused.
+    pub(crate) fn refusal(&self, content: &str) -> Option<&String> {
+        self.refusals.get(&slot_of(content)?)
+    }
+
+    /// Where the Tables are, `(sheet in lower case, first column, last column)` from 1, and
+    /// the names (lower case) that point into them.
+    ///
+    /// True when they moved and a formula works out what it reads as it runs: its value may
+    /// be another one now ([`Self::reevaluate`]).
+    pub(crate) fn set_table_areas(&mut self, areas: Vec<(String, u32, u32)>, names: Vec<String>) -> bool {
+        self.table_names = names;
+        let moved = self.table_areas != areas;
+        self.table_areas = areas;
+        self.guard_tables();
+        moved && self.model.as_ref().is_some_and(|m| {
+            m.get_model().workbook.worksheets.iter().flat_map(|w| &w.shared_formulas).any(|f| f.contains("INDIRECT") || f.contains("OFFSET"))
+        })
+    }
+
+    /// Have the sheet engine refuse an `INDIRECT` or `OFFSET` that comes out inside a Table:
+    /// its cells are not there, and an empty value would look like an answer.
+    pub(crate) fn guard_tables(&mut self) {
+        let areas = &self.table_areas;
+        let Some(m) = self.model.as_mut() else { return };
+        let ids: Vec<(String, u32)> = m.get_worksheets_properties().into_iter().map(|p| (p.name.to_lowercase(), p.sheet_id)).collect();
+        let guarded = areas.iter().filter_map(|(sheet, first, last)| ids.iter().find(|(n, _)| n == sheet).map(|(_, id)| (*id, *first as i32, *last as i32))).collect();
+        m.set_guarded_columns(guarded);
+    }
+
+    /// Whether a formula on sheet `on` points into a Table, where the sheet engine would
+    /// read blanks.
+    pub(crate) fn reads_table_area(&self, on: &str, input: &str) -> bool {
+        if self.table_areas.is_empty() || !input.trim_start().starts_with('=') {
+            return false;
+        }
+        let hits = |sheet: &Option<String>, c1: i32, c2: i32| {
+            let sheet = sheet.as_deref().unwrap_or(on).to_lowercase();
+            self.table_areas.iter().any(|(s, first, last)| *s == sheet && c1.min(c2) <= *last as i32 && c1.max(c2) >= *first as i32)
+        };
+        tokens(input).iter().any(|t| match t {
+            TokenType::Reference { sheet, column, .. } => hits(sheet, *column, *column),
+            TokenType::Range { sheet, left, right } => hits(sheet, left.column, right.column),
+            TokenType::Ident(name) => self.table_names.contains(&name.to_lowercase()),
+            _ => false,
+        })
+    }
+
+    /// Formulas on the visible sheets that point into a Table without being table cells:
+    /// those a paste, a fill, a sheet operation or an import put there.
+    pub(crate) fn stray_formulas(&self) -> Vec<(u32, CellRef, String)> {
+        let Some(m) = self.model.as_ref().filter(|_| !self.table_areas.is_empty()) else { return Vec::new() };
+        let mut out = Vec::new();
+        for info in self.list() {
+            let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };
+            for (row, column, cell) in ws.sheet_data.cells() {
+                if !matches!(*cell, Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) {
+                    continue;
+                }
+                let content = m.get_cell_content(info.index, row, column).unwrap_or_default();
+                if slot_of(&content).is_none() && self.reads_table_area(&info.name, &content) {
+                    out.push((info.index, CellRef { sheet: info.name.clone(), row: row as u32, column: column as u32 }, content));
+                }
+            }
+        }
+        out
+    }
+
+    /// Put slot references where stray formulas were. Outside the undo history: undoing what
+    /// brought a formula in restores the cell as it was before that.
+    pub(crate) fn hold_slots(&mut self, cells: &[(u32, CellRef, String)]) -> Result<()> {
+        let m = self.model_mut()?;
+        m.pause_evaluation();
+        let out = cells.iter().try_for_each(|(index, cell, input)| m.set_unrecorded_input(*index, cell.row as i32, cell.column as i32, input));
+        m.resume_evaluation();
+        m.evaluate();
+        out.map_err(|e| anyhow!(e))
+    }
+
+    /// What the slots' range trackers say now.
+    pub(crate) fn trackers(&self, slots: &[u32]) -> HashMap<u32, String> {
+        let (Some(m), Some(sheet)) = (self.model.as_ref(), self.link_sheet()) else { return HashMap::new() };
+        slots.iter().filter_map(|s| m.get_cell_content(sheet, *s as i32, TRACK_COLUMN).ok().filter(|c| !c.is_empty()).map(|c| (*s, c))).collect()
+    }
+
+    pub(crate) fn set_trackers(&mut self, trackers: &[(u32, String)]) -> Result<()> {
+        if trackers.is_empty() {
+            return Ok(());
+        }
+        let m = self.model_mut()?;
+        let sheet = m.ensure_unrecorded_sheet(LINK_SHEET).map_err(|e| anyhow!(e))?;
+        m.pause_evaluation();
+        let out = trackers.iter().try_for_each(|(slot, f)| m.set_unrecorded_input(sheet, *slot as i32, TRACK_COLUMN, f));
+        m.resume_evaluation();
+        m.evaluate();
+        out.map_err(|e| anyhow!(e))
+    }
+
+    fn block_sheet(&self) -> Option<u32> {
+        self.model.as_ref()?.get_worksheets_properties().iter().position(|p| p.name == BLOCK_SHEET).map(|i| i as u32)
+    }
+
+    /// The labels of the hidden sheet of range values: first column to (range, width).
+    pub(crate) fn block_labels(&self) -> std::collections::BTreeMap<u32, (String, u32)> {
+        self.raw_block_labels().into_iter().map(|(c, (width, _, key))| (c, (key, width))).collect()
+    }
+
+    fn raw_block_labels(&self) -> std::collections::BTreeMap<u32, (u32, u32, String)> {
+        let mut out = std::collections::BTreeMap::new();
+        let (Some(m), Some(sheet)) = (self.model.as_ref(), self.block_sheet()) else { return out };
+        let Ok(ws) = m.get_model().workbook.worksheet(sheet) else { return out };
+        for (column, _) in ws.sheet_data.cells_in_row(1) {
+            if let Ok(SheetValue::String(label)) = m.get_model().get_cell_value_by_index(sheet, 1, column) {
+                let mut parts = label.splitn(3, '|');
+                if let (Some(Ok(w)), Some(Ok(h)), Some(key)) = (parts.next().map(str::parse), parts.next().map(str::parse), parts.next()) {
+                    out.insert(column as u32, (w, h, key.to_string()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Used rows of a visible sheet, by name.
+    pub(crate) fn used_rows(&self, sheet: &str) -> u32 {
+        let wanted = sheet.to_lowercase();
+        self.list().into_iter().find(|s| s.name.to_lowercase() == wanted).map_or(0, |s| s.rows)
+    }
+
+    /// Append the values of columns `first..=last` of a sheet to `rows`, from row `row` down.
+    pub(crate) fn append_values(&self, sheet: &str, row: u32, first: u32, last: u32, rows: &mut [Vec<CellValue>]) {
+        let index = self.visible_sheet(sheet).map(|(i, _)| i);
+        for (i, out) in rows.iter_mut().enumerate() {
+            for column in first..=last {
+                out.push(index.and_then(|s| self.value_at(s, row + i as u32, column)).unwrap_or(CellValue::Blank));
+            }
+        }
     }
 
     /// A copied cell's input at its destination. A table cell (whose formula the sheet engine
@@ -236,30 +416,63 @@ impl Sheets {
         Ok(())
     }
 
-    /// Write table-cell results into their slots, outside the undo history, and evaluate.
-    pub(crate) fn set_slot_values(&mut self, values: &[(u32, CellValue)]) -> Result<()> {
+    /// Write table-cell results into their slots, with the Table values their formulas read,
+    /// outside the undo history, and evaluate once.
+    pub(crate) fn set_slot_values(&mut self, values: &[(u32, CellValue)], inputs: &[(u32, crate::formula_route::Inputs)]) -> Result<()> {
         if values.is_empty() {
             return Ok(());
         }
+        let labels = self.raw_block_labels();
         let m = self.model_mut()?;
         let sheet = m.ensure_unrecorded_sheet(LINK_SHEET).map_err(|e| anyhow!(e))?;
+        let mut blocks: Vec<&crate::formula_route::Block> = inputs.iter().flat_map(|(_, i)| &i.blocks).collect();
+        blocks.sort_by_key(|b| b.column);
+        blocks.dedup_by_key(|b| b.column);
+        let shapes: HashSet<u32> = m.get_worksheets_properties().iter().filter_map(|p| p.name.strip_prefix(SPILL_PREFIX)?.parse().ok()).collect();
         m.pause_evaluation();
-        let out = values.iter().try_for_each(|(slot, v)| {
-            if let CellValue::Array(rows) = v {
-                let spill = m.ensure_unrecorded_sheet(&format!("{SPILL_PREFIX}{slot}"))?;
-                return m.set_unrecorded_input(spill, 1, 1, &array_constant(rows));
+        let out = (|| -> std::result::Result<(), String> {
+            for b in &blocks {
+                let hidden = m.ensure_unrecorded_sheet(BLOCK_SHEET)?;
+                let width = b.rows.first().map_or(1, Vec::len) as u32;
+                // Labels and rows of a block that had these columns before.
+                for (c, (w, h, _)) in labels.range(..b.column + width).filter(|(c, (w, ..))| **c + *w > b.column) {
+                    if *c != b.column {
+                        m.set_unrecorded_input(hidden, 1, *c as i32, "")?;
+                    }
+                    for column in b.column.max(*c)..(b.column + width).min(c + w) {
+                        for row in b.rows.len() as u32..*h {
+                            m.set_unrecorded_input(hidden, row as i32 + 2, column as i32, "")?;
+                        }
+                    }
+                }
+                m.set_unrecorded_input(hidden, 1, b.column as i32, &format!("'{width}|{}|{}", b.rows.len(), b.key))?;
+                for (r, row) in b.rows.iter().enumerate() {
+                    for (c, v) in row.iter().enumerate() {
+                        m.set_unrecorded_input(hidden, r as i32 + 2, b.column as i32 + c as i32, &typed(v))?;
+                    }
+                }
             }
-            let input = match v {
-                CellValue::Blank => String::new(),
-                // Shortest text that reads back as the same number.
-                CellValue::Number(n) => format!("{n}"),
-                CellValue::Text(t) => format!("'{t}"),
-                CellValue::Bool(b) => if *b { "TRUE".into() } else { "FALSE".into() },
-                CellValue::Error(e) => format!("={e}"),
-                CellValue::Array(_) => unreachable!("written above"),
-            };
-            m.set_unrecorded_input(sheet, *slot as i32, RESULT_COLUMN, &input)
-        });
+            for (slot, i) in inputs {
+                for (k, v) in i.points.iter().enumerate() {
+                    m.set_unrecorded_input(sheet, *slot as i32, POINT_COLUMN as i32 + k as i32, &typed(v))?;
+                }
+            }
+            for (slot, v) in values {
+                // A cell that shows a spilled result reads it from its own sheet.
+                if matches!(v, CellValue::Array(_)) || shapes.contains(slot) {
+                    let input = match v {
+                        CellValue::Array(rows) => array_constant(rows),
+                        CellValue::Formula { content, .. } => content.clone(),
+                        v => array_constant(&[vec![v.clone()]]),
+                    };
+                    let spill = m.ensure_unrecorded_sheet(&format!("{SPILL_PREFIX}{slot}"))?;
+                    m.set_unrecorded_input(spill, 1, 1, &input)?;
+                    continue;
+                }
+                m.set_unrecorded_input(sheet, *slot as i32, RESULT_COLUMN, &typed(v))?;
+            }
+            Ok(())
+        })();
         m.resume_evaluation();
         m.evaluate();
         out.map_err(|e| anyhow!(e))
@@ -269,7 +482,7 @@ impl Sheets {
     /// formulas: references, ranges, defined names and spilled arrays, followed
     /// transitively. `Err` when more than [`MAX_PRECEDENT_CELLS`] cells would be visited.
     /// References computed while evaluating (`INDIRECT`, `OFFSET`) are not followed.
-    pub(crate) fn slots_feeding(&self, cells: &[CellRef]) -> std::result::Result<BTreeSet<u32>, String> {
+    pub(crate) fn slots_feeding(&self, cells: &[CellRef], ranges: &[crate::table_formula::RangeRef]) -> std::result::Result<BTreeSet<u32>, String> {
         let Some(m) = self.model.as_ref() else { return Ok(BTreeSet::new()) };
         let model = m.get_model();
         let wb = &model.workbook;
@@ -285,7 +498,11 @@ impl Sheets {
         }
         let mut dims: HashMap<u32, (i32, i32, i32, i32)> = HashMap::new();
         // Formula texts to scan, with the sheet they are read on.
-        let mut texts: Vec<(u32, String)> = Vec::new();
+        let mut texts: Vec<(u32, String)> = ranges.iter().map(|r| (0, format!("={}", r.text()))).collect();
+        if !texts.is_empty() {
+            // No cell: only the ranges are looked at.
+            queue.push_back((u32::MAX, 0, 0));
+        }
         let mut names_done: HashSet<(String, Option<u32>)> = HashSet::new();
         while let Some((s, r, c)) = queue.pop_front() {
             if !seen.insert((s, r, c)) {
@@ -294,8 +511,7 @@ impl Sheets {
             if seen.len() > MAX_PRECEDENT_CELLS {
                 return Err(format!("more than {MAX_PRECEDENT_CELLS} sheet cells feed this table formula; Alephgrid cannot check it for circular references"));
             }
-            let Ok(ws) = wb.worksheet(s) else { continue };
-            match ws.cell(r, c).map(|c| c.into_owned()) {
+            match wb.worksheet(s).ok().and_then(|ws| ws.cell(r, c).map(|c| c.into_owned())) {
                 Some(Cell::CellFormula { .. } | Cell::ArrayFormula { .. }) => {
                     let content = m.get_cell_content(s, r, c).unwrap_or_default();
                     if let Some(slot) = slot_of(&content) {

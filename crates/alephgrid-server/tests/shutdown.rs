@@ -15,10 +15,22 @@ use serde_json::{json, Value};
 struct Proc {
     child: Child,
     addr: std::net::SocketAddr,
+    /// One keep-alive client for every request of the test (a fresh client per request
+    /// leaves a socket in TIME_WAIT each time, and a full run exhausts local ports).
+    http: reqwest::Client,
+}
+
+/// Teardown always ends the server, even when the test failed half way.
+impl Drop for Proc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
-    let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2"];
+    // These tests are about shutdown, not sign-in: every client on this machine may change data.
+    let mut args = vec!["--data-dir", data_dir.to_str().unwrap(), "--threads", "2", "--unsafe-trust-loopback"];
     // Let the child reserve its own port. Releasing a probe listener first races
     // parallel tests and a TCP readiness probe can connect to the wrong child.
     args.extend(["--port", "0"]);
@@ -44,7 +56,7 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
             panic!("server did not report its bound address: {other:?}");
         }
     };
-    Proc { child, addr }
+    Proc { child, addr, http: reqwest::Client::new() }
 }
 
 impl Proc {
@@ -69,8 +81,8 @@ impl Proc {
     }
 }
 
-async fn create(addr: std::net::SocketAddr, name: &str) -> String {
-    let r: Value = reqwest::Client::new().post(format!("http://{addr}/api/workbooks")).json(&json!({ "name": name })).send().await.unwrap().json().await.unwrap();
+async fn create(p: &Proc, name: &str) -> String {
+    let r: Value = p.http.post(format!("http://{}/api/workbooks", p.addr)).json(&json!({ "name": name })).send().await.unwrap().json().await.unwrap();
     r["id"].as_str().unwrap().to_string()
 }
 
@@ -82,7 +94,7 @@ fn record(dir: &std::path::Path, wb: &str) -> Value {
 async fn sigterm_when_idle_exits_cleanly_and_records_allocations_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path(), &[]).await;
-    let wb = create(p.addr, "idle").await;
+    let wb = create(&p, "idle").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 1 AS x" })).await;
     p.signal("-TERM");
@@ -102,7 +114,7 @@ async fn sigterm_when_idle_exits_cleanly_and_records_allocations_stopped() {
 async fn sigterm_during_a_stream_of_edits_keeps_every_acknowledged_one() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path(), &[]).await;
-    let wb = create(p.addr, "stream").await;
+    let wb = create(&p, "stream").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 0 AS a, 0 AS b FROM range(2000)" })).await;
     let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
@@ -142,13 +154,13 @@ async fn sigterm_during_an_import_leaves_a_whole_table_or_none() {
     let dir = tempfile::tempdir().unwrap();
     // A short grace period, so the import is interrupted rather than waited for.
     let p = spawn(dir.path(), &["--shutdown-grace", "1"]).await;
-    let wb = create(p.addr, "import").await;
+    let wb = create(&p, "import").await;
     let mut csv = String::with_capacity(80_000_000);
     csv.push_str("a,b,c\n");
     for i in 0..4_000_000u64 {
         csv.push_str(&format!("{i},{},{}\n", i % 97, i * 3));
     }
-    let http = reqwest::Client::new();
+    let http = p.http.clone();
     let staged: Value = http
         .post(format!("http://{}/api/workbooks/{wb}/uploads?filename=big.csv", p.addr))
         .body(csv)
@@ -194,7 +206,7 @@ async fn sigterm_during_an_import_leaves_a_whole_table_or_none() {
 async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     let dir = tempfile::tempdir().unwrap();
     let p = spawn(dir.path(), &["--shutdown-grace", "60"]).await;
-    let wb = create(p.addr, "twice").await;
+    let wb = create(&p, "twice").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 5 AS x" })).await;
     // Something long is running, so the first signal starts a long drain.

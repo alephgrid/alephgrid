@@ -16,14 +16,14 @@ test("disabled menu items say why; they work where they apply", async ({ page })
   await page.goto(`${server.url}/w/${wb}`);
   const bar = page.getByRole("navigation", { name: "Workbook menus" });
 
-  // In a table, sheet-only commands are disabled with "Sheets only".
+  // Among a Table's rows, commands for ordinary cells are disabled and say so.
   await page.getByRole("tab", { name: /^t/ }).click();
   await bar.getByRole("button", { name: "Edit", exact: true }).click();
   const edit = page.getByRole("menu", { name: "Edit" });
   const pasteSpecial = edit.getByRole("menuitem", { name: /^Paste special…/ });
   await expect(pasteSpecial).toBeDisabled();
-  await expect(pasteSpecial).toContainText("Sheets only");
-  await expect(pasteSpecial).toHaveAttribute("title", "Sheets only");
+  await expect(pasteSpecial).toContainText("Not for table rows");
+  await expect(pasteSpecial).toHaveAttribute("title", "Not for table rows");
   // Table commands are enabled and show their shortcut, not a reason.
   const find = edit.getByRole("menuitem", { name: /^Find…/ });
   await expect(find).toBeEnabled();

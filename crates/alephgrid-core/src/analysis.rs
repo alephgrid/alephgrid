@@ -14,7 +14,6 @@ pub const OUTPUT_ROWS: usize = 500;
 const COPY_ROWS: usize = 10_000;
 const ANALYSES: &str = "analyses";
 const PRESENTATIONS: &str = "presentations";
-const UNDO: &str = "replace_undo";
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Aggregate {
@@ -23,6 +22,8 @@ pub enum Aggregate {
     Average,
     Min,
     Max,
+    /// How many different values (blanks do not count).
+    CountDistinct,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Pivot {
@@ -97,6 +98,8 @@ pub enum DisplayKind {
     General,
     Number,
     Percent,
+    /// A number with a currency symbol before it (`symbol`). Shown only: no conversion.
+    Currency,
     Date,
     Datetime,
 }
@@ -106,6 +109,14 @@ pub struct DisplayFormat {
     pub decimals: u8,
     pub locale: String,
     pub timezone: String,
+    /// A number without marks between its thousands (`1234.5`): the code `0`, not `#,##0`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub plain: bool,
+    /// The symbol of a currency format, `$` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub symbol: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -129,13 +140,6 @@ pub struct Presentation {
     pub formats: BTreeMap<String, DisplayFormat>,
     pub rules: Vec<ColorRule>,
 }
-#[derive(Serialize, Deserialize)]
-struct ReplacementUndo {
-    spec: ReplaceSpec,
-    revision: u64,
-    cells: Vec<(i64, String)>,
-}
-
 pub(crate) fn read_meta<T: serde::de::DeserializeOwned + Default>(conn: &duckdb::Connection, key: &str) -> Result<T> {
     match storage::meta_get(conn, key)? {
         Some(s) => Ok(serde_json::from_str(&s)?),
@@ -194,14 +198,14 @@ fn compile(db: &Db, spec: &AnalysisSpec) -> Result<(String, Option<String>)> {
                     if matches!(other, Aggregate::Sum | Aggregate::Average) && !c.kind.is_numeric() {
                         bail!("sum and average require a numeric column");
                     }
-                    let op = match other {
-                        Aggregate::Sum => "sum",
-                        Aggregate::Average => "avg",
-                        Aggregate::Min => "min",
-                        Aggregate::Max => "max",
-                        _ => unreachable!(),
-                    };
-                    format!("{op}({})", ident(name))
+                    match other {
+                        Aggregate::Sum => format!("sum({})", ident(name)),
+                        Aggregate::Average => format!("avg({})", ident(name)),
+                        Aggregate::Min => format!("min({})", ident(name)),
+                        Aggregate::Max => format!("max({})", ident(name)),
+                        Aggregate::CountDistinct => format!("count(DISTINCT {})", ident(name)),
+                        Aggregate::Count => unreachable!(),
+                    }
                 }
             };
             let mut select: Vec<String> = groups.iter().map(|n| ident(n)).collect();
@@ -236,7 +240,7 @@ fn compile(db: &Db, spec: &AnalysisSpec) -> Result<(String, Option<String>)> {
                 )
             };
             // Formula columns too (F.11): a summary can group by a looked-up value.
-            (format!("SELECT {} FROM ({}) t{group}", select.join(","), db.base_select(table)?), None)
+            (format!("SELECT {} FROM ({}) t{group}", select.join(","), db.relation(table)?), None)
         }
         AnalysisSpec::Report { table, groups, measures, calculated, totals, filters, pivot } => {
             (crate::reports::compile_report(db, table, groups, measures, calculated, *totals, filters, pivot.as_ref(), &[])?, None)
@@ -289,7 +293,7 @@ fn compile(db: &Db, spec: &AnalysisSpec) -> Result<(String, Option<String>)> {
 }
 pub(crate) fn analyze(db: &Db, spec: &AnalysisSpec) -> Result<AnalysisResult> {
     db.snapshot(|| {
-        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default() };
+        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
         let (sql, diagnostics) = compile(&snap, spec)?;
         let diagnostics = diagnostics.map(|q| snap.run_query(&q, &[], 1)).transpose()?;
         Ok(AnalysisResult { result: snap.run_query(&sql, &[], OUTPUT_ROWS)?, diagnostics })
@@ -308,7 +312,7 @@ fn replace_parts(db: &Db, spec: &ReplaceSpec) -> Result<(String, String)> {
 }
 pub(crate) fn replace_preview(db: &Db, spec: &ReplaceSpec) -> Result<ReplacePreview> {
     db.snapshot(|| {
-        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default() };
+        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
         let (cond, expr) = replace_parts(&snap, spec)?;
         let count: u64 = snap.conn.query_row(&format!("SELECT count(*) FROM {} WHERE {cond}", ident(&spec.table)), [], |r| r.get(0))?;
         Ok(ReplacePreview {
@@ -434,27 +438,19 @@ impl Workbook {
             drop(stmt);
             let rows = cells.len() as u64;
             let undo_revision = revision + 1;
-            save_meta(&wb.conn, UNDO, &ReplacementUndo { spec: spec.clone(), revision: undo_revision, cells })?;
             wb.sql_change(&format!("UPDATE {} SET {}={expr} WHERE {cond}", ident(&spec.table), ident(&spec.column)), &[])?;
             Ok(ReplaceOutcome { table: spec.table.clone(), rows, undo_revision })
         })
     }
+    /// Take back the replacement made as revision `revision` (a step of the undo log): refused
+    /// when any cell it changed holds something else now.
     pub fn replace_undo(&mut self, revision: u64) -> Result<ReplaceOutcome> {
         self.mutating("replace_undo", None, |wb| {
-            let undo: ReplacementUndo =
-                serde_json::from_str(&storage::meta_get(&wb.conn, UNDO)?.ok_or_else(|| anyhow!("no replacement to undo"))?)?;
-            if undo.revision != revision || wb.revision()? != revision {
-                bail!("workbook changed since replacement; undo refused to protect later edits");
+            let out = wb.undo_in_txn(Some(revision), false)?.ok_or_else(|| anyhow!("no replacement to undo"))?;
+            if out.kind != crate::UndoKind::Undo {
+                bail!("this replacement was already undone");
             }
-            replace_parts(&wb.db(), &undo.spec)?;
-            let sql = format!("UPDATE {} SET {}=? WHERE {}=?", ident(&undo.spec.table), ident(&undo.spec.column), storage::ID);
-            let mut stmt = wb.conn.prepare(&sql)?;
-            for (id, value) in &undo.cells {
-                stmt.execute(duckdb::params![value, id])?;
-            }
-            storage::update_table(&wb.conn, &undo.spec.table, None, None)?;
-            wb.conn.execute("DELETE FROM _rf_meta WHERE key=?", [UNDO])?;
-            Ok(ReplaceOutcome { table: undo.spec.table, rows: undo.cells.len() as u64, undo_revision: 0 })
+            Ok(ReplaceOutcome { table: out.table, rows: out.rows, undo_revision: 0 })
         })
     }
     pub fn save_presentation(&mut self, table: &str, p: Presentation) -> Result<Presentation> {
@@ -466,13 +462,23 @@ impl Workbook {
             }
             for (name, f) in &p.formats {
                 let c = column(&wb.db(), table, name)?;
-                if matches!(f.kind, DisplayKind::Number | DisplayKind::Percent) && !c.kind.is_numeric() {
+                if matches!(f.kind, DisplayKind::Number | DisplayKind::Percent | DisplayKind::Currency) && !c.kind.is_numeric() {
                     bail!("numeric format requires a numeric column");
                 }
                 if matches!(f.kind, DisplayKind::Date | DisplayKind::Datetime)
                     && !matches!(c.kind, crate::Kind::Date | crate::Kind::Datetime)
                 {
                     bail!("date format requires a date or timestamp column");
+                }
+                if let Some(s) = &f.symbol {
+                    if !matches!(f.kind, DisplayKind::Currency) {
+                        bail!("only a currency format has a symbol");
+                    }
+                    // Digits, signs and separators would read as part of the number.
+                    let mark = |c: char| c.is_alphabetic() || c == '.' || (!c.is_ascii() && !c.is_numeric() && !c.is_control() && !c.is_whitespace()) || c == '$';
+                    if s.is_empty() || s.chars().count() > 5 || !s.chars().all(mark) || s.starts_with('.') {
+                        bail!("a currency symbol is 1 to 5 letters or currency signs, such as $, € or CHF");
+                    }
                 }
                 if f.decimals > 12
                     || !["en-US", "en-GB", "de-DE", "fr-FR", "hi-IN", "ja-JP"].contains(&f.locale.as_str())

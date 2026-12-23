@@ -16,10 +16,10 @@ Ctrl+C still copies when the key types `с`.
 
 | Command | Keys | Notes |
 |---|---|---|
-| Undo / Redo | Mod+Z / Mod+Shift+Z, Mod+Y | Sheets: the caller's own last step. Tables: the caller's own last table change, and redo of their last undo; refused when someone changed it since ([COLLABORATION.md](COLLABORATION.md)) |
+| Undo / Redo | Mod+Z / Mod+Shift+Z, Mod+Y | The caller's own last change in the workbook, whatever it was; refused when later work is in the way ([COLLABORATION.md](COLLABORATION.md)) |
 | Copy | Mod+C | Tables and sheets. Copies displayed values as tab-separated text to the system clipboard, and from a sheet also an HTML table with raw values and basic formats for other spreadsheets (up to 100,000 cells); the copied range is outlined until Escape. Only shown rows are copied: a sheet's hidden rows and columns (a range filter's included) are left out of the text and of a paste in this workbook, and a filtered table copies the rows its filter keeps (at most 200,000 rows; use Export beyond that) |
 | Cut | Mod+X | Sheets. Pasted on the same or another sheet of the workbook, the cells move (one undo step) and formulas that read them follow. Refused, with nothing changed and the reason at the cell, when the cut range has hidden rows or columns, is too large, or a sheet changed since the cut |
-| Paste | Mod+V | System paste event. Cells copied in this workbook paste as cells (formulas translated, formats kept), on this or another sheet. Cells copied from a table paste into a sheet with their types (text stays text, so `007` keeps its zeros). Cells copied in other spreadsheets paste from their HTML table data: raw values, number formats, bold, italic, underline, strikethrough, text colour and fill; their formulas paste as values (Paste special takes them); in a table only the raw values. Other text pastes as tab-separated values; text starting with `=` stays text. One undo step. A paste that is invalid, too large or read-only pastes nothing and says why at the cell |
+| Paste | Mod+V | System paste event. Cells copied in this workbook paste as cells (formulas translated, formats kept), on this or another sheet. Cells copied from a table paste into a sheet with their types (text stays text, so `007` keeps its zeros). Cells copied in other spreadsheets paste from their HTML table data: raw values, number formats, bold, italic, underline, strikethrough, text colour and fill; their formulas paste as values (Paste special takes them); in a table only the raw values. Other text pastes as tab-separated values. In ordinary cells, plain text starting with `=` is entered as a formula, as if it was typed (Paste special, Values keeps it as text); text starting with `=` in HTML table data stays text. One undo step. A paste that is invalid, too large or read-only pastes nothing and says why at the cell |
 | Paste special… | Mod+Shift+V | A menu at the active cell: all / formulas / values / formats, and all or values transposed. Cells copied in this workbook, and text or HTML from other apps (All and Formulas take their R1C1 formulas when they parse; transposed, their values). The page reads the clipboard where the browser allows; otherwise it asks for Mod+V and pastes that as chosen. Not cut cells; formats only of plain text is refused |
 | Fill down / right | Mod+D / Mod+R | Replace the browser's bookmark and reload keys while the grid has focus |
 | Fill handle | Drag the square at the selection's bottom-right corner | Sheets. Down, up, right or left: two or more numbers continue their trend (1, 2 → 3, 4); one text cell ending in a number counts on (Week 1 → Week 2); weekday, month and quarter names continue by name in the same case (Mon → Tue, January → February, Q4 → Q1; Mon, Wed → Fri); one date counts on by day, dates on the same day of the month continue by month (Jan 15, Feb 15 → Mar 15; the 31st becomes the month's last day), other dates follow their trend; anything else repeats with formulas shifted. One undo step. Keyboard alternative: Fill down / right |
@@ -29,12 +29,20 @@ Ctrl+C still copies when the key types `с`.
 | Select whole rows / columns | Shift+Space / Ctrl+Space | macOS uses Ctrl+Space for input sources by default; use the palette there |
 | Go to… | Mod+G | Sheets. Cell, range, other sheet or name |
 | Bold / Italic / Underline | Mod+B / Mod+I / Mod+U | Sheets |
+| Link… | Mod+Shift+K | Ordinary cells. Mod+click opens a cell's link |
+| Open the list of allowed values | Alt+Down | On a cell that has a list. On a Table's column name it opens the column's menu |
+| Show formulas | Ctrl+` | Ctrl on macOS too. Changes this window only |
+| Group / ungroup rows or columns | Alt+Shift+Right / Alt+Shift+Left | Columns when whole columns are selected, else rows |
+| Fold / show the group | Alt+Shift+Up / Alt+Shift+Down | |
+| Format painter | Enter paints, Escape stops | Start it in the toolbar, the Format menu or the palette, then select the cells to paint |
 | Find… | Mod+F | Tables search every row on the server; sheets this sheet or all sheets |
 | Find and replace… | Mod+H, Mod+Shift+H | macOS keeps ⌘H for hiding the browser; use ⌘⇧H |
 | Formula help | Shift+F3 | |
 | Command palette | Mod+K | |
 | Keyboard shortcuts | Mod+/ | |
-| Move | Arrows, Tab, Home/End, PageUp/PageDown, Mod+arrows | Handled by the grid |
+| Move | Arrows, Tab, Home/End, PageUp/PageDown | Handled by the grid; Shift extends the selection |
+| Move to the edge of the filled cells | Mod+arrows | A Table counts as plain cells, so a jump crosses its edge; Shift extends the selection |
+| First cell, last used cell | Mod+Home, Mod+End | The last used cell is the last row and column that hold anything, a Table's records included |
 
 ## Focus
 

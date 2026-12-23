@@ -109,7 +109,7 @@ impl<'a> Model<'a> {
                 let cols2 = r2.column - l2.column + 1;
                 if !is_same_shape_or_1d(rows1, cols1, rows2, cols2) {
                     return Err(CalcResult::new_error(
-                        Error::VALUE,
+                        Error::NA,
                         cell,
                         "Ranges must be of the same shape".to_string(),
                     ));
@@ -132,7 +132,7 @@ impl<'a> Model<'a> {
                 let cols1 = if rows1 > 0 { left[0].len() as i32 } else { 0 };
                 if !is_same_shape_or_1d(rows1, cols1, rows2, cols2) {
                     return Err(CalcResult::new_error(
-                        Error::VALUE,
+                        Error::NA,
                         cell,
                         "Array and range must be of the same shape".to_string(),
                     ));
@@ -164,7 +164,7 @@ impl<'a> Model<'a> {
                 let cols2 = if rows2 > 0 { right[0].len() as i32 } else { 0 };
                 if !is_same_shape_or_1d(rows1, cols1, rows2, cols2) {
                     return Err(CalcResult::new_error(
-                        Error::VALUE,
+                        Error::NA,
                         cell,
                         "Range and array must be of the same shape".to_string(),
                     ));
@@ -190,7 +190,7 @@ impl<'a> Model<'a> {
 
                 if !is_same_shape_or_1d(rows1, cols1, rows2, cols2) {
                     return Err(CalcResult::new_error(
-                        Error::VALUE,
+                        Error::NA,
                         cell,
                         "Arrays must be of the same shape".to_string(),
                     ));

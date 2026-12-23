@@ -88,9 +88,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // ignore non-numeric
-                }
+                value => match self.typed_argument(arg, value, false, cell) {
+                    Ok(Some(v)) => accumulate(&mut sum, &mut sumsq, &mut count, v),
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             }
         }
 
@@ -196,9 +198,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // ignore non-numeric
-                }
+                value => match self.typed_argument(arg, value, false, cell) {
+                    Ok(Some(v)) => accumulate(&mut sum, &mut sumsq, &mut count, v),
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             }
         }
 
@@ -310,9 +314,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // ignore non-numeric for now
-                }
+                value => match self.typed_argument(arg, value, true, cell) {
+                    Ok(Some(v)) => accumulate(&mut sum, &mut sumsq, &mut count, v),
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             }
         }
 
@@ -424,9 +430,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // ignore non-numeric for now
-                }
+                value => match self.typed_argument(arg, value, true, cell) {
+                    Ok(Some(v)) => accumulate(&mut sum, &mut sumsq, &mut count, v),
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             }
         }
 

@@ -552,6 +552,7 @@ impl Controller {
                     tracing::warn!(workbook, "could not set up Python functions: {e:#}");
                 }
                 handle.compute_functions_later();
+                handle.calculate_in_background();
                 Ok(lease)
             }
             Err(e) => {

@@ -30,7 +30,8 @@ mid-checkpoint.
 - **Offline**: with the server stopped:
 
 ```bash
-alephgrid --data-dir DATA --backup-to /other/disk/backup-YYYYMMDD
+alephgrid --data-dir DATA \
+  --backup-to /other/disk/backup-YYYYMMDD
 ```
 
 Copy backups to another device or host. A backup on the same disk does not survive the
@@ -39,7 +40,8 @@ disk.
 To restore, stop the server and restore into an **empty** directory:
 
 ```bash
-alephgrid --data-dir /new/data --restore-from /other/disk/backup-YYYYMMDD
+alephgrid --data-dir /new/data \
+  --restore-from /other/disk/backup-YYYYMMDD
 ```
 
 Checksums are verified and every workbook's revision checked before anything appears in

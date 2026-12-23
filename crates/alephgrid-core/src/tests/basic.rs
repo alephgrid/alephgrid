@@ -63,7 +63,7 @@ fn edit_append_and_type_errors() {
     let err = wb
         .edit(v.view_id, &[CellEdit { row: 0, column: "distance_mi".into(), value: Some("far".into()), record: None, base: None }])
         .unwrap_err();
-    assert!(err.to_string().contains("not a valid"), "{err}");
+    assert!(err.to_string().contains("holds whole numbers"), "{err}");
 }
 
 #[test]
@@ -152,7 +152,7 @@ fn sheets_formulas_undo_and_persistence() {
 
         wb.with_sheets(|s| s.set(0, &[input(0, 0, "7")])).unwrap();
         assert_eq!(wb.sheets().fetch(0, 2, 1, 1).unwrap().rows[0][0].as_ref().unwrap().0, "100");
-        assert!(wb.with_sheets(|s| s.undo()).unwrap());
+        assert!(wb.undo_sheet_step(false).unwrap().changed);
         assert_eq!(wb.sheets().fetch(0, 2, 1, 1).unwrap().rows[0][0].as_ref().unwrap().0, "50");
 
         let second = wb.with_sheets(|s| s.create("Budget")).unwrap();
@@ -182,15 +182,16 @@ fn xlsx_roundtrip_and_bridges() {
     let mut other = Workbook::open_in_memory().unwrap();
     match other.import_any(&xlsx, None).unwrap() {
         Imported::Sheets { sheets, warnings } => {
-            assert_eq!(sheets[0].name, "By carrier");
+            // The table's own sheet comes along empty.
+            assert_eq!(sheets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["flights", "By carrier"]);
             assert!(warnings.is_empty(), "{warnings:?}");
         }
         _ => panic!("xlsx should import as sheets"),
     }
-    let total = other.sheets().fetch(0, 9, 1, 2).unwrap();
+    let total = other.sheets().fetch(1, 9, 1, 2).unwrap();
     assert_eq!(total.rows[0][1].as_ref().unwrap().0, "500");
 
-    let table = other.sheet_to_table(0, "carriers").unwrap();
+    let table = other.sheet_to_table(1, "carriers").unwrap();
     assert_eq!((table.row_count, table.column_count), (9, 2));
     let cols = other.columns("carriers").unwrap();
     assert_eq!(cols[1].kind, Kind::Int, "types are sniffed from sheet values");

@@ -1,7 +1,7 @@
 {
   "name": "alephgrid-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -13,6 +13,7 @@
     "@axe-core/playwright": "^4.14.0",
     "@playwright/test": "^1.64.1",
     "typescript": "^5.6.0",
+    "undici": "^6.29.2",
     "vite": "^6.0.0"
   }
 }

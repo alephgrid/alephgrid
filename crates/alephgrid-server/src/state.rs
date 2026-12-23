@@ -180,6 +180,8 @@ pub struct WorkbookHandle {
     /// Results of worker (Python) functions and the calls still to compute (phase 8).
     pub functions: Arc<alephgrid_core::external::ResultCache>,
     fn_job: Mutex<FnJob>,
+    /// Sheet cells whose results are out of date, with their tickets (see `calculate.rs`).
+    pub(crate) waiting: tokio::sync::watch::Sender<Vec<(u32, u64)>>,
     /// Whether any session has connected to this allocation.
     had_session: AtomicBool,
     last_activity_ms: AtomicU64,
@@ -307,6 +309,7 @@ impl WorkbookHandle {
             background: AtomicUsize::new(0),
             functions,
             fn_job: Mutex::new(FnJob::default()),
+            waiting: tokio::sync::watch::channel(Vec::new()).0,
             had_session: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(alephgrid_core::storage::now_ms()),
             events,
@@ -358,13 +361,13 @@ impl WorkbookHandle {
         }
     }
 
-    /// Compute the calls of worker (Python) functions this workbook is missing, in the
-    /// background (docs/PYTHON_FUNCTIONS.md): batches of at most
+    /// Compute the calls of Python functions, and of SQL functions in sheet cells, this
+    /// workbook is missing, in the background (docs/PYTHON_FUNCTIONS.md): batches of at most
     /// [`alephgrid_core::external::BATCH_CALLS`] calls, run by the runtime's isolated
     /// workers with no lock held, each stored only if its version is still the pinned one.
     /// One job per allocation; a request while it runs makes it look again when done.
     pub fn compute_functions_later(self: &Arc<Self>) {
-        if self.functions.runtime_impl().is_none() || self.is_closing() {
+        if (self.functions.runtime_impl().is_none() && !self.functions.has_sql_functions()) || self.is_closing() {
             return;
         }
         let cancel = {
@@ -384,7 +387,7 @@ impl WorkbookHandle {
             let done = h.compute_functions(&cancel);
             if let Err(e) = done {
                 if !h.is_closing() {
-                    tracing::warn!(workbook = h.id.as_str(), "computing Python functions: {e:#}");
+                    tracing::warn!(workbook = h.id.as_str(), "computing custom functions: {e:#}");
                 }
             }
             h.fn_job.lock().unwrap().running = false;
@@ -393,21 +396,24 @@ impl WorkbookHandle {
         });
     }
 
-    fn compute_functions(self: &Arc<Self>, cancel: &AtomicBool) -> Result<()> {
-        use alephgrid_core::external::{check_result, CallContext, CallResult, PendingCall, WorkerFailureKind, WorkerJob, BATCH_BYTES, BATCH_CALLS};
-        let Some(runtime) = self.functions.runtime_impl() else { return Ok(()) };
+    fn compute_functions(self: &Arc<Self>, cancel: &Arc<AtomicBool>) -> Result<()> {
+        use alephgrid_core::external::{check_result, coerce_arguments, CallContext, CallResult, PendingCall, WorkerFailureKind, WorkerJob, BATCH_BYTES, BATCH_CALLS};
         loop {
-            if cancel.load(Ordering::SeqCst) || self.is_closing() || self.functions.is_disabled() {
+            if cancel.load(Ordering::SeqCst) || self.is_closing() {
                 return Ok(());
             }
+            // None without a runtime, or with Python turned off: SQL functions still run.
+            let runtime = self.functions.runtime_impl();
             let mut work: Vec<(CallContext, Vec<PendingCall>)> = Vec::new();
             let sheet = self.functions.take_pending();
             if !sheet.is_empty() {
                 work.push((CallContext::Sheet, sheet));
             }
             // One scan finds many batches' worth (bounded), not one batch per scan.
-            for (_, calls) in self.with_reader(|r| r.missing_table_calls(BATCH_CALLS * 50))? {
-                work.push((CallContext::Table, calls));
+            if runtime.is_some() {
+                for (_, calls) in self.with_reader(|r| r.missing_table_calls(BATCH_CALLS * 50))? {
+                    work.push((CallContext::Table, calls));
+                }
             }
             if work.is_empty() {
                 let mut j = self.fn_job.lock().unwrap();
@@ -428,27 +434,44 @@ impl WorkbookHandle {
                     let Some(v) = registry.iter().find(|f| f.name == name).and_then(|f| f.versions.iter().find(|v| v.version == version)) else { continue };
                     let d = &v.definition;
                     let returns = d.returns.unwrap_or(alephgrid_core::external::ResultType::Text);
+                    let sql = d.kind == alephgrid_core::FunctionKind::Sql;
+                    if !sql && runtime.is_none() {
+                        continue;
+                    }
                     let flush = |batch: &mut Vec<PendingCall>| -> Result<bool> {
                         if batch.is_empty() {
                             return Ok(true);
                         }
                         let calls = std::mem::take(batch);
-                        let job = WorkerJob {
-                            function: name.clone(),
-                            version,
-                            source: d.source.clone(),
-                            entry: alephgrid_core::functions::python_entry(&name),
-                            arguments: d.arguments.clone(),
-                            returns,
-                            context,
-                            calls: calls.iter().map(|c| c.args.clone()).collect(),
-                        };
-                        let results: Vec<CallResult> = match runtime.run(&job, cancel) {
-                            Ok(r) => r.into_iter().map(|r| check_result(r, returns, context)).collect(),
-                            Err(f) if matches!(f.kind, WorkerFailureKind::Cancelled | WorkerFailureKind::Unavailable) => return Ok(false),
-                            // Out of time, memory or output, or a crash: every call of the
-                            // batch says why, until it is recalculated.
-                            Err(f) => vec![CallResult::error("#CALC!", f.message, true); calls.len()],
+                        let results: Vec<CallResult> = if let (false, Some(runtime)) = (sql, &runtime) {
+                            // A table's values are converted here, a sheet's already were.
+                            let args: Vec<Result<Vec<_>, CallResult>> = calls.iter().map(|c| coerce_arguments(&name, &d.arguments, &d.argument_types, c.args.clone())).collect();
+                            let job = WorkerJob {
+                                function: name.clone(),
+                                version,
+                                source: d.source.clone(),
+                                entry: alephgrid_core::functions::python_entry(&name),
+                                arguments: d.arguments.clone(),
+                                returns,
+                                context,
+                                calls: args.iter().filter_map(|a| a.as_ref().ok().cloned()).collect(),
+                            };
+                            let ran = if job.calls.is_empty() { Ok(Vec::new()) } else { runtime.run(&job, cancel) };
+                            let mut ran = match ran {
+                                Ok(r) => r.into_iter().map(|r| check_result(r, returns, context)).collect::<Vec<_>>(),
+                                Err(f) if matches!(f.kind, WorkerFailureKind::Cancelled | WorkerFailureKind::Unavailable) => return Ok(false),
+                                // Out of time, memory or output, or a crash: every call of the
+                                // batch says why, until it is recalculated.
+                                Err(f) => vec![CallResult::error("#CALC!", f.message, true); job.calls.len()],
+                            }
+                            .into_iter();
+                            args.into_iter().map(|a| a.err().or_else(|| ran.next()).unwrap_or_else(|| CallResult::error("#CALC!", "the worker returned too few results", true))).collect()
+                        } else {
+                            let results = alephgrid_core::functions::run_sql_calls(&registry, &name, &calls, cancel.clone())?;
+                            if cancel.load(Ordering::SeqCst) {
+                                return Ok(false);
+                            }
+                            results
                         };
                         let pairs: Vec<(String, CallResult)> = calls.into_iter().map(|c| c.key).zip(results).collect();
                         let stored = self.with_engine(|wb| wb.store_function_results(&name, version, &pairs))?;
@@ -477,7 +500,7 @@ impl WorkbookHandle {
                         batches.last_mut().unwrap().push(c);
                     }
                     // As many at once as the runtime has workers; each stored as it ends.
-                    let parallel = (runtime_workers(&runtime)).max(1);
+                    let parallel = runtime.as_ref().filter(|_| !sql).map_or(1, runtime_workers).max(1);
                     for chunk in batches.chunks_mut(parallel) {
                         let outcomes: Vec<Result<bool>> = std::thread::scope(|scope| {
                             let flush = &flush;
@@ -528,8 +551,22 @@ impl WorkbookHandle {
         let _active = self.enter()?;
         let mut guard = self.engine.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_mut() {
-            Some(wb) => f(wb),
+            Some(wb) => {
+                let out = f(wb);
+                self.note_waiting(wb);
+                out
+            }
             None => bail!(self.closed_message()),
+        }
+    }
+
+    /// Background work begins (or ends): while it runs the workbook is not idle.
+    pub(crate) fn keep_open(&self, begins: bool) {
+        if begins {
+            self.background.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.background.fetch_sub(1, Ordering::SeqCst);
+            self.touch_activity();
         }
     }
 
@@ -927,9 +964,49 @@ pub struct Config {
     pub sheet_copy_rows: usize,
     /// Sign-in and sessions.
     pub auth: crate::auth::AuthConfig,
+    /// Cluster mode (`--cluster-node`): peers told about changes of access.
+    pub cluster: Option<crate::cluster::ClusterConfig>,
+    /// A control database shared by the nodes of a cluster (`--control-db postgres://…`);
+    /// otherwise `.control/control.duckdb`.
+    pub control_db: Option<String>,
+    /// The Postgres schema of this server's tables in `control_db` (a realm's); `None`: public.
+    pub control_schema: Option<String>,
+    /// Where proposal notifications go (`--notify-webhook`), if anywhere.
+    pub notify_webhook: Option<String>,
+    /// Where receipt chain heads are anchored (`--anchor-url`), if anywhere.
+    pub anchor_url: Option<String>,
+    /// The receipt log (docs/SECURITY.md, "Receipt log"): its origin (`--log-origin`; None:
+    /// from the public address), how often a checkpoint is made while receipts arrive
+    /// (`--checkpoint-seconds`; zero: only at sign-off) and how often one is sealed with the
+    /// long-term signatures (`--seal-minutes`).
+    pub log_origin: Option<String>,
+    pub checkpoint_every: Duration,
+    pub seal_every: Duration,
+    /// Witnesses that cosign checkpoints (`--witness`), and how many cosignatures a checkpoint
+    /// needs before it is published (`--witness-quorum`).
+    pub witnesses: Vec<crate::governance::witness::WitnessConfig>,
+    pub witness_quorum: usize,
+    /// Public anchors of sealed checkpoints, hash only (`--tsa-url`, `--ots-calendar`).
+    pub tsa_url: Option<String>,
+    pub ots_calendars: Vec<String>,
+    /// How often the server checks its own receipts, log, signatures and anchors
+    /// (`--verify-every`; None: never).
+    pub verify_every: Option<Duration>,
+    /// Rows an agent connection's reads may return per day, unless an owner set its own
+    /// (`--agent-read-rows-per-day`); 0: no limit.
+    pub agent_read_rows_per_day: u64,
+    /// Bytes an agent connection's reads may return per day (`--agent-read-bytes-per-day`); 0: no limit.
+    pub agent_read_bytes_per_day: u64,
     /// Default limits of every space (7.07); a space's own override wins.
     pub quota: crate::quota::QuotaLimits,
     pub allow_sql: bool,
+    /// The built-in assistant may be used (`--no-assistant` turns it off): nothing is sent to
+    /// a model provider without it.
+    pub assistant: bool,
+    /// Tests: answer instead of the providers, whose addresses are fixed.
+    pub assistant_stand_in: Option<Arc<dyn crate::governance::assistant::provider::Provider>>,
+    /// Groups of screens the web client shows (`--features`): names from [`FEATURES`].
+    pub features: Vec<String>,
     /// Memory shared by every open workbook's DuckDB instance. Defaults to 80% of RAM (or
     /// of the container's limit).
     pub memory_budget: Option<u64>,
@@ -967,10 +1044,16 @@ pub struct Config {
     /// Largest a workbook's database may grow; operations that add data are refused past
     /// it (deleting stays possible). None: no limit (SEC.11).
     pub max_workbook_bytes: Option<u64>,
-    /// Online backups kept under `<data-dir>/.backups` (older ones are removed), and the
-    /// least time between two (SEC.11).
+    /// Online backups kept (`--backup-keep`; older ones are removed), and the least time
+    /// between two made on request (SEC.11).
     pub backups_kept: usize,
     pub backup_interval: Duration,
+    /// Where online backups go (`--backup-dir`, absolute); None: `<data-dir>/.backups`.
+    pub backup_dir: Option<PathBuf>,
+    /// Make an online backup this often (`--backup-every`); None: only on request.
+    pub backup_every: Option<Duration>,
+    /// Copy every online backup to this S3-compatible bucket (`--backup-s3-*`); None: none.
+    pub backup_s3: Option<crate::offsite::S3Target>,
     /// Default and longest time an interactive request may take (waiting included).
     pub request_timeout: Duration,
     /// Default and longest time a bulk job (import, query, sort, copy) may take.
@@ -983,14 +1066,124 @@ pub struct Config {
     pub metrics_token: Option<String>,
 }
 
+/// The groups `--features` can show; the client's `features.ts` names the same ones. `all`
+/// shows every group.
+pub const FEATURES: &[&str] = &["review", "governance", "warehouses", "teams"];
+
+/// Read a `--features` list: known names (or `all`), each once, in [`FEATURES`] order.
+pub fn parse_features(list: &[String]) -> Result<Vec<String>> {
+    let mut on = Vec::new();
+    for name in list.iter().map(|n| n.trim().to_ascii_lowercase()).filter(|n| !n.is_empty()) {
+        if name != "all" && !FEATURES.contains(&name.as_str()) {
+            bail!("--features takes all, or some of {}; not {name:?}", FEATURES.join(", "));
+        }
+        on.push(name);
+    }
+    let all = on.iter().any(|n| n == "all");
+    Ok(FEATURES.iter().filter(|f| all || on.iter().any(|n| n == *f)).map(|f| f.to_string()).collect())
+}
+
+/// Default daily read budget of an agent connection: rows (docs/GOVERNED_SCALE_PLAN.md, C2).
+pub const DEFAULT_AGENT_READ_ROWS: u64 = 1_000_000;
+/// Default daily read budget of an agent connection: bytes (1 GB).
+pub const DEFAULT_AGENT_READ_BYTES: u64 = 1_000_000_000;
+
 impl Config {
+    /// The configuration of realm `slug` served under `public_url` from `data_dir` (EA.8): the
+    /// same limits and runtime as this server, its own data, keys and issuer, no webhooks, and
+    /// no identity provider until the realm's admins set one up. In a cluster with a shared
+    /// control database, the realm has its own schema there, and its nodes are this cluster's
+    /// nodes under `/realms/<slug>`.
+    pub fn for_realm(&self, slug: &str, data_dir: PathBuf, public_url: String) -> Config {
+        let cluster = self.cluster.as_ref().map(|c| crate::cluster::ClusterConfig {
+            node: format!("{}/realms/{slug}", c.node),
+            peers: c.peers.iter().map(|p| format!("{}/realms/{slug}", p.trim_end_matches('/'))).collect(),
+            trust_file: c.trust_file.clone(),
+        });
+        let mut auth = self.auth.clone();
+        auth.public_url = Some(public_url);
+        auth.oidc = None;
+        auth.bootstrap = None;
+        auth.master_key = alephgrid_auth::KeySource::Default;
+        Config {
+            data_dir,
+            sheet_copy_rows: self.sheet_copy_rows,
+            auth,
+            cluster,
+            control_db: self.control_db.clone(),
+            control_schema: self.control_db.as_ref().map(|_| format!("realm_{}", slug.replace('-', "_"))),
+            notify_webhook: None,
+            anchor_url: None,
+            log_origin: None,
+            checkpoint_every: self.checkpoint_every,
+            seal_every: self.seal_every,
+            witnesses: Vec::new(),
+            witness_quorum: 0,
+            tsa_url: None,
+            ots_calendars: Vec::new(),
+            verify_every: self.verify_every,
+            agent_read_rows_per_day: self.agent_read_rows_per_day,
+            agent_read_bytes_per_day: self.agent_read_bytes_per_day,
+            quota: self.quota,
+            allow_sql: self.allow_sql,
+            assistant: self.assistant,
+            assistant_stand_in: self.assistant_stand_in.clone(),
+            features: self.features.clone(),
+            memory_budget: self.memory_budget,
+            threads: self.threads,
+            temp_budget: self.temp_budget,
+            disk_reserve: self.disk_reserve,
+            min_workbook_memory: self.min_workbook_memory,
+            idle_timeout: self.idle_timeout,
+            profiles: self.profiles.clone(),
+            python_runtime: self.python_runtime.clone(),
+            python_isolation: self.python_isolation.clone(),
+            python_limits: self.python_limits,
+            start_queue_timeout: self.start_queue_timeout,
+            view_ttl: self.view_ttl,
+            shutdown_grace: self.shutdown_grace,
+            stage_hook: None,
+            max_message_bytes: self.max_message_bytes,
+            max_upload_bytes: self.max_upload_bytes,
+            max_workbook_bytes: self.max_workbook_bytes,
+            backups_kept: self.backups_kept,
+            backup_interval: self.backup_interval,
+            backup_dir: None,
+            backup_every: None,
+            backup_s3: None,
+            request_timeout: self.request_timeout,
+            job_timeout: self.job_timeout,
+            outbox_pause_bytes: self.outbox_pause_bytes,
+            outbox_max_bytes: self.outbox_max_bytes,
+            metrics_token: None,
+        }
+    }
+
     pub fn new(data_dir: impl Into<PathBuf>) -> Config {
         Config {
             data_dir: data_dir.into(),
             sheet_copy_rows: crate::ws::SHEET_COPY_ROWS,
             auth: crate::auth::AuthConfig::default(),
+            cluster: None,
+            control_db: None,
+            control_schema: None,
+            notify_webhook: None,
+            anchor_url: None,
+            log_origin: None,
+            checkpoint_every: Duration::from_secs(60),
+            seal_every: Duration::from_secs(3600),
+            witnesses: Vec::new(),
+            witness_quorum: 0,
+            tsa_url: None,
+            ots_calendars: Vec::new(),
+            verify_every: Some(Duration::from_secs(3600)),
+            agent_read_rows_per_day: DEFAULT_AGENT_READ_ROWS,
+            agent_read_bytes_per_day: DEFAULT_AGENT_READ_BYTES,
             quota: crate::quota::QuotaLimits::default(),
             allow_sql: true,
+            assistant: true,
+            assistant_stand_in: None,
+            features: Vec::new(),
             memory_budget: None,
             threads: None,
             temp_budget: None,
@@ -1010,6 +1203,9 @@ impl Config {
             max_workbook_bytes: None,
             backups_kept: 5,
             backup_interval: Duration::from_secs(60),
+            backup_dir: None,
+            backup_every: None,
+            backup_s3: None,
             request_timeout: Duration::from_secs(30),
             job_timeout: Duration::from_secs(3600),
             outbox_pause_bytes: 16 << 20,
@@ -1100,6 +1296,10 @@ impl Downloads {
 
 pub struct AppState {
     pub config: Config,
+    /// Requests per client to the public receipt page's data (governance/verify.rs).
+    pub verify_limiter: crate::governance::verify::Limiter,
+    /// Tries of lake connections, per person (`lake::routes`).
+    pub lake_tests: crate::governance::verify::Limiter,
     pub uploads: Mutex<HashMap<String, Upload>>,
     pub controller: Controller,
     /// Identities, roles and sessions.
@@ -1115,10 +1315,14 @@ pub struct AppState {
     /// Online backups: one at a time, and when the last one finished (SEC.11).
     pub backup_running: Mutex<()>,
     pub last_backup: Mutex<Option<std::time::Instant>>,
+    /// The last online backup attempts and the schedule (`--backup-every`).
+    pub backup_status: Mutex<crate::backup::BackupStatus>,
     /// Open WebSocket sessions (for `/api/admin/sessions`).
     pub sessions: Mutex<HashMap<u64, crate::ws::SessionInfo>>,
     /// Exported query results waiting to be downloaded.
     pub downloads: Arc<Downloads>,
+    /// Conversations with the built-in assistant.
+    pub assistant: crate::governance::assistant::Chats,
     /// The Python runtime workers run in (phase 8), and why there is none when one was
     /// configured but cannot run.
     pub python: Option<Arc<crate::python::PythonRuntime>>,
@@ -1149,6 +1353,24 @@ pub fn allowed_dirs(data_dir: &Path, workbook: &str, temp: &Path) -> Result<Vec<
         std::fs::create_dir_all(d)?;
     }
     Ok(dirs)
+}
+
+/// Put `file` into the empty directory `dir` under its own name: a hard link when both are on
+/// one file system (nothing is copied), else a copy. The name keeps its extension, so the
+/// import picks the right reader and table name. Returns `(staged file, dir)`.
+pub fn stage_file(dir: &Path, file: &Path) -> Result<(PathBuf, PathBuf)> {
+    let name = file.file_name().ok_or_else(|| anyhow!("{} is not a file", file.display()))?;
+    if !file.is_file() {
+        bail!("{} is not a file", file.display());
+    }
+    let staged = dir.join(name);
+    if std::fs::hard_link(file, &staged).is_err() {
+        if let Err(e) = std::fs::copy(file, &staged) {
+            let _ = std::fs::remove_dir_all(dir);
+            bail!("reading {}: {e}", file.display());
+        }
+    }
+    Ok((staged, dir.to_path_buf()))
 }
 
 /// A new id for a workbook, upload, export or download: 64 random bits from the operating
@@ -1205,6 +1427,7 @@ pub fn fault_at(point: &'static str, path: &Path) -> Result<()> {
 
 impl AppState {
     pub fn new(config: Config) -> Result<Shared> {
+        crate::tls::install();
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         let control = config.data_dir.join(".control");
@@ -1289,11 +1512,42 @@ impl AppState {
         if !fixed.is_empty() {
             tracing::info!("marked {} allocation(s) from a previous run as lost", fixed.len());
         }
-        let store = crate::auth::Store::open(&control.join("control.duckdb"))?;
+        let store = match &config.control_db {
+            Some(url) => crate::auth::Store::open_shared(url, config.control_schema.as_deref(), &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
+            // The control database is copied into backups: it may write into --backup-dir too.
+            None => crate::auth::Store::open_keyed(&control.join("control.duckdb"), config.backup_dir.as_slice(), &config.auth.master_key)?,
+        };
+        if let Some(dir) = &config.backup_dir {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating the backup directory {}", dir.display()))?;
+        }
+        let backup_status = crate::backup::BackupStatus::new(&config);
         migrate_to_spaces(&config.data_dir, &store)?;
-        let auth = crate::auth::Auth::new(config.auth.clone(), store)?;
+        let mut auth = crate::auth::Auth::new(config.auth.clone(), store)?;
+        // A key rotation that stopped half way is finished (or undone) before the keys load.
+        crate::governance::signing::finish_pending(&control, &auth.store)?;
+        let mut ledger = crate::governance::ledger::Ledger::open(&control)?;
+        let fallback = ledger.origin().to_string();
+        ledger.set_origin(crate::governance::tlog::resolve_origin(&auth.store, config.log_origin.as_deref(), config.auth.public_url.as_deref(), &fallback)?);
+        ledger.set_previous(crate::governance::signing::previous(&auth.store)?);
+        // The receipt log covers every receipt, including those written before it existed.
+        let covered = crate::governance::tlog::catch_up(&auth.store)?;
+        if covered > 0 {
+            tracing::info!("the receipt log now covers {covered} earlier receipt(s)");
+        }
+        // Cover receipts written before post-quantum signatures existed (EA.14.7).
+        if let Some(r) = ledger.anchor_history(&auth.store)? {
+            tracing::info!("receipt history up to entry {} is now covered by an ML-DSA signature (entry {})", r.seq.saturating_sub(1), r.seq);
+        }
+        auth.ledger = Some(ledger);
+        auth.wid = Some(crate::governance::broker::Wid::open(&control)?);
+        auth.tickets = Some(crate::auth::tickets::Tickets::open(&control)?);
+        if config.auth.mode == crate::auth::AuthMode::Local && !config.auth.trust_loopback {
+            auth.local = Some(crate::auth::local::LocalAuth::new(&control)?);
+        }
         Ok(Arc::new(AppState {
             config,
+            verify_limiter: Default::default(),
+            lake_tests: Default::default(),
             uploads: open_uploads(),
             controller,
             auth,
@@ -1304,8 +1558,10 @@ impl AppState {
             shutting_down: AtomicBool::new(false),
             backup_running: Mutex::new(()),
             last_backup: Mutex::new(None),
+            backup_status: Mutex::new(backup_status),
             sessions: Mutex::new(HashMap::new()),
             downloads: Arc::new(Downloads::default()),
+            assistant: Default::default(),
             python,
             python_problem,
             metrics,
@@ -1387,6 +1643,15 @@ impl AppState {
         self.config.data_dir.join(kind).join(workbook)
     }
 
+    /// Stage a file named on the command line (`alephgrid file.csv`) the way an upload is
+    /// staged: the server, not the engine, reads it, into a fresh directory under the
+    /// workbook's upload directory, the only place its engine may read files. The engine then
+    /// imports it from there; external access stays off. Returns the staged file and its
+    /// directory (remove the directory once the import is done).
+    pub fn stage_local_file(&self, workbook: &str, file: &Path) -> Result<(PathBuf, PathBuf)> {
+        stage_file(&self.scratch_dir(UPLOADS, workbook)?, file)
+    }
+
 
     // ------------------------------------------------------------- workbooks
 
@@ -1443,7 +1708,25 @@ impl AppState {
             profile: None,
         };
         write_meta(&dir, &meta)?;
+        self.place_local(&id);
         self.get(&id)
+    }
+
+    /// Record that a workbook lives on this node, so the other nodes of a cluster that share
+    /// the control database send its requests here (checklist 11.03).
+    pub fn place_local(&self, id: &str) {
+        if let (Some(c), Some(_)) = (&self.config.cluster, &self.config.control_db) {
+            if let Err(e) = self.auth.store.place(id, &c.node) {
+                tracing::warn!("cluster: could not record workbook {id} on this node: {e:#}");
+            }
+        }
+    }
+
+    /// Forget that a workbook lives here (it was purged).
+    pub fn unplace_local(&self, id: &str) {
+        if let (Some(c), Some(_)) = (&self.config.cluster, &self.config.control_db) {
+            let _ = self.auth.store.unplace(id, &c.node);
+        }
     }
 
     /// The live handle of a workbook, starting an allocation for it if needed.
@@ -1602,12 +1885,15 @@ impl AppState {
 
     /// Copy workbook `id`'s database (open as `handle`) to `target` from one snapshot and
     /// return its revision. The database may only write its own scratch directories (4.07):
-    /// copy there, then move the file to `target`.
+    /// copy there, then move the file to `target` (copied when `target` is on another file
+    /// system, such as a `--backup-dir` volume).
     pub fn snapshot_to(&self, handle: &WorkbookHandle, id: &str, target: &Path) -> Result<u64> {
         let scratch = self.scratch_dir(EXPORTS, id)?;
         let staged = scratch.join(DB_FILE);
         let copied = handle.with_reader(|r| r.backup_to(&staged)).and_then(|rev| {
-            std::fs::rename(&staged, target)?;
+            if std::fs::rename(&staged, target).is_err() {
+                alephgrid_core::storage::copy_durably(&staged, target)?;
+            }
             Ok(rev)
         });
         let _ = std::fs::remove_dir_all(&scratch);
@@ -1634,7 +1920,7 @@ impl AppState {
             let _ = std::fs::remove_dir_all(&dir);
             return Err(e);
         }
-        let t = now();
+        let (t, changed) = (now(), src_meta.updated_at);
         let meta = WorkbookMeta {
             id: new.clone(),
             name: format!("Copy of {}", src_meta.name),
@@ -1646,6 +1932,8 @@ impl AppState {
             ..src_meta
         };
         write_meta(&dir, &meta)?;
+        crate::preview::copy(&self.workbook_dir(id), changed, &dir, t);
+        self.place_local(&new);
         Ok(meta)
     }
 
@@ -1667,6 +1955,48 @@ impl AppState {
             .and_then(|_| self.move_to_trash(id, &dir));
         self.controller.unblock(id);
         result
+    }
+
+    /// Close a workbook and move its directory (live or in the trash) out of this server's
+    /// data directory into `to/<id>` (moving an organization to another realm, EA.8.3).
+    /// Returns whether it was in the trash.
+    pub fn move_workbook_out(&self, id: &str, to: &Path) -> Result<bool> {
+        if !valid_id(id) {
+            bail!("invalid workbook id");
+        }
+        let (dir, trashed) = if self.workbook_dir(id).join(META_FILE).exists() { (self.workbook_dir(id), false) } else { (self.trash_dir().join(id), true) };
+        if !dir.join(META_FILE).exists() {
+            bail!("workbook {id} not found");
+        }
+        if !self.controller.block(id) {
+            bail!("workbook {id} is busy being deleted or moved");
+        }
+        let result = (|| -> Result<()> {
+            if !trashed {
+                self.controller.stop(id, &operation_id("move"), StopReason::Deleted)?;
+            }
+            std::fs::create_dir_all(to)?;
+            std::fs::rename(&dir, to.join(id)).with_context(|| format!("moving workbook {id}"))?;
+            Ok(())
+        })();
+        self.controller.unblock(id);
+        self.unplace_local(id);
+        result.map(|_| trashed)
+    }
+
+    /// Take in a workbook directory moved from another realm (see
+    /// [`AppState::move_workbook_out`]).
+    pub fn adopt_workbook(&self, from: &Path, id: &str, trashed: bool) -> Result<()> {
+        let target = if trashed { self.trash_dir().join(id) } else { self.workbook_dir(id) };
+        if target.exists() {
+            bail!("a workbook with id {id} already exists here");
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::rename(from, &target).with_context(|| format!("adopting workbook {id}"))?;
+        self.place_local(id);
+        Ok(())
     }
 
     fn move_to_trash(&self, id: &str, dir: &Path) -> Result<()> {
@@ -1718,6 +2048,7 @@ impl AppState {
         meta.deleted_at = None;
         write_meta(&from, &meta)?;
         std::fs::rename(&from, &to)?;
+        self.place_local(id);
         Ok(meta)
     }
 
@@ -1733,9 +2064,15 @@ impl AppState {
                     bail!("workbook {id} is not in the trash");
                 }
                 std::fs::remove_dir_all(dir)?;
+                self.unplace_local(id);
             }
             None => {
                 if self.trash_dir().exists() {
+                    if let Ok(entries) = std::fs::read_dir(self.trash_dir()) {
+                        for e in entries.flatten() {
+                            self.unplace_local(&e.file_name().to_string_lossy());
+                        }
+                    }
                     std::fs::remove_dir_all(self.trash_dir())?;
                 }
             }
@@ -1756,6 +2093,28 @@ impl AppState {
     }
 
     // ---------------------------------------------------------------- spaces
+
+    /// The name of a workbook (live, closed or in the trash), if it exists.
+    pub fn workbook_name(&self, id: &str) -> Option<String> {
+        if !valid_id(id) {
+            return None;
+        }
+        if let Some(h) = self.controller.handle(id) {
+            return Some(h.meta.lock().unwrap().name.clone());
+        }
+        let dir = self.workbook_dir(id);
+        let meta = if dir.join(META_FILE).exists() { read_meta(&dir) } else { read_meta(&self.trash_dir().join(id)) };
+        meta.ok().map(|m| m.name)
+    }
+
+    /// Whether the workbook is in the trash or deleted (on this node, unless other nodes hold
+    /// workbooks too).
+    pub fn workbook_is_gone(&self, id: &str) -> bool {
+        if !valid_id(id) || self.workbook_dir(id).join(META_FILE).exists() {
+            return false;
+        }
+        self.trash_dir().join(id).exists() || self.config.cluster.is_none()
+    }
 
     /// The space a workbook (live, closed or in the trash) belongs to.
     pub fn workbook_space(&self, id: &str) -> Result<String> {
@@ -1964,4 +2323,23 @@ pub fn read_meta(dir: &Path) -> Result<WorkbookMeta> {
 
 pub fn write_meta(dir: &Path, meta: &WorkbookMeta) -> Result<()> {
     crate::runtime::write_durably(&dir.join(META_FILE), &serde_json::to_vec_pretty(meta)?)
+}
+
+#[cfg(test)]
+mod staging_tests {
+    #[test]
+    fn a_file_from_the_command_line_is_staged_under_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("orders.csv");
+        std::fs::write(&src, "a,b\n1,2\n").unwrap();
+        let scratch = dir.path().join(".uploads").join("wb").join("x");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let (staged, d) = super::stage_file(&scratch, &src).unwrap();
+        assert_eq!(staged, scratch.join("orders.csv"));
+        assert_eq!(std::fs::read_to_string(&staged).unwrap(), "a,b\n1,2\n");
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(src.exists(), "removing the staged copy leaves the original");
+        std::fs::create_dir_all(&scratch).unwrap();
+        assert!(super::stage_file(&scratch, dir.path()).is_err(), "a directory is not a file");
+    }
 }

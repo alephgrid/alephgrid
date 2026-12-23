@@ -42,7 +42,9 @@ Until binaries ship, you can [build from source](../../docs/getting-started/) in
 (plus one DuckDB compile):
 
 ```bash
-git clone https://github.com/alephgrid/alephgrid && cd alephgrid
+git clone \
+  https://github.com/alephgrid/alephgrid
+cd alephgrid
 (cd web && npm install && npm run build)
 cargo build --release
 ./target/release/alephgrid --demo-rows 10000000

@@ -1,0 +1,84 @@
+/* Header, footer, column letters and buttons: the parts every page shares, docs included. */
+.across{display:grid;grid-template-columns:minmax(var(--rail),1fr) minmax(0,1296px) minmax(var(--rail),1fr)}
+.icon{width:16px;height:16px;flex:none}
+.skip{position:absolute;left:-999px;top:8px;background:var(--solid);color:var(--solid-ink);padding:8px 16px;border-radius:var(--r);z-index:50}
+.skip:focus{left:16px}
+
+.btn{display:inline-flex;align-items:center;justify-content:center;height:40px;padding:0 18px;border-radius:var(--r);font:500 15px/1 var(--sans);text-decoration:none;border:1px solid var(--line-2);background:transparent;color:var(--ink);cursor:pointer;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}
+.btn:hover{background:var(--hover)}
+.btn.solid{background:var(--solid);border-color:var(--solid);color:var(--solid-ink)}.btn.solid:hover{background:var(--solid-hover);border-color:var(--solid-hover)}
+.btn.sm{height:32px;padding:0 14px;font-size:14px}
+
+.top{position:sticky;top:0;z-index:20;background:var(--bg);font:400 16px/24px var(--sans);color:var(--ink)}
+.top ul,.footer ul{list-style:none;margin:0;padding:0}
+.nav{grid-column:2;height:var(--nav);display:flex;align-items:center;gap:32px;padding:0 var(--inset);min-width:0}
+.brand{display:block;flex:none}.brand img{display:block;width:129px;height:28px;max-width:none}
+:root[data-theme=light] :is(.logo-dark,.only-dark),:root:not([data-theme=light]) :is(.logo-light,.only-light){display:none}
+.nav nav>ul{display:flex;gap:24px;font-size:14px;color:var(--ink-2)}
+.nav a{text-decoration:none}.nav a:not(.btn,.ver){color:inherit}
+.nav nav>ul a:hover,.nav nav>ul a[aria-current]{color:var(--ink)}
+.nav nav>ul a{position:relative;display:block;padding:8px;margin-inline:-8px;transition:color .15s}.nav nav>ul a[aria-current]::after{content:"";position:absolute;inset:auto 8px 0;height:1px;background:var(--ink)}
+.nav a.ver{margin-left:-20px;font:400 12px/24px var(--mono);letter-spacing:-.02em;color:var(--ink-3)}.nav a.ver:hover{color:var(--ink)}
+.nav .end{margin-left:auto;display:flex;align-items:center;gap:20px;font-size:14px;color:var(--ink-2);min-width:0}
+.nav .gh{display:inline-flex;align-items:center;gap:8px;padding:8px 0}.nav .gh:hover{color:var(--ink)}
+.iconbtn{display:grid;place-items:center;flex:none;width:32px;height:32px;padding:0;border:1px solid var(--line-2);border-radius:var(--r);background:none;color:var(--ink-2);cursor:pointer}
+.iconbtn:hover{color:var(--ink);background:var(--hover)}
+:root[data-theme=light] .iconbtn .sun,:root:not([data-theme=light]) .iconbtn .moon{display:none}
+.menu{display:none}
+
+.strip{border-block:1px solid var(--line);background:var(--raise)}
+.strip .name{height:var(--strip);display:flex;align-items:center;justify-content:flex-end;padding-right:8px;letter-spacing:-.03em;font:400 11px/1 var(--mono);color:var(--ink-2);font-variant-numeric:tabular-nums;overflow:hidden}
+/* Each letter carries the rule on its left, so the rules of the page below stand under them. */
+.cols{grid-column:2;display:grid;grid-template-columns:repeat(12,1fr);border-right:1px solid var(--line)}
+.cols span,.past span{height:var(--strip);display:grid;place-items:center;font-size:11px;line-height:1;color:var(--ink-3);border-left:1px solid var(--line)}
+.past span:first-child{border-left:0}
+.past{display:flex;overflow:hidden}.past span{flex:0 0 72px}
+.gutter{overflow:hidden}
+.gutter span{display:flex;align-items:center;justify-content:flex-end;height:var(--row);padding-right:10px;font:400 11px/1 var(--sans);color:var(--ink-3);font-variant-numeric:tabular-nums;border-bottom:1px solid var(--line-0)}
+.cols span.on,.gutter span.on{background:var(--accent-row);color:var(--accent)}
+
+.footer{grid-column:2;border:1px solid var(--line);border-bottom:0;font:400 14px/24px var(--sans);color:var(--ink);background:var(--bg)}
+.footer .cols4{display:grid;grid-template-columns:4fr 8fr}
+.footer .who{padding:40px var(--inset);color:var(--ink-2)}
+.footer .who p{margin:16px 0 0;max-width:38ch;text-wrap:pretty}
+.footer .sets{display:grid;grid-template-columns:repeat(4,1fr);border-left:1px solid var(--line)}
+.footer .sets>nav{padding:40px var(--inset);border-left:1px solid var(--line)}.footer .sets>nav:first-child{border-left:0}
+.footer h2{font:500 14px/24px var(--sans);margin:0 0 8px;color:var(--ink)}
+.footer li a{display:inline-block;padding:4px 0;color:var(--ink-2);text-decoration:none}.footer li a:hover{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.footer .base{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 24px;padding:20px var(--inset);border-top:1px solid var(--line);color:var(--ink-3);font-size:13px;line-height:20px}
+.footer .base a{color:var(--ink-2);text-underline-offset:3px;text-decoration-color:var(--ink-3)}.footer .base a:hover{color:var(--ink)}
+
+@media (max-width:1100px){
+  .nav{gap:20px}.nav a.ver{margin-left:-8px}.nav nav>ul{gap:16px}.nav .end{gap:12px}
+  .past span{flex-basis:var(--rail)}
+  .footer .cols4{grid-template-columns:1fr}
+  .footer .who{padding-block:32px}
+  .footer .sets{border-left:0;border-top:1px solid var(--line)}
+}
+@media (max-width:900px){
+  .strip .name,.past,.cols span:nth-child(n+7){display:none}
+  .cols{grid-column:1/-1;grid-template-columns:repeat(6,1fr);border-right:0}.cols span:first-child{border-left:0}
+  .footer{border-inline:0}
+  .nav>nav,.nav .end>.gh,.nav a.ver{display:none}
+  .menu{display:block}
+  .menu summary{list-style:none;width:40px;height:40px;display:grid;place-items:center;border:1px solid var(--line-2);border-radius:var(--r);cursor:pointer;color:var(--ink)}
+  .menu summary::-webkit-details-marker{display:none}
+  /* Open, the menu fills the screen below the header, as it does in the docs. */
+  body:has(.menu[open]){overflow:hidden}
+  .menu nav{position:fixed;inset:calc(var(--nav) + 1px) 0 0;overflow-y:auto;overscroll-behavior:contain;background:var(--bg);box-shadow:0 -1px 0 var(--line);padding:12px var(--inset) 32px}
+  .menu nav a{display:block;padding:14px 0;color:var(--ink);font-size:18px;line-height:28px;border-bottom:1px solid var(--line)}
+  .menu nav .themebtn{margin-top:20px}
+  .nav .end>.themebtn{display:none}
+  .menu nav a:hover{color:var(--ink-2)}.menu nav a[aria-current]{color:var(--accent)}
+  .nav .end{gap:8px;position:static}.nav .btn.sm{height:40px}.iconbtn{width:40px;height:40px}
+  .footer .sets>nav{padding-block:28px}
+}
+@media (max-width:560px){
+  .footer .sets{grid-template-columns:1fr 1fr}.footer .sets>nav:nth-child(3){border-left:0}.footer .sets>nav:nth-child(n+3){border-top:1px solid var(--line)}
+}
+/* The menu button: two lines, and a cross while the menu is open. */
+.lines .x,.menu[open] .lines .eq,button:has(~ :popover-open) .lines .eq{display:none}
+.menu[open] .lines .x,button:has(~ :popover-open) .lines .x{display:inline}
+/* A short window, such as a zoomed page or a phone on its side: the header scrolls away. */
+@media (max-height:500px){.top{position:static}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important;scroll-behavior:auto!important}}

@@ -4,7 +4,7 @@
 
 import { expect, test, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { Server } from "./server";
+import { Server, menuCommand } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -50,8 +50,8 @@ test("the header filter lists every value with its count and filters the whole t
   await pop.getByRole("button", { name: "Apply" }).click();
   await expect(pop).toBeHidden();
   await expect(grid).toBeFocused();
-  await expect(page.locator(".footer")).toContainText(`${(expected("south") + expected("")).toLocaleString()} rows`);
-  await expect(page.locator(".chips")).toContainText("region is");
+  await expect(page.locator(".footer")).toContainText(`${(expected("south") + expected("")).toLocaleString()} of ${N.toLocaleString()} rows`);
+  await expect(page.locator(".row-count").last()).toHaveAttribute("title", /region is/);
   // Reopened, it remembers the choice; Clear removes the filter.
   await page.keyboard.press("Alt+ArrowDown");
   await expect(list.locator(".fp-item", { hasText: "north" }).getByRole("checkbox")).not.toBeChecked();
@@ -67,18 +67,22 @@ test("the header filter lists every value with its count and filters the whole t
   await expect(page.locator(".footer")).toContainText(`${N.toLocaleString()} rows`);
 });
 
-test("first run: a dismissible guide, sample data in the empty state, and nothing the server turned off", async ({ page }) => {
+test("first run: tips under Help, sample data in the empty state, and nothing the server turned off", async ({ page }) => {
   const wb = await server.createWorkbook("First run");
   await page.goto(`${server.url}/w/${wb}`);
-  const guide = page.getByRole("region", { name: "Getting started" });
-  await expect(guide).toBeVisible();
-  await expect(guide).toContainText("Alt");
-  await expect(page.getByRole("button", { name: "Try sample data (1M flights)" })).toBeVisible();
-  await guide.getByRole("button", { name: "Got it" }).click();
-  await expect(guide).toBeHidden();
-  await page.reload();
+  // Nothing lies over the grid until it is asked for.
+  const guide = page.getByRole("dialog", { name: "Tips for this workbook" });
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await expect(page.getByRole("region", { name: "Getting started" })).toHaveCount(0);
+  await expect(guide).toHaveCount(0);
+  await menuCommand(page, "Help", "Tips for this workbook");
+  await expect(guide).toContainText("Filter or sort a column");
+  await guide.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(guide).toHaveCount(0);
+  // The empty workbook offers its ways to start.
+  await expect(page.getByRole("heading", { name: "This workbook is empty" })).toBeVisible();
+  const empty = page.getByRole("tabpanel");
+  await expect(empty.getByRole("button", { name: "Get data", exact: true })).toBeVisible();
+  await expect(empty.getByRole("button", { name: "Sample: US flights" })).toBeVisible();
 });
 
 test("with SQL turned off, no SQL control is shown", async ({ page }) => {
@@ -91,7 +95,8 @@ test("with SQL turned off, no SQL control is shown", async ({ page }) => {
     await expect(page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "SQL", exact: true })).toBeHidden();
     await expect(page.getByRole("button", { name: "Start with SQL" })).toHaveCount(0);
     // Hidden, not merely disabled: the visible text never mentions SQL.
-    expect(await page.getByRole("region", { name: "Getting started" }).innerText()).not.toContain("SQL");
+    await menuCommand(page, "Help", "Tips for this workbook");
+    expect(await page.getByRole("dialog", { name: "Tips for this workbook" }).innerText()).not.toContain("SQL");
   } finally {
     await off.dispose();
   }

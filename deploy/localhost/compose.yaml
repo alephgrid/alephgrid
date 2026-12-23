@@ -24,9 +24,14 @@ services:
       ALEPHGRID_AUTH: local
       ALEPHGRID_UNSAFE_NO_AUTH: "true"
       ALEPHGRID_PUBLIC_URL: http://localhost:7878
+      # A daily backup into its own volume, the newest 7 kept (docs/OPERATIONS.md, "Backups").
+      ALEPHGRID_BACKUP_DIR: /backups
+      ALEPHGRID_BACKUP_EVERY: 1d
+      ALEPHGRID_BACKUP_KEEP: "7"
     volumes:
       # A named volume: created owned by the server's user (uid 10001), nothing to set up.
       - alephgrid-data:/data
+      - alephgrid-backups:/backups
       # Or a folder of yours; it must belong to uid 10001 first:
       #   mkdir -p ~/alephgrid-data && sudo chown -R 10001:10001 ~/alephgrid-data
       # - ~/alephgrid-data:/data
@@ -46,3 +51,4 @@ networks:
 
 volumes:
   alephgrid-data: {}
+  alephgrid-backups: {}

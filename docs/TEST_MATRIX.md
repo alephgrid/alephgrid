@@ -601,7 +601,7 @@ The scope is [FORMULA_CATALOG.md](FORMULA_CATALOG.md), not full spreadsheet cert
 
 | Area | Evidence |
 |---|---|
-| Initial F.01 manifest | `E/catalog.rs::catalog_registry_and_metadata_match_the_pinned_engine`: 562 unique names, pinned dependency/version, exact registry status, table-status boundary and metadata requirements. |
+| Initial F.01 manifest | `E/catalog.rs::catalog_registry_and_metadata_match_the_pinned_engine`: 602 unique names, pinned dependency/version, exact registry status (registered, not available, not registered), table-status boundary and metadata requirements. |
 | F.02 baseline | `catalog_examples_match_independent_expectations`: 44 hand-calculated P0 examples evaluated through real Alephgrid sheets and checked again after reopening. |
 | Lookup boundary cases | `lookup_modes_errors_and_source_changes_have_golden_results`: duplicate reverse selection, missing/default, approximate next-larger, wildcards, index/range errors, recalculation and undo/reopen. |
 | Initial F.03 completion | `W/catalog.spec.ts`: built-in Tab insertion and actual range-based lookup, ordinary/quoted text suppression, persistence and no sheet completion in table context. Existing `functions.spec.ts` covers custom function completion and publishing/version changes. |
@@ -662,7 +662,8 @@ independent engine (differential tests), never from the code under test.
 
 | Requirement | Evidence |
 |---|---|
-| **F.T01** golden values per function and mode | `tests::catalog::certification_cases_match_independent_expectations` (351 cases: 44 P0 and 32 P1 functions, 344 verified, 7 known gaps that fail if they change), `catalog_examples_match_independent_expectations` (76) |
+| **F.T01** golden values per function and mode | `tests::catalog::certification_cases_match_independent_expectations` (351 cases: 44 P0 and 32 P1 functions, 347 verified, 4 known gaps that fail if they change), `catalog_examples_match_independent_expectations` (76) |
+| every function the engine knows | `tests::scoreboard` (2,432 cases for 546 functions, and the 28 names that always refuse; the result is [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md)). It reports a wrong result and does not fail. `scoreboard_added_functions_in_formulas` checks our own functions as typed and through an XLSX file; `scoreboard_names_are_in_the_formula_help` checks the help |
 | missing and duplicate keys, first/last matches | catalog XLOOKUP/VLOOKUP/MATCH cases; `table_lookups_agree_with_the_sheet_engine`, `tests::table_formulas` duplicates |
 | wildcard escapes | catalog `a~*b` cases, `approximate_and_wildcard_lookups_agree_with_the_sheet_engine` (`~*`), COUNTIFS `a~*b` |
 | mixed types, blanks, errors | coercion matrix (156 cases over typed F1:G8), `sheet_cells_agree_with_the_sheet_engine` (7 kinds of cell value) |

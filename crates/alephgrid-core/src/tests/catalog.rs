@@ -45,11 +45,19 @@ fn catalog_registry_and_metadata_match_the_pinned_engine() {
     let lang = ironcalc::base::language::get_default_language();
     let mut names = BTreeSet::new();
     let entries = c["functions"].as_array().unwrap();
-    assert_eq!(entries.len(), 562, "review catalog changes explicitly");
+    assert_eq!(entries.len(), 602, "review catalog changes explicitly");
     for f in entries {
         let name = f["name"].as_str().unwrap();
         assert!(names.insert(name), "duplicate {name}");
-        assert_eq!(lang.functions.lookup(name).is_some(), f["sheet_status"] == "registered", "registry drift: {name}");
+        // The engine also knows functions that it always refuses, because they need the network
+        // or another program.
+        let refused = ironcalc::base::ExtraFunction::lookup(name).is_some_and(|x| x.refusal().is_some());
+        let status = match lang.functions.lookup(name) {
+            Some(_) if refused => "not_available",
+            Some(_) => "registered",
+            None => "not_registered",
+        };
+        assert_eq!(f["sheet_status"], status, "registry drift: {name}");
         if f["table_status"] == "supported" {
             // Each cited test exists and exercises the function in a table formula.
             let evidence = f["table_evidence"].as_array().unwrap();
@@ -101,10 +109,10 @@ fn certification_cases_match_independent_expectations() {
         .flat_map(|f| f["verification_cases"].as_array().unwrap()).collect();
     assert_eq!(cases.len(), 351, "review certification case changes explicitly");
     assert_eq!(cases.iter().filter(|c| c["group"] == "coercion").count(), 156);
-    assert_eq!(cases.iter().filter(|c| c["status"] == "verified").count(), 344);
+    assert_eq!(cases.iter().filter(|c| c["status"] == "verified").count(), 347);
     let gaps: BTreeSet<_> = cases.iter().filter(|c| c["status"] == "known_gap")
         .map(|c| c["id"].as_str().unwrap()).collect();
-    assert_eq!(gaps, BTreeSet::from(["day-c01", "day-c02", "month-c01", "year-c01", "take-03", "textafter-03", "textbefore-03"]),
+    assert_eq!(gaps, BTreeSet::from(["day-c01", "day-c02", "month-c01", "year-c01"]),
         "changing the known-gap set requires review of the desired-result regressions");
     let mut ids = BTreeSet::new();
     for (row, case) in cases.iter().enumerate() {
@@ -265,7 +273,7 @@ fn lookup_modes_errors_and_source_changes_have_golden_results() {
     t.wb.with_sheets(|s| s.set(0, &[sheet_input(2, 1, "35")])).unwrap();
     assert_eq!(cell_text(&t.wb, 0, 0, 3).as_deref(), Some("35"));
     assert_eq!(cell_text(&t.wb, 0, 11, 3).as_deref(), Some("55"));
-    t.wb.with_sheets(|s| s.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(cell_text(&t.wb, 0, 0, 3).as_deref(), Some("30"));
     t.reopen();
     assert_eq!(cell_text(&t.wb, 0, 11, 3).as_deref(), Some("50"));

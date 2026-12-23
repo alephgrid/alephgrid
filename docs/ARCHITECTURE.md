@@ -143,6 +143,7 @@ the same DuckDB file, so a workbook is still one file you can copy or back up.
   B of `_rf_links`, and every commit recomputes the table cells whose inputs changed, in rounds,
   inside the same transaction, after refusing circular references across both engines. See
   [sheet cells that read tables](TABLE_FORMULAS.md#sheet-cells-that-read-tables).
+* `.ods` files are read and written through the same path (`ods.rs`): they become an `.xlsx` first.
 * `.xlsx` import and export use the `ironcalc` crate's reader and writer. Importing
   into an empty workbook adopts the model with its styles; otherwise cell inputs
   are copied into new sheets.

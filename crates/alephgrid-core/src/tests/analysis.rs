@@ -81,9 +81,9 @@ fn replace_preview_apply_undo_restart_and_conflicts() {
     assert!(t.wb.replace_apply(&spec, p.sample.revision).is_err());
     let p = t.wb.replace_preview(&spec).unwrap();
     let applied = t.wb.replace_apply(&spec, p.sample.revision).unwrap();
-    t.wb.sql_change("UPDATE sales SET region='new' WHERE id=2", &[]).unwrap();
+    t.wb.sql_change("UPDATE sales SET region='new' WHERE id=1", &[]).unwrap();
     assert!(t.wb.replace_undo(applied.undo_revision).is_err());
-    assert_eq!(scalar(&t.wb, "SELECT region FROM sales WHERE id=2"), json!("new"));
+    assert_eq!(scalar(&t.wb, "SELECT min(region) FROM sales WHERE id=1"), json!("new"));
 }
 #[test]
 fn validation_and_faults_leave_state_unchanged() {
@@ -123,12 +123,26 @@ fn presentation_persists_and_bounds_are_enforced() {
         frozen: 1,
         formats: std::collections::BTreeMap::from([(
             "amount".into(),
-            DisplayFormat { kind: DisplayKind::Number, decimals: 2, locale: "de-DE".into(), timezone: "UTC".into() },
+            DisplayFormat { kind: DisplayKind::Number, decimals: 2, locale: "de-DE".into(), timezone: "UTC".into(), plain: false, symbol: None },
         )]),
         rules: vec![ColorRule { column: "amount".into(), condition: Condition::Greater, value: 20.0, color: "green".into() }],
     };
-    t.wb.save_presentation("sales", p).unwrap();
+    t.wb.save_presentation("sales", p.clone()).unwrap();
+    // A currency is a format with a symbol, for display only.
+    let money = |symbol: Option<&str>, column: &str| {
+        let mut p = p.clone();
+        let f = DisplayFormat { kind: DisplayKind::Currency, symbol: symbol.map(Into::into), ..p.formats["amount"].clone() };
+        p.formats = std::collections::BTreeMap::from([(column.into(), f)]);
+        p
+    };
+    for symbol in [None, Some("€"), Some("CHF"), Some("₹"), Some("$")] {
+        t.wb.save_presentation("sales", money(symbol, "amount")).unwrap();
+    }
+    for symbol in ["", "12", "-", "a b", "<b>", "toolong"] {
+        assert!(t.wb.save_presentation("sales", money(Some(symbol), "amount")).is_err(), "{symbol:?}");
+    }
     t.reopen();
+    assert_eq!(t.wb.presentation("sales").unwrap().formats["amount"].symbol.as_deref(), Some("$"));
     assert_eq!(t.wb.presentation("sales").unwrap().frozen, 1);
     let mut p = t.wb.presentation("sales").unwrap();
     p.frozen = 9;
@@ -195,4 +209,23 @@ fn schema_drift_is_explicit_and_presentation_keeps_a_visible_column() {
     t.wb.drop_column("sales", "amount").unwrap();
     assert!(t.wb.presentation("sales").unwrap().hidden.is_empty());
     assert!(t.wb.analyze(&a.spec).unwrap_err().to_string().contains("unknown column"));
+}
+
+#[test]
+fn different_values_are_counted_once_in_summaries_and_reports() {
+    let t = fixture();
+    let spec = AnalysisSpec::Summary { table: "sales".into(), groups: vec!["region".into()], aggregate: Aggregate::CountDistinct, value: Some("id".into()), pivot: None };
+    let mut rows = t.wb.analyze(&spec).unwrap().result.rows;
+    rows.sort_by_key(|r| r[0].to_string());
+    // north: 1, 1; south: 2 and no value; no region: 3.
+    assert_eq!(rows, vec![vec![json!("north"), json!(1)], vec![json!("south"), json!(1)], vec![json!(null), json!(1)]]);
+    let AnalysisSpec::Summary { table, aggregate, value, .. } = spec else { unreachable!() };
+    let pivot = Some(Pivot { column: "region".into(), values: vec![Some("north".into()), Some("south".into())] });
+    let wide = AnalysisSpec::Summary { table: table.clone(), groups: vec![], aggregate, value: Some("amount".into()), pivot };
+    assert_eq!(t.wb.analyze(&wide).unwrap().result.rows, vec![vec![json!(2), json!(2)]]);
+    let measures = vec![crate::reports::Measure { aggregate, value, name: "ids".into() }];
+    let report = AnalysisSpec::Report { table, groups: vec![], measures, calculated: vec![], totals: false, filters: vec![], pivot: None };
+    // Reports end with `row_kind`.
+    assert_eq!(t.wb.analyze(&report).unwrap().result.rows, vec![vec![json!(3), json!("total")]]);
+    assert_eq!(serde_json::to_value(Aggregate::CountDistinct).unwrap(), json!("count_distinct"));
 }

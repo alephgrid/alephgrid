@@ -1,4 +1,4 @@
-use crate::functions::Function;
+use crate::functions::{extra::Shape, Function};
 
 use super::Node;
 
@@ -457,6 +457,25 @@ fn static_analysis_row_column(args: &[Node], is_row: bool) -> StaticResult {
             StaticResult::Scalar => StaticResult::Scalar,
             _ => StaticResult::Unknown,
         },
+    }
+}
+
+/// XLOOKUP gives one value, or a row (or column) of a return range that is wider than the
+/// lookup range (Alephgrid patch).
+fn xlookup_static_result(args: &[Node]) -> StaticResult {
+    let size = |i: usize| match args.get(i)? {
+        Node::RangeKind { row1, column1, row2, column2, .. } => {
+            Some((row2 - row1 + 1, column2 - column1 + 1))
+        }
+        other => match run_static_analysis_on_node(other) {
+            StaticResult::Array(n, m) => Some((n, m)),
+            _ => None,
+        },
+    };
+    match (size(1), size(2)) {
+        (Some((_, 1)), Some((_, m))) if m > 1 => StaticResult::Array(1, m),
+        (Some((1, _)), Some((n, _))) if n > 1 => StaticResult::Array(n, 1),
+        _ => StaticResult::Scalar,
     }
 }
 
@@ -1006,9 +1025,8 @@ fn args_signature_choosecols(arg_count: usize) -> Vec<Signature> {
     if arg_count < 2 {
         return vec![Signature::Error; arg_count];
     }
-    let mut result = vec![Signature::Scalar; arg_count];
-    result[0] = Signature::Vector;
-    result
+    // The numbers can be arrays
+    vec![Signature::Vector; arg_count]
 }
 
 fn args_signature_expand(arg_count: usize) -> Vec<Signature> {
@@ -1036,6 +1054,15 @@ fn args_signature_wrapcols(arg_count: usize) -> Vec<Signature> {
 // Sets signature::Error to all arguments if the number of arguments is incorrect.
 fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signature> {
     match kind {
+        Function::Extra(extra) => (0..arg_count)
+            .map(|i| {
+                if extra.is_scalar_argument(i) {
+                    Signature::Scalar
+                } else {
+                    Signature::Vector
+                }
+            })
+            .collect(),
         Function::And => vec![Signature::Vector; arg_count],
         Function::False => args_signature_no_args(arg_count),
         Function::If => args_signature_scalars(arg_count, 2, 1),
@@ -1158,9 +1185,9 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Right => args_signature_scalars(arg_count, 2, 1),
         Function::Search => args_signature_scalars(arg_count, 2, 1),
         Function::Substitute => args_signature_scalars(arg_count, 3, 1),
-        Function::Regexextract => args_signature_scalars(arg_count, 2, 1),
-        Function::Regexreplace => args_signature_scalars(arg_count, 3, 0),
-        Function::Regextest => args_signature_scalars(arg_count, 2, 0),
+        Function::Regexextract => args_signature_scalars(arg_count, 2, 2),
+        Function::Regexreplace => args_signature_scalars(arg_count, 3, 2),
+        Function::Regextest => args_signature_scalars(arg_count, 2, 1),
         Function::T => args_signature_scalars(arg_count, 1, 0),
         Function::Text => args_signature_scalars(arg_count, 2, 0),
         Function::Textafter => args_signature_textafter(arg_count),
@@ -1301,7 +1328,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Imlog10 => args_signature_scalars(arg_count, 1, 0),
         Function::Imlog2 => args_signature_scalars(arg_count, 1, 0),
         Function::Impower => args_signature_scalars(arg_count, 2, 0),
-        Function::Improduct => args_signature_scalars(arg_count, 2, 0),
+        Function::Improduct => vec![Signature::Scalar; arg_count],
         Function::Imreal => args_signature_scalars(arg_count, 1, 0),
         Function::Imsec => args_signature_scalars(arg_count, 1, 0),
         Function::Imsech => args_signature_scalars(arg_count, 1, 0),
@@ -1309,7 +1336,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Imsinh => args_signature_scalars(arg_count, 1, 0),
         Function::Imsqrt => args_signature_scalars(arg_count, 1, 0),
         Function::Imsub => args_signature_scalars(arg_count, 2, 0),
-        Function::Imsum => args_signature_scalars(arg_count, 2, 0),
+        Function::Imsum => vec![Signature::Scalar; arg_count],
         Function::Imtan => args_signature_scalars(arg_count, 1, 0),
         Function::Convert => args_signature_scalars(arg_count, 3, 0),
         Function::Delta => args_signature_scalars(arg_count, 1, 1),
@@ -1404,7 +1431,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
             }
         }
         Function::N => args_signature_scalars(arg_count, 1, 0),
-        Function::Sheets => args_signature_scalars(arg_count, 0, 1),
+        Function::Sheets => vec![Signature::Vector; arg_count],
         Function::Cell => args_signature_scalars(arg_count, 1, 1),
         Function::Info => args_signature_scalars(arg_count, 1, 1),
         Function::Daverage => vec![Signature::Vector, Signature::Scalar, Signature::Vector],
@@ -1689,6 +1716,11 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
 // Returns the type of the result (Scalar, Array or Range) depending on the arguments
 fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
     match kind {
+        Function::Extra(extra) => match extra.shape() {
+            Shape::One => StaticResult::Scalar,
+            Shape::Arguments(from) => scalar_arguments(args.get(from..).unwrap_or_default()),
+            Shape::Unknown => StaticResult::Unknown,
+        },
         Function::And => StaticResult::Scalar,
         Function::False => StaticResult::Scalar,
         Function::If => scalar_arguments(args),
@@ -1777,7 +1809,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Vstack => StaticResult::Unknown,
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
-        Function::Xlookup => not_implemented(args),
+        Function::Xlookup => xlookup_static_result(args),
         Function::Xmatch => not_implemented(args),
         Function::Trimrange => StaticResult::Unknown,
         Function::Sort => StaticResult::Unknown,
@@ -1814,7 +1846,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Search => scalar_arguments(args),
         Function::Substitute => scalar_arguments(args),
         Function::Regexextract => {
-            if args.len() == 3 {
+            if args.len() >= 3 {
                 StaticResult::Unknown
             } else {
                 not_implemented(args)
@@ -2049,7 +2081,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Sumproduct => StaticResult::Scalar,
         Function::Percentof => StaticResult::Scalar,
         Function::N => scalar_arguments(args),
-        Function::Sheets => scalar_arguments(args),
+        Function::Sheets => StaticResult::Scalar,
         Function::Cell => StaticResult::Unknown,
         Function::Info => StaticResult::Unknown,
         Function::Dget => not_implemented(args),
@@ -2168,8 +2200,9 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Steyx => StaticResult::Scalar,
         Function::Forecast => StaticResult::Scalar,
         Function::ForecastLinear => StaticResult::Scalar,
-        Function::ForecastEts => StaticResult::Scalar,
-        Function::ForecastEtsConfint => StaticResult::Scalar,
+        Function::ForecastEts | Function::ForecastEtsConfint => {
+            scalar_arguments(&args[..args.len().min(1)])
+        }
         Function::ForecastEtsSeasonality => StaticResult::Scalar,
         Function::ForecastEtsStat => StaticResult::Scalar,
         // Spill-returning functions

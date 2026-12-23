@@ -2,7 +2,7 @@
 // grid (resizable, collapsible, maximizable, closable), with their state kept across reloads.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -25,16 +25,19 @@ async function open(page: Page, wb: string): Promise<void> {
 }
 
 const explorer = (page: Page) => page.getByRole("navigation", { name: "Workbook explorer" });
-const explorerToggle = (page: Page) => page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Explorer", exact: true });
+/** The toggle stands in the "More tools" panel, which stays open for a toggle. */
+const explorerToggle = (page: Page) => page.getByRole("group", { name: "More tools" }).getByRole("button", { name: "Explorer", exact: true });
 
 test("the explorer lists the workbook's objects, opens them, and stays open across reloads", async ({ page }) => {
   const wb = await workbook("Explorer");
   await open(page, wb);
   await expect(explorer(page)).toBeHidden();
+  await page.getByRole("button", { name: "More tools", exact: true }).click();
   await expect(explorerToggle(page)).toHaveAttribute("aria-pressed", "false");
 
   await explorerToggle(page).click();
   await expect(explorerToggle(page)).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("Escape");
   await expect(explorer(page).getByRole("button", { name: /^sales/ })).toBeVisible();
   await expect(explorer(page).getByRole("button", { name: /^Plan/ })).toBeVisible();
   await expect(explorer(page).getByRole("button", { name: /^Big sales/ })).toBeVisible();
@@ -58,7 +61,7 @@ test("the explorer lists the workbook's objects, opens them, and stays open acro
 
   // Closed again from the View menu.
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("menuitem", { name: /Explorer/ }).click();
+  await page.getByRole("menuitemradio", { name: /Explorer/ }).click();
   await expect(explorer(page)).toBeHidden();
 });
 
@@ -68,7 +71,7 @@ test("the SQL workspace docks under the grid: resize, maximize, restore and clos
   const grid = page.locator(".grid-wrap");
   const gridBefore = (await grid.boundingBox())!;
 
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const sql = page.getByRole("region", { name: "SQL" });
   await expect(sql).toBeVisible();
   // Docked, not modal: the grid stays visible above it and nothing is aria-modal.
@@ -99,7 +102,7 @@ test("the SQL workspace docks under the grid: resize, maximize, restore and clos
   await sql.getByRole("button", { name: "Close SQL panel" }).click();
   await expect(sql).toBeHidden();
   expect((await grid.boundingBox())!.height).toBeCloseTo(gridBefore.height, 0);
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   await expect(page.getByRole("separator", { name: "Resize SQL panel" })).toHaveAttribute("aria-valuenow", String(before + 10));
   // Escape inside the panel closes it too.
   await page.locator(".sql-editor").focus();
@@ -112,7 +115,7 @@ test("the SQL panel collapses to its title and keeps its draft and result; the e
   await open(page, wb);
   const grid = page.locator(".grid-wrap");
   const full = (await grid.boundingBox())!.height;
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   const sql = page.getByRole("region", { name: "SQL" });
   const editor = page.locator(".sql-editor");
   await editor.fill("SELECT sum(amount) AS total FROM sales");
@@ -134,6 +137,9 @@ test("the SQL panel collapses to its title and keeps its draft and result; the e
   await page.keyboard.press("ArrowUp");
   await expect(grip).toHaveAttribute("aria-valuenow", String(v0 + 16));
 
+  // The panel grew with its editor.
+  const resized = (await grid.boundingBox())!.height;
+
   // Collapsed, only its title bar stays and the grid gets the room back.
   const collapse = sql.getByRole("button", { name: "Collapse SQL panel" });
   await expect(collapse).toHaveAttribute("aria-expanded", "true");
@@ -154,12 +160,12 @@ test("the SQL panel collapses to its title and keeps its draft and result; the e
   await expect(editor).toHaveValue("SELECT sum(amount) AS total FROM sales");
   await expect(page.locator(".result-table tbody td")).toHaveText(["30"]);
   await expect(grip).toHaveAttribute("aria-valuenow", String(v0 + 16));
-  await expect.poll(async () => Math.round((await grid.boundingBox())!.height)).toBe(Math.round(docked));
+  await expect.poll(async () => Math.round((await grid.boundingBox())!.height)).toBe(Math.round(resized));
 
   // Opening SQL again while it is collapsed expands it.
   await sql.getByRole("button", { name: "Collapse SQL panel" }).click();
   await expect(editor).toBeHidden();
-  await page.getByRole("button", { name: "SQL", exact: true }).click();
+  await moreTool(page, "SQL");
   await expect(editor).toBeVisible();
   await expect(page.locator(".result-table tbody td")).toHaveText(["30"]);
 });
@@ -195,15 +201,18 @@ test("at phone width every menu stays reachable and the page does not scroll sid
   const wb = await workbook("Narrow");
   await page.setViewportSize({ width: 390, height: 800 });
   await open(page, wb);
-  const help = page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Help", exact: true });
-  await help.scrollIntoViewIfNeeded();
-  await help.click();
+  // One button opens the list of the menus.
+  const menu = async (name: string) => {
+    await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Menu", exact: true }).click();
+    await page.getByRole("menuitem", { name, exact: true }).click();
+  };
+  await menu("Help");
   await expect(page.getByRole("menuitem", { name: /Keyboard shortcuts/ })).toBeVisible();
   await page.keyboard.press("Escape");
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   // The theme and history stay available from the menus when their top-bar buttons hide.
-  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "View", exact: true }).click();
-  await expect(page.getByRole("menuitem", { name: /Dark theme/ })).toBeVisible();
+  await menu("View");
+  await expect(page.getByRole("menuitemradio", { name: /Dark theme/ })).toBeVisible();
 });
 
 test("the hub shows each workbook's compute, with sleeping as a normal state", async ({ page }) => {
@@ -225,14 +234,14 @@ test("the toolbar appears once the first table opens, and its buttons do not mov
   const wb = await server.createWorkbook("Steady toolbar"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 1 AS id, 'a' AS label" });
   ws.close();
-  // Hold the list of tables: nothing is open yet.
+  // Hold the list of sheets: nothing is open yet.
   let release!: () => void;
   const released = new Promise<void>((r) => (release = r));
   const held = new Set<number>();
   await page.routeWebSocket(/\/ws\//, (route) => {
     const srv = route.connectToServer();
     route.onMessage((m) => {
-      try { const f = JSON.parse(String(m)); if (f.op === "tables") held.add(f.id); } catch { /* */ }
+      try { const f = JSON.parse(String(m)); if (f.op === "sheets") held.add(f.id); } catch { /* */ }
       srv.send(m);
     });
     srv.onMessage(async (m) => {
@@ -247,7 +256,7 @@ test("the toolbar appears once the first table opens, and its buttons do not mov
   release();
   await expect(analyze).toBeVisible();
   const at = await analyze.boundingBox();
-  // The table's view has arrived: its columns are in the grid.
-  await expect(page.getByRole("grid", { name: "Table t" })).toHaveAttribute("aria-colcount", "2");
+  // The Table's rows have arrived: the first cell under its header has its value.
+  await expect(page.getByRole("grid", { name: "Sheet t" }).getByRole("gridcell", { selected: true })).toHaveText("1");
   expect(await analyze.boundingBox()).toEqual(at);
 });

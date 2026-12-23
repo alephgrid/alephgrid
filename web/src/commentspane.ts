@@ -4,7 +4,7 @@
 import type { Rpc } from "./api";
 import { clearError, el, toastError } from "./ui";
 import { icon } from "./icons";
-import { columnLetter } from "./format";
+import { columnLetter, shortStamp } from "./format";
 import type { CellComment } from "./protocol";
 
 export interface CommentsHost {
@@ -14,7 +14,7 @@ export interface CommentsHost {
   changed(list: CellComment[]): void;
 }
 
-const when = (ms: number) => new Date(ms).toLocaleString();
+const when = (ms: number) => shortStamp(ms);
 
 export class CommentsPane {
   private list = el("div", { class: "comments-list" });
@@ -23,7 +23,7 @@ export class CommentsPane {
   closed = false;
 
   constructor(private rpc: Rpc, private host: CommentsHost) {
-    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close comments" }, icon("x", 14));
+    const close = el("button", { class: "icon-btn", type: "button", "aria-label": "Close comments" }, icon("x"));
     close.addEventListener("click", () => this.close());
     // Errors of the pane's actions show in it, not only in a toast (U.11a).
     this.panel = el("aside", { class: "comments-pane analyze-pane", "aria-label": "Comments", "data-errors": true },

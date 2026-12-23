@@ -5,7 +5,7 @@ import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, pick, getFile } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -30,25 +30,24 @@ async function newWorkbook(page: Page, name: string): Promise<string> {
   return wb.id;
 }
 
-function pick(page: Page, name: string, text: string | Buffer, mimeType = "text/csv") {
-  return page.locator('.workbook input[type="file"]').setInputFiles({ name, mimeType, buffer: Buffer.isBuffer(text) ? text : Buffer.from(text) });
+function give(page: Page, name: string, text: string | Buffer, mimeType = "text/csv") {
+  return getFile(page, { name, mimeType, buffer: Buffer.isBuffer(text) ? text : Buffer.from(text) });
 }
 
 test("preview shows detected types, overrides change the preview and the import", async ({ page }) => {
   const wb = await newWorkbook(page, "Preview");
-  await pick(page, "prices.csv", "code,amount\n007,1.5\n042,2.25\n");
-  const dialog = page.getByRole("dialog", { name: "Import prices.csv" });
+  await give(page, "prices.csv", "code,amount\n007,1.5\n042,2.25\n");
+  const dialog = page.getByRole("dialog", { name: "Get data" });
   await expect(dialog).toContainText("CSV");
-  const preview = dialog.locator(".import-preview");
+  const preview = dialog.getByRole("region", { name: "First rows" });
   await expect(preview.locator("tbody tr").first()).toContainText("007");
-  const amount = dialog.getByLabel("Type for column amount");
-  await expect(amount).toHaveValue("DOUBLE");
-  await amount.selectOption("DECIMAL(18,2)");
+  await expect(dialog.getByRole("combobox", { name: "Type of amount" })).toHaveText("Number");
+  await pick(dialog, "Type of amount", "Decimal, 2 places");
   await expect(preview.locator("tbody tr").first()).toContainText("1.50");
   await dialog.getByLabel("Table name").fill("price list");
-  await dialog.getByRole("button", { name: "Import table" }).click();
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
   await expect(page.getByRole("tab", { name: /price_list/ })).toBeVisible();
-  await expect(page.locator(".toast-success")).toContainText("2 rows");
+  await expect(page.locator(".toast-success")).toContainText("price_list: 2 rows added");
   const csv = await server.exportCsv(wb, { table: "price_list" });
   expect(csv).toBe("code,amount\n007,1.50\n042,2.25\n");
   expect(uploadsLeft()).toBe(0);
@@ -59,11 +58,11 @@ test("a failing import explains the problem and the suggested fix imports it", a
   let text = "n,label\n";
   for (let i = 0; i < 120_000; i++) text += `${i},x\n`;
   text += "oops,last\n";
-  await pick(page, "late.csv", text);
-  const dialog = page.getByRole("dialog", { name: "Import late.csv" });
-  await dialog.getByRole("button", { name: "Import table" }).click();
-  await expect(dialog.getByRole("alert")).toContainText('Line 120002: "oops" in column "n" is not a valid BIGINT');
-  await dialog.getByRole("button", { name: "Import “n” as Text and try again" }).click();
+  await give(page, "late.csv", text);
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
+  await expect(dialog.getByRole("alert")).toContainText('Line 120,002: “oops” in n cannot be read as “Whole number”');
+  await dialog.getByRole("button", { name: "Read “n” as Text" }).click();
   await expect(page.getByRole("tab", { name: /late/ })).toBeVisible();
   await expect(page.locator(".toast-success")).toContainText("120,001 rows");
   expect(uploadsLeft()).toBe(0);
@@ -71,8 +70,8 @@ test("a failing import explains the problem and the suggested fix imports it", a
 
 test("cancelling the preview leaves nothing behind", async ({ page }) => {
   const wb = await newWorkbook(page, "Cancel preview");
-  await pick(page, "t.csv", "a\n1\n");
-  const dialog = page.getByRole("dialog", { name: "Import t.csv" });
+  await give(page, "t.csv", "a\n1\n");
+  const dialog = page.getByRole("dialog", { name: "Get data" });
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(uploadsLeft).toBe(0);
@@ -88,16 +87,16 @@ test("a running import can be stopped and retried", async ({ page }) => {
   for (let i = 0; i < 4_000_000; i++) lines.push(`${i},${(i * 7) % 1000},${i % 13},text ${i % 101}`);
   const file = join(mkdtempSync(join(tmpdir(), "alephgrid-big-")), "big.csv");
   writeFileSync(file, lines.join("\n") + "\n");
-  await page.locator('.workbook input[type="file"]').setInputFiles(file);
-  const dialog = page.getByRole("dialog", { name: "Import big.csv" });
-  await dialog.getByRole("button", { name: "Import table" }).click();
+  await getFile(page, file);
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
   await expect(dialog.locator(".import-progress progress")).toBeVisible();
-  await dialog.getByRole("button", { name: "Stop import" }).click();
+  await dialog.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(dialog.getByRole("alert")).toHaveText("Cancelled.");
   let info = await server.api<{ tables: unknown[] }>(`/api/workbooks/${wb}`);
   expect(info.tables).toEqual([]);
   // The same upload imports when tried again.
-  await dialog.getByRole("button", { name: "Import table" }).click();
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
   await expect(page.getByRole("tab", { name: /big/ })).toBeVisible({ timeout: 60_000 });
   info = await server.api<{ tables: { row_count: number }[] }>(`/api/workbooks/${wb}`);
   expect(info.tables).toEqual([expect.objectContaining({ row_count: 4_000_000 })]);
@@ -109,7 +108,7 @@ test("xlsx import lists sheets and compatibility notes before importing", async 
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "src" }),
   });
   await page.goto(`${server.url}/w/${src.id}`);
-  await page.getByRole("button", { name: "New table or sheet" }).click();
+  await page.getByRole("button", { name: "New sheet", exact: true }).click();
   await page.getByRole("menuitem", { name: /New sheet/ }).click();
   await expect(page.getByRole("grid", { name: /Sheet/ })).toBeVisible();
   await page.locator(".grid-host").focus();
@@ -121,31 +120,59 @@ test("xlsx import lists sheets and compatibility notes before importing", async 
   const xlsx = Buffer.from(await (await fetch(`${server.url}/api/workbooks/${src.id}/export.xlsx`)).arrayBuffer());
 
   await newWorkbook(page, "Excel");
-  await pick(page, "model.xlsx", xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
-  const dialog = page.getByRole("dialog", { name: "Import model.xlsx" });
-  await expect(dialog).toContainText("has 1 sheet");
+  await give(page, "model.xlsx", xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await expect(dialog).toContainText("1 sheet");
   await expect(dialog.getByRole("note")).toContainText("NOTREAL");
-  await dialog.getByRole("button", { name: "Import sheets" }).click();
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
   await expect(page.getByRole("tab", { name: /Sheet/ })).toBeVisible();
 });
 
-test("U.19: a table import is reviewed in a side pane: one row per column with its type and samples", async ({ page }) => {
-  await newWorkbook(page, "Side pane");
-  await pick(page, "people.csv", "name,age,joined\nAda,36,2024-01-05\nGrace,45,2023-11-20\nLin,,2025-02-01\n");
-  const pane = page.getByRole("dialog", { name: "Import people.csv" });
-  await expect(pane).toHaveClass(/import-pane/);
-  // Docked at the right edge, full height.
-  const box = (await pane.boundingBox())!;
-  const vw = page.viewportSize()!.width;
-  expect(Math.round(box.x + box.width)).toBe(vw);
-  expect(box.height).toBeGreaterThan(page.viewportSize()!.height - 4);
-  const columns = pane.getByRole("table", { name: "Columns, their types and sample values" });
-  await expect(columns.getByRole("row", { name: /^name/ })).toContainText("Ada · Grace · Lin");
-  await expect(columns.getByRole("row", { name: /^age/ })).toContainText("36 · 45");
-  await expect(pane.getByLabel("Type for column age")).toHaveValue("BIGINT");
-  await expect(pane.getByLabel("Type for column joined")).toHaveValue("DATE");
-  await pane.getByLabel("Type for column age").selectOption("DOUBLE");
-  await expect(columns.getByRole("row", { name: /^age/ })).toContainText("36");
-  await pane.getByRole("button", { name: "Import table" }).click();
+test("U.19: a file is reviewed before it is added: each column with its type over its first values", async ({ page }) => {
+  await newWorkbook(page, "Review");
+  await give(page, "people.csv", "name,age,joined\nAda,36,2024-01-05\nGrace,45,2023-11-20\nLin,,2025-02-01\n");
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await expect(dialog).toContainText("people.csv");
+  const rows = dialog.getByRole("region", { name: "First rows" });
+  const heads = rows.getByRole("columnheader");
+  await expect(heads).toHaveCount(3);
+  await expect(rows.locator("tbody tr").nth(1).locator("td")).toHaveText(["Grace", "45", "2023-11-20"]);
+  await expect(heads.filter({ hasText: "age" }).getByRole("combobox", { name: "Type of age" })).toHaveText("Whole number");
+  await expect(heads.filter({ hasText: "joined" }).getByRole("combobox", { name: "Type of joined" })).toHaveText("Date");
+  await pick(dialog, "Type of age", "Number");
+  await expect(rows.getByRole("combobox", { name: "Type of age" })).toHaveText("Number");
+  await expect(rows.locator("tbody tr").first().locator("td").nth(1)).toHaveText("36");
+  await dialog.getByRole("button", { name: "Add to workbook" }).click();
   await expect(page.getByRole("tab", { name: /people/ })).toBeVisible();
+});
+
+test("a decimal comma is guessed, said, and can be changed in the preview", async ({ page }) => {
+  await newWorkbook(page, "Decimal comma");
+  await give(page, "prices.csv", "item;price\nTea;12,50\nRice;3,10\n");
+  const dialog = page.getByRole("dialog").filter({ hasText: "prices.csv" });
+  const note = dialog.getByRole("note").filter({ hasText: "Decimal mark: Comma, guessed from the numbers in the file." });
+  await expect(note).toBeVisible();
+  await expect(dialog.getByRole("table").first()).toContainText("12.5");
+  await note.getByRole("button", { name: "Change" }).click();
+  await page.getByRole("option", { name: "Point (12.5)" }).click();
+  await expect(note).toBeHidden();
+  await expect(dialog.getByRole("table").first()).toContainText("12,50");
+});
+
+test("Get data lists what this server has not turned on, with the flag and no form", async ({ page }) => {
+  // As it starts without `--features warehouses`.
+  const plain = new Server(["--features", "review"]);
+  await plain.start();
+  await page.goto(`${plain.url}/w/${await plain.createWorkbook("One door")}`);
+  await page.getByRole("button", { name: "Get data", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await expect(dialog.getByRole("tab", { name: "File", exact: true })).toBeVisible();
+  for (const [name, flag] of [["ADBC PostgreSQL, needs setup", "--adbc-driver"], ["ADBC Flight SQL, needs setup", "--adbc-driver"], ["S3, needs setup", "--features warehouses"]]) {
+    await dialog.getByRole("tab", { name }).click();
+    const pane = dialog.getByRole("tabpanel");
+    await expect(pane).toContainText(flag);
+    await expect(pane.getByRole("button", { name: "Copy" })).toBeVisible();
+    await expect(pane.getByRole("textbox")).toHaveCount(0);
+  }
+  await plain.dispose();
 });

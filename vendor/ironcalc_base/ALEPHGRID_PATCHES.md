@@ -128,3 +128,118 @@ its own build); rerun it with the next review.
   builds. Upstream status: not reported yet. Remove when upstream checks the overflow.
   Regression: alephgrid-core `tests::fuzz::sheet_formula_check_is_total_on_any_text` (fixed
   cases; panicked without this patch). The upstream test suite was not rerun for this patch.
+
+## Text stays text when rows or columns are inserted or deleted (22 December 2026)
+
+- `actions.rs`: `move_cell` moves a value cell as it is. Upstream typed the shown text in again,
+  so the text `=1+1` became a formula and the text `007` the number 7 when a column was
+  inserted left of it, and undo did not bring the text back. Formula cells are unchanged.
+  Regression: alephgrid-core `tests::area::ordinary_columns_left_of_a_table_move_it`. The
+  upstream test suite was not rerun for this patch.
+
+## Undo steps kept outside the model (22 December 2026)
+
+- New `user_model/steps.rs`: `UserModel::take_step` takes the undo history out of the model as
+  one `StepDiffs` (bytes that can be stored), `replay_step` undoes or redoes such a step later,
+  finding each sheet by its stable id, and `cell_marks` hashes cells to tell whether someone
+  changed them since. `StepDiffs::footprint` and `cells` say what a step touched. A sheet that
+  redo adds again gets the id it had. `common.rs` gains `take_history`; the types are exported
+  from `lib.rs`. Upstream's own undo and redo are unchanged. Alephgrid keeps one undo log for
+  sheets and tables (alephgrid-core `steps.rs`), which needs the diffs outside the model.
+  Regression: alephgrid-core `tests::steps`.
+
+## Computed references do not read columns the host keeps (22 December 2026)
+
+- `model.rs`, `functions/lookup_and_reference/mod.rs`, `user_model/common.rs`:
+  `set_guarded_columns` names columns whose values are not in the model (Alephgrid's Tables).
+  An `INDIRECT` or `OFFSET` whose result lies over them is `#REF!` with a reason; upstream has no
+  such columns and would read them as empty. `ROW`, `ROWS`, `COLUMN` and `COLUMNS` ask only where
+  a reference is, so they still answer. With no guarded columns nothing changes.
+  Regression: alephgrid-core
+  `tests::formula_route::a_computed_address_into_a_table_is_an_error_with_a_reason`. The upstream
+  test suite was not rerun for this patch.
+
+## An empty cell has no leading quote (23 December 2026)
+
+- `model.rs`: the localized cell content of an empty cell is empty, even when its style still has
+  the quote prefix. Upstream, clearing a cell typed as text (`'=1+1`) left a cell that shows a
+  lone `'` when it is edited. Seen by hand after an undo; no regression test yet. The upstream
+  test suite was not rerun for this patch.
+
+## What typed text is worth (23 December 2026)
+
+- `formatter/format.rs`: `number_typed` says which number a typed text makes in a cell, by the
+  same parser that `set_user_input` uses. Alephgrid checks typed values against a cell's rule with
+  it. Nothing else changed.
+
+## Added functions and corrected results (23 December 2026)
+
+Additions:
+
+- New `functions/extra/`: 77 functions behind one variant, `Function::Extra(ExtraFunction)`.
+  49 are calculated and 28 always refuse. `ExtraFunction` is exported from `lib.rs`, with the name,
+  the group and the reason of a refusal. They are not in `language.bin`, so they have one name in
+  every language. `functions/mod.rs`, `static_analysis.rs`, `units.rs` and `stringify.rs` know the
+  variant. Nothing here reaches the network or reads a file: `xml.rs` (FILTERXML) is our own small
+  reader without DTDs and entities, with limits on size, depth and work.
+- FORECAST.ETS, .CONFINT, .SEASONALITY and .STAT are calculated; upstream they are stubs.
+- `(A1,C3)`, several references in one argument, parses to a union. Functions that take a list of
+  arguments read each reference; AREAS and INDEX count them.
+- A function of the workbook, a defined LAMBDA or a LET name wins over an added function with the
+  same name, so older workbooks do not change.
+- A function name can stand for a LAMBDA in GROUPBY and PIVOTBY. XLSX files get the prefix `_xleta.`.
+
+Corrected results:
+
+- **Typed arguments.** STDEV, STDEV.S, STDEV.P, STDEVP, STDEVA, STDEVPA, the VAR family, DEVSQ and
+  SUMSQ count numbers and logicals typed as arguments, also numbers typed as text. Other text is
+  `#VALUE!`.
+- **Ranges of different sizes** are `#N/A` in CHISQ.TEST, CORREL, PEARSON, RSQ, FORECAST,
+  FORECAST.LINEAR, INTERCEPT, SLOPE, STEYX, SUMX2MY2, SUMX2PY2, SUMXMY2 and the paired T.TEST.
+- **One value where a range is expected.** COVARIANCE.P, COVARIANCE.S, F.TEST and T.TEST take a
+  single number or cell, and give `#DIV/0!` where the reference says so.
+- **Error values and limits** as documented: MINA and MAXA without values (0), SKEW.P, DECIMAL, COT,
+  CSC, SEC, MDETERM and MINVERSE with an empty cell, FVSCHEDULE, NPV at a rate of -1, EOMONTH before
+  1900, IMLN, IMLOG10 and IMLOG2 of 0, WRAPCOLS and WRAPROWS, INFO.
+- **Bond dates.** ODDFPRICE, ODDFYIELD, ODDLPRICE and ODDLYIELD check the order of their dates.
+- **CONVERT** used 273.5 instead of 273.15 for Celsius.
+- **Omitted arguments** take their defaults in ADDRESS, TAKE, EXPAND, TEXTBEFORE, TEXTAFTER, TREND,
+  GROWTH, LINEST and LOGEST.
+- **Arrays.** CHOOSEROWS and CHOOSECOLS take arrays of indexes. SORTBY sorts columns by a row.
+  XLOOKUP returns whole rows or columns of the return range. TREND and GROWTH keep the orientation.
+  CONCAT and TEXTJOIN take arrays that other functions give.
+- **AVERAGEIF** gives the average range the size of the criteria range.
+- **Regular expressions.** REGEXEXTRACT has return_mode and case_sensitivity, and gives the whole
+  match by default (upstream gave the first group). REGEXREPLACE has occurrence and
+  case_sensitivity. REGEXTEST has case_sensitivity.
+- **LAMBDA helpers.** BYCOL, BYROW, MAKEARRAY and MAP give one `#VALUE!` for a LAMBDA with the wrong
+  number of parameters.
+- **Text.** VALUE reads times. VALUETOTEXT has its format argument. NUMBERVALUE drops inner spaces
+  and reads empty text as 0. ARABIC reads a minus sign.
+- **IMSUM and IMPRODUCT** take any number of arguments.
+- **SHEETS and SHEET** take a reference.
+
+Upstream tests that pinned the old results are updated: `test_cell_info_n_sheets.rs`,
+`text_functions/fn_regex.rs`, `test_fn_bond_functions.rs` (settlement before the last interest
+date) and the forecast stub test in `test_fn_depreciation.rs`.
+
+Regression: alephgrid-core `tests::scoreboard` with `data/function_cases.jsonl`.
+
+## The selection stays on its sheet when an earlier one is deleted (23 December 2026)
+
+- `user_model/common.rs` (`delete_sheet`) and `user_model/undo_redo.rs` (redo of it): the selected
+  sheet moves down one index with its sheet. Upstream, deleting a sheet left of a selected last
+  sheet left a selection past the end, and the next `move_sheet` failed with "Invalid worksheet
+  index". Regression: `deleting_an_earlier_sheet_keeps_the_selection_on_its_sheet` and
+  alephgrid-core `tests::sheettables`.
+
+## The engine's own suite (23 December 2026)
+
+Rerun with every patch above: 2771 pass, none fails, 8 ignored (as upstream).
+Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
+`fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
+sheet without meaning to; that case has its own test now).
+
+Cargo takes this directory for a part of the workspace, so run the suite from a copy: a new folder
+with `Cargo.toml` and `Cargo.lock` copied and `src`, `build.rs`, `examples` and `README.md` linked,
+then `cargo test --manifest-path <folder>/Cargo.toml --lib` in the repository root.

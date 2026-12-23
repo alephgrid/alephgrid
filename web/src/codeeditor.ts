@@ -141,12 +141,16 @@ export interface CodeEditor {
   setLanguage(kind: FunctionKind, names: ReadonlySet<string>): void;
   /** Problems a run reported for exactly this text (cleared by the next edit). */
   setReported(problems: Problem[]): void;
+  /** The server refused this text; the reason stands beside the editor. */
+  setRefused(on: boolean): void;
+  /** The panel opened, or closed: follow the width of the editor, or stop. */
+  watch(on: boolean): void;
 }
 
 type Snapshot = { value: string; start: number; end: number };
 
 export function codeEditor(label: string, onInput: () => void): CodeEditor {
-  const textarea = el("textarea", { "aria-label": label, spellcheck: false, class: "fn-code", wrap: "off", autocapitalize: "off", autocomplete: "off" });
+  const textarea = el("textarea", { "aria-label": label, spellcheck: false, class: "fn-code", wrap: "soft", autocapitalize: "off", autocomplete: "off" });
   const code = el("code");
   const highlight = el("pre", { class: "fn-highlight", "aria-hidden": "true" }, code);
   const gutter = el("pre", { class: "fn-gutter", "aria-hidden": "true" });
@@ -161,28 +165,42 @@ export function codeEditor(label: string, onInput: () => void): CodeEditor {
 
   const draw = () => {
     const { tokens, problems: found } = scan(kind, textarea.value, names);
-    code.replaceChildren(...tokens.map((t) => t.type === "plain" ? document.createTextNode(t.text) : el("span", { class: `tok-${t.type}` }, t.text)),
-      // A last empty line still takes its height.
-      document.createTextNode("\n"));
     const problems = [...found, ...reported].sort((a, b) => a.line - b.line);
     const lines = Math.max(1, textarea.value.split("\n").length);
     const byLine = new Map<number, string[]>();
     for (const p of problems) byLine.set(p.line, [...(byLine.get(p.line) ?? []), p.message]);
-    const nums: (Node | string)[] = [];
-    for (let n = 1; n <= lines; n++) {
-      const msgs = byLine.get(n);
-      nums.push(el("span", { class: msgs ? "fn-ln has-problem" : "fn-ln", "data-line": String(n), title: msgs ? msgs.join("; ") : "" }, String(n)));
-      if (n < lines) nums.push("\n");
-    }
-    gutter.replaceChildren(...nums);
+    // A line that wraps is one block here and in the gutter. The last one has no line break.
+    const rows: Node[][] = [[]];
+    for (const t of tokens) t.text.split("\n").forEach((text, i) => {
+      if (i) rows.push([]);
+      if (text) rows[rows.length - 1].push(t.type === "plain" ? document.createTextNode(text) : el("span", { class: `tok-${t.type}` }, text));
+    });
+    code.replaceChildren(...rows.map((r, i) => el("span", { class: byLine.has(i + 1) ? "fn-line has-problem" : "fn-line" }, ...r, i < rows.length - 1 ? "\n" : "")));
+    gutter.replaceChildren(...Array.from({ length: lines }, (_, i) => {
+      const msgs = byLine.get(i + 1);
+      return el("span", { class: msgs ? "fn-ln has-problem" : "fn-ln", "data-line": String(i + 1), title: msgs ? msgs.join("; ") : "" }, String(i + 1));
+    }));
     problemsList.replaceChildren(...problems.map((p) => el("li", {}, el("button", {
       type: "button", class: "fn-problem",
       onclick: () => goToLine(p.line),
-    }, `Line ${p.line}: ${p.message}`))));
+    // The line is said once.
+    }, `Line ${p.line}: ${p.message.replace(/\s*\((?:[^()]*, )?line \d+\)/, "")}`))));
     problemsList.hidden = !problems.length;
-    textarea.setAttribute("aria-invalid", String(problems.length > 0));
+    textarea.setAttribute("aria-invalid", String(refused || problems.length > 0));
+    measure();
+  };
+  let refused = false;
+  /** The copy is as wide as the text without its scroll bar, so both wrap at the same places, and
+   *  each number is as high as its line. */
+  const measure = () => {
+    if (textarea.clientWidth) {
+      highlight.style.width = `${textarea.clientWidth}px`;
+      const heights = [...code.children].map((l) => (l as HTMLElement).offsetHeight);
+      heights.forEach((h, i) => { const n = gutter.children[i] as HTMLElement | undefined; if (n) n.style.height = `${h}px`; });
+    }
     sync();
   };
+  const width = new ResizeObserver(() => measure());
   const sync = () => {
     highlight.scrollTop = textarea.scrollTop; highlight.scrollLeft = textarea.scrollLeft;
     gutter.scrollTop = textarea.scrollTop;
@@ -288,6 +306,8 @@ export function codeEditor(label: string, onInput: () => void): CodeEditor {
   draw();
   return {
     box, textarea,
+    setRefused(on: boolean) { refused = on; textarea.setAttribute("aria-invalid", String(on || !problemsList.hidden)); },
+    watch(on: boolean) { if (on) width.observe(textarea); else width.disconnect(); },
     get value() { return textarea.value; },
     setValue(value: string) {
       if (value === textarea.value) return;

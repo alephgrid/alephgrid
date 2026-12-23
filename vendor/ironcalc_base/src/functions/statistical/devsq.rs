@@ -89,9 +89,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
+                value => match self.typed_argument(arg, value, false, cell) {
+                    Ok(Some(v)) => accumulate(&mut sum, &mut sumsq, &mut count, v),
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             };
         }
 

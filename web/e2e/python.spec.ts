@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { openFunctions, pick, Server, goToCell } from "./server";
 
 const BIN = process.env.ALEPHGRID_BIN ?? resolve(fileURLToPath(new URL(".", import.meta.url)), "../../target/debug/alephgrid");
 const PYTHON = process.env.ALEPHGRID_TEST_PYTHON
@@ -27,10 +27,7 @@ test.afterAll(async () => { await server.dispose(); await quick.dispose(); });
 async function select(page: Page, row: number, column: number): Promise<void> {
   // By address, through Go to: arrow keys right after focusing can land a cell off in Firefox.
   const address = `${String.fromCharCode(65 + column)}${row + 1}`;
-  await page.getByRole("button", { name: "Go to", exact: true }).click();
-  const goTo = page.getByRole("dialog", { name: "Go to" });
-  await goTo.getByLabel("Cell, range or name").fill(address);
-  await goTo.getByLabel("Cell, range or name").press("Enter");
+  await goToCell(page, address);
   await expect(page.locator(".cell-ref")).toHaveText(address);
 }
 
@@ -54,24 +51,29 @@ test("define, test, publish, call, recalculate and reopen a Python function", as
   ws.close();
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  const dialog = page.getByRole("complementary", { name: "Functions" });
-  await dialog.getByRole("combobox", { name: "Function engine" }).selectOption("python");
-  await dialog.getByRole("textbox", { name: "Function name" }).fill("NORMALIZE_SKU");
-  await dialog.getByRole("textbox", { name: "Arguments" }).fill("sku");
-  await dialog.getByRole("combobox", { name: "Python result type" }).selectOption("text");
-  await dialog.getByRole("textbox", { name: "Function source" }).fill("def normalize_sku(sku):\n    return sku.strip().upper().replace('-', '')\n");
-  await dialog.getByRole("tab", { name: "Tests" }).click();
+  const dialog = await openFunctions(page);
+  // The Python example runs as it is.
+  await dialog.getByRole("button", { name: "Add CLEAN_CODE" }).click();
+  await dialog.getByRole("button", { name: "Run", exact: true }).click();
+  await expect(dialog.locator(".fn-try-out output")).toHaveText("AB12", { timeout: 30_000 });
+  await dialog.getByRole("button", { name: "Discard" }).click();
+  await dialog.getByRole("button", { name: "New function" }).click();
+  await pick(dialog, "Language", "Python");
+  await dialog.getByLabel("Name", { exact: true }).fill("NORMALIZE_SKU");
+  await dialog.getByLabel("Arguments", { exact: true }).fill("sku");
+  await pick(dialog, "Returns", "Text");
+  await dialog.getByLabel("Calculation").fill("def normalize_sku(sku):\n    return sku.strip().upper().replace('-', '')\n");
+  await dialog.getByRole("tab", { name: /^Tests/ }).click();
   await dialog.getByRole("button", { name: "Add test" }).click();
   await dialog.getByRole("textbox", { name: "Test 1 sku" }).fill(" ab-12 ");
   await dialog.getByRole("textbox", { name: "Test 1 expected" }).fill("AB12");
   await dialog.getByRole("button", { name: "Run tests", exact: true }).click();
-  await expect(dialog.getByRole("region", { name: "Test results" })).toContainText("Passed · test 1 · actual AB12");
-  await dialog.getByRole("button", { name: "Publish version", exact: true }).click();
-  await expect(dialog.getByRole("combobox", { name: "Function", exact: true })).toHaveValue("NORMALIZE_SKU");
-  await dialog.getByRole("tab", { name: "Versions" }).click();
-  await expect(dialog.getByRole("list", { name: "Published versions" })).toContainText("Python");
-  await dialog.getByRole("button", { name: "Close functions panel" }).click();
+  await expect(dialog.locator(".fn-tests-out")).toHaveText("The test passed", { timeout: 30_000 });
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "NORMALIZE_SKU" })).toBeVisible();
+  await dialog.getByRole("tab", { name: /Versions/ }).click();
+  await expect(dialog.getByRole("list", { name: "Saved versions" })).toContainText("Python");
+  await dialog.getByRole("button", { name: "Close custom functions" }).click();
 
   await page.getByRole("tab", { name: /Sheet1/ }).click();
   await enter(page, 0, 0, " ab-12 ");
@@ -92,14 +94,13 @@ test("define, test, publish, call, recalculate and reopen a Python function", as
 async function spinning(page: Page, url: string, wb: string) {
   await page.goto(`${url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  const panel = page.getByRole("complementary", { name: "Functions" });
-  await panel.getByRole("button", { name: "New", exact: true }).click();
-  await panel.getByRole("combobox", { name: "Function engine" }).selectOption("python");
-  await panel.getByRole("textbox", { name: "Function name" }).fill("SPIN");
-  await panel.getByRole("textbox", { name: "Arguments" }).fill("x");
-  await panel.getByRole("textbox", { name: "Function source" }).fill("def spin(x):\n    while True:\n        pass\n");
-  await panel.getByRole("tab", { name: "Tests" }).click();
+  const panel = await openFunctions(page);
+  await panel.getByRole("button", { name: "New function" }).click();
+  await pick(panel, "Language", "Python");
+  await panel.getByLabel("Name", { exact: true }).fill("SPIN");
+  await panel.getByLabel("Arguments", { exact: true }).fill("x");
+  await panel.getByLabel("Calculation").fill("def spin(x):\n    while True:\n        pass\n");
+  await panel.getByRole("tab", { name: /^Tests/ }).click();
   await panel.getByRole("button", { name: "Add test" }).click();
   await panel.getByRole("textbox", { name: "Test 1 x" }).fill("1");
   await panel.getByRole("textbox", { name: "Test 1 expected" }).fill("1");
@@ -113,33 +114,30 @@ test("a running Python test can be cancelled, and one that runs too long says so
   const wb = await server.createWorkbook("Cancel a test");
   const panel = await spinning(page, server.url, wb);
   await panel.getByRole("button", { name: "Run tests", exact: true }).click();
-  const results = panel.getByRole("region", { name: "Test results" });
-  await expect(results.getByRole("status")).toHaveText("Running…");
+  const results = panel.locator(".fn-tests-out");
+  await expect(results).toHaveText("Running…");
   await expect(panel.getByRole("button", { name: "Run tests", exact: true })).toBeHidden();
   // Let the worker start, then cancel it.
   await page.waitForTimeout(500);
   const t = Date.now();
   await panel.getByRole("button", { name: "Cancel", exact: true }).click();
-  await expect(results.getByRole("status")).toHaveText("Cancelled", { timeout: 8_000 });
+  await expect(results).toHaveText("Cancelled. The server stopped the run.", { timeout: 8_000 });
   expect(Date.now() - t).toBeLessThan(8_000);
-  await expect(results).toContainText("stopped on the server");
-  // A cancelled run proves nothing: still a draft.
-  await expect(panel.locator(".fn-state")).toHaveText("Draft");
   await expect(panel.getByRole("button", { name: "Run tests", exact: true })).toBeEnabled();
-  await expect(panel.getByRole("button", { name: "Publish version", exact: true })).toBeEnabled();
+  await expect(panel.getByRole("button", { name: "Save", exact: true })).toBeEnabled();
 
   const slow = await quick.createWorkbook("Too long");
   const again = await spinning(page, quick.url, slow);
   await again.getByRole("button", { name: "Run tests", exact: true }).click();
-  await expect(again.getByRole("region", { name: "Test results" })).toContainText("ran for more than 2 s", { timeout: 20_000 });
+  await expect(again.locator(".fn-tests-out")).toContainText("ran for more than 2 s", { timeout: 20_000 });
   // Nothing was published.
   const ws = await quick.connect(slow);
   expect(await ws.call("functions", {})).toEqual([]);
   ws.close();
 });
 
-// U.06e: activating a Python version says whether it can compute on this server.
-test("activating a Python version shows its runtime compatibility", async ({ page }) => {
+// U.06e: a Python version made with the runtime of this server has no warning.
+test("using another Python version shows what it changes", async ({ page }) => {
   const wb = await server.createWorkbook("Python versions");
   const ws = await server.connect(wb);
   const def = (body: string) => ({ name: "KIND", kind: "python", arguments: ["x"], returns: "text", source: `def kind(x):\n    return ${body}\n`, documentation: "", tests: [] });
@@ -148,12 +146,11 @@ test("activating a Python version shows its runtime compatibility", async ({ pag
   ws.close();
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
-  await page.getByRole("button", { name: "Functions", exact: true }).click();
-  const panel = page.getByRole("complementary", { name: "Functions" });
-  await panel.getByRole("combobox", { name: "Function", exact: true }).selectOption("KIND");
-  await panel.getByRole("tab", { name: "Versions" }).click();
-  await panel.getByRole("button", { name: "Activate v2 in this workbook" }).click();
-  const impact = panel.getByRole("group", { name: "Activate KIND v2" });
-  await expect(impact).toContainText("Runs in this server's Python");
-  await expect(impact).toContainText("No cell or table column calls it yet.");
+  const panel = await openFunctions(page);
+  await panel.locator('.fn-item[data-name="KIND"]').click();
+  await panel.getByRole("tab", { name: /Versions/ }).click();
+  await panel.getByRole("button", { name: "Use version 2", exact: true }).click();
+  const impact = panel.getByRole("group", { name: "Use KIND version 2" });
+  await expect(impact).toContainText("No cell or Table column uses it yet.");
+  await expect(impact.locator(".notice")).toHaveCount(0);
 });

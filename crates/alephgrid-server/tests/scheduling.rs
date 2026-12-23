@@ -338,7 +338,7 @@ async fn uploads_are_bounded_by_size_and_by_the_temp_budget() {
     // Over the limit without Content-Length (streamed): refused mid-stream.
     let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..20).map(|_| Ok(vec![b'x'; 100_000])).collect();
     let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=c.csv"))).body(body).send().await;
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=c.csv")).body(body).send().await;
     if let Ok(res) = res {
         assert_eq!(res.status(), 413);
     }
@@ -354,13 +354,13 @@ async fn uploads_are_bounded_by_size_and_by_the_temp_budget() {
         s.push('\n');
         s.into_bytes()
     };
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=a.csv"))).body(csv(1 << 20)).send().await.unwrap();
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=a.csv")).body(csv(1 << 20)).send().await.unwrap();
     assert_eq!(res.status(), 200);
     let first: Value = res.json().await.unwrap();
     assert_eq!(staged_bytes().await, 1 << 20, "a staged upload holds its bytes");
     // One byte over, with Content-Length: refused before the body is read. The client may
     // see the 413 or, still sending, a reset connection; either way nothing is stored.
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=b.csv"))).body(csv((1 << 20) + 1)).send().await;
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=b.csv")).body(csv((1 << 20) + 1)).send().await;
     if let Ok(res) = res {
         assert_eq!(res.status(), 413);
     }
@@ -368,7 +368,7 @@ async fn uploads_are_bounded_by_size_and_by_the_temp_budget() {
     // Within the limit but beyond what is left of the budget: 507, nothing left behind.
     // The server answers 507 as soon as the budget runs out, possibly while the client is
     // still sending (as for 413 above): it may see the 507 or a reset; nothing is stored.
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=d.csv"))).body(csv(900_000)).send().await;
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=d.csv")).body(csv(900_000)).send().await;
     if let Ok(res) = res {
         assert_eq!(res.status(), 507);
     }
@@ -378,11 +378,11 @@ async fn uploads_are_bounded_by_size_and_by_the_temp_budget() {
     let (code, _) = server.send(reqwest::Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", first["upload_id"].as_str().unwrap()), None).await;
     assert_eq!(code, 204);
     assert_eq!(staged_bytes().await, 0);
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=d.csv"))).body(csv(900_000)).send().await.unwrap();
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=d.csv")).body(csv(900_000)).send().await.unwrap();
     assert_eq!(res.status(), 200);
     // A disk-full write during an upload: 507, the partial file is gone.
     alephgrid_server::state::arm_fault_in("upload_write", dir.path(), 1);
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=e.csv"))).body(csv(1000)).send().await.unwrap();
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=e.csv")).body(csv(1000)).send().await.unwrap();
     assert_eq!(res.status(), 507);
     assert_eq!(files_under(&uploads).len(), 1);
     server.stop().await;
@@ -396,12 +396,12 @@ async fn a_refused_upload_closes_its_connection() {
     let server = TestServer::start_with(dir.path(), |c| c.max_upload_bytes = 16).await;
     let wb = server.create_workbook("close").await;
     for path in [format!("/api/workbooks/{wb}/uploads?filename=a.csv"), format!("/api/workbooks/{wb}/import?filename=a.csv")] {
-        let res = server.http.post(server.url(&path)).body(vec![b'x'; 17]).send().await.unwrap();
+        let res = server.request(reqwest::Method::POST, &path).body(vec![b'x'; 17]).send().await.unwrap();
         assert_eq!(res.status(), 413, "{path}");
         assert_eq!(res.headers().get("connection").and_then(|v| v.to_str().ok()), Some("close"), "{path}");
     }
     // An accepted upload keeps the connection.
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=b.csv"))).body("s\nab\n").send().await.unwrap();
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=b.csv")).body("s\nab\n").send().await.unwrap();
     assert_eq!(res.status(), 200);
     assert_eq!(res.headers().get("connection"), None);
     server.stop().await;

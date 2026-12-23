@@ -36,6 +36,9 @@ pub enum Event {
     TablesChanged { origin: u64, revision: u64 },
     /// Sheet cells changed. `sheet` is None when every sheet may have changed (undo/redo).
     SheetChanged { sheet: Option<u32>, origin: u64, revision: u64 },
+    /// The sort or filters everyone sees this table with changed (`table_view_set`): its rows
+    /// are at other positions; fetch those shown again.
+    TableViewChanged { table: String, view: ViewSpec, view_rev: u64, origin: u64, revision: u64 },
     /// Saved views of this table were added, changed or removed.
     ViewsChanged { table: String, origin: u64, revision: u64 },
     /// Saved queries were added, changed or removed.
@@ -63,8 +66,57 @@ pub enum Event {
     AccessRevoked { reason: String },
     /// This connection's role in the workbook's space changed.
     RoleChanged { role: SpaceRole },
+    /// `waiting` sheet cells show an earlier result while formulas over Tables are worked out
+    /// again; 0 when all are done. `changed`: results arrived, fetch the sheet cells shown.
+    Calculating { waiting: usize, changed: bool },
     /// A long request's progress (sent to the session that made it).
     Progress { request: u64, percentage: f64 },
+    /// A changeset was proposed, decided, withdrawn or reverted (backlog E3.4).
+    ChangesetChanged { origin: u64, changeset: String, state: String },
+    /// An agent is working on this workbook: the tool it called and whether it succeeded
+    /// (agent presence, backlog E4.5). Sent when the call starts (`done` false) and again when
+    /// it ends, with the cells it names, as far as they can be told from the call.
+    AgentActivity {
+        connection: String,
+        agent: String,
+        tool: String,
+        ok: bool,
+        done: bool,
+        /// The agent's words for the change or the task the call belongs to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        task: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sheet: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        range: Option<String>,
+    },
+    /// How agents may write here changed, or an agent was stopped or resumed: read
+    /// `agent_feed` again.
+    AgentsChanged { origin: u64, revision: u64 },
+    /// A refresh of a connected table: `phase` is `started`, `reading` (with the rows read so
+    /// far), `changed` (rows added, changed and removed), `unchanged`, `failed` or `cancelled`.
+    SourceRefresh {
+        link: String,
+        phase: String,
+        /// It was due, not asked for.
+        scheduled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rows: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        changed: Option<[u64; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        error: Option<String>,
+    },
+    /// The built-in assistant's conversation moved on (sent to that person's windows only).
+    Assistant { update: crate::governance::assistant::AssistantUpdate },
+    /// The schedule or the write-back of a connected table changed.
+    SourceChanged { link: String, table: String },
 }
 
 impl Event {
@@ -75,8 +127,10 @@ impl Event {
             | Event::TableChanged { revision, .. }
             | Event::TablesChanged { revision, .. }
             | Event::SheetChanged { revision, .. }
+            | Event::TableViewChanged { revision, .. }
             | Event::ViewsChanged { revision, .. }
             | Event::QueriesChanged { revision, .. }
+            | Event::AgentsChanged { revision, .. }
             | Event::Committed { revision, .. } => Some(*revision),
             Event::Resync { revision } => *revision,
             _ => None,
@@ -98,8 +152,19 @@ struct Envelope {
     /// How long the client will wait (capped by the server's limit for the request kind).
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// What the person did ("paste"), to name the change in the undo list.
+    #[serde(default)]
+    step_label: Option<String>,
     #[serde(flatten)]
     op: Op,
+}
+
+/// The file of a picture, in base64.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+pub struct ImageFile {
+    /// `png`, `jpeg`, `gif` or `webp`.
+    pub kind: String,
+    pub data: String,
 }
 
 /// Every request a client can send (`{"id": n, "op": "...", ...params}`).
@@ -147,6 +212,10 @@ pub enum Op {
     TestFunction { definition: alephgrid_core::FunctionDefinition },
     PublishFunction { definition: alephgrid_core::FunctionDefinition },
     PinFunctions { pins: std::collections::BTreeMap<String,u32> },
+    /// Delete a function with all its versions. Refused while anything calls it.
+    DeleteFunction { name: String },
+    /// Give a function another name in all its versions. Refused while anything calls it.
+    RenameFunction { name: String, new_name: String },
     /// Compute volatile Python functions again and retry calls that ran out of time,
     /// memory or a worker (docs/PYTHON_FUNCTIONS.md).
     RefreshFunctions,
@@ -164,10 +233,78 @@ pub enum Op {
         #[serde(default)] #[ts(optional, as = "Option<u32>")] column_count: Option<u32>,
     },
     /// `generation` (see `ViewInfo::generation`) guards edits that address rows by position
-    /// (appends); edits by record are guarded by their `base` values.
-    Edit { view_id: u64, edits: Vec<CellEdit>, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64> },
-    InsertRows { view_id: u64, at: u64, count: u64, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64> },
-    DeleteRows { view_id: u64, start: u64, count: u64, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64> },
+    /// (appends); edits by record are guarded by their `base` values. In a table's shared view
+    /// (`SheetTableInfo::view_id`), changes that address rows by position also need the
+    /// `view_rev` the rows were read at.
+    Edit { view_id: u64, edits: Vec<CellEdit>, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64>, #[serde(default)] #[ts(optional, as = "Option<u64>")] view_rev: Option<u64> },
+    InsertRows { view_id: u64, at: u64, count: u64, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64>, #[serde(default)] #[ts(optional, as = "Option<u64>")] view_rev: Option<u64> },
+    /// `records` names the rows by id (all `count` of them, in view order from `start`; see
+    /// `view_records`). A sorted or filtered shared view needs them: its positions may name
+    /// other records later without a new `view_rev`.
+    DeleteRows { view_id: u64, start: u64, count: u64, #[serde(default)] #[ts(optional, type = "number[]")] records: Option<Vec<i64>>, #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64>, #[serde(default)] #[ts(optional, as = "Option<u64>")] view_rev: Option<u64> },
+    /// Fill cells of one column of a table from others of it, by record id in view order. The
+    /// target lies below the source, or above it (`up`). `series` continues numbers, dates and
+    /// names; otherwise the source repeats.
+    TableFill {
+        view_id: u64,
+        column: String,
+        #[ts(type = "number[]")] source: Vec<i64>,
+        #[ts(type = "number[]")] target: Vec<i64>,
+        #[serde(default)] #[ts(optional, as = "Option<bool>")] up: bool,
+        #[serde(default)] #[ts(optional, as = "Option<bool>")] series: bool,
+    },
+    /// The ids of the records at view positions `start..start + count` (at most 100,000), to
+    /// name them in a change.
+    ViewRecords { view_id: u64, start: u64, count: u64 },
+    /// Where records stand in a Table's own order, before any sort or filter: how many rows
+    /// are above each, `null` for a record that is gone. At most 200 records.
+    RecordPlaces { table: String, records: Vec<i64> },
+    /// What people changed in a connected Table with write-back on and have not sent to its
+    /// source yet. Reads of the Table's rows show the copy of the source, without these.
+    SourceDrafts { table: String },
+    /// Drop changes that wait to be sent (`keep_mine` false), or keep them over what the source
+    /// holds now (true, for those in conflict). `items`: which cells or whole records; all of
+    /// the Table's when not given.
+    SourceDraftsResolve {
+        table: String,
+        #[serde(default)]
+        #[ts(optional, as = "Option<Vec<alephgrid_core::DraftAt>>")]
+        items: Option<Vec<alephgrid_core::DraftAt>>,
+        keep_mine: bool,
+    },
+    /// The undo log (the engine's `steps.rs`): what the caller's Undo and Redo would take back
+    /// and put back, and the latest steps of everyone (at most `limit`, 20 unless given).
+    Steps { #[serde(default = "default_steps")] #[ts(optional, as = "Option<usize>")] limit: usize },
+    /// Undo a step, whatever it changed: `step`, or the caller's own latest one. `null` when
+    /// there is nothing to undo; a `conflict`, and no change, when later work is in the way.
+    StepUndo { #[serde(default)] #[ts(optional, as = "Option<u64>")] step: Option<u64> },
+    /// Redo an undone step: `step`, or the one the caller undid last if they changed nothing
+    /// since.
+    StepRedo { #[serde(default)] #[ts(optional, as = "Option<u64>")] step: Option<u64> },
+    /// What agents did in this workbook, newest first, what waits for a person, and who is
+    /// stopped (`governance/direct.rs`; at most `limit` steps, 50 unless given).
+    AgentFeed { #[serde(default = "default_feed")] #[ts(optional, as = "Option<usize>")] limit: usize },
+    /// Whether agents' small changes apply at once here, and how many filled cells they may
+    /// overwrite in ten minutes, and whether they still do after an agent read free text (an
+    /// owner of the space).
+    AgentWritingSet { writing: crate::governance::direct::AgentWriting },
+    /// Stop an agent: what it has running here ends, and it changes nothing until resumed.
+    AgentStop { connection: String },
+    AgentResume { connection: String },
+    /// The caller's conversation with the built-in assistant here (`governance/assistant.rs`),
+    /// and whether it can be used.
+    AssistantState,
+    /// Send it a message; the answer arrives as `assistant` events.
+    AssistantSend { text: String, #[serde(default)] #[ts(optional, as = "Option<crate::governance::assistant::AssistantLook>")] look: crate::governance::assistant::AssistantLook },
+    /// End the answer being written. False when none is.
+    AssistantStop,
+    /// Forget the conversation.
+    AssistantClear,
+    /// Turn the assistant on or off in this workbook (an owner of the space).
+    AssistantSet { on: bool },
+    /// Write a query for a question, from the names and types of the workbook's tables. It is
+    /// checked, never run.
+    AssistantSql { question: String },
     /// Take back a table change: `revision`, or the caller's own latest change (`redo`:
     /// their latest undo). `null` when there is nothing to take back; a `conflict` when
     /// what it would take back changed since (see the engine's `undo.rs`).
@@ -186,6 +323,12 @@ pub enum Op {
     /// `language` is `sql` (a DuckDB expression, the default) or `sheet` (spreadsheet syntax).
     AddFormulaColumn { table: String, name: String, formula: String, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::FormulaLanguage>")] language: alephgrid_core::FormulaLanguage },
     UpdateFormula { table: String, name: String, formula: String },
+    /// A formula typed at a cell (zero-based) beside a Table, or in one of its calculated
+    /// columns, as one for every record: the Table gets a calculated column, or its formula
+    /// changes. Null when it was only an ordinary cell's formula, and entered as that.
+    CalculatedColumn { sheet: u32, input: SheetInput, #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64> },
+    /// Keep what a calculated column shows as plain values that can be edited.
+    ConvertToValues { table: String, name: String },
     DropColumn { table: String, name: String },
     RenameColumn { table: String, name: String, new_name: String },
     /// Preview a query: its first `limit` rows (at most 5,000), timing, revision and sources.
@@ -211,7 +354,39 @@ pub enum Op {
     SheetCreate { #[serde(default)] #[ts(optional, as = "Option<String>")] name: String },
     SheetRename { sheet: u32, name: String, #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64> },
     SheetDelete { sheet: u32, #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64> },
-    SheetFetch { sheet: u32, row_start: u32, row_count: u32, column_count: u32 },
+    /// Ordinary cells. Rows past the last ordinary row are left out, not refused.
+    SheetFetch { sheet: u32, row_start: u32, row_count: u32, #[serde(default)] #[ts(optional, as = "Option<u32>")] column_start: u32, column_count: u32 },
+    /// The parts of the sheet's tables inside a range, by sheet position under each table's
+    /// shared view: row 0 is the header, row `r` the record at position `r - 1`.
+    SheetTableFetch {
+        sheet: u32,
+        row_start: u64,
+        row_count: u64,
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] column_start: u32,
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] column_count: Option<u32>,
+    },
+    /// Everything in a rectangle of a sheet, parts of tables and ordinary cells, at one
+    /// revision. At most 100,000 cells (`too_large`), not counting rows and columns past the
+    /// last used ones.
+    AreaRead { sheet: u32, range: alephgrid_core::GridRange },
+    /// Count, sum, average, smallest and largest over a rectangle of any size.
+    AreaStats { sheet: u32, range: alephgrid_core::GridRange },
+    /// Where Ctrl or Cmd with an arrow lands from a cell.
+    AreaEdge { sheet: u32, row: u64, column: u32, direction: alephgrid_core::EdgeDirection },
+    /// Write into a table (`edits`, as `edit`) and into the ordinary cells beside it (`cells`,
+    /// as `sheet_set`) as one step: all of it or nothing. `sheet_undo` takes back both.
+    AreaWrite {
+        sheet: u32,
+        view_id: u64,
+        edits: Vec<CellEdit>,
+        cells: Vec<SheetInput>,
+        #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64>,
+        #[serde(default)] #[ts(optional, as = "Option<i64>")] generation: Option<i64>,
+        #[serde(default)] #[ts(optional, as = "Option<u64>")] view_rev: Option<u64>,
+    },
+    /// Sort and filter a table for everyone (hidden columns stay as they are). A `conflict`
+    /// when its view is no longer at `base_view_rev`: someone else changed it.
+    TableViewSet { table: String, sort: Vec<alephgrid_core::SortKey>, filters: Vec<alephgrid_core::Filter>, base_view_rev: u64 },
     SheetSet { sheet: u32, inputs: Vec<SheetInput>, #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64> },
     SheetUndo,
     SheetRedo,
@@ -265,11 +440,44 @@ pub enum Op {
     SheetSort { sheet: u32, area: alephgrid_core::CellArea, by: Vec<alephgrid_core::SortBy>, #[serde(default)] #[ts(optional, as = "Option<bool>")] header: bool, #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64> },
     /// The charts placed on a sheet (S.09).
     SheetCharts { sheet: u32 },
+    /// The numbers of a Table's column in buckets, for a histogram; null when it has none.
+    TableBuckets {
+        table: String,
+        column: String,
+        #[serde(default)] #[ts(optional, as = "Option<Vec<alephgrid_core::Filter>>")] filters: Vec<alephgrid_core::Filter>,
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] bins: Option<u32>,
+        #[serde(default)] #[ts(optional, as = "Option<f64>")] bin_size: Option<f64>,
+    },
     /// Replace the charts placed on a sheet (S.09).
     SetSheetCharts { sheet: u32, charts: Vec<alephgrid_core::SheetChart> },
+    /// Write a summary as one step: a block of cells with a heading row, the names under it,
+    /// then the results, on `sheet` or on a new sheet named `new_sheet`. `formulas` replace
+    /// the values they stand on; `widths` are the columns' pixels (0 leaves one as it is).
+    SheetPlaceSummary {
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] sheet: Option<u32>,
+        #[serde(default)] #[ts(optional, as = "Option<String>")] new_sheet: Option<String>,
+        row: u32,
+        column: u32,
+        cells: Vec<Vec<alephgrid_core::PastedCell>>,
+        #[serde(default)] #[ts(optional, as = "Option<Vec<alephgrid_core::SheetInput>>")] formulas: Vec<alephgrid_core::SheetInput>,
+        #[serde(default)] #[ts(optional, as = "Option<Vec<u32>>")] widths: Vec<u32>,
+        /// The last row adds up the ones above it: a line goes over it.
+        #[serde(default)] #[ts(optional, as = "Option<bool>")] total: bool,
+        #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64>,
+    },
     /// A sheet's conditional colours and validation rules (S.10).
     SheetRules { sheet: u32 },
     SetSheetRules { sheet: u32, rules: alephgrid_core::SheetRules },
+    /// The locks of every sheet that has some.
+    SheetLocks,
+    /// Lock a sheet or cells of it, or take locks off. Owners only.
+    SetSheetLocks { sheet: u32, locks: alephgrid_core::SheetLocks },
+    /// The values the list rule of a cell offers.
+    SheetRuleList { sheet: u32, row: u32, column: u32 },
+    /// The cells of an area that hold what their rule does not allow.
+    SheetRuleProblems { sheet: u32, area: alephgrid_core::CellArea },
+    /// Where the points of the sheet's colour scales and bars are now.
+    SheetRuleScales { sheet: u32 },
     /// Move a sheet's tab to where visible sheet `to` is (S.07).
     SheetReorder { sheet: u32, to: u32 },
     /// Hide a sheet's tab, list hidden sheets, show one again (S.07).
@@ -288,6 +496,47 @@ pub enum Op {
     /// Set the width or height (grid pixels) of `count` columns or rows from `start` (S.05).
     SheetResize { sheet: u32, axis: alephgrid_core::Axis, start: u32, count: u32, size: u32 },
     /// Hide or show `count` columns or rows from `start` (S.05).
+    /// The links on a sheet's cells.
+    SheetLinks { sheet: u32 },
+    /// Link a cell; an empty target takes the link off. `text` is written in the cell.
+    SheetLinkSet { sheet: u32, row: u32, column: u32, target: String, #[serde(default)] #[ts(optional, as = "Option<String>")] text: Option<String> },
+    /// The number for the cell `by` that makes the formula in `cell` give `goal`. Changes nothing.
+    GoalSeek { cell: alephgrid_core::CellPlace, goal: f64, by: alephgrid_core::CellPlace },
+    /// The pictures on a sheet.
+    SheetImages { sheet: u32 },
+    /// The file of a picture.
+    ImageData { file: String },
+    /// Put a picture on a sheet: `data` is a PNG, JPEG, GIF or WebP file in base64.
+    SheetImageAdd { sheet: u32, data: String, place: alephgrid_core::ImagePlace },
+    /// Move, size or describe a picture; without `place` it is deleted.
+    SheetImageSet { sheet: u32, image: String, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::ImagePlace>")] place: Option<alephgrid_core::ImagePlace> },
+    /// The sparklines of a sheet, with their numbers now.
+    SheetSparklines { sheet: u32 },
+    /// Draw `data` in the cells of `into`; without `data` and `kind` take out what is drawn there.
+    SheetSparklinesSet { sheet: u32, into: alephgrid_core::CellArea, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::CellArea>")] data: Option<alephgrid_core::CellArea>, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::SparkKind>")] kind: Option<alephgrid_core::SparkKind> },
+    /// The notes on a sheet's cells.
+    SheetNotes { sheet: u32 },
+    /// Write the note of a cell; an empty text takes it off.
+    SheetNoteSet { sheet: u32, row: u32, column: u32, text: String },
+    /// What a cell reads and what reads it, one step each way, on all sheets.
+    SheetTrace { sheet: u32, row: u32, column: u32 },
+    /// How many rows repeat an earlier one.
+    CountRepeats { place: alephgrid_core::Repeats },
+    /// Remove them; the first of each stays.
+    RemoveRepeats { place: alephgrid_core::Repeats },
+    /// What splitting a column of text makes.
+    PreviewSplit { place: alephgrid_core::SplitPlace, by: alephgrid_core::SplitBy },
+    /// Split it; `replace` lets the parts write over filled cells. `names`, one for each part,
+    /// are what the columns are called instead of what the preview says.
+    SplitColumn { place: alephgrid_core::SplitPlace, by: alephgrid_core::SplitBy, #[serde(default)] #[ts(optional, as = "Option<bool>")] replace: bool, #[serde(default)] #[ts(optional, as = "Option<Vec<String>>")] names: Option<Vec<String>> },
+    /// The groups of rows and columns that fold away.
+    SheetOutline { sheet: u32 },
+    /// Group lines, or take them out of the innermost group that holds them.
+    SheetGroup { sheet: u32, axis: alephgrid_core::Axis, start: u32, count: u32, on: bool },
+    /// Fold or unfold the group of exactly these lines.
+    SheetFold { sheet: u32, axis: alephgrid_core::Axis, start: u32, count: u32, collapsed: bool },
+    /// Show the groups down to a level, from 1 (none), and fold the deeper ones.
+    SheetFoldLevel { sheet: u32, axis: alephgrid_core::Axis, level: u32 },
     SheetSetHidden { sheet: u32, axis: alephgrid_core::Axis, start: u32, count: u32, hidden: bool },
     /// Merge an area (or unmerge the merges in it) (S.05).
     SheetMerge { sheet: u32, area: alephgrid_core::CellArea, mode: alephgrid_core::MergeMode },
@@ -313,6 +562,9 @@ pub enum Op {
         /// Layouts (see `SheetInfo::layout`) of the target sheet and of `from_sheet`.
         #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64>,
         #[serde(default)] #[ts(optional, as = "Option<u64>")] source_layout: Option<u64>,
+        /// Repeat the copied cells over an area of this size (both, or neither).
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] rows: Option<u32>,
+        #[serde(default)] #[ts(optional, as = "Option<u32>")] columns: Option<u32>,
     },
     /// Paste cells copied in another app (read from its HTML table clipboard data or its
     /// text) at (`row`, `column`): values, text kept as text, formats, and (when `mode`
@@ -324,6 +576,12 @@ pub enum Op {
         cells: Vec<Vec<alephgrid_core::PastedCell>>,
         #[serde(default = "default_paste_mode")] #[ts(optional, as = "Option<alephgrid_core::PasteMode>")] mode: alephgrid_core::PasteMode,
         #[serde(default)] #[ts(optional, as = "Option<u64>")] layout: Option<u64>,
+        /// The highest label of the table columns the cells were copied from (the pasted area
+        /// is labelled with it, so agents read it masked; `sheetlabels.rs`).
+        #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::Label>")] label: Option<alephgrid_core::Label>,
+        #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::Mask>")] mask: Option<alephgrid_core::Mask>,
+        /// Where they came from (`orders.ssn`), for the label's note.
+        #[serde(default)] #[ts(optional, as = "Option<String>")] source: Option<String>,
     },
     /// Cut and paste: `source` of `from_sheet` (default: `sheet`) moves to (`row`, `column`)
     /// of `sheet`; references to the moved cells follow them, also to another sheet.
@@ -415,6 +673,13 @@ fn default_demo_rows() -> u64 {
     1_000_000
 }
 
+/// Where a summary was written.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SummaryPlaced {
+    pub sheet: alephgrid_core::SheetInfo,
+    pub area: alephgrid_core::CellArea,
+}
+
 fn default_history() -> usize {
     100
 }
@@ -429,6 +694,14 @@ fn default_value_limit() -> usize {
 
 fn default_export_format() -> ExportFormat {
     ExportFormat::Csv
+}
+
+fn default_steps() -> usize {
+    20
+}
+
+fn default_feed() -> usize {
+    50
 }
 
 fn default_query_kind() -> QueryKind {
@@ -446,40 +719,47 @@ pub fn required_caps(op: &Op) -> &'static [Cap] {
     match op {
         Analyze { .. } | Analyses | Dashboards | Dashboard { .. } | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. }
         | XlsxCompatibility | Drill { .. } | ReplacePreview { .. } | Presentation { .. } | Functions | FunctionUsage { .. } | Tables | OpenView { .. }
-        | UpdateView { .. } | ViewInfo { .. } | CloseView { .. } | Fetch { .. } | Stats { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetCharts { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames
-        | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Schema | SavedQueries
-        | QueryVersions { .. } | Materialized | Cancel { .. } => VIEW,
+        | UpdateView { .. } | ViewInfo { .. } | CloseView { .. } | Fetch { .. } | Stats { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetTrace { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | SheetRuleList { .. } | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | TableBuckets { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames
+        | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Steps { .. } | AgentFeed { .. } | Schema | SavedQueries
+        | QueryVersions { .. } | Materialized | Cancel { .. } | SheetTableFetch { .. } | ViewRecords { .. } | RecordPlaces { .. } | SourceDrafts { .. } | AreaRead { .. } | AreaStats { .. } | AreaEdge { .. } => VIEW,
         TestFunction { definition } if definition.kind == alephgrid_core::FunctionKind::Sql => QUERY,
         // Running Python is publishing-level: it executes the code (in a worker).
         TestFunction { definition } if definition.kind == alephgrid_core::FunctionKind::Python => &[Cap::Publish],
         TestFunction { .. } => VIEW,
         Query { .. } | ViewSql { .. } => QUERY,
         ExportQuery { .. } => &[Cap::Query, Cap::Export],
-        PublishFunction { .. } | PinFunctions { .. } => &[Cap::Publish],
+        PublishFunction { .. } | PinFunctions { .. } | DeleteFunction { .. } | RenameFunction { .. } => &[Cap::Publish],
+        AgentWritingSet { .. } | AssistantSet { .. } | SetSheetLocks { .. } => &[Cap::ManageSpace],
+        // Anyone who sees the workbook may ask; what it changes is decided call by call, with
+        // the person's role (`direct.rs`).
+        AssistantState | AssistantSend { .. } | AssistantStop | AssistantClear => VIEW,
+        AssistantSql { .. } => QUERY,
         RefreshFunctions => &[Cap::Edit],
         CreateTableFromQuery { .. } | CreateSheetFromQuery { .. } | SqlChange { .. } | RefreshMaterialized { .. } => EDIT_QUERY,
         SaveAnalysis { .. } | DeleteAnalysis { .. } | SaveDashboard { .. } | DeleteDashboard { .. } | SetValidations { .. }
         | ApplyTransform { .. } | MaterializeAnalysis { .. } | ReplaceApply { .. } | ReplaceUndo { .. } | SavePresentation { .. }
-        | Edit { .. } | InsertRows { .. } | DeleteRows { .. } | Undo { .. } | AddColumn { .. } | AddFormulaColumn { .. } | UpdateFormula { .. }
+        | Edit { .. } | InsertRows { .. } | DeleteRows { .. } | SourceDraftsResolve { .. } | TableFill { .. } | AreaWrite { .. } | StepUndo { .. } | StepRedo { .. } | AgentStop { .. } | AgentResume { .. } | Undo { .. } | AddColumn { .. } | AddFormulaColumn { .. } | UpdateFormula { .. } | CalculatedColumn { .. } | ConvertToValues { .. }
         | DropColumn { .. } | RenameColumn { .. } | CreateDemoTable { .. } | DropTable { .. } | RenameTable { .. } | SheetCreate { .. }
         | SheetRename { .. } | SheetDelete { .. } | SheetSet { .. } | SheetUndo | SheetRedo | SheetInsertRows { .. }
         | SheetDeleteRows { .. } | SheetInsertColumns { .. } | SheetDeleteColumns { .. } | SheetDefineName { .. }
-        | SheetUpdateName { .. } | SheetDeleteName { .. } | SheetFill { .. } | SheetDragFill { .. } | SheetStyle { .. } | SheetFreeze { .. } | SheetResize { .. } | SheetSetHidden { .. } | SheetMerge { .. } | SheetFilter { .. } | AddComment { .. } | EditComment { .. } | ResolveComment { .. } | DeleteComment { .. } | SheetDuplicate { .. } | SheetHide { .. } | SheetReorder { .. } | SetSheetRules { .. } | SetSheetCharts { .. } | SheetUnhide { .. } | SheetSort { .. } | SheetBorder { .. } | SheetColor { .. } | SheetReplace { .. } | SheetReplaceAll { .. } | SheetClearFormat { .. } | SheetPaste { .. } | SheetPasteCells { .. } | SheetMove { .. }
+        | SheetUpdateName { .. } | SheetDeleteName { .. } | SheetFill { .. } | SheetDragFill { .. } | SheetStyle { .. } | SheetFreeze { .. } | SheetResize { .. } | SheetSetHidden { .. } | SheetLinkSet { .. } | SheetNoteSet { .. } | SheetImageAdd { .. } | SheetImageSet { .. } | SheetSparklinesSet { .. } | RemoveRepeats { .. } | SplitColumn { .. } | SheetGroup { .. } | SheetFold { .. } | SheetFoldLevel { .. } | SheetMerge { .. } | SheetFilter { .. } | AddComment { .. } | EditComment { .. } | ResolveComment { .. } | DeleteComment { .. } | SheetDuplicate { .. } | SheetHide { .. } | SheetReorder { .. } | SetSheetRules { .. } | SetSheetCharts { .. } | SheetPlaceSummary { .. } | SheetUnhide { .. } | SheetSort { .. } | SheetBorder { .. } | SheetColor { .. } | SheetReplace { .. } | SheetReplaceAll { .. } | SheetClearFormat { .. } | SheetPaste { .. } | SheetPasteCells { .. } | SheetMove { .. }
         | TableToSheet { .. } | SaveView { .. } | RenameSavedView { .. } | DeleteSavedView { .. } | TableFromView { .. }
-        | SheetToTable { .. } | SaveQuery { .. } | RenameQuery { .. } | DeleteQuery { .. } | Recalculate { .. }
+        | SheetToTable { .. } | SaveQuery { .. } | RenameQuery { .. } | DeleteQuery { .. } | Recalculate { .. } | TableViewSet { .. }
         | CancelRecalculation { .. } => EDIT,
     }
 }
 
 /// Where a request runs (see `sched.rs`): `(is_write, class)`; `None` is answered at once.
-fn classify(op: &Op) -> Option<(bool, Class)> {
+pub(crate) fn classify(op: &Op) -> Option<(bool, Class)> {
     use Op::*;
     match op {
-        Analyses | Dashboards | Dashboard { .. } | Drill { .. } | XlsxCompatibility | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. } | Presentation { .. } | Functions | FunctionUsage { .. } | Tables | ViewInfo { .. } | Fetch { .. } | Stats { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetCharts { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. }
-        | Schema | SavedQueries | QueryVersions { .. } | Materialized | ViewSql { .. } => Some((false, Class::Interactive)),
-        Analyze { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | ReplacePreview { .. } | TestFunction { .. } | OpenView { .. } | UpdateView { .. } | Query { .. } | ExportQuery { .. } => Some((false, Class::Bulk)),
+        Analyses | Dashboards | Dashboard { .. } | Drill { .. } | XlsxCompatibility | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. } | Presentation { .. } | Functions | FunctionUsage { .. } | Tables | ViewInfo { .. } | Fetch { .. } | Stats { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetTrace { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | SheetRuleList { .. } | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Steps { .. } | AgentFeed { .. }
+        | Schema | SavedQueries | QueryVersions { .. } | Materialized | ViewSql { .. } | SheetTableFetch { .. } | ViewRecords { .. } | RecordPlaces { .. } | SourceDrafts { .. } | AreaStats { .. } | AreaEdge { .. } => Some((false, Class::Interactive)),
+        AreaRead { .. } | Analyze { .. } | TableBuckets { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | ReplacePreview { .. } | TestFunction { .. } | OpenView { .. } | UpdateView { .. } | Query { .. } | ExportQuery { .. } => Some((false, Class::Bulk)),
         CloseView { .. } | Cancel { .. } | CancelRecalculation { .. } | Recalculate { .. } => None,
-        MaterializeAnalysis { .. } | ApplyTransform { .. } | ReplaceApply { .. } | ReplaceUndo { .. } | PublishFunction { .. } | PinFunctions { .. } | RefreshFunctions | CreateTableFromQuery { .. } | CreateDemoTable { .. } | CreateSheetFromQuery { .. } | TableToSheet { .. }
+        // Beside the queue: they wait for a provider, never for the workbook.
+        AssistantState | AssistantSend { .. } | AssistantStop | AssistantClear | AssistantSql { .. } => None,
+        MaterializeAnalysis { .. } | ApplyTransform { .. } | ReplaceApply { .. } | ReplaceUndo { .. } | PublishFunction { .. } | PinFunctions { .. } | DeleteFunction { .. } | RenameFunction { .. } | RefreshFunctions | CreateTableFromQuery { .. } | CreateDemoTable { .. } | CreateSheetFromQuery { .. } | TableToSheet { .. }
         | TableFromView { .. } | SheetToTable { .. } | SqlChange { .. } | RefreshMaterialized { .. } => Some((true, Class::Bulk)),
         _ => Some((true, Class::Interactive)),
     }
@@ -490,7 +770,7 @@ fn classify(op: &Op) -> Option<(bool, Class)> {
 fn view_named(op: &Op) -> Option<u64> {
     match op {
         Op::UpdateView { view_id, .. } | Op::ViewInfo { view_id } | Op::CloseView { view_id } | Op::Fetch { view_id, .. }
-        | Op::Stats { view_id, .. } | Op::FindInView { view_id, .. } => Some(*view_id),
+        | Op::Stats { view_id, .. } | Op::FindInView { view_id, .. } | Op::ViewRecords { view_id, .. } => Some(*view_id),
         _ => view_of(op),
     }
 }
@@ -498,7 +778,7 @@ fn view_named(op: &Op) -> Option<u64> {
 /// The view a change reads positions from, if any.
 fn view_of(op: &Op) -> Option<u64> {
     match op {
-        Op::Edit { view_id, .. } | Op::InsertRows { view_id, .. } | Op::DeleteRows { view_id, .. }
+        Op::Edit { view_id, .. } | Op::InsertRows { view_id, .. } | Op::DeleteRows { view_id, .. } | Op::TableFill { view_id, .. } | Op::AreaWrite { view_id, .. }
         | Op::TableToSheet { view_id, .. } | Op::TableFromView { view_id, .. } => Some(*view_id),
         _ => None,
     }
@@ -518,22 +798,181 @@ fn op_name(op: &Op) -> String {
     out
 }
 
-/// A short description for the history, without formatting large payloads.
+/// `1 row`, `2,500 rows`.
+fn counted(n: u64, what: &str) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    format!("{out} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// `B2:D10`, or `B2` for one cell.
+fn address(row: u32, column: u32, rows: u32, columns: u32) -> String {
+    let cell = |r: u32, c: u32| format!("{}{}", alephgrid_core::sheets::column_name(c), r as u64 + 1);
+    let first = cell(row, column);
+    if rows <= 1 && columns <= 1 {
+        return first;
+    }
+    format!("{first}:{}", cell(row.saturating_add(rows.max(1) - 1), column.saturating_add(columns.max(1) - 1)))
+}
+
+/// `B`, or `B:D`.
+fn letters(at: u32, count: u32) -> String {
+    let name = alephgrid_core::sheets::column_name;
+    if count <= 1 { name(at) } else { format!("{}:{}", name(at), name(at.saturating_add(count - 1))) }
+}
+
+/// A short sentence for the history. Names and counts only: what was typed or pasted is not
+/// repeated, and an operation without a sentence gets its name.
 fn summary(op: &Op) -> String {
+    let area = |a: &alephgrid_core::CellArea| address(a.row, a.column, a.rows, a.columns);
+    let on = |axis: &alephgrid_core::Axis, start: u32, count: u32| match axis {
+        alephgrid_core::Axis::Columns => format!("columns {}", letters(start, count)),
+        alephgrid_core::Axis::Rows => format!("rows {} to {}", start as u64 + 1, start as u64 + count.max(1) as u64),
+    };
     match op {
-        Op::Edit { edits, .. } => format!("{} cell(s)", edits.len()),
-        Op::Undo { revision: Some(r), redo } => format!("{} revision {r}", if *redo { "redo" } else { "undo" }),
-        Op::Undo { revision: None, redo } => (if *redo { "redo" } else { "undo" }).to_string(),
-        Op::SheetSet { sheet, inputs, .. } => format!("sheet {sheet}: {} cell(s)", inputs.len()),
-        Op::CreateTableFromQuery { name, .. } | Op::CreateSheetFromQuery { name, .. } => format!("{} {name:?}", op_name(op)),
-        Op::SqlChange { sql, .. } => format!("sql: {}", sql.chars().take(200).collect::<String>()),
-        Op::SaveQuery { name, .. } => format!("save query {name:?}"),
-        other => format!("{other:?}").chars().take(200).collect(),
+        Op::Edit { edits, .. } => format!("Changed {}", counted(edits.len() as u64, "table cell")),
+        Op::InsertRows { at, count, .. } => format!("Inserted {} at record {}", counted(*count, "record"), at.saturating_add(1)),
+        Op::DeleteRows { count, .. } => format!("Deleted {}", counted(*count, "record")),
+        Op::TableFill { column, target, .. } => format!("Filled {} of {column:?}", counted(target.len() as u64, "cell")),
+        Op::AreaWrite { edits, cells, .. } => format!("Changed {} and {}", counted(edits.len() as u64, "table cell"), counted(cells.len() as u64, "cell")),
+        Op::AgentWritingSet { writing } => match writing.mode {
+            crate::governance::direct::AgentWriteMode::Direct => match writing.when_tainted {
+                Some(crate::governance::direct::TaintedWrites::Apply) => "Let agents' small changes apply at once, also after they read text".into(),
+                Some(crate::governance::direct::TaintedWrites::Wait) => "Let agents' small changes apply at once, except after they read text".into(),
+                None => "Let agents' small changes apply at once".into(),
+            },
+            crate::governance::direct::AgentWriteMode::Wait => "Made every change by an agent wait".into(),
+        },
+        Op::AgentStop { .. } => "Stopped an agent".into(),
+        Op::AgentResume { .. } => "Let an agent go on".into(),
+        Op::AssistantSet { on } => format!("Turned the assistant {}", if *on { "on" } else { "off" }),
+        Op::StepUndo { step: Some(s) } => format!("Undid the change of revision {s}"),
+        Op::StepUndo { step: None } => "Undid the last change".into(),
+        Op::StepRedo { step: Some(s) } => format!("Redid the change of revision {s}"),
+        Op::StepRedo { step: None } => "Redid the last change".into(),
+        Op::Undo { revision: Some(r), redo } => format!("{} revision {r}", if *redo { "Put back" } else { "Took back" }),
+        Op::Undo { revision: None, redo } => (if *redo { "Put back the last table change" } else { "Took back the last table change" }).to_string(),
+        Op::SheetUndo => "Took back the last sheet change".into(),
+        Op::SheetRedo => "Put back the last sheet change".into(),
+        Op::AddColumn { table, name, .. } => format!("Added column {name:?} to {table:?}"),
+        Op::AddFormulaColumn { table, name, .. } => format!("Added calculated column {name:?} to {table:?}"),
+        Op::UpdateFormula { table, name, .. } => format!("Changed the formula of {name:?} in {table:?}"),
+        Op::CalculatedColumn { input, .. } => format!("Entered a formula in {}", address(input.row, input.column, 1, 1)),
+        Op::ConvertToValues { table, name } => format!("Turned calculated column {name:?} of {table:?} into values"),
+        Op::DropColumn { table, name } => format!("Deleted column {name:?} of {table:?}"),
+        Op::RenameColumn { table, name, new_name } => format!("Renamed column {name:?} of {table:?} to {new_name:?}"),
+        Op::DropTable { table } => format!("Deleted table {table:?}"),
+        Op::RenameTable { table, new_name } => format!("Renamed table {table:?} to {new_name:?}"),
+        Op::CreateDemoTable { rows } => format!("Added a demo table with {}", counted(*rows, "row")),
+        Op::CreateTableFromQuery { name, .. } => format!("Made table {name:?} from a query"),
+        Op::CreateSheetFromQuery { name, .. } => format!("Made sheet {name:?} from a query"),
+        Op::MaterializeAnalysis { name, .. } => format!("Made table {name:?} from an analysis"),
+        Op::ApplyTransform { table, name, .. } => format!("Made table {name:?} from {table:?}"),
+        Op::RefreshMaterialized { table } => format!("Computed table {table:?} again"),
+        Op::SqlChange { sql, .. } => format!("SQL: {}", sql.chars().take(200).collect::<String>()),
+        Op::ReplaceApply { spec, .. } => format!("Replaced text in {:?}", spec.table),
+        Op::ReplaceUndo { revision } => format!("Took back the replacement of revision {revision}"),
+        Op::SetValidations { table, rules } => format!("Set {} for {table:?}", counted(rules.len() as u64, "rule")),
+        Op::SavePresentation { table, .. } => format!("Changed how {table:?} is shown"),
+        Op::TableViewSet { table, sort, filters, .. } => match (sort.len() as u64, filters.len() as u64) {
+            (0, 0) => format!("Cleared the sort and filters of {table:?}"),
+            (s, f) => format!("Set {} and {} on {table:?}", counted(s, "sort key"), counted(f, "filter")),
+        },
+        Op::SaveAnalysis { name, .. } => format!("Saved analysis {name:?}"),
+        Op::DeleteAnalysis { .. } => "Deleted an analysis".into(),
+        Op::SaveDashboard { name, .. } => format!("Saved dashboard {name:?}"),
+        Op::DeleteDashboard { .. } => "Deleted a dashboard".into(),
+        Op::SaveQuery { name, .. } => format!("Saved query {name:?}"),
+        Op::RenameQuery { name, .. } => format!("Renamed a query to {name:?}"),
+        Op::DeleteQuery { .. } => "Deleted a query".into(),
+        Op::SaveView { name, .. } => format!("Saved view {name:?}"),
+        Op::RenameSavedView { name, .. } => format!("Renamed a view to {name:?}"),
+        Op::DeleteSavedView { .. } => "Deleted a view".into(),
+        Op::TableFromView { name, .. } => format!("Made table {name:?} from a view"),
+        Op::TableToSheet { name, .. } => format!("Copied a table view to sheet {name:?}"),
+        Op::SheetToTable { name, .. } => format!("Made table {name:?} from a sheet"),
+        Op::PublishFunction { definition } => format!("Published function {:?}", definition.name),
+        Op::DeleteFunction { name } => format!("Deleted function {name:?}"),
+        Op::RenameFunction { name, new_name } => format!("Renamed function {name:?} to {new_name:?}"),
+        Op::PinFunctions { pins } => format!("Chose versions of {}", counted(pins.len() as u64, "function")),
+        Op::RefreshFunctions => "Computed the functions again".into(),
+        Op::SheetSet { inputs, .. } => match inputs.as_slice() {
+            [one] => format!("Changed cell {}", address(one.row, one.column, 1, 1)),
+            many => format!("Changed {}", counted(many.len() as u64, "cell")),
+        },
+        Op::SheetCreate { name } => if name.trim().is_empty() { "Added a sheet".into() } else { format!("Added sheet {name:?}") },
+        Op::SheetRename { name, .. } => format!("Renamed a sheet to {name:?}"),
+        Op::SheetDelete { .. } => "Deleted a sheet".into(),
+        Op::SheetDuplicate { .. } => "Copied a sheet".into(),
+        Op::SheetReorder { .. } => "Moved a sheet's tab".into(),
+        Op::SheetHide { .. } => "Hid a sheet".into(),
+        Op::SheetUnhide { name } => format!("Showed sheet {name:?}"),
+        Op::SheetColor { .. } => "Coloured a sheet's tab".into(),
+        Op::SheetInsertRows { at, count, .. } => format!("Inserted {} of cells above row {}", counted(*count as u64, "row"), *at as u64 + 1),
+        Op::SheetDeleteRows { at, count, .. } => format!("Deleted {} of cells from row {}", counted(*count as u64, "row"), *at as u64 + 1),
+        Op::SheetInsertColumns { at, count, .. } => format!("Inserted {} before column {}", counted(*count as u64, "column"), letters(*at, 1)),
+        Op::SheetDeleteColumns { at, count, .. } => format!("Deleted {} {}", if *count == 1 { "column" } else { "columns" }, letters(*at, *count)),
+        Op::SheetDefineName { name, .. } => format!("Named a range {name:?}"),
+        Op::SheetUpdateName { name, new_name, .. } => if name == new_name { format!("Changed the range named {name:?}") } else { format!("Renamed the range {name:?} to {new_name:?}") },
+        Op::SheetDeleteName { name, .. } => format!("Deleted the name {name:?}"),
+        Op::SheetFill { area: a, .. } => format!("Filled {}", area(a)),
+        Op::SheetDragFill { target, .. } => format!("Filled {}", area(target)),
+        Op::SheetStyle { area: a, .. } => format!("Formatted {}", area(a)),
+        Op::SheetClearFormat { area: a, .. } => format!("Cleared the formats of {}", area(a)),
+        Op::SheetBorder { area: a, .. } => format!("Set the borders of {}", area(a)),
+        Op::SheetSort { area: a, .. } => format!("Sorted {}", area(a)),
+        Op::SheetFilter { area: a, keep, .. } => format!("{} {}", if keep.is_some() { "Filtered" } else { "Cleared the filter of" }, area(a)),
+        Op::SheetMerge { area: a, .. } => format!("Changed the merged cells of {}", area(a)),
+        Op::SheetPaste { source, row, column, transpose, .. } => {
+            let (rows, columns) = if *transpose { (source.columns, source.rows) } else { (source.rows, source.columns) };
+            format!("Pasted into {}", address(*row, *column, rows, columns))
+        }
+        Op::SheetPasteCells { row, column, cells, .. } => format!("Pasted into {}", address(*row, *column, cells.len() as u32, cells.iter().map(Vec::len).max().unwrap_or(1) as u32)),
+        Op::SheetMove { source, row, column, .. } => format!("Moved {} to {}", area(source), address(*row, *column, source.rows, source.columns)),
+        Op::SheetReplace { .. } => "Replaced text in a sheet".into(),
+        Op::SheetReplaceAll { .. } => "Replaced text in every sheet".into(),
+        Op::SheetResize { axis, start, count, .. } => format!("Resized {}", on(axis, *start, *count)),
+        Op::SheetLinkSet { row, column, target, .. } => format!("{} {}", if target.trim().is_empty() { "Took the link off" } else { "Linked" }, address(*row, *column, 1, 1)),
+        Op::SheetSparklinesSet { into, data, .. } => format!("{} {}", if data.is_none() { "Deleted the sparklines in" } else { "Drew sparklines in" }, address(into.row, into.column, into.rows, into.columns)),
+        Op::SheetImageAdd { place, .. } => format!("Put a picture on {}", address(place.row, place.column, 1, 1)),
+        Op::SheetImageSet { place, .. } => if place.is_none() { "Deleted a picture".into() } else { "Changed a picture".into() },
+        Op::SheetNoteSet { row, column, text, .. } => format!("{} {}", if text.trim().is_empty() { "Deleted the note on" } else { "Wrote a note on" }, address(*row, *column, 1, 1)),
+        Op::RemoveRepeats { place } => match place {
+            alephgrid_core::Repeats::Table { table, .. } => format!("Removed repeated records of {table:?}"),
+            alephgrid_core::Repeats::Cells { area: a, .. } => format!("Removed repeated rows in {}", area(a)),
+        },
+        Op::SplitColumn { place, .. } => match place {
+            alephgrid_core::SplitPlace::Table { table, column } => format!("Split column {column:?} of {table:?}"),
+            alephgrid_core::SplitPlace::Cells { area: a, .. } => format!("Split {} into columns", area(a)),
+        },
+        Op::SheetGroup { axis, start, count, on: grouped, .. } => format!("{} {}", if *grouped { "Grouped" } else { "Ungrouped" }, on(axis, *start, *count)),
+        Op::SheetFold { axis, start, count, collapsed, .. } => format!("{} {}", if *collapsed { "Folded" } else { "Unfolded" }, on(axis, *start, *count)),
+        Op::SheetFoldLevel { .. } => "Folded groups to a level".into(),
+        Op::SheetSetHidden { axis, start, count, hidden, .. } => format!("{} {}", if *hidden { "Hid" } else { "Showed" }, on(axis, *start, *count)),
+        Op::SheetFreeze { .. } => "Changed the frozen rows or columns".into(),
+        Op::SetSheetCharts { .. } => "Changed the charts of a sheet".into(),
+        Op::SheetPlaceSummary { row, column, cells, .. } => format!("Wrote a summary into {}", address(*row, *column, cells.len() as u32, cells.iter().map(Vec::len).max().unwrap_or(1) as u32)),
+        Op::SetSheetRules { .. } => "Changed the rules of a sheet".into(),
+        Op::SetSheetLocks { locks, .. } => (if locks.sheet { "Locked a sheet" } else { "Changed the locked cells of a sheet" }).into(),
+        Op::AddComment { row, column, .. } => format!("Commented on {}", address(*row, *column, 1, 1)),
+        Op::EditComment { .. } => "Changed a comment".into(),
+        Op::ResolveComment { resolved, .. } => (if *resolved { "Resolved a comment" } else { "Reopened a comment" }).into(),
+        Op::DeleteComment { .. } => "Deleted a comment".into(),
+        other => op_name(other).replace('_', " "),
     }
 }
 
 struct Ctx {
+    state: Shared,
     session: u64,
+    /// Who makes the request, as changes record it.
+    actor: String,
     allow_sql: bool,
     sheet_copy_rows: usize,
     views: Arc<Mutex<HashSet<u64>>>,
@@ -556,13 +995,15 @@ struct Ctx {
 const MAX_DEMO_TABLES: usize = 3;
 const MAX_PROTOCOL_DEMO_ROWS: u64 = 10_000_000;
 
-/// Whether an operation only takes data away (allowed when the workbook is at its size limit).
+/// Whether an operation adds no data: it takes some away, or only sorts and filters what is
+/// shown (allowed when the workbook is at its size limit).
 fn only_removes(op: &Op) -> bool {
     use Op::*;
     matches!(
         op,
         DropTable { .. } | DropColumn { .. } | DeleteRows { .. } | SheetDelete { .. } | SheetDeleteRows { .. } | SheetDeleteColumns { .. }
-            | DeleteSavedView { .. } | DeleteQuery { .. } | DeleteAnalysis { .. } | DeleteDashboard { .. } | Undo { .. } | SheetUndo
+            | DeleteSavedView { .. } | DeleteQuery { .. } | DeleteAnalysis { .. } | DeleteDashboard { .. } | StepUndo { .. } | Undo { .. } | SheetUndo | TableViewSet { .. }
+            | AgentWritingSet { .. } | AssistantSet { .. } | AgentStop { .. } | AgentResume { .. }
     )
 }
 
@@ -619,7 +1060,26 @@ fn read(r: &Reader, op: Op, ctx: &Ctx) -> Result<Value> {
         Op::Comments { sheet } => json!(r.comments(sheet)?),
         Op::HiddenSheets => json!(r.sheets().hidden_sheets()),
         Op::SheetRules { sheet } => json!(r.sheet_rules(sheet)?),
+        Op::SheetLinks { sheet } => json!(r.sheets().cell_links(sheet)?),
+        Op::GoalSeek { cell, goal, by } => json!(r.goal_seek(cell, goal, by)?),
+        Op::SheetImages { sheet } => json!(r.images(sheet)?),
+        Op::ImageData { file } => {
+            use base64::Engine as _;
+            let (kind, bytes) = r.image_data(&file)?;
+            json!(ImageFile { kind, data: base64::engine::general_purpose::STANDARD.encode(bytes) })
+        }
+        Op::SheetSparklines { sheet } => json!(r.sparklines(sheet)?),
+        Op::SheetNotes { sheet } => json!(r.cell_notes(sheet)?),
+        Op::SheetTrace { sheet, row, column } => json!(r.sheet_trace(sheet, row, column)?),
+        Op::CountRepeats { place } => json!(r.count_repeats(&place)?),
+        Op::PreviewSplit { place, by } => json!(r.preview_split(&place, &by)?),
+        Op::SheetOutline { sheet } => json!(r.sheet_outline(sheet)?),
+        Op::SheetLocks => json!(r.sheet_locks()?),
+        Op::SheetRuleList { sheet, row, column } => json!(r.sheet_rule_list(sheet, row, column)?),
+        Op::SheetRuleProblems { sheet, area } => json!(r.sheet_rule_problems(sheet, area)?),
+        Op::SheetRuleScales { sheet } => json!(r.sheet_rule_scales(sheet)?),
         Op::SheetCharts { sheet } => json!(r.sheet_charts(sheet)?),
+        Op::TableBuckets { table, column, filters, bins, bin_size } => json!(r.table_buckets(&table, &column, &filters, bins, bin_size)?),
         Op::SheetLayout { sheet } => json!(r.sheets().layout(sheet)?),
         Op::SheetColumnTexts { sheet, column } => json!(r.sheets().column_texts(sheet, column)?),
         Op::SheetRangeValues { sheet, area, header, column } => json!(r.sheets().range_values(sheet, &area, header, column)?),
@@ -675,14 +1135,36 @@ fn read(r: &Reader, op: Op, ctx: &Ctx) -> Result<Value> {
         Op::SavedQueries => json!(r.saved_queries()?),
         Op::QueryVersions { saved } => json!(r.query_versions(&saved)?),
         Op::Materialized => json!(r.materialized()?),
-        Op::Sheets => json!(r.sheets().list()),
-        Op::SheetFetch { sheet, row_start, row_count, column_count } => json!(r.sheets().fetch(sheet, row_start, row_count, column_count)?),
+        // Tables' shared views may be used by every connection that was told their id.
+        Op::Sheets => {
+            let sheets = r.sheets_with_tables()?;
+            ctx.views.lock().unwrap().extend(sheets.iter().flat_map(|s| s.tables.iter().flatten()).map(|t| t.view_id));
+            json!(sheets)
+        }
+        Op::SheetTableFetch { sheet, row_start, row_count, column_start, column_count } => {
+            let blocks = r.fetch_sheet_tables(sheet, row_start, row_count, column_start, column_count)?;
+            ctx.views.lock().unwrap().extend(blocks.iter().map(|b| b.view_id));
+            json!(blocks)
+        }
+        Op::SourceDrafts { table } => json!(crate::governance::sources::with_authors(&ctx.state, r.source_drafts(&table)?, &ctx.actor)),
+        Op::RecordPlaces { table, records } => json!(r.record_places(&table, &records)?),
+        Op::ViewRecords { view_id, start, count } => json!(r.view_records(view_id, start, count)?),
+        Op::AreaRead { sheet, range } => {
+            let area = r.area_read(sheet, range)?;
+            ctx.views.lock().unwrap().extend(area.tables.iter().map(|b| b.view_id));
+            json!(area)
+        }
+        Op::AreaStats { sheet, range } => json!(r.area_stats(sheet, range)?),
+        Op::AreaEdge { sheet, row, column, direction } => json!(r.area_edge(sheet, row, column, direction)?),
+        Op::SheetFetch { sheet, row_start, row_count, column_start, column_count } => json!(r.sheets().fetch_from(sheet, row_start, row_count, column_start, column_count)?),
         Op::SheetNames => json!(r.sheets().names()),
         Op::SheetCellDetail { sheet, row, column } => json!(r.sheets().cell_detail(sheet, row, column)?),
         Op::SheetRegion { sheet, row, column } => json!(r.sheets().current_region(sheet, row, column)?),
         Op::SheetCheckFormula { sheet, row, column, formula } => json!(r.check_sheet_formula(sheet, row, column, &formula)?),
         Op::SavedViews { table } => json!(r.saved_views(Some(table.as_str()).filter(|t| !t.is_empty()))?),
         Op::History { after, limit } => json!(r.history(after, limit.min(1000))?),
+        Op::AgentFeed { limit } => json!(crate::governance::direct::feed(&ctx.state, &ctx.workbook, r, &ctx.actor, limit)?),
+        Op::Steps { limit } => json!(r.steps(Some(&ctx.actor), limit.min(1000))?),
         other => bail!("{} is not a read", op_name(&other)),
     })
 }
@@ -695,6 +1177,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
     let tables = || Some(Event::TablesChanged { origin, revision: 0 });
     let sheet_changed = |sheet: u32| Some(Event::SheetChanged { sheet: Some(sheet), origin, revision: 0 });
     check_size(&op, ctx)?;
+    let redo_step = matches!(op, Op::StepRedo { .. });
     Ok(match op {
         Op::SaveAnalysis { saved, name, spec, chart, chart_kind } => (json!(wb.save_analysis_as(saved.as_deref(), &name, spec, chart, chart_kind)?),Some(Event::Resync { revision: None })),
         Op::SetValidations { table, rules } => (json!(wb.set_validations(&table, rules)?), Some(Event::TableChanged { table, origin, revision: 0 })),
@@ -711,38 +1194,81 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             (json!(wb.publish_function_tested(definition, ctx.tested.clone())?), Some(Event::Resync { revision: None }))
         }
         Op::RefreshFunctions => (json!(wb.refresh_functions()?), Some(Event::Resync { revision: None })),
+        Op::DeleteFunction { name } => { wb.delete_function(&name)?; (Value::Null, Some(Event::Resync { revision: None })) }
+        Op::RenameFunction { name, new_name } => (json!(wb.rename_function(&name, &new_name)?), Some(Event::Resync { revision: None })),
         Op::PinFunctions { pins } => {
             if wb.functions()?.iter().any(|f| pins.contains_key(&f.name) && f.versions.iter().any(|v| v.definition.kind == alephgrid_core::FunctionKind::Sql)) { require_sql(ctx)?; }
             (json!(wb.pin_functions(&pins)?), Some(Event::Resync { revision: None }))
         }
-        Op::Edit { view_id, edits, generation } => {
-            if let Some(g) = generation.filter(|_| edits.iter().any(|e| e.record.is_none())) {
-                wb.expect_generation(view_id, g)?;
-            }
+        Op::Edit { view_id, edits, generation, view_rev } => {
+            expect_edit_positions(wb, view_id, &edits, generation, view_rev)?;
             let out = wb.edit(view_id, &edits)?;
-            let event = if out.rows_appended > 0 {
-                Event::TableChanged { table: out.table.clone(), origin, revision: 0 }
-            } else {
-                Event::CellsChanged { table: out.table.clone(), origin, revision: 0 }
-            };
-            (json!(out), Some(event))
+            let event = edited(&out, origin);
+            (json!(out), event)
         }
-        Op::InsertRows { view_id, at, count, generation } => {
+        Op::TableFill { view_id, column, source, target, up, series } => {
+            let out = wb.table_fill(view_id, &column, &source, &target, up, series)?;
+            let event = edited(&out, origin);
+            (json!(out), event)
+        }
+        Op::AreaWrite { sheet, view_id, edits, cells, layout, generation, view_rev } => {
+            expect_layout(wb, sheet, layout)?;
+            expect_edit_positions(wb, view_id, &edits, generation, view_rev)?;
+            let out = wb.area_write(sheet, view_id, &edits, &cells)?;
+            let event = edited(&out.edit, origin);
+            (json!(out), event)
+        }
+        Op::InsertRows { view_id, at, count, generation, view_rev } => {
             if let Some(g) = generation {
                 wb.expect_generation(view_id, g)?;
             }
+            wb.expect_view_rev(view_id, view_rev)?;
             (Value::Null, changed(wb.insert_rows(view_id, at, count)?))
         }
-        Op::DeleteRows { view_id, start, count, generation } => {
+        Op::DeleteRows { view_id, start, count, records: Some(records), .. } => {
+            if records.len() as u64 != count {
+                bail!("{count} rows were to be deleted, but {} are named", records.len());
+            }
+            (Value::Null, changed(wb.delete_records(view_id, start, &records)?))
+        }
+        Op::DeleteRows { view_id, start, count, records: None, generation, view_rev } => {
             if let Some(g) = generation {
                 wb.expect_generation(view_id, g)?;
             }
+            wb.expect_view_rev(view_id, view_rev)?;
+            wb.expect_fixed_positions(view_id)?;
             (Value::Null, changed(wb.delete_rows(view_id, start, count)?))
         }
         Op::Undo { revision, redo } => {
+            let before = tab_names(wb);
             let out = wb.undo_change(revision, redo)?;
-            let event = out.as_ref().map(|o| Event::TableChanged { table: o.table.clone(), origin, revision: 0 });
+            // A step may hold more than rows of a table.
+            let restructured = before != tab_names(wb);
+            let event = out.as_ref().map(|o| if restructured || o.table.is_empty() { Event::Resync { revision: None } } else { Event::TableChanged { table: o.table.clone(), origin, revision: 0 } });
             (json!(out), event)
+        }
+        Op::AgentWritingSet { writing } => (json!(crate::governance::direct::set_writing(&ctx.state, wb, &ctx.workbook, writing)?), Some(Event::AgentsChanged { origin, revision: 0 })),
+        Op::AgentStop { connection } => {
+            crate::governance::direct::known_agent(&ctx.state, &ctx.workbook, &connection)?;
+            crate::governance::direct::set_stopped(wb, &connection, Some(&ctx.actor))?;
+            (Value::Null, Some(Event::AgentsChanged { origin, revision: 0 }))
+        }
+        Op::AssistantSet { on } => {
+            crate::governance::assistant::set_on(&ctx.state, wb, &ctx.workbook, on)?;
+            (Value::Null, Some(Event::AgentsChanged { origin, revision: 0 }))
+        }
+        Op::AgentResume { connection } => (json!(crate::governance::direct::set_stopped(wb, &connection, None)?), Some(Event::AgentsChanged { origin, revision: 0 })),
+        Op::StepUndo { step } | Op::StepRedo { step } => {
+            let out = wb.undo_step(step, redo_step)?;
+            let event = match &out {
+                Some(o) => Some(step_event(wb, o, origin)?),
+                None => None,
+            };
+            (json!(out), event)
+        }
+        Op::SourceDraftsResolve { table, items, keep_mine } => {
+            let left = crate::governance::sources::with_authors(&ctx.state, wb.resolve_drafts(&table, items.as_deref(), keep_mine)?, &ctx.actor);
+            (json!(left), Some(Event::CellsChanged { table, origin, revision: 0 }))
         }
         Op::AddColumn { table, name, sql_type } => {
             wb.add_column(&table, &name, &sql_type)?;
@@ -753,14 +1279,33 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             if language == alephgrid_core::FormulaLanguage::Sql {
                 require_sql(ctx)?;
             }
+            let formula = wb.column_formula(&table, &formula, language)?;
             wb.add_formula_column_as(&table, &name, &formula, language)?;
             (Value::Null, changed(table))
         }
         Op::UpdateFormula { table, name, formula } => {
-            if wb.formula_language(&table, &name)? == alephgrid_core::FormulaLanguage::Sql {
+            let language = wb.formula_language(&table, &name)?;
+            if language == alephgrid_core::FormulaLanguage::Sql {
                 require_sql(ctx)?;
             }
+            let formula = wb.column_formula(&table, &formula, language)?;
             wb.update_formula(&table, &name, &formula)?;
+            (Value::Null, changed(table))
+        }
+        Op::CalculatedColumn { sheet, input, layout } => {
+            expect_layout(wb, sheet, layout)?;
+            match wb.set_calculated_column(sheet, input.row, input.column, &input.value)? {
+                Some(c) => (json!(c), changed(c.table)),
+                None => {
+                    let inputs = [input];
+                    wb.check_sheet_inputs(sheet, &inputs)?;
+                    wb.set_sheet_cells(sheet, &inputs)?;
+                    (Value::Null, sheet_changed(sheet))
+                }
+            }
+        }
+        Op::ConvertToValues { table, name } => {
+            wb.convert_to_values(&table, &name)?;
             (Value::Null, changed(table))
         }
         Op::DropColumn { table, name } => {
@@ -794,7 +1339,13 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         }
         Op::SheetRename { sheet, name, layout } => {
             expect_layout(wb, sheet, layout)?;
+            let old = wb.sheets().info(sheet)?.name;
             wb.with_sheets(|s| s.rename(sheet, &name))?;
+            // Labelled ranges follow the sheet (sheetlabels.rs).
+            let new = wb.sheets().info(sheet)?.name;
+            if old != new {
+                wb.sheet_labels_follow(&old, &new)?;
+            }
             (Value::Null, tables())
         }
         Op::SheetDelete { sheet, layout } => {
@@ -809,23 +1360,19 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
         Op::SheetUndo | Op::SheetRedo => {
-            let before: Vec<String> = wb.sheets().list().into_iter().map(|s| s.name).collect();
-            let undo = matches!(op, Op::SheetUndo);
-            let step = { let s = wb.sheets(); if undo { s.undo_step() } else { s.redo_step() } };
-            let changed = wb.with_sheets(|s| if undo { s.undo() } else { s.redo() })?;
-            // Comments moved by the step move back (or again) with it (S.11).
-            let note = step.filter(|_| changed).and_then(|id| wb.sheets().step_note(id).cloned());
-            if let Some(note) = note {
-                wb.restore_comment_step(&note, undo)?;
-            }
-            let after: Vec<String> = wb.sheets().list().into_iter().map(|s| s.name).collect();
+            let before = tab_names(wb);
+            // Records, table places and comments that belong to the step go with it.
+            let step = wb.undo_sheet_step(matches!(op, Op::SheetRedo))?;
+            let after = tab_names(wb);
             // Undoing a sheet creation, rename or deletion changes the tab list too.
             let event = if before != after {
                 Event::TablesChanged { origin, revision: 0 }
+            } else if let Some(table) = step.table {
+                Event::TableChanged { table, origin, revision: 0 }
             } else {
                 Event::SheetChanged { sheet: None, origin, revision: 0 }
             };
-            (json!(changed), changed.then_some(event))
+            (json!(step.changed), step.changed.then_some(event))
         }
         Op::SheetInsertRows { sheet, at, count, layout } => {
             expect_layout(wb, sheet, layout)?;
@@ -846,7 +1393,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         Op::SheetInsertColumns { sheet, at, count, layout } => {
             expect_layout(wb, sheet, layout)?;
             let before = wb.comments(sheet)?;
-            wb.with_sheets(|s| s.insert_columns(sheet, at, count))?;
+            wb.change_sheet_columns(sheet, at, count as i64)?;
             wb.shift_comments(sheet, alephgrid_core::comments::Axis::Columns, at, count as i64)?;
             wb.note_comment_step(vec![(sheet, before)])?;
             (Value::Null, sheet_changed(sheet))
@@ -854,7 +1401,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         Op::SheetDeleteColumns { sheet, at, count, layout } => {
             expect_layout(wb, sheet, layout)?;
             let before = wb.comments(sheet)?;
-            wb.with_sheets(|s| s.delete_columns(sheet, at, count))?;
+            wb.change_sheet_columns(sheet, at, -(count as i64))?;
             wb.shift_comments(sheet, alephgrid_core::comments::Axis::Columns, at, -(count as i64))?;
             wb.note_comment_step(vec![(sheet, before)])?;
             (Value::Null, sheet_changed(sheet))
@@ -877,11 +1424,13 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         Op::DeleteComment { sheet, comment } => { wb.delete_comment(&comment)?; (Value::Null, sheet_changed(sheet)) }
         Op::SheetBorder { sheet, area, kind, weight, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "a border")?;
             wb.with_sheets(|s| s.set_border(sheet, area, &kind, &weight))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
         Op::SheetSort { sheet, area, by, header, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "sorting cells")?;
             wb.with_sheets(|s| s.sort_range(sheet, area, &by, header))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
@@ -889,20 +1438,127 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             wb.with_sheets(|s| s.resize(sheet, axis, start, count, size))?;
             (Value::Null, sheet_changed(sheet))
         }
+        Op::SheetLinkSet { sheet, row, column, target, text } => {
+            wb.refuse_area_over_tables(sheet, column, 1, "linking a cell")?;
+            if let Some(value) = &text {
+                wb.check_sheet_inputs(sheet, &[SheetInput { row, column, value: value.clone(), base: None }])?;
+            }
+            wb.with_sheets(|s| s.set_cell_link(sheet, row, column, &target, text.as_deref()))?;
+            (Value::Null, sheet_changed(sheet))
+        }
+        Op::SheetSparklinesSet { sheet, into, data, kind } => {
+            let draw = match (&data, kind) {
+                (Some(data), Some(kind)) => Some((data, kind)),
+                (None, None) => None,
+                _ => anyhow::bail!("a sparkline needs both its numbers and how to draw them"),
+            };
+            wb.refuse_area_over_tables(sheet, into.column, into.columns, "drawing in cells")?;
+            wb.set_sparklines(sheet, &into, draw)?;
+            (Value::Null, sheet_changed(sheet))
+        }
+        Op::SheetImageAdd { sheet, data, place } => {
+            use base64::Engine as _;
+            if data.len() > alephgrid_core::MAX_IMAGE_BYTES / 3 * 4 + 8 {
+                anyhow::bail!("a picture takes at most {} MB", alephgrid_core::MAX_IMAGE_BYTES >> 20);
+            }
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| anyhow::anyhow!("the picture did not arrive whole"))?;
+            if place.in_cell {
+                wb.refuse_area_over_tables(sheet, place.column, 1, "a picture in a cell")?;
+            }
+            (json!(wb.add_image(sheet, &bytes, place)?), sheet_changed(sheet))
+        }
+        Op::SheetImageSet { sheet, image, place } => {
+            if let Some(p) = place.as_ref().filter(|p| p.in_cell) {
+                wb.refuse_area_over_tables(sheet, p.column, 1, "a picture in a cell")?;
+            }
+            wb.set_image(sheet, &image, place)?;
+            (Value::Null, sheet_changed(sheet))
+        }
+        Op::SheetNoteSet { sheet, row, column, text } => {
+            wb.set_cell_note(sheet, row, column, &text)?;
+            (Value::Null, sheet_changed(sheet))
+        }
+        Op::RemoveRepeats { place } => {
+            let out = wb.remove_repeats(&place)?;
+            let event = match place {
+                _ if out.repeated == 0 => None,
+                alephgrid_core::Repeats::Table { table, .. } => changed(table),
+                alephgrid_core::Repeats::Cells { sheet, .. } => sheet_changed(sheet),
+            };
+            (json!(out), event)
+        }
+        Op::SplitColumn { place, by, replace, names } => {
+            let out = wb.split_column(&place, &by, replace, names.as_deref())?;
+            (json!(out), match place { alephgrid_core::SplitPlace::Table { .. } => tables(), alephgrid_core::SplitPlace::Cells { sheet, .. } => sheet_changed(sheet) })
+        }
+        Op::SheetGroup { sheet, axis, start, count, on } => {
+            let outline = if on { wb.group_lines(sheet, axis, start, count)? } else { wb.ungroup_lines(sheet, axis, start, count)? };
+            (json!(outline), sheet_changed(sheet))
+        }
+        Op::SheetFold { sheet, axis, start, count, collapsed } => (json!(wb.fold_group(sheet, axis, start, count, collapsed)?), sheet_changed(sheet)),
+        Op::SheetFoldLevel { sheet, axis, level } => (json!(wb.fold_to_level(sheet, axis, level)?), sheet_changed(sheet)),
         Op::SheetSetHidden { sheet, axis, start, count, hidden } => {
             wb.with_sheets(|s| s.set_hidden(sheet, axis, start, count, hidden))?;
             (Value::Null, sheet_changed(sheet))
         }
         Op::SheetMerge { sheet, area, mode } => {
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "merging")?;
             wb.with_sheets(|s| s.merge(sheet, &area, mode))?;
             (Value::Null, sheet_changed(sheet))
         }
         Op::SheetFilter { sheet, area, header, column, keep } => {
+            if keep.is_some() && !wb.sheet_tables(Some(sheet))?.is_empty() {
+                bail!("filtering cells hides whole rows of the sheet, and with them records of the table on it; filter the table instead, or move the cells to another sheet");
+            }
             let n = wb.with_sheets(|s| s.filter_range(sheet, &area, header, column, keep.as_deref()))?;
             (json!(n), sheet_changed(sheet))
         }
         Op::SetSheetCharts { sheet, charts } => {
             wb.set_sheet_charts(sheet, charts)?;
+            (Value::Null, sheet_changed(sheet))
+        }
+        Op::SheetPlaceSummary { sheet, new_sheet, row, column, cells, formulas, widths, total, layout } => {
+            let width = cells.iter().map(Vec::len).max().unwrap_or(0) as u32;
+            if cells.len() < 3 || width == 0 || widths.len() > width as usize {
+                bail!("a summary has a heading, the names of its columns and at least one row");
+            }
+            let (sheet, added) = match (sheet, new_sheet) {
+                (Some(s), None) => {
+                    expect_layout(wb, s, layout)?;
+                    (s, false)
+                }
+                (None, Some(name)) => (wb.with_sheets(|s| s.create(&name))?.index, true),
+                _ => bail!("a summary goes on one sheet: an open one, or a new one"),
+            };
+            let inside = |i: &alephgrid_core::SheetInput| i.row >= row && i.column >= column && ((i.row - row) as usize) < cells.len() && i.column - column < width;
+            if !formulas.iter().all(inside) {
+                bail!("a summary's formulas stay inside its cells");
+            }
+            let values: Vec<alephgrid_core::SheetInput> = cells.iter().enumerate()
+                .flat_map(|(r, line)| line.iter().enumerate().map(move |(c, p)| alephgrid_core::SheetInput { row: row.saturating_add(r as u32), column: column.saturating_add(c as u32), value: p.value.clone(), base: None }))
+                .collect();
+            wb.check_sheet_inputs(sheet, &values)?;
+            wb.check_sheet_inputs(sheet, &formulas)?;
+            wb.refuse_area_over_tables(sheet, column, width, "this summary")?;
+            let area = wb.with_sheets(|s| {
+                let area = s.paste_cells(sheet, (row, column), &cells, alephgrid_core::PasteMode::All)?;
+                let line = |r: u32| alephgrid_core::CellArea { row: r, column, rows: 1, columns: width };
+                s.set_border(sheet, line(row + 1), "bottom", "thin")?;
+                if total {
+                    s.set_border(sheet, line(row + cells.len() as u32 - 1), "top", "thin")?;
+                }
+                for (i, size) in widths.iter().enumerate().filter(|(_, w)| **w > 0) {
+                    s.resize(sheet, alephgrid_core::Axis::Columns, column + i as u32, 1, *size)?;
+                }
+                Ok(area)
+            })?;
+            if !formulas.is_empty() {
+                wb.set_sheet_cells(sheet, &formulas)?;
+            }
+            (json!(SummaryPlaced { sheet: wb.sheets().info(sheet)?, area }), if added { tables() } else { sheet_changed(sheet) })
+        }
+        Op::SetSheetLocks { sheet, locks } => {
+            wb.set_sheet_locks(sheet, locks)?;
             (Value::Null, sheet_changed(sheet))
         }
         Op::SetSheetRules { sheet, rules } => {
@@ -923,6 +1579,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         }
         Op::SheetDuplicate { sheet } => {
             let info = wb.with_sheets(|s| s.duplicate(sheet))?;
+            wb.copy_sheet_things(sheet, info.index)?;
             (json!(info), Some(Event::Resync { revision: None }))
         }
         Op::SheetColor { sheet, color } => {
@@ -946,31 +1603,54 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         }
         Op::SheetStyle { sheet, area, style, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "a cell format")?;
             wb.with_sheets(|s| s.set_style(sheet, area, &style))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
         Op::SheetClearFormat { sheet, area, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "clearing formats")?;
             wb.with_sheets(|s| s.clear_format(sheet, area))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
         Op::SheetFill { sheet, area, direction, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, area.column, area.columns, "this fill")?;
             wb.with_sheets(|s| s.fill(sheet, area, direction))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
         Op::SheetDragFill { sheet, source, target, layout } => {
             expect_layout(wb, sheet, layout)?;
+            wb.refuse_area_over_tables(sheet, target.column, target.columns, "this fill")?;
             wb.with_sheets(|s| s.drag_fill(sheet, source, target))?;
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
         }
-        Op::SheetPaste { from_sheet, source, sheet, row, column, mode, transpose, layout, source_layout } => {
+        Op::SheetPaste { from_sheet, source, sheet, row, column, mode, transpose, layout, source_layout, rows, columns } => {
             expect_layout(wb, sheet, layout)?;
             expect_layout(wb, from_sheet, source_layout)?;
-            let area = wb.with_sheets(|s| s.paste(from_sheet, source, sheet, (row, column), mode, transpose))?;
+            // Under a table there are no ordinary cells to copy: nothing would arrive.
+            wb.refuse_area_over_tables(from_sheet, source.column, source.columns, "copying cells")?;
+            let size = match (rows, columns) {
+                (Some(r), Some(c)) => Some((r, c)),
+                (None, None) => None,
+                _ => bail!("give both rows and columns to repeat the copied cells over"),
+            };
+            wb.refuse_area_over_tables(sheet, column, size.map_or(if transpose { source.rows } else { source.columns }, |s| s.1), "this paste")?;
+            let area = wb.with_sheets(|s| s.paste_over(from_sheet, source, sheet, (row, column), mode, transpose, size))?;
+            // A labelled range copied elsewhere carries its label (sheetlabels.rs).
+            if mode != alephgrid_core::PasteMode::Formats {
+                let from = wb.sheets().info(from_sheet)?.name;
+                let src = (source.row, source.column, source.row + source.rows.max(1) - 1, source.column + source.columns.max(1) - 1);
+                if let Some((label, mask)) = wb.sheet_label_of(&from, src)? {
+                    let to = wb.sheets().info(sheet)?.name;
+                    let dst = (area.row, area.column, area.row + area.rows.max(1) - 1, area.column + area.columns.max(1) - 1);
+                    let note = format!("copied from {from}!{}", alephgrid_core::sheets::column_name(source.column));
+                    wb.label_sheet_range(&to, dst, label, mask, &note, wb.actor_name().as_deref().unwrap_or("someone"), &crate::auth::random_id())?;
+                }
+            }
             (json!(area), sheet_changed(sheet))
         }
-        Op::SheetPasteCells { sheet, row, column, cells, mode, layout } => {
+        Op::SheetPasteCells { sheet, row, column, cells, mode, layout, label, mask, source } => {
             expect_layout(wb, sheet, layout)?;
             // Allowed values are checked for what is written (nothing, for formats only).
             if mode != alephgrid_core::PasteMode::Formats {
@@ -979,7 +1659,17 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
                     .collect();
                 wb.check_sheet_inputs(sheet, &inputs)?;
             }
+            let width = cells.iter().map(Vec::len).max().unwrap_or(0) as u32;
+            wb.refuse_area_over_tables(sheet, column, width, "this paste")?;
             let area = wb.with_sheets(|s| s.paste_cells(sheet, (row, column), &cells, mode))?;
+            // Values copied from labelled table columns keep their label here (sheetlabels.rs).
+            if let (Some(label), true) = (label.filter(|l| *l > alephgrid_core::Label::Internal), mode != alephgrid_core::PasteMode::Formats) {
+                let to = wb.sheets().info(sheet)?.name;
+                let dst = (area.row, area.column, area.row + area.rows.max(1) - 1, area.column + area.columns.max(1) - 1);
+                let note = format!("pasted from {}", source.as_deref().unwrap_or("labelled table columns").chars().take(150).collect::<String>());
+                let salt = format!("{}{}", crate::auth::random_id(), crate::auth::random_id());
+                wb.label_sheet_range(&to, dst, label, mask.unwrap_or_default(), &note, wb.actor_name().as_deref().unwrap_or("someone"), &salt)?;
+            }
             (json!(area), sheet_changed(sheet))
         }
         Op::SheetMove { sheet, source, row, column, layout, from_sheet, source_layout } => {
@@ -992,6 +1682,8 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             let before_from = if from != sheet { Some(wb.comments(from)?) } else { None };
             // One transaction: the target is written, then the source cleared; a failure
             // anywhere rolls both back.
+            wb.refuse_area_over_tables(from, source.column, source.columns, "moving cells")?;
+            wb.refuse_area_over_tables(sheet, column, source.columns, "moving cells")?;
             let area = wb.with_sheets(|s| s.move_cells(from, source, sheet, (row, column)))?;
             wb.move_comments(from, source, sheet, (row, column))?;
             let mut noted = vec![(sheet, before)];
@@ -1026,6 +1718,15 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             require_sql(ctx)?;
             (json!(wb.refresh_materialized(&table)?), changed(table))
         }
+        Op::TableViewSet { table, sort, filters, base_view_rev } => {
+            let current = wb.sheet_table(&table)?.ok_or_else(|| crate::auth::not_found(format!("table {table:?} not found")))?;
+            if current.view_rev != base_view_rev {
+                bail!(alephgrid_core::Conflict::values(format!("someone else changed the sort or filters of {table:?}; nothing was changed")));
+            }
+            let set = wb.set_table_view(&table, ViewSpec { sort, filters, ..current.view })?;
+            let event = (set.view_rev != current.view_rev).then(|| Event::TableViewChanged { table, view: set.view.clone(), view_rev: set.view_rev, origin, revision: 0 });
+            (json!(set), event)
+        }
         Op::SaveView { saved, name, spec, widths } => {
             let id = Some(saved.as_str()).filter(|i| !i.is_empty());
             let table = spec.table.clone();
@@ -1051,6 +1752,44 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
     })
 }
 
+fn tab_names(wb: &Workbook) -> Vec<String> {
+    wb.sheets().list().into_iter().map(|s| s.name).collect()
+}
+
+/// The event of a step undone or redone: the widest of what it changed. Sheet cells changed
+/// beside a table get their own event (see `announce`).
+pub(crate) fn step_event(wb: &Workbook, o: &alephgrid_core::StepOutcome, origin: u64) -> Result<Event> {
+    Ok(match o.tables.as_slice() {
+        _ if o.tabs => Event::TablesChanged { origin, revision: 0 },
+        [] => Event::SheetChanged { sheet: None, origin, revision: 0 },
+        [table] if o.columns || o.table.is_some() => Event::TableChanged { table: table.clone(), origin, revision: 0 },
+        [table] => match wb.sheet_table(table)? {
+            Some(t) if !o.views.is_empty() => Event::TableViewChanged { table: t.table, view: t.view, view_rev: t.view_rev, origin, revision: 0 },
+            _ => Event::TableChanged { table: table.clone(), origin, revision: 0 },
+        },
+        _ => Event::Resync { revision: None },
+    })
+}
+
+/// The event of a change to a table's cells.
+fn edited(out: &alephgrid_core::EditOutcome, origin: u64) -> Option<Event> {
+    let table = out.table.clone();
+    Some(if out.rows_appended > 0 { Event::TableChanged { table, origin, revision: 0 } } else { Event::CellsChanged { table, origin, revision: 0 } })
+}
+
+/// Edits that name rows by position (new rows, or rows not read yet) must have been made
+/// against the order the rows have now.
+fn expect_edit_positions(wb: &Workbook, view: u64, edits: &[CellEdit], generation: Option<i64>, view_rev: Option<u64>) -> Result<()> {
+    if edits.iter().all(|e| e.record.is_some()) {
+        return Ok(());
+    }
+    if let Some(g) = generation {
+        wb.expect_generation(view, g)?;
+    }
+    wb.expect_view_rev(view, view_rev)?;
+    wb.expect_fixed_positions(view)
+}
+
 /// Refuse a sheet change computed against another layout of `sheet` (see `SheetInfo::layout`).
 fn expect_layout(wb: &Workbook, sheet: u32, layout: Option<u64>) -> Result<()> {
     match layout {
@@ -1062,7 +1801,7 @@ fn expect_layout(wb: &Workbook, sheet: u32, layout: Option<u64>) -> Result<()> {
 /// Broadcast what a committed change did: its own event (or [`Event::Committed`]), then
 /// tables and sheet cells that changed through formulas reading it. Returns whether the
 /// change restructured something (for the home-screen summary).
-fn announce(
+pub(crate) fn announce(
     events: &tokio::sync::broadcast::Sender<Event>,
     c: &alephgrid_core::Committed,
     event: Option<Event>,
@@ -1098,14 +1837,16 @@ fn announce(
     structural
 }
 
-fn with_revision(ev: Event, rev: u64) -> Event {
+pub(crate) fn with_revision(ev: Event, rev: u64) -> Event {
     match ev {
         Event::CellsChanged { table, origin, .. } => Event::CellsChanged { table, origin, revision: rev },
         Event::TableChanged { table, origin, .. } => Event::TableChanged { table, origin, revision: rev },
         Event::TablesChanged { origin, .. } => Event::TablesChanged { origin, revision: rev },
         Event::SheetChanged { sheet, origin, .. } => Event::SheetChanged { sheet, origin, revision: rev },
+        Event::TableViewChanged { table, view, view_rev, origin, .. } => Event::TableViewChanged { table, view, view_rev, origin, revision: rev },
         Event::ViewsChanged { table, origin, .. } => Event::ViewsChanged { table, origin, revision: rev },
         Event::QueriesChanged { origin, .. } => Event::QueriesChanged { origin, revision: rev },
+        Event::AgentsChanged { origin, .. } => Event::AgentsChanged { origin, revision: rev },
         Event::Resync { .. } => Event::Resync { revision: Some(rev) },
         other => other,
     }
@@ -1227,6 +1968,11 @@ impl Outbox {
         self.ready.notify_one();
     }
 
+    /// Queue an event for this session alone.
+    pub fn event(&self, text: String) {
+        self.push(text, false);
+    }
+
     fn pop(&self) -> Option<String> {
         self.queue.lock().unwrap().pop_front()
     }
@@ -1254,6 +2000,8 @@ impl Outbox {
 /// What `/api/admin/sessions` reports about one connection.
 pub struct SessionInfo {
     pub workbook: String,
+    /// Whose window it is (`Principal::actor`).
+    pub actor: String,
     pub outbox: Arc<Outbox>,
 }
 
@@ -1275,6 +2023,8 @@ fn audit(state: &Shared, p: &Principal, space: &crate::auth::Space, workbook: &s
             let versions = result["versions"].as_array().map(|v| v.len()).unwrap_or(0);
             state.auth.record(p, "function_published", space, workbook, json!({ "function": result["name"], "version": versions, "revision": revision }));
         }
+        "delete_function" => state.auth.record(p, "function_deleted", space, workbook, json!({ "revision": revision })),
+        "rename_function" => state.auth.record(p, "function_renamed", space, workbook, json!({ "revision": revision })),
         "pin_functions" => state.auth.record(p, "functions_pinned", space, workbook, json!({ "revision": revision })),
         _ => {}
     }
@@ -1290,7 +2040,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     handle.session_started();
     let _ = handle.touch(true);
     let outbox = Arc::new(Outbox::new(state.config.outbox_pause_bytes, state.config.outbox_max_bytes));
-    state.sessions.lock().unwrap().insert(session, SessionInfo { workbook: handle.id.clone(), outbox: outbox.clone() });
+    state.sessions.lock().unwrap().insert(session, SessionInfo { workbook: handle.id.clone(), actor: principal.actor(), outbox: outbox.clone() });
     state.metrics.inc("alephgrid_websocket_connections_total", &[]);
     let revision = {
         let h = handle.clone();
@@ -1306,6 +2056,11 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     outbox.latest.fetch_max(revision, Ordering::SeqCst);
     let hello = json!({ "event": "hello", "session": session, "workbook": handle.meta.lock().unwrap().clone(), "revision": revision, "role": role });
     outbox.push(hello.to_string(), true);
+    // Results still being worked out from before this session; later ones come as events.
+    let waiting = handle.waiting.borrow().len();
+    if waiting > 0 {
+        outbox.push(serde_json::to_string(&Event::Calculating { waiting, changed: false }).unwrap(), false);
+    }
     drop(lease);
 
     // Writer: sends queued frames in order; closes the socket when told to.
@@ -1390,13 +2145,16 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     // Access: rechecked whenever identities or roles change and when the credential expires.
     // Losing it ends the connection; a changed role applies to the next request.
     let access = Arc::new(Mutex::new((principal, role, space)));
+    let mut last_touch = std::time::Instant::now();
     let guard = {
         let (outbox, stop_tx, access, state, workbook) = (outbox.clone(), stop_tx.clone(), access.clone(), state.clone(), handle.id.clone());
         let mut changes = state.auth.subscribe();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
             loop {
-                let expires = access.lock().unwrap().0.expires_at();
+                let p = access.lock().unwrap().0.clone();
+                // The session's expiry, or its idle limit if that comes first (EA.3.4).
+                let expires = { let s = state.clone(); tokio::task::spawn_blocking(move || s.auth.recheck_by(&p)).await.ok().flatten() };
                 let until = expires.map(|e| Duration::from_millis(e.saturating_sub(crate::auth::now_ms()))).unwrap_or(Duration::from_secs(3600));
                 tokio::select! {
                     r = changes.changed() => if r.is_err() { break },
@@ -1483,13 +2241,55 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
             outbox.push(error_reply(id, &e, &state.config.data_dir).to_string(), true);
             continue;
         }
-        if let Some(cap) = required_caps(&envelope.op).iter().find(|c| !space_now.allows(role, **c)) {
-            let e = crate::auth::forbidden(cap.describe());
+        // Work over the WebSocket keeps the session from going idle.
+        if last_touch.elapsed() >= Duration::from_millis(crate::auth::store::TOUCH_MS) {
+            last_touch = std::time::Instant::now();
+            if let crate::auth::Principal::User { session, .. } = &access.lock().unwrap().0 {
+                let (s, h) = (state.clone(), session.clone());
+                tokio::task::spawn_blocking(move || s.auth.store.touch_session(&h, 0));
+            }
+        }
+        // The command layer decides (E1): capabilities in the space, and the risk the
+        // principal may take (tokens never commit changes).
+        let authorized = {
+            let a = access.lock().unwrap();
+            crate::ops::authorize(&crate::ops::OpCtx { principal: &a.0, role, space: &space_now, mode: crate::ops::Mode::Commit, legacy_writing_tokens: state.auth.config.legacy_writing_tokens }, &envelope.op)
+        };
+        if let Err(e) = authorized {
             outbox.push(error_reply(id, &e, &state.config.data_dir).to_string(), true);
             continue;
         }
         if let Some(v) = view_named(&envelope.op).filter(|v| !views.lock().unwrap().contains(v)) {
             outbox.push(error_reply(id, &anyhow::anyhow!("unknown view {v}"), &state.config.data_dir).to_string(), true);
+            continue;
+        }
+        // The built-in assistant: answered beside the queue, because it may wait for a provider.
+        if matches!(envelope.op, Op::AssistantState | Op::AssistantSend { .. } | Op::AssistantStop | Op::AssistantClear | Op::AssistantSql { .. }) {
+            let (state, workbook, op, outbox, principal) = (state.clone(), handle.id.clone(), envelope.op, outbox.clone(), access.lock().unwrap().0.clone());
+            let (cancel_tx, mut cancel_rx) = watch::channel(false);
+            cancels.lock().unwrap().insert(id, cancel_tx);
+            let cancels = cancels.clone();
+            jobs.spawn(async move {
+                let _lease = op_lease;
+                let data_dir = state.config.data_dir.clone();
+                let cancelled = async {
+                    while !*cancel_rx.borrow() {
+                        if cancel_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                };
+                let out = tokio::select! {
+                    r = assistant(state, principal, workbook, op) => r,
+                    _ = cancelled => Err(anyhow::Error::new(JobError::Cancelled)),
+                };
+                cancels.lock().unwrap().remove(&id);
+                let reply = match out {
+                    Ok(v) => json!({ "id": id, "ok": true, "result": v }),
+                    Err(e) => error_reply(id, &e, &data_dir),
+                };
+                outbox.push(reply.to_string(), true);
+            });
             continue;
         }
         let Some((is_write, class)) = classify(&envelope.op) else {
@@ -1528,6 +2328,10 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
             outbox.push(json!({ "id": id, "ok": true, "result": result }).to_string(), true);
             continue;
         };
+        // Before this waits for the writer: the agent's own change may hold it.
+        if let Op::AgentStop { connection } = &envelope.op {
+            crate::governance::direct::cancel(&handle.id, connection);
+        }
         // Bulk work holds one of the space's job slots while queued and running, and bulk
         // changes are refused once the space is at its storage limit (7.07).
         let slot = if class == Class::Bulk {
@@ -1581,7 +2385,9 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
             });
         }
         let ctx = Ctx {
+            state: state.clone(),
             session,
+            actor: access.lock().unwrap().0.actor(),
             allow_sql: state.config.allow_sql,
             sheet_copy_rows: state.config.sheet_copy_rows,
             views: views.clone(),
@@ -1609,6 +2415,7 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
         let audit_state = state.clone();
         let op = envelope.op;
         let mutation_id = envelope.mutation_id;
+        let step_label = envelope.step_label;
         let ending = ending.clone();
         let withdrawn = move |e: anyhow::Error| -> anyhow::Error {
             let cancelled = e.chain().any(|c| matches!(c.downcast_ref::<JobError>(), Some(JobError::Cancelled)));
@@ -1639,15 +2446,19 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
                 let (events, origin) = (handle.events.clone(), session);
                 let work = Work::Write(Box::new(move |wb: &mut Workbook| {
                     let mut event = None;
-                    let committed = wb.mutate(
-                        Mutation { id: mutation_id.as_deref(), op: &name, actor: Some(&actor), summary },
-                        view,
-                        |wb| {
-                            let (value, ev) = write(wb, op, &ctx)?;
-                            event = ev;
-                            Ok(value)
-                        },
-                    )?;
+                    let committed = wb.labelled(step_label.as_deref(), |wb| {
+                        wb.mutate(
+                            Mutation { id: mutation_id.as_deref(), op: &name, actor: Some(&actor), summary },
+                            view,
+                            |wb| {
+                                // A person's changes: a connected Table refuses them, or keeps
+                                // them until they are sent to its source (drafts.rs).
+                                let (value, ev) = wb.guarding_sources(|wb| write(wb, op, &ctx))?;
+                                event = ev;
+                                Ok(value)
+                            },
+                        )
+                    })?;
                     // Tables whose values changed through formulas that read what changed
                     // (another table's rows, sheet cells) get their own refresh event.
                     let derived: Vec<(String, bool)> = if committed.replayed || event.is_none() {
@@ -1773,6 +2584,29 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
         })
         .await;
     }
+    // The home screen shows the workbook as it was left.
+    if handle.sessions() == 0 && !handle.is_closing() {
+        let _ = crate::preview::refresh(&state, &handle).await;
+    }
+}
+
+/// Answer an operation of the built-in assistant.
+async fn assistant(state: Shared, principal: Principal, workbook: String, op: Op) -> Result<Value> {
+    use crate::governance::assistant as a;
+    if let Op::AssistantSql { question } = &op {
+        return Ok(json!(a::sql(&state, &principal, &workbook, question).await?));
+    }
+    // `send` starts the answer as a task of the runtime this thread belongs to.
+    tokio::task::spawn_blocking(move || {
+        Ok(match op {
+            Op::AssistantState => json!(a::state_of(&state, &principal, &workbook)?),
+            Op::AssistantSend { text, look } => json!(a::send(&state, &principal, &workbook, &text, &look)?),
+            Op::AssistantStop => json!(a::stop(&state, &principal, &workbook)?),
+            Op::AssistantClear => json!(a::clear(&state, &principal, &workbook)?),
+            _ => unreachable!("not an operation of the assistant"),
+        })
+    })
+    .await?
 }
 
 /// An error reply. Paths inside the server's data directory are not shown to clients.

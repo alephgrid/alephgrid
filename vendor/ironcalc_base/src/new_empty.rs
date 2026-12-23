@@ -657,6 +657,8 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            guarded_columns: Vec::new(),
+            place_only: false,
             parsed_defined_names: HashMap::new(),
             parser,
             locale,

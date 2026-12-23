@@ -861,6 +861,9 @@ impl<'a> Model<'a> {
                 }
             };
         }
+        if rate == -1.0 {
+            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+        }
         match compute_npv(rate, &values) {
             Ok(f) => CalcResult::Number(f),
             Err(error) => CalcResult::new_error(error.0, cell, error.1),
@@ -1994,7 +1997,19 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let schedule = match self.get_array_of_numbers(&args[1], &cell) {
+        let schedule = match self.get_array_of_numbers_generic(
+            &args[1],
+            &cell,
+            true,
+            || Ok(None), // An empty cell is no interest
+            || {
+                Err(CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected number".to_string(),
+                ))
+            },
+        ) {
             Ok(s) => s,
             Err(e) => return e,
         };

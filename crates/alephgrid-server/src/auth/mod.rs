@@ -2,36 +2,60 @@
 //!
 //! * An **organization** has members (`admin` or `member`) and owns **spaces**; a space
 //!   holds workbooks (each `workbook.json` names its space).
-//! * A space grants roles (`owner`, `editor`, `viewer`) to users and to identity-provider
-//!   groups. Organization admins are owners of every space of their organization; the
+//! * A space grants roles (`owner`, `editor`, `auditor`, `viewer`) to users and to
+//!   identity-provider groups. An `auditor` reads like a viewer and may also export the
+//!   space's evidence (receipts, changesets, decisions); it never changes or decides
+//!   anything. Organization admins are owners of every space of their organization; the
 //!   instance admin (made at setup) is an admin of every organization. Only members of the
 //!   organization receive a space's roles, directly or through a group.
 //! * A request acts as a [`Principal`]: the local user (`--auth local`, loopback only), a
 //!   signed-in user (cookie session) or a service token (`Authorization: Bearer`, one
-//!   space, `viewer` or `editor`). Every HTTP route and WebSocket operation names the
-//!   [`Cap`] it needs; [`Auth::require_space`] decides.
+//!   space, read-only). Every HTTP route and WebSocket operation names the [`Cap`] it needs;
+//!   [`Auth::require_space`] decides.
+//! * Only people change data or decide on what agents propose. A service token reads; the
+//!   `--legacy-writing-tokens` flag lets tokens made as `editor` before this rule keep
+//!   writing for one release, each change recorded as unreviewed automation.
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
+pub mod backend;
+pub mod cache;
+pub mod csrf;
+pub mod dpop;
+pub mod keyclient;
+pub mod keys;
+pub mod local;
+pub mod oauth;
 pub mod oidc;
+pub mod passkeys;
+pub mod providers;
+pub mod realm;
 pub mod routes;
+pub mod scim;
 pub mod store;
+pub mod tickets;
 
-use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use axum::http::HeaderMap;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
 pub use store::{MemberKind, Org, Space, Store, User};
 
-/// Name of the session cookie.
+/// Name of the session cookie over http.
 pub const SESSION_COOKIE: &str = "alephgrid_session";
+/// Name of the session cookie when `--public-url` is https: `__Host-` makes browsers refuse it
+/// from a sibling subdomain or with a `Domain` or a path other than `/`.
+pub const SECURE_SESSION_COOKIE: &str = "__Host-alephgrid_session";
+
+/// The session cookie a request carries; `__Host-` wins when both arrive.
+pub fn session_secret(headers: &HeaderMap) -> Option<&str> {
+    cookie(headers, SECURE_SESSION_COOKIE).or_else(|| cookie(headers, SESSION_COOKIE)).filter(|s| !s.is_empty())
+}
 /// Prefix of service-token secrets.
 pub const TOKEN_PREFIX: &str = "agt_";
 /// Longest a service token may live.
@@ -49,6 +73,10 @@ pub const IDENTITY_HEADERS: &[&str] =
 #[serde(rename_all = "snake_case")]
 pub enum SpaceRole {
     Viewer,
+    /// Reads like a viewer and exports evidence (receipts, changesets, decisions, history).
+    /// Never edits, decides, publishes, creates agents or changes settings. It ranks below
+    /// `editor`: a person with both an auditor and an editor grant is an editor.
+    Auditor,
     Editor,
     Owner,
 }
@@ -57,6 +85,7 @@ impl SpaceRole {
     pub fn as_str(self) -> &'static str {
         match self {
             SpaceRole::Viewer => "viewer",
+            SpaceRole::Auditor => "auditor",
             SpaceRole::Editor => "editor",
             SpaceRole::Owner => "owner",
         }
@@ -65,15 +94,25 @@ impl SpaceRole {
     pub fn parse(s: &str) -> Option<SpaceRole> {
         match s {
             "viewer" => Some(SpaceRole::Viewer),
+            "auditor" => Some(SpaceRole::Auditor),
             "editor" => Some(SpaceRole::Editor),
             "owner" => Some(SpaceRole::Owner),
             _ => None,
         }
     }
 
-    /// Whether this role may do `cap`.
+    /// Whether this role may do `cap`. Evidence is for owners and auditors only: an editor
+    /// outranks an auditor but does not audit.
     pub fn allows(self, cap: Cap) -> bool {
-        self >= cap.least_role()
+        match cap {
+            Cap::Audit => matches!(self, SpaceRole::Auditor | SpaceRole::Owner),
+            _ => self >= cap.least_role(),
+        }
+    }
+
+    /// Whether the role only reads (viewer, auditor).
+    pub fn read_only(self) -> bool {
+        self < SpaceRole::Editor
     }
 }
 
@@ -129,6 +168,12 @@ pub enum Cap {
     /// Choose a workbook's compute profile (7.15); dedicated profiles also need an
     /// organization admin.
     ChooseCompute,
+    /// Approve or reject what agents propose (the space's `decide_role`, owner by default).
+    /// Only people hold it: tokens are refused whatever their role.
+    Decide,
+    /// Export evidence: receipts with the keys to verify them, changesets, decisions and
+    /// history over a period (owners and auditors).
+    Audit,
 }
 
 impl Cap {
@@ -136,7 +181,9 @@ impl Cap {
         match self {
             Cap::View | Cap::Query | Cap::Export => SpaceRole::Viewer,
             Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook => SpaceRole::Editor,
-            Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute => SpaceRole::Owner,
+            Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide => SpaceRole::Owner,
+            // Not by rank: see [`SpaceRole::allows`].
+            Cap::Audit => SpaceRole::Auditor,
         }
     }
 
@@ -153,6 +200,8 @@ impl Cap {
             Cap::ManageMembers => "manage this space's members",
             Cap::ManageSpace => "rename or delete this space",
             Cap::ChooseCompute => "choose compute profiles in this space",
+            Cap::Decide => "decide on agent proposals in this space",
+            Cap::Audit => "export evidence from this space",
         }
     }
 }
@@ -184,6 +233,10 @@ pub enum Denied {
     /// Refused for now: something else is running, or it ran moments ago (HTTP 409).
     #[error("{0}")]
     Conflict(String),
+    /// The sign-in is too old for this action: re-authenticate (`POST /api/auth/reauth`, or sign
+    /// in again with single sign-on) and retry.
+    #[error("confirm it is you: sign in again to {0}")]
+    StepUp(String),
 }
 
 impl Denied {
@@ -194,6 +247,7 @@ impl Denied {
             Denied::NotFound(_) => "not_found",
             Denied::BadRequest(_) => "bad_request",
             Denied::Conflict(_) => "conflict",
+            Denied::StepUp(_) => "step_up_required",
         }
     }
 }
@@ -221,8 +275,12 @@ pub fn conflict(message: impl Into<String>) -> anyhow::Error {
 /// Who is making a request.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    /// `--auth local`: the person at this machine.
+    /// `--auth local`: the person at this machine, holding the local session (see
+    /// [`local`]).
     Local,
+    /// `--auth local` without the local session: another program on this machine, or a page
+    /// that was not opened by the server. It reads; it never changes anything or decides.
+    LocalReader,
     User { user: Arc<User>, session: String, expires_at: u64 },
     Token { id: String, name: String, space: String, role: SpaceRole, expires_at: u64 },
 }
@@ -232,6 +290,7 @@ impl Principal {
     pub fn actor(&self) -> String {
         match self {
             Principal::Local => "local".into(),
+            Principal::LocalReader => "local:reader".into(),
             Principal::User { user, .. } => format!("user:{}", user.id),
             Principal::Token { id, .. } => format!("token:{id}"),
         }
@@ -247,15 +306,22 @@ impl Principal {
     pub fn is_instance_admin(&self) -> bool {
         match self {
             Principal::Local => true,
+            Principal::LocalReader => false,
             Principal::User { user, .. } => user.instance_admin,
             Principal::Token { .. } => false,
         }
     }
 
     /// When this principal's credential stops being valid (ms), if ever.
+    /// Whether a person is behind this principal (the local user or a signed-in user), as
+    /// opposed to a token. Only people decide on what agents propose.
+    pub fn is_person(&self) -> bool {
+        matches!(self, Principal::Local | Principal::User { .. })
+    }
+
     pub fn expires_at(&self) -> Option<u64> {
         match self {
-            Principal::Local => None,
+            Principal::Local | Principal::LocalReader => None,
             Principal::User { expires_at, .. } | Principal::Token { expires_at, .. } => Some(*expires_at),
         }
     }
@@ -270,12 +336,30 @@ pub struct AuthConfig {
     /// and hosts accepted.
     pub public_url: Option<String>,
     pub session_ttl: Duration,
+    /// A session unused this long ends (`--session-idle-minutes`, 120).
+    pub session_idle: Duration,
+    /// Deciding on agent proposals needs a sign-in at most this old (`--step-up-minutes`, 60;
+    /// zero turns the check off).
+    pub step_up: Duration,
     pub oidc: Option<oidc::OidcConfig>,
     /// Create this instance admin at first start instead of printing a setup code.
     pub bootstrap: Option<(String, String)>,
     /// Host names (without port) requests may address; `None` accepts any. Protects a
     /// loopback server from DNS rebinding.
     pub allowed_hosts: Option<Vec<String>>,
+    /// `--unsafe-trust-loopback`: in `--auth local`, treat every request as the local user,
+    /// without the local session (the behaviour before 0.5.0; scripted browsers in tests).
+    pub trust_loopback: bool,
+    /// Where the master key is (`--master-key-file`, `ALEPHGRID_MASTER_KEY`, or
+    /// `.control/keys/master.key`). Every stored secret is hashed under a key derived from it.
+    pub master_key: alephgrid_auth::KeySource,
+    /// Let service tokens made as `editor` keep their role, for one release
+    /// (`--legacy-writing-tokens`). Off: every service token is read-only.
+    pub legacy_writing_tokens: bool,
+    /// Accept static agent tokens (`agc_`) at `/mcp` from any peer
+    /// (`--allow-static-agent-tokens-remote`). Off: only from a loopback peer with no
+    /// forwarding header; remote clients use OAuth (docs/decisions/0001-auth-election.md Q5).
+    pub allow_static_agent_tokens_remote: bool,
 }
 
 /// Names of this machine's loopback interface.
@@ -289,9 +373,15 @@ impl Default for AuthConfig {
             mode: AuthMode::Local,
             public_url: None,
             session_ttl: Duration::from_secs(12 * 3600),
+            session_idle: Duration::from_secs(120 * 60),
+            step_up: Duration::from_secs(60 * 60),
             oidc: None,
             bootstrap: None,
             allowed_hosts: Some(loopback_hosts()),
+            master_key: alephgrid_auth::KeySource::Default,
+            trust_loopback: false,
+            legacy_writing_tokens: false,
+            allow_static_agent_tokens_remote: false,
         }
     }
 }
@@ -305,13 +395,26 @@ pub struct Auth {
     /// Bumped by every change to identities, roles, sessions, tokens or a workbook's
     /// space; open connections recheck their access when it moves.
     generation: tokio::sync::watch::Sender<u64>,
-    /// Sign-in attempts per email: (count, last attempt).
-    failures: Mutex<HashMap<String, (u32, Instant)>>,
     /// Bounds how many password checks run at once.
     hashing: Gate,
     /// One-time code that creates the instance admin while no user exists.
     setup_code: Mutex<Option<String>>,
-    pub oidc: Option<oidc::Oidc>,
+    /// The identity provider people sign in through, if any: from the command line, or saved
+    /// by an instance admin (`/api/admin/sso`, EA.14.2), which replaces it at once.
+    oidc: std::sync::RwLock<Option<Arc<oidc::Oidc>>>,
+    /// The local session (`--auth local`); set by the server at start.
+    pub local: Option<local::LocalAuth>,
+    /// The receipt ledger's signing key; set by the server at start.
+    pub ledger: Option<crate::governance::ledger::Ledger>,
+    /// The workload identity key for on-behalf-of lake reads; set by the server at start.
+    pub wid: Option<crate::governance::broker::Wid>,
+    /// Agent tokens that verified recently (EA.5.6), valid only at the current epoch.
+    /// Verified agent tokens: the connection and the DPoP key a token is bound to, if any.
+    pub tokens: cache::TokenCache<(store::AgentConnection, Option<String>)>,
+    /// The ticket key (EA.14.4); set by the server at start.
+    pub tickets: Option<tickets::Tickets>,
+    /// Changes of access made on this node (not those a cluster peer reported).
+    local_bumps: std::sync::atomic::AtomicU64,
 }
 
 /// 32 random bytes, URL-safe base64.
@@ -328,14 +431,38 @@ pub fn random_id() -> String {
     crate::runtime::hex(&b)
 }
 
-/// SHA-256 of a secret, hex. Secrets are stored only this way.
-pub fn hash(secret: &str) -> String {
-    crate::runtime::hex(&Sha256::digest(secret.as_bytes()))
+/// The bearer token of a request, if it has an `Authorization` header. The scheme is matched
+/// without regard to case (RFC 9110); any other scheme is refused rather than ignored, so a
+/// request never falls back to a session cookie it may not have meant to send.
+/// The `Authorization` scheme and credential: `Bearer` or `DPoP` (RFC 9449 §7.1).
+pub fn bearer_or_dpop(headers: &HeaderMap) -> Result<Option<(bool, &str)>> {
+    let Some(v) = headers.get(axum::http::header::AUTHORIZATION) else { return Ok(None) };
+    let v = v.to_str().map_err(|_| Denied::Unauthenticated)?;
+    match v.trim_start().split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() => Ok(Some((false, token.trim()))),
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("dpop") && !token.trim().is_empty() => Ok(Some((true, token.trim()))),
+        _ => bail!(Denied::Unauthenticated),
+    }
+}
+
+pub fn bearer(headers: &HeaderMap) -> Result<Option<&str>> {
+    let Some(v) = headers.get(axum::http::header::AUTHORIZATION) else { return Ok(None) };
+    let v = v.to_str().map_err(|_| Denied::Unauthenticated)?;
+    match v.trim_start().split_once(' ') {
+        Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() => Ok(Some(token.trim())),
+        _ => bail!(Denied::Unauthenticated),
+    }
+}
+
+/// Plain SHA-256 (hex), only for values kept in memory (OAuth codes); stored secrets use
+/// [`Store::hash`].
+pub fn hash_plain(s: &str) -> String {
+    alephgrid_auth::hex(&<sha2::Sha256 as sha2::Digest>::digest(s.as_bytes()))
 }
 
 /// Constant-time equality of two hashes.
 pub(crate) fn same(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    alephgrid_auth::ct_eq(a, b)
 }
 
 pub fn hash_password(password: &str) -> Result<String> {
@@ -361,7 +488,7 @@ fn decoy_hash() -> &'static str {
 /// an instance admin who lost theirs: there is no other way back in without one. Ends the
 /// user's sessions and records `password_reset` in the audit log. Refuses while a server holds
 /// the data directory, for an unknown email and for a single-sign-on-only account.
-pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password: &str) -> Result<store::User> {
+pub fn reset_password_offline(data_dir: &std::path::Path, key: &alephgrid_auth::KeySource, email: &str, password: &str) -> Result<store::User> {
     let control = data_dir.join(".control");
     let db = control.join("control.duckdb");
     if !db.exists() {
@@ -372,7 +499,7 @@ pub fn reset_password_offline(data_dir: &std::path::Path, email: &str, password:
         bail!("an Alephgrid server is using {}; stop it first", data_dir.display());
     }
     check_password_rules(password)?;
-    let store = Store::open(&db)?;
+    let store = Store::open_keyed(&db, &[], key)?;
     let user = store.user_by_email(email)?.ok_or_else(|| anyhow!("no user has the email {email}"))?;
     if user.password_hash.is_none() {
         bail!("{email} signs in with single sign-on only; it has no password to reset");
@@ -450,8 +577,26 @@ pub fn now_ms() -> u64 {
 }
 
 impl Auth {
+    /// The identity provider people sign in through, if any.
+    pub fn oidc(&self) -> Option<Arc<oidc::Oidc>> {
+        self.oidc.read().unwrap().clone()
+    }
+
+    /// Replace the identity provider (or remove it with `None`).
+    pub fn set_oidc(&self, o: Option<oidc::Oidc>) {
+        *self.oidc.write().unwrap() = o.map(Arc::new);
+    }
+
     pub fn new(config: AuthConfig, store: Store) -> Result<Auth> {
-        let oidc = config.oidc.clone().map(oidc::Oidc::new).transpose()?;
+        // Command-line settings win; otherwise those an admin saved in this control database.
+        let oidc_config = match config.oidc.clone() {
+            Some(c) => Some(c),
+            None => oidc::stored_config(&store, config.public_url.as_deref()).unwrap_or_else(|e| {
+                tracing::warn!("the saved single sign-on settings could not be read: {e:#}");
+                None
+            }),
+        };
+        let oidc = std::sync::RwLock::new(oidc_config.map(oidc::Oidc::new).transpose()?.map(Arc::new));
         let store = Arc::new(store);
         let (tx, rx) = std::sync::mpsc::channel();
         let writer = store.clone();
@@ -462,11 +607,24 @@ impl Auth {
             audit_tx: Mutex::new(tx),
             audit_thread: Mutex::new(Some(thread)),
             generation: tokio::sync::watch::Sender::new(1),
-            failures: Mutex::new(HashMap::new()),
             hashing: Gate::new(std::thread::available_parallelism().map_or(2, |n| n.get()).max(2)),
             setup_code: Mutex::new(None),
             oidc,
+            local: None,
+            ledger: None,
+            wid: None,
+            tokens: cache::TokenCache::default(),
+            tickets: None,
+            local_bumps: std::sync::atomic::AtomicU64::new(0),
         };
+        if auth.config.mode == AuthMode::Accounts {
+            let writing = auth.store.writing_tokens()?;
+            if auth.config.legacy_writing_tokens {
+                tracing::warn!("--legacy-writing-tokens: {writing} service token(s) made as editor change data without review; each change is recorded as unreviewed automation. This flag will be removed in the next release");
+            } else if writing > 0 {
+                tracing::warn!("{writing} service token(s) made as editor now only read; to keep them writing for one release, start with --legacy-writing-tokens");
+            }
+        }
         if auth.config.mode == AuthMode::Accounts && auth.store.user_count()? == 0 {
             match auth.config.bootstrap.clone() {
                 Some((email, password)) => {
@@ -489,7 +647,18 @@ impl Auth {
 
     /// Note a change that may alter someone's access.
     pub fn bump(&self) {
+        self.local_bumps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// A cluster peer reported a change of access: move the epoch without passing it on.
+    pub fn bump_from_peer(&self) {
+        self.generation.send_modify(|g| *g += 1);
+    }
+
+    /// How many changes of access this node made since start.
+    pub fn local_bumps(&self) -> u64 {
+        self.local_bumps.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Notified at every [`Auth::bump`].
@@ -529,7 +698,7 @@ impl Auth {
     pub fn complete_setup(&self, code: &str, email: &str, name: &str, password: &str) -> Result<User> {
         let mut guard = self.setup_code.lock().unwrap();
         match guard.as_deref() {
-            Some(c) if same(&hash(c), &hash(code.trim())) => {}
+            Some(c) if same(&self.store.hash(c), &self.store.hash(code.trim())) => {}
             Some(_) => bail!(Denied::Refused("the setup code is wrong (it is printed when the server starts)".into())),
             None => bail!(Denied::BadRequest("this server is already set up; sign in instead".into())),
         }
@@ -543,24 +712,14 @@ impl Auth {
     /// Count a sign-in attempt for `key` before checking it, in one step, so attempts made
     /// at the same time cannot all slip under the limit. Refused (with the time left) when
     /// `key` already has `MAX_FAILURES` failures within `LOCKOUT`.
-    fn begin_attempt(&self, key: &str) -> std::result::Result<(), Duration> {
-        let mut f = self.failures.lock().unwrap();
-        let e = f.entry(key.to_string()).or_insert((0, Instant::now()));
-        if e.1.elapsed() >= LOCKOUT {
-            *e = (0, Instant::now());
-        }
-        if e.0 >= MAX_FAILURES {
-            return Err(LOCKOUT.saturating_sub(e.1.elapsed()));
-        }
-        e.0 += 1;
-        e.1 = Instant::now();
-        Ok(())
+    fn begin_attempt(&self, key: &str) -> Result<std::result::Result<(), Duration>> {
+        Ok(self.store.throttle_attempt(&format!("email:{key}"), MAX_FAILURES, LOCKOUT.as_millis() as u64)?.map_err(Duration::from_millis))
     }
 
     /// Check an email and password; the same message whatever was wrong.
     pub fn password_login(&self, email: &str, password: &str) -> Result<User> {
         let key = email.trim().to_lowercase();
-        if let Err(left) = self.begin_attempt(&key) {
+        if let Err(left) = self.begin_attempt(&key)? {
             bail!(Denied::Refused(format!("too many failed sign-ins; try again in {} minute(s)", left.as_secs().div_ceil(60))));
         }
         // Argon2 holds about 19 MiB while it runs: a few at a time.
@@ -570,7 +729,7 @@ impl Auth {
         let ok = verify_password(password, hash.as_deref().unwrap_or_else(|| decoy_hash()));
         match user {
             Some(u) if ok && hash.is_some() && !u.disabled => {
-                self.failures.lock().unwrap().remove(&key);
+                self.store.throttle_clear(&format!("email:{key}"))?;
                 Ok(u)
             }
             // The attempt was counted when it began.
@@ -582,12 +741,12 @@ impl Auth {
     pub fn start_session(&self, user: &User, via: &str) -> Result<(String, u64)> {
         let s = secret();
         let expires = now_ms() + self.config.session_ttl.as_millis() as u64;
-        self.store.create_session(&hash(&s), &user.id, expires, via)?;
+        self.store.create_session(&self.store.hash(&s), &user.id, expires, via)?;
         Ok((s, expires))
     }
 
     pub fn end_session(&self, secret: &str) -> Result<()> {
-        self.store.delete_session(&hash(secret))?;
+        self.store.delete_session(&self.store.hash(secret))?;
         self.bump();
         Ok(())
     }
@@ -596,34 +755,39 @@ impl Auth {
     pub fn session_cookie(&self, value: Option<(&str, u64)>) -> String {
         let secure = self.config.public_url.as_deref().is_some_and(|u| u.starts_with("https://"));
         let attrs = format!("Path=/; HttpOnly; SameSite=Lax{}", if secure { "; Secure" } else { "" });
+        let name = if secure { SECURE_SESSION_COOKIE } else { SESSION_COOKIE };
         match value {
-            Some((v, expires)) => format!("{SESSION_COOKIE}={v}; {attrs}; Max-Age={}", expires.saturating_sub(now_ms()) / 1000),
-            None => format!("{SESSION_COOKIE}=; {attrs}; Max-Age=0"),
+            Some((v, expires)) => format!("{name}={v}; {attrs}; Max-Age={}", expires.saturating_sub(now_ms()) / 1000),
+            None => format!("{name}=; {attrs}; Max-Age=0"),
         }
     }
 
     /// Who sent a request: the local user, a session cookie or a bearer token.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal> {
         if self.config.mode == AuthMode::Local {
-            return Ok(Principal::Local);
+            if self.config.trust_loopback {
+                return Ok(Principal::Local);
+            }
+            let held = local::presented(headers).is_some_and(|s| self.local.as_ref().is_some_and(|l| l.check(&s)));
+            return Ok(if held { Principal::Local } else { Principal::LocalReader });
         }
-        let bearer = headers.get(axum::http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-        if let Some(b) = bearer {
-            return self.token_principal(b.trim());
+        if let Some(b) = bearer(headers)? {
+            return self.token_principal(b);
         }
-        match cookie(headers, SESSION_COOKIE) {
-            Some(s) if !s.is_empty() => self.session_principal(s),
-            _ => bail!(Denied::Unauthenticated),
+        match session_secret(headers) {
+            Some(s) => self.session_principal(s),
+            None => bail!(Denied::Unauthenticated),
         }
     }
 
     fn session_principal(&self, secret: &str) -> Result<Principal> {
-        let h = hash(secret);
+        let h = self.store.hash(secret);
         let Some(s) = self.store.session(&h)? else { bail!(Denied::Unauthenticated) };
-        if s.expires_at <= now_ms() {
+        if s.expires_at <= now_ms() || self.idle_expired(&s) {
             self.store.delete_session(&h)?;
             bail!(Denied::Unauthenticated);
         }
+        let _ = self.store.touch_session(&h, s.last_seen);
         match self.store.user(&s.user_id)? {
             Some(u) if !u.disabled => Ok(Principal::User { user: Arc::new(u), session: h, expires_at: s.expires_at }),
             _ => bail!(Denied::Unauthenticated),
@@ -634,7 +798,7 @@ impl Auth {
         let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Denied::Unauthenticated)?;
         let (id, secret) = rest.split_once('_').ok_or(Denied::Unauthenticated)?;
         let Some((t, stored)) = self.store.token(id)? else { bail!(Denied::Unauthenticated) };
-        if !same(&hash(secret), &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
+        if !self.store.verify(secret, &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
             bail!(Denied::Unauthenticated);
         }
         if self.store.space(&t.space_id)?.is_none() {
@@ -648,9 +812,10 @@ impl Auth {
     pub fn still_valid(&self, p: &Principal) -> Result<Principal> {
         match p {
             Principal::Local => Ok(Principal::Local),
+            Principal::LocalReader => Ok(Principal::LocalReader),
             Principal::User { session, .. } => {
                 let Some(s) = self.store.session(session)? else { bail!(Denied::Unauthenticated) };
-                if s.expires_at <= now_ms() {
+                if s.expires_at <= now_ms() || self.idle_expired(&s) {
                     bail!(Denied::Unauthenticated);
                 }
                 match self.store.user(&s.user_id)? {
@@ -667,12 +832,63 @@ impl Auth {
         }
     }
 
+    /// Whether a session went unused longer than the idle limit.
+    fn idle_expired(&self, s: &store::Session) -> bool {
+        s.last_seen.saturating_add(self.config.session_idle.as_millis() as u64) <= now_ms()
+    }
+
+    /// When an open connection of `p` must recheck its session at the latest (ms).
+    pub fn recheck_by(&self, p: &Principal) -> Option<u64> {
+        match p {
+            Principal::User { session, expires_at, .. } => {
+                let idle = self.store.session(session).ok().flatten().map(|s| s.last_seen.saturating_add(self.config.session_idle.as_millis() as u64));
+                Some(idle.map_or(*expires_at, |i| i.min(*expires_at)))
+            }
+            other => other.expires_at(),
+        }
+    }
+
+    /// Refuse `what` unless `p` proved who they are recently enough (`--step-up-minutes`).
+    /// Tokens never pass; the local user does (there is no one else to ask).
+    pub fn require_recent_auth(&self, p: &Principal, what: &str) -> Result<()> {
+        match p {
+            Principal::Local => Ok(()),
+            Principal::User { session, .. } => {
+                if self.config.step_up.is_zero() {
+                    return Ok(());
+                }
+                let s = self.store.session(session)?.ok_or(Denied::Unauthenticated)?;
+                if now_ms().saturating_sub(s.auth_time) > self.config.step_up.as_millis() as u64 {
+                    bail!(Denied::StepUp(what.to_string()));
+                }
+                Ok(())
+            }
+            _ => Err(forbidden(what.to_string())),
+        }
+    }
+
+    /// Re-authenticate the person behind session `p` with their password (step-up). The same
+    /// throttle as sign-in applies.
+    pub fn reauthenticate(&self, p: &Principal, password: &str) -> Result<()> {
+        let Principal::User { user, session, .. } = p else { bail!(Denied::BadRequest("only a signed-in person re-authenticates".into())) };
+        if user.password_hash.is_none() {
+            bail!(Denied::BadRequest("you sign in with single sign-on: sign out and in again to confirm it is you".into()));
+        }
+        let checked = self.password_login(&user.email, password)?;
+        if checked.id != user.id {
+            bail!(Denied::Refused("the email or password is wrong".into()));
+        }
+        self.store.reauthenticated(session, "password")?;
+        Ok(())
+    }
+
     // -------------------------------------------------------- authorization
 
     /// A principal's role in an organization.
     pub fn org_role(&self, p: &Principal, org: &str) -> Result<Option<OrgRole>> {
         Ok(match p {
             Principal::Local => Some(OrgRole::Admin),
+            Principal::LocalReader => Some(OrgRole::Member),
             Principal::User { user, .. } if user.instance_admin => Some(OrgRole::Admin),
             Principal::User { user, .. } => self.store.org_role(org, &user.id)?,
             Principal::Token { .. } => None,
@@ -684,7 +900,8 @@ impl Auth {
     pub fn space_role(&self, p: &Principal, space: &Space) -> Result<Option<SpaceRole>> {
         match p {
             Principal::Local => Ok(Some(SpaceRole::Owner)),
-            Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(*role)),
+            Principal::LocalReader => Ok(Some(SpaceRole::Viewer)),
+            Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(self.token_role(*role))),
             Principal::User { user, .. } => {
                 match self.org_role(p, &space.org_id)? {
                     None => return Ok(None),
@@ -704,6 +921,22 @@ impl Auth {
                 Ok(best)
             }
         }
+    }
+
+    /// The role a service token acts with: read-only, unless `--legacy-writing-tokens` lets a
+    /// token made as `editor` keep that role.
+    pub fn token_role(&self, stored: SpaceRole) -> SpaceRole {
+        if self.config.legacy_writing_tokens {
+            stored
+        } else {
+            stored.min(SpaceRole::Viewer)
+        }
+    }
+
+    /// Whether `p` writes as unreviewed automation: a service token keeping its `editor` role
+    /// under `--legacy-writing-tokens`. Its changes are labelled so in the audit log.
+    pub fn unreviewed_automation(&self, p: &Principal) -> bool {
+        matches!(p, Principal::Token { role, .. } if self.token_role(*role) > SpaceRole::Viewer)
     }
 
     /// The space, if `p` may do `cap` in it. A space it cannot see is "not found".
@@ -749,7 +982,15 @@ impl Auth {
     /// audit writer, which commits in batches within [`AUDIT_DELAY`]; the change itself does not
     /// wait. A server crash can lose the records of the last fraction of a second; the
     /// workbook's own history (same transaction as each change) still names their actors.
-    pub fn record(&self, p: &Principal, action: &str, space: &Space, workbook: &str, detail: serde_json::Value) {
+    pub fn record(&self, p: &Principal, action: &str, space: &Space, workbook: &str, mut detail: serde_json::Value) {
+        if self.unreviewed_automation(p) {
+            match detail.as_object_mut() {
+                Some(o) => {
+                    o.insert("unreviewed_automation".into(), true.into());
+                }
+                None => detail = serde_json::json!({ "detail": detail, "unreviewed_automation": true }),
+            }
+        }
         let r = store::AuditRecord {
             actor: p.actor(),
             action: action.to_string(),
@@ -760,6 +1001,28 @@ impl Auth {
             detail,
         };
         let _ = self.audit_tx.lock().unwrap().send(AuditMessage::Record(Box::new(r)));
+    }
+
+    /// Append a receipt to the ledger (logged, never hidden, if it cannot be written).
+    pub fn receipt(&self, kind: &str, space: Option<&str>, workbook: Option<&str>, actor: &str, body: serde_json::Value) -> Option<crate::governance::ledger::Receipt> {
+        let ledger = self.ledger.as_ref()?;
+        match ledger.append(&self.store, kind, space, workbook, actor, &body) {
+            Ok(r) => {
+                // A sign-off gets a checkpoint at once, so its inclusion proof exists now.
+                if kind == "change" {
+                    if let Err(e) = crate::governance::tlog::checkpoint(&self.store, ledger, false) {
+                        tracing::warn!("making a checkpoint after receipt {}: {e:#}", r.seq);
+                    }
+                }
+                // Spans and receipt feeds learn of it (never blocks).
+                crate::integrations::receipt_appended(&r);
+                Some(r)
+            }
+            Err(e) => {
+                tracing::error!("writing a {kind} receipt: {e:#}");
+                None
+            }
+        }
     }
 
     /// Wait until every record queued so far is written.

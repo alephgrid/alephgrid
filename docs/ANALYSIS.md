@@ -7,7 +7,7 @@ The tools are available even when arbitrary SQL is disabled.
 
 ## Summaries, pivots and charts
 
-Choose a source, zero to four group columns, and count, sum, average, minimum or maximum.
+Choose a source, zero to four group columns, and count, count of different values, sum, average, minimum or maximum.
 Count counts rows; other aggregates ignore NULL inputs and return NULL for an empty group.
 Sum and average require numeric columns. Computed columns participate through the same query
 expansion used by SQL.
@@ -67,11 +67,10 @@ workbook change requires a new preview.
 A replacement is limited to 10,000 affected cells and 4 MiB of old/new value data and serialized
 undo data. Expansion beyond that budget fails before changing data.
 
-The most recent replacement has a durable undo record. **Undo replace** restores it
-only if no workbook mutation has occurred since; this protects later edits. The browser retains
-the undo revision locally, so it remains available after reloading in the same browser. Protocol
-clients can retain `undo_revision` themselves. Undo history here is independent from sheet cell
-undo; it is one replacement deep. Replacement, undo, revision, history and data invalidation are
+A replacement is one step of the workbook's undo log ([COLLABORATION.md](COLLABORATION.md)).
+**Undo replace** restores it unless a value it wrote changed since. The browser retains the undo
+revision locally, so it remains available after reloading in the same browser. Protocol clients
+can retain `undo_revision` themselves. Replacement, undo, revision, history and data invalidation are
 transactional and use the existing mutation-id retry protection.
 
 ## Table presentation
@@ -103,7 +102,7 @@ migrate table-keyed presentation; re-save presentation under the new name.
 
 ## Storage and test evidence
 
-Saved plans, presentation and the bounded replacement undo record live in `_rf_meta` (added in
+Saved plans and presentation live in `_rf_meta` (added in
 storage format 5). See the phase 6 section of [TEST_MATRIX.md](TEST_MATRIX.md) for engine, server
 and browser evidence.
 

@@ -2,18 +2,25 @@
 // organization people dialogs. The server enforces every role (docs/TEAMS.md); these screens
 // only offer what the signed-in principal may do.
 
+import { appPath } from "./base";
+import { registerPasskey } from "./passkeys";
 import { api, HttpError, type InviteInfo, type Me, type SpaceListing } from "./api";
 import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, SpaceRole, Token } from "./types";
 import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, toastError } from "./ui";
 import { brandMark } from "./icons";
-import { bytes } from "./format";
+import { bytes, shortDay, shortStamp } from "./format";
+import { readOnly } from "./roles";
+import { selectBox, type Select } from "./shell/dropdown";
+import { assistantSettings } from "./shell/assistantsettings";
+import { forgetSql } from "./sqlkept";
 
 type Navigate = (path: string) => void;
 type Config = Awaited<ReturnType<typeof api.config>>;
 
-const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", editor: "Editor", owner: "Owner" };
+const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", auditor: "Auditor", editor: "Editor", owner: "Owner" };
 const ROLE_HINT: Record<SpaceRole, string> = {
   viewer: "Open, read, query and download",
+  auditor: "Read like a viewer, and export evidence: receipts, changesets, decisions",
   editor: "Also change workbooks, add and delete them",
   owner: "Also manage members, tokens and the space",
 };
@@ -25,7 +32,8 @@ function nextPath(): string {
 }
 
 export function loginUrl(): string {
-  const here = location.pathname + location.search + location.hash;
+  // App paths, without a realm's prefix: the server and the router both add it back.
+  const here = appPath() + location.search + location.hash;
   return here === "/" ? "/login" : `/login?next=${encodeURIComponent(here)}`;
 }
 
@@ -169,14 +177,41 @@ export function accountButton(me: Me, navigate: Navigate): HTMLElement | null {
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Activity of ${o.org.name}…` : "Activity…", action: () => auditDialog(o.org.id) })),
       ...admin.map((o) => ({ label: me.orgs.length > 1 ? `Usage of ${o.org.name}…` : "Usage and limits…", action: () => usageDialog(o.org.id) })),
       ...(me.user?.sign_in.includes("password") ? [{ label: "Change password…", action: changePassword }] : []),
+      ...(me.kind === "user" ? [{ label: "Assistant…", action: () => void assistantSettings() }, { label: "Devices…", action: devicesDialog }] : []),
+      ...(me.kind === "user" ? [{ label: "Add a passkey…", action: async () => {
+        try { await registerPasskey("Passkey"); toast("Passkey added: your decisions on agent changes are now signed with it", "success"); }
+        catch (e) { toast((e as Error).message, "error"); }
+      } }] : []),
       ...(admin.length || me.user?.sign_in.includes("password") ? ["sep" as const] : []),
       { label: "Sign out", action: async () => {
-        await api.logout().catch(() => {});
+        const r = await api.logout().catch(() => undefined);
+        forgetSql();
+        if (r?.logout_url) { location.assign(r.logout_url); return; }
         navigate("/login");
       } },
     ], r.left, r.bottom + 4);
   });
   return btn;
+}
+
+/** The person's sign-in sessions: when each was made and last used; end one or all others. */
+function devicesDialog(): void {
+  panelDialog("Devices", async function render(body) {
+    const sessions = await api.mySessions();
+    const rows = sessions.map((s) => el("div", { class: "member-row", role: "row" },
+      el("span", { role: "cell" }, s.ua_label ?? "Browser", s.current ? el("span", { class: "badge" }, "this device") : null),
+      el("span", { role: "cell", class: "muted" }, `signed in ${shortStamp(s.auth_time)} (${s.amr})`),
+      el("span", { role: "cell", class: "muted" }, `last used ${shortStamp(s.last_seen)}`),
+      el("span", { role: "cell" }, s.current ? null : el("button", { class: "btn small", onclick: async () => {
+        try { await api.endSession(s.id); await render(body); } catch (e) { toastError(e, body); }
+      } }, "Sign out"))));
+    const others = sessions.some((s) => !s.current)
+      ? el("button", { class: "btn", onclick: async () => {
+        try { await api.endOtherSessions(); await render(body); } catch (e) { toastError(e, body); }
+      } }, "Sign out everywhere else")
+      : null;
+    body.replaceChildren(el("div", { class: "member-table", role: "table", "aria-label": "Devices" }, ...rows), ...(others ? [others] : []));
+  });
 }
 
 async function changePassword(): Promise<void> {
@@ -202,14 +237,14 @@ function fill(node: HTMLElement, ...children: (Node | string | null | undefined 
 }
 
 /** A dialog that re-renders its body; `close` ends it. */
-function roleSelect(value: string, roles: readonly string[], labels: Record<string, string>, onchange?: (v: string) => void, label = "Role"): HTMLSelectElement {
-  const s = el("select", { "aria-label": label }, ...roles.map((r) => el("option", { value: r }, labels[r] ?? r)));
+function roleSelect(value: string, roles: readonly string[], labels: Record<string, string>, onchange?: (v: string) => void, label = "Role"): Select {
+  const s = selectBox({ "aria-label": label }, ...roles.map((r) => el("option", { value: r }, labels[r] ?? r)));
   s.value = value;
   if (onchange) s.addEventListener("change", () => onchange(s.value));
   return s;
 }
 
-const SPACE_ROLES = ["viewer", "editor", "owner"] as const;
+const SPACE_ROLES = ["viewer", "auditor", "editor", "owner"] as const;
 const ORG_ROLES = ["member", "admin"] as const;
 
 /** Who has which role in a space; owners can change them. */
@@ -244,11 +279,18 @@ export function membersDialog(space: SpaceListing, onChange: () => void): void {
         await render(body);
       } catch (err) { error.textContent = (err as Error).message; }
     } }, kind, who, role, el("button", { type: "submit", class: "btn btn-primary" }, "Add"));
+    const publicNames = space.role === "owner" ? el("label", { class: "field-inline" },
+      el("input", { type: "checkbox", checked: !!space.public_receipt_names, onchange: async (ev: Event) => {
+        const box = ev.target as HTMLInputElement;
+        try { await api.setPublicReceiptNames(space.id, box.checked); space.public_receipt_names = box.checked; onChange(); }
+        catch (e) { box.checked = !box.checked; toastError(e, body); }
+      } }), " Show workbook and table names on public receipts",
+      el("span", { class: "muted" }, " (off: a receipt's verify link shows what happened and who signed, as labels, but no names)")) : null;
     fill(body,
       el("p", { class: "muted" }, "Organization admins are owners of every space. ",
         ...SPACE_ROLES.map((r) => el("span", { class: "role-hint" }, `${ROLE_LABEL[r]}: ${ROLE_HINT[r]}. `))),
       rows.length ? el("div", { class: "member-table", role: "table", "aria-label": "Members" }, ...rows) : el("p", {}, "No direct members yet."),
-      manage ? add : null, manage ? error : null);
+      manage ? add : null, manage ? error : null, publicNames);
   });
 }
 
@@ -258,14 +300,15 @@ export function tokensDialog(space: SpaceListing): void {
     const tokens: Token[] = await api.tokens(space.id);
     const fresh = el("div", { class: "token-secret" });
     const name = el("input", { placeholder: "e.g. nightly import", "aria-label": "Token name" });
-    const role = roleSelect("viewer", ["viewer", "editor"], ROLE_LABEL, undefined, "Token role");
+    // Service tokens only read: changes are made by people (and proposed by agents).
+    const role = el("span", { class: "muted", title: "Service tokens read; only people change data" }, "read only");
     const days = el("input", { type: "number", min: 1, max: 366, value: "90", "aria-label": "Days valid" });
     const error = el("div", { class: "dialog-error", role: "alert" });
     const form = el("form", { class: "member-add", onsubmit: async (e: Event) => {
       e.preventDefault();
       error.textContent = "";
       try {
-        const t = await api.createToken(space.id, name.value, role.value as SpaceRole, Number(days.value));
+        const t = await api.createToken(space.id, name.value, "viewer", Number(days.value));
         await render(body);
         const out = el("input", { readonly: true, class: "mono", value: t.secret, "aria-label": "New token" });
         body.prepend(el("div", { class: "token-secret", role: "status" },
@@ -276,7 +319,7 @@ export function tokensDialog(space: SpaceListing): void {
     const rows = tokens.map((t) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, t.name),
       el("span", { role: "cell" }, ROLE_LABEL[t.role]),
-      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : `expires ${new Date(t.expires_at).toLocaleDateString()}`),
+      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : `expires ${shortDay(t.expires_at)}`),
       el("span", { role: "cell" }, t.revoked_at ? null : el("button", { class: "btn small", onclick: async () => {
         if (!(await confirmDialog(`Revoke “${t.name}”?`, "Anything using it stops working at once.", "Revoke", () => api.revokeToken(space.id, t.id)))) return;
         await render(body);
@@ -310,7 +353,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
     const email = el("input", { type: "email", placeholder: "name@example.com", "aria-label": "Email to invite", required: true });
     const orgRole = roleSelect("member", ORG_ROLES, { member: "Member", admin: "Admin" }, undefined, "Organization role");
     const orgSpaces = spaces.filter((s) => s.org_id === org);
-    const space = el("select", { "aria-label": "Space" }, el("option", { value: "" }, "No space"), ...orgSpaces.map((s) => el("option", { value: s.id }, s.name)));
+    const space = selectBox({ "aria-label": "Space" }, el("option", { value: "" }, "No space"), ...orgSpaces.map((s) => el("option", { value: s.id }, s.name)));
     const spaceRole = roleSelect("viewer", SPACE_ROLES, ROLE_LABEL, undefined, "Space role");
     const link = el("div", { class: "token-secret" });
     const error = el("div", { class: "dialog-error", role: "alert" });
@@ -332,7 +375,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
       el("h3", {}, "Invite someone"), form, error,
       open.length ? el("h3", {}, "Open invitations") : null,
       ...open.map((i) => el("div", { class: "member-row", role: "row" },
-        el("span", { role: "cell" }, i.email), el("span", { role: "cell", class: "muted" }, `expires ${new Date(i.expires_at).toLocaleDateString()}`),
+        el("span", { role: "cell" }, i.email), el("span", { role: "cell", class: "muted" }, `expires ${shortDay(i.expires_at)}`),
         el("span", { role: "cell" }, el("button", { class: "btn small", onclick: () => act(() => api.revokeInvite(org, i.id)) }, "Revoke")))));
   });
 }
@@ -349,7 +392,7 @@ function auditDialog(org: string): void {
     const events = await api.audit(org);
     body.replaceChildren(events.length
       ? el("div", { class: "member-table", role: "table", "aria-label": "Activity" }, ...events.map((e) => el("div", { class: "member-row", role: "row" },
-        el("span", { role: "cell", class: "muted" }, new Date(e.at).toLocaleString()),
+        el("span", { role: "cell", class: "muted" }, shortStamp(e.at)),
         el("span", { role: "cell" }, e.actor),
         el("span", { role: "cell" }, describeEvent(e), e.outcome === "denied" ? el("span", { class: "badge" }, "denied") : null))))
       : el("p", {}, "Nothing recorded yet."));
@@ -405,7 +448,7 @@ const KIND_LABEL = { query: "Query", view: "View", function: "Function" } as con
 /** A space's library (7.11): what its members published, to read and to add to a workbook. */
 export function libraryDialog(space: SpaceListing, workbooks: { id: string; name: string; role?: SpaceRole }[], me: Me): void {
   const canPublish = space.role === "owner" || (space.role === "editor" && space.publish_role !== "owner");
-  const writable = workbooks.filter((w) => w.role !== "viewer");
+  const writable = workbooks.filter((w) => !readOnly(w.role));
   panelDialog(`Library of “${space.name}”`, async function render(body) {
     const entries = await api.library(space.id);
     const act = async (f: () => Promise<unknown>, done?: string) => {

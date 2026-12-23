@@ -262,3 +262,93 @@ fn a_control_database_is_opened_locked_down() {
     std::fs::create_dir_all(&backups).unwrap();
     store.backup_to(&backups.join("control.duckdb")).unwrap();
 }
+
+/// The public receipt page (governance/verify.rs): no sign-in; one "not found" for unknown,
+/// malformed and non-public receipts; no names unless the space's owner allows them; a limit
+/// per client.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_receipt_page_shows_no_names_and_hides_what_is_not_public() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Quarter close").await;
+    let state = server.state.clone();
+    let space = state.workbook_space(&wb).unwrap();
+    let body = json!({ "changeset": "cs_secret", "state": "applied", "proposer": "agent:a1", "separation": "another person",
+        "policy": { "rule": "r1", "name": "Invoice rule", "digest": "d1" }, "tables": [{ "table": "invoices_secret" }],
+        "source_evidence": { "target": "postgres", "connection": "conn_secret", "object": "public.invoices_secret", "commit_id": "4711",
+                             "evidence": "marker row and transaction id", "check": "host=db.internal user=writer" } });
+    let change = state.auth.receipt("change", Some(&space), Some(&wb), "user:u1", body).unwrap();
+    let read = state.auth.receipt("read", Some(&space), Some(&wb), "agent:a1", json!({ "rows": 3 })).unwrap();
+    // A later change, so a later checkpoint holds the first one too.
+    state.auth.receipt("change", Some(&space), Some(&wb), "user:u2", json!({ "changeset": "cs2", "state": "applied" })).unwrap();
+
+    // No session and no local header: a stranger with the link.
+    let public = |path: String| {
+        let (http, url) = (server.http.clone(), server.url(&path));
+        async move {
+            let res = http.get(url).send().await.unwrap();
+            let status = res.status().as_u16();
+            let retry = res.headers().contains_key("retry-after");
+            (status, retry, res.text().await.unwrap())
+        }
+    };
+    let (status, _, text) = public(format!("/api/verify/{}", change.hash)).await;
+    assert_eq!(status, 200, "{text}");
+    for hidden in ["Quarter close", "invoices_secret", "conn_secret", "Invoice rule", "cs_secret", "db.internal", "writer"] {
+        assert!(!text.contains(hidden), "{hidden} leaked: {text}");
+    }
+    // Nor internal ids, which members see in the app: the log entry carries only their salted
+    // fingerprint, and the page never gets the salt.
+    let salt = change.id_salt.clone().expect("new receipts carry an id salt");
+    for id in ["user:u1", "agent:a1", space.as_str(), wb.as_str(), salt.as_str()] {
+        assert!(!text.contains(id), "{id} leaked: {text}");
+    }
+    let v: Value = serde_json::from_str(&text).unwrap();
+    let entry: Value = serde_json::from_str(v["leaf"].as_str().unwrap()).unwrap();
+    assert_eq!(entry["type"], "alephgrid-receipt/v2");
+    assert_eq!(entry["ids"], alephgrid_server::governance::tlog::leaf_ids(&salt, Some(&space), Some(&wb), "user:u1"));
+    assert_eq!(v["receipt"]["kind_text"], "Applied change");
+    assert_eq!(v["receipt"]["signer"]["kind"], "person");
+    assert_eq!(v["receipt"]["commit"]["commit_id"], "4711");
+    assert!(v["receipt"]["names"].is_null());
+    assert_eq!(v["leaf"], alephgrid_server::governance::tlog::leaf_entry(&change));
+    assert_eq!(v["inclusion"]["from"], change.seq - 1);
+    assert!(v["checkpoint"]["note"].as_str().unwrap().contains('\u{2014}'));
+    assert!(v["consistency"]["proof"].is_array() && v["first_checkpoint"]["size"].as_u64().unwrap() < v["checkpoint"]["size"].as_u64().unwrap());
+
+    // Unknown, malformed, prefix, upper case, by number and non-public: the same answer.
+    let (_, _, unknown) = public(format!("/api/verify/{}", "0".repeat(64))).await;
+    for path in ["abc".to_string(), change.hash[..63].to_string(), change.hash.to_uppercase(), read.hash.clone(), change.seq.to_string()] {
+        let (status, _, text) = public(format!("/api/verify/{path}")).await;
+        assert_eq!((status, text.as_str()), (404, unknown.as_str()), "{path}");
+    }
+    // The page loads without sign-in: no redirect and no refusal.
+    let (status, _, _) = public(format!("/verify/r/{}", change.hash)).await;
+    assert!(status != 401 && status != 403 && !(300..400).contains(&status), "{status}");
+
+    // The owner allows names: the workbook, its tables, the rule and the object appear; the
+    // connection's details still do not.
+    let (status, _) = server.send(Method::PATCH, &format!("/api/spaces/{space}"), Some(json!({ "public_receipt_names": true }))).await;
+    assert_eq!(status, 200);
+    let (_, _, text) = public(format!("/api/verify/{}", change.hash)).await;
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v["receipt"]["names"]["workbook"], "Quarter close");
+    assert_eq!(v["receipt"]["names"]["tables"], json!(["invoices_secret"]));
+    assert_eq!(v["receipt"]["names"]["rule"], "Invoice rule");
+    assert_eq!(v["receipt"]["commit"]["object"], "public.invoices_secret");
+    assert!(!text.contains("conn_secret") && !text.contains("db.internal"), "{text}");
+
+    // Each client gets a limited number of requests a minute.
+    let mut limited = false;
+    for _ in 0..=alephgrid_server::governance::verify::PER_MINUTE {
+        let (status, retry, _) = public(format!("/api/verify/{}", "1".repeat(64))).await;
+        if status == 429 {
+            assert!(retry, "a refusal says when to come back");
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "the limit never applied");
+    drop(state);
+    server.stop().await;
+}

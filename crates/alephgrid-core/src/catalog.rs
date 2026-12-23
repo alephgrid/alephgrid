@@ -33,6 +33,9 @@ use crate::storage::{self, ORD, ORD_GAP};
 pub const CHUNK: u64 = 1 << 16;
 /// Most open views per workbook (each may hold a permutation).
 pub const MAX_VIEWS: usize = 256;
+/// Ids of tables' shared views start here, away from the views clients open; exact in a
+/// JavaScript number.
+const TABLE_VIEW_IDS: u64 = 1 << 40;
 /// Database attached to every connection of a workbook for permutations. It lives in
 /// memory, is shared by the writer and readers, and is never persisted.
 pub const SCRATCH: &str = "rf_scratch";
@@ -41,11 +44,15 @@ pub const SCRATCH: &str = "rf_scratch";
 pub struct Shared {
     pub(crate) catalog: Mutex<Catalog>,
     pub(crate) sheets: Mutex<Sheets>,
+    /// Held by the goal seek that runs: one at a time, so that readers stay free for others.
+    pub(crate) seeking: Mutex<()>,
     /// Scratch tables whose last user is gone; dropped by the next operation.
     graveyard: Arc<Mutex<Vec<String>>>,
     scratch_seq: AtomicU64,
     pub(crate) lookups: Mutex<LookupCache>,
     pub(crate) results: crate::results::ResultsStore,
+    /// Values formulas in ordinary cells read from Tables.
+    pub(crate) routed: Mutex<crate::formula_route::RouteCache>,
     /// Results of worker (Python) functions (phase 8).
     pub(crate) functions: Arc<crate::external::ResultCache>,
     /// Stored SQL formulas that passed validation since the workbook was opened (SEC.01): a
@@ -142,11 +149,16 @@ impl LookupCache {
 pub struct Catalog {
     views: HashMap<u64, Arc<ViewEntry>>,
     next_view: u64,
+    next_table_view: u64,
     indexes: HashMap<String, Arc<PosIndex>>,
 }
 
 pub struct ViewEntry {
     pub id: u64,
+    /// The view a table is shown with in its sheet: one per table, the same for everyone. Its
+    /// sort and filters are the ones stored with the table (`sheettables.rs`), read in the
+    /// snapshot of each use; only the table's name in `spec` is used.
+    pub(crate) of_table: bool,
     pub(crate) spec: Mutex<ViewSpec>,
     /// Built on demand, rebuilt when stale or expired. Locked while building.
     pub(crate) mat: Mutex<Option<Arc<Materialized>>>,
@@ -158,6 +170,7 @@ pub struct Materialized {
     pub gen: i64,
     /// Spec the materialization was built for; a spec change makes it stale too.
     pub spec: ViewSpec,
+    /// The columns shown, in display order.
     pub columns: Vec<Column>,
     pub row_count: u64,
     /// `rf_scratch` table `(_rf_pos, _rf_id)` for sorted or filtered views.
@@ -206,10 +219,12 @@ impl Shared {
             functions,
             catalog: Mutex::new(Catalog { next_view: 1, ..Default::default() }),
             sheets: Mutex::new(sheets),
+            seeking: Mutex::new(()),
             graveyard: Arc::new(Mutex::new(Vec::new())),
             scratch_seq: AtomicU64::new(0),
             lookups: Mutex::new(LookupCache::default()),
             results: crate::results::ResultsStore::new(),
+            routed: Mutex::default(),
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),
             sheets_settled: Condvar::new(),
@@ -255,13 +270,14 @@ impl Shared {
 
     pub(crate) fn register_view(&self, spec: ViewSpec) -> Result<Arc<ViewEntry>> {
         let mut c = self.catalog();
-        if c.views.len() >= MAX_VIEWS {
+        if c.views.values().filter(|v| !v.of_table).count() >= MAX_VIEWS {
             bail!("too many open views in this workbook (max {MAX_VIEWS}); close some tabs and try again");
         }
         let id = c.next_view;
         c.next_view += 1;
         let entry = Arc::new(ViewEntry {
             id,
+            of_table: false,
             spec: Mutex::new(spec),
             mat: Mutex::new(None),
             last_used_ms: AtomicU64::new(storage::now_ms()),
@@ -270,14 +286,40 @@ impl Shared {
         Ok(entry)
     }
 
+    /// The shared view of `table`, made on first use. It lives as long as the table does and
+    /// does not count towards [`MAX_VIEWS`]; its permutation expires like any other's.
+    pub(crate) fn table_view(&self, table: &str) -> Arc<ViewEntry> {
+        let mut c = self.catalog();
+        let named = |v: &ViewEntry| v.of_table && v.spec.lock().unwrap_or_else(|e| e.into_inner()).table == table;
+        if let Some(v) = c.views.values().find(|v| named(v)) {
+            return v.clone();
+        }
+        let id = TABLE_VIEW_IDS + c.next_table_view;
+        c.next_table_view += 1;
+        let entry = Arc::new(ViewEntry {
+            id,
+            of_table: true,
+            spec: Mutex::new(ViewSpec { table: table.to_string(), ..Default::default() }),
+            mat: Mutex::new(None),
+            last_used_ms: AtomicU64::new(storage::now_ms()),
+        });
+        c.views.insert(id, entry.clone());
+        entry
+    }
+
     pub(crate) fn view(&self, id: u64) -> Result<Arc<ViewEntry>> {
         let v = self.catalog().views.get(&id).cloned().ok_or_else(|| anyhow!("unknown view {id}"))?;
         v.last_used_ms.store(storage::now_ms(), Ordering::Relaxed);
         Ok(v)
     }
 
+    /// Close a view; a table's shared view stays, others may be using it.
     pub(crate) fn remove_view(&self, id: u64) -> Option<Arc<ViewEntry>> {
-        self.catalog().views.remove(&id)
+        let mut c = self.catalog();
+        if c.views.get(&id).is_some_and(|v| v.of_table) {
+            return None;
+        }
+        c.views.remove(&id)
     }
 
     pub(crate) fn views(&self) -> Vec<Arc<ViewEntry>> {
@@ -462,6 +504,18 @@ impl PosIndex {
                     )
                     .ok();
                 ord.ok_or_else(|| anyhow!("position index of {table:?} is out of date"))
+            }
+        }
+    }
+
+    /// The position of the row whose order key is `ord`: how many rows stand before it.
+    pub fn position(&self, conn: &Connection, table: &str, ord: i64) -> Result<u64> {
+        match &self.kind {
+            IndexKind::Dense => Ok((ord / ORD_GAP).max(0) as u64),
+            IndexKind::Chunks { lo, start, .. } => {
+                let i = lo.partition_point(|&l| l <= ord) - 1;
+                let before: i64 = conn.query_row(&format!("SELECT count(*) FROM main.{} WHERE {ORD} >= {} AND {ORD} < {ord}", ident(table), lo[i]), [], |r| r.get(0))?;
+                Ok(start[i] + before as u64)
             }
         }
     }

@@ -8,13 +8,17 @@
 
 import { api, Rpc, RpcError, type CallOptions } from "./api";
 import type { DockHandle } from "./dock";
-import { formatCount, formatValue, isNumericKind } from "./format";
+import { formatCount, formatValue, isNumericKind, shortStamp } from "./format";
 import type {
   ParamType, QueryKind, QueryParam, QueryResult, SavedQuery, SheetCopy, TableSchema, ViewSpec,
 } from "./protocol";
 import { completionAt, findParams, isInternal, mentionedNames, quoteIdent, type Completion } from "./sqltext";
 import type { ServerEvent } from "./types";
-import { choiceDialog, confirmDialog, el, formDialog, openModal, pointerDrag, showMenu, toast, toastError } from "./ui";
+import { choiceDialog, confirmDialog, edges, el, formDialog, openModal, pointerDrag, showMenu, toast, toastError } from "./ui";
+import { selectBox } from "./shell/dropdown";
+import { assistantSettings, whatSqlSends } from "./shell/assistantsettings";
+import { providerName } from "./shell/chat";
+import { draftKeyOf, historyKeyOf } from "./sqlkept";
 
 /** Rows a preview asks for; the server never returns more than 5,000. */
 const PREVIEW_ROWS = 500;
@@ -42,6 +46,8 @@ const KIND_LABEL: Record<QueryKind, string> = { query: "Saved query", live: "Liv
 export interface SqlHost {
   rpc: Rpc;
   workbookId: string;
+  /** The signed-in person's id; empty where there are no accounts. */
+  user: string;
   /** Rows a sheet copy holds at most (from /api/config). */
   sheetCopyRows: number;
   /** Text for an empty editor (no draft kept in this browser). */
@@ -186,12 +192,21 @@ export class SqlWorkspace {
   private noticeEl = el("div", { class: "sql-notice", hidden: true });
   private results = el("div", { class: "sql-results", tabindex: 0, role: "region", "aria-label": "Query results" });
 
+  /** "Ask": a question that the person's AI provider turns into a query. It is shown, never run. */
+  private askEl = el("form", { class: "sql-ask", hidden: true, "aria-label": "Ask for a query", onsubmit: (e: Event) => { e.preventDefault(); void this.ask(); } });
+  private askInput = el("input", { type: "text", placeholder: "Ask in your own words, for example: total sales per month", "aria-label": "What the query should answer", maxlength: "2000", autocomplete: "off", "aria-describedby": `${this.uid}-ask` });
+  private askButton = el("button", { class: "btn", type: "submit" }, "Write SQL");
+  private askSaid = el("p", { id: `${this.uid}-ask`, class: "sql-ask-said", role: "status" });
+  private askKey: string | null = null;
+  private askSeq = 0;
+
   constructor(private host: SqlHost) {
     this.rpc = host.rpc;
+    this.askEl.append(this.askInput, this.askButton, this.askSaid);
   }
 
   private get draftKey(): string {
-    return `alephgrid:sql-draft:${this.host.workbookId}`;
+    return draftKeyOf(this.host.workbookId, this.host.user);
   }
 
   // ---------------------------------------------------------------- opening
@@ -219,7 +234,7 @@ export class SqlWorkspace {
       el("div", { class: "sql-head" },
         el("h2", {}, "SQL"),
         el("p", { class: "sql-hint" },
-          "SQL reads this workbook's tables: joins, group-bys, window functions. Files come in through Import; queries cannot read files or URLs. Use $name for parameters."),
+          "Reads this workbook’s tables.", el("span", {}, " Use $name for parameters.")),
       ),
       el("div", { class: "sql-body" },
         el("aside", { class: "sql-side" },
@@ -235,12 +250,13 @@ export class SqlWorkspace {
         ),
         el("div", { class: "sql-main" },
           this.scopeEl,
+          this.askEl,
           this.loadedEl,
           el("div", { class: "sql-editor-wrap" }, this.editor, this.listbox),
           this.editorGrip,
           this.paramsEl,
           this.paramError,
-          el("div", { class: "dialog-actions sql-actions" },
+          edges(el("div", { class: "dialog-actions sql-actions" },
             el("button", { class: "btn btn-primary", onclick: () => this.run(), title: "⌘/Ctrl + Enter" }, "Run"),
             this.cancelBtn,
             this.status,
@@ -251,13 +267,14 @@ export class SqlWorkspace {
             el("button", { class: "btn", onclick: () => this.toSheet(), title: `Up to ${formatCount(this.host.sheetCopyRows)} rows` }, "Open in sheet"),
             el("button", { class: "btn", onclick: () => this.toTable() }, "Save as table"),
             docked ? null : el("button", { class: "btn", onclick: () => this.close() }, "Close"),
-          ),
+          )),
           el("div", { class: "sql-tabs", role: "tablist", "aria-label": "Results and history" }, ...this.resultTabs),
           ...this.resultPanels,
         ),
       ),
     );
     this.modal = this.host.dock ? this.host.dock(dialog, () => this.close()) : openModal(dialog, () => this.close());
+    this.roomForEditor();
     this.syncParams();
     this.updateLoaded();
     this.renderScope();
@@ -265,6 +282,55 @@ export class SqlWorkspace {
     this.editor.focus();
     this.loadSchema();
     this.loadSaved();
+    void this.loadAsk();
+  }
+
+  // -------------------------------------------------------------------- ask
+
+  /** Whether a question can be asked here, and with whose key. */
+  private async loadAsk(): Promise<void> {
+    const s = await this.rpc.call("assistant_state").catch(() => null);
+    if (this.disposed) return;
+    this.askEl.hidden = !s || !!s.off;
+    this.askKey = s?.key ? s.key.provider : null;
+    this.askInput.hidden = !this.askKey;
+    this.askButton.type = this.askKey ? "submit" : "button";
+    this.askButton.textContent = this.askKey ? "Write SQL" : "Add your key…";
+    this.askButton.onclick = this.askKey ? null : () => void assistantSettings(() => void this.loadAsk());
+    this.askEl.toggleAttribute("data-setup", !this.askKey);
+    this.askSaid.replaceChildren(this.askKey ? whatSqlSends(providerName(this.askKey)) : "Ask in your own words and get a query to check. Nothing runs until you press Run. It needs your own AI provider key.");
+  }
+
+  private async ask(): Promise<void> {
+    if (this.askSeq) { void this.rpc.cancel(this.askSeq).catch(() => {}); return; }
+    const question = this.askInput.value.trim();
+    if (!question) { this.askInput.focus(); return; }
+    this.askButton.textContent = "Cancel";
+    this.askInput.readOnly = true;
+    this.askSaid.classList.remove("problem");
+    this.askSaid.replaceChildren("Writing the query…");
+    const say = (text: string, problem = false, ...more: HTMLElement[]) => { this.askSaid.classList.toggle("problem", problem); this.askSaid.replaceChildren(text, ...more); };
+    try {
+      const out = await this.rpc.request("assistant_sql", { question }, { onSent: (id) => { this.askSeq = id; } });
+      if (this.disposed) return;
+      if (!out.sql) { say(out.note ?? "There is no query for this question.", true); return; }
+      const before = this.editor.value;
+      const put = (sql: string) => { this.replaceEditor(sql); this.saveDraft(); this.updateLoaded(); this.hideSuggestions(); };
+      put(out.sql);
+      this.setEditorHeight(Math.max(this.editorHeight, Math.min(260, this.editor.scrollHeight + 2)), false);
+      const back = before.trim() && before !== out.sql ? [" ", el("button", { class: "agent-link", type: "button", onclick: () => { put(before); say("Your query is back."); this.editor.focus(); } }, "Put back what was here")] : [];
+      say([out.note, out.problem ? `This query does not work yet: ${out.problem.split(/\n\s*LINE \d/)[0].trim()}` : "Check the query, then press Run."].filter(Boolean).join(" "), !!out.problem);
+      this.askSaid.append(...back);
+      this.editor.focus();
+      this.editor.setSelectionRange(0, 0);
+    } catch (e) {
+      const m = (e as Error).message;
+      if (!this.disposed) say(codeOf(e) === "cancelled" ? "Cancelled." : `${m.charAt(0).toUpperCase()}${m.slice(1)}${/[.!?]$/.test(m) ? "" : "."}`, codeOf(e) !== "cancelled");
+    } finally {
+      this.askSeq = 0;
+      this.askInput.readOnly = false;
+      this.askButton.textContent = "Write SQL";
+    }
   }
 
   /** Bring the workspace back into view (it may be collapsed to its title bar). */
@@ -301,9 +367,13 @@ export class SqlWorkspace {
     });
   }
 
+  /** The drawer is at least as tall as the question, the editor, Run and a few results need. */
+  private roomForEditor(): void { this.editor.closest<HTMLElement>(".dock")?.style.setProperty("--sql-editor", `${this.editorHeight}px`); }
+
   private setEditorHeight(h: number, persist = true): void {
     this.editorHeight = Math.round(Math.min(EDITOR_MAX, Math.max(EDITOR_MIN, h)));
     this.editor.style.height = `${this.editorHeight}px`;
+    this.roomForEditor();
     this.editorGrip.setAttribute("aria-valuenow", String(this.editorHeight));
     this.editorGrip.setAttribute("aria-valuetext", `${this.editorHeight} pixels`);
     if (persist) try { localStorage.setItem(EDITOR_KEY, String(this.editorHeight)); } catch { /* this page only */ }
@@ -357,7 +427,7 @@ export class SqlWorkspace {
   }
 
   private get historyKey(): string {
-    return `alephgrid:sql-history:${this.host.workbookId}`;
+    return historyKeyOf(this.host.workbookId, this.host.user);
   }
 
   private history(): Run[] {
@@ -500,6 +570,12 @@ export class SqlWorkspace {
       case "queries_changed":
         this.loadSaved();
         break;
+      case "agents_changed":
+        this.debounce("ask", () => void this.loadAsk());
+        break;
+      case "assistant":
+        if (e.update.change === "reload" && !this.askSeq) void this.loadAsk();
+        break;
       case "resync":
         this.loadSchema();
         this.loadSaved();
@@ -573,7 +649,7 @@ export class SqlWorkspace {
     }
     const s = state;
     const id = `${this.uid}-p-${name}`;
-    const type = el("select", { id: `${id}-type`, "aria-label": `Type of $${name}` },
+    const type = selectBox({ id: `${id}-type`, "aria-label": `Type of $${name}` },
       ...PARAM_TYPES.map((t) => el("option", { value: t.value }, t.label)));
     type.value = s.type;
     const value = el("input", { id: `${id}-value`, class: "mono", spellcheck: false, "aria-label": `Value of $${name}`,
@@ -731,6 +807,9 @@ export class SqlWorkspace {
     const r = out.value;
     this.record({ sql, params, outcome: "rows", rows: r.rows.length, truncated: r.truncated, revision: r.revision });
     this.showResult(sql, params, r, live);
+    // In the drawer they can be below its edge.
+    const box = this.results.closest(".sql-main");
+    if (!live && box && this.results.getBoundingClientRect().top > box.getBoundingClientRect().bottom - 120) box.scrollTop += this.results.getBoundingClientRect().top - box.getBoundingClientRect().top - 130;
   }
 
   private showResult(sql: string, params: QueryParam[], r: QueryResult, live: boolean): void {
@@ -840,14 +919,14 @@ export class SqlWorkspace {
   private async exportResult(): Promise<void> {
     const v = await formDialog("Export the query result", [
       { name: "format", label: "Format", type: "select", value: "csv", options: [
-        { value: "csv", label: "CSV" }, { value: "csv_excel", label: "CSV for Excel or Sheets" }, { value: "parquet", label: "Parquet" }, { value: "json", label: "JSON lines" },
+        { value: "csv", label: "CSV" }, { value: "csv_excel", label: "CSV for Excel or Sheets" }, { value: "parquet", label: "Parquet" }, { value: "arrow", label: "Arrow" }, { value: "json", label: "JSON lines" },
       ], hint: "Writes every row of the result (not only the preview) from one consistent snapshot, then downloads the file once. \"CSV for Excel or Sheets\" puts a ' before text that a spreadsheet would run as a formula." },
     ], "Export");
     if (!v || !this.claim()) return;
     const sql = this.editor.value;
     const params = this.params();
     this.paramError.textContent = "";
-    const format = v.format as "csv" | "csv_excel" | "parquet" | "json";
+    const format = v.format as "csv" | "csv_excel" | "parquet" | "arrow" | "json";
     const out = await this.track("Exporting", "other", (opts) => this.rpc.request("export_query", { sql, params, format }, opts));
     if (!this.current(out.seq)) return;
     if ("error" in out) {
@@ -1118,7 +1197,7 @@ export class SqlWorkspace {
     const rows = [...versions].reverse().map((v) =>
       el("tr", {},
         el("th", { scope: "row" }, `v${v.version}`),
-        el("td", {}, new Date(v.created_at).toLocaleString()),
+        el("td", {}, shortStamp(v.created_at)),
         el("td", { class: "muted" }, `revision ${v.revision}`),
         el("td", { class: "mono sql-version-sql", title: v.sql }, v.sql.length > 80 ? `${v.sql.slice(0, 80)}…` : v.sql),
         el("td", {}, el("button", { class: "btn", "aria-label": `Open version ${v.version}`, onclick: () => {

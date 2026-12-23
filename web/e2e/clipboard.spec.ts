@@ -6,7 +6,7 @@
 // `data-sheets-value` / `data-sheets-numberformat` JSON attributes.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, type WsClient } from "./server";
+import { Server, filterBy, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -130,14 +130,9 @@ test("a filtered table copies only the rows it shows", async ({ page }) => {
   const wb = await server.createWorkbook("Filtered table");
   await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "name,amount\nAda,10\nLinus,-3\nGrace,7\nKen,-1\n" });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table people" })).toBeVisible();
-  await page.getByRole("button", { name: "Filter", exact: true }).click();
-  const f = page.getByRole("dialog", { name: "Filter rows" });
-  await f.locator('select[name="column"]').selectOption("amount");
-  await f.locator('select[name="op"]').selectOption("gte");
-  await f.locator('input[name="value"]').fill("0");
-  await f.getByRole("button", { name: "Apply filter" }).click();
-  await expect(page.locator(".chips")).toContainText("amount");
+  await expect(page.getByRole("grid", { name: "Sheet people" })).toBeVisible();
+  await filterBy(page, "amount", "is greater than or equal to", "0");
+  await expect(page.locator(".footer")).toContainText("2 of 4 rows");
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+a");
   await page.keyboard.press("ControlOrMeta+c");
@@ -278,7 +273,7 @@ test("HTML pasted into a table keeps its raw values", async ({ page }) => {
   const wb = await server.createWorkbook("Table paste"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 'a' AS label, 1.0::DOUBLE AS amount" });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   await page.locator(".grid-host").focus();
   // The displayed "$1,234.50" would not fit a number column; its raw 1234.5 does.
   await paste(page, "b\t$1,234.50", `<table><tr><td>b</td><td class=xl65 x:num="1234.5" style="font-weight:700">$1,234.50</td></tr></table>`);
@@ -286,7 +281,7 @@ test("HTML pasted into a table keeps its raw values", async ({ page }) => {
   ws.close();
 });
 
-// A slow server (CI) can answer a table's open_view after the grid is already shown and
+// A slow server (CI) can answer with a table's records after the grid is already shown and
 // focused. A paste made then waits for the table's columns instead of pasting nothing, and a
 // paste that reaches no editable cell says so instead of reporting "Pasted 0 cells".
 test("a paste while the table is still opening waits for it; a paste with nowhere to go says so", async ({ page }) => {
@@ -294,14 +289,14 @@ test("a paste while the table is still opening waits for it; a paste with nowher
   const wb = await server.createWorkbook("Opening paste"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 'a' AS label, 1.0::DOUBLE AS amount" });
   await ws.call("add_formula_column", { table: "t", name: "twice", formula: "amount * 2" });
-  // Hold the server's answer to open_view until the paste has been made.
+  // Hold the records of the Table until the paste has been made.
   let release!: () => void;
   const released = new Promise<void>((r) => (release = r));
   const openIds = new Set<number>();
   await page.routeWebSocket(/\/ws\//, (route) => {
     const srv = route.connectToServer();
     route.onMessage((m) => {
-      try { const f = JSON.parse(String(m)); if (f.op === "open_view") openIds.add(f.id); } catch { /* */ }
+      try { const f = JSON.parse(String(m)); if (f.op === "sheet_table_fetch") openIds.add(f.id); } catch { /* */ }
       srv.send(m);
     });
     srv.onMessage(async (m) => {
@@ -310,7 +305,7 @@ test("a paste while the table is still opening waits for it; a paste with nowher
     });
   });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   await expect.poll(() => openIds.size).toBeGreaterThan(0);
   await page.locator(".grid-host").focus();
   await paste(page, "b\t2");
@@ -318,14 +313,10 @@ test("a paste while the table is still opening waits for it; a paste with nowher
   await expect.poll(async () => (await ws.call("query", { sql: "SELECT label, amount FROM t" })).rows).toEqual([["b", 2]]);
   await expect(page.locator(".toast").last()).toContainText("Pasted 2 cells");
 
-  // Only the formula column (C) and past the end: nothing is sent, and the note says why.
-  await page.locator(".grid-host").focus();
-  await page.keyboard.press("ControlOrMeta+Home");
-  await page.keyboard.press("ArrowRight");
-  await page.keyboard.press("ArrowRight");
-  await expect(page.locator(".cell-ref")).toContainText("twice");
+  // Over the formula column (C): nothing is sent, and the note says why.
+  await go(page, "C2");
   await paste(page, "9\t9");
-  await expect(page.locator(".grid-note")).toContainText("Nothing was pasted: the cells it would fill are formula columns or past the table's last column.");
+  await expect(page.locator(".grid-note")).toContainText("Nothing was pasted. twice is a formula column.");
   expect((await ws.call("query", { sql: "SELECT label, amount FROM t" })).rows).toEqual([["b", 2]]);
   ws.close();
 });
@@ -402,7 +393,7 @@ test("cells copy between sheets, and from a table into a sheet with their types"
   await page.getByRole("tab", { name: /^Data/ }).click();
   await go(page, "B1");
   await page.keyboard.press("ControlOrMeta+c");
-  await expect(page.locator(".toast").last()).toContainText("Copied 1 cells");
+  await expect(page.locator(".toast").last()).toContainText(/Copied 1 cell$/);
   // Pasted on Other at B2: unqualified references are relative to Other, `$` parts stay,
   // references naming a sheet keep naming it, as in other spreadsheets.
   await page.getByRole("tab", { name: /^Other/ }).click();
@@ -424,14 +415,13 @@ test("cells copy between sheets, and from a table into a sheet with their types"
   await ws.call("create_table_from_query", { name: "codes", sql: "SELECT '007' AS code, 12 AS n UNION ALL SELECT '010', 3" });
   await page.reload();
   await page.getByRole("tab", { name: /codes$/ }).click();
-  await expect(page.getByRole("grid", { name: "Table codes" })).toBeVisible();
-  // (Until its rows arrive the table has nothing to copy.)
-  await expect(async () => {
-    await page.locator(".grid-host").focus();
-    await page.keyboard.press("ControlOrMeta+a");
-    await page.keyboard.press("ControlOrMeta+c");
-    expect(await copied(page)).toBe("007\t12\n010\t3");
-  }).toPass();
+  await expect(page.getByRole("grid", { name: "Sheet codes" })).toBeVisible();
+  await expect(page.locator(".formula-input")).toHaveValue("007");
+  // Once: a second Mod+A takes the header with it.
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => copied(page)).toBe("007\t12\n010\t3");
   await page.getByRole("tab", { name: /^Other/ }).click();
   await go(page, "D4");
   await paste(page, await copied(page));
@@ -550,12 +540,15 @@ test("formulas from other spreadsheets: Mod+V pastes their values, paste special
   // One undo step.
   await page.keyboard.press("ControlOrMeta+z");
   await expect.poll(async () => (await cells(ws, 0, 2, 3)).content(0, 2)).toBe("");
-  // Plain text starting with = stays text.
+  // Plain text starting with = is entered as if it was typed; what is no formula stays text.
   await go(page, "D1");
-  await paste(page, "=A1*100");
-  await expect.poll(async () => (await cells(ws, 0, 1, 4)).display(0, 3)).toBe("=A1*100");
-  got = await cells(ws, 0, 1, 4);
-  expect(got.content(0, 3), "its input is marked as text").toBe("'=A1*100");
+  await paste(page, "=1+2\t+1-555-0100\t====");
+  await expect.poll(async () => (await cells(ws, 0, 1, 6)).content(0, 3)).toBe("=1+2");
+  got = await cells(ws, 0, 1, 6);
+  expect([got.display(0, 3), got.display(0, 4), got.display(0, 5)]).toEqual(["3", "+1-555-0100", "===="]);
+  // One undo step.
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect.poll(async () => (await cells(ws, 0, 1, 6)).content(0, 3)).toBe("");
   ws.close();
 });
 
@@ -680,7 +673,7 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     const adminContext = await browser.newContext(), viewerContext = await browser.newContext();
     const url = accounts.url;
     // Requests made with a session cookie must say they come from the server's own pages.
-    const headers = { Origin: url };
+    const headers = { Origin: url, "X-Alephgrid-CSRF": "1" };
     const post = async (ctx: typeof adminContext, path: string, data: unknown) => {
       const r = await ctx.request.post(`${url}${path}`, { data, headers });
       expect(r.ok(), `${path}: ${r.status()} ${await r.text()}`).toBe(true);

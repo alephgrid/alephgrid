@@ -60,7 +60,8 @@ A formula can look up rows of another table, or aggregate its columns:
 ```text
 =XLOOKUP([@customer_id], Customers[id], Customers[name], "unknown")
 =VLOOKUP([@customer_id], Customers, 3, FALSE)
-=XLOOKUP(1, (Prices[sku]=[@sku])*(Prices[region]=[@region]), Prices[price])
+=XLOOKUP(1, (Prices[sku]=[@sku])*(Prices[region]=[@region]),
+         Prices[price])
 =SUMIFS(Orders[amount], Orders[customer_id], [@id])
 =COUNTIFS(Orders[customer_id], [@id], Orders[amount], ">100")
 =SUM(Orders[amount])

@@ -2,7 +2,7 @@
 // workbook that is gone or out of reach, and the list state (search, sort, scope) kept.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -35,7 +35,7 @@ test("U.03b: the hub shows a placeholder while loading, a failure with Try again
   await page.unroute("**/api/workbooks");
 
   // Search, sort, then open a workbook.
-  await page.getByRole("combobox", { name: "Sort by" }).selectOption("name");
+  await choose(page.getByRole("combobox", { name: "Sort by" }), "Name");
   await page.getByRole("searchbox", { name: "Search workbooks" }).fill("ap");
   await expect(names(page)).toHaveText(["Apple", "Apricot"]);
   await page.locator("a.wb-name", { hasText: "Apricot" }).click();
@@ -52,7 +52,7 @@ test("U.03b: the hub shows a placeholder while loading, a failure with Try again
   await page.unroute("**/api/workbooks");
   await alert.getByRole("button", { name: "Try again" }).click();
   await expect(page.getByRole("searchbox", { name: "Search workbooks" })).toHaveValue("ap");
-  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveValue("name");
+  await expect(page.getByRole("combobox", { name: "Sort by" })).toHaveText("Name");
   await expect(names(page)).toHaveText(["Apple", "Apricot"]);
 });
 
@@ -86,7 +86,7 @@ test("U.03b: a workbook in a space someone is not in opens the not-found screen,
   await accounts.start();
   await page.goto(`${accounts.url}/login`);
   const json = async (path: string, method = "GET", body?: unknown) => page.evaluate(async ({ path, method, body }) => {
-    const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const r = await fetch(path, { method, headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" }, body: body === undefined ? undefined : JSON.stringify(body) });
     if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
     return r.status === 204 ? null : r.json();
   }, { path, method, body });
@@ -102,7 +102,7 @@ test("U.03b: a workbook in a space someone is not in opens the not-found screen,
   const eve = await (await browser.newContext()).newPage();
   await eve.goto(`${accounts.url}/login`);
   await eve.evaluate(async (code) => {
-    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json" },
+    const r = await fetch("/api/invites/accept", { method: "POST", headers: { "Content-Type": "application/json", "X-Alephgrid-CSRF": "1" },
       body: JSON.stringify({ code, name: "Eve", password: "a long enough password" }) });
     if (!r.ok) throw new Error(await r.text());
   }, code);

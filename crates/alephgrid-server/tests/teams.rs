@@ -72,7 +72,7 @@ async fn team_with(dir: &std::path::Path, configure: impl FnOnce(&mut alephgrid_
 /// (A 404 for an object that is simply missing — an upload, a download, a member — is an
 /// answer to an allowed request.)
 fn refused(status: u16, v: &Value) -> bool {
-    let msg = v["error"].as_str().unwrap_or("");
+    let msg = v["error"].as_str().unwrap_or("").to_lowercase();
     let hidden = (msg.starts_with("workbook ") && msg.ends_with(" not found")) || msg == "space not found" || msg == "organization not found";
     matches!(status, 401 | 403) || (status == 404 && hidden)
 }
@@ -143,6 +143,7 @@ async fn every_http_route_follows_the_role_table() {
         (Method::PUT, format!("/api/spaces/{alpha}/profiles"), Some(json!({ "profiles": [] })), None, SpaceOrgAdmin),
         (Method::GET, format!("/api/workbooks/{wa}/export?spec={spec}&format=csv"), None, None, Viewer),
         (Method::GET, format!("/api/workbooks/{wa}/export.xlsx"), None, None, Viewer),
+        (Method::GET, format!("/api/workbooks/{wa}/export.ods"), None, None, Viewer),
         (Method::GET, format!("/api/workbooks/{wa}/jobs/nothing"), None, None, Viewer),
         (Method::GET, format!("/api/spaces/{alpha}/members"), None, None, Viewer),
         (Method::PATCH, format!("/api/workbooks/{wa}"), Some(json!({ "starred": true })), None, Editor),
@@ -173,7 +174,7 @@ async fn every_http_route_follows_the_role_table() {
     let covered: BTreeSet<String> = rows.iter().map(|(m, p, ..)| format!("{m} {}", shape(p))).collect();
     let api_routes = [
         "GET /api/me", "GET /api/workbooks", "POST /api/workbooks", "GET /api/workbooks/{}", "PATCH /api/workbooks/{}", "POST /api/workbooks/{}/duplicate",
-        "GET /api/workbooks/{}/export.xlsx", "GET /api/trash", "DELETE /api/trash", "DELETE /api/trash/{}", "POST /api/trash/{}/restore", "GET /api/spaces",
+        "GET /api/workbooks/{}/export.xlsx", "GET /api/workbooks/{}/export.ods", "GET /api/trash", "DELETE /api/trash", "DELETE /api/trash/{}", "POST /api/trash/{}/restore", "GET /api/spaces",
         "POST /api/spaces", "PATCH /api/spaces/{}", "DELETE /api/spaces/{}", "GET /api/spaces/{}/members", "PUT /api/spaces/{}/members",
         "DELETE /api/spaces/{}/members/group/{}", "GET /api/spaces/{}/tokens", "POST /api/spaces/{}/tokens", "DELETE /api/spaces/{}/tokens/{}", "GET /api/orgs",
         "POST /api/orgs", "PATCH /api/orgs/{}", "GET /api/orgs/{}/members", "PATCH /api/orgs/{}/members/{}", "DELETE /api/orgs/{}/members/{}",
@@ -232,6 +233,7 @@ async fn ids_from_another_space_are_not_found() {
     for (path, missing) in [
         (format!("/api/workbooks/{wb}"), "/api/workbooks/000000000000".to_string()),
         (format!("/api/workbooks/{wb}/export.xlsx"), "/api/workbooks/000000000000/export.xlsx".into()),
+        (format!("/api/workbooks/{wb}/export.ods"), "/api/workbooks/000000000000/export.ods".into()),
         (format!("/api/spaces/{beta}/members"), "/api/spaces/0000000000000000/members".into()),
     ] {
         let (s1, v1) = t.owner.get(&path).await;
@@ -287,17 +289,23 @@ async fn ids_from_another_space_are_not_found() {
 /// Operations a viewer may send (independent of `ws::required_caps`): reading, querying and
 /// exporting. Everything else needs an editor.
 const VIEWER_OPS: &[&str] = &[
-    "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "comments", "hidden_sheets", "sheet_rules", "sheet_charts", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_names", "sheet_cell_detail",
+    "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "comments", "hidden_sheets", "sheet_rules", "sheet_rule_list", "sheet_rule_problems", "sheet_rule_scales", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_charts", "table_buckets", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_table_fetch", "view_records", "area_read", "area_stats", "area_edge", "sheet_names", "sheet_cell_detail",
     "sheet_check_formula", "sheet_region", "close_view", "history", "schema", "saved_views", "query_versions", "saved_queries", "export_query", "materialized",
     "analyze", "analyses", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula", "xlsx_compatibility", "drill",
     "presentation", "replace_preview", "functions", "function_usage", "test_function", "cancel",
+    "steps", "agent_feed", "record_places", "source_drafts", "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
 ];
+
+/// Operations that need an owner.
+const OWNER_OPS: &[&str] = &["agent_writing_set", "assistant_set", "set_sheet_locks"];
 
 /// Every WebSocket operation answers a viewer and an editor as the role table says (7.T01).
 #[tokio::test(flavor = "multi_thread")]
 async fn every_websocket_operation_follows_the_role_table() {
     let dir = tempfile::tempdir().unwrap();
     let t = team(dir.path()).await;
+    // Off, the assistant refuses everybody with the same code; on, it asks for a key.
+    t.owner.ws(&t.wa).await.unwrap().ok("assistant_set", json!({ "on": true })).await;
     let mut viewer = t.viewer.ws(&t.wa).await.unwrap();
     assert_eq!(viewer.hello["role"], "viewer");
     let mut editor = t.editor.ws(&t.wa).await.unwrap();
@@ -310,7 +318,8 @@ async fn every_websocket_operation_follows_the_role_table() {
     // Ids of objects the viewer never made: any well-formed value will do.
     let fill = |mut p: Value| {
         for (k, placeholder, value) in [("saved", "PLACEHOLDER", json!("none")), ("saved", "QUERY", json!("none")), ("analysis", "ANALYSIS", json!("none")),
-            ("dashboard", "DASHBOARD", json!("none")), ("revision", "PREVIEW_REV", json!(1)), ("revision", "UNDO_REV", json!(1))] {
+            ("dashboard", "DASHBOARD", json!("none")), ("revision", "PREVIEW_REV", json!(1)), ("revision", "UNDO_REV", json!(1)),
+            ("source", "RECORDS", json!([1])), ("target", "RECORDS", json!([2]))] {
             if p[k] == placeholder {
                 p[k] = value;
             }
@@ -334,7 +343,11 @@ async fn every_websocket_operation_follows_the_role_table() {
     again.close().await;
     for (op, params) in &script {
         let code = editor.code(op, fill(params.clone())).await;
-        assert_ne!(code.as_deref(), Some("forbidden"), "an editor may {op}");
+        if OWNER_OPS.contains(op) {
+            assert_eq!(code.as_deref(), Some("forbidden"), "only an owner may {op}");
+        } else {
+            assert_ne!(code.as_deref(), Some("forbidden"), "an editor may {op}");
+        }
     }
     viewer.close().await;
     editor.close().await;
@@ -460,7 +473,7 @@ async fn service_tokens_are_scoped_to_their_space_and_role() {
     assert_eq!(token.get(&format!("/api/workbooks/{}", t.wa)).await.0, 401);
     // Expired.
     let store = &t.server.state.auth.store;
-    let h = format!("{:x}", Sha256::digest(b"expired-secret"));
+    let h = store.hash("expired-secret");
     store.create_token("deadbeef00000000", &h, "old", &alpha, alephgrid_server::auth::SpaceRole::Viewer, "test", alephgrid_server::auth::now_ms() - 1).unwrap();
     assert_eq!(t.server.bearer("agt_deadbeef00000000_expired-secret").get("/api/spaces").await.0, 401);
     t.server.stop().await;
@@ -473,7 +486,7 @@ async fn browser_and_proxy_protections() {
     let t = team(dir.path()).await;
     let url = |p: &str| t.server.url(p);
     let cookie = format!("alephgrid_session={}", t.editor.cookie.as_deref().unwrap());
-    let http = reqwest::Client::new();
+    let http = t.server.http.clone();
     for h in ["X-Forwarded-User", "X-Remote-User", "Remote-User", "X-Auth-Request-Email", "X-Forwarded-Email"] {
         let r = http.get(url("/api/me")).header("Cookie", &cookie).header(h, "admin@example.com").send().await.unwrap();
         assert_eq!(r.status().as_u16(), 400, "{h}");
@@ -487,6 +500,8 @@ async fn browser_and_proxy_protections() {
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Sec-Fetch-Site", "same-origin").json(&body).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 403, "a same-origin fetch still needs the CSRF header");
+    let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Sec-Fetch-Site", "same-origin").header("X-Alephgrid-CSRF", "1").json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200, "a same-origin fetch without Origin");
     // A WebSocket opened from another site's page.
     let e = Ws::try_connect_with(t.server.addr, &t.wa, &[("Cookie".into(), cookie.clone()), ("Origin".into(), "http://evil.example".into())]).await.err().unwrap();
@@ -556,7 +571,7 @@ async fn password_sign_in_refuses_guessing() {
         assert!(server.login(ADMIN_EMAIL, "not the password").await.is_err());
     }
     let (_, locked) = server.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.err().expect("locked out after 5 failures");
-    assert!(locked["error"].as_str().unwrap().contains("too many failed sign-ins"), "{locked}");
+    assert!(locked["error"].as_str().unwrap().to_lowercase().contains("too many failed sign-ins"), "{locked}");
     let audit = server.state.auth.store.audit_events(None, None, None, 100).unwrap();
     assert!(audit.iter().filter(|e| e.action == "sign_in_failed").count() >= 5);
     server.stop().await;
@@ -570,8 +585,8 @@ async fn password_lockout_holds_under_concurrent_attempts() {
     let server = TestServer::start_accounts(dir.path(), |_| {}).await;
     let tries = (0..40).map(|_| server.login(ADMIN_EMAIL, "not the password"));
     let replies = futures_util::future::join_all(tries).await;
-    let checked = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").contains("wrong"))).count();
-    let refused = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").contains("too many"))).count();
+    let checked = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").to_lowercase().contains("wrong"))).count();
+    let refused = replies.iter().filter(|r| r.as_ref().err().is_some_and(|(_, b)| b["error"].as_str().unwrap_or("").to_lowercase().contains("too many"))).count();
     assert_eq!(checked, alephgrid_server::auth::MAX_FAILURES as usize, "only {} passwords may be checked", alephgrid_server::auth::MAX_FAILURES);
     assert_eq!(checked + refused, 40);
     assert!(server.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.is_err(), "the right password is refused while locked out");
@@ -687,7 +702,7 @@ async fn membership_rules() {
 async fn secrets_stay_out_of_replies_and_the_audit_log_attributes_actions() {
     let dir = tempfile::tempdir().unwrap();
     let t = team(dir.path()).await;
-    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "editor", "days": 1 }))).await;
+    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "viewer", "days": 1 }))).await;
     let secret = made["secret"].as_str().unwrap().to_string();
     let session = t.owner.cookie.clone().unwrap();
     let mut texts = Vec::new();
@@ -923,7 +938,7 @@ impl Idp {
                 }),
             );
         let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.unwrap();
         });
         Idp { issuer, codes, task }
     }
@@ -1189,7 +1204,7 @@ async fn space_quotas_limit_storage_workbooks_jobs_and_open_workbooks() {
     assert_eq!(new(&t.owner, &alpha).await.0, 200);
     let (s, v) = new(&t.owner, &alpha).await;
     assert_eq!(s, 507, "{v}");
-    assert!(v["error"].as_str().unwrap().contains("holds 2 workbook(s)"), "{v}");
+    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbook(s)"), "{v}");
     // Owners cannot raise their own limits; organization admins can.
     assert_eq!(t.owner.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 403);
     assert_eq!(t.outsider.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 404);
@@ -1333,6 +1348,12 @@ async fn space_libraries_share_saved_objects_with_distinct_permissions() {
     ed.ok("save_query", json!({ "name": "Still editing", "sql": "SELECT 1" })).await;
     let mut owner = t.owner.ws(&wa).await.unwrap();
     owner.ok("publish_function", fdef.clone()).await;
+    // Renaming and deleting follow the publish role too.
+    assert_eq!(ed.code("rename_function", json!({ "name": "TRIPLE", "new_name": "THRICE" })).await.as_deref(), Some("forbidden"));
+    assert_eq!(ed.code("delete_function", json!({ "name": "TRIPLE" })).await.as_deref(), Some("forbidden"));
+    assert_eq!(owner.ok("rename_function", json!({ "name": "TRIPLE", "new_name": "THRICE" })).await["name"], "THRICE");
+    owner.ok("delete_function", json!({ "name": "THRICE" })).await;
+    owner.ok("publish_function", fdef.clone()).await;
     let f = t.owner.ok(Method::POST, &lib, Some(json!({ "workbook": wa, "kind": "function", "object": "TRIPLE" }))).await;
     assert_eq!(f["latest"]["payload"]["definition"]["source"], "x*3");
     assert_eq!(t.editor.post(&format!("/api/workbooks/{wa2}/library"), json!({ "entry": f["id"] })).await.0, 403, "a function becomes a published version");
@@ -1358,4 +1379,449 @@ async fn space_libraries_share_saved_objects_with_distinct_permissions() {
         w.close().await;
     }
     t.server.stop().await;
+}
+
+/// A service token made as `editor` before tokens became read-only, written straight into the
+/// store (the API no longer makes one).
+fn old_editor_token(t: &Team, id: &str) -> Session {
+    let secret = format!("{id}-secret");
+    let h = t.server.state.auth.store.hash(&secret);
+    t.server.state.auth.store.create_token(id, &h, "old ci", &t.alpha, alephgrid_server::auth::SpaceRole::Editor, "test", alephgrid_server::auth::now_ms() + 86_400_000).unwrap();
+    t.server.bearer(&format!("agt_{id}_{secret}"))
+}
+
+/// EA.2: service tokens only read, and only people decide on what agents propose. A token
+/// made as `editor` earlier acts as a viewer on every path: HTTP, WebSocket and the decide
+/// endpoint. Other `Authorization` schemes are refused instead of falling back to the cookie.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_tokens_never_write_and_only_people_decide() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let alpha = t.alpha.clone();
+    let (s, v) = t.owner.post(&format!("/api/spaces/{alpha}/tokens"), json!({ "name": "ci", "role": "editor", "days": 1 })).await;
+    assert_eq!(s, 400, "the API makes only read-only tokens: {v}");
+    let token = old_editor_token(&t, "feedface00000000");
+    assert_eq!(token.get("/api/me").await.1["token"]["role"], "viewer");
+    let (_, list) = t.owner.get(&format!("/api/spaces/{alpha}/tokens")).await;
+    let listed = list.as_array().unwrap().iter().find(|x| x["id"] == "feedface00000000").cloned().unwrap();
+    assert_eq!(listed["role"], "viewer", "listed with the role it acts with: {listed}");
+    // Reads still work; writes are refused over the WebSocket and over HTTP.
+    assert_eq!(token.get(&format!("/api/workbooks/{}", t.wa)).await.0, 200);
+    let mut ws = token.ws(&t.wa).await.unwrap();
+    assert_eq!(ws.hello["role"], "viewer");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    assert_eq!(ws.code("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await.as_deref(), Some("forbidden"));
+    assert_eq!(token.send(Method::DELETE, &format!("/api/workbooks/{}", t.wa), None).await.0, 403);
+    // Deciding needs a person: a token is refused before anything is looked up.
+    let (s, v) = token.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "{v}");
+    // The scheme is case-insensitive; any other scheme is refused, never answered from the cookie.
+    let lower = t.server.bearer("unused");
+    let res = lower.http.get(lower.url("/api/me")).header("authorization", "bearer agt_feedface00000000_feedface00000000-secret").send().await.unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let cookie = t.owner.cookie.clone().unwrap();
+    let res = lower
+        .http
+        .get(lower.url("/api/me"))
+        .header("cookie", format!("{}={cookie}", alephgrid_server::auth::SESSION_COOKIE))
+        .header("authorization", "Basic b3duZXI6cGFzc3dvcmQ=")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401, "a Basic header does not fall back to the session cookie");
+    t.server.stop().await;
+}
+
+/// EA.2, `--legacy-writing-tokens`: tokens made as `editor` keep writing for one release, and
+/// each change is recorded as unreviewed automation. They still cannot decide.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_writing_tokens_write_as_labelled_unreviewed_automation() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team_with(dir.path(), |c| c.auth.legacy_writing_tokens = true).await;
+    let made = t.owner.ok(Method::POST, &format!("/api/spaces/{}/tokens", t.alpha), Some(json!({ "name": "ci", "role": "editor", "days": 1 }))).await;
+    let token = t.server.bearer(made["secret"].as_str().unwrap());
+    let mut ws = token.ws(&t.wa).await.unwrap();
+    assert_eq!(ws.hello["role"], "editor");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    ws.ok("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await;
+    let (s, _) = token.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "even a writing token never decides");
+    t.server.state.auth.flush_audit();
+    let events = t.server.state.auth.store.audit_events(Some(&t.org), None, None, 1000).unwrap();
+    let change = events.iter().find(|e| e.action == "workbook_changed" && e.actor.starts_with("token:")).unwrap_or_else(|| panic!("no token change in {events:?}"));
+    assert_eq!(change.detail["unreviewed_automation"], true, "{:?}", change.detail);
+    let person = events.iter().find(|e| e.action == "workbook_changed" && e.actor.starts_with("user:"));
+    assert!(person.is_none_or(|e| e.detail.get("unreviewed_automation").is_none()));
+    t.server.stop().await;
+}
+
+/// EA.2.4–2.5, gate G-K: with `--auth local`, only the holder of the local session changes
+/// data or decides; other loopback clients read. A launch ticket works once.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mode_changes_need_the_local_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("w").await;
+    let (s, v) = server.upload(&wb, "t.csv", csv()).await;
+    assert_eq!(s, 200, "{v}");
+    let reader = server.anonymous();
+    assert_eq!(reader.get("/api/me").await.1["kind"], "local_reader");
+    assert_eq!(reader.get(&format!("/api/workbooks/{wb}")).await.0, 200, "reads stay open on loopback");
+    assert_eq!(reader.post("/api/workbooks", json!({ "name": "x" })).await.0, 403);
+    assert_eq!(reader.send(Method::DELETE, &format!("/api/workbooks/{wb}"), None).await.0, 403);
+    assert_eq!(reader.post("/api/agents", json!({ "name": "a", "days": 1 })).await.0, 403, "no agent connections without the session");
+    let (s, _) = reader.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
+    assert_eq!(s, 403, "no decisions without the session");
+    let mut ws = reader.ws(&wb).await.unwrap();
+    assert_eq!(ws.hello["role"], "viewer");
+    let view = ws.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    assert_eq!(ws.code("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await.as_deref(), Some("forbidden"));
+    // The session holder writes, over HTTP and the WebSocket.
+    let mut owner = server.ws(&wb).await;
+    assert_eq!(owner.hello["role"], "owner");
+    let view = owner.ok("open_view", json!({ "spec": { "table": "t" } })).await["view_id"].as_u64().unwrap();
+    owner.ok("edit", json!({ "view_id": view, "edits": [{ "row": 0, "column": "s", "value": "q" }] })).await;
+    // A ticket redeems once; a forged one never.
+    let local = server.state.auth.local.as_ref().unwrap();
+    let ticket = local.mint();
+    let (s, v) = reader.post("/api/auth/local/redeem", json!({ "ticket": ticket })).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v["secret"].is_string());
+    assert_eq!(reader.post("/api/auth/local/redeem", json!({ "ticket": ticket })).await.0, 403);
+    assert_eq!(reader.post("/api/auth/local/redeem", json!({ "ticket": "1.2.3" })).await.0, 403);
+    server.stop().await;
+}
+
+/// Track D2: an auditor reads a space's workbooks, history, changesets, checks, locks and rules,
+/// and exports an evidence pack that verifies offline; it changes, decides and configures
+/// nothing, and other spaces stay not found. Viewers and editors do not export evidence.
+#[tokio::test(flavor = "multi_thread")]
+async fn auditors_read_and_export_evidence_but_change_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (wa, wb, alpha, beta, org) = (t.wa.clone(), t.wb.clone(), t.alpha.clone(), t.beta.clone(), t.org.clone());
+    let code = t.admin.invite(&org, "auditor@example.com", Some(&alpha), Some("auditor")).await;
+    let auditor = t.server.accept(&code, "auditor", PASSWORD).await;
+    let (_, list) = auditor.get("/api/workbooks").await;
+    assert_eq!(list.as_array().unwrap().iter().map(|w| w["role"].clone()).collect::<Vec<_>>(), vec![json!("auditor")]);
+    for path in [
+        format!("/api/workbooks/{wa}"),
+        format!("/api/workbooks/{wa}/changesets"),
+        format!("/api/workbooks/{wa}/checks"),
+        format!("/api/workbooks/{wa}/locks"),
+        format!("/api/spaces/{alpha}/members"),
+        format!("/api/spaces/{alpha}/policy"),
+    ] {
+        let (s, v) = auditor.get(&path).await;
+        assert_eq!(s, 200, "an auditor reads {path}: {v}");
+    }
+    let refused: Vec<(Method, String, Option<Value>)> = vec![
+        (Method::PATCH, format!("/api/workbooks/{wa}"), Some(json!({ "name": "renamed" }))),
+        (Method::DELETE, format!("/api/workbooks/{wa}"), None),
+        (Method::POST, format!("/api/workbooks/{wa}/duplicate"), None),
+        (Method::POST, "/api/workbooks".into(), Some(json!({ "name": "new", "space": alpha }))),
+        (Method::PUT, format!("/api/workbooks/{wa}/descriptions"), Some(json!([]))),
+        (Method::POST, format!("/api/workbooks/{wa}/checks"), Some(json!({ "name": "c", "sql": "SELECT true AS ok" }))),
+        (Method::POST, format!("/api/workbooks/{wa}/locks"), Some(json!({ "table": "t", "date_column": "n", "through": "2024-01-31" }))),
+        (Method::PUT, format!("/api/spaces/{alpha}/policy"), Some(json!({ "rules": [] }))),
+        (Method::POST, format!("/api/workbooks/{wa}/changesets/none/decide"), Some(json!({ "approve": true }))),
+        (Method::POST, format!("/api/workbooks/{wa}/changesets/none/revert"), None),
+        (Method::POST, "/api/agents".into(), Some(json!({ "name": "agent", "days": 1, "space": alpha }))),
+        (Method::POST, format!("/api/spaces/{alpha}/tokens"), Some(json!({ "name": "t", "role": "viewer", "days": 1 }))),
+        (Method::PUT, format!("/api/spaces/{alpha}/members"), Some(json!({ "kind": "group", "principal": "analysts", "role": "viewer" }))),
+        (Method::PATCH, format!("/api/spaces/{alpha}"), Some(json!({ "name": "Renamed" }))),
+        (Method::GET, "/api/admin/controls".into(), None),
+        (Method::GET, format!("/api/orgs/{org}/controls"), None),
+    ];
+    for (method, path, body) in refused {
+        let (s, v) = auditor.send(method.clone(), &path, body).await;
+        assert_eq!(s, 403, "an auditor may not {method} {path}: {v}");
+    }
+    for path in [format!("/api/workbooks/{wb}"), format!("/api/workbooks/{wb}/evidence"), format!("/api/spaces/{beta}/evidence")] {
+        let (s, v) = auditor.get(&path).await;
+        assert_eq!(s, 404, "another space's {path} is not found: {v}");
+    }
+    for (who, s) in [("viewer", &t.viewer), ("editor", &t.editor)] {
+        assert_eq!(s.get(&format!("/api/workbooks/{wa}/evidence")).await.0, 403, "a {who} does not export evidence");
+    }
+    // The owner cannot make the auditor a deciding role, an approval rule's role or a token role.
+    assert_eq!(t.owner.send(Method::PATCH, &format!("/api/spaces/{alpha}"), Some(json!({ "decide_role": "auditor" }))).await.0, 400);
+    assert_eq!(t.owner.send(Method::POST, &format!("/api/spaces/{alpha}/tokens"), Some(json!({ "name": "t", "role": "auditor", "days": 1 }))).await.0, 400);
+    // Over the WebSocket, reads work and changes are refused.
+    let mut ws = auditor.ws(&wa).await.unwrap();
+    assert!(ws.call("tables", json!({})).await.is_ok());
+    let e = ws.call("sheet_create", json!({ "name": "Nope" })).await.unwrap_err();
+    assert!(e.contains("permission"), "{e}");
+    ws.close().await;
+
+    // Receipts in the period, so the pack's run of receipts must rebuild the log's root (their
+    // leaves are v2, with salted ids).
+    for actor in ["user:u1", "agent:a1"] {
+        let r = t.server.state.auth.receipt("change", Some(&alpha), Some(&wa), actor, json!({ "changeset": "cs_pack", "state": "applied" })).unwrap();
+        assert!(r.id_salt.is_some());
+    }
+
+    // The space's pack downloads and verifies offline; a changed file is caught.
+    let res = auditor
+        .http
+        .get(auditor.url(&format!("/api/spaces/{alpha}/evidence")))
+        .header("Cookie", format!("alephgrid_session={}", auditor.cookie.clone().unwrap()))
+        .header("Origin", format!("http://{}", auditor.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers()["content-type"], "application/zip");
+    assert!(res.headers().contains_key("x-alephgrid-receipt"), "exporting leaves a receipt");
+    let pack = dir.path().join("pack.zip");
+    std::fs::write(&pack, res.bytes().await.unwrap()).unwrap();
+    let report = alephgrid_server::governance::evidence::verify_pack(&pack, None).unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    assert!(report.files >= 8, "{report:?}");
+    let unzipped = dir.path().join("pack");
+    zip::ZipArchive::new(std::fs::File::open(&pack).unwrap()).unwrap().extract(&unzipped).unwrap();
+    for f in ["README.md", "manifest.json", "manifest.sig.json", "keys/receipts.pub.json", "decisions.json", "policy/approval_rules.json", "verify_receipts.py"] {
+        assert!(unzipped.join(f).is_file(), "the pack holds {f}");
+    }
+    assert!(unzipped.join("changesets").join(format!("{wa}.json")).is_file());
+    assert!(!unzipped.join("changesets").join(format!("{wb}.json")).exists(), "nothing of another space");
+    // The pack's own Python checker agrees, the receipt log included (v2 leaves, salted ids).
+    if let Ok(out) = std::process::Command::new("python3").arg("verify_receipts.py").current_dir(&unzipped).output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "verify_receipts.py: {text}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(text.contains("the log's checkpoint rebuilt from them"), "{text}");
+    } else {
+        eprintln!("skipped verify_receipts.py: python3 is not installed");
+    }
+    std::fs::write(unzipped.join("decisions.json"), b"{}").unwrap();
+    let tampered = alephgrid_server::governance::evidence::verify_pack(&unzipped, None).unwrap();
+    assert!(tampered.problems.iter().any(|p| p.contains("decisions.json")), "{:?}", tampered.problems);
+    // Exporting is audited for the organization's admins.
+    let (_, audit) = t.admin.get(&format!("/api/orgs/{org}/audit?limit=20")).await;
+    assert!(audit.as_array().unwrap().iter().any(|e| e["action"] == "evidence_exported"), "{audit}");
+    t.server.stop().await;
+}
+
+/// The assurance report is for the space's owners and auditors: anyone else, members of the
+/// space included, gets "not found". It downloads as signed HTML that verifies offline, and
+/// making it leaves a receipt.
+#[tokio::test(flavor = "multi_thread")]
+async fn assurance_report_is_for_owners_and_auditors() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (alpha, beta, org) = (t.alpha.clone(), t.beta.clone(), t.org.clone());
+    let code = t.admin.invite(&org, "auditor@example.com", Some(&alpha), Some("auditor")).await;
+    let auditor = t.server.accept(&code, "auditor", PASSWORD).await;
+    let path = format!("/api/spaces/{alpha}/assurance");
+    for (who, s) in [("viewer", &t.viewer), ("editor", &t.editor)] {
+        assert_eq!(s.get(&path).await.0, 404, "a {who} gets not found");
+    }
+    assert_eq!(auditor.get(&format!("/api/spaces/{beta}/assurance")).await.0, 404, "another space is not found");
+    assert_eq!(auditor.get("/api/spaces/sp_none/assurance").await.0, 404);
+    let res = auditor
+        .http
+        .get(auditor.url(&format!("{path}?origin=https://grid.example.com")))
+        .header("Cookie", format!("alephgrid_session={}", auditor.cookie.clone().unwrap()))
+        .header("Origin", format!("http://{}", auditor.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    assert_eq!(res.headers()["content-type"], "text/html; charset=utf-8");
+    assert!(res.headers()["content-disposition"].to_str().unwrap().starts_with("attachment"));
+    assert!(res.headers().contains_key("x-alephgrid-receipt"), "making it leaves a receipt");
+    let html = res.text().await.unwrap();
+    let c = alephgrid_server::governance::assurance::verify_html(&html, None).unwrap();
+    assert!(c.problems.is_empty(), "{:?}", c.problems);
+    assert_eq!((c.signatures, c.space.as_str()), (2, alpha.as_str()));
+    let (_, key) = t.owner.get("/.well-known/alephgrid/evidence.pub").await;
+    assert!(alephgrid_server::governance::assurance::verify_html(&html, Some(&key)).unwrap().problems.is_empty());
+    assert_eq!(t.owner.get(&format!("{path}?from=10&to=5")).await.0, 400);
+    t.server.stop().await;
+}
+
+/// `alephgrid assurance report --data-dir`: the same report from a stopped server's data
+/// directory, signed with the same evidence key, and recorded. While the server runs, it is
+/// refused and nothing is opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn assurance_report_from_a_stopped_servers_data_directory() {
+    use alephgrid_server::governance::assurance;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let alpha = t.alpha.clone();
+    let (_, key) = t.owner.get("/.well-known/alephgrid/evidence.pub").await;
+    let config = || {
+        let mut c = alephgrid_server::state::Config::new(dir.path());
+        c.auth.mode = alephgrid_server::auth::AuthMode::Accounts;
+        c.memory_budget = Some(1 << 30);
+        c.threads = Some(2);
+        c.temp_budget = Some(4 << 30);
+        c.disk_reserve = 0;
+        c
+    };
+    let (from, to) = (0, 4_000_000_000_000);
+    let e = assurance::report_offline(config(), &alpha, from, to, None).await.err().expect("refused while the server runs");
+    assert!(format!("{e:#}").contains("a server is running"), "{e:#}");
+    t.server.stop().await;
+
+    let e = assurance::report_offline(config(), "sp_none", from, to, None).await.err().expect("an unknown space");
+    assert!(format!("{e:#}").contains("not found"), "{e:#}");
+    let made = assurance::report_offline(config(), &alpha, from, to, Some("https://grid.example.com".into())).await.unwrap();
+    assert!(made.receipt.is_some(), "making it leaves a receipt");
+    let c = assurance::verify_html(&made.html, Some(&key)).unwrap();
+    assert!(c.problems.is_empty(), "{:?}", c.problems);
+    assert_eq!((c.signatures, c.space.as_str(), c.self_keyed), (2, alpha.as_str(), false));
+    assert!(made.html.contains("Witnesses: not configured.") && made.html.contains("Anchors: not configured."));
+    assert!(!made.html.contains("href=\"/verify/r/"), "links carry the given origin");
+}
+
+/// ADBC: off without the operator's list; then only an administrator adds a connection, no
+/// request carries a path, and the address rule and the "not found" rule hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn adbc_connections_need_an_allowed_driver_and_an_administrator() {
+    use alephgrid_server::governance::adbc;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let admin = &t.admin;
+    let settings = |driver: &str, host: &str| json!({ "name": "wh", "config": { "kind": "adbc", "driver": driver, "host": host, "database": "d", "user": "u" }, "secret": { "secret": "hunter2-hunter2" } });
+    let made = admin.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Admin space" }))).await;
+    let space = made["id"].as_str().unwrap().to_string();
+    let (create, test) = (format!("/api/spaces/{space}/lake"), format!("/api/spaces/{space}/lake/test"));
+
+    let (_, config) = admin.get("/api/config").await;
+    assert_eq!(config["adbc_drivers"], json!([]));
+    assert!(!config["features"].to_string().contains("adbc"));
+    let (status, v) = admin.post(&create, settings("main", "db.example.com")).await;
+    assert_eq!(status, 400, "off by default: {v}");
+
+    let library = dir.path().join("libdriver.so");
+    std::fs::write(&library, "").unwrap();
+    adbc::allow(adbc::parse_drivers(&[format!("main=postgresql:{}", library.display())]).unwrap());
+    let (_, config) = admin.get("/api/config").await;
+    assert_eq!(config["adbc_drivers"], json!([{ "name": "main", "protocol": "postgresql" }]));
+    assert!(!config.to_string().contains("libdriver"), "the path is not announced");
+
+    for path in [format!("/api/spaces/{}/lake", t.alpha), format!("/api/spaces/{}/lake/test", t.alpha)] {
+        assert_eq!(t.outsider.post(&path, settings("main", "db.example.com")).await.0, 404);
+        assert_eq!(t.editor.post(&path, settings("main", "db.example.com")).await.0, 403);
+        let (status, v) = t.owner.post(&path, settings("main", "db.example.com")).await;
+        assert_eq!(status, 403, "an owner who is not an administrator: {v}");
+    }
+    for path in [&create, &test] {
+        let (status, v) = admin.post(path, settings(&library.to_string_lossy(), "db.example.com")).await;
+        assert_eq!(status, 400, "a path is not a driver's name: {v}");
+        for host in ["127.0.0.1", "10.0.0.5", "169.254.169.254"] {
+            let (status, v) = admin.post(path, settings("main", host)).await;
+            assert!(status == 400 && v.to_string().contains("private, loopback or link-local"), "{host}: {v}");
+            assert!(!v.to_string().contains("hunter2"), "{v}");
+        }
+    }
+    assert_eq!(admin.get(&create).await.1, json!([]), "nothing was stored");
+    adbc::allow(vec![]);
+}
+
+/// Trying a connection's settings and previewing a source: owners and editors only, people
+/// only, nothing stored, and no address of a private network from a server with accounts.
+#[tokio::test(flavor = "multi_thread")]
+async fn testing_and_previewing_a_source_need_their_roles_and_reach_no_private_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let path = format!("/api/spaces/{}/lake/test", t.alpha);
+    let settings = |host: &str| json!({ "config": { "kind": "postgres", "host": host, "database": "d", "user": "u" }, "secret": { "secret": "hunter2-hunter2" } });
+    assert_eq!(t.outsider.post(&path, settings("127.0.0.1")).await.0, 404, "a space one cannot see is not there");
+    for who in [&t.viewer, &t.editor] {
+        assert_eq!(who.post(&path, settings("127.0.0.1")).await.0, 403);
+    }
+    for host in ["127.0.0.1", "localhost", "::1", "10.0.0.5", "169.254.169.254", "::ffff:127.0.0.1"] {
+        let (status, v) = t.owner.post(&path, settings(host)).await;
+        assert_eq!(status, 400, "{host}: {v}");
+        assert!(v.to_string().contains("private, loopback or link-local"), "{host}: {v}");
+        assert!(!v.to_string().contains("hunter2"), "{v}");
+    }
+    let (status, _) = t.owner.post(&path, settings("postgres://db.example.com")).await;
+    assert_eq!(status, 400, "structured fields only");
+    // Another person, so that the limit per minute is not what refuses.
+    for kind in ["mysql", "redshift"] {
+        for host in ["127.0.0.1", "10.0.0.5", "169.254.169.254", "::ffff:127.0.0.1"] {
+            let body = json!({ "config": { "kind": kind, "host": host, "database": "d", "user": "u" }, "secret": { "secret": "hunter2-hunter2" } });
+            let (status, v) = t.admin.post(&path, body).await;
+            assert_eq!(status, 400, "{kind} {host}: {v}");
+            assert!(v.to_string().contains("private, loopback or link-local"), "{kind} {host}: {v}");
+            assert!(!v.to_string().contains("hunter2"), "{v}");
+        }
+    }
+    assert_eq!(t.owner.get(&format!("/api/spaces/{}/lake", t.alpha)).await.1, json!([]), "nothing was stored");
+
+    let preview = format!("/api/workbooks/{}/sources/preview", t.wa);
+    let body = json!({ "connection": "nope", "schema": "public", "table": "orders" });
+    assert_eq!(t.outsider.post(&preview, body.clone()).await.0, 404);
+    assert_eq!(t.viewer.post(&preview, body.clone()).await.0, 403);
+    assert_eq!(t.editor.post(&preview, body).await.0, 404, "no such connection in this space");
+    for bad in [json!({ "connection": "nope", "schema": "public" }), json!({ "connection": "nope", "schema": "public", "table": "t", "query": "SELECT 1" })] {
+        assert_eq!(t.editor.post(&preview, bad).await.0, 400, "a table or a query, not both or neither");
+    }
+}
+
+/// A connection that reads with the server's own AWS identity or from its disk: nobody without
+/// the operator's flag, and then only an administrator of the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_does_not_borrow_the_servers_identity() {
+    use alephgrid_server::governance::lake::ALLOW_SERVER_IDENTITY;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (create, test) = (format!("/api/spaces/{}/lake", t.alpha), format!("/api/spaces/{}/lake/test", t.alpha));
+    let configs = [
+        json!({ "kind": "s3", "region": "us-east-1", "bucket": "b", "prefix": "", "auth": "credential_chain" }),
+        json!({ "kind": "iceberg_rest", "uri": "https://c.example.com", "warehouse": "w", "region": "us-east-1", "auth": "credential_chain" }),
+        json!({ "kind": "iceberg_rest", "uri": "https://c.example.com", "warehouse": "w", "region": "us-east-1", "auth": "token", "endpoint_type": "glue" }),
+        json!({ "kind": "lance", "uri": "s3://b/x", "region": "us-east-1", "auth": "credential_chain" }),
+        json!({ "kind": "lance", "uri": "/etc", "region": "", "auth": "static" }),
+        json!({ "kind": "athena", "region": "us-east-1", "workgroup": "w", "catalog": "c", "database": "d", "auth": "credential_chain" }),
+    ];
+    let body = |c: &Value| json!({ "name": "x", "config": c });
+    for c in &configs {
+        for path in [&create, &test] {
+            let (s, v) = t.owner.post(path, body(c)).await;
+            assert!(s == 403 && v.to_string().contains("administrator of this server"), "{c}: {s} {v}");
+        }
+        let (s, v) = t.admin.post(&create, body(c)).await;
+        assert!(s == 403 && v.to_string().contains("--allow-lake-server-identity"), "{c}: {s} {v}");
+    }
+    assert_eq!(t.owner.get(&create).await.1, json!([]), "nothing was stored");
+    ALLOW_SERVER_IDENTITY.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (owner, admin) = (t.owner.post(&create, body(&configs[0])).await, t.admin.post(&create, body(&configs[0])).await);
+    ALLOW_SERVER_IDENTITY.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(owner.0, 403, "{}", owner.1);
+    assert_eq!(admin.0, 200, "{}", admin.1);
+    // With the flag gone, the stored one reads nothing.
+    let (s, v) = t.admin.post(&format!("{create}/{}/test", admin.1["id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(s, 403, "{v}");
+}
+
+/// One person cannot make the server call many names in a row.
+#[tokio::test(flavor = "multi_thread")]
+async fn trying_connections_is_limited_per_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let path = format!("/api/spaces/{}/lake/test", t.alpha);
+    let body = json!({ "config": { "kind": "postgres", "host": "127.0.0.1", "database": "d", "user": "u" }, "secret": { "secret": "x" } });
+    for _ in 0..10 {
+        assert_eq!(t.owner.post(&path, body.clone()).await.0, 400);
+    }
+    let (s, v) = t.owner.post(&path, body.clone()).await;
+    assert!(s == 429 && v["error"].as_str().unwrap().contains("Try again in"), "{s} {v}");
+    assert_eq!(t.admin.post(&path, body).await.0, 400, "another person has their own count");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_says_which_groups_of_screens_to_show() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    assert_eq!(server.get("/api/config").await.1["features"], json!([]), "none unless the operator asks");
+    let dir = tempfile::tempdir().unwrap();
+    let on = alephgrid_server::state::parse_features(&["Review".into(), " warehouses ".into()]).unwrap();
+    let server = TestServer::start_with(dir.path(), |c| c.features = on).await;
+    assert_eq!(server.get("/api/config").await.1["features"], json!(["review", "warehouses"]));
+    assert_eq!(alephgrid_server::state::parse_features(&["all".into()]).unwrap(), ["review", "governance", "warehouses", "teams"]);
+    assert!(alephgrid_server::state::parse_features(&["reviews".into()]).unwrap_err().to_string().contains("reviews"));
 }

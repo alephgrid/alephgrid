@@ -118,6 +118,29 @@ fn linear_search(
 }
 
 impl<'a> Model<'a> {
+    /// The cells of the return range next to a match: one, or a whole row or column of a wider
+    /// range, which spills (Alephgrid patch).
+    fn found_cells(
+        &mut self,
+        left: CellReferenceIndex,
+        right: CellReferenceIndex,
+        vertical: bool,
+        index: i32,
+    ) -> CalcResult {
+        let (mut from, mut to) = (left, right);
+        if vertical {
+            from.row = left.row + index;
+            to.row = from.row;
+        } else {
+            from.column = left.column + index;
+            to.column = from.column;
+        }
+        if from.row == to.row && from.column == to.column {
+            return self.evaluate_cell(from);
+        }
+        CalcResult::Array(self.evaluate_range(from, to))
+    }
+
     /// The XLOOKUP function searches a range or an array, and then returns the item corresponding
     /// to the first match it finds. If no match exists, then XLOOKUP can return the closest (approximate) match.
     /// =XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])
@@ -222,23 +245,15 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Lookup array must be a vector".to_string());
             }
             let values: Vec<_> = lookup.iter().flatten().map(|n| super::lookup_and_reference::array_node_to_calc_result(n, cell)).collect();
-            let result = self.evaluate_node_in_context(&args[2], cell);
-            let outputs = match result {
-                CalcResult::Array(array) => {
-                    if array.len() != rows || array.iter().any(|r| r.len() != cols) {
-                        return CalcResult::new_error(Error::VALUE, cell, "Arrays must be of the same size".to_string());
-                    }
-                    array.iter().flatten().map(|n| super::lookup_and_reference::array_node_to_calc_result(n, cell)).collect::<Vec<_>>()
-                }
-                CalcResult::Range { left, right } => {
-                    if left.sheet != right.sheet || (right.row - left.row + 1) as usize != rows || (right.column - left.column + 1) as usize != cols {
-                        return CalcResult::new_error(Error::VALUE, cell, "Arrays must be of the same size".to_string());
-                    }
-                    self.prepare_array(&left, &right, cols == 1)
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => return CalcResult::new_error(Error::VALUE, cell, "Return array expected".to_string()),
+            let outputs = match self.eval_to_array(&args[2], cell) {
+                Ok(grid) => grid,
+                Err(error) => return error,
             };
+            // As many rows (or columns) as the lookup array; the other way it can have any size
+            let long = if cols == 1 { outputs.len() } else { outputs.first().map_or(0, Vec::len) };
+            if long != rows * cols {
+                return CalcResult::new_error(Error::VALUE, cell, "Arrays must be of the same size".to_string());
+            }
             let index = match search_mode {
                 SearchMode::StartAtFirstItem | SearchMode::StartAtLastItem => linear_search(&lookup_value, &values, search_mode, match_mode),
                 _ => {
@@ -254,7 +269,18 @@ impl<'a> Model<'a> {
                     found.map(|i| i as usize).filter(|&i| match_mode != MatchMode::ExactMatch || compare_values(&values[i], &lookup_value) == 0)
                 }
             };
-            return index.map(|i| outputs[i].clone()).unwrap_or(if_not_found);
+            let Some(i) = index else {
+                return if_not_found;
+            };
+            let mut found: Vec<Vec<_>> = if cols == 1 {
+                vec![outputs[i].clone()]
+            } else {
+                outputs.iter().map(|row| vec![row[i].clone()]).collect()
+            };
+            if found.len() == 1 && found[0].len() == 1 {
+                return super::extra::node_to_result(found.remove(0).remove(0), cell);
+            }
+            return CalcResult::Array(found);
         }
         // lookup_array
         match lookup_result {
@@ -277,10 +303,12 @@ impl<'a> Model<'a> {
                         left: result_left,
                         right: result_right,
                     } => {
-                        if result_right.row - result_left.row != right.row - left.row
-                            || result_right.column - result_left.column
-                                != right.column - left.column
-                        {
+                        let same_size = if is_row_vector {
+                            result_right.row - result_left.row == right.row - left.row
+                        } else {
+                            result_right.column - result_left.column == right.column - left.column
+                        };
+                        if !same_size {
                             return CalcResult::Error {
                                 error: Error::VALUE,
                                 origin: cell,
@@ -320,11 +348,12 @@ impl<'a> Model<'a> {
                                             if is_row_vector { index as i32 } else { 0 };
                                         let column_index =
                                             if is_row_vector { 0 } else { index as i32 };
-                                        self.evaluate_cell(CellReferenceIndex {
-                                            sheet: result_left.sheet,
-                                            row: result_left.row + row_index,
-                                            column: result_left.column + column_index,
-                                        })
+                                        self.found_cells(
+                                            result_left,
+                                            result_right,
+                                            is_row_vector,
+                                            row_index + column_index,
+                                        )
                                     }
                                     None => if_not_found,
                                 }
@@ -357,10 +386,6 @@ impl<'a> Model<'a> {
                                 match index {
                                     None => if_not_found,
                                     Some(l) => {
-                                        let row =
-                                            result_left.row + if is_row_vector { l } else { 0 };
-                                        let column =
-                                            result_left.column + if is_row_vector { 0 } else { l };
                                         if match_mode == MatchMode::ExactMatch {
                                             let value = self.evaluate_cell(CellReferenceIndex {
                                                 sheet: left.sheet,
@@ -369,22 +394,24 @@ impl<'a> Model<'a> {
                                                     + if is_row_vector { 0 } else { l },
                                             });
                                             if compare_values(&value, &lookup_value) == 0 {
-                                                self.evaluate_cell(CellReferenceIndex {
-                                                    sheet: result_left.sheet,
-                                                    row,
-                                                    column,
-                                                })
+                                                self.found_cells(
+                                                    result_left,
+                                                    result_right,
+                                                    is_row_vector,
+                                                    l,
+                                                )
                                             } else {
                                                 if_not_found
                                             }
                                         } else if match_mode == MatchMode::ExactMatchSmaller
                                             || match_mode == MatchMode::ExactMatchLarger
                                         {
-                                            self.evaluate_cell(CellReferenceIndex {
-                                                sheet: result_left.sheet,
-                                                row,
-                                                column,
-                                            })
+                                            self.found_cells(
+                                                    result_left,
+                                                    result_right,
+                                                    is_row_vector,
+                                                    l,
+                                                )
                                         } else {
                                             CalcResult::Error {
                                                 error: Error::VALUE,

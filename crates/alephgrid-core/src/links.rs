@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{anyhow, bail, Result};
 
+use crate::formula_route::{gather, tracked, tracker, Inputs, Places, Reads, Router};
 use crate::reads::Db;
 use crate::sheets::{Anchor, SlotCell, LINK_SHEET};
 use crate::storage::{self, Link};
@@ -23,8 +24,20 @@ pub(crate) fn cells_read(formula: &str) -> Vec<CellRef> {
 /// The tables a formula reads whole columns of (lowercase).
 pub(crate) fn tables_read(formula: &str) -> Vec<String> {
     references(formula)
-        .map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Column { table, .. } | Reference::Table { table, .. } => Some(table.to_lowercase()), _ => None }).collect())
+        .map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Column { table, .. } | Reference::Table { table, .. } | Reference::Columns { table, .. } => Some(table.to_lowercase()), _ => None }).collect())
         .unwrap_or_default()
+}
+
+/// The sheets whose cells a formula reads (lowercase).
+fn sheets_read(formula: &str) -> Vec<String> {
+    references(formula)
+        .map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell.sheet.to_lowercase()), Reference::Range { range, .. } => Some(range.sheet.to_lowercase()), _ => None }).collect())
+        .unwrap_or_default()
+}
+
+/// Why table cells have no value, by slot.
+pub(crate) fn refusals(cells: &[storage::TableCell]) -> HashMap<u32, String> {
+    cells.iter().filter_map(|c| match &c.value { Some(CellValue::Refused(why)) => Some((c.slot, why.clone())), _ => None }).collect()
 }
 
 /// What one pass over the anchors changed.
@@ -39,38 +52,76 @@ struct Delta {
 }
 
 /// `None` when `input` is not a table formula: not a formula, or one the sheet engine reads.
-/// Otherwise the formula as stored (bare cells qualified by their sheet, no `=`) when it
-/// compiles as a table cell's formula, reading sheet cells from the live sheets (entering
-/// it links them), or what is wrong with it.
+/// Otherwise the formula as stored (bare cells qualified by their sheet, no `=`) when it can
+/// be computed as a table cell's formula, reading sheet cells from the live sheets (entering
+/// it links them), or what is wrong with it. A formula reads a table when it names one, or
+/// points into the area of one by address or through a defined name.
 pub(crate) fn table_cell_problem(db: &Db, sheet: u32, row: u32, column: u32, input: &str) -> Result<Option<std::result::Result<String, crate::sheets::FormulaProblem>>> {
+    if !input.trim_start().starts_with('=') {
+        return Ok(None);
+    }
+    let places = Places::load(db)?;
+    let router = Router::new(db, &places, true, None);
+    problem_in(db, &places, &router, sheet, row, column, input, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn problem_in(db: &Db, places: &Places, router: &Router, sheet: u32, row: u32, column: u32, input: &str, compute: bool) -> Result<Option<std::result::Result<String, crate::sheets::FormulaProblem>>> {
     let trimmed = input.trim_start();
     if !trimmed.starts_with('=') {
         return Ok(None);
     }
-    let (problem, names) = {
+    let (found, home) = {
         let sheets = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-        (sheets.check_formula(sheet, row, column, input)?, sheets.names())
+        (sheets.check_formula(sheet, row, column, input)?, sheets.info(sheet)?.name)
     };
+    let qualified = crate::table_formula::qualify_cells(trimmed, &home);
+    let refs = qualified.as_ref().ok().and_then(|(q, _)| references(q).ok()).unwrap_or_default();
+    let addressed = places.addressed(&refs);
     // The sheet engine reports names it does not know as tables only after `name[`; a table
     // named alone (`SORT(orders)`) reads as an unknown name there, unless a name defines it.
-    let unknown_table = problem.as_ref().is_some_and(|p| p.message.starts_with("Table not found"));
-    let names_table = problem.is_none() && crate::table_formula::references(trimmed).is_ok_and(|refs| refs.iter().any(|r| match r {
-        Reference::Table { table, .. } => !names.iter().any(|n| n.name.eq_ignore_ascii_case(table)) && db.table_exists(table).unwrap_or(false),
-        _ => false,
-    }));
-    if !unknown_table && !names_table {
-        return Ok(None);
+    let unknown_table = found.as_ref().is_some_and(|p| p.message.starts_with("Table not found"));
+    if addressed {
+        // Anything else the sheet engine finds wrong is wrong here too.
+        if let Some(p) = found.filter(|_| !unknown_table) {
+            return Ok(Some(Err(p)));
+        }
+    } else {
+        let names = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner()).names();
+        let names_table = found.is_none() && refs.iter().any(|r| match r {
+            Reference::Table { table, .. } => !names.iter().any(|n| n.name.eq_ignore_ascii_case(table)) && db.table_exists(table).unwrap_or(false),
+            _ => false,
+        });
+        // A formula our reader cannot follow, although it points into a Table.
+        let unread = qualified.is_err() && {
+            let mut sheets = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
+            sheets.set_table_areas(places.areas(), places.area_names());
+            sheets.reads_table_area(&home, trimmed)
+        };
+        if let Some(p) = found.filter(|_| unread && !unknown_table) {
+            return Ok(Some(Err(p)));
+        }
+        if let Some(problem) = qualified.as_ref().ok().and_then(|(q, _)| places.indirect(q, &home)) {
+            return Ok(Some(Err(crate::sheets::FormulaProblem { message: problem, position: (input.chars().count() - trimmed.chars().count()) as u32 })));
+        }
+        if !unknown_table && !names_table && !unread {
+            return Ok(None);
+        }
+    }
+    if crate::sheets::mentions_link_sheet(trimmed) {
+        return Ok(Some(Err(crate::sheets::FormulaProblem { message: format!("{LINK_SHEET} is reserved for Alephgrid's own use"), position: 0 })));
     }
     let lead = input.chars().count() - trimmed.chars().count();
-    let home = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner()).info(sheet)?.name;
     let problem = |message: String, at: usize| crate::sheets::FormulaProblem { message, position: (lead + at) as u32 };
-    let (qualified, back) = match crate::table_formula::qualify_cells(trimmed, &home) {
+    let (qualified, back) = match qualified {
         Ok(q) => q,
         Err(e) => return Ok(Some(Err(problem(e.message, e.span.start)))),
     };
-    Ok(Some(match db.table_cell_value(&qualified, true)? {
-        Ok(_) => Ok(qualified.trim_start_matches('=').to_string()),
-        Err(e) => Err(problem(e.message, back(e.span.start))),
+    let at = CellRef { sheet: home, row: row + 1, column: column + 1 };
+    let checked = if compute { router.route(&qualified, 1, Some(&at))?.map(|_| ()) } else { router.check(&qualified, Some(&at))?.map_or(Ok(()), Err) };
+    Ok(Some(match checked {
+        Ok(()) => Ok(qualified.trim_start_matches('=').to_string()),
+        Err(r) => Err(problem(r.error.message, back(r.error.span.start))),
     }))
 }
 
@@ -81,6 +132,8 @@ fn kind(v: &CellValue) -> u8 {
         CellValue::Bool(_) => 2,
         CellValue::Blank | CellValue::Number(_) | CellValue::Error(_) => 0,
         CellValue::Array(_) => 3,
+        // Only slots hold these; a sheet cell never does.
+        CellValue::Formula { .. } | CellValue::Refused(_) => 0,
     }
 }
 
@@ -92,6 +145,14 @@ impl Workbook {
     /// Circular references between sheets and tables are refused before anything is
     /// computed.
     pub(crate) fn sync_links(&mut self) -> Result<()> {
+        let places = Places::load(&self.db())?;
+        let digest = places.digest();
+        // A change of the sheets syncs as part of it and again at the end of the transaction:
+        // with nothing changed in between there is nothing to do.
+        if self.synced.is_some() && self.synced == Some(self.sync_state(digest)?) {
+            return Ok(());
+        }
+        self.route_strays(&places, digest)?;
         // Most workbooks have no links: one small query, before anything is parsed.
         let candidates: i64 = self.conn.query_row(
             "SELECT (SELECT count(*) FROM _rf_links) + (SELECT count(*) FROM _rf_table_cells)
@@ -99,22 +160,108 @@ impl Workbook {
             [],
             |r| r.get(0),
         )?;
-        if candidates == 0 {
+        if candidates > 0 {
+            self.sync_slots(&places)?;
+        }
+        self.searched = Some((self.sheet_epoch, digest));
+        self.synced = Some(self.sync_state(digest)?);
+        Ok(())
+    }
+
+    /// Everything [`Self::sync_links`] goes by, in brief.
+    fn sync_state(&self, digest: u64) -> Result<(u64, u64, u64, String)> {
+        let state = self.conn.query_row(
+            "SELECT concat_ws('/', (SELECT sum(gen) FROM _rf_tables), (SELECT count(*) FROM _rf_tables WHERE data_rev = -1),
+                (SELECT sum(hash(slot, formula)) FROM _rf_table_cells),
+                (SELECT sum(hash(table_name, name, formula)) FROM _rf_columns WHERE formula IS NOT NULL))",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((self.txn_revision, self.sheet_epoch, digest, state))
+    }
+
+    /// Turn formulas that point into a Table without being table cells into table cells. A
+    /// typed formula is routed as it is entered; these came with a copy, a fill, an import,
+    /// an undo, or a Table that was put over cells formulas already read.
+    fn route_strays(&mut self, places: &Places, digest: u64) -> Result<()> {
+        let moved = self.sheets().set_table_areas(places.areas(), places.area_names());
+        if moved && self.sheets().reevaluate() {
+            self.sheet_epoch += 1;
+            self.derived_sheets = true;
+            self.save_sheets()?;
+        }
+        let current = self.searched.is_some_and(|(epoch, d)| d == digest && (self.typing || epoch == self.sheet_epoch));
+        if current || places.tables.is_empty() {
             return Ok(());
         }
+        let strays = self.sheets().stray_formulas();
+        if strays.is_empty() {
+            return Ok(());
+        }
+        let mut held = Vec::new();
+        for (index, cell, content) in strays {
+            // One our own reader cannot follow is kept as it is, and says so in its cell.
+            let formula = crate::table_formula::qualify_cells(&content, &cell.sheet).map(|(q, _)| q).unwrap_or(content);
+            let formula = formula.trim_start_matches('=');
+            let slot = storage::add_table_cell(&self.conn, formula)?;
+            let spills = self.db().table_cell_spills(formula) || crate::formula_route::may_spill(formula);
+            if spills {
+                self.sheets().ensure_spill_sheet(slot)?;
+            }
+            held.push((index, cell, crate::sheets::slot_input(slot, spills)));
+        }
+        self.sheet_epoch += 1;
+        self.derived_sheets = true;
+        self.sheets().hold_slots(&held)?;
+        self.save_sheets()
+    }
+
+    /// The views the values of address-reading table cells belong to, before a change: one
+    /// that differs afterwards makes the value stale.
+    pub(crate) fn note_routes(&mut self) -> Result<()> {
+        if self.routed.is_some() {
+            return Ok(());
+        }
+        let cells = storage::table_cells(&self.conn)?;
+        let mut routed = HashMap::new();
+        if !cells.is_empty() {
+            let places = Places::load(&self.db())?;
+            let placed: HashMap<u32, CellRef> = self.sheets().slot_cells().into_iter().map(|p| (p.slot, p.cell)).collect();
+            for c in cells.iter().filter(|c| c.value.is_some()) {
+                routed.insert(c.slot, places.reads(&c.formula, placed.get(&c.slot)).view);
+            }
+        }
+        self.routed = Some(routed);
+        Ok(())
+    }
+
+    /// See [`Self::sync_links`].
+    fn sync_slots(&mut self, places: &Places) -> Result<()> {
         let mut cells = storage::table_cells(&self.conn)?;
         let placed = if cells.is_empty() { Vec::new() } else { self.sheets().slot_cells() };
         let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| cells.iter().any(|c| c.slot == *s)).collect();
         let delta = self.sync_anchors(&mut cells, &in_use)?;
         if cells.is_empty() {
-            return Ok(());
+            return self.set_waiting(Default::default());
+        }
+        // A cell that is gone is not kept up to date: if an undo brings it back, its value is
+        // worked out again.
+        for c in cells.iter_mut().filter(|c| c.value.is_some() && !in_use.contains(&c.slot)) {
+            storage::clear_table_cell_value(&self.conn, c.slot)?;
+            c.value = None;
         }
         self.sheets().set_table_cells(cells.iter().map(|c| (c.slot, c.formula.clone())).collect());
         if in_use.is_empty() {
-            return Ok(());
+            return self.set_waiting(Default::default());
         }
+        let mut waiting = self.waiting.clone();
+        waiting.retain(|slot, _| in_use.contains(slot));
+        self.carried = self.carry_over(places)?;
         let readers = self.db().table_readers()?;
-        self.check_cross_cycles(&cells, &placed, &in_use, &readers)?;
+        let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
+        let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
+        self.check_cross_cycles(&reads, &placed, &in_use, &readers)?;
+        let viewed = self.routed.clone().unwrap_or_default();
         let affected = |changed: BTreeSet<String>| -> BTreeSet<String> {
             let mut out = changed.clone();
             let mut stack: Vec<String> = changed.into_iter().collect();
@@ -134,23 +281,59 @@ impl Workbook {
         let mut wrote = !rewritten.is_empty();
         let rounds = in_use.len() + 2;
         for round in 0.. {
-            let mut writes: Vec<(u32, CellValue)> = Vec::new();
-            for c in cells.iter_mut().filter(|c| in_use.contains(&c.slot)) {
-                let stale = c.value.is_none()
+            for c in cells.iter().filter(|c| rewritten.contains(&c.slot) && in_use.contains(&c.slot)) {
+                reads.insert(c.slot, places.reads(&c.formula, at.get(&c.slot).copied()));
+            }
+            let stale: Vec<usize> = cells.iter().enumerate().filter(|(_, c)| in_use.contains(&c.slot) && {
+                let r = &reads[&c.slot];
+                c.value.is_none()
                     || rewritten.contains(&c.slot)
-                    || tables_read(&c.formula).iter().any(|t| dirty.contains(t))
-                    || cells_read(&c.formula).iter().any(|r| changed_cells.iter().any(|x| x.same(r)));
-                if !stale {
-                    continue;
+                    || r.always
+                    || (round == 0 && viewed.get(&c.slot) != Some(&r.view))
+                    || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && self.carried.spares(t, r)))
+                    || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)))
+            }).map(|(i, _)| i).collect();
+            let mut writes: Vec<(u32, CellValue)> = Vec::new();
+            let mut inputs: Vec<(u32, Inputs)> = Vec::new();
+            if !stale.is_empty() {
+                let used = crate::recalc::block_columns_used(&cells, &in_use);
+                // Cells with an earlier result can show it for a while.
+                let (all, kept) = (&cells, &reads);
+                let of = |fresh: bool| stale.iter().map(move |i| &all[*i]).filter(move |c| c.value.is_none() == fresh).map(move |c| &kept[&c.slot]);
+                let (later, fresh_later) = (self.put_off(of(false), false)?, self.put_off(of(true), true)?);
+                let put_off = |c: &storage::TableCell| if c.value.is_some() { later } else { fresh_later };
+                let db = self.db();
+                let router = Router::new(&db, places, false, Some(&used));
+                router.know(&self.carried);
+                let place = |slot: u32| at.get(&slot).copied();
+                let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
+                router.gather_cells(&asked(true))?;
+                gather(&router, &asked(false))?;
+                for i in &stale {
+                    crate::faults::check("table_cell")?;
+                    let c = &cells[*i];
+                    let routed = if put_off(c) { router.cheaply(&c.formula, c.slot, place(c.slot))? } else { Some(router.route(&c.formula, c.slot, place(c.slot))?) };
+                    let Some(routed) = routed else {
+                        waiting.insert(c.slot, self.txn_revision);
+                        if c.value.is_none() {
+                            // Nothing to show yet, and not the 0 a blank cell reads as.
+                            writes.push((c.slot, CellValue::Text(String::new())));
+                            inputs.push((c.slot, Inputs::default()));
+                        }
+                        continue;
+                    };
+                    waiting.remove(&c.slot);
+                    let (value, needs) = crate::recalc::settle(routed, &reads[&c.slot]);
+                    if c.value.as_ref() != Some(&value) {
+                        writes.push((c.slot, value));
+                        inputs.push((c.slot, needs));
+                    }
                 }
-                // A formula that no longer compiles (what it read was renamed or deleted
-                // outside Alephgrid, or an undo brought back an old formula) shows #REF!.
-                crate::faults::check("table_cell")?;
-                let value = self.db().table_cell_value(&c.formula, false)?.unwrap_or_else(|_| CellValue::Error("#REF!".into()));
-                if c.value.as_ref() != Some(&value) {
-                    storage::set_table_cell_value(&self.conn, c.slot, &value)?;
+            }
+            for (slot, value) in &writes {
+                storage::set_table_cell_value(&self.conn, *slot, value)?;
+                if let Some(c) = cells.iter_mut().find(|c| c.slot == *slot) {
                     c.value = Some(value.clone());
-                    writes.push((c.slot, value));
                 }
             }
             if writes.is_empty() {
@@ -159,7 +342,8 @@ impl Workbook {
             if round + 1 >= rounds {
                 bail!("the values of sheet cells and the tables they read kept changing; check for a circular reference through INDIRECT or OFFSET");
             }
-            self.sheets().set_slot_values(&writes)?;
+            self.sheets().set_refusals(refusals(&cells));
+            self.sheets().set_slot_values(&writes, &inputs)?;
             wrote = true;
             let next = self.sync_anchors(&mut cells, &in_use)?;
             dirty = affected(next.tables);
@@ -167,18 +351,23 @@ impl Workbook {
             rewritten = next.slots;
         }
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
+        self.routed = Some(reads.iter().map(|(slot, r)| (*slot, r.view)).collect());
         if wrote {
             self.sheet_epoch += 1;
             self.derived_sheets = true;
             self.save_sheets()?;
         }
-        Ok(())
+        // Results that keep making others wait go round in a circle nothing else can see.
+        if self.chained > in_use.len() + 2 && !waiting.is_empty() {
+            bail!("these cells and the tables they read kept changing each other; check for a circular reference through INDIRECT or OFFSET");
+        }
+        self.set_waiting(waiting)
     }
 
     /// Refuse circular references between table cells: a table cell reads tables (and the
     /// tables those read), whose formulas read sheet cells, which may depend on table cells
     /// through sheet formulas; the cells a table cell reads directly count too.
-    fn check_cross_cycles(&self, cells: &[storage::TableCell], placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<()> {
+    fn check_cross_cycles(&self, slot_reads: &HashMap<u32, Reads>, placed: &[SlotCell], in_use: &BTreeSet<u32>, readers: &HashMap<String, Vec<String>>) -> Result<()> {
         // Tables each table reads, from who reads whom.
         let mut reads: HashMap<String, Vec<String>> = HashMap::new();
         for (read, by) in readers {
@@ -191,8 +380,8 @@ impl Workbook {
             table_cells.entry(t.to_lowercase()).or_default().extend(cells_read(&f));
         }
         let mut edges: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-        for c in cells.iter().filter(|c| in_use.contains(&c.slot)) {
-            let mut tables: BTreeSet<String> = tables_read(&c.formula).into_iter().collect();
+        for (slot, own) in slot_reads {
+            let mut tables: BTreeSet<String> = own.tables.iter().cloned().collect();
             let mut stack: Vec<String> = tables.iter().cloned().collect();
             while let Some(t) = stack.pop() {
                 for r in reads.get(&t).into_iter().flatten() {
@@ -201,12 +390,17 @@ impl Workbook {
                     }
                 }
             }
-            let mut feed = cells_read(&c.formula);
+            let mut feed = own.cells.clone();
             for t in &tables {
                 feed.extend(table_cells.get(t).cloned().unwrap_or_default());
             }
-            let feeds = self.sheets().slots_feeding(&feed).map_err(|e| anyhow!("{e}"))?;
-            edges.insert(c.slot, feeds.into_iter().filter(|s| in_use.contains(s)).collect());
+            let mut feeds = self.sheets().slots_feeding(&feed, &[]).map_err(|e| anyhow!("{e}"))?;
+            // Ranges of ordinary cells are followed when there are few enough; the sheet engine
+            // finds a circle through the others itself.
+            if !own.ranges.is_empty() {
+                feeds.extend(self.sheets().slots_feeding(&[], &own.ranges).unwrap_or_default());
+            }
+            edges.insert(*slot, feeds.into_iter().filter(|s| in_use.contains(s)).collect());
         }
         let name = |slot: u32| placed.iter().find(|p| p.slot == slot).map(|p| p.cell.text((false, false))).unwrap_or_else(|| format!("table cell {slot}"));
         // Depth-first search; a slot met again on the current path closes a cycle.
@@ -244,14 +438,10 @@ impl Workbook {
     /// sheet engine cannot read, becomes a table cell: its formula is checked and stored with
     /// a new result slot, and the sheet engine holds a reference to that slot.
     pub fn set_sheet_cells(&mut self, sheet: u32, inputs: &[crate::sheets::SheetInput]) -> Result<()> {
+        self.refuse_cells_under_tables(sheet, inputs)?;
         let mut inputs = inputs.to_vec();
-        let mut new: Vec<(usize, String)> = Vec::new();
-        for (k, i) in inputs.iter().enumerate() {
-            if let Some(formula) = self.table_formula_of(sheet, i.row, i.column, &i.value)? {
-                new.push((k, formula));
-            }
-        }
-        let spills: Vec<bool> = new.iter().map(|(_, f)| self.db().table_cell_spills(f)).collect();
+        let new = self.table_formulas_of(sheet, &inputs)?;
+        let spills: Vec<bool> = new.iter().map(|(_, f)| self.db().table_cell_spills(f) || crate::formula_route::may_spill(f)).collect();
         self.mutating("sheets", None, |wb| {
             for ((k, formula), spills) in new.iter().zip(spills) {
                 let slot = storage::add_table_cell(&wb.conn, formula)?;
@@ -262,27 +452,52 @@ impl Workbook {
                 }
                 inputs[*k].value = crate::sheets::slot_input(slot, spills);
             }
-            wb.with_sheets(|s| s.set(sheet, &inputs))
+            wb.typing = true;
+            let out = wb.with_sheets(|s| s.set(sheet, &inputs));
+            wb.typing = false;
+            out
         })
     }
 
-    /// The table formula of an input, without its `=`, when it is one (see
-    /// [`Self::set_sheet_cells`]); an error says what is wrong with it.
-    fn table_formula_of(&self, sheet: u32, row: u32, column: u32, input: &str) -> Result<Option<String>> {
-        let at = format!("{}{}", crate::sheets::column_name(column), row + 1);
-        if crate::sheets::slot_of(input.trim()).is_some() {
-            bail!("{at}: {LINK_SHEET} is reserved for Alephgrid's own use");
+    /// The table formulas among `inputs`, without their `=`, by place in the list (see
+    /// [`Self::set_sheet_cells`]); an error says what is wrong with one.
+    fn table_formulas_of(&self, sheet: u32, inputs: &[crate::sheets::SheetInput]) -> Result<Vec<(usize, String)>> {
+        let formulas: Vec<(usize, &crate::sheets::SheetInput)> = inputs.iter().enumerate().filter(|(_, i)| i.value.trim_start().starts_with('=')).collect();
+        let mut out = Vec::new();
+        if formulas.is_empty() {
+            return Ok(out);
         }
-        match self.table_cell_problem(sheet, row, column, input)? {
-            None => Ok(None),
-            Some(Ok(formula)) => Ok(Some(formula)),
-            Some(Err(p)) => bail!("{at}: {} (at character {})", p.message, p.position + 1),
+        let db = self.db();
+        let places = Places::load(&db)?;
+        // What the check asserts on goes by these places.
+        self.sheets().set_table_areas(places.areas(), places.area_names());
+        let router = Router::new(&db, &places, true, None);
+        let mut compute = true;
+        if !places.tables.is_empty() {
+            let home = self.sheets().info(sheet)?.name;
+            let qualified: Vec<(String, CellRef)> = formulas.iter().filter_map(|(_, i)| {
+                let (q, _) = crate::table_formula::qualify_cells(i.value.trim_start(), &home).ok()?;
+                Some((q, CellRef { sheet: home.clone(), row: i.row + 1, column: i.column + 1 }))
+            }).collect();
+            let reads: Vec<Reads> = qualified.iter().map(|(q, at)| places.reads(q, Some(at))).collect();
+            compute = !self.put_off(reads.iter(), true)?;
+            if compute && formulas.len() > 1 {
+                // Read what they need together, not formula by formula.
+                gather(&router, &qualified.iter().map(|(q, at)| (q.as_str(), Some(at))).collect::<Vec<_>>())?;
+            }
         }
-    }
-
-    /// `None` when `input` is not a table formula; otherwise whether it can be computed.
-    pub(crate) fn table_cell_problem(&self, sheet: u32, row: u32, column: u32, input: &str) -> Result<Option<std::result::Result<String, crate::sheets::FormulaProblem>>> {
-        table_cell_problem(&self.db(), sheet, row, column, input)
+        for (k, i) in formulas {
+            let at = format!("{}{}", crate::sheets::column_name(i.column), i.row + 1);
+            if crate::sheets::slot_of(i.value.trim()).is_some() {
+                bail!("{at}: {LINK_SHEET} is reserved for Alephgrid's own use");
+            }
+            match problem_in(&db, &places, &router, sheet, i.row, i.column, &i.value, compute)? {
+                None => {}
+                Some(Ok(formula)) => out.push((k, formula)),
+                Some(Err(p)) => bail!("{at}: {} (at character {})", p.message, p.position + 1),
+            }
+        }
+        Ok(out)
     }
 
     /// Bring the anchors and saved values of linked cells up to date, inside the caller's
@@ -306,7 +521,11 @@ impl Workbook {
         let slot_reads = |cells: &[storage::TableCell]| -> Vec<CellRef> {
             cells.iter().filter(|c| slots.contains(&c.slot)).flat_map(|c| cells_read(&c.formula)).collect()
         };
+        let tracking = self.follow_ranges(cells, slots, &mut delta)?;
         if old.is_empty() && formulas.iter().all(|(_, _, f)| cells_read(f).is_empty()) && slot_reads(cells).is_empty() {
+            if tracking {
+                self.save_sheets()?;
+            }
             return Ok(delta);
         }
         // 1. Where each anchor points now.
@@ -342,7 +561,8 @@ impl Workbook {
             }
             for c in cells.iter_mut() {
                 let map = |r: &CellRef| moved.iter().find(|(from, _)| from.same(r)).map(|(_, to)| to.clone());
-                if let Some(updated) = rewrite_cells(&c.formula, map).map_err(|e| anyhow!("formula error: {e}"))? {
+                // A formula only the sheet engine can read is left alone.
+                if let Some(updated) = rewrite_cells(&c.formula, map).unwrap_or(None) {
                     storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
                     c.formula = updated;
                     delta.slots.insert(c.slot);
@@ -445,10 +665,44 @@ impl Workbook {
         if !anchors.is_empty() {
             self.sheet_epoch += 1;
             self.sheets().set_anchors(&anchors)?;
+        }
+        if tracking || !anchors.is_empty() {
             self.save_sheets()?;
         }
         delta.tables = data.union(&structure).map(|t| t.to_lowercase()).collect();
         Ok(delta)
+    }
+
+    /// Follow the ranges in table cells' formulas as rows and columns moved, and see that each
+    /// slot in use has a tracker. Returns whether the sheets changed.
+    fn follow_ranges(&mut self, cells: &mut [storage::TableCell], slots: &BTreeSet<u32>, delta: &mut Delta) -> Result<bool> {
+        let have = self.sheets().trackers(&cells.iter().map(|c| c.slot).collect::<Vec<_>>());
+        let mut write = Vec::new();
+        for c in cells.iter_mut() {
+            let mut known = false;
+            if let Some(now) = have.get(&c.slot).and_then(|t| tracked(&c.formula, t)) {
+                known = true;
+                if let Some(updated) = crate::table_formula::rewrite_ranges(&c.formula, &now).unwrap_or(None) {
+                    storage::set_table_cell_formula(&self.conn, c.slot, &updated)?;
+                    c.formula = updated;
+                    delta.slots.insert(c.slot);
+                    known = now.iter().all(Option::is_some);
+                }
+            }
+            if !known && slots.contains(&c.slot) {
+                match tracker(&c.formula) {
+                    Some(t) => write.push((c.slot, t)),
+                    None if have.contains_key(&c.slot) => write.push((c.slot, String::new())),
+                    None => {}
+                }
+            }
+        }
+        if write.is_empty() {
+            return Ok(false);
+        }
+        self.sheet_epoch += 1;
+        self.sheets().set_trackers(&write)?;
+        Ok(true)
     }
 
     /// Table cells on the sheets now, with their formulas, in sheet order.
@@ -472,20 +726,29 @@ impl Workbook {
         Ok(())
     }
 
-    /// Delete a sheet, refusing while table formulas read its cells.
-    pub fn delete_sheet(&mut self, index: u32) -> Result<()> {
-        let name = self.sheets().info(index)?.name.to_lowercase();
+    /// The table formulas (formula columns, and table cells on other sheets) that read cells
+    /// of the sheet called `name`.
+    pub(crate) fn sheet_readers(&self, name: &str) -> Result<Vec<String>> {
+        let name = name.to_lowercase();
         let mut users = Vec::new();
         for (t, column, f) in self.all_sheet_formulas()? {
-            if cells_read(&f).iter().any(|c| c.sheet.to_lowercase() == name) {
+            if sheets_read(&f).contains(&name) {
                 users.push(format!("formula column {t}.{column:?}"));
             }
         }
         for (place, f) in self.table_cells_in_use()? {
-            if cells_read(&f).iter().any(|c| c.sheet.to_lowercase() == name) && place.sheet.to_lowercase() != name {
+            if sheets_read(&f).contains(&name) && place.sheet.to_lowercase() != name {
                 users.push(format!("sheet cell {}", place.text((false, false))));
             }
         }
+        Ok(users)
+    }
+
+    /// Delete a sheet, refusing while a table lives on it or table formulas read its cells.
+    pub fn delete_sheet(&mut self, index: u32) -> Result<()> {
+        let name = self.sheets().info(index)?.name;
+        self.refuse_deleting_table_sheet(index)?;
+        let users = self.sheet_readers(&name)?;
         if !users.is_empty() {
             bail!("this sheet is read by {}; change or delete {} first", users.join(", "), if users.len() == 1 { "it" } else { "them" });
         }

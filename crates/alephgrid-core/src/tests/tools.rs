@@ -13,9 +13,9 @@ fn people() -> TempWb {
 fn validation_rules_hold_on_every_write_path() {
     let mut t = people();
     let report = t.wb.set_validations("people", vec![
-        Validation { column: "tier".into(), rule: Rule::OneOf { values: vec!["gold".into(), "silver".into()] } },
-        Validation { column: "id".into(), rule: Rule::Between { min: Some(1.0), max: Some(100.0) } },
-        Validation { column: "name".into(), rule: Rule::Required },
+        Validation { column: "tier".into(), rule: Rule::OneOf { values: vec!["gold".into(), "silver".into()] }, warn: false },
+        Validation { column: "id".into(), rule: Rule::Between { min: Some(1.0), max: Some(100.0) }, warn: false },
+        Validation { column: "name".into(), rule: Rule::Required, warn: false },
     ]).unwrap();
     // bronze breaks the list; ids and names are fine.
     assert_eq!(report.violations, [1, 0, 0]);

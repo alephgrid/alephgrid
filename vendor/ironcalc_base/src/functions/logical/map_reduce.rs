@@ -42,8 +42,8 @@ impl<'a> Model<'a> {
         let n_arrays = args.len() - 1;
 
         let lambda_result = self.evaluate_node_in_context(&args[n_arrays], cell);
-        if lambda_result.is_error() {
-            return lambda_result;
+        if let Some(error) = self.lambda_error(&lambda_result, n_arrays, cell) {
+            return error;
         }
 
         let mut arrays: Vec<Vec<Vec<ArrayNode>>> = Vec::with_capacity(n_arrays);

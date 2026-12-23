@@ -1,9 +1,16 @@
+import { appPath, installBase } from "./base";
+installBase();
+import "./tokens.css";
 import "./styles.css";
+import "./shell/shell.css";
+import "./shell/getdata.css";
+import "./shell/home.css";
+import "./shell/agent.css";
 import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
-import { api, isRuntimeFailure, seg, type Me, type SpaceListing } from "./api";
-import { importFile } from "./importer";
-import { bytes, formatCompact, formatCount } from "./format";
+import { api, isRuntimeFailure, localSecret, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
+import { importFile } from "./shell/getdata";
+import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
 import type { WorkbookListing } from "./types";
 import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, type MenuItem } from "./ui";
 import { WorkbookScreen } from "./workbook";
@@ -11,8 +18,23 @@ import { isNotFound, showNotFound, waitForCompute } from "./compute";
 import { brandMark, icon, type IconName } from "./icons";
 import { themeButton } from "./theme";
 import { agentsDialog } from "./agents";
+import { lakeDialog } from "./lake";
+import { approvalRequestPage, integrationsDialog } from "./integrations";
+import { changesetApi } from "./changesets";
+import { inboxPage, reviewPage } from "./review";
+import { consentPage } from "./consent";
 import { adminDialog } from "./admin";
 import { spaceSettingsDialog } from "./share";
+import { canAudit, readOnly } from "./roles";
+import { assuranceDialog, evidenceDialog } from "./evidence";
+import { startTour, tour } from "./tour";
+import { selectBox, type Select } from "./shell/dropdown";
+import { defineTour } from "./toursteps";
+import { applyFeatures, features } from "./features";
+import { localHome } from "./localhome";
+import { dropUnused, keepWorkbook, sweepUnused, unusedWorkbook } from "./newworkbook";
+import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
+import { store, stored } from "./storage";
 
 const app = document.getElementById("app")!;
 let current: WorkbookScreen | null = null;
@@ -20,6 +42,9 @@ let current: WorkbookScreen | null = null;
 /** U.02: leaving a workbook with changes the server has not acknowledged asks first; they
  *  are kept and resent while the workbook stays open, and would be lost by leaving. */
 async function mayLeave(): Promise<boolean> {
+  // What is on its way over an open connection lands in a moment (a new workbook's first sheet,
+  // which nobody typed, among it): only what stays behind is worth a question.
+  for (let i = 0; i < 20 && current?.saving(); i++) await new Promise((r) => setTimeout(r, 50));
   if (!current?.hasUnsaved()) return true;
   return confirmDialog("Leave with unsaved changes?",
     "Some changes have not reached the server yet. Stay and they are sent when the connection is back; leave and they are lost.", "Leave anyway");
@@ -50,20 +75,89 @@ window.addEventListener("beforeunload", (e) => {
 
 let config: Awaited<ReturnType<typeof api.config>> | null = null;
 
+let launched = false;
+/** The server opened this page by itself (it started, or `alephgrid open`), and no page was
+ *  shown since: the workbook opens, not the list. */
+let starting = false;
+
+/** Once per page: take a launch ticket from the address, and say so when this window only reads. */
+async function launch(): Promise<void> {
+  if (launched) return;
+  launched = true;
+  starting = await redeemLaunch() && !navigator.webdriver;
+  await checkLocalSession();
+}
+
+/** Without accounts, say when this window only reads: it was not opened by the server, or the
+ *  server restarted since, which ends the session. */
+async function checkLocalSession(): Promise<void> {
+  if (config?.auth !== "local") return;
+  try {
+    const reader = (await api.me()).kind === "local_reader";
+    const shown = document.querySelector(".readonly-notice");
+    if (!reader) shown?.remove();
+    else if (!shown) {
+      document.body.prepend(el("div", { class: "readonly-notice", role: "status" },
+        ...(localSecret()
+          ? ["Alephgrid was restarted. Your changes are kept in this window. To save them and go on editing, run ", el("code", {}, "alephgrid open"), " in a terminal on this computer."]
+          : ["This window can only read. To make changes, run ", el("code", {}, "alephgrid open"), " in a terminal on this computer."])));
+    }
+  } catch { /* the page shows its own error */ }
+}
+window.addEventListener("alephgrid:reconnected", () => void checkLocalSession());
+
+tour.attach({ navigate });
+
+/** Show the page for the address, then let a running tour follow it. */
 async function route(): Promise<void> {
+  try {
+    await show();
+  } finally {
+    tour.sync();
+  }
+}
+
+async function show(): Promise<void> {
   shownPath = location.pathname + location.search;
   current?.dispose();
   current = null;
-  const m = location.pathname.match(/^\/w\/([A-Za-z0-9_-]+)/);
+  const m = appPath().match(/^\/w\/([A-Za-z0-9_-]+)/);
   try {
-    config ??= await api.config();
+    if (!config) {
+      config = await api.config();
+      applyFeatures(config);
+      defineTour();
+    }
+    await launch();
+    // `?tour` (a link, or the tour's e2e spec) starts the guided tour on this page.
+    const params = new URLSearchParams(location.search);
+    if (params.has("tour")) {
+      params.delete("tour");
+      const q = params.toString();
+      history.replaceState(null, "", location.pathname + (q ? `?${q}` : ""));
+      shownPath = location.pathname + location.search;
+      startTour();
+    }
     if (config.auth === "accounts") {
       // Pages that work without signing in.
-      if (location.pathname === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
+      if (appPath() === "/setup") return setupPage(app, (p) => { config = null; navigate(p); });
       if (config.setup_required) return navigate("/setup");
-      if (location.pathname === "/login") return loginPage(app, config, navigate);
-      if (location.pathname === "/invite") return await invitePage(app, config, navigate);
+      if (appPath() === "/login") return loginPage(app, config, navigate);
+      if (appPath() === "/invite") return await invitePage(app, config, navigate);
     }
+    if (appPath() === "/oauth/consent") return await consentPage(app, new URLSearchParams(location.search).get("request") ?? "");
+    // A page of a hidden feature, or of none, is the home screen, not an error.
+    if (!m && appPath() !== "/" && !(features().review && /^\/(review|approve)(\/|$)/.test(appPath()))) {
+      history.replaceState(null, "", "/");
+      shownPath = location.pathname;
+    }
+    // Review (E4): the inbox and one page per changeset.
+    if (appPath() === "/review") return await inboxPage(app, navigate);
+    const rv = appPath().match(/^\/review\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);
+    if (rv) return await reviewPage(app, rv[1], rv[2], navigate);
+    // A push approval request for the signed-in person (it links to the review page).
+    const ap = appPath().match(/^\/approve\/([A-Za-z0-9_-]+)$/);
+    if (ap) return await approvalRequestPage(app, ap[1], navigate);
     if (m) await showWorkbook(m[1]);
     else await showHome();
   } catch (e) {
@@ -100,11 +194,16 @@ async function showWorkbook(id: string): Promise<void> {
   const ready = await waitForCompute(id, app, () => navigate(homeUrl()), () => location.pathname === here);
   if (!ready || location.pathname !== here) return;
   const { workbook, role } = await api.get(id);
+  // The person may have gone back while the workbook loaded: never draw it over another page.
+  if (location.pathname !== here) return;
   document.title = `${workbook.name} · Alephgrid`;
   const screen = new WorkbookScreen(workbook, () => navigate(homeUrl()), role);
   current = screen;
   app.replaceChildren(screen.root);
   await screen.start();
+  // A review link (`/w/{id}?changeset={cs}`) opens the change over the workbook (E4.2).
+  const cs = new URLSearchParams(location.search).get("changeset");
+  if (cs && features().review) { navigate(`/review/${encodeURIComponent(id)}/${encodeURIComponent(cs)}`); return; }
 }
 
 // ------------------------------------------------------------------ home
@@ -135,7 +234,7 @@ function relativeTime(secs?: number): string {
   if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} h ago`;
   if (diff < 86400 * 7) return `${Math.floor(diff / 86400)} d ago`;
-  return new Date(secs * 1000).toLocaleDateString();
+  return shortDay(secs * 1000);
 }
 
 const COMPUTE_LABEL: Record<string, string> = {
@@ -204,7 +303,7 @@ function scopeTitle(scope: Scope): string {
 
 /** Spaces where the principal may create workbooks. */
 function writableSpaces(): SpaceListing[] {
-  return home.spaces.filter((s) => s.role !== "viewer");
+  return home.spaces.filter((s) => !readOnly(s.role));
 }
 
 /** Space that new workbooks land in, given the sidebar selection (the server picks otherwise). */
@@ -243,7 +342,26 @@ function homeSkeleton(): HTMLElement {
           el("span", { class: "skeleton-bar skeleton-meta hide-sm" }), el("span", { class: "skeleton-bar skeleton-meta hide-xs" }))))));
 }
 
+/** Started with nothing to open: the workbook used last, or the first time a sample. */
+async function openAtStart(): Promise<boolean> {
+  if (!starting) return false;
+  starting = false;
+  if (location.search || appPath() !== "/") return false;
+  const [books, deleted, me] = await Promise.all([api.list(), api.trash(), api.me()]);
+  const last = [...books].sort((a, b) => (b.opened_at ?? b.created_at) - (a.opened_at ?? a.created_at))[0];
+  if (last) { navigate(`/w/${seg(last.id)}`); return true; }
+  // Someone who deleted everything knows what this is.
+  if (deleted.length || me.kind !== "local" || stored(SAMPLE_KEY)) return false;
+  store(SAMPLE_KEY, "1");
+  await createDemo();
+  return true;
+}
+const SAMPLE_KEY = "alephgrid-sample-shown";
+
 async function showHome(): Promise<void> {
+  await sweepUnused();
+  if (!features().teams && await openAtStart()) return;
+  if (!features().teams) return localHome(app, { navigate, openFile, sample: createDemo });
   document.title = "Alephgrid";
   home.scope = new URLSearchParams(location.search).get("in") ?? "all";
   // A quick load shows the list at once; a slow one shows the placeholder (no flash).
@@ -267,6 +385,13 @@ async function showHome(): Promise<void> {
     home.scope = "all";
   }
   renderHome();
+  // The guided tour starts by itself once: on a first visit to an empty library, for a person
+  // who can add workbooks. Never under automation (navigator.webdriver: the e2e specs and the
+  // screenshot script) or with ?notour; `?tour` starts it anyway (show()).
+  if (tour.fresh && !tour.active && workbooks.length === 0 && me.kind !== "token" && writableSpaces().length > 0
+    && !navigator.webdriver && !new URLSearchParams(location.search).has("notour")) {
+    startTour();
+  }
 }
 
 async function reloadHome(): Promise<void> {
@@ -275,7 +400,7 @@ async function reloadHome(): Promise<void> {
 }
 
 function renderHome(): void {
-  const fileInput = el("input", { type: "file", hidden: true, accept: ".csv,.tsv,.txt,.parquet,.json,.jsonl,.ndjson,.gz,.xlsx",
+  const fileInput = el("input", { type: "file", hidden: true, accept: ".csv,.tsv,.txt,.parquet,.json,.jsonl,.ndjson,.gz,.xlsx,.ods",
     onchange: (e: Event) => {
       const f = (e.target as HTMLInputElement).files?.[0];
       if (f) openFile(f);
@@ -292,15 +417,16 @@ function renderHome(): void {
 
   const spaceItems = home.spaces.map((sp) => {
     const item = navItem(sp.id, sp.name, "folder");
-    if (sp.role === "viewer") item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, "view only"));
+    if (readOnly(sp.role)) item.querySelector(".nav-label")?.append(el("span", { class: "role-tag" }, sp.role === "auditor" ? "auditor" : "view only"));
     item.addEventListener("contextmenu", (e) => { e.preventDefault(); spaceMenu(sp, e.clientX, e.clientY); });
     item.append(el("span", { class: "nav-more", role: "button", tabindex: "0", "aria-label": `${sp.name} options`, title: "Options",
-      onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, "⋯"));
+      onclick: (e: MouseEvent) => { e.stopPropagation(); spaceMenu(sp, e.clientX, e.clientY); } }, icon("more", 16)));
     return item;
   });
 
   const sidebar = el("aside", { class: "sidebar" },
     el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
+    features().review && home.me && (home.me.kind === "user" || home.me.kind === "local") ? el("nav", { class: "nav nav-review", "aria-label": "Review" }, reviewButton()) : null,
     el("nav", { class: "nav", "aria-label": "Library" },
       navItem("all", "All workbooks", "home"),
       navItem("recent", "Recent", "clock"),
@@ -316,7 +442,7 @@ function renderHome(): void {
     ),
     el("nav", { class: "nav nav-bottom", "aria-label": "Trash" }, navItem("trash", "Trash", "trash")),
     el("div", { class: "sidebar-foot" }, themeButton(),
-      home.me && (home.me.kind === "local" || home.me.instance_admin)
+      features().admin && home.me && (home.me.kind === "local" || home.me.instance_admin)
         ? el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => adminDialog() }, "Administration") : null,
       el("span", { class: "muted sidebar-version" }, `v${home.version} · data stays on this server`)),
   );
@@ -356,7 +482,7 @@ function renderHome(): void {
     if (!items.length) {
       list.replaceChildren(el("div", { class: "wb-empty" },
         home.query ? `No workbooks match “${home.query}”. ` : home.scope === "starred" ? "Star a workbook to pin it here."
-          : "No workbooks here yet. Drop a file on this page to start.",
+          : "No workbooks here yet. Open a file or start a new workbook.",
         home.query ? el("button", { class: "btn btn-small", type: "button", onclick: () => { home.query = ""; renderHome(); } }, "Clear search") : null));
       return;
     }
@@ -371,17 +497,17 @@ function renderHome(): void {
         const space = showSpace ? spaceName(w.space) : undefined;
         return el("div", { class: "wb-row", role: "row" },
           el("span", { role: "cell", class: "cell-center" },
-            el("button", { class: `star${w.starred ? " on" : ""}`, title: w.role === "viewer" ? "View only" : w.starred ? "Unstar" : "Star", disabled: w.role === "viewer",
+            el("button", { class: `star${w.starred ? " on" : ""}`, title: readOnly(w.role) ? "View only" : w.starred ? "Unstar" : "Star", disabled: readOnly(w.role),
               "aria-label": w.starred ? `Unstar ${w.name}` : `Star ${w.name}`, "aria-pressed": w.starred ? "true" : "false",
-              onclick: () => toggleStar(w) }, w.starred ? "★" : "☆")),
+              onclick: () => toggleStar(w) }, icon("star", 16))),
           el("a", { role: "cell", class: "wb-name", href: `/w/${seg(w.id)}`, onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/w/${seg(w.id)}`); } },
             el("span", { class: "wb-icon" }, icon(w.summary?.tables ? "table" : "sheet")),
             el("strong", {}, w.name),
             space ? el("span", { class: "badge" }, space) : null,
-            w.role === "viewer" ? el("span", { class: "badge" }, "view only") : null),
+            readOnly(w.role) ? el("span", { class: "badge" }, "view only") : null),
           el("span", { role: "cell", class: "muted hide-sm" }, describeContents(w)),
           el("span", { role: "cell", class: "muted hide-sm num" }, bytes(w.size_bytes)),
-          el("span", { role: "cell", class: "muted hide-xs", title: w.opened_at ? new Date(w.opened_at * 1000).toLocaleString() : "" }, relativeTime(w.opened_at)),
+          el("span", { role: "cell", class: "muted hide-xs", title: w.opened_at ? shortStamp(w.opened_at * 1000) : "" }, relativeTime(w.opened_at)),
           computeCell(w),
           el("span", { role: "cell", class: "cell-center" },
             el("button", { class: "icon-btn", title: "More", "aria-label": `${w.name} options`,
@@ -394,8 +520,8 @@ function renderHome(): void {
 
   const search = el("input", { type: "search", class: "search", placeholder: "Search workbooks", "aria-label": "Search workbooks",
     value: home.query, oninput: (e: Event) => { home.query = (e.target as HTMLInputElement).value; renderCards(); renderList(); } });
-  const sort = el("select", { class: "sort", "aria-label": "Sort by",
-    onchange: (e: Event) => { home.sort = (e.target as HTMLSelectElement).value as SortKey; renderList(); } },
+  const sort = selectBox({ class: "sort", "aria-label": "Sort by",
+    onchange: (e: Event) => { home.sort = (e.target as Select).value as SortKey; renderList(); } },
     el("option", { value: "recent" }, "Last opened"),
     el("option", { value: "name" }, "Name"),
     el("option", { value: "created" }, "Date created"),
@@ -411,10 +537,10 @@ function renderHome(): void {
     cards.hidden = recent.length < 2;
     cards.replaceChildren(...recent.map((w) => el("a", { class: "wb-card", href: `/w/${seg(w.id)}`, title: `Open ${w.name}`,
       onclick: (e: MouseEvent) => { e.preventDefault(); navigate(`/w/${seg(w.id)}`); } },
-      el("span", { class: "wb-card-preview", "aria-hidden": "true" }, icon(w.summary?.tables ? "table" : "sheet", 20)),
-      el("span", { class: "wb-card-name" }, w.name, w.starred ? el("span", { class: "wb-card-star", "aria-label": "starred" }, icon("star", 13)) : null),
-      el("span", { class: "wb-card-meta" }, spaceName(w.space) ?? describeContents(w)),
-      el("span", { class: "wb-card-meta" }, icon("clock", 12), relativeTime(w.opened_at)))));
+      el("span", { class: "wb-card-preview", "aria-hidden": "true" }, icon(w.summary?.tables ? "table" : "sheet", 16)),
+      el("span", { class: "wb-card-name" }, w.name, w.starred ? el("span", { class: "wb-card-star", "aria-label": "starred" }, icon("star", 12)) : null),
+      el("span", { class: "wb-card-meta" }, describeContents(w)),
+      el("span", { class: "wb-card-meta" }, `Opened ${relativeTime(w.opened_at)}`, spaceName(w.space) && home.spaces.length > 1 ? ` · ${spaceName(w.space)}` : ""))));
   }
   renderCards();
 
@@ -431,18 +557,15 @@ function renderHome(): void {
         el("button", { class: "btn btn-primary", onclick: newWorkbook }, icon("plus"), "New workbook")]
       : [];
 
+  const startPanel = el("section", { class: "home-start", "aria-label": "Get started", hidden: true });
   const main = el("main", { class: "home-main" },
     el("div", { class: "home-top" },
       el("label", { class: "search-box" }, icon("search", 15), search),
       el("div", { class: "spacer" }),
       home.me ? accountButton(home.me, navigate) : null,
     ),
-    // U.03a: an empty account gets one short line and a sample, not a marketing banner.
-    home.workbooks.length === 0 && home.scope !== "trash"
-      ? el("section", { class: "home-welcome", "aria-label": "Get started" },
-        el("p", {}, "Open a CSV, Parquet, JSON or Excel file of any size, or start a blank workbook. Files stay on this server."),
-        el("button", { class: "btn", onclick: () => createDemo(10_000_000) }, "Try sample data (10M rows)"))
-      : null,
+    // U.03a: a first run shows the way from data to a signed change, not a marketing banner.
+    startPanel,
     el("div", { class: "home-head" },
       el("div", {},
         el("h2", {}, scopeTitle(home.scope)),
@@ -460,6 +583,8 @@ function renderHome(): void {
   );
 
   const page = el("div", { class: "home-layout" }, sidebar, main);
+  // `data-ready`: the panel has decided what to show (the guided tour waits for it).
+  void fillStartPanel(startPanel, () => fileInput.click()).finally(() => { startPanel.dataset.ready = "1"; });
   page.addEventListener("dragover", (e) => { e.preventDefault(); page.classList.add("dropping"); });
   page.addEventListener("dragleave", (e) => { if (e.target === page) page.classList.remove("dropping"); });
   page.addEventListener("drop", (e) => {
@@ -517,7 +642,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
         (x) => refusal(() => api.renameSpace(sp.id, x.name)));
       if (v) await reloadHome();
     } },
-    { label: "New workbook here", disabled: sp.role === "viewer" && "Viewers cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
+    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
     { label: "Library…", action: () => libraryDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name, role: w.role ?? undefined })),
       home.me ?? { kind: "local", instance_admin: true, orgs: [] }) },
   ];
@@ -526,7 +651,12 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
       { label: owner ? "Members…" : "Who has access…", action: () => membersDialog(sp, () => {}) },
       ...(owner ? [{ label: "Service tokens…", action: () => tokensDialog(sp) }] : []));
   }
-  if (owner) items.push("sep", { label: "Agent connections…", hint: "MCP, read-only", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) });
+  const { review, governance, warehouses } = features();
+  if (owner && (review || governance || warehouses)) items.push("sep", ...(review ? [{ label: "Agent connections…", hint: "MCP · read and propose", action: () => agentsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) }] : []),
+    ...(warehouses ? [{ label: "Lake connections…", hint: "Iceberg, S3, warehouses", action: () => lakeDialog(sp) }] : []),
+    ...(governance ? [{ label: "Integrations…", hint: "gateways, identities, approvals, feeds", action: () => integrationsDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name }))) }] : []));
+  if (governance && canAudit(sp.role)) items.push({ label: "Evidence pack…", hint: "receipts, changesets, decisions", action: () => evidenceDialog({ kind: "space", id: sp.id, name: sp.name }) },
+    { label: "Assurance report…", hint: "signed summary for a period", action: () => assuranceDialog({ id: sp.id, name: sp.name }) });
   {
     const admin = !!home.me && home.me.kind !== "local" && isOrgAdmin(home.me, sp.org_id);
     items.push({ label: "Settings…", action: () => spaceSettingsDialog(sp, home.me ?? null,
@@ -555,7 +685,7 @@ async function toggleStar(w: WorkbookListing): Promise<void> {
 }
 
 function workbookMenu(w: WorkbookListing, x: number, y: number): void {
-  const viewer = w.role === "viewer";
+  const viewer = readOnly(w.role);
   const items: MenuItem[] = [
     { label: "Open", action: () => navigate(`/w/${seg(w.id)}`) },
     { label: "Open in new tab", action: () => window.open(`/w/${seg(w.id)}`, "_blank") },
@@ -580,6 +710,7 @@ function workbookMenu(w: WorkbookListing, x: number, y: number): void {
       if (v && v.space !== w.space) await reloadHome();
     } },
     { label: w.starred ? "Unstar" : "Star", disabled: viewer && "View only", action: () => toggleStar(w) },
+    ...(features().governance && canAudit(w.role) ? [{ label: "Evidence pack…", action: () => evidenceDialog({ kind: "workbook", id: w.id, name: w.name }) }] : []),
     "sep",
     { label: "Delete", danger: true, disabled: viewer && "View only", action: async () => {
       if (!(await confirmDialog(`Move “${w.name}” to the trash?`, "Anyone who has it open is disconnected. You can restore it from Trash.", "Delete", () => api.remove(w.id)))) return;
@@ -609,27 +740,89 @@ async function emptyTrash(): Promise<void> {
 }
 
 async function openFile(file: File): Promise<void> {
-  const wb = await api.create(file.name.replace(/\.[^.]+$/, ""), targetSpace());
+  const id = await unusedWorkbook(file.name.replace(/\.[^.]+$/, ""), targetSpace());
   let result = null;
   try {
-    result = await importFile(wb.id, file);
+    result = await importFile(id, file);
   } catch (e) {
     toastError(e);
   }
   if (!result) {
-    // The workbook was created only for this file: remove it without a trash entry.
-    await api.remove(wb.id).then(() => api.purge(wb.id)).catch(() => {});
+    // The workbook was created only for this file.
+    await dropUnused(id);
     return;
   }
+  keepWorkbook(id);
   toast(result.kind === "table"
     ? `${formatCount(result.table.row_count)} rows imported`
     : `${result.sheets.length} sheet(s) imported`, "success");
-  navigate(`/w/${seg(wb.id)}`);
+  navigate(`/w/${seg(id)}`);
 }
 
-async function createDemo(rows: number): Promise<void> {
-  const wb = await api.create("Demo: US flights", targetSpace());
-  navigate(`/w/${seg(wb.id)}?demo=${rows}`);
+const START_HIDDEN = "alephgrid-start-hidden";
+
+/**
+ * The first run on the hub, as three steps: bring in data, connect an agent, review its first
+ * change. Shown while the library is empty, and afterwards until an agent is connected to a
+ * space this person owns (Hide puts it away for good in this browser). While the guided tour
+ * runs it is always shown, with the buttons the tour points at.
+ */
+async function fillStartPanel(panel: HTMLElement, pickFile: () => void): Promise<void> {
+  if (!features().review || home.scope === "trash" || home.me?.kind === "token") return;
+  const touring = tour.active;
+  const empty = home.workbooks.length === 0;
+  let hidden = false;
+  try { hidden = localStorage.getItem(START_HIDDEN) === "1"; } catch { /* storage off: show it */ }
+  const owned = home.spaces.filter((s) => s.role === "owner");
+  const space = owned.find((s) => s.id === home.scope) ?? owned[0];
+  // An error reading connections counts as connected: never nag on a guess.
+  const connected = space && !(empty && hidden)
+    ? await api.agents().then((list) => list.some((c) => !c.revoked_at && owned.some((s) => s.id === c.space_id)), () => true)
+    : false;
+  if (!touring && !empty && (hidden || !space || connected)) return;
+  const step = (n: number, done: boolean, title: string, text: string, ...actions: (HTMLElement | null)[]) =>
+    el("li", { class: `start-step${done ? " done" : ""}` },
+      el("span", { class: "start-num", "aria-hidden": "true" }, done ? "✓" : String(n)),
+      el("span", { class: "start-text" }, el("strong", {}, title, done ? el("span", { class: "sr-only" }, " (done)") : null), el("span", {}, text)),
+      el("span", { class: "start-actions" }, ...actions));
+  const canAdd = writableSpaces().length > 0;
+  const hide = empty || touring ? null : el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => {
+    try { localStorage.setItem(START_HIDDEN, "1"); } catch { /* */ }
+    panel.hidden = true;
+  } }, "Hide");
+  const takeTour = canAdd && !touring ? el("button", { class: "btn btn-ghost btn-small", type: "button", onclick: () => startTour() }, "Take the tour") : null;
+  panel.replaceChildren(
+    el("div", { class: "home-start-head" }, el("h3", {}, "Get started"), el("span", { class: "home-start-tools" }, takeTour, hide)),
+    el("ol", {},
+      step(1, !empty, "Bring in data", "Open a CSV, Parquet, JSON or Excel file of any size, or start with the sample. Files stay on this server.",
+        canAdd && empty ? el("button", { class: "btn btn-small", type: "button", onclick: pickFile }, "Choose a file…") : null,
+        canAdd && (empty || touring) ? el("button", { class: "btn btn-small", type: "button", "data-tour": "sample-data", title: SAMPLE_ABOUT, onclick: () => createDemo() }, SAMPLE_LABEL) : null),
+      step(2, connected, "Connect an agent", space
+        ? `Give an MCP client such as Claude access to the workbooks in “${space.name}”. It reads them and changes them within limits. Unless a workbook is set otherwise, small changes apply at once and can be undone; deletions and large overwrites wait in Review until a person signs them off.`
+        : "A space owner connects agents. Ask one to connect yours.",
+        space && (!connected || touring) ? el("button", { class: "btn btn-small", type: "button", "data-tour": "agents",
+          onclick: () => agentsDialog(space, home.workbooks.filter((w) => w.space === space.id).map((w) => ({ id: w.id, name: w.name }))) }, "Agent connections…") : null),
+      step(3, false, "Review its first change", "Each change an agent proposes waits in Review as a redline. Signing it off applies it and records a receipt; until then nothing is written.",
+        el("button", { class: "btn btn-small", type: "button", onclick: () => navigate("/review") }, "Open review"))));
+  panel.hidden = false;
+}
+
+async function createDemo(): Promise<void> {
+  const wb = await api.create(SAMPLE_NAME, targetSpace());
+  navigate(`/w/${seg(wb.id)}?demo=${SAMPLE_ROWS}&summary`);
 }
 
 route();
+
+/** The way into review, first in the sidebar: always there, with the count of changes waiting. */
+function reviewButton(): HTMLElement {
+  const count = el("span", { class: "count-pill", hidden: true });
+  const btn = el("a", { class: "nav-item review-btn", href: "/review", "data-tour": "review", onclick: (e: MouseEvent) => { e.preventDefault(); navigate("/review"); } },
+    el("span", { class: "nav-icon" }, icon("review")), el("span", { class: "nav-label" }, "Review"), count);
+  changesetApi.inbox().then((items) => {
+    if (!items.length) return;
+    count.textContent = String(items.length);
+    count.hidden = false;
+  }).catch(() => {});
+  return btn;
+}

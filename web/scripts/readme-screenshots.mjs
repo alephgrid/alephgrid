@@ -34,7 +34,7 @@ const dataDir = mkdtempSync(join(tmpdir(), "alephgrid-shots-"));
 // A binary named explicitly serves the UI it embeds; the debug build serves web/dist.
 const webArgs = process.env.ALEPHGRID_BIN ? [] : ["--web-dir", join(root, "web/dist")];
 const ROWS = Number(process.env.SHOT_ROWS ?? 10_000_000);
-const proc = spawn(BIN, ["--data-dir", dataDir, "--port", String(port), ...webArgs], { stdio: "ignore" });
+const proc = spawn(BIN, ["--data-dir", dataDir, "--port", String(port), "--no-browser", "--unsafe-trust-loopback", ...webArgs], { stdio: "ignore" });
 
 async function api(path, body) {
   const r = await fetch(url + path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : undefined);

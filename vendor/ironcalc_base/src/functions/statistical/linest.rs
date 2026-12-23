@@ -53,6 +53,11 @@ fn solve_system(a: &[Vec<f64>], b: &[f64]) -> Option<Vec<f64>> {
     Some((0..k).map(|i| m[i][k]).collect())
 }
 
+fn transpose(m: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let width = m.first().map_or(0, Vec::len);
+    (0..width).map(|c| m.iter().map(|row| row[c]).collect()).collect()
+}
+
 /// Inverts a square matrix via Gauss-Jordan on [A|I].
 /// Returns None if singular.
 fn invert_matrix(a: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
@@ -110,6 +115,8 @@ struct RegressionData {
     x: Vec<Vec<f64>>,
     /// Number of X columns
     p: usize,
+    /// Whether the variables were in rows; they are in columns here.
+    sideways: bool,
 }
 
 impl<'a> Model<'a> {
@@ -123,6 +130,9 @@ impl<'a> Model<'a> {
     ) -> Result<RegressionData, CalcResult> {
         // Collect Y
         let y_raw = self.collect_matrix_from_node(y_arg, cell)?;
+        // With the known y in a row, every row of the known x is a variable (Alephgrid patch)
+        let in_a_row = y_raw.len() == 1;
+        let shape = (y_raw.len(), y_raw.first().map_or(0, Vec::len));
         let y: Vec<f64> = y_raw.into_iter().flatten().collect();
         let n = y.len();
 
@@ -134,18 +144,26 @@ impl<'a> Model<'a> {
             ));
         }
 
-        let (x, p) = match x_arg {
-            None => {
+        let (x, p, sideways) = match x_arg {
+            None | Some(Node::EmptyArgKind) => {
                 // Auto-generate x = 1, 2, ..., n (single column)
                 let x_auto: Vec<Vec<f64>> = (1..=n).map(|i| vec![i as f64]).collect();
-                (x_auto, 1)
+                (x_auto, 1, in_a_row)
             }
             Some(x_node) => {
-                let x_mat = self.collect_matrix_from_node(x_node, cell)?;
-                let rows = x_mat.len();
-                let p = if rows > 0 { x_mat[0].len() } else { 0 };
+                let mut x_mat = self.collect_matrix_from_node(x_node, cell)?;
+                let width = x_mat.first().map_or(0, Vec::len);
+                let mut sideways = false;
+                if width == n && (in_a_row || (x_mat.len() == 1 && n > 1)) {
+                    x_mat = transpose(&x_mat);
+                    sideways = true;
+                } else if x_mat.len() != n && (x_mat.len(), width) == shape {
+                    // One variable, in a block like the known y
+                    x_mat = x_mat.into_iter().flatten().map(|v| vec![v]).collect();
+                }
+                let p = x_mat.first().map_or(0, Vec::len);
 
-                if rows != n {
+                if x_mat.len() != n {
                     return Err(CalcResult::new_error(
                         Error::REF,
                         cell,
@@ -153,11 +171,64 @@ impl<'a> Model<'a> {
                             .to_string(),
                     ));
                 }
-                (x_mat, p)
+                (x_mat, p, sideways)
             }
         };
 
-        Ok(RegressionData { y, x, p })
+        Ok(RegressionData { y, x, p, sideways })
+    }
+
+    /// The new x of TREND and GROWTH, predicted: in the shape of the new x if there is one
+    /// variable, else one value for each row (or column) of the new x.
+    fn predict_new(
+        &mut self,
+        arg: Option<&Node>,
+        data: &RegressionData,
+        predict: impl Fn(&[f64]) -> f64,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let number = |v: f64| {
+            if v.is_finite() {
+                ArrayNode::Number(v)
+            } else {
+                ArrayNode::Error(Error::NUM)
+            }
+        };
+        let new_x = match arg {
+            None | Some(Node::EmptyArgKind) => data.x.clone(),
+            Some(arg) => {
+                let new_x = match self.collect_matrix_from_node(arg, cell) {
+                    Ok(m) => m,
+                    Err(e) => return e,
+                };
+                if data.p == 1 {
+                    return CalcResult::Array(
+                        new_x
+                            .iter()
+                            .map(|row| row.iter().map(|v| number(predict(&[*v]))).collect())
+                            .collect(),
+                    );
+                }
+                if data.sideways {
+                    transpose(&new_x)
+                } else {
+                    new_x
+                }
+            }
+        };
+        if new_x.is_empty() || new_x.iter().any(|row| row.len() != data.p) {
+            return CalcResult::new_error(
+                Error::REF,
+                cell,
+                "new_x must have as many variables as known_x".to_string(),
+            );
+        }
+        let predicted = new_x.iter().map(|row| number(predict(row)));
+        CalcResult::Array(if data.sideways {
+            vec![predicted.collect()]
+        } else {
+            predicted.map(|v| vec![v]).collect()
+        })
     }
 
     /// Collect all values from a node as a 2D matrix (rows × cols).
@@ -570,26 +641,7 @@ impl<'a> Model<'a> {
 
         // Rebuild beta in internal order: [β_0, β_1, ..., β_p]
         let beta = reconstruct_beta(&reg.coeffs, const_term, data.p);
-
-        // Collect new_x values (or use known_x if omitted)
-        let new_x_mat = if args.len() >= 3 {
-            match self.collect_matrix_from_node(&args[2], cell) {
-                Ok(m) => m,
-                Err(e) => return e,
-            }
-        } else {
-            data.x.clone()
-        };
-
-        let predicted: Vec<Vec<ArrayNode>> = new_x_mat
-            .iter()
-            .map(|row| {
-                let pred = predict(&beta, row, const_term);
-                vec![ArrayNode::Number(pred)]
-            })
-            .collect();
-
-        CalcResult::Array(predicted)
+        self.predict_new(args.get(2), &data, |row| predict(&beta, row, const_term), cell)
     }
 
     // GROWTH(known_y's, [known_x's], [new_x's], [const])
@@ -637,25 +689,7 @@ impl<'a> Model<'a> {
         };
 
         let beta_log = reconstruct_beta(&reg.coeffs, const_term, data.p);
-
-        let new_x_mat = if args.len() >= 3 {
-            match self.collect_matrix_from_node(&args[2], cell) {
-                Ok(m) => m,
-                Err(e) => return e,
-            }
-        } else {
-            data.x.clone()
-        };
-
-        let predicted: Vec<Vec<ArrayNode>> = new_x_mat
-            .iter()
-            .map(|row| {
-                let log_pred = predict(&beta_log, row, const_term);
-                vec![ArrayNode::Number(log_pred.exp())]
-            })
-            .collect();
-
-        CalcResult::Array(predicted)
+        self.predict_new(args.get(2), &data, |row| predict(&beta_log, row, const_term).exp(), cell)
     }
 }
 

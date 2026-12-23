@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { Server, menuCommand } from "./server";
+import { Server, menuCommand, moreTool, getFile, choose } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -30,8 +30,10 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   test.setTimeout(120_000);
   await page.goto(server.url);
   const upload = async (name: string, csv: string) => {
-    await page.locator('input[type="file"]').setInputFiles({ name, mimeType: "text/csv", buffer: Buffer.from(csv) });
-    await page.getByRole("dialog", { name: `Import ${name}` }).getByRole("button", { name: "Import table", exact: true }).click();
+    const file = { name, mimeType: "text/csv", buffer: Buffer.from(csv) };
+    // The first file opens from the home page in a workbook of its own.
+    if (/\/w\//.test(page.url())) await getFile(page, file); else await page.locator('input[type="file"]').setInputFiles(file);
+    await page.getByRole("dialog", { name: "Get data" }).getByRole("button", { name: "Add to workbook", exact: true }).click();
     await expect(page.getByRole("tab", { name: new RegExp(name.replace(".csv", "")) })).toBeVisible();
   };
   await upload("orders.csv", "id,customer,amount\n1,10,100\n2,11,50\n3,10,25\n4,12,10\n");
@@ -39,24 +41,24 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   // Enrich orders with each customer's region; total each customer's orders.
   await page.getByRole("tab", { name: /orders/ }).click();
   await addColumn(page, "region", '=XLOOKUP([@customer],customers[id],customers[region],"none")');
-  await expect.poll(() => shown(page, 0, 3)).toContain("West");
+  await expect.poll(() => shown(page, 1, 3)).toContain("West");
   await page.getByRole("tab", { name: /customers/ }).click();
   await addColumn(page, "total", "=SUMIFS(orders[amount],orders[customer],[@id])");
-  await expect.poll(() => shown(page, 0, 3)).toContain("125");
+  await expect.poll(() => shown(page, 1, 3)).toContain("125");
   // A report by region with totals and a line chart: East 50, West 135, total 185.
   await page.getByRole("button", { name: "Analyze", exact: true }).click();
   const d = page.getByRole("complementary", { name: "Analyze" });
-  await d.getByRole("combobox", { name: "Source table", exact: true }).selectOption("orders");
+  await choose(d.getByRole("combobox", { name: "Source table", exact: true }), "orders");
   const rowChips = d.getByRole("region", { name: "Rows" }).getByRole("button", { name: /^Remove / });
   while (await rowChips.count()) await rowChips.first().click();
-  await d.getByRole("combobox", { name: "Add field to Rows" }).selectOption("region");
-  await d.getByRole("combobox", { name: "Aggregate of value 1" }).selectOption("sum");
-  await d.getByRole("combobox", { name: "Column of value 1" }).selectOption("amount");
+  await choose(d.getByRole("combobox", { name: "Add field to Rows" }), "region");
+  await choose(d.getByRole("combobox", { name: "Aggregate of value 1" }), "Sum");
+  await choose(d.getByRole("combobox", { name: "Column of value 1" }), "amount");
   // L.05c (d): the calculated-values hint follows the value's name.
   await expect(d.getByText("Refer to values as [@sum_amount]")).toBeVisible();
   await d.getByRole("textbox", { name: "Name of value 1" }).fill("revenue");
   await expect(d.getByText("Refer to values as [@revenue]")).toBeVisible();
-  await d.getByRole("combobox", { name: "Chart kind", exact: true }).selectOption("line");
+  await choose(d.getByRole("combobox", { name: "Chart kind", exact: true }), "Line");
   await d.getByRole("button", { name: "Run", exact: true }).click();
   const res = page.getByRole("region", { name: "Analysis result" });
   await expect(res.getByRole("table", { name: "Chart values" })).toContainText("135");
@@ -73,8 +75,8 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await menuCommand(page, "Data", "Dashboards…");
   const b = page.getByRole("dialog", { name: "Dashboards" });
   await b.getByRole("group", { name: "Analyses on the dashboard" }).getByRole("checkbox", { name: "Revenue by region" }).check();
-  await b.getByRole("combobox", { name: "Slicer table" }).selectOption("orders");
-  await b.getByRole("combobox", { name: "Slicer column" }).selectOption("region");
+  await choose(b.getByRole("combobox", { name: "Slicer table" }), "orders");
+  await choose(b.getByRole("combobox", { name: "Slicer column" }), "region");
   await b.getByRole("group", { name: "Slicer values" }).getByRole("checkbox", { name: /East/ }).check();
   await b.getByRole("button", { name: "Save", exact: true }).click();
   await expect(b.getByRole("region", { name: "Revenue by region" })).not.toContainText("West");
@@ -85,11 +87,11 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   const view = await ws.call("open_view", { spec: { table: "customers", sort: [], filters: [] } });
   await ws.call("edit", { view_id: view.view_id, edits: [{ row: 2, column: "region", value: "East" }] });
   await page.getByRole("tab", { name: /orders/ }).click();
-  await expect.poll(() => shown(page, 3, 3)).toContain("East");
+  await expect.poll(() => shown(page, 4, 3)).toContain("East");
   // A sheet that reads the tables, kept across reopening.
-  await page.getByRole("button", { name: "New table or sheet" }).click();
-  await page.getByRole("menuitem", { name: /New sheet/ }).click();
-  await expect(page.getByRole("grid", { name: /^Sheet / })).toBeVisible();
+  await page.getByRole("button", { name: "New sheet", exact: true }).click();
+  await page.getByRole("menuitem", { name: /^New sheet/ }).click();
+  await expect(page.getByRole("grid", { name: /^Sheet Sheet \d+$/ })).toBeVisible();
   const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
@@ -99,14 +101,16 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await page.reload();
   await page.getByRole("tab", { name: /Sheet/ }).click();
   await expect.poll(() => shown(page, 0, 0)).toContain("125");
-  // Export: the download first says what XLSX cannot keep.
-  await page.getByRole("button", { name: "Export", exact: true }).click();
+  // Export: the download first says what is left out of the file; tables come along as sheets.
+  await moreTool(page, "Export");
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
-  const notes = page.locator(".dialog", { hasText: "XLSX compatibility" });
+  const dialog = page.getByRole("dialog", { name: "Download as Excel" });
+  await expect(dialog.getByLabel("Include")).toHaveText("Sheets and tables (each table as a sheet)");
+  const notes = dialog.getByRole("list", { name: "Left out of this file" });
   await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
-  await expect(notes).toContainText("table orders (4 rows) is not in the file");
+  await expect(notes).toContainText("2 table(s) are in the file only when you include tables");
   const download = page.waitForEvent("download");
-  await notes.getByRole("button", { name: "Download anyway" }).click();
+  await dialog.getByRole("button", { name: "Download", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);
   ws.close();
 });

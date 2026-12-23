@@ -58,7 +58,7 @@ async fn a_full_disk_fails_the_change_and_keeps_everything_acknowledged() {
     eprintln!("disk full error: {err}");
     // The reserve was given back. Read the release count, not the file: the janitor recreates
     // the reserve as soon as the rolled-back change has freed room for it again.
-    let metrics = server.http.get(server.url("/metrics")).send().await.unwrap().text().await.unwrap();
+    let metrics = server.request(reqwest::Method::GET, "/metrics").send().await.unwrap().text().await.unwrap();
     let releases: u64 = metrics
         .lines()
         .find_map(|l| l.strip_prefix("alephgrid_disk_reserve_releases_total "))
@@ -70,9 +70,10 @@ async fn a_full_disk_fails_the_change_and_keeps_everything_acknowledged() {
     let history = ws.ok("history", json!({ "after": 0, "limit": 1000 })).await;
     assert_eq!(history.as_array().unwrap().last().unwrap()["revision"], revision, "no revision for the failed change");
     // An upload larger than the free space fails cleanly too.
-    let res = server.http.post(server.url(&format!("/api/workbooks/{wb}/uploads?filename=big.csv"))).body(vec![b'x'; 200 << 20]).send().await;
+    let res = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename=big.csv")).body(vec![b'x'; 200 << 20]).send().await;
     if let Ok(res) = res {
-        assert!(!res.status().is_success(), "{}", res.status());
+        // For lack of room, not for lack of credentials.
+        assert!(!res.status().is_success() && ![401, 403].contains(&res.status().as_u16()), "{}", res.status());
     }
     assert!(files_under(&dir.path().join(".uploads")).is_empty());
     ws.close().await;

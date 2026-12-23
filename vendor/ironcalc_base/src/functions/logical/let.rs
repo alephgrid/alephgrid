@@ -29,6 +29,22 @@ pub(super) fn assign_variable_ids(node: &mut Node, target: &str, id: u32) {
                 assign_variable_ids(arg, target, id);
             }
         }
+        // `LET(add, LAMBDA(a, b, a+b), add(1, 2))`: the name is the formula's own here, whatever
+        // function was added under it (Alephgrid patch)
+        Node::FunctionKind {
+            kind: Function::Extra(extra),
+            args,
+        } if extra.name().eq_ignore_ascii_case(target) => {
+            let mut args = std::mem::take(args);
+            for arg in args.iter_mut() {
+                assign_variable_ids(arg, target, id);
+            }
+            *node = Node::NamedFunctionKind {
+                name: target.to_string(),
+                args,
+                id: Some(id),
+            };
+        }
         Node::FunctionKind { kind, args } => {
             if *kind == Function::Let {
                 let n_pairs = (args.len().saturating_sub(1)) / 2;

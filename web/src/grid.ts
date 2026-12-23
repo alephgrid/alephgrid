@@ -1,59 +1,149 @@
 // Canvas-rendered, virtualized grid. Only visible rows are ever requested or drawn,
 // so the same code scrolls 100 rows or 1,000,000,000 rows.
 
-import { formatValue, isNumericKind, rawText } from "./format";
+import { HEADER_ROOM } from "./sheetmodel";
+import { MAX_SHEET_ROWS } from "./cache";
+import { isLight, readable } from "./contrast";
 import { applyReferenceLock } from "./references";
+import { placeToast } from "./ui";
 import { THEME_EVENT } from "./theme";
-import type { Align, CellValue, Column, Filter, SortKey } from "./types";
-import type { CellStyle } from "./protocol";
+import type { CellBar } from "./sheetrules";
+import type { Align, CellValue, Column } from "./types";
+import type { CellStyle, SparkKind } from "./protocol";
+import { drawSparkline } from "./sparklines";
 
 export interface Cell { r: number; c: number }
 export interface Range { r0: number; c0: number; r1: number; c1: number }
 
+/** What to draw in a cell. */
+/** A change that waits to be sent to a connected Table's source. */
+export type Pending = "changed" | "new" | "deleted" | "conflict";
+
+export interface GridCell {
+  text: string;
+  align: Align;
+  /** A Table's column header, a true/false value drawn as a checkbox, or the cell that adds
+   *  a column to the Table at its left. */
+  kind?: "header" | "check" | "add";
+  /** In a Table's column: its text never runs into the next cell. */
+  owned?: boolean;
+  /** It shows a change that waits to be sent to the source, and what that is. */
+  pending?: Pending;
+  about?: string;
+  /** The Table column's name, for the screen reader. */
+  field?: string;
+  /** Its value has not arrived yet: a bar holds its place. */
+  loading?: boolean;
+  /** In a column a formula computes. */
+  computed?: boolean;
+  /** An earlier result, shown while a new one is calculated. */
+  stale?: boolean;
+  /** Its first result is still being calculated: "…" holds its place. */
+  waiting?: boolean;
+  /** Its text follows a chosen number format, so it is not rounded to fit. */
+  exact?: boolean;
+  fill?: string;
+  /** A formula shown in place of its result: in the code font. */
+  code?: boolean;
+  /** A checkbox's state. */
+  on?: boolean;
+  /** Header: the kind of values, the sort, whether a filter reads it, its label tag (C1). */
+  glyph?: "text" | "number" | "date" | "bool" | "formula";
+  sort?: "asc" | "desc";
+  filtered?: boolean;
+  tag?: string;
+}
+
+/** A Table as the grid marks it: its columns, its last record's row, and whether a filter hides
+ *  records or its values come from elsewhere. */
+export interface GridTable { name: string; c0: number; c1: number; lastRow: number; filtered: boolean; sorted: boolean; readOnly: boolean }
+
 export interface GridModel {
   rowCount(): number;
-  frozen?(): number;
-  /** Rows kept in view while scrolling down (sheets, S.05). */
-  frozenRows?(): number;
-  format?(value: CellValue, column: Column): string;
-  color?(value: CellValue, column: Column): string | undefined;
+  /** Columns and rows kept in view while scrolling (S.05). */
+  frozen(): number;
+  frozenRows(): number;
+  /** The columns, named by letter. */
   columns(): Column[];
-  canAppend(): boolean;
-  /** Values a list rule allows in a column (shown as a dropdown while editing). */
-  choices?(column: string): string[];
-  sort(): SortKey[];
-  filters(): Filter[];
-  /** Cached value of a table cell, or undefined while loading. */
-  value(r: number, c: number): CellValue | undefined;
-  /** Make sure rows [first, last] of columns [c0, c1] are (being) loaded. */
-  ensure(first: number, last: number, c0: number, c1: number): void;
-  /** "sheet" switches to A/B/C headers and per-cell rendering via `cell`. */
-  mode?(): "table" | "sheet";
-  /** Sheet mode: rendered cell, null when empty, undefined while loading. */
-  cell?(r: number, c: number): { text: string; align: Align } | null | undefined;
-  /** Sheet mode: the cell's format (S.01), if any. */
-  style?(r: number, c: number): CellStyle | undefined;
-  /** Sheet mode: whether the cell has a comment (S.11). */
-  comment?(r: number, c: number): boolean;
-  /** Text shown in the editor (formula source for sheets). */
-  editText?(r: number, c: number): string;
+  tables(): GridTable[];
+  /** Whether a rule gives the cell a list to choose from: an arrow at its right edge. A Table's
+   *  column shows it in the active cell only. */
+  picks(r: number, c: number): "always" | "active" | null;
+  /** Whether the cell is locked: the active one shows a padlock. */
+  locked(r: number, c: number): boolean;
+  /** Why the cell's value breaks its rule, if it does. */
+  problem(r: number, c: number): string | undefined;
+  /** What is drawn in a cell from other cells. */
+  spark(r: number, c: number): { kind: SparkKind; values: (number | null)[] } | undefined;
+  /** The note on a cell. */
+  note(r: number, c: number): string | undefined;
+  /** The bar a rule draws behind the cell's text. */
+  bar(r: number, c: number): CellBar | undefined;
+  /** Load the cells of one frame: the scrolled part first, then the frozen parts. */
+  ensure(regions: Range[]): void;
+  /** Rendered cell, null when empty, undefined while loading. */
+  cell(r: number, c: number): GridCell | null | undefined;
+  /** The cell's format (S.01), if any. */
+  style(r: number, c: number): CellStyle | undefined;
+  /** What a row's number says when pointed at, "" for nothing. */
+  rowTitle(r: number): string;
+  /** Whether the row is a new record that waits to be sent: its number gets a "+". */
+  rowIsNew(r: number): "filled" | "blank" | null;
+  /** Whether the cell has a comment (S.11). */
+  comment(r: number, c: number): boolean;
+  /** Text shown in the editor (a formula's source). */
+  editText(r: number, c: number): string;
   /** What an edit of the cell is checked against on the server (the value shown when
    *  editing starts), or undefined while it is loading. */
-  base?(r: number, c: number): CellValue | undefined;
+  base(r: number, c: number): CellValue | undefined;
+  /** Where Ctrl/Cmd and an arrow key goes from a cell, as far as this page knows; used when
+   *  `GridHandlers.jump` has no answer. */
+  edge(from: Cell, dr: number, dc: number): Cell;
+  /** The last row and column that hold something (Ctrl/Cmd+End). */
+  lastUsed(): Cell;
 }
+
+/** Cells an agent changed: a corner mark on each, or for a whole column one on its header and a
+ *  tint. `except`: cells a person changed since. */
+export interface AgentCells { span: Range; title: string; column: boolean; except: Range[] }
+
+/** Cells a waiting change of an agent touches, outlined with the agent's name. */
+export interface AgentOutline { ranges: Range[]; name: string; danger: boolean }
+
+const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.r1 && c >= s.c0 && c <= s.c1;
 
 /** One cell edit; `base` is the cell's value when the user started editing it. */
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue };
 
 export interface GridHandlers {
+  /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
+  follow?(cell: Cell): boolean;
   referencePick?(range: Range, phase: "start" | "move" | "end"): boolean;
   selectionChanged(range: Range, active: Cell): void;
   commitEdits(edits: GridEdit[]): Promise<boolean>;
   headerMenu(col: number, clientX: number, clientY: number): void;
-  /** The filter popup of a table column (its header's dropdown, or Alt+↓); x < 0 from the keyboard. */
-  headerFilter?(col: number, clientX: number, clientY: number): void;
+  /** The filter popup of a Table column (its header's caret, or Alt+↓), under this point. */
+  headerFilter(col: number, clientX: number, clientY: number): void;
+  /** Editing is about to start (`typed`: with this character): false when the cell is not
+   *  edited in place, and the handler did or said something else. */
+  beforeEdit(cell: Cell, typed?: string): boolean;
+  /** The text being typed in a cell, after each change; null when that ends without a change. */
+  editing?(text: string | null): void;
+  /** The arrow of a cell with a list was clicked (or Alt+↓ pressed): offer its values under it. */
+  pick(cell: Cell, box: DOMRect): void;
+  /** A checkbox was clicked, or Space pressed on it. */
+  toggleCheck(cell: Cell): void;
+  /** "Add column" beside a Table was clicked. */
+  addColumn(col: number): void;
+  /** A selection too large to clear was asked to be cleared. */
+  tooManyToClear(cells: number, limit: number): void;
   rowMenu(row: number, clientX: number, clientY: number): void;
   copy(range: Range): void;
+  /** Where Ctrl/Cmd and an arrow key goes from a cell: the edge of the filled cells, or null
+   *  when that cannot be told now. */
+  jump?(from: Cell, dr: number, dc: number): Promise<Cell | null>;
+  /** Whether a selection in a Table can be continued with the fill handle. */
+  fillsTable?(source: Range): boolean;
   /** Sheets: the fill handle was dragged from `source` to `target` (which contains it). */
   dragFill?(source: Range, target: Range): void;
   /** Escape dropped the copied (or cut) range. */
@@ -76,15 +166,31 @@ export interface GridHandlers {
 }
 
 const ROW_H = 24;
-const HEADER_H = 32;
+/** The narrowest a column can be dragged: a few letters, or the plus of "Add column". */
+const MIN_COLUMN = 24;
+const HEADER_H = 24;
+/** A brush, light with a dark edge so that it shows on both themes; its tip is the point. */
+const BRUSH = "M20.5 3.5 11.5 12.8M12 12.6c1.6 1.3 1.8 3.4.5 5.1-1.8 2.5-5.8 3.6-9.8 3 1.4-1 1.8-2 1.9-3.7.3-3.2 4.6-6.7 7.4-4.4Z";
+const PAINT_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="#fff" stroke-linecap="round" stroke-linejoin="round"><path d="${BRUSH}" stroke="#fff" stroke-width="4.5"/><path d="${BRUSH}" stroke="#111315" stroke-width="1.75"/></svg>`)}") 3 21, copy`;
 const MAX_SCROLL_PX = 8_000_000;
-const APPEND_ROWS = 40;
+/** Cells cleared at once at most. */
+const CLEAR_LIMIT = 100_000;
+/** Width of the part of a Table's header cell that opens its filter. */
+/** How strong the tint of a data bar is. */
+const BAR_ALPHA = 0.28;
+/** Room for the arrow of a cell with a list. */
+const PICK_W = 22;
+const CARET_W = 22;
+/** Room for the padlock of the active cell, beside its value. */
+const LOCK_W = 20;
 
 interface Palette {
   references: string[];
   bg: string; grid: string; headerBg: string; headerText: string; text: string; muted: string;
   selFill: string; selBorder: string; activeHeader: string; placeholder: string; formulaBg: string;
   ui: string; mono: string; danger: string;
+  gutter: string; headerLine: string; accentText: string; comment: string;
+  agent: string; agentTint: string; agentText: string; dangerText: string; tableHead: string; accentSoft: string; faint: string; checkFill: string; checkMark: string; accent: string; axis: string; wait: string; waitTint: string; waitText: string;
 }
 
 function palette(): Palette {
@@ -93,11 +199,23 @@ function palette(): Palette {
   return {
     references: [0, 1, 2, 3].map(i => v(`--reference-${i}`)),
     bg: v("--grid-bg"), grid: v("--grid-line"), headerBg: v("--grid-header-bg"), headerText: v("--text"),
-    text: v("--text"), muted: v("--muted"), selFill: v("--sel-fill"), selBorder: v("--accent"),
+    text: v("--text"), muted: v("--muted"), selFill: v("--sel-fill"), selBorder: v("--focus"),
     activeHeader: v("--grid-header-active"), placeholder: v("--grid-placeholder"), formulaBg: v("--grid-formula-bg"),
-    ui: v("--font-ui") || "system-ui, sans-serif", danger: v("--danger"), mono: v("--font-mono") || "ui-monospace, monospace",
+    ui: v("--font-grid") || "system-ui, sans-serif", danger: v("--danger"), mono: v("--font-mono") || "ui-monospace, monospace",
+    gutter: v("--grid-gutter"), headerLine: v("--grid-header-line"), accentText: v("--accent-strong"), comment: v("--grid-comment"),
+    agent: v("--agent"), agentTint: v("--agent-tint"), agentText: v("--agent-text"), dangerText: v("--danger-text"),
+    tableHead: v("--table-head"), accentSoft: v("--accent-soft"), faint: v("--text-3"),
+    checkFill: v("--accent-fill"), checkMark: v("--accent-text"),
+    accent: v("--accent"), axis: v("--control-line"),
+    wait: v("--wait"), waitTint: v("--wait-tint"), waitText: v("--wait-text"),
   };
 }
+
+/** The baseline that puts capitals and figures of `size` exactly between `top` and `bottom`:
+ *  half their height (0.71 of the size in Geist) below the middle, on a whole pixel. */
+const baseline = (top: number, bottom: number, size: number): number => Math.round((top + bottom) / 2 + size * 0.355);
+/** The same in a row: its first pixel is the line of the row above. */
+const rowBaseline = (y: number, h: number, size = 13): number => baseline(Math.round(y) + 1, Math.round(y) + h, size);
 
 export class Grid {
   readonly host: HTMLDivElement;
@@ -106,7 +224,6 @@ export class Grid {
   private scroller: HTMLDivElement;
   private spacer: HTMLDivElement;
   private editor: HTMLInputElement;
-  private choiceList = Object.assign(document.createElement("datalist"), { id: `grid-choices-${Math.random().toString(36).slice(2)}` });
   private colors = palette();
 
   private widths: number[] = [];
@@ -142,9 +259,13 @@ export class Grid {
   private note: { el: HTMLDivElement; onClose?: () => void } | null = null;
   private referencePicked = false;
   private references: Range[] = [];
+  private referenceNames: string[] = [];
+  /** Widths of the Tables' name tags in the corner, by name. */
+  private tagWidths = new Map<string, number>();
   /** Removes every listener this grid added (including window and media-query ones). */
   private abort = new AbortController();
   private observer: ResizeObserver;
+  private themeObserver: MutationObserver;
   private frame = 0;
   private disposed = false;
   /** Screen-reader view of the canvas: the active cell and a polite announcer. */
@@ -168,7 +289,6 @@ export class Grid {
     this.spacer.className = "grid-spacer";
     this.scroller.appendChild(this.spacer);
     this.editor = document.createElement("input");
-    document.body.append(this.choiceList);
     this.editor.className = "grid-editor";
     this.editor.spellcheck = false;
     this.editor.setAttribute("aria-label", "Edit cell");
@@ -193,19 +313,28 @@ export class Grid {
     // A grid may only own rows, so the announcer lives outside it.
     document.body.append(this.announcer);
 
-    this.observer = new ResizeObserver(() => this.resize());
+    this.observer = new ResizeObserver(() => { this.resize(); placeToast(); });
     this.observer.observe(this.host);
     const signal = this.abort.signal;
     // The theme can change by the system or by the user's choice (theme.ts).
-    const repaint = () => { this.colors = palette(); this.invalidate(); };
+    const repaint = () => { this.colors = palette(); this.tagWidths.clear(); this.invalidate(); };
     matchMedia("(prefers-color-scheme: dark)").addEventListener("change", repaint, { signal });
     window.addEventListener(THEME_EVENT, repaint, { signal });
+    // Whoever sets the theme, the canvas changes with the page around it.
+    this.themeObserver = new MutationObserver(repaint);
+    this.themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    // The canvas does not repaint by itself when a font it asked for arrives.
+    document.fonts?.addEventListener("loadingdone", repaint, { signal });
+    for (const type of ["focusin", "focusout"]) this.host.addEventListener(type, () => this.invalidate(), { signal });
     this.scroller.addEventListener("scroll", () => this.onScroll(), { signal });
     this.scroller.addEventListener("wheel", (e) => this.onWheel(e), { passive: false, signal });
     this.scroller.addEventListener("mousedown", (e) => this.onMouseDown(e), { signal });
     this.scroller.addEventListener("mousemove", (e) => this.onHover(e), { signal });
+    this.scroller.addEventListener("mouseleave", () => this.pointAt(null), { signal });
     this.scroller.addEventListener("dblclick", (e) => this.onDoubleClick(e), { signal });
     this.scroller.addEventListener("contextmenu", (e) => this.onContextMenu(e), { signal });
+    // The browser's own menu after the context-menu key, which `onKey` has answered.
+    this.host.addEventListener("contextmenu", (e) => { if (e.target === this.host) e.preventDefault(); }, { signal });
     window.addEventListener("mousemove", (e) => this.onDrag(e), { signal });
     window.addEventListener("mouseup", () => this.onMouseUp(), { signal });
     this.host.addEventListener("keydown", (e) => this.onKey(e), { signal });
@@ -215,10 +344,13 @@ export class Grid {
       const html = e.clipboardData?.getData("text/html") ?? "";
       if (text || html) {
         e.preventDefault();
-        this.handlers.paste(this.active, text, html || undefined);
+        // A jump under way moves the active cell first.
+        const paste = () => this.handlers.paste(this.active, text, html || undefined);
+        if (this.jumping) void this.jumping.then(paste); else paste();
       }
     }, { signal });
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
+    this.editor.addEventListener("input", () => { this.placeEditor(); this.handlers.editing?.(this.editor.value); }, { signal });
     this.editor.addEventListener("blur", () => this.editing && this.commitEditor(0, 0), { signal });
   }
 
@@ -228,6 +360,7 @@ export class Grid {
     this.disposed = true;
     this.abort.abort();
     this.observer.disconnect();
+    this.themeObserver.disconnect();
     cancelAnimationFrame(this.frame);
     clearTimeout(this.announceTimer);
     this.announcer.remove();
@@ -242,7 +375,12 @@ export class Grid {
     this.widths = widths;
     this.layoutColumns();
     this.active = { r: Math.min(this.active.r, Math.max(0, this.displayRows() - 1)), c: Math.min(this.active.c, Math.max(0, widths.length - 1)) };
-    this.anchor = { ...this.active };
+    this.anchor = { r: Math.min(this.anchor.r, Math.max(0, this.displayRows() - 1)), c: Math.min(this.anchor.c, Math.max(0, widths.length - 1)) };
+    // Nor does the active cell rest on a column that is now hidden (see `setRowSizes`).
+    if (widths[this.active.c] === 0) {
+      const c = this.shownLine(this.active.c, 1, widths.length - 1, (i) => widths[i] === 0);
+      if (c !== this.active.c) this.select({ r: this.active.r, c });
+    }
     this.invalidate();
   }
 
@@ -250,27 +388,45 @@ export class Grid {
     return this.widths.slice();
   }
 
-  setReferences(ranges: Range[]): void {
-    this.references = ranges.slice(0, 128);
+  private trace: { at: Cell; reads: Range[]; readBy: Range[] } | null = null;
+
+  /** Outline the cells a traced cell reads and is read by, with arrows between them. */
+  setTrace(trace: { at: Cell; reads: Range[]; readBy: Range[] } | null): void {
+    this.trace = trace && { at: trace.at, reads: trace.reads.slice(0, 100), readBy: trace.readBy.slice(0, 100) };
     this.invalidate();
   }
 
-  /** Accessible name of the grid, e.g. the table or sheet name. */
+  setReferences(ranges: Range[], names: string[] = []): void {
+    this.references = ranges.slice(0, 128);
+    this.referenceNames = names;
+    this.invalidate();
+  }
+
+  private agentCells: AgentCells[] = [];
+  private agentOutline: AgentOutline | null = null;
+
+  /** Mark what an agent changed in the open sheet (newest first), and outline what it wants to. */
+  setAgent(cells: AgentCells[], outline: AgentOutline | null): void {
+    if (!cells.length && !outline && !this.agentCells.length && !this.agentOutline) return;
+    this.agentCells = cells;
+    this.agentOutline = outline;
+    this.invalidate();
+  }
+
+  /** The agent's change a cell shows. The feed says where the changed cells are now. */
+  private agentAt(r: number, c: number): AgentCells | undefined {
+    if (!this.agentCells.length) return undefined;
+    return this.agentCells.find((m) => within(m.span, r, c) && !m.except.some((e) => within(e, r, c)));
+  }
+
+  /** Accessible name of the grid, e.g. the sheet name. */
   setLabel(label: string): void {
     this.host.setAttribute("aria-label", label);
   }
 
-  /** Column label as announced: the table column name, or the sheet letter. */
-  private columnLabel(c: number): string {
-    return this.model.columns()[c]?.name ?? "";
-  }
-
-  /** Displayed text of a cell, as drawn on the canvas. */
+  /** Text of a cell, as drawn on the canvas. */
   displayText(cell: Cell): string {
-    const cols = this.model.columns();
-    if (this.isSheet() && this.model.cell) return this.model.cell(cell.r, cell.c)?.text ?? "";
-    const v = this.model.value(cell.r, cell.c);
-    return v !== undefined && cols[cell.c] ? this.format(v, cols[cell.c]) : "";
+    return this.model.cell(cell.r, cell.c)?.text ?? "";
   }
 
   /** Keep the accessible active cell and the announcement in step with the canvas. */
@@ -284,10 +440,14 @@ export class Grid {
       return;
     }
     const { r, c } = this.active;
-    const loaded = this.isSheet() && this.model.cell ? this.model.cell(r, c) !== undefined : this.model.value(r, c) !== undefined || r >= this.model.rowCount();
-    const text = this.displayText(this.active);
-    const where = this.isSheet() ? `${this.columnLabel(c)}${r + 1}` : `${this.columnLabel(c)}, row ${r + 1}`;
-    const label = `${where}: ${loaded ? text || "empty" : "loading"}`;
+    const cell = this.model.cell(r, c);
+    const loaded = cell !== undefined && !cell?.loading;
+    const text = cell?.waiting ? "calculating" : cell?.text ?? "";
+    const where = `${cols[c]?.name ?? ""}${r + 1}${cell?.field && cell.kind !== "header" ? `, ${cell.field}` : ""}`;
+    const label = `${where}: ${loaded ? text || "empty" : "loading"}${cell?.stale && !cell.waiting ? ", old value, calculating" : ""}${this.facts(cell)}`;
+    this.a11yCell.setAttribute("role", cell?.kind === "header" ? "columnheader" : "gridcell");
+    if (cell?.kind === "header") this.a11yCell.setAttribute("aria-sort", cell.sort ? (cell.sort === "asc" ? "ascending" : "descending") : "none");
+    else this.a11yCell.removeAttribute("aria-sort");
     this.a11yRow.setAttribute("aria-rowindex", String(r + 2));
     this.a11yCell.setAttribute("aria-colindex", String(c + 1));
     this.a11yCell.setAttribute("aria-label", label);
@@ -300,6 +460,20 @@ export class Grid {
       clearTimeout(this.announceTimer);
       this.announceTimer = window.setTimeout(() => (this.announcer.textContent = message), 150);
     }
+  }
+
+  /** What the canvas shows around the active cell's text, in words. */
+  private facts(cell: GridCell | null | undefined): string {
+    const { r, c } = this.active, header = cell?.kind === "header";
+    return [
+      header && cell.sort && `sorted ${cell.sort === "asc" ? "ascending" : "descending"}`,
+      header && cell.filtered && "filtered",
+      header && cell.tag && `label ${cell.tag}`,
+      (header ? cell.glyph === "formula" : cell?.computed || (!cell?.owned && this.model.editText(r, c).startsWith("="))) && "formula",
+      this.model.comment(r, c) && "has comment",
+      cell?.about?.toLowerCase(),
+      this.agentAt(r, c)?.title,
+    ].filter(Boolean).map((s) => `, ${s}`).join("");
   }
 
   invalidate(): void {
@@ -339,11 +513,35 @@ export class Grid {
     this.host.focus({ preventScroll: true });
   }
 
+  /** Something over the grid (a chart) is selected: the cells show no selection of their own. */
+  setQuiet(on: boolean): void {
+    if (this.quiet === on) return;
+    this.quiet = on;
+    this.invalidate();
+  }
+  private quiet = false;
+
   /** Outline `range` as copied (or clear the outline with null). */
   setCopied(range: Range | null): void {
     this.copied = range;
     this.invalidate();
   }
+
+  /** The format painter is on: what is selected next goes to `painted`, and a press on a cell
+   *  only selects it (no checkbox, menu, fill or edit). Null ends it. */
+  setPainting(painted: (() => void) | null): void {
+    this.painted = painted;
+    this.scroller.style.cursor = painted ? PAINT_CURSOR : "default";
+  }
+  private painted: (() => void) | null = null;
+  private pressed = false;
+
+  /** Outline the cells a format is taken from. */
+  setPaintSource(range: Range | null): void {
+    this.paintSource = range;
+    this.invalidate();
+  }
+  private paintSource: Range | null = null;
 
   /** U.11a: a note at the active cell saying why a paste or cut did nothing (or what to do
    *  next), announced as an alert. It stays until the next key (other than a paste), click
@@ -351,7 +549,8 @@ export class Grid {
   showNote(message: string, onClose?: () => void): void {
     this.clearNote();
     const note = document.createElement("div");
-    note.className = "grid-note";
+    // A refusal carries the warning mark; a paste that waits for its next step does not.
+    note.className = onClose ? "grid-note" : "grid-note grid-note-warn";
     note.setAttribute("role", "alert");
     note.textContent = message;
     const host = this.host.getBoundingClientRect(), box = this.cellBox(this.active.r, this.active.c);
@@ -361,6 +560,8 @@ export class Grid {
     note.style.top = `${top}px`;
     document.body.append(note);
     this.note = { el: note, onClose };
+    // Pressing anywhere else puts a plain reason away (a waiting paste keeps its note).
+    if (!onClose) document.addEventListener("pointerdown", () => { if (this.note?.el === note) this.clearNote(); }, { capture: true, once: true, signal: this.abort.signal });
   }
 
   /** Remove the note, if any; `dismissed` runs its `onClose`. */
@@ -379,11 +580,20 @@ export class Grid {
 
   /** The fill handle: a small square at the selection's bottom-right corner (sheets). */
   private fillHandleBox(): { x: number; y: number; size: number } | null {
-    if (!this.isSheet() || !this.handlers.dragFill || this.editing) return null;
+    if (!this.handlers.dragFill || this.editing || this.quiet) return null;
     const s = this.selection();
+    if (this.inTable(s) && !this.handlers.fillsTable?.(s)) return null;
     const b = this.cellRect({ r: s.r1, c: s.c1 });
     if (b.w <= 0 || b.h <= 0) return null;
+    // Scrolled under the frozen columns or rows: not there to take.
+    if (s.c1 >= this.frozenCount() && b.x + b.w < this.rowHeaderWidth() + this.frozenWidth()) return null;
+    if (s.r1 >= this.frozenRowCount() && b.y + b.h < HEADER_H + this.frozenHeight()) return null;
     return { x: b.x + b.w, y: b.y + b.h, size: 7 };
+  }
+
+  /** Whether a Table has a column in `s`. */
+  private inTable(s: Range): boolean {
+    return this.model.tables().some((t) => t.c0 <= s.c1 && t.c1 >= s.c0);
   }
 
   private onFillHandle(x: number, y: number): boolean {
@@ -391,11 +601,11 @@ export class Grid {
     return !!h && Math.abs(x - h.x) <= h.size && Math.abs(y - h.y) <= h.size;
   }
 
-  /** Ctrl/Cmd+A: in a sheet, first the filled block around the active cell, then (pressed
-   *  again, or from an empty cell) the whole grid. Tables select everything at once. */
+  /** Ctrl/Cmd+A: first the Table or filled block around the active cell, then (pressed
+   *  again, or from an empty cell) the whole grid. */
   async contextSelectAll(): Promise<void> {
     const before = this.selection();
-    const region = this.isSheet() && this.handlers.region ? await this.handlers.region(this.active) : null;
+    const region = this.handlers.region ? await this.handlers.region(this.active) : null;
     if (!sameRange(before, this.selection())) return; // the user moved on meanwhile
     const single = region && region.r0 === region.r1 && region.c0 === region.c1;
     if (region && !single && !sameRange(region, before)) this.select({ r: region.r1, c: region.c1 }, { r: region.r0, c: region.c0 }, false);
@@ -414,6 +624,13 @@ export class Grid {
     else this.select({ r: lastRow, c: s.c0 }, { r: 0, c: s.c1 }, false);
   }
 
+  /** Whether the selection is of whole rows or of whole columns. */
+  entire(): "rows" | "columns" | null {
+    const s = this.selection();
+    if (s.c0 === 0 && s.c1 >= this.widths.length - 1) return "rows";
+    return s.r0 === 0 && s.r1 >= this.displayRows() - 1 ? "columns" : null;
+  }
+
   scrollToTop(): void {
     this.scrollY = 0;
     this.syncScroller();
@@ -421,47 +638,54 @@ export class Grid {
   }
 
   startEdit(initial?: string): void {
-    const cols = this.model.columns();
-    const col = cols[this.active.c];
-    if (!col) return;
-    if (col.formula) {
-      this.handlers.headerMenu(this.active.c, -1, -1);
-      return;
-    }
-    if (this.active.r >= this.model.rowCount() && !this.model.canAppend()) return;
+    if (!this.model.columns()[this.active.c] || !this.handlers.beforeEdit({ ...this.active }, initial)) return;
+    const cell = this.model.cell(this.active.r, this.active.c);
     this.editing = { ...this.active };
-    this.editingBase = this.model.base?.(this.active.r, this.active.c);
-    // A column with a list rule (F.12) offers its values as a dropdown.
-    const choices = this.model.choices?.(col.name) ?? [];
-    this.choiceList.replaceChildren(...choices.map(v => { const o = document.createElement("option"); o.value = v; return o; }));
-    if (choices.length) this.editor.setAttribute("list", this.choiceList.id); else this.editor.removeAttribute("list");
+    this.editingBase = this.model.base(this.active.r, this.active.c);
     this.editor.value = initial ?? this.currentText(this.active);
     this.placeEditor();
     this.editor.style.display = "block";
-    this.editor.style.textAlign = isNumericKind(col.kind) && initial === undefined ? "right" : "left";
+    this.editor.style.textAlign = cell?.owned && cell.align === "right" && initial === undefined ? "right" : "left";
     this.editor.focus();
     if (initial === undefined) this.editor.select();
+    this.handlers.editing?.(this.editor.value);
   }
 
-  private isSheet(): boolean {
-    return this.model.mode?.() === "sheet";
+  /** The input that is placed over a cell while it is edited (help for formulas attaches to it). */
+  get cellInput(): HTMLInputElement { return this.editor; }
+
+  /** The input of the cell being edited in place, if any. */
+  editField(): HTMLInputElement | null {
+    return this.editing ? this.editor : null;
   }
 
   private currentText(cell: Cell): string {
-    if (this.isSheet() && this.model.editText) return this.model.editText(cell.r, cell.c);
-    const v = this.model.value(cell.r, cell.c);
-    return v !== undefined ? rawText(v) : "";
+    return this.model.editText(cell.r, cell.c);
   }
 
   // -------------------------------------------------------------- geometry
 
   private displayRows(): number {
-    return this.model.rowCount() + (this.model.canAppend() ? APPEND_ROWS : 0);
+    return this.model.rowCount();
   }
 
   private rowHeaderWidth(): number {
     const digits = String(Math.max(1, this.displayRows())).length;
-    return Math.max(48, digits * 8 + 22);
+    // Wide enough for the longest number, and for a Table's name in the corner.
+    return Math.max(48, Math.ceil(digits * 7.2) + 22, ...this.model.tables().map((t) => Math.min(112, this.tagWidth(t) + 9)));
+  }
+
+  /** The width of a Table's name tag: its name, and a lock when it is read-only. */
+  private tagWidth(t: GridTable): number {
+    let w = this.tagWidths.get(t.name);
+    if (w === undefined) {
+      this.ctx.save();
+      this.ctx.font = `600 12px ${this.colors.ui}`;
+      w = Math.ceil(this.ctx.measureText(t.name).width) + 16;
+      this.ctx.restore();
+      this.tagWidths.set(t.name, w);
+    }
+    return w + (t.readOnly ? 13 : 0);
   }
 
   private bodyHeight(): number {
@@ -473,9 +697,23 @@ export class Grid {
   }
 
   /** Top-left of a cell in CSS pixels relative to the grid (zoom applied). */
-  cellBox(r: number, c: number): { x: number; y: number } {
+  cellBox(r: number, c: number): { x: number; y: number; w: number; h: number } {
     const rect = this.cellRect({ r, c });
-    return { x: rect.x * this.zoom, y: rect.y * this.zoom };
+    return { x: rect.x * this.zoom, y: rect.y * this.zoom, w: rect.w * this.zoom, h: rect.h * this.zoom };
+  }
+
+  /** Where a run of lines is, in CSS pixels along its axis, cut to the body; null off screen. */
+  lineSpan(axis: "rows" | "columns", start: number, count: number): { from: number; to: number } | null {
+    const rows = axis === "rows", first = rows ? HEADER_H : this.rowHeaderWidth(), end = rows ? this.height : this.width;
+    const frozen = rows ? this.frozenRowCount() : this.frozenCount();
+    const at = (i: number) => (rows ? this.rowY(i) : this.columnX(Math.min(i, this.colX.length - 1)));
+    if (!rows && start >= this.colX.length - 1) return null;
+    // Lines under the frozen part do not show, except the frozen ones themselves.
+    const edge = first + (start >= frozen ? (rows ? this.frozenHeight() : this.frozenWidth()) : 0);
+    const last = start + count - 1;
+    const stop = rows ? this.rowY(last) + this.rowTop(last + 1) - this.rowTop(last) : at(last) + (this.widths[Math.min(last, this.widths.length - 1)] ?? 0);
+    const from = Math.max(edge, at(start)), to = Math.min(end, stop);
+    return to - from > 0 ? { from: from * this.zoom, to: to * this.zoom } : null;
   }
 
   /** The body's top-left in CSS pixels (below the header, right of the row numbers). */
@@ -499,6 +737,7 @@ export class Grid {
 
   setMerges(list: Range[]): void {
     this.merges = list.slice(0, 10_000);
+    if (this.active.r === this.anchor.r && this.active.c === this.anchor.c && this.mergeAt(this.active)) this.select(this.active, this.anchor, false);
     this.invalidate();
   }
 
@@ -559,7 +798,7 @@ export class Grid {
   }
 
   private frozenRowCount(): number {
-    const requested = Math.min(this.model.frozenRows?.() ?? 0, this.displayRows(), 100);
+    const requested = Math.min(this.model.frozenRows(), this.displayRows(), 100);
     let n = 0;
     while (n < requested && this.rowTop(n + 1) < this.bodyHeight() - 80) n++;
     return n;
@@ -597,9 +836,8 @@ export class Grid {
     for (const w of this.widths) this.colX.push(this.colX[this.colX.length - 1] + w);
   }
 
-  private format(value: CellValue, column: Column): string { return this.model.format?.(value, column) ?? formatValue(value, column.kind); }
   private frozenCount(): number {
-    const requested = Math.min(this.model.frozen?.() ?? 0, this.widths.length, 8);
+    const requested = Math.min(this.model.frozen(), this.widths.length, 8);
     let n = 0;
     while (n < requested && this.colX[n + 1] < this.width - this.rowHeaderWidth() - 80) n++;
     return n;
@@ -632,6 +870,14 @@ export class Grid {
       w: this.widths[cell.c] ?? 0,
       h: this.rowHeight(cell.r),
     };
+  }
+
+  /** The box of the active cell: all of it when it is merged. */
+  private activeBox(): { x: number; y: number; w: number; h: number } {
+    const a = this.cellRect(this.active), m = this.merges.length ? this.mergeAt(this.active) : undefined;
+    if (!m) return a;
+    const b = this.cellRect({ r: m.r1, c: m.c1 });
+    return { x: a.x, y: a.y, w: b.x + b.w - a.x, h: b.y + b.h - a.y };
   }
 
   /** S.08: drawing scale (0.5–2); layout works in unscaled units, the canvas stays crisp. */
@@ -676,6 +922,9 @@ export class Grid {
     this.scroller.scrollLeft = this.scrollX * this.zoom;
     this.expectTop = this.scroller.scrollTop;
   }
+
+  /** Scroll no further than it takes to have a cell in view; the selection stays. */
+  show(cell: Cell): void { this.scrollIntoView(cell); this.invalidate(); }
 
   private scrollIntoView(cell: Cell): void {
     const rect = this.cellRect(cell);
@@ -734,7 +983,7 @@ export class Grid {
 
   /** The row whose bottom edge is under (x, y) in the row header, or -1. */
   private rowResizeHandleAt(x: number, y: number): number {
-    if (!this.isSheet() || x >= this.rowHeaderWidth() || y < HEADER_H) return -1;
+    if (x >= this.rowHeaderWidth() || y < HEADER_H) return -1;
     const r = this.rowAt(y);
     if (r < 0) return -1;
     const top = this.rowY(r), bottom = top + this.rowHeight(r);
@@ -746,8 +995,40 @@ export class Grid {
   private onHover(e: MouseEvent): void {
     if (this.dragging || this.resizing || this.resizingRow || this.fillDrag) return;
     const { x, y } = this.point(e);
-    this.scroller.style.cursor = this.resizeHandleAt(x, y) >= 0 ? "col-resize" : this.rowResizeHandleAt(x, y) >= 0 ? "row-resize"
-      : this.onFillHandle(x, y) ? "crosshair" : "default";
+    this.pointAt(y < HEADER_H || x < this.rowHeaderWidth() ? null : { r: this.rowAt(y), c: this.colAt(x) });
+    this.scroller.style.cursor = this.painted && this.resizeHandleAt(x, y) < 0 && this.rowResizeHandleAt(x, y) < 0 ? PAINT_CURSOR : this.resizeHandleAt(x, y) >= 0 ? "col-resize" : this.rowResizeHandleAt(x, y) >= 0 ? "row-resize"
+      : this.onFillHandle(x, y) ? "crosshair" : this.partAt(x, y) ? "pointer" : "default";
+    const title = y < HEADER_H ? "" : x < this.rowHeaderWidth() ? this.model.rowTitle(this.rowAt(y)) : this.waitTitle(x, y);
+    if (this.scroller.title !== title) this.scroller.title = title;
+  }
+
+  private pointAt(cell: Cell | null): void {
+    const was = this.pointed;
+    if (was?.r === cell?.r && was?.c === cell?.c) return;
+    this.pointed = cell;
+    if ([was, cell].some((p) => p && p.r >= 0 && p.c >= 0 && this.model.picks(p.r, p.c) === "always")) this.invalidate();
+  }
+
+  private waitTitle(x: number, y: number): string {
+    const c = this.colAt(x), r = this.rowAt(y);
+    const cell = c >= 0 && r >= 0 && r < this.displayRows() ? this.model.cell(r, c) : null;
+    const wrong = c >= 0 && r >= 0 ? this.model.problem(r, c) : undefined;
+    const note = c >= 0 && r >= 0 ? this.model.note(r, c) : undefined;
+    return wrong ? wrong : note ? note : cell?.about ? cell.about : cell?.waiting ? "Calculating" : cell?.stale ? "Old value. Waiting for the new result." : c >= 0 && r >= 0 ? this.agentAt(r, c)?.title ?? "" : "";
+  }
+
+  /** The control under a point in the cells: a header's caret, a checkbox, "Add column". */
+  private partAt(x: number, y: number): "caret" | "check" | "add" | "pick" | null {
+    if (y < HEADER_H || x < this.rowHeaderWidth()) return null;
+    const c = this.colAt(x), r = this.rowAt(y);
+    if (c < 0 || r < 0 || r >= this.displayRows()) return null;
+    const cell = this.model.cell(r, c);
+    const box = this.cellRect({ r, c });
+    if (this.showsPick(r, c) && x > box.x + box.w - PICK_W) return "pick";
+    if (!cell?.kind) return null;
+    if (cell.kind === "add") return "add";
+    if (cell.kind === "header") return x > box.x + box.w - CARET_W ? "caret" : null;
+    return Math.abs(x - (box.x + box.w / 2)) <= 10 && Math.abs(y - (box.y + box.h / 2)) <= 10 ? "check" : null;
   }
 
   private onMouseDown(e: MouseEvent): void {
@@ -759,11 +1040,20 @@ export class Grid {
     this.referencePicked = false;
     const { x, y } = this.point(e);
     const pickColumn = this.colAt(x), pickRow = this.rowAt(y);
-    if (this.isSheet() && y >= HEADER_H && x >= this.rowHeaderWidth() && pickColumn >= 0
+    if (y >= HEADER_H && x >= this.rowHeaderWidth() && pickColumn >= 0
       && this.handlers.referencePick?.({ r0: pickRow, r1: pickRow, c0: pickColumn, c1: pickColumn }, "start")) {
       this.referenceAnchor = { r: pickRow, c: pickColumn };
       this.referencePicked = true;
       return;
+    }
+    // A column's letter stands for the whole column in a formula being written.
+    if (y < HEADER_H && x >= this.rowHeaderWidth() && pickColumn >= 0 && this.resizeHandleAt(x, y) < 0) {
+      const whole = { r0: 0, r1: MAX_SHEET_ROWS - 1, c0: pickColumn, c1: pickColumn };
+      if (this.handlers.referencePick?.(whole, "start")) {
+        this.handlers.referencePick(whole, "end");
+        this.referencePicked = true;
+        return;
+      }
     }
     this.focus();
     const handle = this.resizeHandleAt(x, y);
@@ -776,7 +1066,8 @@ export class Grid {
       this.resizingRow = { row: rowHandle, startY: e.clientY, startH: this.rowHeight(rowHandle) };
       return;
     }
-    if (this.onFillHandle(x, y)) {
+    this.pressed = !!this.painted;
+    if (!this.painted && this.onFillHandle(x, y)) {
       const source = this.selection();
       this.fillDrag = { source, target: source };
       return;
@@ -786,12 +1077,6 @@ export class Grid {
     const r = this.rowAt(y);
     const last = Math.max(0, this.displayRows() - 1);
     if (y < HEADER_H && x >= rhw && c >= 0) {
-      const cell = this.cellRect({ r: 0, c });
-      if (!this.isSheet() && x > cell.x + cell.w - 22) {
-        if (this.handlers.headerFilter) this.handlers.headerFilter(c, e.clientX, e.clientY);
-        else this.handlers.headerMenu(c, e.clientX, e.clientY);
-        return;
-      }
       this.dragging = "cols";
       const anchorC = e.shiftKey ? this.anchor.c : c;
       this.select({ r: last, c }, { r: 0, c: anchorC }, false);
@@ -808,8 +1093,42 @@ export class Grid {
       return;
     }
     if (c < 0) return;
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && this.handlers.follow?.({ r, c })) return;
+    const part = e.shiftKey || this.painted ? null : this.partAt(x, y);
+    if (part) {
+      this.select({ r, c }, undefined, false);
+      if (part === "caret") this.openFilter(c);
+      else if (part === "pick") this.openPick({ r, c });
+      else if (part === "check") this.handlers.toggleCheck({ r, c });
+      else this.handlers.addColumn(c);
+      return;
+    }
     this.dragging = "cells";
     this.select({ r, c }, e.shiftKey ? this.anchor : { r, c }, false);
+  }
+
+  /** The cell under the pointer. */
+  private pointed: Cell | null = null;
+
+  /** Whether a cell shows the arrow of its list now. */
+  private showsPick(r: number, c: number): boolean {
+    const when = this.model.picks(r, c);
+    if (!when) return false;
+    if (r === this.active.r && c === this.active.c) return true;
+    // On filled cells and the one pointed at: not down a whole empty column.
+    return when === "always" && ((this.pointed?.r === r && this.pointed.c === c) || !!this.model.cell(r, c)?.text);
+  }
+
+  /** Offer the values of a cell's list under it. */
+  openPick(at: Cell): void {
+    const host = this.host.getBoundingClientRect(), b = this.cellRect(at);
+    this.handlers.pick(at, new DOMRect(host.left + Math.max(b.x, this.rowHeaderWidth()) * this.zoom, host.top + b.y * this.zoom, b.w * this.zoom, b.h * this.zoom));
+  }
+
+  /** Open the filter of Table column `c` under its header cell. */
+  private openFilter(c: number): void {
+    const host = this.host.getBoundingClientRect(), box = this.cellRect({ r: 0, c });
+    this.handlers.headerFilter(c, host.left + Math.max(box.x, this.rowHeaderWidth()) * this.zoom, host.top + (box.y + box.h) * this.zoom);
   }
 
   private onDrag(e: MouseEvent): void {
@@ -824,7 +1143,9 @@ export class Grid {
       const { x, y } = this.point(e);
       const c = this.colAt(Math.min(Math.max(x, this.rowHeaderWidth() + 1), this.width - 1));
       const r = Math.max(0, this.rowAt(Math.min(Math.max(y, HEADER_H + 1), this.height - 1)));
-      this.fillDrag.target = fillTarget(this.fillDrag.source, r, c < 0 ? this.fillDrag.source.c1 : c);
+      const source = this.fillDrag.source;
+      // A Table's column fills up and down, over its records: row 1 is its header.
+      this.fillDrag.target = this.inTable(source) ? fillTarget(source, Math.max(1, r), source.c0) : fillTarget(source, r, c < 0 ? source.c1 : c);
       this.invalidate();
       return;
     }
@@ -834,7 +1155,7 @@ export class Grid {
       return;
     }
     if (this.resizing) {
-      const w = Math.max(40, this.resizing.startW + (e.clientX - this.resizing.startX) / this.zoom);
+      const w = Math.max(MIN_COLUMN, this.resizing.startW + (e.clientX - this.resizing.startX) / this.zoom);
       this.widths[this.resizing.col] = w;
       this.layoutColumns();
       this.invalidate();
@@ -874,10 +1195,13 @@ export class Grid {
       this.resizingRow = null;
     }
     this.dragging = null;
+    if (this.pressed) { this.pressed = false; this.paintedAt = performance.now(); this.painted?.(); }
   }
+  /** The second click of a double click on a painted cell does not open it. */
+  private paintedAt = -Infinity;
 
   private onDoubleClick(e: MouseEvent): void {
-    if (this.referencePicked) return;
+    if (this.referencePicked || this.painted || performance.now() - this.paintedAt < 600) return;
     const { x, y } = this.point(e);
     const handle = this.resizeHandleAt(x, y);
     if (handle >= 0) {
@@ -889,7 +1213,7 @@ export class Grid {
       this.autoFitRow(rowHandle);
       return;
     }
-    if (y < HEADER_H || x < this.rowHeaderWidth()) return;
+    if (y < HEADER_H || x < this.rowHeaderWidth() || this.partAt(x, y)) return;
     this.startEdit();
   }
 
@@ -898,13 +1222,27 @@ export class Grid {
     e.preventDefault();
     if (y < HEADER_H) {
       const c = this.colAt(x);
-      if (c >= 0) this.handlers.headerMenu(c, e.clientX, e.clientY);
+      if (c < 0) return;
+      // The menu acts on the selection: a column outside it is selected first.
+      const s = this.selection();
+      if (c < s.c0 || c > s.c1) this.select({ r: Math.max(0, this.displayRows() - 1), c }, { r: 0, c }, false);
+      this.handlers.headerMenu(c, e.clientX, e.clientY);
     } else {
       const r = this.rowAt(y);
       const sel = this.selection();
       if (r < sel.r0 || r > sel.r1) this.select({ r, c: Math.max(0, this.colAt(x)) }, undefined, false);
       this.handlers.rowMenu(r, e.clientX, e.clientY);
     }
+  }
+
+  /** The context-menu key: the menu of the selected columns, else of the active cell and its row. */
+  openMenu(): void {
+    const { r, c } = this.active, entire = this.entire();
+    if (!entire) this.scrollIntoView(this.active);
+    const host = this.host.getBoundingClientRect(), origin = this.bodyOrigin(), box = this.cellRect(this.active);
+    const x = host.left + (entire === "rows" ? origin.x : Math.max(origin.x, box.x * this.zoom));
+    if (entire === "columns") this.handlers.headerMenu(c, x, host.top + origin.y);
+    else this.handlers.rowMenu(r, x, host.top + Math.max(origin.y, (box.y + box.h) * this.zoom));
   }
 
   /** Fit a column to texts measured in the grid font (S.05: the server sends the longest). */
@@ -923,70 +1261,124 @@ export class Grid {
   /** Fit a row to the largest font among its loaded cells (S.05). */
   autoFitRow(row: number): void {
     let size = 13;
-    for (let c = 0; c < this.widths.length && c < 200; c++) size = Math.max(size, Math.min(this.model.style?.(row, c)?.size ?? 13, 72));
+    for (let c = 0; c < this.widths.length && c < 200; c++) size = Math.max(size, Math.min(this.model.style(row, c)?.size ?? 13, 72));
     const h = Math.max(ROW_H, Math.ceil(size * 1.5 + 4));
     this.setRowSize(row, h);
     this.handlers.rowResized?.(row, h);
   }
 
-  private autoFit(col: number): void {
-    const cols = this.model.columns();
+  /** Fit a column to the cells of it that are on screen, a Table's header included. */
+  autoFit(col: number): void {
     const first = Math.max(0, this.rowAtContent(this.scrollY));
     const last = Math.min(this.model.rowCount() - 1, this.rowAtContent(this.scrollY + this.bodyHeight()));
-    this.ctx.font = `600 13px ${this.colors.ui}`;
-    let w = this.ctx.measureText(cols[col].name).width + 48;
-    this.ctx.font = `13px ${this.colors.ui}`;
+    const { ctx, colors } = this;
+    let w = 48;
+    const head = this.model.cell(0, col);
+    if (head?.kind === "header") {
+      ctx.font = `600 13px ${colors.ui}`;
+      w = ctx.measureText(head.text).width + HEADER_ROOM + (head.sort ? 14 : 0);
+      // Room for the column's label tag too, so a fitted header shows both (C1).
+      if (head.tag) { ctx.font = `500 11px ${colors.mono}`; w += ctx.measureText(head.tag).width + 14; }
+    }
+    ctx.font = `13px ${colors.ui}`;
     for (let r = first; r <= last; r++) {
-      let text: string | undefined;
-      if (this.isSheet() && this.model.cell) text = this.model.cell(r, col)?.text;
-      else {
-        const v = this.model.value(r, col);
-        if (v !== undefined) text = this.format(v, cols[col]);
-      }
-      if (text) w = Math.max(w, this.ctx.measureText(text).width + 20);
+      const text = r === 0 && head?.kind ? "" : this.model.cell(r, col)?.text;
+      if (text) w = Math.max(w, ctx.measureText(text).width + 20);
     }
     this.widths[col] = Math.min(600, Math.ceil(w));
     this.layoutColumns();
+    this.updateSpacer();
     this.handlers.columnResized(col, this.widths[col]);
     this.invalidate();
   }
 
+  /** A jump waiting for its answer, and the keys pressed meanwhile: they follow it. */
+  private jumping: Promise<void> | null = null;
+  private held: KeyboardEvent[] = [];
+
+  /** Ctrl/Cmd and an arrow: to the edge of the filled cells (`extend`: the selection's
+   *  active end goes there). */
+  private jump(dr: number, dc: number, extend: boolean): void {
+    const from = { ...this.active }, before = this.selection();
+    const land = (to: Cell) => {
+      if (dr) to.r = this.shownLine(to.r, Math.sign(dr), Math.max(this.model.rowCount(), this.displayRows()) - 1, (i) => this.rowHeight(i) === 0);
+      if (dc) to.c = this.shownLine(to.c, Math.sign(dc), this.widths.length - 1, (i) => this.widths[i] === 0);
+      this.select(to, extend ? this.anchor : to);
+    };
+    if (!this.handlers.jump) { land(this.model.edge(from, dr, dc)); return; }
+    // A lost connection must not hold the keyboard.
+    const late = new Promise<null>((done) => window.setTimeout(done, 1500, null));
+    this.jumping = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
+      this.jumping = null;
+      if (this.disposed) return;
+      // Not when the user selected something else meanwhile.
+      if (sameRange(before, this.selection()) && from.r === this.active.r && from.c === this.active.c) land(to ?? this.model.edge(from, dr, dc));
+      const keys = this.held;
+      this.held = [];
+      for (const e of keys) {
+        if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
+        else this.onKey(e);
+      }
+    });
+  }
+
   private onKey(e: KeyboardEvent): void {
+    if (this.jumping && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
+      // The browser's paste event waits by itself (see the listener).
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v" && !e.shiftKey) return;
+      this.held.push(e);
+      e.preventDefault();
+      return;
+    }
     // A note stays through modifier keys and the paste it may be waiting for.
     const pasteKey = (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v";
     if (this.note && !pasteKey && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) this.clearNote(true);
     if (this.editing) return;
+    if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) { e.preventDefault(); this.openMenu(); return; }
     if (this.handlers.command?.(e)) { e.preventDefault(); return; }
     const mod = e.metaKey || e.ctrlKey;
-    // Alt+↓ opens the column's filter, as in other spreadsheets.
-    if (e.altKey && e.key === "ArrowDown" && !this.isSheet() && this.handlers.headerFilter) {
+    if (this.painted && e.key === "Enter") { e.preventDefault(); this.painted(); return; }
+    // The painter's own listener ends it; the selection and a copied range stay.
+    if (this.painted && e.key === "Escape") return;
+    if (e.altKey && e.key === "ArrowDown" && this.model.picks(this.active.r, this.active.c)) {
       e.preventDefault();
-      this.handlers.headerFilter(this.active.c, -1, -1);
+      this.openPick({ ...this.active });
+      return;
+    }
+    // Alt+↓ opens the column's filter, as in other spreadsheets.
+    if (e.altKey && e.key === "ArrowDown" && this.model.cell(0, this.active.c)?.kind === "header") {
+      e.preventDefault();
+      this.openFilter(this.active.c);
       return;
     }
     const pageRows = Math.max(1, Math.floor(this.bodyHeight() / ROW_H) - 1);
     const lastRow = Math.max(0, this.model.rowCount() - 1);
     const lastCol = this.widths.length - 1;
-    const move = (dr: number, dc: number) => {
+    const move = (dr: number, dc: number, far = false) => {
+      if (far) { this.jump(dr, dc, e.shiftKey); return; }
       // Leave a merged cell from its far edge.
       const m = e.shiftKey ? undefined : this.mergeAt(this.active);
       let r = (m && dr > 0 ? m.r1 : this.active.r) + dr;
       let c = (m && dc > 0 ? m.c1 : this.active.c) + dc;
-      if (mod && dr) r = dr > 0 ? lastRow : 0;
-      if (mod && dc) c = dc > 0 ? lastCol : 0;
       if (dr) r = this.shownLine(r, Math.sign(dr), Math.max(lastRow, this.displayRows() - 1), (i) => this.rowHeight(i) === 0);
       if (dc) c = this.shownLine(c, Math.sign(dc), lastCol, (i) => this.widths[i] === 0);
       this.select({ r, c }, e.shiftKey ? this.anchor : { r, c });
     };
     switch (e.key) {
-      case "ArrowDown": move(1, 0); break;
-      case "ArrowUp": move(-1, 0); break;
-      case "ArrowLeft": move(0, -1); break;
-      case "ArrowRight": move(0, 1); break;
+      case "ArrowDown": move(1, 0, mod); break;
+      case "ArrowUp": move(-1, 0, mod); break;
+      case "ArrowLeft": move(0, -1, mod); break;
+      case "ArrowRight": move(0, 1, mod); break;
       case "PageDown": move(pageRows, 0); break;
       case "PageUp": move(-pageRows, 0); break;
-      case "Home": this.select(mod ? { r: 0, c: 0 } : { r: this.active.r, c: 0 }); break;
-      case "End": this.select(mod ? { r: lastRow, c: lastCol } : { r: this.active.r, c: lastCol }); break;
+      case "Home": case "End": {
+        const home = e.key === "Home", to = home ? { r: mod ? 0 : this.active.r, c: 0 } : mod ? this.model.lastUsed() : { r: this.active.r, c: lastCol };
+        // The first or last cell that is shown: typing must never reach a hidden one.
+        to.r = this.shownLine(to.r, home ? 1 : -1, Math.max(lastRow, this.displayRows() - 1), (i) => this.rowHeight(i) === 0);
+        to.c = this.shownLine(to.c, home ? 1 : -1, lastCol, (i) => this.widths[i] === 0);
+        this.select(to, e.shiftKey ? this.anchor : to);
+        break;
+      }
       case "Tab":
         // At the grid's edge Tab leaves the grid, so keyboard users are never trapped.
         if (e.shiftKey ? this.active.c === 0 : this.active.c >= lastCol) return;
@@ -1007,6 +1399,8 @@ export class Grid {
           this.handlers.copy(this.selection());
         } else if (mod && e.key.toLowerCase() === "a") {
           void this.contextSelectAll();
+        } else if (e.key === " " && !mod && !e.altKey && this.model.cell(this.active.r, this.active.c)?.kind === "check") {
+          this.handlers.toggleCheck({ ...this.active });
         } else if (!mod && !e.altKey && e.key.length === 1) {
           this.startEdit(e.key);
         } else {
@@ -1020,27 +1414,36 @@ export class Grid {
   clearSelection(): void {
     const s = this.selection();
     const cells = (s.r1 - s.r0 + 1) * (s.c1 - s.c0 + 1);
-    if (cells > 100_000) return;
-    const edits = [];
-    const cols = this.model.columns();
+    if (cells > CLEAR_LIMIT) { this.handlers.tooManyToClear(cells, CLEAR_LIMIT); return; }
+    const edits: GridEdit[] = [];
     for (let r = s.r0; r <= Math.min(s.r1, this.model.rowCount() - 1); r++)
-      for (let c = s.c0; c <= s.c1; c++) if (!cols[c].formula) edits.push({ r, c, value: null });
-    if (edits.length) this.handlers.commitEdits(edits);
+      for (let c = s.c0; c <= s.c1; c++) edits.push({ r, c, value: null });
+    if (edits.length) void this.handlers.commitEdits(edits);
   }
 
   private placeEditor(): void {
     if (!this.editing) return;
     const rect = this.cellRect(this.editing);
+    // It starts where its cell does and grows over the empty cells at its right, column by
+    // column; longer text scrolls inside it, and the formula bar shows all of it.
+    this.ctx.save();
+    this.ctx.font = `13px ${this.colors.ui}`;
+    const text = Math.ceil(this.ctx.measureText(this.editor.value).width) + 24;
+    this.ctx.restore();
+    const { r, c } = this.editing;
+    let width = rect.w;
+    if (!this.model.cell(r, c)?.owned) for (let k = c + 1; k < this.widths.length && width < text && rect.x + width < this.width && !this.model.cell(r, k); k++) width += this.widths[k];
+    width = Math.max(Math.min(rect.w, 40), Math.min(width, this.width - rect.x));
     Object.assign(this.editor.style, {
       left: `${rect.x * this.zoom}px`, top: `${rect.y * this.zoom}px`,
-      width: `${Math.max(rect.w, 120) * this.zoom}px`, height: `${rect.h * this.zoom}px`, fontSize: `${13 * this.zoom}px`,
+      width: `${width * this.zoom}px`, height: `${rect.h * this.zoom}px`, fontSize: `${13 * this.zoom}px`,
     });
   }
 
   private onEditorKey(e: KeyboardEvent): void {
     // Keys the editor handles must not bubble to the grid, which would treat the same
     // Enter as "start editing the next cell".
-    if (e.key === "F4" && this.isSheet() && !e.isComposing) { e.preventDefault(); e.stopPropagation(); applyReferenceLock(this.editor); }
+    if (e.key === "F4" && !e.isComposing) { e.preventDefault(); e.stopPropagation(); applyReferenceLock(this.editor); }
     else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); this.commitEditor(e.shiftKey ? -1 : 1, 0); }
     else if (e.key === "Tab") { e.preventDefault(); e.stopPropagation(); this.commitEditor(0, e.shiftKey ? -1 : 1); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); this.cancelEditor(); }
@@ -1051,6 +1454,7 @@ export class Grid {
     this.editing = null;
     this.editor.style.display = "none";
     this.focus();
+    this.handlers.editing?.(null);
   }
 
   private async commitEditor(dr: number, dc: number): Promise<void> {
@@ -1061,6 +1465,7 @@ export class Grid {
     const value = this.editor.value;
     const before = this.currentText(cell);
     this.focus();
+    this.handlers.editing?.(null);
     // Move first: keys pressed while the server confirms must not be overridden by a late
     // jump. A rejected value is reported by the handler and its cell is refreshed.
     if (dr || dc) {
@@ -1073,6 +1478,123 @@ export class Grid {
   }
 
   // --------------------------------------------------------------- drawing
+
+  /** Text wider than its column, in ordinary cells with empty neighbours at the right: the cell and
+   *  the last column its text reaches. Numbers, wrapped, merged and centred or right-aligned
+   *  cells stay in their column. Cells scrolled off at the left count too, for the part of
+   *  their text that is still in view. */
+  private spills(rows: number[], c0: number, c1: number, frozen: number, rowCount: number): Spill[] {
+    const { ctx, colors, widths } = this, cell = this.model.cell.bind(this.model);
+    const out: Spill[] = [];
+    const add = (r: number, from: number, to: number) => {
+      for (let c = from; c <= to; c++) {
+        if (!widths[c]) continue;
+        const it = cell(r, c);
+        if (!it?.text || it.align !== "left" || it.owned || it.kind) continue;
+        const st = this.model.style(r, c);
+        if (st?.wrap || st?.h === "center" || st?.h === "right") continue;
+        ctx.font = this.font(it, st);
+        const need = ctx.measureText(it.text).width + 8;
+        if (need <= widths[c] || (this.merges.length && this.mergeAt({ r, c }))) continue;
+        let end = c;
+        for (let k = c + 1, room = widths[c]; k <= to && room < need && cell(r, k) === null && !(this.merges.length && this.mergeAt({ r, c: k })); k++) {
+          room += widths[k];
+          end = k;
+        }
+        if (end > c && (c < frozen || end >= c0)) out.push({ r, c, end, width: need - 8 });
+      }
+    };
+    for (const r of rows) {
+      if (r >= rowCount) continue;
+      if (frozen) add(r, 0, frozen - 1);
+      // The nearest filled cell left of the view is the only one that can reach into it.
+      let from = c0;
+      if (cell(r, c0) === null) while (from > frozen && cell(r, --from) === null);
+      add(r, from, c1);
+    }
+    ctx.font = `13px ${colors.ui}`;
+    return out;
+  }
+
+  /** One spilling text, over the column lines it crosses; `left` and `top` are its pane's edges. */
+  private drawSpill(s: Spill, left: number, top: number, inset = 0): void {
+    const { ctx, colors } = this;
+    const x = this.columnX(s.c), y = this.rowY(s.r), h = this.rowHeight(s.r);
+    const right = this.columnX(s.end) + this.widths[s.end];
+    const st = this.model.style(s.r, s.c);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(Math.max(x, left), Math.max(y, top), right - 1 - Math.max(x, left), y + h - Math.max(y, top));
+    ctx.clip();
+    for (let k = s.c; k < s.end; k++) {
+      const own = this.model.style(s.r, k), next = this.model.style(s.r, k + 1);
+      const edge = Math.round(this.columnX(k) + this.widths[k]) - 1;
+      // Only where the text crosses it, and never a border someone drew.
+      if (edge > x + 8 + s.width || own?.borders?.includes("r") || next?.borders?.includes("l")) continue;
+      // `inset`: the outline of the active cell, at its right edge, gives way too.
+      const wide = inset && k === s.c ? inset : 1, off = wide > 1 ? wide : 0;
+      for (const fill of [colors.bg, own?.fill]) if (fill) { ctx.fillStyle = fill; ctx.fillRect(edge + 1 - wide, Math.round(y) + 1 + off, wide, h - 1 - 2 * off); }
+    }
+    const ty = textBaseline(st, y, h), cell = this.model.cell(s.r, s.c)!;
+    ctx.font = this.font(cell, st);
+    ctx.textAlign = "left";
+    const write = () => {
+      ctx.fillText(cell.text, x + 8, ty);
+      if (st) textLines(ctx, st, x + 8, ty, s.width, fontSize(st));
+    };
+    // Each cell it crosses may have a fill of its own.
+    const inks: string[] = [];
+    for (let k = s.c; k <= s.end; k++) inks.push(this.ink(cell, st, k === s.c ? st?.fill : this.model.style(s.r, k)?.fill));
+    if (inks.every((i) => i === inks[0])) { ctx.fillStyle = inks[0]; write(); }
+    else for (const [i, ink] of inks.entries()) {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(this.columnX(s.c + i), y, this.widths[s.c + i], h); ctx.clip();
+      ctx.fillStyle = ink;
+      write();
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  private font(cell: GridCell, st: CellStyle | undefined): string {
+    return cell.code ? `12px ${this.colors.mono}` : cellFont(st, this.colors.ui);
+  }
+
+  /** Where the active cell's padlock stands: on the side its value leaves free, or beside the
+   *  row's number when the value needs the whole cell. Never over the value. */
+  private lockPlace(): "left" | "right" | "gutter" | null {
+    const { r, c } = this.active;
+    if (this.quiet || !this.model.locked(r, c)) return null;
+    const cell = this.model.cell(r, c), st = this.model.style(r, c), box = this.activeBox();
+    const side = st?.h ?? cell?.align;
+    if (cell?.text) {
+      this.ctx.save();
+      this.ctx.font = this.font(cell, st);
+      const width = this.ctx.measureText(cell.text).width;
+      this.ctx.restore();
+      if (side === "center" ? box.w / 2 - width / 2 < LOCK_W + 2 : width + 8 + LOCK_W > box.w) return "gutter";
+    } else if (this.model.spark(r, c) || box.w < LOCK_W + 8) return "gutter";
+    return side === "right" ? "left" : "right";
+  }
+
+  private drawLock(left: number, mid: number, fill: string | undefined): void {
+    const { ctx, colors } = this;
+    ctx.save();
+    ctx.fillStyle = ctx.strokeStyle = readable(colors.muted, fill, colors.bg); ctx.lineWidth = 1.5;
+    ctx.fillRect(left, mid - 1, 10, 7);
+    ctx.beginPath(); ctx.moveTo(left + 2, mid - 1); ctx.lineTo(left + 2, mid - 3); ctx.arc(left + 5, mid - 3, 3, Math.PI, 0); ctx.lineTo(left + 8, mid - 1); ctx.stroke();
+    ctx.restore();
+  }
+
+  /** The colour of a cell's text on `fill`: the chosen one, red for an error, else the theme's,
+   *  quieter while a new result is calculated; always one that reads there. */
+  private ink(cell: GridCell, st: CellStyle | undefined, fill: string | undefined): string {
+    const { colors } = this;
+    // On the plain light sheet a colour stays exactly as it was picked.
+    if (st?.color && !fill && !cell.stale && isLight(colors.bg)) return st.color;
+    const error = cell.text.startsWith("#") && cell.align === "center";
+    return readable(st?.color ?? (error ? colors.danger : cell.stale ? colors.faint : colors.text), fill, colors.bg);
+  }
 
   private draw(): void {
     const { ctx, colors } = this;
@@ -1094,95 +1616,117 @@ export class Grid {
     let c1 = this.colAt(W - 1);
     if (c1 < 0) c1 = cols.length - 1;
     if (!cols.length) { c0 = 0; c1 = -1; }
-    if (rowCount > 0) this.model.ensure(first, Math.min(last, rowCount - 1), c0, Math.max(c0, c1));
-    if (rowCount > 0 && fr) this.model.ensure(0, Math.min(fr, rowCount) - 1, c0, Math.max(c0, c1));
-
     const frozen = this.frozenCount();
-    if (rowCount > 0 && frozen) this.model.ensure(first, Math.min(last, rowCount - 1), 0, frozen - 1);
+    const down = Math.min(last, rowCount - 1), frozenDown = Math.min(fr, rowCount) - 1;
+    const wanted = [
+      { r0: first, r1: down, c0, c1: Math.max(c0, c1) }, { r0: 0, r1: frozenDown, c0, c1: Math.max(c0, c1) },
+      { r0: first, r1: down, c0: 0, c1: frozen - 1 }, { r0: 0, r1: frozenDown, c0: 0, c1: frozen - 1 },
+    ];
+    this.model.ensure(cols.length ? wanted.filter((g) => g.r0 <= g.r1 && g.c0 <= g.c1) : []);
     const visible = [...Array.from({ length: Math.max(0, c1 - c0 + 1) }, (_, i) => c0 + i), ...Array.from({ length: frozen }, (_, i) => i)].filter((c) => (this.widths[c] ?? 0) > 0);
     ctx.fillStyle = colors.bg;
     ctx.fillRect(0, 0, W, H);
-    const sel = this.selection();
+    const sel = this.quiet ? { r0: -1, r1: -1, c0: -1, c1: -1 } : this.selection();
 
     // Body
-    const sheetCells = this.isSheet() ? this.model.cell?.bind(this.model) : undefined;
-    ctx.textBaseline = "middle";
+    const cells = this.model.cell.bind(this.model);
+    const tables = this.model.tables();
+    ctx.textBaseline = "alphabetic";
     ctx.font = `13px ${colors.ui}`;
+    const spills = this.spills(rowList, c0, c1, frozen, rowCount);
+    const bordered: { r: number; c: number; sides: string }[] = [], filled: { r: number; c: number; fill: string }[] = [], commented: { r: number; c: number; fill?: string }[] = [], noted: { r: number; c: number; fill?: string }[] = [], wrong: { r: number; c: number; fill?: string }[] = [], picks: { r: number; c: number; fill?: string }[] = [], stuck: { r: number; c: number; fill?: string; left: boolean }[] = [], agents: { r: number; c: number; fill?: string; shift: number }[] = [];
+    const near = this.agentCells.length ? new Set(visible.filter((c) => this.agentCells.some((m) => c >= m.span.c0 && c <= m.span.c1))) : null;
+    const spilling = new Set(spills.map((s) => `${s.r}:${s.c}`));
     for (const c of visible) {
-      const col = cols[c];
       const x = this.columnX(c);
       const w = this.widths[c];
-      const numeric = isNumericKind(col.kind);
       ctx.save();
       ctx.beginPath();
       ctx.rect(Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth()), HEADER_H, Math.max(0, x + w - Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth())), H - HEADER_H);
       ctx.clip();
       if (c < frozen) { ctx.fillStyle = colors.bg; ctx.fillRect(x, HEADER_H, w, H - HEADER_H); }
-      if (col.formula) {
-        ctx.fillStyle = colors.formulaBg;
-        ctx.fillRect(x, HEADER_H, w, H - HEADER_H);
-      }
       for (const r of rowList) {
         const y = this.rowY(r), rh = this.rowHeight(r);
-        if (r < fr) { ctx.fillStyle = col.formula ? colors.formulaBg : colors.bg; ctx.fillRect(x, y, w, rh); }
+        if (r < fr) { ctx.fillStyle = colors.bg; ctx.fillRect(x, y, w, rh); }
         if (r >= rowCount) continue;
-        if (sheetCells) {
-          const cell = sheetCells(r, c);
-          const st = this.model.style?.(r, c);
-          if (st?.fill) { ctx.fillStyle = st.fill; ctx.fillRect(x, y, w, rh); }
-          if (st?.borders) {
-            ctx.fillStyle = colors.text;
-            if (st.borders.includes("t")) ctx.fillRect(x, y, w, 1);
-            if (st.borders.includes("b")) ctx.fillRect(x, y + rh - 1, w, 1);
-            if (st.borders.includes("l")) ctx.fillRect(x, y, 1, rh);
-            if (st.borders.includes("r")) ctx.fillRect(x + w - 1, y, 1, rh);
+        const cell = cells(r, c);
+        const agent = near?.has(c) ? this.agentAt(r, c) : undefined;
+        if (cell?.kind === "header") { this.drawHeaderCell(cell, x, y, w, rh); if (agent) agents.push({ r, c, fill: colors.tableHead, shift: 0 }); continue; }
+        if (cell?.kind === "add") { this.drawAddCell(cell.text, x, y, w, rh); continue; }
+        const st = cell?.owned ? undefined : this.model.style(r, c);
+        const back = st?.fill ?? cell?.fill ?? (cell?.computed ? colors.formulaBg : undefined);
+        if (back) { ctx.fillStyle = back; ctx.fillRect(x, y, w, rh); }
+        // A whole column: a tint down to its last value, and the mark on its header.
+        if (agent?.column) { if (cell && !st?.fill) { ctx.fillStyle = colors.agentTint; ctx.fillRect(x, y, w, rh); } }
+        else if (agent) agents.push({ r, c, fill: back, shift: this.model.comment(r, c) ? 8 : 0 });
+        const bar = cell?.owned ? undefined : this.model.bar(r, c);
+        if (bar) {
+          // A tint with an edge where the number ends: the number is written over it in the
+          // usual ink. Under zero it is red and goes left, so not by colour alone.
+          const room = w - 5, zero = Math.round(x + 2 + room * bar.zero), end = Math.round(x + 2 + room * bar.end), minus = end < zero;
+          ctx.fillStyle = minus ? colors.danger : colors.accent;
+          ctx.globalAlpha = BAR_ALPHA;
+          ctx.fillRect(Math.min(zero, end), y + 3, Math.abs(end - zero), rh - 6);
+          ctx.globalAlpha = 1;
+          if (end !== zero) ctx.fillRect(minus ? end : end - 1, y + 3, 1, rh - 6);
+          if (bar.axis) { ctx.fillStyle = colors.axis; ctx.fillRect(zero, y, 1, rh); }
+        }
+        const spark = this.model.spark(r, c);
+        if (spark) drawSparkline(ctx, spark, { x, y, w, h: rh }, readable(colors.accentText, back, colors.bg), readable(colors.danger, back, colors.bg));
+        if (this.model.problem(r, c)) wrong.push({ r, c, fill: back });
+        const pick = this.showsPick(r, c);
+        if (pick) picks.push({ r, c, fill: back });
+        if (st?.fill || cell?.fill) filled.push({ r, c, fill: back! });
+        if (cell?.pending) {
+          // Amber waits to be sent, red goes or is in conflict. A bar at the cell's start, one for
+          // a whole new or deleted row; none under the outline of the active cell.
+          const red = cell.pending === "deleted" || cell.pending === "conflict", row = cell.pending === "new" || cell.pending === "deleted";
+          if (!back) {
+            ctx.globalAlpha = red ? 0.1 : 1;
+            ctx.fillStyle = red ? colors.danger : colors.waitTint;
+            ctx.fillRect(x, y, w, rh);
+            ctx.globalAlpha = 1;
           }
-          if (this.model.comment?.(r, c)) {
-            ctx.fillStyle = "#D97706";
-            ctx.beginPath(); ctx.moveTo(x + w - 7, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + 7); ctx.closePath(); ctx.fill();
+          if ((!row || tables.some((t) => t.c0 === c)) && (this.quiet || r !== this.active.r || c !== this.active.c)) {
+            ctx.fillStyle = red ? colors.danger : colors.wait;
+            ctx.fillRect(x, y + 1, 3, rh - 2);
           }
-          if (cell === undefined) {
-            if (c === c0) {
-              ctx.fillStyle = colors.placeholder;
-              ctx.fillRect(x + 8, y + 9, 24, 6);
-            }
-            continue;
+          if (cell.pending === "conflict") stuck.push({ r, c, fill: back, left: cell.align === "right" });
+        }
+        if (st?.borders) bordered.push({ r, c, sides: st.borders });
+        if (this.model.comment(r, c)) commented.push({ r, c, fill: back });
+        if (this.model.note(r, c)) noted.push({ r, c, fill: back });
+        if (cell === undefined || cell?.loading) {
+          // A bar where the text will be; one per row while ordinary cells load, most are empty.
+          if (cell || c === c0) {
+            const bar = cell ? Math.min(w - 16, 28 + ((r * 7 + c * 13) % 40)) : 24;
+            ctx.fillStyle = colors.placeholder;
+            ctx.fillRect(cell?.align === "right" ? x + w - 8 - bar : x + 8, Math.round(y + rh / 2) - 3, bar, 6);
           }
-          if (!cell || !cell.text) continue;
-          ctx.fillStyle = st?.color ?? (cell.text.startsWith("#") && cell.align === "center" ? colors.danger : colors.text);
-          const align: CanvasTextAlign = st?.h === "left" || st?.h === "center" || st?.h === "right" ? st.h : cell.align;
-          ctx.textAlign = align;
-          if (st) ctx.font = `${st.i ? "italic " : ""}${st.b ? "700 " : ""}${Math.min(st.size ?? 13, 20)}px ${colors.ui}`;
-          const tx = align === "right" ? x + w - 8 : align === "center" ? x + w / 2 : x + 8;
-          const ty = st?.v === "top" ? y + 9 : y + rh / 2 + 1;
-          ctx.fillText(cell.text, tx, ty);
-          if (st?.u || st?.s) {
-            const tw = Math.min(ctx.measureText(cell.text).width, w - 16);
-            const lx = align === "right" ? tx - tw : align === "center" ? tx - tw / 2 : tx;
-            ctx.fillRect(lx, st.u ? ty + 7 : ty, tw, 1);
-            if (st.u && st.s) ctx.fillRect(lx, ty, tw, 1);
-          }
-          if (st) ctx.font = `13px ${colors.ui}`;
           continue;
         }
-        const v = this.model.value(r, c);
-        if (v === undefined) {
-          ctx.fillStyle = colors.placeholder;
-          ctx.fillRect(x + 8, y + 9, Math.min(w - 16, 40 + ((r * 7 + c * 13) % 50)), 6);
-          continue;
+        if (cell?.stale && !cell.waiting) this.drawStale(x, y, rh, back);
+        if (!cell || !cell.text || spilling.has(`${r}:${c}`)) continue;
+        if (cell.kind === "check") { this.drawCheck(!!cell.on, x + w / 2, y + rh / 2); continue; }
+        ctx.fillStyle = this.ink(cell, st, back);
+        const align: CanvasTextAlign = st?.h === "left" || st?.h === "center" || st?.h === "right" ? st.h : cell.align;
+        ctx.textAlign = align;
+        const size = fontSize(st);
+        if (st || cell.code) ctx.font = this.font(cell, st);
+        const tx = align === "right" ? x + w - (pick ? PICK_W : 8) : align === "center" ? x + w / 2 : x + 8;
+        const ty = textBaseline(st, y, rh);
+        // A number cut at its column's edge would read as another number.
+        const text = cell.align === "right" ? fitNumber(ctx, cell.text, w - (pick ? PICK_W + 2 : 10), !cell.exact && !st?.num_fmt) : cell.text;
+        ctx.fillText(text, tx, ty);
+        if (cell.pending === "deleted") {
+          const tw = Math.min(ctx.measureText(text).width, w - 16);
+          ctx.fillRect(align === "right" ? tx - tw : align === "center" ? tx - tw / 2 : tx, Math.round(y + rh / 2), tw, 1);
         }
-        const background = this.model.color?.(v, col);
-        if (background) { ctx.fillStyle = background; ctx.fillRect(x, y, w, rh); }
-        const text = this.format(v, col);
-        if (!text) continue;
-        ctx.fillStyle = colors.text;
-        if (numeric || col.kind === "bool") {
-          ctx.textAlign = "right";
-          ctx.fillText(text, x + w - 8, y + rh / 2 + 1);
-        } else {
-          ctx.textAlign = "left";
-          ctx.fillText(text, x + 8, y + rh / 2 + 1);
+        if (st?.u || st?.s) {
+          const tw = Math.min(ctx.measureText(text).width, w - 16);
+          textLines(ctx, st, align === "right" ? tx - tw : align === "center" ? tx - tw / 2 : tx, ty, tw, size);
         }
+        if (st || cell.code) ctx.font = `13px ${colors.ui}`;
       }
       ctx.restore();
     }
@@ -1203,42 +1747,142 @@ export class Grid {
       ctx.lineTo(x, H);
     }
     ctx.stroke();
-    if (fr) {
-      ctx.fillStyle = colors.grid;
-      ctx.fillRect(0, HEADER_H + fh - 1, W, 2);
+    // A chosen fill covers the lines of its cell, so filled cells read as one area; the corner
+    // that marks a comment goes over both.
+    const inPane = (r: number, c: number, paint: () => void) => {
+      const left = c < frozen ? rhw : rhw + this.frozenWidth(), top = r < fr ? HEADER_H : HEADER_H + fh;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(left, top, W - left, H - top); ctx.clip();
+      paint();
+      ctx.restore();
+    };
+    for (const { r, c, fill } of filled) inPane(r, c, () => {
+      const { x, y, w, h } = this.cellRect({ r, c }), right = Math.round(x + w) - 1, top = Math.round(y);
+      for (const color of [colors.bg, fill]) {
+        ctx.fillStyle = color;
+        ctx.fillRect(right, top, 1, Math.round(h));
+        ctx.fillRect(Math.round(x), top, right - Math.round(x), 1);
+      }
+    });
+    for (const { r, c, fill } of commented) inPane(r, c, () => {
+      const { x, y, w } = this.cellRect({ r, c });
+      ctx.fillStyle = readable(colors.comment, fill, colors.bg);
+      ctx.beginPath(); ctx.moveTo(x + w - 7, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + 7); ctx.closePath(); ctx.fill();
+    });
+    // A note: a hollow corner, or a second one inside a comment's.
+    for (const { r, c, fill } of noted) inPane(r, c, () => {
+      const { x, y, w } = this.cellRect({ r, c });
+      ctx.strokeStyle = readable(colors.text, fill, colors.bg); ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x + w - 9.5, y + 0.5); ctx.lineTo(x + w - 1.5, y + 0.5); ctx.lineTo(x + w - 1.5, y + 8.5); ctx.closePath(); ctx.stroke();
+    });
+    // A value its rule does not allow: a corner at the bottom left, apart from the comment's.
+    for (const { r, c, fill } of wrong) inPane(r, c, () => {
+      const { x, y, h } = this.cellRect({ r, c });
+      ctx.fillStyle = readable(colors.danger, fill, colors.bg);
+      ctx.beginPath(); ctx.moveTo(x, y + h - 9); ctx.lineTo(x + 8, y + h - 1); ctx.lineTo(x, y + h - 1); ctx.closePath(); ctx.fill();
+    });
+    for (const { r, c, fill } of picks) inPane(r, c, () => {
+      const { x, y, w, h } = this.cellRect({ r, c }), cx = Math.round(x + w - 11), cy = Math.round(y + h / 2);
+      // Over text that ran under it.
+      ctx.fillStyle = colors.bg; ctx.fillRect(x + w - PICK_W + 2, y + 2, PICK_W - 4, h - 4);
+      if (fill) { ctx.fillStyle = fill; ctx.fillRect(x + w - PICK_W + 2, y + 2, PICK_W - 4, h - 4); }
+      ctx.strokeStyle = readable(colors.muted, fill, colors.bg); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(cx - 4, cy - 2); ctx.lineTo(cx, cy + 2); ctx.lineTo(cx + 4, cy - 2); ctx.stroke();
+    });
+    // A value in conflict: a mark on the side away from the value, so not by colour alone.
+    for (const { r, c, fill, left } of stuck) inPane(r, c, () => {
+      const { x, y, w, h } = this.cellRect({ r, c }), at = left ? x + 5 : x + w - 15;
+      ctx.fillStyle = fill ?? colors.bg; ctx.fillRect(at, y + 2, 11, h - 4);
+      ctx.fillStyle = readable(colors.danger, fill, colors.bg);
+      if (!fill) { ctx.globalAlpha = 0.1; ctx.fillRect(at, y + 2, 11, h - 4); ctx.globalAlpha = 1; }
+      const mid = Math.round(y + h / 2);
+      ctx.fillRect(at + 4, mid - 6, 2, 8);
+      ctx.fillRect(at + 4, mid + 4, 2, 2);
+    });
+    const lock = visible.includes(this.active.c) && rowList.includes(this.active.r) ? this.lockPlace() : null;
+    for (const { r, c, fill, shift } of agents) inPane(r, c, () => {
+      const { x, y, w } = this.cellRect({ r, c }), right = Math.round(x + w) - shift, top = Math.round(y);
+      ctx.fillStyle = readable(colors.agent, fill, colors.bg);
+      // A square, so that it is not taken for the triangle of a comment.
+      ctx.fillRect(right - 6, top, 6, 6);
+    });
+    // A Table's right edge, down to its last record, so its end shows without a box.
+    ctx.fillStyle = colors.headerLine;
+    for (const t of tables) {
+      if (!visible.includes(t.c1)) continue;
+      const end = t.lastRow > last ? H : Math.min(H, Math.round(this.rowY(t.lastRow) + this.rowHeight(t.lastRow)));
+      ctx.fillRect(Math.round(this.columnX(t.c1) + this.widths[t.c1]) - 1, HEADER_H, 1, Math.max(0, end - HEADER_H));
     }
+    for (const s of spills) this.drawSpill(s, s.c < frozen ? rhw : rhw + this.frozenWidth(), s.r < fr ? HEADER_H : HEADER_H + fh);
+    // Cell borders go over the grid lines, so a rule under several cells has no gaps.
+    for (const { r, c, sides } of bordered) {
+      const { x, y, w, h } = this.cellRect({ r, c });
+      const left = c < frozen ? rhw : rhw + this.frozenWidth(), top = r < fr ? HEADER_H : HEADER_H + fh;
+      ctx.save();
+      ctx.beginPath(); ctx.rect(left, top, W - left, H - top); ctx.clip();
+      ctx.fillStyle = colors.faint;
+      if (sides.includes("t")) ctx.fillRect(x, y, w, 1);
+      if (sides.includes("b")) ctx.fillRect(x, y + h - 1, w, 1);
+      if (sides.includes("l")) ctx.fillRect(x, y, 1, h);
+      if (sides.includes("r")) ctx.fillRect(x + w - 1, y, 1, h);
+      ctx.restore();
+    }
+    if (fr) {
+      ctx.fillStyle = colors.headerLine;
+      // On the line under the last frozen row, not beside it.
+      ctx.fillRect(0, HEADER_H + Math.round(fh), W, 1);
+    }
+    // The rule under a Table's header row.
+    ctx.fillStyle = colors.selBorder;
+    for (const t of tables) {
+      const y = Math.round(this.rowY(0) + this.rowHeight(0)) - 1;
+      if (y < HEADER_H) continue;
+      for (const c of visible) {
+        if (c < t.c0 || c > t.c1) continue;
+        const x = Math.max(this.columnX(c), c < frozen ? rhw : rhw + this.frozenWidth());
+        ctx.fillRect(x, y, Math.max(0, this.columnX(c) + this.widths[c] - x), 2);
+      }
+    }
+    // The selection is where the focus shows: 2 px while the grid (or its editor) has it, else 1 px.
+    const focus = document.activeElement, ring = this.host.contains(focus) || focus?.classList.contains("formula-input") ? 2 : 1;
+    // While something else has the focus, the selection is quieter in colour too.
+    const outlined = ring === 2 || !focus || focus === document.body ? colors.selBorder : colors.faint;
     const selTop = (r: number) => (r < fr ? HEADER_H : HEADER_H + fh);
 
     // Merged cells: one box with the top-left cell's value (S.05).
-    if (sheetCells && this.merges.length) {
+    if (this.merges.length) {
       ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
       for (const m of this.merges) {
         if (m.r0 > last || (m.r1 < first && m.r0 >= fr)) continue;
         const a = this.cellRect({ r: m.r0, c: m.c0 }), b = this.cellRect({ r: m.r1, c: m.c1 });
         const x = a.x, y = a.y, w = b.x + b.w - a.x, h = b.y + b.h - a.y;
         if (w <= 0 || h <= 0 || x > W || y > H || x + w < rhw || y + h < HEADER_H) continue;
-        const st = this.model.style?.(m.r0, m.c0);
+        const st = this.model.style(m.r0, m.c0);
         ctx.fillStyle = st?.fill ?? colors.bg;
         ctx.fillRect(x, y, w, h);
         ctx.strokeStyle = colors.grid; ctx.lineWidth = 1;
         ctx.strokeRect(Math.round(x) - 0.5, Math.round(y) - 0.5, Math.round(w), Math.round(h));
-        const cell = sheetCells(m.r0, m.c0);
+        const cell = cells(m.r0, m.c0);
         if (!cell?.text) continue;
         ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
-        ctx.fillStyle = st?.color ?? colors.text;
-        ctx.font = `${st?.i ? "italic " : ""}${st?.b ? "700 " : ""}${Math.min(st?.size ?? 13, 20)}px ${colors.ui}`;
+        if (cell.stale && !cell.waiting) this.drawStale(x, y, h, st?.fill);
+        ctx.fillStyle = this.ink(cell, st, st?.fill);
+        ctx.font = cellFont(st, colors.ui);
         const align: CanvasTextAlign = st?.h === "left" || st?.h === "center" || st?.h === "right" ? st.h : cell.align;
         ctx.textAlign = align;
         const tx = align === "right" ? x + w - 8 : align === "center" ? x + w / 2 : x + 8;
-        ctx.fillText(cell.text, tx, st?.v === "top" ? y + 9 : y + h / 2 + 1);
+        ctx.fillText(cell.text, tx, textBaseline(st, y, h));
         ctx.restore();
       }
       ctx.restore();
       ctx.font = `13px ${colors.ui}`;
     }
 
+    // One cell, or one merged cell, has a border and no tint.
+    const whole = this.merges.length ? this.mergeAt(this.active) : undefined;
+    const single = (sel.r0 === sel.r1 && sel.c0 === sel.c1) || (!!whole && sameRange(sel, whole));
     // Clip selection to each pane so scrolling cells cannot highlight frozen cells.
-    if (cols.length && frozen) {
+    if (cols.length && frozen && !this.quiet) {
       const y = this.rowY(sel.r0);
       const h = Math.max(0, this.rowY(sel.r1) + this.rowHeight(sel.r1) - y);
       for (const c of visible) {
@@ -1247,18 +1891,19 @@ export class Grid {
         ctx.save(); ctx.beginPath();
         const left = c < frozen ? rhw : rhw + this.frozenWidth();
         ctx.rect(left, selTop(sel.r0), W - left, H - selTop(sel.r0)); ctx.clip();
-        if (sel.r0 !== sel.r1 || sel.c0 !== sel.c1) { ctx.fillStyle = colors.selFill; ctx.fillRect(x, y, w, h); }
-        ctx.strokeStyle = colors.selBorder; ctx.lineWidth = 2; ctx.beginPath();
-        ctx.moveTo(x, y + 1); ctx.lineTo(x + w, y + 1); ctx.moveTo(x, y + h - 1); ctx.lineTo(x + w, y + h - 1);
-        if (c === sel.c0) { ctx.moveTo(x + 1, y); ctx.lineTo(x + 1, y + h); }
-        if (c === sel.c1) { ctx.moveTo(x + w - 1, y); ctx.lineTo(x + w - 1, y + h); }
+        if (!single) { ctx.fillStyle = colors.selFill; ctx.fillRect(x, y, w, h); }
+        ctx.strokeStyle = outlined; ctx.lineWidth = ring; ctx.beginPath();
+        const i = ring / 2;
+        ctx.moveTo(x, y + i); ctx.lineTo(x + w, y + i); ctx.moveTo(x, y + h - i); ctx.lineTo(x + w, y + h - i);
+        if (c === sel.c0) { ctx.moveTo(x + i, y); ctx.lineTo(x + i, y + h); }
+        if (c === sel.c1) { ctx.moveTo(x + w - i, y); ctx.lineTo(x + w - i, y + h); }
         ctx.stroke(); ctx.restore();
       }
-      const active = this.cellRect(this.active), left = this.active.c < frozen ? rhw : rhw + this.frozenWidth();
+      const active = this.activeBox(), left = this.active.c < frozen ? rhw : rhw + this.frozenWidth();
       ctx.save(); ctx.beginPath(); ctx.rect(left, selTop(this.active.r), W - left, H - selTop(this.active.r)); ctx.clip();
-      ctx.strokeStyle = colors.selBorder; ctx.lineWidth = 2; ctx.strokeRect(active.x + 1, active.y + 1, active.w - 2, active.h - 2); ctx.restore();
+      ctx.strokeStyle = outlined; ctx.lineWidth = ring; ctx.strokeRect(active.x + ring / 2, active.y + ring / 2, active.w - ring, active.h - ring); ctx.restore();
     }
-    if (cols.length && !frozen) {
+    if (cols.length && !frozen && !this.quiet) {
       const a = this.cellRect({ r: sel.r0, c: sel.c0 });
       const b = this.cellRect({ r: sel.r1, c: sel.c1 });
       const sx = a.x, sy = a.y, sw = b.x + b.w - a.x, sh = Math.max(0, b.y + b.h - a.y);
@@ -1266,30 +1911,128 @@ export class Grid {
       ctx.beginPath();
       ctx.rect(rhw, selTop(sel.r0), W - rhw, H - selTop(sel.r0));
       ctx.clip();
-      if (sel.r0 !== sel.r1 || sel.c0 !== sel.c1) {
+      if (!single) {
         ctx.fillStyle = colors.selFill;
         ctx.fillRect(sx, sy, sw, sh);
       }
-      ctx.strokeStyle = colors.selBorder;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(sx + 1, sy + 1, sw - 2, sh - 2);
-      const act = this.cellRect(this.active);
-      ctx.lineWidth = 2;
-      ctx.strokeRect(act.x + 1, act.y + 1, act.w - 2, act.h - 2);
+      ctx.strokeStyle = outlined;
+      ctx.lineWidth = ring;
+      ctx.strokeRect(sx + ring / 2, sy + ring / 2, sw - ring, sh - ring);
+      const act = this.activeBox();
+      ctx.strokeRect(act.x + ring / 2, act.y + ring / 2, act.w - ring, act.h - ring);
       ctx.restore();
     }
 
+    // The active cell's own text runs over its outline, as it runs over the column lines.
+    const spill = single && !this.quiet ? spills.find((s) => s.r === this.active.r && s.c === this.active.c) : undefined;
+    if (spill) this.drawSpill(spill, spill.c < frozen ? rhw : rhw + this.frozenWidth(), spill.r < fr ? HEADER_H : HEADER_H + fh, ring);
+
+    if (this.trace) {
+      const { at, reads, readBy } = this.trace;
+      ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
+      const near = Math.max(0, first - 200), far = last + 200;
+      const box = (x: Range) => {
+        const a = this.cellRect({ r: Math.max(x.r0, Math.min(near, x.r1)), c: Math.min(x.c0, cols.length - 1) }), b = this.cellRect({ r: Math.min(x.r1, Math.max(far, x.r0)), c: Math.min(x.c1, cols.length - 1) });
+        return { x: a.x, y: a.y, w: b.x + b.w - a.x, h: b.y + b.h - a.y, row: a.h };
+      };
+      type Box = ReturnType<typeof box>;
+      const home = box({ r0: at.r, c0: at.c, r1: at.r, c1: at.c });
+      // Along the lines between cells, in the 8 px that text leaves free at a cell's sides, so an
+      // arrow never crosses a value. It ends inside the edge of the cell the value goes to.
+      const arrow = (from: Box, to: Box) => {
+        const right = to.x >= from.x + from.w - 1, left = to.x + to.w <= from.x + 1;
+        const out = right ? from.x + from.w - 3 : from.x - 3 < rhw ? from.x + 3 : from.x - 3;
+        const enter = left ? to.x + to.w + 2 : to.x - 3 < rhw ? to.x + 3 : to.x - 3;
+        const goal = Math.round(to.y + to.row / 2), above = from.y + from.h <= to.y + 1, below = from.y >= to.y + to.h - 1;
+        const lane = Math.round(above ? to.y : to.y + to.h) - 0.5;
+        const start = above ? from.y + from.h - from.row / 2 : below ? from.y + from.row / 2 : goal;
+        const tip = left ? to.x + to.w - 1 : Math.max(enter, to.x) + 6, back = left ? tip + 6 : tip - 6;
+        ctx.beginPath(); ctx.arc(out, start, 2.5, 0, Math.PI * 2); ctx.fill();
+        ctx.beginPath(); ctx.moveTo(out, start);
+        // Neighbours in one row: straight across the line between them.
+        if (above || below || Math.abs(enter - out) > 12) { ctx.lineTo(out, lane); ctx.lineTo(enter, lane); }
+        ctx.lineTo(enter, goal); ctx.lineTo(back, goal); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(tip, goal); ctx.lineTo(back, goal - 4); ctx.lineTo(back, goal + 4); ctx.closePath(); ctx.fill();
+      };
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = ctx.fillStyle = colors.muted;
+      for (const [list, reading] of [[reads, true], [readBy, false]] as const) {
+        // Solid: it reads these. Dashed: these read it. The arrow points where the value goes.
+        for (const x of list) {
+          if (x.c0 >= cols.length) continue;
+          const b = box(x);
+          ctx.setLineDash(reading ? [] : [5, 3]);
+          ctx.strokeRect(b.x + 1, b.y + 1, b.w - 3, b.h - 3);
+          if (reading) arrow(b, home); else arrow(home, b);
+        }
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (lock === "left" || lock === "right") inPane(this.active.r, this.active.c, () => {
+      const { x, y, w, h } = this.activeBox();
+      this.drawLock(Math.round(lock === "left" ? x + 6 : x + w - 16), Math.round(y + h / 2), this.model.style(this.active.r, this.active.c)?.fill);
+    });
+
     // Reference outlines never fetch cells or change the active edit destination.
-    if (this.isSheet()) {
+    if (this.references.length) {
       ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
       for (const [i, ref] of this.references.entries()) {
         if (ref.c0 >= cols.length || ref.r1 < first || ref.r0 > last) continue;
-        const a = this.cellRect({ r: ref.r0, c: ref.c0 });
-        const b = this.cellRect({ r: ref.r1, c: Math.min(ref.c1, cols.length - 1) });
+        // Only as far as the screen: a dashed line down a million rows takes seconds to draw.
+        const a = this.cellRect({ r: Math.max(ref.r0, first - 1), c: ref.c0 });
+        const b = this.cellRect({ r: Math.min(ref.r1, last + 1), c: Math.min(ref.c1, cols.length - 1) });
         ctx.strokeStyle = colors.references[i % 4];
         ctx.lineWidth = 2; ctx.setLineDash([5, 3]);
         ctx.strokeRect(a.x + 2, a.y + 2, b.x + b.w - a.x - 4, b.y + b.h - a.y - 4);
+        // Which part of the formula it is, not by colour alone.
+        const name = this.references.length > 1 ? this.referenceNames[i] : undefined;
+        if (!name || ref.r0 < first - 1) continue;
+        ctx.setLineDash([]);
+        ctx.font = `600 10px ${colors.ui}`;
+        const tw = Math.ceil(ctx.measureText(name).width) + 8;
+        if (tw > b.x + b.w - a.x) continue;
+        ctx.fillStyle = colors.references[i % 4]; ctx.fillRect(a.x + 1, a.y + 1, tw, 13);
+        ctx.fillStyle = colors.bg; ctx.textAlign = "left";
+        ctx.fillText(name, a.x + 5, baseline(a.y + 1, a.y + 14, 10));
       }
+      ctx.font = `13px ${colors.ui}`;
+      ctx.restore();
+    }
+
+    // What a waiting change of an agent touches: blue, or red when it deletes, with its name.
+    let nameTag: (() => void) | null = null;
+    if (this.agentOutline && cols.length) {
+      const { ranges, name, danger } = this.agentOutline, color = danger ? colors.danger : colors.agent;
+      ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
+      for (const [i, s] of ranges.entries()) {
+        if (s.c0 >= cols.length || s.r0 > last || (s.r1 < first && s.r0 >= fr)) continue;
+        const a = this.cellRect({ r: s.r0 < fr ? s.r0 : Math.max(s.r0, first - 1), c: s.c0 }), b = this.cellRect({ r: Math.min(s.r1, last + 1), c: Math.min(s.c1, cols.length - 1) });
+        const w = b.x + b.w - a.x, h = b.y + b.h - a.y;
+        ctx.globalAlpha = 0.1; ctx.fillStyle = color; ctx.fillRect(a.x, a.y, w, h); ctx.globalAlpha = 1;
+        ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.strokeRect(a.x + 1, a.y + 1, w - 2, h - 2);
+        if (i) continue;
+        // The name stands on the outline.
+        ctx.font = `500 11px ${colors.ui}`;
+        const tw = Math.ceil(ctx.measureText(name).width) + 12, tx = Math.max(rhw, a.x), top = HEADER_H + (s.r0 < fr ? 0 : this.frozenHeight());
+        // No room above, or something written there: right of the outline, or at the end of its
+        // last row, so that no other row is covered.
+        const above = a.y - 18, end = Math.min(b.y + b.h, H), onHeader = this.model.tables().some((t) => s.c0 <= t.c1 && s.c1 >= t.c0) && above < this.rowY(0) + this.rowHeight(0);
+        const written = () => { for (let c = s.c0; c < cols.length && this.cellRect({ r: s.r0 - 1, c }).x < tx + tw; c++) if (this.model.cell(s.r0 - 1, c)?.text) return true; return false; };
+        const free = above >= top && !onHeader && !(s.r0 > 0 && written()), right = a.x + w + 2, beside = right + tw <= W;
+        const ty = free ? above : end - 21 < top ? null : beside ? Math.max(top, a.y + 3) : end - 21;
+        const write = (x: number, y: number) => {
+          ctx.font = `500 11px ${colors.ui}`;
+          ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, tw, 18, 3); ctx.fill();
+          ctx.fillStyle = danger ? colors.dangerText : colors.agentText; ctx.textAlign = "left";
+          ctx.fillText(name, x + 6, baseline(y, y + 18, 11));
+          ctx.font = `13px ${colors.ui}`;
+        };
+        if (ty === null) nameTag = () => write(Math.max(rhw, Math.min(tx, W - tw - 4)), Math.round((HEADER_H - 18) / 2));
+        else write(free ? tx : beside ? right : Math.max(rhw, Math.min(a.x + w, W) - tw - 3), ty);
+      }
+      ctx.font = `13px ${colors.ui}`;
       ctx.restore();
     }
 
@@ -1303,6 +2046,7 @@ export class Grid {
         ctx.strokeRect(a.x + 1.5, a.y + 1.5, b.x + b.w - a.x - 3, b.y + b.h - a.y - 3);
       };
       if (this.copied) outline(this.copied, [4, 3]);
+      if (this.paintSource) outline(this.paintSource, [2, 2]);
       if (this.fillDrag && !sameRange(this.fillDrag.source, this.fillDrag.target)) outline(this.fillDrag.target, [3, 2]);
       ctx.setLineDash([]);
       const h = this.fillHandleBox();
@@ -1313,22 +2057,34 @@ export class Grid {
       ctx.restore();
     }
 
-    // Row header
+    // Row header. A tick at the left edge marks the rows of a filtered or sorted Table: their
+    // numbers count the rows as they are shown.
+    const arranged = tables.reduce((n, t) => (t.filtered || t.sorted ? Math.max(n, t.lastRow) : n), 0);
     ctx.fillStyle = colors.headerBg;
     ctx.fillRect(0, HEADER_H, rhw, H - HEADER_H);
-    ctx.font = `12px ${colors.mono}`;
     ctx.textAlign = "right";
     for (const r of rowList) {
       const y = this.rowY(r), rh = this.rowHeight(r);
       if (r < fr) { ctx.fillStyle = colors.headerBg; ctx.fillRect(0, y, rhw, rh); }
-      if (r >= sel.r0 && r <= sel.r1) {
+      const on = r >= sel.r0 && r <= sel.r1;
+      if (on) {
         ctx.fillStyle = colors.activeHeader;
         ctx.fillRect(0, y, rhw, rh);
       }
-      ctx.fillStyle = r < rowCount ? colors.muted : colors.placeholder;
-      ctx.fillText(String(r + 1), rhw - 8, y + rh / 2 + 1);
+      ctx.font = `${on ? "600 " : ""}12px ${colors.ui}`;
+      ctx.fillStyle = on ? colors.accentText : colors.gutter;
+      ctx.fillText(String(r + 1), rhw - 8, rowBaseline(y, rh, 12));
+      const added = this.model.rowIsNew(r);
+      if (added) {
+        const mid = Math.round(y + rh / 2);
+        ctx.fillStyle = added === "filled" ? colors.waitText : colors.gutter;
+        ctx.fillRect(5, mid, 7, 1.5); ctx.fillRect(7.75, mid - 2.75, 1.5, 7);
+      }
+      if (lock === "gutter" && r === this.active.r) this.drawLock(5, Math.round(y + Math.min(rh, ROW_H) / 2), colors.activeHeader);
+      if (r > 0 && r <= arranged) { ctx.fillStyle = colors.accentText; ctx.fillRect(0, y, 2, rh); }
     }
-    ctx.strokeStyle = colors.grid;
+    ctx.strokeStyle = colors.headerLine;
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(rhw - 0.5, 0);
     ctx.lineTo(rhw - 0.5, H);
@@ -1337,60 +2093,254 @@ export class Grid {
     // Column header
     ctx.fillStyle = colors.headerBg;
     ctx.fillRect(0, 0, W, HEADER_H);
-    const sortBy = new Map(this.model.sort().map((s, i) => [s.column, { ...s, i }]));
-    const filtered = new Set(this.model.filters().map((f) => f.column));
-    const sheetMode = this.isSheet();
     for (const c of visible) {
       const col = cols[c];
       const x = this.columnX(c);
       const w = this.widths[c];
       if (c < frozen) { ctx.fillStyle = colors.headerBg; ctx.fillRect(x, 0, w, HEADER_H); }
-      if (c >= sel.c0 && c <= sel.c1) {
+      const on = c >= sel.c0 && c <= sel.c1;
+      if (on) {
         ctx.fillStyle = colors.activeHeader;
         ctx.fillRect(x, 0, w, HEADER_H);
       }
-      if (sheetMode) {
-        ctx.fillStyle = colors.muted;
-        ctx.font = `600 12px ${colors.ui}`;
-        ctx.textAlign = "center";
-        ctx.fillText(col.name, x + w / 2, HEADER_H / 2 + 1);
-        continue;
-      }
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth()), 0, Math.max(0, x + w - 22 - Math.max(x, c < frozen ? rhw : rhw + this.frozenWidth())), HEADER_H);
-      ctx.clip();
-      ctx.textAlign = "left";
-      ctx.fillStyle = colors.muted;
-      ctx.font = `11px ${colors.mono}`;
-      const glyph = col.formula ? "ƒ" : isNumericKind(col.kind) ? "#" : col.kind === "text" ? "Aa" : col.kind === "bool" ? "✓" : "◷";
-      ctx.fillText(glyph, x + 8, HEADER_H / 2 + 1);
-      ctx.fillStyle = colors.headerText;
-      ctx.font = `600 13px ${colors.ui}`;
-      let label = col.name;
-      const s = sortBy.get(col.name);
-      if (s) label += s.desc ? "  ↓" : "  ↑";
-      if (filtered.has(col.name)) label += "  ⧩";
-      ctx.fillText(label, x + 28, HEADER_H / 2 + 1);
-      ctx.restore();
-      ctx.fillStyle = colors.muted;
-      ctx.font = `11px ${colors.ui}`;
+      ctx.fillStyle = on ? colors.accentText : colors.gutter;
+      ctx.font = `${on ? 600 : 500} 12px ${colors.ui}`;
       ctx.textAlign = "center";
-      ctx.fillText("▾", x + w - 11, HEADER_H / 2 + 1);
+      ctx.fillText(col.name, x + w / 2, baseline(0, HEADER_H - 1, 12));
     }
-    ctx.strokeStyle = colors.grid;
+    ctx.strokeStyle = colors.headerLine;
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, HEADER_H - 0.5);
     ctx.lineTo(W, HEADER_H - 0.5);
+    ctx.stroke();
+    ctx.strokeStyle = colors.grid;
+    ctx.beginPath();
     for (const c of visible) {
       const x = Math.round(this.columnX(c) + this.widths[c]) - 0.5;
       ctx.moveTo(x, 0);
-      ctx.lineTo(x, HEADER_H);
+      ctx.lineTo(x, HEADER_H - 1);
     }
     ctx.stroke();
+    // The corner (it selects everything) names the Table the active cell is in, over columns
+    // scrolled under it.
     ctx.fillStyle = colors.headerBg;
     ctx.fillRect(0, 0, rhw - 1, HEADER_H - 1);
+    ctx.fillStyle = colors.headerLine;
+    ctx.fillRect(rhw - 1, 0, 1, HEADER_H);
+    const here = tables.find((t) => this.active.c >= t.c0 && this.active.c <= t.c1);
+    if (here && !this.quiet) this.drawTag(here, rhw);
+    (nameTag as (() => void) | null)?.();
   }
+
+  /** A Table's name in the corner, with a lock when its values come from elsewhere. */
+  private drawTag(t: GridTable, rhw: number): void {
+    const { ctx, colors } = this;
+    const w = Math.min(this.tagWidth(t), rhw - 9), x = Math.round((rhw - 1 - w) / 2), y = 3, h = HEADER_H - 7;
+    ctx.fillStyle = colors.accentSoft;
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, h / 2); ctx.fill();
+    ctx.fillStyle = colors.accentText;
+    let left = x + 8;
+    if (t.readOnly) {
+      const my = y + h / 2;
+      ctx.beginPath(); ctx.roundRect(left - 1, my - 1, 8, 6, 1.5); ctx.fill();
+      ctx.strokeStyle = colors.accentText; ctx.lineWidth = 1.25;
+      ctx.beginPath(); ctx.arc(left + 3, my - 1.5, 2.25, Math.PI, 0); ctx.stroke();
+      left += 11;
+    }
+    ctx.font = `600 12px ${colors.ui}`;
+    ctx.textAlign = "left";
+    ctx.fillText(fitText(ctx, t.name, x + w - 7 - left), left, baseline(y, y + h, 12));
+    ctx.font = `13px ${colors.ui}`;
+  }
+
+  /** A Table column's header: its kind, name, label tag, sort, and the caret or filter mark. */
+  private drawHeaderCell(cell: GridCell, x: number, y: number, w: number, h: number): void {
+    const { ctx, colors } = this;
+    ctx.fillStyle = colors.tableHead;
+    ctx.fillRect(x, y, w, h);
+    const mid = Math.round(y + h / 2), base = rowBaseline(y, h);
+    let right = x + w - CARET_W + 2;
+    // The kind's mark gives way when the name would be cut beside the sort arrow.
+    ctx.font = `600 13px ${colors.ui}`;
+    const glyph = w > 60 && !(cell.sort && ctx.measureText(cell.text).width > right - 14 - (x + 26));
+    if (glyph) drawGlyph(ctx, cell.glyph ?? "text", x + 8, mid, colors);
+    const left = x + (glyph ? 26 : 8);
+    if (cell.sort) {
+      right -= 14;
+      const up = cell.sort === "asc" ? -1 : 1;
+      ctx.strokeStyle = colors.accentText;
+      ctx.lineWidth = 1.5; ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(right + 7, mid - 4); ctx.lineTo(right + 7, mid + 4);
+      ctx.moveTo(right + 4, mid + up); ctx.lineTo(right + 7, mid + 4 * up); ctx.lineTo(right + 10, mid + up);
+      ctx.stroke();
+      ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+    }
+    // The label (C1), a small mono tag: name and tag share the cell, and when it is too narrow
+    // for both the tag gives way (the column menu still shows it).
+    const tag = cell.tag ?? "";
+    if (tag) {
+      ctx.font = `600 13px ${colors.ui}`;
+      const name = ctx.measureText(cell.text).width;
+      ctx.font = `500 11px ${colors.mono}`;
+      const tw = Math.ceil(ctx.measureText(tag).width) + 8;
+      if (right - tw - 6 - left >= Math.min(name, 40)) {
+        right -= tw + 6;
+        const tx = Math.round(right + 4), ty = mid - 8;
+        ctx.strokeStyle = colors.muted; ctx.lineWidth = 1;
+        if (tag === "RESTR") { ctx.fillStyle = colors.headerText; ctx.fillRect(tx, ty, tw, 16); }
+        else {
+          if (tag === "PUBLIC") ctx.setLineDash([2, 2]);
+          ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, 15);
+          ctx.setLineDash([]);
+        }
+        ctx.fillStyle = tag === "RESTR" ? colors.headerBg : colors.muted;
+        ctx.textAlign = "center";
+        ctx.fillText(tag, tx + tw / 2, baseline(ty, ty + 16, 11));
+      }
+    }
+    ctx.textAlign = "left";
+    ctx.fillStyle = colors.headerText;
+    ctx.font = `600 13px ${colors.ui}`;
+    ctx.fillText(fitText(ctx, cell.text, right - left), left, base);
+    ctx.font = `13px ${colors.ui}`;
+    const cx = x + w - 13;
+    if (cell.filtered) {
+      ctx.fillStyle = colors.accentSoft;
+      ctx.beginPath(); ctx.roundRect(cx - 8, mid - 9, 18, 18, 4); ctx.fill();
+      ctx.fillStyle = colors.accentText;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4, mid - 4.5); ctx.lineTo(cx + 6, mid - 4.5); ctx.lineTo(cx + 2.5, mid); ctx.lineTo(cx + 2.5, mid + 4.5);
+      ctx.lineTo(cx - 0.5, mid + 3); ctx.lineTo(cx - 0.5, mid); ctx.closePath(); ctx.fill();
+    } else {
+      ctx.strokeStyle = colors.muted;
+      ctx.lineWidth = 1.5; ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(cx - 3.5, mid - 1.5); ctx.lineTo(cx, mid + 2); ctx.lineTo(cx + 3.5, mid - 1.5);
+      ctx.stroke();
+      ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+    }
+  }
+
+  /** The quiet mark of a cell whose value is being calculated again: its bottom-left corner. */
+  private drawStale(x: number, y: number, h: number, fill: string | undefined): void {
+    const { ctx, colors } = this;
+    ctx.fillStyle = readable(colors.faint, fill, colors.bg);
+    const end = Math.round(y + h);
+    ctx.beginPath(); ctx.moveTo(x, end - 5); ctx.lineTo(x + 5, end); ctx.lineTo(x, end); ctx.closePath();
+    ctx.fill();
+  }
+
+  /** The quiet cell right of a Table's header that adds a column to it. */
+  /** A plus and its words; in a column too narrow for the words, the plus alone. */
+  private drawAddCell(text: string, x: number, y: number, w: number, h: number): void {
+    const { ctx, colors } = this;
+    const mid = Math.round(y + h / 2);
+    ctx.fillStyle = colors.faint;
+    if (w < 30 + ctx.measureText(text).width) {
+      const at = Math.round(x + w / 2);
+      ctx.fillRect(at - 4.5, mid - 1, 9, 1.5);
+      ctx.fillRect(at - 0.75, mid - 4.75, 1.5, 9);
+      return;
+    }
+    ctx.fillRect(x + 9, mid - 1, 9, 1.5);
+    ctx.fillRect(x + 12.75, mid - 4.75, 1.5, 9);
+    ctx.textAlign = "left";
+    ctx.fillText(text, x + 24, rowBaseline(y, h));
+  }
+
+  /** A true/false value: a 14 px box, filled with a tick when true. */
+  private drawCheck(on: boolean, cx: number, cy: number): void {
+    const { ctx, colors } = this;
+    const x = Math.round(cx) - 7, y = Math.round(cy) - 7;
+    ctx.beginPath();
+    if (on) {
+      ctx.roundRect(x, y, 14, 14, 3.5);
+      ctx.fillStyle = colors.checkFill;
+      ctx.fill();
+      ctx.strokeStyle = colors.checkMark;
+      ctx.lineWidth = 1.75; ctx.lineCap = "round"; ctx.lineJoin = "round";
+      ctx.beginPath(); ctx.moveTo(x + 3.75, y + 7.25); ctx.lineTo(x + 6, y + 9.5); ctx.lineTo(x + 10.25, y + 4.75); ctx.stroke();
+      ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+    } else {
+      ctx.roundRect(x + 0.75, y + 0.75, 12.5, 12.5, 3);
+      ctx.strokeStyle = colors.faint;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+  }
+}
+
+/** A column kind's mark, 12 px wide from `x`, around the middle line `mid`. */
+function drawGlyph(ctx: CanvasRenderingContext2D, kind: NonNullable<GridCell["glyph"]>, x: number, mid: number, colors: Palette): void {
+  ctx.strokeStyle = colors.muted;
+  ctx.lineWidth = 1.25; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (kind === "formula") {
+    ctx.fillStyle = colors.muted;
+    ctx.textAlign = "left";
+    ctx.font = `italic 500 13px ${colors.ui}`;
+    ctx.fillText("fx", x, baseline(mid - 6, mid + 6, 13));
+  } else if (kind === "text") {
+    ctx.moveTo(x + 1.5, mid - 2.5); ctx.lineTo(x + 1.5, mid - 4.5); ctx.lineTo(x + 10.5, mid - 4.5); ctx.lineTo(x + 10.5, mid - 2.5);
+    ctx.moveTo(x + 6, mid - 4.5); ctx.lineTo(x + 6, mid + 4.5);
+    ctx.moveTo(x + 4, mid + 4.5); ctx.lineTo(x + 8, mid + 4.5);
+  } else if (kind === "number") {
+    ctx.moveTo(x + 4.75, mid - 5); ctx.lineTo(x + 3.25, mid + 5);
+    ctx.moveTo(x + 8.75, mid - 5); ctx.lineTo(x + 7.25, mid + 5);
+    ctx.moveTo(x + 1.5, mid - 2); ctx.lineTo(x + 10.75, mid - 2);
+    ctx.moveTo(x + 1.25, mid + 2); ctx.lineTo(x + 10.5, mid + 2);
+  } else {
+    ctx.roundRect(x + 0.75, mid - 5.25, 10.5, 10.5, 2.5);
+    if (kind === "bool") { ctx.moveTo(x + 3.5, mid + 0.25); ctx.lineTo(x + 5.25, mid + 2); ctx.lineTo(x + 8.5, mid - 1.75); }
+    else { ctx.moveTo(x + 0.75, mid - 2); ctx.lineTo(x + 11.25, mid - 2); ctx.moveTo(x + 3.75, mid - 6.5); ctx.lineTo(x + 3.75, mid - 4); ctx.moveTo(x + 8.25, mid - 6.5); ctx.lineTo(x + 8.25, mid - 4); }
+  }
+  ctx.stroke();
+  ctx.lineCap = "butt"; ctx.lineJoin = "miter";
+}
+
+/** A text drawn past its own column `c`, up to the end of column `end`. */
+interface Spill { r: number; c: number; end: number; width: number }
+
+const fontSize = (st: CellStyle | undefined): number => Math.min(st?.size ?? 13, 20);
+const cellFont = (st: CellStyle | undefined, family: string): string => `${st?.i ? "italic " : ""}${st?.b ? "600 " : ""}${fontSize(st)}px ${family}`;
+
+function textBaseline(st: CellStyle | undefined, y: number, h: number): number {
+  // Aligned to the top: as in a row of the usual height.
+  return rowBaseline(y, st?.v === "top" ? Math.min(h, ROW_H) : h, fontSize(st));
+}
+
+/** Underline (2 px under the baseline) and strikethrough (through the small letters). */
+function textLines(ctx: CanvasRenderingContext2D, st: CellStyle, x: number, y: number, width: number, size: number): void {
+  if (st.u) ctx.fillRect(x, y + 2, width, 1);
+  if (st.s) ctx.fillRect(x, y - Math.round(size * 0.27), width, 1);
+}
+
+/** A number (or date) as drawn in `max` pixels: whole, with fewer decimals when it may be
+ *  `rounded`, or "###" when it does not fit; never cut. */
+function fitNumber(ctx: CanvasRenderingContext2D, text: string, max: number, rounded: boolean): string {
+  if (text.length * 10 <= max || ctx.measureText(text).width <= max) return text;
+  const m = rounded ? /^-?[\d,]+\.(\d+)$/.exec(text) : null;
+  if (m) {
+    const value = Number(text.replace(/,/g, "")), grouped = text.includes(",");
+    for (let d = Math.min(m[1].length - 1, 15); d >= 0; d--) {
+      const t = grouped ? value.toLocaleString("en-US", { maximumFractionDigits: d }) : value.toFixed(d).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
+      if (ctx.measureText(t).width <= max) return t;
+    }
+  }
+  return "#".repeat(Math.max(1, Math.floor(max / ctx.measureText("#").width)));
+}
+
+/** `text` as drawn in `max` pixels with the context's font: whole, or cut with an ellipsis. */
+function fitText(ctx: CanvasRenderingContext2D, text: string, max: number): string {
+  if (ctx.measureText(text).width <= max) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (ctx.measureText(text.slice(0, mid).trimEnd() + "…").width <= max) lo = mid; else hi = mid - 1;
+  }
+  return lo > 0 ? text.slice(0, lo).trimEnd() + "…" : "";
 }
 
 export function sameRange(a: Range, b: Range): boolean {

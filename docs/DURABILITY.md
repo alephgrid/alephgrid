@@ -25,7 +25,7 @@ send the same `mutation_id`: a mutation id found in the history is not applied a
 
 Revisions start at 0 and increase by exactly one per committed change, with no gaps. Every
 revision is announced to open connections in order, and table changes keep what undo needs in the
-same transaction as the change (`_rf_undo` and its row copies; the current storage format is 9). Overlapping
+same transaction as the change (`_rf_steps`, `_rf_undo` and its row copies; the current storage format is 14). Overlapping
 edits follow [COLLABORATION.md](COLLABORATION.md).
 
 ## What survives which failure

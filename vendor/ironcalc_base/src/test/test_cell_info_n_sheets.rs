@@ -31,7 +31,8 @@ fn arguments() {
     assert_eq!(model._get_text("A7"), *"#ERROR!");
 
     assert_eq!(model._get_text("A8"), *"1");
-    assert_eq!(model._get_text("A9"), *"#N/IMPL!");
+    // Not a reference (Alephgrid: a reference gives 1, its number of sheets)
+    assert_eq!(model._get_text("A9"), *"#VALUE!");
 }
 
 #[test]

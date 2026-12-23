@@ -972,6 +972,20 @@ fn stringify(
         }
         TableNameKind(value) => value.to_string(),
         DefinedNameKind((name, ..)) => name.to_string(),
+        // The name of a function given to another, `GROUPBY(A1:A9,B1:B9,SUM)`, has a mark in files
+        NamedVariableKind { name, id: None }
+            if export_to_excel
+                && !name.starts_with("_xl")
+                && language.functions.lookup(name).is_some() =>
+        {
+            match language.functions.lookup(name) {
+                Some(function) => format!(
+                    "_xleta.{}",
+                    function.to_localized_name(crate::language::get_default_language())
+                ),
+                None => name.to_string(),
+            }
+        }
         NamedVariableKind { name, id: _ } => name.to_string(),
         UnaryKind { kind, right } => match kind {
             OpUnary::Minus => {

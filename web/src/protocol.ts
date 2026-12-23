@@ -24,9 +24,130 @@ export type Reply =
 /** Pushed after connecting. */
 export type Hello = { event: "hello"; session: number; workbook: WorkbookMeta; revision: number; role: SpaceRole };
 
-export type Rule = { "kind": "one_of", values: Array<string>, } | { "kind": "between", min?: number, max?: number, } | { "kind": "required" };
+export type PublicVerification = { receipt: PublicReceipt, 
+/**
+ * The receipt's log entry, exactly the text hashed into the Merkle leaf
+ * (`tlog::leaf_entry`): sequence, time, kind, hash, and the salted fingerprint of the
+ * space, workbook and actor (the salt is not sent). v1 entries name those ids.
+ */
+leaf: string, 
+/**
+ * The latest published checkpoint.
+ */
+checkpoint?: PublicCheckpoint, 
+/**
+ * The leaf (`from` = seq - 1) in the tree of the latest checkpoint.
+ */
+inclusion?: PublicProof, 
+/**
+ * The first checkpoint that held the receipt, when older than the latest.
+ */
+first_checkpoint?: PublicCheckpoint, 
+/**
+ * From the first checkpoint to the latest: the log was only appended to since.
+ */
+consistency?: PublicProof, log_key?: PublicLogKey, witnesses: Array<PublicWitness>, witness_quorum: number, 
+/**
+ * The server sends sealed checkpoints to a public anchor (a time-stamping authority or
+ * OpenTimestamps). False: anchors are not configured, which the page says in words.
+ */
+anchors_configured: boolean, anchors: Array<PublicAnchor>, };
 
-export type Validation = { column: string, rule: Rule, };
+export type PublicReceipt = { hash: string, seq: number, at_ms: number, 
+/**
+ * The ledger's kind: `change` or `decision`.
+ */
+kind: string, 
+/**
+ * The kind in words: "Applied change", "Revert", "Decision: rejected".
+ */
+kind_text: string, 
+/**
+ * One sentence of what happened.
+ */
+summary: string, 
+/**
+ * The approval rule and how it was met, one sentence each.
+ */
+rule: Array<string>, 
+/**
+ * The approval rule's digest (its exact text, hashed), when one applied.
+ */
+rule_digest?: string, signer: PublicParty, proposer?: PublicParty, commit?: PublicCommit, names?: PublicNames, };
+
+export type PublicParty = { 
+/**
+ * `person`, `agent`, `rule`, `token`, `operator`, `server` or `other`.
+ */
+kind: string, 
+/**
+ * A stable label made with the server's keyed hash, e.g. `Person 7F3A-21C9`.
+ */
+label: string, };
+
+export type PublicCommit = { 
+/**
+ * `postgres`, `snowflake`, `bigquery`, `salesforce`.
+ */
+target: string, 
+/**
+ * The target's own id of the commit (a Postgres transaction id, a query or job id).
+ */
+commit_id?: string, 
+/**
+ * When the target committed it, by its own clock.
+ */
+committed_at?: string, 
+/**
+ * A log position at or after the commit (Postgres: the WAL position).
+ */
+log_position?: string, 
+/**
+ * How the server knows, in words.
+ */
+evidence: string, 
+/**
+ * What was written (`schema.table`): only when the space shows names.
+ */
+object?: string, };
+
+export type PublicNames = { workbook?: string, tables: Array<string>, rule?: string, };
+
+export type PublicCheckpoint = { size: number, at_ms: number, 
+/**
+ * The signed note, cosignature lines included, exactly as `/log/checkpoint` serves it.
+ */
+note: string, cosigned_by: Array<PublicCosigner>, };
+
+export type PublicCosigner = { witness: string, at_ms: number, };
+
+export type PublicProof = { from: number, size: number, proof: Array<string>, };
+
+export type PublicLogKey = { origin: string, 
+/**
+ * C2SP verifier key: `origin+keyid+base64(0x01 || key)`.
+ */
+verifier_key: string, };
+
+export type PublicWitness = { name: string, 
+/**
+ * C2SP verifier key: `name+keyid+base64(0x04 || key)`.
+ */
+key: string, };
+
+export type PublicAnchor = { 
+/**
+ * `rfc3161` or `opentimestamps`.
+ */
+kind: string, service: string, state: string, size: number, digest: string, at_ms: number, };
+
+export type Rule = { "kind": "one_of", values: Array<string>, } | { "kind": "between", min?: number, max?: number, } | { "kind": "whole", min?: number, max?: number, } | { "kind": "date", min?: string, max?: string, } | { "kind": "text", min?: number, max?: number, contains?: string, } | { "kind": "required" };
+
+export type Validation = { column: string, rule: Rule, 
+/**
+ * Allow what breaks the rule; it is counted and shown, not refused.
+ */
+warn?: boolean, };
 
 export type ValidationReport = { rules: Array<Validation>, 
 /**
@@ -69,7 +190,7 @@ plan: Array<string>,
  */
 errors: Array<[string, number]>, };
 
-export type Aggregate = "count" | "sum" | "average" | "min" | "max";
+export type Aggregate = "count" | "sum" | "average" | "min" | "max" | "count_distinct";
 
 export type Pivot = { column: string, values: Array<string | null>, };
 
@@ -111,9 +232,17 @@ export type ReplacePreview = { matches: number, sample: QueryResult, };
 
 export type ReplaceOutcome = { table: string, rows: number, undo_revision: number, };
 
-export type DisplayKind = "general" | "number" | "percent" | "date" | "datetime";
+export type DisplayKind = "general" | "number" | "percent" | "currency" | "date" | "datetime";
 
-export type DisplayFormat = { kind: DisplayKind, decimals: number, locale: string, timezone: string, };
+export type DisplayFormat = { kind: DisplayKind, decimals: number, locale: string, timezone: string, 
+/**
+ * A number without marks between its thousands (`1234.5`): the code `0`, not `#,##0`.
+ */
+plain?: boolean, 
+/**
+ * The symbol of a currency format, `$` when absent.
+ */
+symbol?: string, };
 
 export type Condition = "greater" | "less" | "equal" | "empty";
 
@@ -122,6 +251,8 @@ export type ColorRule = { column: string, condition: Condition, value: number, c
 export type Presentation = { hidden: Array<string>, frozen: number, formats: { [key in string]: DisplayFormat }, rules: Array<ColorRule>, };
 
 export type ResultType = "number" | "text" | "boolean";
+
+export type ArgumentType = "any" | "number" | "text" | "boolean" | "date";
 
 export type RuntimeIdentity = { 
 /**
@@ -147,7 +278,13 @@ export type Limits = { timeout_ms: number, cpu_ms: number, memory_bytes: number,
  */
 workers: number, };
 
-export type FunctionDefinition = { name: string, kind: FunctionKind, arguments: Array<string>, source: string, documentation: string, tests: Array<FunctionTest>, dependencies: { [key in string]: number }, 
+export type FunctionDefinition = { name: string, kind: FunctionKind, arguments: Array<string>, 
+/**
+ * What each argument takes, in the order of `arguments`; empty when none is declared.
+ * Python and SQL functions get each value converted to its type. Formula functions get
+ * what the caller passes: there the types only document the function.
+ */
+argument_types?: Array<ArgumentType>, source: string, documentation: string, tests: Array<FunctionTest>, dependencies: { [key in string]: number }, 
 /**
  * Python: what the function returns (required).
  */
@@ -203,6 +340,11 @@ columns: Array<FunctionUseColumn>,
  * Active versions of other workbook functions that call it, and the version they call.
  */
 dependents: Array<FunctionDependent>, 
+/**
+ * Everything else that calls it: saved queries, checks, key figures and Tables made
+ * from a query, as a message names them.
+ */
+others: Array<string>, 
 /**
  * The Python runtime this server has: a Python version published with another one
  * cannot compute here.
@@ -416,11 +558,39 @@ parent?: string, };
 
 export type SortBy = { column: number, desc?: boolean, };
 
-export type SheetColorRule = { area: CellArea, condition: string, value: string, color: string, };
+export type SheetColorRule = { area: CellArea, condition: string, value: string, color: string, scale?: ColorScale, bar?: DataBar, };
 
 export type SheetRules = { colors: Array<SheetColorRule>, validations: Array<SheetValidation>, };
 
-export type SheetValidation = { area: CellArea, list?: Array<string>, min?: number, max?: number, };
+export type SheetValidation = { area: CellArea, 
+/**
+ * Left out in older files: a list or a number, by what is given.
+ */
+kind?: RuleKind, 
+/**
+ * The allowed values of a list.
+ */
+list?: Array<string>, 
+/**
+ * Cells that hold the allowed values of a list, as they are now.
+ */
+from?: ListCells, 
+/**
+ * The least and the most: of a number, a date (its day number) or the length of a text.
+ */
+min?: number, max?: number, 
+/**
+ * Words a text has to contain.
+ */
+contains?: string, 
+/**
+ * Mark what breaks the rule instead of refusing it.
+ */
+warn?: boolean, 
+/**
+ * What to say when a value breaks the rule.
+ */
+message?: string, };
 
 export type SheetChart = { 
 /**
@@ -434,7 +604,269 @@ data: CellArea,
 /**
  * Top-left cell the chart is placed at, and its size in grid pixels.
  */
-row: number, column: number, width: number, height: number, };
+row: number, column: number, width: number, height: number, 
+/**
+ * How it is drawn beyond its kind; what is left out is automatic.
+ */
+options?: ChartOptions, 
+/**
+ * A grouped Table the chart reads instead of `data`.
+ */
+source?: ChartSource, };
+
+export type ChartOptions = { subtitle?: string, 
+/**
+ * Written after values.
+ */
+unit?: string, stacking?: Stacking, legend?: LegendPlace, 
+/**
+ * Whether the value axis starts at zero. Left out, it does for bars, columns and areas,
+ * whose size is what is read, and is fitted to the values for lines and scatter.
+ */
+zero?: boolean, 
+/**
+ * Ends of the value axis, as typed: they win over `zero`.
+ */
+min?: number, max?: number, 
+/**
+ * The column of `data` that holds the categories.
+ */
+category?: number, 
+/**
+ * A logarithmic value axis.
+ */
+log?: boolean, 
+/**
+ * Numbers over the bars.
+ */
+labels?: boolean, 
+/**
+ * Series left out, by position.
+ */
+hidden?: Array<number>, 
+/**
+ * Names given to the series, by position; an empty one keeps the name in the data.
+ */
+names?: Array<string>, 
+/**
+ * Series of a mixed chart drawn as lines, by position; the others are bars. Left out, all
+ * but the first are lines. An empty list says that none is.
+ */
+lines?: Array<number>, 
+/**
+ * Series read on the right axis, by position. Left out, the chart chooses.
+ */
+right?: Array<number>, right_min?: number, right_max?: number, 
+/**
+ * Written after the values of the right axis.
+ */
+right_unit?: string, 
+/**
+ * How many buckets a histogram has, or how wide each is (which wins). Left out, automatic.
+ */
+bins?: number, bin_size?: number, };
+
+export type Buckets = { 
+/**
+ * Where the first one starts, and how wide each is.
+ */
+from: number, size: number, 
+/**
+ * How many numbers are in each.
+ */
+counts: Array<number>, 
+/**
+ * The smallest and the largest number.
+ */
+low: number, high: number, 
+/**
+ * Every number is a whole one.
+ */
+whole: boolean, };
+
+export type ColorScale = { low: ScalePoint, mid?: ScalePoint, high: ScalePoint, };
+
+export type ScalePoint = { at: ScaleAt, 
+/**
+ * For `number`, `percent` and `percentile`.
+ */
+value?: number, color: string, };
+
+export type ScaleAt = "lowest" | "highest" | "number" | "percent" | "percentile";
+
+export type DataBar = { 
+/**
+ * The numbers with no bar and with a full one. Left out: zero or the lowest, the highest.
+ */
+low?: number, high?: number, };
+
+export type RuleScale = { 
+/**
+ * Which colour rule, by position.
+ */
+rule: number, low: number, mid?: number, high: number, };
+
+export type RuleKind = "list" | "number" | "whole" | "date" | "text";
+
+export type ListCells = { sheet_id: number, area: CellArea, };
+
+export type RuleList = { values: Array<string>, 
+/**
+ * There are more than fit.
+ */
+more: boolean, };
+
+export type SheetLocks = { 
+/**
+ * The whole sheet: its cells, its rows and columns, and the records of its Tables.
+ */
+sheet: boolean, 
+/**
+ * Cells of a locked sheet that stay open.
+ */
+open?: Array<CellArea>, 
+/**
+ * Locked cells of a sheet that is not.
+ */
+ranges?: Array<LockedCells>, };
+
+export type SheetOutline = { rows: Array<LineGroup>, columns: Array<LineGroup>, };
+
+export type CellLink = { row: number, column: number, 
+/**
+ * An address, or `#` and a place in this workbook.
+ */
+target: string, 
+/**
+ * Made by a formula (`HYPERLINK`): change the formula, not the link.
+ */
+computed: boolean, };
+
+export type CellNote = { row: number, column: number, text: string, };
+
+export type ImagePlace = { row: number, column: number, width: number, height: number, alt: string, in_cell: boolean, };
+
+export type SheetImage = { 
+/**
+ * Unique within the sheet.
+ */
+image: string, 
+/**
+ * The file it shows (see `image_data`).
+ */
+file: string, row: number, column: number, 
+/**
+ * The size in grid pixels. Inside a cell the cell's size counts instead.
+ */
+width: number, height: number, 
+/**
+ * What it shows, for people who cannot see it.
+ */
+alt: string, in_cell: boolean, };
+
+export type ImageFile = { 
+/**
+ * `png`, `jpeg`, `gif` or `webp`.
+ */
+kind: string, data: string, };
+
+export type CellPlace = { sheet: number, row: number, column: number, };
+
+export type GoalSought = { 
+/**
+ * The number to write, or the nearest that was found.
+ */
+value: number, 
+/**
+ * What the formula gives with it.
+ */
+result: number, 
+/**
+ * Whether the result is the goal.
+ */
+found: boolean, 
+/**
+ * What the changing cell holds now, if a number.
+ */
+before?: number, };
+
+export type SparkKind = "line" | "bars" | "win_loss";
+
+export type Sparkline = { row: number, column: number, data: CellArea, kind: SparkKind, };
+
+export type DrawnSparkline = { values: Array<number | null>, row: number, column: number, data: CellArea, kind: SparkKind, };
+
+export type SheetTrace = { reads: Array<TracePlace>, read_by: Array<TracePlace>, 
+/**
+ * Tables and columns of Tables it reads, as formulas write them.
+ */
+reads_tables: Array<string>, 
+/**
+ * Calculated columns that read it, as `table[column]`.
+ */
+read_by_tables: Array<string>, 
+/**
+ * More formulas read it than are listed.
+ */
+more: boolean, };
+
+export type TracePlace = { sheet: number, area: CellArea, 
+/**
+ * The formula of the first of them, or its value.
+ */
+text: string, };
+
+export type Repeats = { "in": "table", table: string, columns: Array<string>, } | { "in": "cells", sheet: number, area: CellArea, columns: Array<number>, header: boolean, };
+
+export type RepeatCount = { rows: number, repeated: number, 
+/**
+ * The first few of them, from the top.
+ */
+pairs: Array<RepeatPair>, };
+
+export type RepeatPair = { removed: number | null, kept: number | null, 
+/**
+ * What is in the columns that make them the same.
+ */
+values: Array<string>, };
+
+export type SplitPlace = { "in": "table", table: string, column: string, } | { "in": "cells", sheet: number, area: CellArea, header?: boolean, };
+
+export type SplitBy = { "by": "delimiter", text: string, merge: boolean, } | { "by": "widths", at: Array<number>, };
+
+export type SplitPreview = { parts: number, rows: Array<Array<string>>, 
+/**
+ * What the columns are called when the call names none: empty for cells without a header.
+ */
+names: Array<string>, 
+/**
+ * Filled cells right of the column that the split writes over.
+ */
+replaces: number, };
+
+export type LineGroup = { 
+/**
+ * First row or column, from 0.
+ */
+start: number, count: number, collapsed: boolean, };
+
+export type LockedCells = { area: CellArea, 
+/**
+ * Why, for whoever runs into it.
+ */
+note?: string, };
+
+export type LockedSheet = { sheet: number, locks: SheetLocks, };
+
+export type RuleProblem = { row: number, column: number, why: string, };
+
+export type Stacking = "none" | "stacked" | "percent";
+
+export type LegendPlace = "auto" | "top" | "right" | "bottom" | "none";
+
+export type ChartSource = { table: string, groups: Array<string>, measures: Array<Measure>, filters: Array<Filter>, };
+
+export type SummaryPlaced = { sheet: SheetInfo, area: CellArea, };
 
 export type SheetMatches = { sheet: number, name: string, matches: number, };
 
@@ -536,11 +968,15 @@ download: string, file_name: string, rows: number, bytes: number,
  */
 revision: number, };
 
-export type ExportFormat = "csv" | "csv_excel" | "parquet" | "json";
+export type ExportFormat = "csv" | "csv_excel" | "parquet" | "json" | "arrow";
 
 export type Align = "left" | "right" | "center";
 
-export type SheetInfo = { index: number, name: string, 
+export type SheetInfo = { index: number, 
+/**
+ * The sheet's stable id: it stays when sheets are moved, renamed or deleted.
+ */
+id: number, name: string, 
 /**
  * Used range, 0-based exclusive bounds.
  */
@@ -562,21 +998,246 @@ frozen_rows: number,
 /**
  * The tab's colour, `#RRGGBB` (S.07).
  */
-color?: string, };
+color?: string, 
+/**
+ * The tables in this sheet, left to right. Only the list of all sheets (`sheets`) has
+ * them; replies about one sheet leave the field out, meaning nothing about them.
+ */
+tables?: Array<SheetTableInfo>, };
+
+export type SheetTable = { 
+/**
+ * The table's name, in formulas and in SQL.
+ */
+table: string, 
+/**
+ * The sheet's stable id.
+ */
+sheet_id: number, 
+/**
+ * The sheet's index now, as in [`crate::SheetInfo::index`].
+ */
+sheet: number, 
+/**
+ * First column (zero-based).
+ */
+column: number, 
+/**
+ * Always [`HEADER_ROW`].
+ */
+header_row: number, 
+/**
+ * Every column of the table in display order, hidden ones included.
+ */
+columns: Array<string>, view: ViewSpec, 
+/**
+ * Goes up each time the view changes.
+ */
+view_rev: number, source: TableSource, };
+
+export type SheetTableInfo = { name: string, 
+/**
+ * Sheet column of the first column shown (zero-based); the header is in row 0 and the
+ * record at view position `p` in row `p + 1`.
+ */
+column_start: number, 
+/**
+ * The columns shown, in display order: `columns[i]` is sheet column `column_start + i`.
+ */
+columns: Array<Column>, 
+/**
+ * The names of every column in display order, hidden ones included.
+ */
+column_order: Array<string>, 
+/**
+ * The table's shared view. `fetch`, `view_info`, `stats`, `find_in_view` and changes to
+ * rows take it like the id of an opened view, on the connection that was sent it. Changes
+ * that address rows by position also need `view_rev`.
+ */
+view_id: number, 
+/**
+ * The sort, filters and hidden columns everyone sees the table with.
+ */
+view: ViewSpec, 
+/**
+ * Goes up each time the view changes; send it as `base_view_rev` with `table_view_set`.
+ */
+view_rev: number, 
+/**
+ * Records the filters keep (see `filter_failed`).
+ */
+row_count: number, 
+/**
+ * Records in the table.
+ */
+total_rows: number, source: TableSource, 
+/**
+ * The filters could not be applied; `row_count` is then every record, and reading the
+ * rows says why.
+ */
+filter_failed: boolean, };
+
+export type SheetTableBlock = { table: string, 
+/**
+ * The table's shared view, as [`SheetTableInfo::view_id`].
+ */
+view_id: number, 
+/**
+ * The view these records were read under.
+ */
+view_rev: number, 
+/**
+ * Sheet column of the first value of each row.
+ */
+column_start: number, 
+/**
+ * The names of the columns read, when the range includes the header row (row 0).
+ */
+header?: Array<string>, 
+/**
+ * Sheet row of the first record: `records.row_start + 1`.
+ */
+row_start: number, 
+/**
+ * The records, by view position and by the view's shown columns. Empty past the last one.
+ */
+records: RowBlock, 
+/**
+ * Records the filters keep: the last one is in sheet row `row_count`.
+ */
+row_count: number, };
+
+export type CalculatedColumn = { table: string, column: string, 
+/**
+ * The formula as the column keeps it, with its `=`.
+ */
+formula: string, 
+/**
+ * The column is new; otherwise its formula changed.
+ */
+added: boolean, 
+/**
+ * The records it computes.
+ */
+rows: number, };
+
+export type TableSource = { kind: TableSourceKind, 
+/**
+ * The file's name, or the linked table's name at its source; may be empty.
+ */
+label: string, 
+/**
+ * The rows are the source's: people cannot change them here (`drafts.rs` enforces it).
+ */
+read_only: boolean, 
+/**
+ * What people type is kept and sent to the source when they say so (`drafts.rs`).
+ */
+write_back: boolean, 
+/**
+ * When the rows were last read from the source, in milliseconds since 1970.
+ */
+refreshed_at?: number, };
+
+export type TableSourceKind = "workbook" | "file" | "query" | "connected";
 
 export type SheetBlock = { row_start: number, 
 /**
- * `rows[i][j]` is `null` for empty cells.
+ * `rows[i][j]` is the cell in sheet column `column_start + j`, `null` when empty.
  */
 rows: (SheetCell | null)[][], 
 /**
  * As [`SheetInfo::layout`]: the layout these addresses were read at.
  */
-layout: number, 
+layout: number, column_start: number, 
 /**
- * Cells of this block whose style is not the default (S.01), empty cells included.
+ * Cells of this block whose style is not the default (S.01), empty cells included, by
+ * their row and column in the sheet.
  */
-styles?: Array<StyledCell>, };
+styles?: Array<StyledCell>, 
+/**
+ * Cells of this block, as `[row, column]` in the sheet, that show an earlier result
+ * while a new one is calculated (see `recalc.rs`).
+ */
+stale?: Array<[number, number]>, 
+/**
+ * Numbers their text does not tell exactly (a format rounds or dresses them), as
+ * `[row, column, number]`: colour rules and bars go by them.
+ */
+numbers?: Array<[number, number, number]>, };
+
+export type GridRange = { row: number, column: number, rows: number, columns: number, };
+
+export type AreaRead = { 
+/**
+ * The rectangle read: the one asked for, without the rows and columns past the last used
+ * ones. It has no rows when nothing is in the rectangle.
+ */
+range: GridRange, 
+/**
+ * The parts of Tables in the rectangle, left to right.
+ */
+tables: Array<SheetTableBlock>, 
+/**
+ * The ordinary cells; empty under a Table.
+ */
+cells: SheetBlock, 
+/**
+ * The numbers the ordinary cells hold, row by row like `cells.rows`: `null` for text,
+ * booleans, errors and empty cells.
+ */
+numbers: Array<Array<number | null>>, 
+/**
+ * The workbook's revision all of it was read at.
+ */
+revision: number, };
+
+export type AreaStats = { 
+/**
+ * Cells that are not empty; a Table's header cells count as text.
+ */
+count: number, 
+/**
+ * Cells that hold a number, dates not among them.
+ */
+numbers: number, 
+/**
+ * Exact unless a value or the total is too large for that. A number, or its text when a
+ * number would lose digits. Absent when there are no numbers; so are the ones below.
+ */
+sum?: CellValue, avg?: number, min?: CellValue, max?: CellValue, 
+/**
+ * Cells that hold a date or a time. They are not added up.
+ */
+dates: number, 
+/**
+ * The first and the last of them, as day numbers.
+ */
+earliest?: number, latest?: number, };
+
+export type EdgeDirection = "up" | "down" | "left" | "right";
+
+export type AreaEdge = { row: number, column: number, 
+/**
+ * Nothing more is filled that way: the jump goes to the edge of the grid.
+ */
+end: boolean, };
+
+export type AreaWritten = { edit: EditOutcome, 
+/**
+ * The sheet after the write.
+ */
+sheet: SheetInfo, };
+
+export type ViewRecords = { ids: number[], 
+/**
+ * As [`crate::ViewInfo::generation`].
+ */
+generation: number, 
+/**
+ * The shared view's revision; absent for a view someone opened for themselves.
+ */
+view_rev?: number, };
 
 export type SheetInput = { row: number, column: number, 
 /**
@@ -637,11 +1298,11 @@ formula?: string, };
 
 export type Imported = { "kind": "table", table: TableInfo, } | { "kind": "sheets", sheets: Array<SheetInfo>, warnings: Array<string>, };
 
-export type SpaceRole = "viewer" | "editor" | "owner";
+export type SpaceRole = "viewer" | "auditor" | "editor" | "owner";
 
 export type OrgRole = "member" | "admin";
 
-export type Cap = "view" | "query" | "export" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute";
+export type Cap = "view" | "query" | "export" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute" | "decide" | "audit";
 
 export type AuthMode = "local" | "accounts";
 
@@ -657,7 +1318,22 @@ publish_role: SpaceRole,
  * Whether Python functions may run for its workbooks (phase 8); organization admins
  * turn it off.
  */
-python: boolean, };
+python: boolean, 
+/**
+ * The least role that decides on what agents propose here: `owner` (default) or
+ * `editor` (docs/AUTH_ARCHITECTURE.md §7.4).
+ */
+decide_role: SpaceRole, 
+/**
+ * Whether the person an agent acts for may approve that agent's proposals (off by
+ * default: separation of duties; owners turn it on, audited).
+ */
+allow_self_approval: boolean, 
+/**
+ * Whether the public receipt page (`/verify/r/<hash>`) names the workbook, its tables
+ * and the approval rule (off by default; owners turn it on, audited).
+ */
+public_receipt_names: boolean, };
 
 export type PublicUser = { id: string, email: string, name: string, instance_admin: boolean, disabled: boolean, 
 /**
@@ -681,11 +1357,86 @@ user?: PublicUser, };
 
 export type Token = { id: string, name: string, space_id: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, };
 
+export type Label = "public" | "internal" | "confidential" | "restricted";
+
+export type Mask = "null" | "hash" | "last4";
+
+export type ColumnLabel = { table: string, column: string, label: Label, mask: Mask, author: string, updated_at: number, };
+
+export type MaskedColumn = { table: string, column: string, 
+/**
+ * Its label, or the highest label among the columns its formula reads.
+ */
+label: Label, mask: Mask, 
+/**
+ * Masked because its formula reads a masked column (its own label is readable); such a
+ * column is always masked as NULL.
+ */
+inherited: boolean, };
+
 export type AgentConnection = { id: string, name: string, space_id: string, 
 /**
  * Workbooks it may read; absent: every workbook of the space.
  */
-workbooks?: Array<string>, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, };
+workbooks?: Array<string>, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, 
+/**
+ * `pat` (a token made in the UI), later `oauth`, `key`; `assistant`: the built-in one,
+ * which no token opens.
+ */
+kind: string, 
+/**
+ * What it may do: `read`, `propose` (docs/AUTH_ARCHITECTURE.md §7.2). There is no
+ * `write` scope: whether a change applies at once is the policy's decision.
+ */
+scopes: Array<string>, 
+/**
+ * The person it acts for (a user id); absent for connections made in local mode.
+ */
+on_behalf_of?: string, 
+/**
+ * Why it is suspended (the person lost access or was disabled); a suspended connection is
+ * refused until it is revoked or its person regains access.
+ */
+suspended_reason?: string, 
+/**
+ * The highest column label it may read (docs/GOVERNED_SCALE_PLAN.md, C1); columns above
+ * it reach the agent masked.
+ */
+max_label: Label, 
+/**
+ * Rows its reads may return per day (UTC); absent: the server's default; 0: no limit.
+ */
+read_rows_per_day?: number, 
+/**
+ * Bytes its reads may return per day (UTC); absent: the server's default; 0: no limit.
+ */
+read_bytes_per_day?: number, };
+
+export type AgentReadUsage = { 
+/**
+ * Start of the day counted, in milliseconds since the epoch (UTC midnight).
+ */
+day_start_ms: number, rows: number, bytes: number, 
+/**
+ * Read calls counted.
+ */
+reads: number, rows_budget: number, bytes_budget: number, 
+/**
+ * The budget is used up: further reads are refused until the day ends.
+ */
+exhausted: boolean, 
+/**
+ * When the alert for today was sent, if it was.
+ */
+alerted_at?: number, };
+
+export type SessionListing = { id: string, created_at: number, expires_at: number, auth_time: number, last_seen: number, amr: string, ua_label?: string, 
+/**
+ * The session this listing was asked from.
+ */
+current: boolean, };
+
+export type Risk = "read" | "propose" | "write" | "destructive";
 
 export type AgentActivity = { at_ms: number, tool: string, workbook?: string, ok: boolean, 
 /**
@@ -768,7 +1519,283 @@ summary: string,
 /**
  * Present for table changes that can be taken back (see `undo`).
  */
-undo?: UndoState, };
+undo?: UndoState, 
+/**
+ * The step of the undo log this change made, undid or redid, while it is kept.
+ */
+step?: HistoryStep, };
+
+export type HistoryStep = { step: number, label: string, 
+/**
+ * The step is in force now.
+ */
+done: boolean, 
+/**
+ * This entry is the latest that made, undid or redid it: offer to undo (`done`) or redo
+ * the step here.
+ */
+current: boolean, 
+/**
+ * Why it cannot be undone.
+ */
+blocked?: string, };
+
+export type StepInfo = { step: number, 
+/**
+ * What it did, to follow "Undo": `sort`, `paste`, `add column`.
+ */
+label: string, actor?: string, 
+/**
+ * The agent that made it for its actor.
+ */
+agent?: string, run?: string, at_ms: number, 
+/**
+ * The latest revision that made, undid or redid it.
+ */
+last: number, 
+/**
+ * In force; false once it was undone.
+ */
+done: boolean, 
+/**
+ * Why it cannot be undone.
+ */
+blocked?: string, 
+/**
+ * The change as the history words it.
+ */
+summary: string, };
+
+export type StepList = { undo: StepInfo | null, redo: StepInfo | null, steps: Array<StepInfo>, };
+
+export type StepOutcome = { step: number, label: string, 
+/**
+ * `undo` or `redo`.
+ */
+kind: UndoKind, 
+/**
+ * Tables whose rows, columns or view it changed.
+ */
+tables: Array<string>, 
+/**
+ * Of those, the ones whose sort, filters or hidden columns changed.
+ */
+views: Array<string>, 
+/**
+ * Columns were added, deleted, renamed or put in another order, or a formula changed.
+ */
+columns: boolean, 
+/**
+ * It changed ordinary cells, comments, charts or rules of sheets.
+ */
+sheets: boolean, 
+/**
+ * Sheets were added, removed, renamed or moved, or a table was renamed.
+ */
+tabs: boolean, 
+/**
+ * Table rows deleted, restored or changed.
+ */
+rows: number, 
+/**
+ * The table whose rows were part of it.
+ */
+table?: string, 
+/**
+ * The agent that made the step, when one did: people are told whose step went.
+ */
+agent?: string, };
+
+export type SheetEffect = { 
+/**
+ * Cells that hold something else than before.
+ */
+cells: number, 
+/**
+ * Of those, the ones that were filled (cleared cells included).
+ */
+overwritten: number, 
+/**
+ * Cells whose format was set.
+ */
+formatted: number, 
+/**
+ * Records added to Tables.
+ */
+rows_added: number, rows_deleted: number, columns_deleted: number, sheets_deleted: number, charts_deleted: number, 
+/**
+ * In words, to list: what was added, changed and deleted.
+ */
+added: Array<string>, changed: Array<string>, deleted: Array<string>, 
+/**
+ * Why it could not be undone as one step; absent when it can.
+ */
+not_undoable?: string, places: Array<EffectPlace>, 
+/**
+ * The first changed cells.
+ */
+samples: Array<CellSample>, };
+
+export type EffectPlace = { sheet: string, range?: string, };
+
+export type CellSample = { sheet: string, 
+/**
+ * `B7`.
+ */
+cell: string, before: string, after: string, };
+
+export type AssistantOff = "server" | "workbook";
+
+export type AssistantKey = { provider: string, last4: string, model: string, created_at: number, };
+
+export type AssistantModel = { id: string, name: string, 
+/**
+ * What it is good for, in a few words.
+ */
+about: string, };
+
+export type AssistantProvider = { id: string, name: string, 
+/**
+ * Where a person makes a key.
+ */
+key_page: string, models: Array<AssistantModel>, };
+
+export type AssistantSettings = { 
+/**
+ * The server allows the assistant.
+ */
+on: boolean, key?: AssistantKey, providers: Array<AssistantProvider>, };
+
+export type AssistantStepState = "running" | "done" | "waiting" | "failed";
+
+export type AssistantItem = { "kind": "person", id: number, text: string, } | { "kind": "answer", id: number, text: string, } | { "kind": "step", id: number, tool: string, state: AssistantStepState, label?: string, sheet?: string, range?: string, table?: string, 
+/**
+ * The query it ran.
+ */
+sql?: string, 
+/**
+ * Why it failed.
+ */
+problem?: string, 
+/**
+ * The change it made, or the one that waits.
+ */
+step?: number, changeset?: string, } | { "kind": "notice", id: number, text: string, problem: boolean, };
+
+export type AssistantState = { off?: AssistantOff, key?: AssistantKey, 
+/**
+ * The person may change this workbook, so the assistant is offered the tools that do.
+ */
+writes: boolean, 
+/**
+ * The assistant's agent connection, once there is one: its steps in the feed carry it.
+ */
+connection?: string, running: boolean, items: Array<AssistantItem>, };
+
+export type AssistantUpdate = { "change": "item", item: AssistantItem, } | { "change": "text", id: number, text: string, } | { "change": "running", running: boolean, } | { "change": "reload" };
+
+export type AssistantSql = { sql?: string, 
+/**
+ * What it assumed, or why there is no query.
+ */
+note?: string, 
+/**
+ * The query does not run as it is: why.
+ */
+problem?: string, };
+
+export type AssistantLook = { sheet?: string, range?: string, };
+
+export type AgentFeed = { steps: Array<AgentStep>, waiting: Array<AgentWaiting>, stopped: Array<AgentStopped>, writing: AgentWriting, };
+
+export type AgentStep = { step: number, 
+/**
+ * The agent's words for it.
+ */
+label: string, 
+/**
+ * The agent as people read it.
+ */
+agent: string, connection?: string, run?: string, 
+/**
+ * Who the agent worked for, or who approved the change.
+ */
+actor?: string, at_ms: number, 
+/**
+ * Whether a person approved it first.
+ */
+approved: boolean, 
+/**
+ * Whether that person is the one who asks.
+ */
+approved_by_you: boolean, 
+/**
+ * The person's name, where people have one.
+ */
+approved_by?: string, 
+/**
+ * Taken back since.
+ */
+undone: boolean, 
+/**
+ * `step_undo` can take it back now.
+ */
+can_undo: boolean, 
+/**
+ * Why it can never be taken back.
+ */
+blocked?: string, 
+/**
+ * The change as the history words it.
+ */
+summary: string, 
+/**
+ * What changed (without cell values).
+ */
+effect?: SheetEffect, 
+/**
+ * Free text its run had read, which can carry instructions (a person looks closer).
+ */
+taint: Array<string>, };
+
+export type AgentWaiting = { changeset: string, title: string, 
+/**
+ * Why it waits, or what the agent said about it.
+ */
+reason: string, agent: string, connection?: string, run?: string, at_ms: number, 
+/**
+ * Free text its run read (a reviewer looks closer).
+ */
+taint: Array<string>, tables: Array<AgentTableChange>, 
+/**
+ * What it does to cells, sheets, columns and charts, with the first cells before and after.
+ */
+sheet_effect?: SheetEffect, };
+
+export type AgentTableChange = { table: string, inserted: number, updated: number, deleted: number, 
+/**
+ * The deleted records as runs of ids (first and last), all of them; empty when there are
+ * too many runs to name.
+ */
+deleted_records?: [number, number][], };
+
+export type AgentStopped = { connection: string, agent: string, by: string, at_ms: number, };
+
+export type AgentWriting = { mode: AgentWriteMode, 
+/**
+ * Filled cells one person's agents may overwrite in ten minutes without a person's
+ * approval (at most 1,000).
+ */
+limit: number, 
+/**
+ * What changes do after the agent read free text. Always in an answer; left out of a
+ * request, it stays as it is.
+ */
+when_tainted?: TaintedWrites, };
+
+export type AgentWriteMode = "direct" | "wait";
+
+export type TaintedWrites = "apply" | "wait";
 
 export type UndoState = { table: string, kind: UndoKind, 
 /**
@@ -849,13 +1876,62 @@ export type WorkbookPatch = { name?: string,
  */
 space?: string, starred?: boolean, };
 
-export type Event = { "event": "cells_changed", table: string, origin: number, revision: number, } | { "event": "table_changed", table: string, origin: number, revision: number, } | { "event": "tables_changed", origin: number, revision: number, } | { "event": "sheet_changed", sheet: number | null, origin: number, revision: number, } | { "event": "views_changed", table: string, origin: number, revision: number, } | { "event": "queries_changed", origin: number, revision: number, } | { "event": "workbook_deleted", origin: number, } | { "event": "workbook_closed", reason: string, } | { "event": "resync", revision?: number, } | { "event": "committed", origin: number, revision: number, } | { "event": "access_revoked", reason: string, } | { "event": "role_changed", role: SpaceRole, } | { "event": "progress", request: number, percentage: number, };
+export type PreviewCell = { 
+/**
+ * What an ordinary cell shows, or the value of a table's cell.
+ */
+value: CellValue, 
+/**
+ * The kind of a table's column; absent in ordinary cells.
+ */
+kind?: Kind, 
+/**
+ * A table's header cell.
+ */
+head?: boolean, align?: Align, style?: CellStyle, };
 
-export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "xlsx_compatibility" } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, generation?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, generation?: number, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_count: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, } | { "op": "edit_comment", sheet: number, comment: string, text: string, } | { "op": "resolve_comment", sheet: number, comment: string, resolved: boolean, } | { "op": "delete_comment", sheet: number, comment: string, } | { "op": "sheet_border", sheet: number, area: CellArea, kind: string, weight: string, layout?: number, } | { "op": "sheet_sort", sheet: number, area: CellArea, by: Array<SortBy>, header?: boolean, layout?: number, } | { "op": "sheet_charts", sheet: number, } | { "op": "set_sheet_charts", sheet: number, charts: Array<SheetChart>, } | { "op": "sheet_rules", sheet: number, } | { "op": "set_sheet_rules", sheet: number, rules: SheetRules, } | { "op": "sheet_reorder", sheet: number, to: number, } | { "op": "sheet_hide", sheet: number, } | { "op": "hidden_sheets" } | { "op": "sheet_unhide", name: string, } | { "op": "sheet_duplicate", sheet: number, } | { "op": "sheet_color", sheet: number, color: string, } | { "op": "sheet_freeze", sheet: number, columns: number, rows?: number, } | { "op": "sheet_layout", sheet: number, } | { "op": "sheet_resize", sheet: number, axis: Axis, start: number, count: number, size: number, } | { "op": "sheet_set_hidden", sheet: number, axis: Axis, start: number, count: number, hidden: boolean, } | { "op": "sheet_merge", sheet: number, area: CellArea, mode: MergeMode, } | { "op": "sheet_column_texts", sheet: number, column: number, } | { "op": "sheet_range_values", sheet: number, area: CellArea, header: boolean, column: number, } | { "op": "sheet_numbers", sheet: number, area: CellArea, } | { "op": "sheet_filter", sheet: number, area: CellArea, header: boolean, column: number, keep?: Array<string>, } | { "op": "sheet_clear_format", sheet: number, area: CellArea, layout?: number, } | { "op": "sheet_paste", from_sheet: number, source: CellArea, sheet: number, row: number, column: number, mode?: PasteMode, transpose?: boolean, 
+export type WorkbookPreview = { 
+/**
+ * The first sheet's name.
+ */
+sheet: string, 
+/**
+ * The cells from A1, row by row; `null` where a cell is empty.
+ */
+rows: Array<Array<PreviewCell | null>>, };
+
+export type Event = { "event": "cells_changed", table: string, origin: number, revision: number, } | { "event": "table_changed", table: string, origin: number, revision: number, } | { "event": "tables_changed", origin: number, revision: number, } | { "event": "sheet_changed", sheet: number | null, origin: number, revision: number, } | { "event": "table_view_changed", table: string, view: ViewSpec, view_rev: number, origin: number, revision: number, } | { "event": "views_changed", table: string, origin: number, revision: number, } | { "event": "queries_changed", origin: number, revision: number, } | { "event": "workbook_deleted", origin: number, } | { "event": "workbook_closed", reason: string, } | { "event": "resync", revision?: number, } | { "event": "committed", origin: number, revision: number, } | { "event": "access_revoked", reason: string, } | { "event": "role_changed", role: SpaceRole, } | { "event": "calculating", waiting: number, changed: boolean, } | { "event": "progress", request: number, percentage: number, } | { "event": "changeset_changed", origin: number, changeset: string, state: string, } | { "event": "agent_activity", connection: string, agent: string, tool: string, ok: boolean, done: boolean, 
+/**
+ * The agent's words for the change or the task the call belongs to.
+ */
+task?: string, sheet?: string, range?: string, } | { "event": "agents_changed", origin: number, revision: number, } | { "event": "source_refresh", link: string, phase: string, 
+/**
+ * It was due, not asked for.
+ */
+scheduled: boolean, rows?: number, changed?: [number, number, number], error?: string, } | { "event": "assistant", update: AssistantUpdate, } | { "event": "source_changed", link: string, table: string, };
+
+export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "xlsx_compatibility" } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "calculated_column", sheet: number, input: SheetInput, layout?: number, } | { "op": "convert_to_values", table: string, name: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count: number, } | { "op": "sheet_table_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "area_read", sheet: number, range: GridRange, } | { "op": "area_stats", sheet: number, range: GridRange, } | { "op": "area_edge", sheet: number, row: number, column: number, direction: EdgeDirection, } | { "op": "area_write", sheet: number, view_id: number, edits: Array<CellEdit>, cells: Array<SheetInput>, layout?: number, generation?: number, view_rev?: number, } | { "op": "table_view_set", table: string, sort: Array<SortKey>, filters: Array<Filter>, base_view_rev: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, } | { "op": "edit_comment", sheet: number, comment: string, text: string, } | { "op": "resolve_comment", sheet: number, comment: string, resolved: boolean, } | { "op": "delete_comment", sheet: number, comment: string, } | { "op": "sheet_border", sheet: number, area: CellArea, kind: string, weight: string, layout?: number, } | { "op": "sheet_sort", sheet: number, area: CellArea, by: Array<SortBy>, header?: boolean, layout?: number, } | { "op": "sheet_charts", sheet: number, } | { "op": "table_buckets", table: string, column: string, filters?: Array<Filter>, bins?: number, bin_size?: number, } | { "op": "set_sheet_charts", sheet: number, charts: Array<SheetChart>, } | { "op": "sheet_place_summary", sheet?: number, new_sheet?: string, row: number, column: number, cells: Array<Array<PastedCell>>, formulas?: Array<SheetInput>, widths?: Array<number>, 
+/**
+ * The last row adds up the ones above it: a line goes over it.
+ */
+total?: boolean, layout?: number, } | { "op": "sheet_rules", sheet: number, } | { "op": "set_sheet_rules", sheet: number, rules: SheetRules, } | { "op": "sheet_locks" } | { "op": "set_sheet_locks", sheet: number, locks: SheetLocks, } | { "op": "sheet_rule_list", sheet: number, row: number, column: number, } | { "op": "sheet_rule_problems", sheet: number, area: CellArea, } | { "op": "sheet_rule_scales", sheet: number, } | { "op": "sheet_reorder", sheet: number, to: number, } | { "op": "sheet_hide", sheet: number, } | { "op": "hidden_sheets" } | { "op": "sheet_unhide", name: string, } | { "op": "sheet_duplicate", sheet: number, } | { "op": "sheet_color", sheet: number, color: string, } | { "op": "sheet_freeze", sheet: number, columns: number, rows?: number, } | { "op": "sheet_layout", sheet: number, } | { "op": "sheet_resize", sheet: number, axis: Axis, start: number, count: number, size: number, } | { "op": "sheet_links", sheet: number, } | { "op": "sheet_link_set", sheet: number, row: number, column: number, target: string, text?: string, } | { "op": "goal_seek", cell: CellPlace, goal: number, by: CellPlace, } | { "op": "sheet_images", sheet: number, } | { "op": "image_data", file: string, } | { "op": "sheet_image_add", sheet: number, data: string, place: ImagePlace, } | { "op": "sheet_image_set", sheet: number, image: string, place?: ImagePlace, } | { "op": "sheet_sparklines", sheet: number, } | { "op": "sheet_sparklines_set", sheet: number, into: CellArea, data?: CellArea, kind?: SparkKind, } | { "op": "sheet_notes", sheet: number, } | { "op": "sheet_note_set", sheet: number, row: number, column: number, text: string, } | { "op": "sheet_trace", sheet: number, row: number, column: number, } | { "op": "count_repeats", place: Repeats, } | { "op": "remove_repeats", place: Repeats, } | { "op": "preview_split", place: SplitPlace, by: SplitBy, } | { "op": "split_column", place: SplitPlace, by: SplitBy, replace?: boolean, names?: Array<string>, } | { "op": "sheet_outline", sheet: number, } | { "op": "sheet_group", sheet: number, axis: Axis, start: number, count: number, on: boolean, } | { "op": "sheet_fold", sheet: number, axis: Axis, start: number, count: number, collapsed: boolean, } | { "op": "sheet_fold_level", sheet: number, axis: Axis, level: number, } | { "op": "sheet_set_hidden", sheet: number, axis: Axis, start: number, count: number, hidden: boolean, } | { "op": "sheet_merge", sheet: number, area: CellArea, mode: MergeMode, } | { "op": "sheet_column_texts", sheet: number, column: number, } | { "op": "sheet_range_values", sheet: number, area: CellArea, header: boolean, column: number, } | { "op": "sheet_numbers", sheet: number, area: CellArea, } | { "op": "sheet_filter", sheet: number, area: CellArea, header: boolean, column: number, keep?: Array<string>, } | { "op": "sheet_clear_format", sheet: number, area: CellArea, layout?: number, } | { "op": "sheet_paste", from_sheet: number, source: CellArea, sheet: number, row: number, column: number, mode?: PasteMode, transpose?: boolean, 
 /**
  * Layouts (see `SheetInfo::layout`) of the target sheet and of `from_sheet`.
  */
-layout?: number, source_layout?: number, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
+layout?: number, source_layout?: number, 
+/**
+ * Repeat the copied cells over an area of this size (both, or neither).
+ */
+rows?: number, columns?: number, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, 
+/**
+ * The highest label of the table columns the cells were copied from (the pasted area
+ * is labelled with it, so agents read it masked; `sheetlabels.rs`).
+ */
+label?: Label, mask?: Mask, 
+/**
+ * Where they came from (`orders.ssn`), for the label's note.
+ */
+source?: string, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
 /**
  * The layout of `from_sheet` when it is another sheet.
  */
@@ -875,7 +1951,7 @@ detected: string, };
 
 export type FilePreview = { 
 /**
- * "CSV", "Parquet" or "JSON".
+ * "CSV", "Parquet", "JSON" or "Arrow".
  */
 format: string, suggested_name: string, columns: Array<PreviewColumn>, 
 /**
@@ -885,7 +1961,12 @@ rows: CellValue[][],
 /**
  * Types a user can choose from.
  */
-type_choices: Array<string>, };
+type_choices: Array<string>, 
+/**
+ * The decimal mark worked out from a CSV file's numbers, when it is a comma and nobody
+ * said so: the preview shows the guess and the person can change it.
+ */
+guessed_decimal?: string, };
 
 export type UploadPreview = { "kind": "table", preview: FilePreview, } | { "kind": "sheets", sheets: Array<SheetInfo>, warnings: Array<string>, };
 
@@ -895,7 +1976,11 @@ export type ImportProblem = { message: string, line?: number, column?: string, v
  */
 suggested_type?: string, };
 
-export type UploadCreated = { upload_id: string, filename: string, size_bytes: number, preview: UploadPreview, };
+export type UploadCreated = { upload_id: string, filename: string, size_bytes: number, preview: UploadPreview, 
+/**
+ * The encoding the preview was read in, when it is not UTF-8. The import has to name it.
+ */
+encoding?: string, };
 
 export type ImportRequest = { 
 /**
@@ -905,7 +1990,27 @@ table?: string, types: Array<ColumnType>,
 /**
  * Client-chosen id for `GET/DELETE /api/workbooks/{id}/jobs/{job}` while it runs.
  */
-job?: string, };
+job?: string, 
+/**
+ * CSV: the one character between fields; worked out when absent.
+ */
+delimiter?: string, 
+/**
+ * CSV: whether the first row holds the column names; worked out when absent.
+ */
+header?: boolean, 
+/**
+ * CSV: `utf-8`, `utf-16` or `latin-1`.
+ */
+encoding?: string, 
+/**
+ * CSV: the mark before the decimals, `.` or `,`; worked out when absent.
+ */
+decimal?: string, 
+/**
+ * Excel: the names of the sheets to bring in; all when absent.
+ */
+sheets?: Array<string>, };
 
 export type JobStatus = { running: boolean, percentage?: number, rows_processed: number, total_rows: number, };
 
@@ -1104,7 +2209,1356 @@ export type BackupManifest = { format: number, created_at_ms: number, server_ver
 /**
  * SHA-256 of `control.duckdb` (format 2).
  */
-control_sha256?: string, workbooks: Array<BackupEntry>, };
+control_sha256?: string, workbooks: Array<BackupEntry>, 
+/**
+ * Every file with its SHA-256, its Merkle root (over 64 KiB chunks) and its proof up to
+ * `content_id`, so any one file can be checked alone (content addressing). Empty in
+ * backups made before.
+ */
+files: Array<BackupFile>, 
+/**
+ * The Merkle root over the files' entries (`path\nbytes\nroot\n`, in path order): the
+ * backup's content id. An online backup's directory is named after it.
+ */
+content_id?: string, };
+
+export type Check = { id: string, name: string, 
+/**
+ * A read-only query returning a boolean column `ok` and, optionally, `message`.
+ */
+sql: string, description: string, 
+/**
+ * Who last saved it.
+ */
+author: string, updated_at: number, };
+
+export type CheckResult = { name: string, ok: boolean, 
+/**
+ * The check's own message (of the first failing row, else of the first row).
+ */
+message?: string, 
+/**
+ * Why the check could not run (an error, the time limit); it then fails.
+ */
+error?: string, };
+
+export type PeriodLock = { id: string, table: string, date_column: string, 
+/**
+ * The last locked day (`YYYY-MM-DD`): rows dated on or before it are locked.
+ */
+through: string, 
+/**
+ * Locked rows when the lock was set.
+ */
+rows: number, 
+/**
+ * SHA-256 over the locked rows when the lock was set (the proof).
+ */
+digest: string, note: string, author: string, created_at: number, };
+
+export type LockVerification = { lock: PeriodLock, 
+/**
+ * The locked rows are exactly as they were when the lock was set.
+ */
+intact: boolean, rows_now: number, digest_now: string, };
+
+export type PremiseTable = { table: string, data_rev: number, };
+
+export type TableChange = { table: string, revision: number, 
+/**
+ * Who made the change (`user:…`, `local`, `policy:…`), when known.
+ */
+actor?: string, 
+/**
+ * The history operation (`apply_changeset`, `sql_change`, `edit_cells`, …).
+ */
+op: string, at_ms: number, 
+/**
+ * The changeset that made it, when one did.
+ */
+changeset?: string, title?: string, 
+/**
+ * Who proposed that changeset (`agent:<connection>`).
+ */
+proposer?: string, };
+
+export type PremiseCheck = { 
+/**
+ * `holds`, `moved`, or `unchecked` (it could not run again in time; counts as moved).
+ */
+status: string, 
+/**
+ * The workbook revision it was checked at.
+ */
+revision: number, at_ms: number, 
+/**
+ * Rows the read returns now (when it ran again).
+ */
+rows?: number, 
+/**
+ * For a premise with a tolerance: the largest relative move of its numbers (0.18 = 18%).
+ */
+change?: number, 
+/**
+ * Why, in a sentence.
+ */
+reason: string, 
+/**
+ * What changed the tables it read since the read (newest first, a few).
+ */
+changes: Array<TableChange>, };
+
+export type Premise = { id: string, 
+/**
+ * The read: `run_query`, `run_saved_query`, `preview_table`, `read_sheet`, `run_analysis`.
+ */
+tool: string, 
+/**
+ * What was read, for people: normalized SQL, `table` with its view, or `sheet!range`.
+ */
+what: string, 
+/**
+ * Tables it read (with formula lookups) and their data revisions at the read.
+ */
+tables: Array<PremiseTable>, 
+/**
+ * Columns it returned (names only).
+ */
+columns: Array<string>, 
+/**
+ * The workbook revision it read.
+ */
+revision: number, 
+/**
+ * Rows it returned.
+ */
+rows: number, 
+/**
+ * It matched more rows than it kept: it is pinned by its tables' revisions only (any
+ * change to them counts as a move).
+ */
+coarse: boolean, 
+/**
+ * Keyed digest of the masked result (the server's key; never values).
+ */
+digest: string, 
+/**
+ * The connection's highest column label at the read: it runs again under the same masks.
+ */
+label: Label, 
+/**
+ * Hash of the masks in force at the read ("" when nothing was masked).
+ */
+masking: string, 
+/**
+ * A relative tolerance the agent gave (0.02 = 2%): the premise holds while each number of
+ * its one-row result moves by at most this much.
+ */
+tolerance?: number, 
+/**
+ * The request as the server runs it again (its own form).
+ */
+request: unknown, at_ms: number, 
+/**
+ * The latest check of this premise against the data.
+ */
+check?: PremiseCheck, };
+
+export type FigureSource = "query" | "cell";
+
+export type KeyFigure = { id: string, name: string, source: FigureSource, 
+/**
+ * The saved query's id (`query` figures).
+ */
+query: string, 
+/**
+ * The cell, `Sheet!A1` (`cell` figures).
+ */
+cell: string, 
+/**
+ * How to show it: a symbol such as `$` goes before the number, a word such as `units`
+ * after it.
+ */
+unit: string, note: string, author: string, updated_at: number, };
+
+export type FigureImpact = { figure: string, name: string, unit: string, before?: number, after?: number, 
+/**
+ * Why it has no value (an error, or too expensive to compute).
+ */
+error?: string, };
+
+export type FigureValue = { figure: string, name: string, unit: string, value?: number, error?: string, };
+
+export type KeyAmount = { key: string, amount: number, };
+
+export type ValuationResult = { id: string, 
+/**
+ * The aggregate; for a per-key valuation, the largest key's amount by size.
+ */
+amount?: number, 
+/**
+ * Per key, largest first (at most [`MAX_KEYS`]).
+ */
+keys?: Array<KeyAmount>, 
+/**
+ * Keys the change touched in all.
+ */
+keys_total: number, error?: string, };
+
+export type RevertRefusal = { revision: number, reason: string, };
+
+export type RevertPlan = { table: string, revision: number, 
+/**
+ * Rows the change inserted, changed or deleted.
+ */
+rows: number, 
+/**
+ * Rows a revert takes back.
+ */
+untouched: number, 
+/**
+ * Rows left as they are: at least one conflict.
+ */
+conflicted: number, 
+/**
+ * Up to [`CONFLICTS_SHOWN`] conflicts, by row.
+ */
+conflicts: Array<CellConflict>, conflicts_total: number, 
+/**
+ * SHA-256 over the revision and the conflicted rows: a partial revert takes back exactly
+ * the plan a person saw, or nothing.
+ */
+digest: string, };
+
+export type CellConflict = { 
+/**
+ * The row (`_rf_id`).
+ */
+row: number, 
+/**
+ * The row's key as people read it (`id=17`), when the caller named key columns.
+ */
+key?: string, 
+/**
+ * The column; `None`: the whole row.
+ */
+column?: string, 
+/**
+ * `changed` (a cell holds another value now), `deleted` (the row went since), `back` (a
+ * row the change deleted is back), `place_taken` (another row took its place),
+ * `at_source` (it changed at the source the change was written to).
+ */
+kind: string, before: CellValue, wrote: CellValue, now: CellValue, };
+
+export type SourceColumn = { 
+/**
+ * Its name in the workbook (follows renames).
+ */
+name: string, 
+/**
+ * Its name in the source.
+ */
+source: string, 
+/**
+ * Its type in the source, as the source names it (`numeric(12,2)`, `timestamp with time zone`).
+ */
+source_type: string, 
+/**
+ * Part of the source's primary key.
+ */
+key: boolean, };
+
+export type SourceDrafts = { table: string, 
+/**
+ * The link, as `/sources` names it.
+ */
+link: string, 
+/**
+ * Changed cells and the cells of new rows; conflicts first.
+ */
+cells: Array<DraftCell>, 
+/**
+ * New rows in the order they show after the last row.
+ */
+inserts: Array<DraftInsert>, deletes: Array<DraftDelete>, 
+/**
+ * Rows changed, added and deleted: what the chip counts.
+ */
+rows: number, conflicts: number, 
+/**
+ * Names exactly these changes and who typed them. A send gives it back, so that it sends
+ * what the person looked at and nothing typed since.
+ */
+digest: string, };
+
+export type DraftCell = { 
+/**
+ * The record, as fetches name it; below zero for a new row.
+ */
+record: number, column: string, 
+/**
+ * The new value as the grid shows it.
+ */
+value: CellValue, 
+/**
+ * The row's key, as people read it (`id=17`); empty for a new row.
+ */
+key: string, 
+/**
+ * The value in the copy when it was typed, and the new one, as text (none: empty).
+ */
+before?: string, after?: string, 
+/**
+ * Why it cannot be sent as it is: the source changed since.
+ */
+conflict?: string, 
+/**
+ * What the source holds now, for a cell in conflict.
+ */
+theirs?: string, 
+/**
+ * Who typed it, when that is not the person who asks.
+ */
+by?: string, };
+
+export type DraftInsert = { record: number, conflict?: string, 
+/**
+ * Who typed it, when that is not the person who asks.
+ */
+by?: string, };
+
+export type DraftDelete = { record: number, key: string, 
+/**
+ * All of the row as the source has it, column by column: what would be gone. Left out
+ * after the first [`DELETES_SHOWN`] rows.
+ */
+values: Array<SourceValue>, conflict?: string, 
+/**
+ * Who typed it, when that is not the person who asks.
+ */
+by?: string, };
+
+export type DraftAt = { record: number, column?: string, };
+
+export type SourceCellEdit = { record: number, column: string, value: string | null, };
+
+export type SourceValue = { column: string, value: string | null, };
+
+export type SourceLink = { id: string, 
+/**
+ * The table in the workbook.
+ */
+table: string, 
+/**
+ * The connection it is read with (`lake_connections` in the server's control database).
+ */
+connection: string, 
+/**
+ * `postgres`.
+ */
+kind: string, schema: string, source_table: string, 
+/**
+ * A view: read whole each time, never written back.
+ */
+view: boolean, columns: Array<SourceColumn>, 
+/**
+ * A column the source sets when a row changes (`updated_at`): refreshes read only rows
+ * changed since the last read.
+ */
+updated_column?: string, 
+/**
+ * Where the source was when it was last read (a Postgres snapshot, `xmin:xmax:xip`).
+ */
+snapshot?: string, 
+/**
+ * The largest `updated_column` value read so far (as text).
+ */
+high_water?: string, 
+/**
+ * Rows the source had at the last read.
+ */
+source_rows: number, refreshed_at: number, refreshed_by: string, 
+/**
+ * How the last read was done: `link`, `full` or `incremental`.
+ */
+refresh_mode: string, created_at: number, created_by: string, 
+/**
+ * The query this table is the result of, over tables of `schema` (none: `source_table`
+ * itself). A refresh runs it again and replaces the rows.
+ */
+query?: string, };
+
+export type RefreshOutcome = { table: string, mode: string, inserted: number, updated: number, deleted: number, 
+/**
+ * Rows in the table after it.
+ */
+rows: number, 
+/**
+ * Rows that changed at the source since the last read without a write-back of the ledger
+ * (drift); `None` when there was nothing to compare with (the first read with a baseline,
+ * or a source without a key).
+ */
+drift?: Drift, };
+
+export type Drift = { 
+/**
+ * Rows whose values changed at the source.
+ */
+updated: number, 
+/**
+ * Rows that appeared at the source.
+ */
+inserted: number, 
+/**
+ * Rows that went at the source (seen by whole reads only).
+ */
+deleted: number, 
+/**
+ * Up to [`DRIFT_KEYS_SHOWN`] of them, as people read a key (`id=17`, `(region=EU, id=17)`),
+ * each with how it changed (`updated`, `inserted`, `deleted`).
+ */
+keys: Array<DriftKey>, };
+
+export type DriftKey = { key: string, kind: string, };
+
+export type LinkControl = { 
+/**
+ * Approved changesets to this table are written to its source.
+ */
+writeback: boolean, writeback_by?: string, writeback_at?: number, 
+/**
+ * Refresh every this many minutes (none: on request only).
+ */
+refresh_minutes?: number, next_refresh_at?: number, last_refresh_at?: number, last_full_at?: number, 
+/**
+ * Refresh every day at this time (`HH:MM`) in `time_zone`, instead of every so many minutes.
+ */
+daily_at?: string, time_zone?: string, 
+/**
+ * Who set the schedule: it runs as them.
+ */
+schedule_by?: string, 
+/**
+ * Failed runs in a row: each doubles the wait until the next.
+ */
+failures: number, 
+/**
+ * Why the schedule no longer runs, until someone sets it again.
+ */
+paused?: string, 
+/**
+ * When the last refresh ended, whatever came of it.
+ */
+last_run_at?: number, 
+/**
+ * Why the last refresh failed, if it did.
+ */
+last_error?: string, 
+/**
+ * The source took a change the workbook could not record: the next refresh catches up.
+ */
+reconcile: boolean, 
+/**
+ * How write-backs to this table guard the rows a change only read: `read_committed`
+ * (the default: locked `FOR SHARE` and compared with the copy) or `serializable` (the
+ * source's serializable isolation, which also catches rows that appeared).
+ */
+isolation?: string, 
+/**
+ * The last refresh found rows that changed at the source without a write-back of the
+ * ledger (until a person dismisses it).
+ */
+drift?: DriftReport, };
+
+export type DriftReport = { 
+/**
+ * When the refresh found it.
+ */
+at: number, 
+/**
+ * `full` or `incremental` (an incremental read cannot see deletes).
+ */
+mode: string, updated: number, inserted: number, deleted: number, keys: Array<DriftKey>, 
+/**
+ * Who ran the refresh (`schedule` for the scheduler).
+ */
+by: string, };
+
+export type LinkedTable = { link: SourceLink, control: LinkControl, 
+/**
+ * The connection's name (`None`: revoked or in another space).
+ */
+connection_name?: string, 
+/**
+ * The connection has a write credential, so write-back can be turned on.
+ */
+can_write: boolean, 
+/**
+ * Rows a refresh that runs now has read so far (none: no refresh runs).
+ */
+refreshing?: number, 
+/**
+ * What write-back to this kind of source promises, in a sentence (all or nothing, per
+ * record, …), as the review page states it.
+ */
+guarantee: string, };
+
+export type SourceEntry = { schema: string, table: string, 
+/**
+ * `table`, `partitioned`, `view`, `materialized_view` or `foreign`.
+ */
+kind: string, 
+/**
+ * Primary key columns, in key order (empty: none).
+ */
+key: Array<string>, 
+/**
+ * The planner's estimate.
+ */
+estimated_rows: number, };
+
+export type SourcePreview = { columns: Array<SourcePreviewColumn>, 
+/**
+ * Each value as text; `null` is no value.
+ */
+rows: Array<Array<string | null>>, 
+/**
+ * Why there are no rows to show, when the source has no cheap way to read a few.
+ */
+note?: string, };
+
+export type SourcePreviewColumn = { name: string, 
+/**
+ * The type it gets in the workbook.
+ */
+sql_type: string, 
+/**
+ * Its type at the source.
+ */
+source_type: string, 
+/**
+ * Part of the source's key.
+ */
+key: boolean, };
+
+export type ExposureKind = "total" | "per_key" | "figure";
+
+export type Direction = "increase" | "decrease" | "both";
+
+export type ExposureAction = "refuse" | "block_approval";
+
+export type ExposureBudget = { 
+/**
+ * Given by the server when first saved.
+ */
+id: string, name: string, workbook: string, kind: ExposureKind, 
+/**
+ * `total` and `per_key`: the table whose changes are valued.
+ */
+table: string, 
+/**
+ * `total`: an aggregate over `old` and `new` rows; `per_key`: a row expression.
+ */
+expr: string, 
+/**
+ * `per_key`: the stored column the expression is summed by.
+ */
+key?: string, 
+/**
+ * `figure`: the key figure's id.
+ */
+figure: string, direction: Direction, limit: number, window_days: number, action: ExposureAction, 
+/**
+ * How to show amounts (`$`, `units`, `%`…).
+ */
+unit: string, };
+
+export type ExposureLine = { budget: string, name: string, unit: string, kind: ExposureKind, direction: Direction, action: ExposureAction, limit: number, window_days: number, 
+/**
+ * What this change uses (per key: of the key closest to its limit).
+ */
+amount?: number, 
+/**
+ * Used by the connection's other pending and applied changes in the window.
+ */
+used_before: number, used_after: number, 
+/**
+ * Past the limit with this change (or its value could not be computed).
+ */
+over: boolean, key?: string, error?: string, 
+/**
+ * A budget of the person the agent acts for (every connection acting for them counts).
+ */
+person?: string, };
+
+export type BudgetUsage = { budget: ExposureBudget, 
+/**
+ * Used in the window (per key: the key that used most).
+ */
+used: number, 
+/**
+ * Changes counted in the window.
+ */
+changesets: number, 
+/**
+ * Per key: the keys that used most, largest first (a few).
+ */
+keys: Array<KeyAmount>, };
+
+export type RuleAction = "auto_approve" | "require" | "block";
+
+export type RuleMatch = { 
+/**
+ * The change touches one of these tables (letter case ignored).
+ */
+tables: Array<string>, 
+/**
+ * The change does one of these: `insert`, `update`, `delete`, `create` (a new table),
+ * `descriptions`.
+ */
+kinds: Array<string>, 
+/**
+ * It touches at least this many rows (inserted + updated + deleted).
+ */
+min_rows?: number, 
+/**
+ * It touches at most this many rows.
+ */
+max_rows?: number, 
+/**
+ * It changes the values of one of these columns (letter case ignored).
+ */
+columns: Array<string>, 
+/**
+ * Only changes from a tainted run (`true`), or only from an untainted one (`false`).
+ */
+tainted?: boolean, 
+/**
+ * Proposed by one of these agent connections (ids).
+ */
+agents: Array<string>, 
+/**
+ * Only changes whose evidence moved since the agent read it (`true`: a premise no longer
+ * holds, or the tables under it changed even where its rows or numbers still hold), or
+ * only changes whose evidence did not move (`false`). Checked against the data at the time
+ * of the decision (docs/GOVERNED_SCALE_PLAN.md F1).
+ */
+premise_moved?: boolean, 
+/**
+ * Only changes that touch rows the agent never read in its run (`true`), or only changes
+ * to rows it read (`false`), by its read proof (`readproof.rs`). Rows it adds do not count.
+ */
+unread_rows?: boolean, 
+/**
+ * The size of what it touches: the largest amount in a column among the rows it adds,
+ * changes or deletes ([`AmountMatch`]).
+ */
+amount?: AmountMatch, };
+
+export type AmountMatch = { table: string, column: string, 
+/**
+ * It holds when the largest amount is at least this.
+ */
+at_least?: number, 
+/**
+ * It holds when the largest amount is at most this.
+ */
+at_most?: number, };
+
+export type PolicyRule = { 
+/**
+ * Given by the server when the rule is first saved.
+ */
+id: string, name: string, match: RuleMatch, action: RuleAction, 
+/**
+ * `require`: how many different people approve (1 to 5).
+ */
+approvals?: number, 
+/**
+ * `require`: the least role of each approver (`editor` or `owner`); default the space's
+ * deciding role.
+ */
+role?: SpaceRole, 
+/**
+ * `auto_approve`: most rows the change may touch (default 1,000, at most 100,000).
+ */
+max_rows?: number, 
+/**
+ * `require`: sampled sign-off. Above a row count, a person checks a random sample of the
+ * changed rows before approving ([`super::sampling`]).
+ */
+sample?: SampleRule, 
+/**
+ * `auto_approve`: the record an agent must have earned on each column the change writes
+ * (required: without it the rule approves nothing).
+ */
+trust?: TrustBar, 
+/**
+ * `require`: refuse approval of a change that touches rows the agent never read in its
+ * run (read proof, `readproof.rs`). Rows it adds do not count.
+ */
+require_read?: boolean, };
+
+export type SpacePolicy = { rules: Array<PolicyRule>, 
+/**
+ * SHA-256 over the rules' digests in order: the policy in force.
+ */
+digest: string, updated_by?: string, updated_at?: number, };
+
+export type Approval = { 
+/**
+ * `user:<id>` or `local`.
+ */
+approver: string, role: SpaceRole, 
+/**
+ * The effect digest the person approved.
+ */
+digest: string, rule?: string, at_ms: number, };
+
+export type SampleRule = { 
+/**
+ * The error rate a reviewer can live with, as a fraction (0.02 is 2%; 0.001 to 0.2).
+ */
+tolerable_rate: number, 
+/**
+ * How sure the result must be, as a fraction (0.95 is 95%; 0.8 to 0.999).
+ */
+confidence: number, 
+/**
+ * Sample changes of at least this many rows (default 1,000); smaller ones are reviewed
+ * as usual.
+ */
+min_rows?: number, 
+/**
+ * A column the sample is stratified on: bands of a numeric column (amounts), or the
+ * common values of a text column.
+ */
+strata_column?: string, 
+/**
+ * Bands of a numeric strata column (2 to 10, default 4).
+ */
+bands?: number, 
+/**
+ * `rows` (default): every changed row is as likely to be drawn. `amount`: monetary-unit
+ * sampling, a row is drawn in proportion to the size of an amount column
+ * (`amount_column`), and the tolerable rate is a share of the total amount.
+ */
+method?: SampleMethod, 
+/**
+ * The amount column of monetary-unit sampling (its absolute value after the change;
+ * before it for deletes).
+ */
+amount_column?: string, 
+/**
+ * Sequential sampling: when the rows marked wrong leave the result open, a person may
+ * draw more rows, in at most this many stages in all (1 to 4; default 1, no expansion).
+ */
+stages?: number, };
+
+export type Guard = "off" | "flag" | "refuse";
+
+export type TrustPolicy = { guard: Guard, 
+/**
+ * A person's overwrite within this many days counts against the earlier writer (1 to 365).
+ */
+window_days: number, 
+/**
+ * Outcomes before a record counts (1 to 1,000).
+ */
+min_outcomes: number, 
+/**
+ * Older outcomes count less: an outcome this many days old counts half (0: no decay; at
+ * most 3,650).
+ */
+half_life_days: number, updated_by?: string, updated_at?: number, };
+
+export type Trust = { writer: string, workbook: string, table: string, 
+/**
+ * The column, or `*` for rows added or deleted.
+ */
+column: string, writes: number, approved: number, rejected: number, reverted: number, overwritten: number, superseded: number, 
+/**
+ * writes − reverted − overwritten.
+ */
+kept: number, 
+/**
+ * writes + rejected.
+ */
+decided: number, 
+/**
+ * kept / decided, when anything was decided.
+ */
+rate?: number, 
+/**
+ * At least the space's minimum of outcomes.
+ */
+established: boolean, 
+/**
+ * The rate with older outcomes weighted down by the space's half-life (when it has one).
+ */
+weighted_rate?: number, 
+/**
+ * The half-life the weighted rate used, in days.
+ */
+half_life_days?: number, };
+
+export type Overwritten = { table: string, column: string, 
+/**
+ * `agent:<connection>`, `user:<id>`, `local` or another actor.
+ */
+writer: string, cells: number, };
+
+export type TrustBar = { 
+/**
+ * The least kept rate, as a fraction (0.95 is 95%; 0.5 to 1).
+ */
+min_rate: number, 
+/**
+ * The least number of decided outcomes on the column (1 to 1,000).
+ */
+min_outcomes: number, };
+
+export type SampleMethod = "rows" | "amount";
+
+export type Scorecard = { approver: string, name?: string, decided: number, approved: number, rejected: number, 
+/**
+ * Approved, then reverted.
+ */
+reverted_after: number, 
+/**
+ * Approved, then overwritten by a person within the window.
+ */
+overwritten_after: number, 
+/**
+ * Approved with a sampled check done first.
+ */
+sampled: number, 
+/**
+ * Approved within a minute of being proposed.
+ */
+quick: number, 
+/**
+ * Rows the approved changes touched.
+ */
+rows_approved: number, 
+/**
+ * Median seconds from proposal to decision.
+ */
+median_seconds?: number, 
+/**
+ * (approved − reverted − overwritten) / approved, when anything was approved.
+ */
+held_rate?: number, last_at: number, };
+
+export type Coverage = "rows" | "filter" | "table";
+
+export type LeafTable = { table: string, data_rev: number, coverage: Coverage, 
+/**
+ * Row ids in the bitmap (0 for `table` coverage).
+ */
+rows: number, 
+/**
+ * SHA-256 of the bitmap's portable bytes ("" for `table` coverage).
+ */
+bitmap_sha256: string, };
+
+export type ReadLeaf = { 
+/**
+ * Order of the read in the run.
+ */
+seq: number, tool: string, 
+/**
+ * SHA-256 of the request as the server recorded it.
+ */
+request_sha256: string, revision: number, tables: Array<LeafTable>, at_ms: number, };
+
+export type UnreadRows = { table: string, rows: number, 
+/**
+ * Up to [`MAX_NAMED`] of their ids.
+ */
+ids: number[], };
+
+export type CitedRows = { table: string, ids: number[], 
+/**
+ * The cited ids no read of the run returned.
+ */
+unread: number[], };
+
+export type CoveredTable = { table: string, 
+/**
+ * Some read counted the table whole.
+ */
+whole: boolean, 
+/**
+ * Distinct rows read (when not whole).
+ */
+rows: number, };
+
+export type ReadProof = { 
+/**
+ * Merkle root (hex) over the leaves.
+ */
+root: string, 
+/**
+ * The run the reads belong to.
+ */
+run: string, 
+/**
+ * The leaves, in order: anyone can recompute the root from them.
+ */
+leaves: Array<ReadLeaf>, 
+/**
+ * Older reads of the run left out (only the newest are committed).
+ */
+dropped: number, 
+/**
+ * What the reads covered, per table.
+ */
+tables: Array<CoveredTable>, 
+/**
+ * Rows the change updates or deletes that the agent never read, per table.
+ */
+unread: Array<UnreadRows>, 
+/**
+ * Rows the agent cited.
+ */
+because: Array<CitedRows>, };
+
+export type Stratum = { 
+/**
+ * `update`, `insert` or `delete`.
+ */
+kind: string, 
+/**
+ * The band (`01`…`10`, `empty`), the text value, `other` or `all`.
+ */
+band: string, rows: number, take: number, 
+/**
+ * Smallest and largest value of a numeric strata column in the band.
+ */
+low?: number, high?: number, };
+
+export type SampledRow = { kind: string, band: string, id: number, 
+/**
+ * The row before the change (updates and deletes).
+ */
+before?: Record<string, unknown>, 
+/**
+ * The row after the change (updates and new rows).
+ */
+after?: Record<string, unknown>, 
+/**
+ * Monetary-unit sampling: the row's amount (absolute value).
+ */
+amount?: number, 
+/**
+ * Monetary-unit sampling: drawn for certain (its amount is at least the interval).
+ */
+certain?: boolean, };
+
+export type SampleDraw = { table: string, 
+/**
+ * Changed rows (N).
+ */
+population: number, strata: Array<Stratum>, rows: Array<SampledRow>, 
+/**
+ * SHA-256 over `kind:id:band` of every population row, sorted by kind then id and joined
+ * by commas: an auditor who rebuilds the population checks it against this.
+ */
+population_digest: string, 
+/**
+ * The strata column used (none when the table has no such column).
+ */
+strata_column?: string, 
+/**
+ * The effect digest of the change the sample was drawn from.
+ */
+effect_digest: string, 
+/**
+ * `rows` (attribute sampling) or `amount` (monetary-unit sampling).
+ */
+method: string, 
+/**
+ * Monetary-unit sampling: the total amount of the changed rows.
+ */
+amount_total?: number, 
+/**
+ * Monetary-unit sampling: the amount of the rows drawn for certain.
+ */
+certain_total?: number, 
+/**
+ * Monetary-unit sampling: the threshold for certain rows.
+ */
+certain_above?: number, 
+/**
+ * Monetary-unit sampling: changed rows without an amount (never drawn).
+ */
+zero_amount_rows: number, 
+/**
+ * Which look this is (1 for the first draw; more after expansions).
+ */
+stage: number, };
+
+export type SampleDecision = "incomplete" | "accept" | "full_review" | "reject";
+
+export type SampleEvaluation = { decision: SampleDecision, 
+/**
+ * Changed rows (N).
+ */
+population: number, 
+/**
+ * Rows the plan asks for (n); the bound uses it.
+ */
+planned: number, 
+/**
+ * Rows drawn (at least `planned`, or N when every row is checked).
+ */
+sampled: number, marked: number, 
+/**
+ * Rows marked wrong (k).
+ */
+wrong: number, tolerable: number, confidence: number, 
+/**
+ * One-sided upper and lower bounds on the error rate (exact binomial, Clopper-Pearson);
+ * with every row checked, both are the exact rate k/N.
+ */
+upper: number, lower: number, 
+/**
+ * Every changed row was in the sample.
+ */
+census: boolean, 
+/**
+ * The math in words.
+ */
+method: string, 
+/**
+ * What it means, in one or two sentences.
+ */
+statement: string, };
+
+export type BackupListing = { name: string, created_at_ms: number, workbooks: number, bytes: number, };
+
+export type BackupStatus = { 
+/**
+ * Seconds between scheduled backups (`--backup-every`); absent: only on request.
+ */
+every_seconds?: number, 
+/**
+ * Newest backups kept (`--backup-keep`).
+ */
+keep: number, 
+/**
+ * Whether backups go to a directory set with `--backup-dir`.
+ */
+custom_dir: boolean, 
+/**
+ * `schedule` or `manual`.
+ */
+last_trigger?: string, last_attempt_ms?: number, last_success_ms?: number, 
+/**
+ * The newest backup this server made (`backup-<ms>`).
+ */
+last_name?: string, last_duration_ms?: number, 
+/**
+ * Why the last attempt failed (cleared by the next success).
+ */
+last_error?: string, 
+/**
+ * Attempts that failed in a row.
+ */
+consecutive_failures: number, 
+/**
+ * When the next scheduled backup is due.
+ */
+next_due_ms?: number, 
+/**
+ * Copies off the host (`--backup-s3-*`; `offsite.rs`), when configured.
+ */
+offsite?: OffsiteStatus, };
+
+export type OffsiteStatus = { 
+/**
+ * `s3://bucket/prefix` (no keys).
+ */
+target: string, last_name?: string, last_success_ms?: number, last_bytes?: number, last_error?: string, };
+
+export type Verified = { name: string, format: number, created_at_ms: number, workbooks: number, bytes: number, 
+/**
+ * Whether the backup holds the keys, sealed under a passphrase.
+ */
+keys: boolean, 
+/**
+ * Whether each workbook was also opened (`--deep`).
+ */
+deep: boolean, 
+/**
+ * The content id its files add up to (backups made from version 0.2).
+ */
+content_id?: string, 
+/**
+ * The evidence key's signature over the manifest: `valid`, `invalid`, `not checked` (no
+ * key given) or `none`.
+ */
+signature: string, 
+/**
+ * Empty when the backup is complete and unchanged.
+ */
+problems: Array<string>, };
+
+export type BackupFile = { path: string, bytes: number, sha256: string, root: string, index: number, proof: Array<string>, };
+
+export type CheckpointRow = { size: number, 
+/**
+ * The root hash (hex).
+ */
+root: string, at_ms: number, 
+/**
+ * Whether it carries the long-term signatures (ML-DSA-65 and SLH-DSA).
+ */
+sealed: boolean, 
+/**
+ * The signed note: checkpoint text, a blank line, the log's signature lines.
+ */
+note: string, 
+/**
+ * Witness cosignatures collected for it.
+ */
+cosignatures: Array<Cosignature>, };
+
+export type Cosignature = { witness: string, 
+/**
+ * The note signature line.
+ */
+line: string, at_ms: number, };
+
+export type Outcome = { ok: boolean, 
+/**
+ * From the first receipt (else from where the last run stopped).
+ */
+full: boolean, at_ms: number, duration_ms: number, 
+/**
+ * Receipts checked in this run, and the newest one checked.
+ */
+receipts: number, head: number, checkpoints: number, signatures: number, cosignatures: number, anchors: number, 
+/**
+ * What is wrong (the record does not check out).
+ */
+problems: Array<string>, 
+/**
+ * What needs attention but is not tampering (an anchor that could not be had).
+ */
+warnings: Array<string>, 
+/**
+ * When the last run that found nothing wrong ended.
+ */
+last_ok_ms?: number, };
+
+export type ControlSpace = { id: string, name: string, org_id: string, org_name: string, decide_role: SpaceRole, publish_role: SpaceRole, allow_self_approval: boolean, workbooks: number, 
+/**
+ * Approval rules in force (track B3) and the digest over them; no rules: one person decides.
+ */
+policy_rules: number, policy_digest: string, };
+
+export type ControlMember = { org_id: string, space_id: string, space_name: string, 
+/**
+ * `user` or `group`.
+ */
+kind: string, 
+/**
+ * A user id or a group name.
+ */
+principal: string, email?: string, name?: string, role: SpaceRole, 
+/**
+ * `space grant`, `group grant`, `organization admin` or `instance admin`.
+ */
+via: string, disabled: boolean, last_login?: number, };
+
+export type ControlAgent = { id: string, name: string, space_id: string, space_name: string, 
+/**
+ * `pat`, `oauth` or `key`.
+ */
+kind: string, scopes: Array<string>, 
+/**
+ * Workbooks it may read; absent: every workbook of the space.
+ */
+workbooks?: Array<string>, created_by: string, 
+/**
+ * The email of the person it acts for.
+ */
+on_behalf_of?: string, created_at: number, expires_at: number, last_used?: number, revoked_at?: number, 
+/**
+ * `active`, `expired`, `revoked` or `suspended`.
+ */
+status: string, };
+
+export type ControlToken = { id: string, name: string, space_id: string, space_name: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, last_used?: number, revoked_at?: number, 
+/**
+ * `active`, `expired` or `revoked`.
+ */
+status: string, };
+
+export type ControlBackups = { 
+/**
+ * The schedule and the last attempt (instance admins).
+ */
+status?: BackupStatus, 
+/**
+ * Complete backups in the backup directory, newest first.
+ */
+on_disk: Array<BackupListing>, 
+/**
+ * `backup_created`, `backup_failed` and `backup_deleted` events of the period, newest first.
+ */
+history: Array<AuditEvent>, };
+
+export type ControlsReport = { generated_at_ms: number, server_version: string, 
+/**
+ * The organization it covers; absent: the whole server.
+ */
+org?: string, 
+/**
+ * The period of `configuration_changes` and backup history.
+ */
+from_ms: number, to_ms: number, spaces: Array<ControlSpace>, members: Array<ControlMember>, agent_connections: Array<ControlAgent>, service_tokens: Array<ControlToken>, 
+/**
+ * Newest first.
+ */
+configuration_changes: Array<AuditEvent>, backups: ControlBackups, };
+
+export type HookRuleKind = "read" | "deny" | "sql" | "append" | "update" | "delete";
+
+export type HookRule = { 
+/**
+ * The tool's name as the gateway sends it; a trailing `*` matches every name with that
+ * beginning.
+ */
+tool: string, kind: HookRuleKind, 
+/**
+ * The workbook its changes go to (every kind that writes).
+ */
+workbook?: string, 
+/**
+ * The table, when the tool always writes the same one.
+ */
+table?: string, 
+/**
+ * Where the table name is in the arguments (a dotted path), when the tool names it.
+ */
+table_arg?: string, 
+/**
+ * Where the SQL is (`sql`); default `sql`, then `query`, then `statement`.
+ */
+sql_arg?: string, 
+/**
+ * Where the rows are (`append`): a list of objects, one object, or `{columns, rows}`.
+ */
+rows_arg?: string, 
+/**
+ * Where the key is (`update`, `delete`): an object of column and value.
+ */
+key_arg?: string, 
+/**
+ * Where the new values are (`update`): an object of column and value.
+ */
+values_arg?: string, 
+/**
+ * `sql`: whether a read statement runs (default) or is refused.
+ */
+allow_reads?: boolean, 
+/**
+ * `deny`: what the agent is told.
+ */
+reason?: string, };
+
+export type HookRules = { rules: Array<HookRule>, 
+/**
+ * What happens to a tool no rule names: refused (default) or let through.
+ */
+allow_unmatched: boolean, };
+
+export type HookAuth = "hmac" | "bearer" | "mtls";
+
+export type GatewayHook = { id: string, space_id: string, name: string, 
+/**
+ * Which gateway's request shape it speaks (docs/INTEGRATIONS.md).
+ */
+adapter: string, auth: HookAuth, 
+/**
+ * `mtls`: the pinned certificate's SHA-256 (hex).
+ */
+cert_sha256?: string, 
+/**
+ * The agent connection its changesets are proposed by.
+ */
+connection_id: string, rules: HookRules, 
+/**
+ * Where the gateway sends requests (needs `--public-url` to be absolute).
+ */
+url: string, created_by: string, created_at: number, revoked_at?: number, last_used?: number, };
+
+export type ReceiptFeed = { id: string, name: string, 
+/**
+ * Only this space's receipts; absent: every receipt (instance admins).
+ */
+space_id?: string, 
+/**
+ * Where receipts are pushed, if anywhere.
+ */
+url?: string, 
+/**
+ * The last sequence number delivered (push) or the start (pull-only feeds).
+ */
+cursor: number, created_by: string, created_at: number, last_attempt?: number, last_error?: string, failures: number, last_pulled?: number, };
+
+export type IssuerMapping = { id: string, 
+/**
+ * Claim name and the value it must have (for a list claim: a value it must hold).
+ */
+claims: Record<string, string>, connection_id: string, connection_name: string, };
+
+export type TrustedIssuer = { id: string, space_id: string, name: string, issuer: string, 
+/**
+ * The audience its tokens must carry for this server.
+ */
+audience: string, jwks_uri: string, mappings: Array<IssuerMapping>, created_by: string, created_at: number, };
+
+export type ChannelState = { host: string, };
+
+export type ApprovalChannels = { slack?: ChannelState, teams?: ChannelState, 
+/**
+ * Email the people who decide in the space (needs the server's mail relay).
+ */
+email: boolean, 
+/**
+ * Agents may ask a named person to approve now (push approval).
+ */
+push: boolean, 
+/**
+ * Notices also when a change is decided, not only when it is proposed.
+ */
+on_decided: boolean, 
+/**
+ * Whether the server has a mail relay (`--smtp-host`).
+ */
+mail_relay: boolean, };
+
+export type ApprovalRequest = { id: string, workbook: string, workbook_name: string, changeset: string, 
+/**
+ * The agent connection that asks.
+ */
+agent: string, 
+/**
+ * The short text the agent shows on its side too, so the person knows it is the same request.
+ */
+binding_message?: string, 
+/**
+ * `pending`, `declined`, or what became of the changeset.
+ */
+status: string, created_at: number, expires_at: number, 
+/**
+ * The review page.
+ */
+review_path: string, };
 
 /** Result type of each operation. */
 export interface Results {
@@ -1134,6 +3588,8 @@ export interface Results {
   test_function: FunctionTestResult[];
   publish_function: WorkbookFunction;
   pin_functions: WorkbookFunction[];
+  delete_function: null;
+  rename_function: WorkbookFunction;
   refresh_functions: number;
   tables: TableInfo[];
   open_view: ViewInfo;
@@ -1144,6 +3600,24 @@ export interface Results {
   edit: EditOutcome;
   insert_rows: null;
   delete_rows: null;
+  table_fill: EditOutcome;
+  view_records: ViewRecords;
+  record_places: (number | null)[];
+  source_drafts: SourceDrafts;
+  source_drafts_resolve: SourceDrafts;
+  steps: StepList;
+  step_undo: StepOutcome | null;
+  step_redo: StepOutcome | null;
+  agent_feed: AgentFeed;
+  agent_writing_set: AgentWriting;
+  agent_stop: null;
+  agent_resume: null;
+  assistant_state: AssistantState;
+  assistant_send: null;
+  assistant_stop: boolean;
+  assistant_clear: null;
+  assistant_set: null;
+  assistant_sql: AssistantSql;
   undo: UndoOutcome | null;
   stats: Stats;
   find_in_view: FindResult;
@@ -1152,6 +3626,8 @@ export interface Results {
   add_column: null;
   add_formula_column: null;
   update_formula: null;
+  calculated_column: CalculatedColumn | null;
+  convert_to_values: null;
   drop_column: null;
   rename_column: null;
   query: QueryResult;
@@ -1164,6 +3640,12 @@ export interface Results {
   sheet_rename: null;
   sheet_delete: null;
   sheet_fetch: SheetBlock;
+  sheet_table_fetch: SheetTableBlock[];
+  area_read: AreaRead;
+  area_stats: AreaStats;
+  area_edge: AreaEdge;
+  area_write: AreaWritten;
+  table_view_set: SheetTable;
   sheet_set: SheetInfo;
   sheet_undo: boolean;
   sheet_redo: boolean;
@@ -1193,9 +3675,16 @@ export interface Results {
   sheet_border: SheetInfo;
   sheet_sort: SheetInfo;
   sheet_charts: SheetChart[];
+  table_buckets: Buckets | null;
   set_sheet_charts: null;
+  sheet_place_summary: SummaryPlaced;
   sheet_rules: SheetRules;
   set_sheet_rules: null;
+  sheet_locks: LockedSheet[];
+  set_sheet_locks: null;
+  sheet_rule_list: RuleList;
+  sheet_rule_problems: RuleProblem[];
+  sheet_rule_scales: RuleScale[];
   sheet_reorder: null;
   sheet_hide: null;
   hidden_sheets: string[];
@@ -1205,6 +3694,26 @@ export interface Results {
   sheet_freeze: SheetInfo;
   sheet_layout: SheetLayout;
   sheet_resize: null;
+  sheet_links: CellLink[];
+  sheet_link_set: null;
+  goal_seek: GoalSought;
+  sheet_images: SheetImage[];
+  image_data: ImageFile;
+  sheet_image_add: SheetImage;
+  sheet_image_set: null;
+  sheet_sparklines: DrawnSparkline[];
+  sheet_sparklines_set: null;
+  sheet_notes: CellNote[];
+  sheet_note_set: null;
+  sheet_trace: SheetTrace;
+  count_repeats: RepeatCount;
+  remove_repeats: RepeatCount;
+  preview_split: SplitPreview;
+  split_column: SplitPreview;
+  sheet_outline: SheetOutline;
+  sheet_group: SheetOutline;
+  sheet_fold: SheetOutline;
+  sheet_fold_level: SheetOutline;
   sheet_set_hidden: null;
   sheet_merge: null;
   sheet_column_texts: string[];

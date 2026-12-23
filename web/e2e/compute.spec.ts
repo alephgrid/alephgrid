@@ -56,9 +56,9 @@ test.describe("a full server", () => {
     try {
       const held = await server.connect(a);
       await page.goto(`${server.url}/w/${b}`);
-      const failure = page.getByRole("alert").filter({ hasText: "This space reached its compute limit" });
+      const failure = page.getByRole("alert").filter({ hasText: "The compute limit is reached" });
       await expect(failure).toBeVisible();
-      await expect(failure).toContainText("ask an organization admin");
+      await expect(failure).toContainText("ask an administrator to raise the limit");
       held.close();
       await expect.poll(async () => (await runtime(server, a)).sessions ?? 0).toBe(0);
       await server.api(`/api/workbooks/${a}/runtime`, json({ action: "stop" }));
@@ -79,14 +79,15 @@ test.describe("idle shutdown", () => {
     const wb = await server.createWorkbook("Idle");
     await server.api(`/api/workbooks/${wb}/import?filename=t.csv`, { method: "POST", body: "id,name\n1,kept\n" });
     await page.goto(`${server.url}/w/${wb}`);
-    await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+    await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
     const epoch = (await runtime(server, wb)).allocation.epoch;
     // The tab stays open and does nothing: its compute is released anyway.
     const paused = page.getByRole("alert").filter({ hasText: "This workbook is paused" });
     await expect(paused).toBeVisible({ timeout: 20_000 });
-    await expect(paused).toContainText("reserves nothing on the server");
+    await expect(paused).toContainText("to free memory");
     await expect(paused).toContainText("Everything is saved");
-    await expect(page.locator(".status-dot.status-paused")).toBeVisible();
+    await expect(page.locator(".status-dot.status-paused")).toHaveCount(1);
+    await expect(page.locator(".status-text[data-state=paused]")).toBeVisible();
     expect((await runtime(server, wb)).allocation.state).toBe("stopped");
     // It does not reconnect by itself.
     await page.waitForTimeout(1500);
@@ -98,8 +99,10 @@ test.describe("idle shutdown", () => {
     const s = await runtime(server, wb);
     expect(s.allocation.epoch).toBe(epoch + 1);
     await page.locator(".grid-host").focus();
+    // The header is row 1; the record is under it.
     await page.keyboard.press("ControlOrMeta+Home");
     await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("ArrowDown");
     await expect(page.locator(".formula-input")).toHaveValue("kept");
   });
 });
@@ -111,7 +114,7 @@ test.describe("profiles", () => {
 
   async function open(page: Page, wb: string): Promise<void> {
     await page.goto(`${server.url}/w/${wb}`);
-    await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
+    await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
   }
 
   test("a controlled resize tells the other collaborator, and both keep working", async ({ browser }) => {
@@ -124,7 +127,8 @@ test.describe("profiles", () => {
     await open(b, wb);
     const before = await runtime(server, wb);
 
-    await a.getByRole("button", { name: "Compute" }).click();
+    await a.getByRole("button", { name: "Tools", exact: true }).click();
+    await a.getByRole("menuitem", { name: "Compute and size…" }).click();
     const dialog = a.getByRole("dialog", { name: "Compute" });
     await expect(dialog).toContainText("Running (2 connected)");
     await expect(dialog).toContainText("10 minutes without activity; open tabs alone do not keep it running");

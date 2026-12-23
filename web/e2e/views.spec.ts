@@ -2,7 +2,7 @@
 // copy rows into a new table.
 
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, menuCommand, filterBy } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -13,7 +13,7 @@ test("save a view, reload, re-apply it, and snapshot it", async ({ page }) => {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Views" }),
   })).id;
   await server.api(`/api/workbooks/${wb}/import?filename=people.csv`, { method: "POST", body: "id,name,amount\n1,Ada,10\n2,Linus,-3\n3,Grace,7\n" });
-  // Keep opening in flight so toolbar readiness is tested independently of speed.
+  // Hold the display formats, so readiness is tested independently of speed.
   let releasePresentation: (() => void) | undefined;
   let presentationId = -1;
   await page.routeWebSocket(/\/ws\//, ws => {
@@ -30,50 +30,48 @@ test("save a view, reload, re-apply it, and snapshot it", async ({ page }) => {
     });
   });
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table people" })).toBeVisible();
+  await expect(page.getByRole("grid", { name: "Sheet people" })).toBeVisible();
   await expect.poll(() => !!releasePresentation).toBe(true);
-  await expect(page.getByRole("button", { name: "Filter", exact: true })).toBeDisabled();
-  releasePresentation!();
 
-  // Filter amount >= 0 and hide the id column.
-  await page.getByRole("button", { name: "Filter", exact: true }).click();
-  const f = page.getByRole("dialog", { name: "Filter rows" });
-  await f.locator('select[name="column"]').selectOption("amount");
-  await f.locator('select[name="op"]').selectOption("gte");
-  await f.locator('input[name="value"]').fill("0");
-  await f.getByRole("button", { name: "Apply filter" }).click();
-  await page.locator(".grid-scroller").click({ button: "right", position: { x: 70, y: 16 } });
-  await page.getByRole("menuitem", { name: "Hide column" }).click();
-  await expect(page.locator(".chips")).toContainText("1 hidden column");
+  // Filter amount >= 0 while the display formats are still on their way: opening does not wait
+  // for them, and their late arrival does not undo the filter. Then hide the id column.
+  await filterBy(page, "amount", "is greater than or equal to", "0");
+  await expect(page.locator(".footer")).toContainText("2 of 3 rows");
+  releasePresentation!();
+  await page.locator(".grid-scroller").click({ button: "right", position: { x: 70, y: 12 } });
+  await page.getByRole("menuitem", { name: "Hide column", exact: true }).click();
 
   // Save it.
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Views", exact: true }).click();
+  await menuCommand(page, "Data", "Saved views…");
   await page.getByRole("menuitem", { name: "Save view as…" }).click();
   await page.getByRole("dialog", { name: "Save view" }).getByLabel("View name").fill("Positive");
   await page.getByRole("dialog", { name: "Save view" }).getByRole("button", { name: "Save view" }).click();
-  await expect(page.locator(".chip-view")).toHaveText("View: Positive");
+  await expect(page.locator(".toast-success").last()).toContainText("Saved view “Positive”");
 
-  // Reload: the table opens plain; the saved view brings everything back.
+  // The filter and the hidden column are the workbook's own: a reload keeps both.
   await page.reload();
-  await expect(page.locator(".grid-host")).toBeVisible();
-  await expect(page.locator(".chip-view")).toHaveCount(0);
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Views", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Positive" }).click();
-  await expect(page.locator(".chip-view")).toHaveText("View: Positive");
-  await expect(page.locator(".chips")).toContainText("amount");
-  await expect(page.locator(".chips")).toContainText("1 hidden column");
+  await expect(page.locator(".footer")).toContainText("2 of 3 rows");
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
-  await expect(page.locator(".cell-ref")).toHaveText("name · 1");
+  await page.keyboard.press("ArrowDown");
+  await expect(page.locator(".cell-ref")).toHaveText("B2");
   await expect(page.locator(".formula-input")).toHaveValue("Ada");
-  await expect(page.locator(".row-count")).toHaveText("2 rows");
+
+  // Cleared, the saved view brings the filter back.
+  await page.getByRole("button", { name: "Clear filter" }).click();
+  await expect(page.locator(".footer")).toContainText(/(^|\D)3 rows/);
+  await menuCommand(page, "Data", "Saved views…");
+  await page.getByRole("menuitem", { name: "Positive" }).click();
+  await expect(page.locator(".footer")).toContainText("2 of 3 rows");
+  await menuCommand(page, "Data", "Saved views…");
+  await expect(page.getByRole("menuitem", { name: "✓ Positive" })).toBeVisible();
 
   // Snapshot.
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Views", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Save rows as a new table (snapshot)…" }).click();
-  const snap = page.getByRole("dialog", { name: "Save rows as a new table" });
-  await expect(snap).toContainText("snapshot");
-  await snap.getByRole("button", { name: "Create table" }).click();
+  await page.getByRole("menuitem", { name: "Save rows as a new Table (snapshot)…" }).click();
+  const snap = page.getByRole("dialog", { name: "Save rows as a new Table" });
+  await expect(snap).toContainText("Copies the 2 rows shown");
+  await snap.getByRole("button", { name: "Create Table" }).click();
   await expect(page.getByRole("tab", { name: /people_snapshot/ })).toBeVisible();
-  expect(await server.exportCsv(wb, { table: "people_snapshot", sort: [], filters: [], hidden: [] })).toBe("name,amount\nAda,10\nGrace,7\n");
+  // Every column of the rows shown is copied: hiding a column is how the sheet looks.
+  expect(await server.exportCsv(wb, { table: "people_snapshot", sort: [], filters: [], hidden: [] })).toBe("id,name,amount\n1,Ada,10\n3,Grace,7\n");
 });

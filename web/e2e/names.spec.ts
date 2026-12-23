@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
 import { parseAddress, quoteSheet, resolveTarget, absoluteReference } from "../src/names";
-import { Server } from "./server";
+import { Server, moreTool, menuCommand } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -36,7 +36,7 @@ test("named ranges: define from the selection, use, rename, go to, delete and un
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ArrowRight"); await page.keyboard.press("Shift+ArrowDown"); await page.keyboard.press("Shift+ArrowDown");
   await expect(page.locator(".cell-ref")).toHaveText("B1:B3");
-  await page.getByRole("button", { name: "Names", exact: true }).click();
+  await moreTool(page, "Names");
   const dialog = page.getByRole("dialog", { name: "Named ranges" });
   await expect(dialog.getByLabel("Refers to")).toHaveValue("=Data!$B$1:$B$3");
   await dialog.getByLabel("Name", { exact: true }).fill("Sales");
@@ -56,7 +56,7 @@ test("named ranges: define from the selection, use, rename, go to, delete and un
   await formulaBar(page).fill("=SUM(Sales)"); await formulaBar(page).press("Enter");
   await expect.poll(() => cell(0, 3)).toBe("60");
 
-  await page.getByRole("button", { name: "Names", exact: true }).click();
+  await moreTool(page, "Names");
   await dialog.getByRole("button", { name: "Edit Sales" }).click();
   await dialog.getByLabel("Name", { exact: true }).fill("Revenue");
   await dialog.getByLabel("Refers to").fill("=Data!$B$1:$B$2");
@@ -70,7 +70,7 @@ test("named ranges: define from the selection, use, rename, go to, delete and un
   await page.reload();
   await expect(page.locator(".cell-ref")).toHaveText("A1");
   expect(await ws.call("sheet_names")).toEqual([{ name: "Revenue", scope: null, refers_to: "=Data!$B$1:$B$2" }]);
-  await page.getByRole("button", { name: "Go to", exact: true }).click();
+  await menuCommand(page, "Edit", /^Go to…/);
   const goTo = page.getByRole("dialog", { name: "Go to" });
   await goTo.getByLabel("Cell, range or name").fill("nowhere");
   await goTo.getByLabel("Cell, range or name").press("Enter");
@@ -85,7 +85,7 @@ test("named ranges: define from the selection, use, rename, go to, delete and un
   await goTo.getByLabel("Cell, range or name").press("Enter");
   await expect(page.locator(".cell-ref")).toHaveText("F5000");
 
-  await page.getByRole("button", { name: "Names", exact: true }).click();
+  await moreTool(page, "Names");
   await dialog.getByRole("button", { name: "Delete Revenue" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Delete" }).click();
   await expect(dialog.getByRole("status")).toHaveText("Deleted Revenue");

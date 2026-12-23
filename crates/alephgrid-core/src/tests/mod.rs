@@ -3,23 +3,35 @@
 //! `precision` exact values, `formulas` dependency-aware schema changes, `sql` query
 //! expansion, `props` property/state-machine tests against a reference model.
 
+mod area;
 mod basic;
+mod calccolumn;
 mod capabilities;
+mod formula_route;
+mod gridfeatures;
 mod formulas;
 mod import;
 mod integrity;
 mod links;
 mod tablecells;
+mod recalc;
 mod results;
 mod reports;
+mod scoreboard;
 mod tools;
 mod compat;
 mod precision;
 mod props;
 mod fuzz;
 mod sheets;
+mod sheettables;
+mod steps;
 mod sql;
 mod sqlwork;
+mod changesets;
+mod drafts;
+mod sources;
+mod governed;
 mod cleanup;
 mod comments;
 mod sheetformat;

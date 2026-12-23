@@ -1,6 +1,6 @@
 // U.11: the top bar says "Saved" only after the server acknowledged every change the page sent
 // (it acknowledges after commit). While a reply is outstanding it says "Saving…"; while the
-// connection is down with changes kept, "Unsaved changes". The stored value is read back from
+// connection is down with changes kept, "Not saved yet: reconnecting". The stored value is read back from
 // the server through a separate connection, not from the page.
 
 import { expect, test, type Page } from "@playwright/test";
@@ -70,7 +70,7 @@ test("a change made while the server is down is Unsaved, then Saved after it com
   await server.stop("SIGTERM");
   await expect(page.locator(".status-dot.status-closed")).toBeVisible();
   await typeA1(page, "7");
-  await expect(status(page)).toHaveText("Unsaved changes");
+  await expect(status(page)).toHaveText("Not saved yet: reconnecting");
 
   await server.start();
   await expect(status(page)).toHaveText("Saved", { timeout: 30_000 });
@@ -88,7 +88,7 @@ test("U.02: leaving a workbook with unsent changes asks first; staying keeps the
   await server.stop("SIGTERM");
   await expect(page.locator(".status-dot.status-closed")).toBeVisible();
   await typeA1(page, "11");
-  await expect(status(page)).toHaveText("Unsaved changes");
+  await expect(status(page)).toHaveText("Not saved yet: reconnecting");
   // The brand button goes to the hub: it asks, and Cancel stays.
   await page.getByRole("button", { name: /all workbooks/ }).click();
   const ask = page.getByRole("alertdialog", { name: "Leave with unsaved changes?" });

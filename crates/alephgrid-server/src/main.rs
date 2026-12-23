@@ -46,6 +46,15 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_SESSION_HOURS", default_value_t = 12)]
     session_hours: u64,
 
+    /// Minutes a sign-in may go unused before it ends.
+    #[arg(long, env = "ALEPHGRID_SESSION_IDLE_MINUTES", default_value_t = 120)]
+    session_idle_minutes: u64,
+
+    /// Deciding on agent proposals needs a sign-in (or re-authentication) at most this many
+    /// minutes old; 0 turns the check off.
+    #[arg(long, env = "ALEPHGRID_STEP_UP_MINUTES", default_value_t = 60)]
+    step_up_minutes: u64,
+
     /// OpenID Connect issuer URL for single sign-on (https).
     #[arg(long, env = "ALEPHGRID_OIDC_ISSUER", requires = "oidc_client_id")]
     oidc_issuer: Option<String>,
@@ -100,6 +109,16 @@ struct Cli {
     /// change and delete every workbook.
     #[arg(long, env = "ALEPHGRID_UNSAFE_NO_AUTH")]
     unsafe_no_auth: bool,
+
+    /// With --auth local, let every program on this machine change data, as before 0.5.0.
+    /// Without it, changes need the local session that only the browser the server opened
+    /// (or `alephgrid open`) gets; other loopback clients only read.
+    #[arg(long, env = "ALEPHGRID_UNSAFE_TRUST_LOOPBACK")]
+    unsafe_trust_loopback: bool,
+
+    /// Do not open a browser at start (with --auth local, run `alephgrid open` later).
+    #[arg(long, env = "ALEPHGRID_NO_BROWSER")]
+    no_browser: bool,
 
     /// Create a demo workbook with this many synthetic flight rows.
     #[arg(long)]
@@ -206,6 +225,225 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_DISABLE_SQL")]
     disable_sql: bool,
 
+    /// Turn the built-in assistant off. It runs on the key a person enters for a model provider
+    /// and sends nothing without one; with this flag no key can be entered and no request is
+    /// ever made to a provider. Agents that connect over MCP are not affected.
+    #[arg(long, env = "ALEPHGRID_NO_ASSISTANT")]
+    no_assistant: bool,
+
+    /// Groups of screens to show beyond the spreadsheet, comma separated: review, governance,
+    /// warehouses, teams, or all. This only shows or hides; what each person may do is checked
+    /// on every request either way.
+    #[arg(long, env = "ALEPHGRID_FEATURES", value_delimiter = ',')]
+    features: Vec<String>,
+
+    /// Let service tokens made as `editor` before this release keep changing data, for one
+    /// release. Without it every service token only reads, because only people change data
+    /// and decide on what agents propose. Each change such a token makes is recorded in the
+    /// audit log as unreviewed automation.
+    #[arg(long, env = "ALEPHGRID_LEGACY_WRITING_TOKENS")]
+    legacy_writing_tokens: bool,
+
+    /// Accept static agent connection tokens (`agc_…`) at /mcp from other machines. Without
+    /// it they work only from this machine (a loopback peer with no forwarding header);
+    /// remote MCP clients sign in through this server's OAuth flow instead.
+    #[arg(long, env = "ALEPHGRID_ALLOW_STATIC_AGENT_TOKENS_REMOTE")]
+    allow_static_agent_tokens_remote: bool,
+
+    /// Cluster mode: this node's address as its peers reach it (https://node-a:7878).
+    #[arg(long, env = "ALEPHGRID_CLUSTER_NODE", value_name = "URL")]
+    cluster_node: Option<String>,
+
+    /// Cluster mode: the other nodes' addresses, comma separated.
+    #[arg(long, env = "ALEPHGRID_CLUSTER_PEERS", value_name = "URLS", value_delimiter = ',')]
+    cluster_peers: Vec<String>,
+
+    /// Cluster mode: a file with the peers' ticket keys (their
+    /// /.well-known/alephgrid/keys.json documents merged into {"keys": [...]}).
+    #[arg(long, env = "ALEPHGRID_CLUSTER_TRUST", value_name = "FILE")]
+    cluster_trust: Option<PathBuf>,
+
+    /// Let lake connections name hosts on private networks or this machine (an internal
+    /// MinIO or catalog). Off by default: a space manager could otherwise point the reader at
+    /// internal services or the cloud metadata address.
+    #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_LAKE_ENDPOINTS")]
+    allow_private_lake_endpoints: bool,
+
+    /// Let administrators of a server with accounts add lake connections that use what the
+    /// server itself can reach: its own AWS identity (credential_chain, S3 Tables, Glue) and
+    /// Lance datasets on its disk. Off by default: everything its role can read would be open
+    /// to the space the connection is in.
+    #[arg(long, env = "ALEPHGRID_ALLOW_LAKE_SERVER_IDENTITY")]
+    allow_lake_server_identity: bool,
+
+    /// An ADBC driver this server may load, as NAME=PROTOCOL:PATH: a name people see, how the
+    /// driver is addressed (postgresql or flight_sql) and the absolute path of its library.
+    /// Repeat the flag, or separate entries with commas. A driver is native code that runs as
+    /// this server's user, so name only libraries you trust. None by default.
+    #[arg(long = "adbc-driver", env = "ALEPHGRID_ADBC_DRIVERS", value_name = "NAME=PROTOCOL:PATH", value_delimiter = ',')]
+    adbc_drivers: Vec<String>,
+
+    /// The server's Google OAuth client, for connecting Google accounts to Google Sheets
+    /// connections (a web client whose redirect URI is <public URL>/api/lake/oauth/callback).
+    #[arg(long, env = "ALEPHGRID_GOOGLE_OAUTH_CLIENT_ID")]
+    google_oauth_client_id: Option<String>,
+    #[arg(long, env = "ALEPHGRID_GOOGLE_OAUTH_CLIENT_SECRET", hide_env_values = true)]
+    google_oauth_client_secret: Option<String>,
+
+    /// The server's Microsoft (Entra) app, for connecting Microsoft accounts to Excel online
+    /// connections (redirect URI <public URL>/api/lake/oauth/callback).
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_CLIENT_ID")]
+    microsoft_oauth_client_id: Option<String>,
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_CLIENT_SECRET", hide_env_values = true)]
+    microsoft_oauth_client_secret: Option<String>,
+    /// The tenant people sign in to: `organizations` (the default), a tenant id or a domain.
+    #[arg(long, env = "ALEPHGRID_MICROSOFT_OAUTH_TENANT", default_value = "organizations")]
+    microsoft_oauth_tenant: String,
+
+    /// Let space owners point integrations (approval channels, receipt feeds, identity
+    /// providers' keys) at hosts on private networks or this machine, and allow plain http.
+    /// Off by default, for the same reason as lake endpoints.
+    #[arg(long, env = "ALEPHGRID_ALLOW_PRIVATE_INTEGRATION_ENDPOINTS")]
+    allow_private_integration_endpoints: bool,
+
+    /// The header a TLS-terminating proxy puts a verified client certificate in (RFC 9440
+    /// Client-Cert), for gateway hooks that authenticate with mutual TLS. Set it only when
+    /// every request reaches the server through that proxy and the proxy replaces the header.
+    #[arg(long, env = "ALEPHGRID_HOOK_CLIENT_CERT_HEADER", value_name = "NAME")]
+    hook_client_cert_header: Option<String>,
+
+    /// Send OpenTelemetry spans of agent reads, proposals and decisions to this OTLP/HTTP
+    /// collector (https://collector:4318; spans go to <URL>/v1/traces as JSON). Off by default.
+    #[arg(long, env = "ALEPHGRID_OTLP_ENDPOINT", value_name = "URL")]
+    otlp_endpoint: Option<String>,
+
+    /// A header for the collector, NAME=VALUE (repeatable), such as an API key.
+    #[arg(long = "otlp-header", env = "ALEPHGRID_OTLP_HEADERS", value_name = "NAME=VALUE", value_delimiter = ',', hide_env_values = true)]
+    otlp_headers: Vec<String>,
+
+    /// The service.name of the spans.
+    #[arg(long, env = "ALEPHGRID_OTLP_SERVICE_NAME", default_value = "alephgrid")]
+    otlp_service_name: String,
+
+    /// A mail relay for approval notices (spaces choose whether to email the people who
+    /// decide; push approval emails the person asked). TLS is required off this machine.
+    #[arg(long, env = "ALEPHGRID_SMTP_HOST", value_name = "HOST")]
+    smtp_host: Option<String>,
+
+    #[arg(long, env = "ALEPHGRID_SMTP_PORT", default_value_t = 587)]
+    smtp_port: u16,
+
+    /// starttls (port 587), tls (port 465), or none (a relay on this machine only).
+    #[arg(long, env = "ALEPHGRID_SMTP_TLS", default_value = "starttls")]
+    smtp_tls: String,
+
+    #[arg(long, env = "ALEPHGRID_SMTP_USER")]
+    smtp_user: Option<String>,
+
+    /// The relay password (prefer the environment variable to the flag).
+    #[arg(long, env = "ALEPHGRID_SMTP_PASSWORD", hide_env_values = true)]
+    smtp_password: Option<String>,
+
+    /// The sender address of notices.
+    #[arg(long, env = "ALEPHGRID_SMTP_FROM", value_name = "ADDRESS")]
+    smtp_from: Option<String>,
+
+    /// A PostgreSQL database every node of a cluster shares for users, sessions, spaces,
+    /// grants, receipts and workbook placement (postgres://user:pass@host/db, or a libpq
+    /// string). Needs the postgres extension (`alephgrid extensions install`) and the same
+    /// master key on every node. Default: .control/control.duckdb on this node.
+    #[arg(long, env = "ALEPHGRID_CONTROL_DB", value_name = "URL", hide_env_values = true)]
+    control_db: Option<String>,
+
+    /// Post an event (ids, counts and the review link; never rows) here when an agent
+    /// proposes a change or a person decides on one. Each carries a signed ticket.
+    #[arg(long, env = "ALEPHGRID_NOTIFY_WEBHOOK", value_name = "URL")]
+    notify_webhook: Option<String>,
+
+    /// Post the receipt chain's signed head here every --anchor-minutes, so history before
+    /// it cannot be rewritten unnoticed.
+    #[arg(long, env = "ALEPHGRID_ANCHOR_URL", value_name = "URL")]
+    anchor_url: Option<String>,
+
+    #[arg(long, env = "ALEPHGRID_ANCHOR_MINUTES", default_value_t = 10)]
+    anchor_minutes: u64,
+
+    /// The receipt log's name in its checkpoints (C2SP origin), e.g. grid.example.com/receipts.
+    /// Default: from --public-url at first start, then kept. Witnesses know the log by it.
+    #[arg(long, env = "ALEPHGRID_LOG_ORIGIN", value_name = "NAME")]
+    log_origin: Option<String>,
+
+    /// Make a checkpoint of the receipt log this often while receipts arrive (one is also made
+    /// at every sign-off); 0: only at sign-off.
+    #[arg(long, env = "ALEPHGRID_CHECKPOINT_SECONDS", default_value_t = 60)]
+    checkpoint_seconds: u64,
+
+    /// Seal a checkpoint this often: it also gets ML-DSA-65 and SLH-DSA signatures and goes to
+    /// the public anchors.
+    #[arg(long, env = "ALEPHGRID_SEAL_MINUTES", default_value_t = 60)]
+    seal_minutes: u64,
+
+    /// A witness that checks and cosigns checkpoints (C2SP tlog-witness), as
+    /// "<verifier key> <url>"; repeat for more (`alephgrid witness init` prints the key).
+    #[arg(long = "witness", env = "ALEPHGRID_WITNESSES", value_delimiter = ';', value_name = "KEY URL")]
+    witnesses: Vec<String>,
+
+    /// Cosignatures a checkpoint needs before it is published at /log/checkpoint and counts as
+    /// witnessed. Default: 1 when a witness is set, else 0.
+    #[arg(long, env = "ALEPHGRID_WITNESS_QUORUM", value_name = "N")]
+    witness_quorum: Option<usize>,
+
+    /// Time-stamp each sealed checkpoint's hash at this RFC 3161 time-stamping authority (only
+    /// the hash is sent). Off by default.
+    #[arg(long, env = "ALEPHGRID_TSA_URL", value_name = "URL")]
+    tsa_url: Option<String>,
+
+    /// Submit each sealed checkpoint's hash to this OpenTimestamps calendar (it is anchored in
+    /// Bitcoin within hours; only the hash is sent); repeat for more. Off by default.
+    #[arg(long = "ots-calendar", env = "ALEPHGRID_OTS_CALENDARS", value_delimiter = ';', value_name = "URL")]
+    ots_calendars: Vec<String>,
+
+    /// Check the receipt chain, the log, every signature and the anchors this often, and alert
+    /// through --notify-webhook when something is wrong ("1h", "6h"; "off" to stop).
+    #[arg(long, env = "ALEPHGRID_VERIFY_EVERY", default_value = "1h", value_name = "INTERVAL")]
+    verify_every: String,
+
+    /// Rows an agent connection's reads may return per day (UTC), unless a space owner set the
+    /// connection's own budget. 0: no limit. Past it, reads are refused until the day ends.
+    #[arg(long, env = "ALEPHGRID_AGENT_READ_ROWS_PER_DAY", default_value_t = alephgrid_server::state::DEFAULT_AGENT_READ_ROWS)]
+    agent_read_rows_per_day: u64,
+
+    /// Bytes an agent connection's reads may return per day (UTC), unless a space owner set the
+    /// connection's own budget. 0: no limit.
+    #[arg(long, env = "ALEPHGRID_AGENT_READ_BYTES_PER_DAY", default_value_t = alephgrid_server::state::DEFAULT_AGENT_READ_BYTES)]
+    agent_read_bytes_per_day: u64,
+
+    /// File holding the 32-byte master key that every stored secret (sessions, tokens, agent
+    /// connections, invitations) is hashed under. Default: `.control/keys/master.key` in the
+    /// data directory, made at first start. Back it up apart from the data. The key can
+    /// instead be given as 64 hex characters in ALEPHGRID_MASTER_KEY.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", value_name = "FILE")]
+    master_key_file: Option<std::path::PathBuf>,
+
+    /// Keep the master key in the OS keychain (macOS keychain, or the Secret Service through
+    /// secret-tool on Linux) under SERVICE[/ACCOUNT]; made at first start.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", value_name = "SERVICE[/ACCOUNT]")]
+    master_key_keychain: Option<String>,
+
+    /// Run this command (sh -c) at start; its first line is the master key in 64 hex
+    /// characters (Vault, 1Password, a hardware token).
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_COMMAND", value_name = "CMD")]
+    master_key_command: Option<String>,
+
+    /// Wrap the master key with this AWS KMS key (id, ARN or alias); only the wrapped key is
+    /// kept, in .control/keys/master.key.kms. Credentials come from the environment.
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS", value_name = "KEY")]
+    master_key_kms: Option<String>,
+
+    /// The region of --master-key-kms when the key is not an ARN (default AWS_REGION).
+    #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS_REGION", value_name = "REGION")]
+    master_key_kms_region: Option<String>,
+
     /// Most rows copied from a table or query into a sheet.
     #[arg(long, env = "ALEPHGRID_SHEET_COPY_ROWS", default_value_t = alephgrid_server::ws::SHEET_COPY_ROWS)]
     sheet_copy_rows: usize,
@@ -215,9 +453,56 @@ struct Cli {
     #[arg(long, value_name = "DIR")]
     backup_to: Option<PathBuf>,
 
+    /// Where online backups go: scheduled ones (--backup-every) and those made from
+    /// Administration. Default: `.backups` in the data directory. Put it on another disk.
+    #[arg(long, env = "ALEPHGRID_BACKUP_DIR", value_name = "DIR")]
+    backup_dir: Option<PathBuf>,
+
+    /// Make an online backup this often while the server runs, e.g. "6h", "30m", "1d"
+    /// (at least a minute). Default: only when asked.
+    #[arg(long, env = "ALEPHGRID_BACKUP_EVERY", value_name = "INTERVAL", value_parser = alephgrid_server::backup::parse_every)]
+    backup_every: Option<Duration>,
+
+    /// Online backups kept; older ones are removed after each new one.
+    #[arg(long, env = "ALEPHGRID_BACKUP_KEEP", value_name = "COUNT", default_value_t = 5)]
+    backup_keep: usize,
+
+    /// Copy every online backup to this S3-compatible endpoint, e.g.
+    /// https://s3.eu-west-1.amazonaws.com. Keys come from ALEPHGRID_BACKUP_S3_ACCESS_KEY_ID and
+    /// ALEPHGRID_BACKUP_S3_SECRET_ACCESS_KEY.
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_ENDPOINT", value_name = "URL", requires = "backup_s3_bucket")]
+    backup_s3_endpoint: Option<String>,
+
+    /// The bucket backups are copied to (with --backup-s3-endpoint).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_BUCKET", value_name = "BUCKET")]
+    backup_s3_bucket: Option<String>,
+
+    /// A key prefix in the bucket (default: none).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_PREFIX", value_name = "PREFIX", default_value = "")]
+    backup_s3_prefix: String,
+
+    /// The bucket's region (for signing; "auto" for stores that ignore it).
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_REGION", value_name = "REGION", default_value = "us-east-1")]
+    backup_s3_region: String,
+
+    /// Address objects as bucket.host/key instead of host/bucket/key.
+    #[arg(long, env = "ALEPHGRID_BACKUP_S3_VIRTUAL_HOSTED")]
+    backup_s3_virtual_hosted: bool,
+
     /// Restore the backup in this directory into --data-dir (which must be empty), then exit.
     #[arg(long, value_name = "DIR", conflicts_with = "backup_to")]
     restore_from: Option<PathBuf>,
+
+    /// With --backup-to: also store the master key and the receipt key in the backup,
+    /// encrypted under a passphrase (ALEPHGRID_BACKUP_PASSPHRASE or --keys-passphrase-file).
+    /// With --restore-from, a backup holding keys is restored with them when the passphrase
+    /// is given.
+    #[arg(long)]
+    include_keys: bool,
+
+    /// File whose first line is the passphrase for --include-keys.
+    #[arg(long, value_name = "FILE")]
+    keys_passphrase_file: Option<PathBuf>,
 
     /// Set a new password for the user with this email in --data-dir, end their sessions,
     /// then exit. For a lost instance admin password; the server must be stopped. The new
@@ -240,6 +525,44 @@ struct Cli {
     metrics_token: Option<String>,
 }
 
+/// What the server flags say about integrations (docs/INTEGRATIONS.md).
+fn integration_settings(cli: &Cli) -> Result<alephgrid_server::integrations::Settings> {
+    let header = match cli.hook_client_cert_header.as_deref().map(str::trim) {
+        Some(h) if h.is_empty() || !h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => anyhow::bail!("--hook-client-cert-header takes a header name"),
+        Some(h) => Some(h.to_ascii_lowercase()),
+        None => None,
+    };
+    alephgrid_server::integrations::net::ALLOW_PRIVATE.store(cli.allow_private_integration_endpoints, std::sync::atomic::Ordering::Relaxed);
+    let otlp = match &cli.otlp_endpoint {
+        Some(e) => {
+            alephgrid_server::integrations::net::check_operator_url("--otlp-endpoint", e)?;
+            let mut headers = Vec::new();
+            for h in &cli.otlp_headers {
+                let (k, v) = h.split_once('=').ok_or_else(|| anyhow::anyhow!("--otlp-header takes NAME=VALUE"))?;
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+            Some(alephgrid_server::integrations::otel::OtlpConfig { endpoint: alephgrid_server::integrations::otel::OtlpConfig::traces_url(e), headers, service: cli.otlp_service_name.clone() })
+        }
+        None => None,
+    };
+    let smtp = match &cli.smtp_host {
+        Some(host) => {
+            let cfg = alephgrid_server::integrations::smtp::SmtpConfig {
+                host: host.trim().to_string(),
+                port: cli.smtp_port,
+                tls: alephgrid_server::integrations::smtp::SmtpTls::parse(&cli.smtp_tls).ok_or_else(|| anyhow::anyhow!("--smtp-tls is starttls, tls or none"))?,
+                user: cli.smtp_user.clone(),
+                password: cli.smtp_password.clone(),
+                from: cli.smtp_from.clone().ok_or_else(|| anyhow::anyhow!("--smtp-host needs --smtp-from"))?,
+            };
+            cfg.check()?;
+            Some(cfg)
+        }
+        None => None,
+    };
+    Ok(alephgrid_server::integrations::Settings { allow_private_endpoints: cli.allow_private_integration_endpoints, client_cert_header: header, otlp, smtp })
+}
+
 /// `alephgrid diagnose [server flags] [--out FILE]`.
 #[derive(Parser, Debug)]
 #[command(
@@ -252,6 +575,46 @@ struct DiagnoseCli {
     /// Write the bundle here instead of standard output.
     #[arg(long, value_name = "FILE")]
     out: Option<PathBuf>,
+}
+
+/// `alephgrid assurance report --data-dir DIR --space ID --from DAY --to DAY --out FILE`.
+#[derive(Parser, Debug)]
+#[command(
+    name = "alephgrid assurance report --data-dir",
+    about = "Make the Agent Change Assurance Report of a space from a stopped server's data directory, signed with its evidence key. Give it the flags and environment the server runs with (witnesses, anchors, public URL, master key). While a server uses the directory, it refuses: ask that server with --url instead."
+)]
+struct AssuranceOfflineCli {
+    #[command(flatten)]
+    server: Cli,
+    /// The space's id.
+    #[arg(long, value_name = "ID")]
+    space: String,
+    /// The first day of the period, YYYY-MM-DD (UTC).
+    #[arg(long, value_name = "DAY")]
+    from: String,
+    /// The last day of the period, YYYY-MM-DD (UTC), included.
+    #[arg(long, value_name = "DAY")]
+    to: String,
+    /// Write the report here.
+    #[arg(long, value_name = "FILE")]
+    out: PathBuf,
+    /// The public address for verify links. Default: --public-url, else
+    /// http://127.0.0.1:<port>.
+    #[arg(long, value_name = "URL")]
+    origin: Option<String>,
+}
+
+async fn assurance_offline_command(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--url" || a.starts_with("--url=")) {
+        anyhow::bail!("--data-dir reads a stopped server's data directory and --url asks a running server: give one of them");
+    }
+    let cli = AssuranceOfflineCli::parse_from(std::iter::once("alephgrid assurance report".to_string()).chain(args.iter().cloned()));
+    if let Some(extra) = cli.server.files.first() {
+        anyhow::bail!("unexpected argument {}", extra.display());
+    }
+    let config = build_config(&cli.server)?;
+    let offline = alephgrid_server::governance::assurance::Offline { space: cli.space, from: cli.from, to: cli.to, out: cli.out, origin: cli.origin, port: cli.server.port };
+    alephgrid_server::governance::assurance::offline_command(config, offline).await
 }
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,27 +630,85 @@ fn init_logging(format: LogFormat) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Outbound TLS: aws-lc-rs, hybrid post-quantum key exchange first (tls.rs).
+    alephgrid_server::tls::install();
     match std::env::args().nth(1).as_deref() {
         Some("mcp") => return mcp_command().await,
+        // Logs go to stderr: stdout carries MCP.
+        Some("wrap") => return alephgrid_server::wrap::command(std::env::args().skip(2).collect()).await,
         Some("health") => return health_command().await,
         Some("diagnose") => return diagnose_command(),
+        Some("open") => return open_command(),
+        Some("reader") => return alephgrid_server::governance::lake::reader_main(),
+        Some("arrow-reader") => return alephgrid_server::governance::adbc::reader_main(),
+        Some("extensions") => {
+            let dir = std::env::args().skip(2).collect::<Vec<_>>().windows(2).find(|w| w[0] == "--dir").map(|w| PathBuf::from(&w[1])).unwrap_or_else(|| PathBuf::from("./alephgrid-data/extensions"));
+            return alephgrid_server::governance::lake::install_extensions(&dir);
+        }
+        Some("receipts") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::ledger::command(std::env::args().skip(2).collect());
+        }
+        Some("backup") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::backup::command(std::env::args().skip(2).collect());
+        }
+        Some("evidence") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::evidence::command(std::env::args().skip(2).collect());
+        }
+        Some("assurance") => {
+            init_logging(LogFormat::Text);
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            // `report --data-dir DIR`: from a stopped server's data directory, with the
+            // configuration the server's flags and environment give; else from a running one.
+            if args.first().map(String::as_str) == Some("report") && args.iter().any(|a| a == "--data-dir" || a.starts_with("--data-dir=")) {
+                return assurance_offline_command(&args[1..]).await;
+            }
+            return alephgrid_server::governance::assurance::command(args).await;
+        }
+        Some("witness") => {
+            init_logging(LogFormat::Text);
+            return alephgrid_server::governance::witness::command(std::env::args().skip(2).collect()).await;
+        }
         Some("python-runtime") => {
             init_logging(LogFormat::Text);
             return python_runtime_command();
+        }
+        Some(c) if alephgrid_server::client::SUBCOMMANDS.contains(&c) => return alephgrid_server::client::run(std::env::args().skip(1).collect()).await,
+        Some("keys") => {
+            init_logging(LogFormat::Text);
+            return keys_command();
         }
         _ => {}
     }
     let cli = Cli::parse();
     init_logging(cli.log_format);
+    let master_key = master_key_source(&cli)?;
 
     if let Some(dest) = &cli.backup_to {
-        let m = alephgrid_server::backup::backup_offline(&cli.data_dir, dest)?;
+        let m = alephgrid_server::backup::backup_offline_keyed(&cli.data_dir, dest, &master_key)?;
+        if cli.include_keys {
+            let pass = backup_passphrase(&cli)?.context("--include-keys needs a passphrase: set ALEPHGRID_BACKUP_PASSPHRASE or pass --keys-passphrase-file")?;
+            alephgrid_server::backup::write_keys(dest, &cli.data_dir.join(".control"), &master_key, &pass)?;
+            println!("the backup holds the master and receipt keys, encrypted under your passphrase");
+        }
         println!("backed up {} workbook(s) to {}", m.workbooks.len(), dest.display());
         return Ok(());
     }
     if let Some(src) = &cli.restore_from {
-        let m = alephgrid_server::backup::restore(src, &cli.data_dir)?;
+        let pass = backup_passphrase(&cli)?;
+        let with_keys = pass.is_some() && src.join(alephgrid_server::backup::KEYS_FILE).exists();
+        let m = alephgrid_server::backup::restore_with_keys(src, &cli.data_dir, &master_key, pass.as_deref().map(|p| p.as_str()))?;
         println!("restored {} workbook(s) into {}", m.workbooks.len(), cli.data_dir.display());
+        if with_keys {
+            println!("restored the master and receipt keys from the backup: sessions, tokens and agent connections keep working");
+        } else if matches!(master_key, alephgrid_auth::KeySource::Default) {
+            println!(
+                "backups hold no master key: to keep sign-in sessions, service tokens, agent connections and invitations, copy master.key from the old data directory's .control/keys/ into {} before starting (otherwise people sign in again and tokens are made again)",
+                cli.data_dir.join(".control").join("keys").display()
+            );
+        }
         return Ok(());
     }
 
@@ -300,7 +721,7 @@ async fn main() -> Result<()> {
                 line.trim_end_matches(['\r', '\n']).to_string()
             }
         };
-        let user = alephgrid_server::auth::reset_password_offline(&cli.data_dir, email, &password)?;
+        let user = alephgrid_server::auth::reset_password_offline(&cli.data_dir, &master_key, email, &password)?;
         println!("set a new password for {} and ended their sessions", user.email);
         if user.disabled {
             println!("note: this account is disabled; another instance admin can enable it");
@@ -312,23 +733,42 @@ async fn main() -> Result<()> {
     let public_url = config.auth.public_url.clone();
     let state = AppState::new(config)?;
     let janitor = alephgrid_server::state::start_janitor(&state);
+    let _cluster = alephgrid_server::cluster::start(&state)?;
+    let _anchor = alephgrid_server::governance::plane::start_anchoring(&state, Duration::from_secs(cli.anchor_minutes.max(1) * 60));
+    let _integrations = alephgrid_server::integrations::start(&state);
+    // Checkpoints of the receipt log, witnesses and public anchors.
+    let _log = alephgrid_server::governance::tlog::start(&state);
+    // Scheduled self-verification of the receipts, the log, signatures and anchors.
+    let _selfcheck = alephgrid_server::governance::selfcheck::start(&state);
+    let backups = alephgrid_server::backup::start_schedule(&state);
+    // Scheduled refreshes of linked tables (track E), and catching up after a write-back.
+    let _sources = alephgrid_server::governance::refreshes::start(&state);
+    // Settling applies whose control side a crash or a lost request left open, at start and
+    // every 30 seconds (governance/intents.rs).
+    let _intents = alephgrid_server::governance::intents::start(&state);
     let default_space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
 
     let mut open_path = String::new();
     if !cli.files.is_empty() {
         let first = cli.files[0].file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let h = state.create(&first, &default_space)?;
+        let workbook = h.meta.lock().unwrap().id.clone();
         for file in &cli.files {
             let path = file.canonicalize().with_context(|| format!("cannot open {}", file.display()))?;
             let started = std::time::Instant::now();
-            let imported = h.with_engine(|wb| wb.import_any(&path, None))?;
+            // The engine reads files only in the workbook's own upload directory (external
+            // access is off), so the server stages the file there first, as for an upload.
+            let (staged, scratch) = state.stage_local_file(&workbook, &path).with_context(|| format!("cannot open {}", file.display()))?;
+            let imported = h.with_engine(|wb| wb.import_any(&staged, None));
+            let _ = std::fs::remove_dir_all(&scratch);
+            let imported = imported.with_context(|| format!("importing {}", file.display()))?;
             tracing::info!("imported {} in {:.1?}: {}", file.display(), started.elapsed(), serde_json::to_string(&imported)?);
         }
         h.refresh_summary()?;
         open_path = format!("w/{}", h.meta.lock().unwrap().id);
     }
     if let Some(rows) = cli.demo_rows {
-        let h = state.create("Demo: US flights", &default_space)?;
+        let h = state.create("US flights", &default_space)?;
         let started = std::time::Instant::now();
         let info = h.with_engine(|wb| wb.create_demo_table(rows))?;
         tracing::info!("generated {} demo rows in {:.1?}", info.row_count, started.elapsed());
@@ -336,6 +776,8 @@ async fn main() -> Result<()> {
         open_path = format!("w/{}", h.meta.lock().unwrap().id);
     }
 
+    #[cfg(feature = "realms")]
+    let _realms = alephgrid_server::realms::start(&state, cli.web_dir.clone())?;
     let app = http::router(state.clone(), cli.web_dir.clone());
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse().context("invalid host/port")?;
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| format!("binding {addr}"))?;
@@ -343,6 +785,17 @@ async fn main() -> Result<()> {
     let shown_host = if cli.host == "0.0.0.0" { "localhost" } else { cli.host.as_str() };
     let base = public_url.clone().unwrap_or_else(|| format!("http://{shown_host}:{bound_port}"));
     println!("\n  Alephgrid is running → {base}/{open_path}\n  Data: {}\n", cli.data_dir.display());
+    if let Some(local) = &state.auth.local {
+        local.record_address(&base)?;
+        let page = local.launch_file(&base, &open_path)?;
+        if cli.no_browser {
+            println!("  To make changes, open {} in your browser (or run `alephgrid open`).\n", page.display());
+        } else if let Err(e) = alephgrid_server::auth::local::open_in_browser(&page) {
+            println!("  Could not open a browser ({e:#}); open {} in one to make changes.\n", page.display());
+        } else {
+            println!("  Opened your browser. Pages opened any other way only read; run `alephgrid open` for a new window that can make changes.\n");
+        }
+    }
     if let Some(code) = state.auth.setup_code() {
         // Shown only on the console of whoever started the server; it creates the admin once.
         println!("  First start: open {base}/setup and enter the setup code {code}\n");
@@ -351,7 +804,7 @@ async fn main() -> Result<()> {
     let stopping = state.clone();
     let (begun_tx, begun_rx) = tokio::sync::oneshot::channel::<()>();
     let grace = Duration::from_secs(cli.shutdown_grace) + Duration::from_secs(10);
-    let serve = axum::serve(listener, app)
+    let serve = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             // Listen for a second signal before anything announces the drain: a signal sent
@@ -361,7 +814,11 @@ async fn main() -> Result<()> {
             // when their workbook closes, which lets the server finish.
             stopping.begin_shutdown();
             let s = stopping.clone();
-            tokio::task::spawn_blocking(move || s.checkpoint_all());
+            tokio::task::spawn_blocking(move || {
+                #[cfg(feature = "realms")]
+                alephgrid_server::realms::checkpoint_all();
+                s.checkpoint_all()
+            });
             tokio::spawn(async move {
                 second.await;
                 tracing::warn!("second signal: exiting without waiting for running work (committed changes are safe)");
@@ -382,6 +839,10 @@ async fn main() -> Result<()> {
         }
     }
     janitor.abort();
+    if let Some(b) = backups {
+        // A backup cut short by the exit has no manifest: it is never listed or restored.
+        b.abort();
+    }
     let s = state.clone();
     tokio::task::spawn_blocking(move || s.checkpoint_all()).await?;
     tracing::info!("stopped cleanly");
@@ -454,11 +915,96 @@ fn build_config(cli: &Cli) -> Result<Config> {
         mode: cli.auth,
         public_url: public_url.clone(),
         session_ttl: Duration::from_secs(cli.session_hours.clamp(1, 24 * 30) * 3600),
+        session_idle: Duration::from_secs(cli.session_idle_minutes.clamp(5, 24 * 60 * 30) * 60),
+        step_up: Duration::from_secs(cli.step_up_minutes * 60),
         oidc,
         bootstrap,
         allowed_hosts,
+        master_key: master_key_source(cli)?,
+        trust_loopback: cli.unsafe_trust_loopback,
+        legacy_writing_tokens: cli.legacy_writing_tokens,
+        allow_static_agent_tokens_remote: cli.allow_static_agent_tokens_remote,
     };
     config.allow_sql = !cli.disable_sql;
+    config.assistant = !cli.no_assistant;
+    // Development builds: a program on this machine answers instead of the provider.
+    #[cfg(debug_assertions)]
+    if let Some(port) = std::env::var("ALEPHGRID_ASSISTANT_STAND_IN").ok().and_then(|p| p.parse::<u16>().ok()) {
+        eprintln!("the assistant talks to a stand-in on port {port} of this machine, not to a provider");
+        config.assistant_stand_in = Some(std::sync::Arc::new(alephgrid_server::governance::assistant::provider::Anthropic::stand_in(port)));
+    }
+    config.features = alephgrid_server::state::parse_features(&cli.features)?;
+    alephgrid_server::governance::adbc::allow(alephgrid_server::governance::adbc::parse_drivers(&cli.adbc_drivers)?);
+    if let Some(node) = &cli.cluster_node {
+        if cli.cluster_peers.is_empty() {
+            anyhow::bail!("--cluster-node needs --cluster-peers");
+        }
+        config.cluster = Some(alephgrid_server::cluster::ClusterConfig { node: node.trim_end_matches('/').to_string(), peers: cli.cluster_peers.clone(), trust_file: cli.cluster_trust.clone() });
+        if cli.control_db.is_none() {
+            eprintln!("warning: --cluster-node without --control-db: nodes share revocations only; people sign in to each node separately and see only its workbooks");
+        }
+    }
+    alephgrid_server::governance::lake::ALLOW_PRIVATE_ENDPOINTS.store(cli.allow_private_lake_endpoints, std::sync::atomic::Ordering::Relaxed);
+    alephgrid_server::governance::lake::ALLOW_SERVER_IDENTITY.store(cli.auth == AuthMode::Local || cli.allow_lake_server_identity, std::sync::atomic::Ordering::Relaxed);
+    // One person on their own computer, not reachable from elsewhere: their own databases may
+    // be linked. Behind a proxy, in a cluster, with accounts, or with every local program
+    // trusted, a connection could reach what its maker cannot, so the operator decides.
+    let own_computer = cli.auth == AuthMode::Local && loopback && !cli.unsafe_trust_loopback && public_url.is_none() && cli.cluster_node.is_none();
+    alephgrid_server::governance::lake::ALLOW_OWN_POSTGRES.store(own_computer, std::sync::atomic::Ordering::Relaxed);
+    {
+        use alephgrid_server::governance::outbound::{OAuthClient, SaasOAuth};
+        let client = |id: &Option<String>, secret: &Option<String>| match (id, secret) {
+            (Some(i), Some(s)) if !i.trim().is_empty() && !s.is_empty() => Some(OAuthClient { id: i.trim().to_string(), secret: zeroize::Zeroizing::new(s.clone()) }),
+            _ => None,
+        };
+        if !alephgrid_server::governance::outbound::tenant_ok(&cli.microsoft_oauth_tenant) {
+            anyhow::bail!("--microsoft-oauth-tenant is organizations, common, a tenant id or a domain");
+        }
+        alephgrid_server::governance::outbound::configure(SaasOAuth {
+            google: client(&cli.google_oauth_client_id, &cli.google_oauth_client_secret),
+            microsoft: client(&cli.microsoft_oauth_client_id, &cli.microsoft_oauth_client_secret),
+            microsoft_tenant: cli.microsoft_oauth_tenant.clone(),
+        });
+    }
+    alephgrid_server::integrations::configure(&integration_settings(cli)?);
+    if let Some(url) = &cli.control_db {
+        if !url.starts_with("postgres://") && !url.starts_with("postgresql://") && !url.contains("dbname=") {
+            anyhow::bail!("--control-db takes a PostgreSQL URL (postgres://…) or a libpq string with dbname=");
+        }
+        config.control_db = Some(url.clone());
+    }
+    for (flag, url) in [("--notify-webhook", &cli.notify_webhook), ("--anchor-url", &cli.anchor_url)] {
+        if let Some(u) = url {
+            if !u.starts_with("https://") && !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+                anyhow::bail!("{flag} must be an https URL (http only on this machine)");
+            }
+        }
+    }
+    config.notify_webhook = cli.notify_webhook.clone();
+    config.anchor_url = cli.anchor_url.clone();
+    config.log_origin = cli.log_origin.clone().filter(|o| !o.trim().is_empty());
+    config.checkpoint_every = Duration::from_secs(cli.checkpoint_seconds);
+    config.seal_every = Duration::from_secs(cli.seal_minutes.max(1) * 60);
+    config.witnesses = cli.witnesses.iter().filter(|w| !w.trim().is_empty()).map(|w| alephgrid_server::governance::witness::WitnessConfig::parse(w)).collect::<Result<_>>()?;
+    config.witness_quorum = cli.witness_quorum.unwrap_or(if config.witnesses.is_empty() { 0 } else { 1 });
+    if config.witness_quorum > config.witnesses.len() {
+        anyhow::bail!("--witness-quorum {} needs at least that many --witness entries ({} given)", config.witness_quorum, config.witnesses.len());
+    }
+    for (flag, url) in std::iter::once(("--tsa-url", cli.tsa_url.as_ref())).chain(cli.ots_calendars.iter().map(|u| ("--ots-calendar", Some(u)))) {
+        if let Some(u) = url {
+            if !u.starts_with("https://") && !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+                anyhow::bail!("{flag} must be an https URL (http only on this machine)");
+            }
+        }
+    }
+    config.tsa_url = cli.tsa_url.clone();
+    config.ots_calendars = cli.ots_calendars.iter().map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).collect();
+    config.verify_every = match cli.verify_every.trim() {
+        "off" | "0" | "" => None,
+        v => Some(alephgrid_server::backup::parse_every(v).map_err(|e| anyhow::anyhow!("--verify-every: {e}"))?),
+    };
+    config.agent_read_rows_per_day = cli.agent_read_rows_per_day;
+    config.agent_read_bytes_per_day = cli.agent_read_bytes_per_day;
     config.memory_budget = cli.memory_budget;
     config.threads = cli.threads;
     config.temp_budget = Some(cli.temp_budget);
@@ -484,6 +1030,38 @@ fn build_config(cli: &Cli) -> Result<Config> {
     config.shutdown_grace = Duration::from_secs(cli.shutdown_grace);
     config.max_upload_bytes = cli.max_upload;
     config.max_workbook_bytes = cli.max_workbook_size;
+    if cli.backup_keep == 0 {
+        anyhow::bail!("--backup-keep must be at least 1");
+    }
+    config.backups_kept = cli.backup_keep;
+    config.backup_every = cli.backup_every;
+    config.backup_s3 = match (&cli.backup_s3_endpoint, &cli.backup_s3_bucket) {
+        (Some(endpoint), Some(bucket)) => {
+            let t = alephgrid_server::offsite::S3Target {
+                endpoint: endpoint.trim().to_string(),
+                bucket: bucket.trim().to_string(),
+                prefix: cli.backup_s3_prefix.trim().trim_matches('/').to_string(),
+                region: cli.backup_s3_region.trim().to_string(),
+                key_id: std::env::var("ALEPHGRID_BACKUP_S3_ACCESS_KEY_ID").unwrap_or_default(),
+                secret: zeroize::Zeroizing::new(std::env::var("ALEPHGRID_BACKUP_S3_SECRET_ACCESS_KEY").unwrap_or_default()),
+                virtual_hosted: cli.backup_s3_virtual_hosted,
+            };
+            t.check(cli.allow_private_lake_endpoints)?;
+            Some(t)
+        }
+        _ => None,
+    };
+    config.backup_dir = match &cli.backup_dir {
+        Some(d) => {
+            let dir = std::path::absolute(d).with_context(|| format!("--backup-dir {}", d.display()))?;
+            let data = std::path::absolute(&cli.data_dir).unwrap_or_else(|_| cli.data_dir.clone());
+            if data.starts_with(&dir) {
+                anyhow::bail!("--backup-dir must not hold the data directory");
+            }
+            Some(dir)
+        }
+        None => None,
+    };
     config.max_message_bytes = cli.max_message as usize;
     config.request_timeout = Duration::from_secs(cli.request_timeout.max(1));
     config.job_timeout = Duration::from_secs(cli.job_timeout.max(1));
@@ -629,18 +1207,198 @@ async fn health_command() -> Result<()> {
 
 /// `alephgrid mcp [--url URL] [--token TOKEN]`: MCP over stdio for local agent clients.
 #[derive(Parser, Debug)]
-#[command(name = "alephgrid mcp", about = "Connect an MCP client over stdio to a running Alephgrid server (read-only agent connection).")]
+#[command(name = "alephgrid mcp", about = "Connect an MCP client over stdio to a running Alephgrid server (an agent connection: it reads, and writes where its scopes and the workbook allow).")]
 struct McpCli {
     /// The server's address.
     #[arg(long, env = "ALEPHGRID_URL", default_value = "http://127.0.0.1:7878")]
     url: String,
     /// An agent connection token (agc_…), made under Agent connections.
-    #[arg(long, env = "ALEPHGRID_AGENT_TOKEN", hide_env_values = true)]
-    token: String,
+    #[arg(long, env = "ALEPHGRID_AGENT_TOKEN", hide_env_values = true, required_unless_present = "serve")]
+    token: Option<String>,
+    /// Serve this data directory in-process instead (`alephgrid mcp --serve ./data`): starts
+    /// a local server on a free loopback port, gives this process a short-lived read+propose
+    /// agent connection, speaks MCP on stdin/stdout, and writes the page a person opens to
+    /// review changes to stderr. Nothing else is needed.
+    #[arg(long, value_name = "DIR")]
+    serve: Option<PathBuf>,
+    /// With --serve, also open that page in the browser.
+    #[arg(long)]
+    open: bool,
 }
 
 async fn mcp_command() -> Result<()> {
     let args = std::iter::once("alephgrid mcp".to_string()).chain(std::env::args().skip(2));
     let cli = McpCli::parse_from(args);
-    alephgrid_server::mcp::stdio_bridge(&cli.url, &cli.token).await
+    match &cli.serve {
+        None => alephgrid_server::mcp::stdio_bridge(&cli.url, cli.token.as_deref().unwrap_or_default()).await,
+        Some(dir) => serve_mcp(dir, cli.open).await,
+    }
+}
+
+/// `alephgrid mcp --serve DIR` (backlog E2.1). Logs go to stderr: stdout carries MCP.
+async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
+    tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(tracing_subscriber::EnvFilter::new("warn")).try_init().ok();
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut config = Config::new(dir.to_path_buf());
+    config.auth = AuthConfig::default();
+    let state = AppState::new(config)?;
+    let janitor = alephgrid_server::state::start_janitor(&state);
+    let app = http::router(state.clone(), None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+    });
+    // A connection for this process only: read and propose, one day, revoked on exit.
+    let space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
+    let (id, secret) = (alephgrid_server::auth::random_id(), alephgrid_server::auth::secret());
+    state.auth.store.create_agent_scoped(&id, &state.auth.store.hash(&secret), "agent (mcp --serve)", &space, None, "local", alephgrid_server::auth::now_ms() + 86_400_000, &["read", "propose"])?;
+    if let Some(local) = &state.auth.local {
+        local.record_address(&base)?;
+        let page = local.launch_file(&base, "")?;
+        eprintln!("alephgrid: serving {} at {base}; to review agent changes, open {}", dir.display(), page.display());
+        if open {
+            let _ = alephgrid_server::auth::local::open_in_browser(&page);
+        }
+    }
+    let token = format!("agc_{id}_{secret}");
+    let result = alephgrid_server::mcp::stdio_bridge(&base, &token).await;
+    let _ = state.auth.store.revoke_agent(&id);
+    janitor.abort();
+    server.abort();
+    state.checkpoint_all();
+    result
+}
+
+/// Where the master key is: `--master-key-file`, `ALEPHGRID_MASTER_KEY` (64 hex characters) or
+/// the default file in the data directory.
+/// The passphrase for keys in a backup, if one was given.
+fn backup_passphrase(cli: &Cli) -> anyhow::Result<Option<zeroize::Zeroizing<String>>> {
+    if let Some(f) = &cli.keys_passphrase_file {
+        let text = zeroize::Zeroizing::new(std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?);
+        return Ok(Some(zeroize::Zeroizing::new(text.lines().next().unwrap_or("").to_string())));
+    }
+    Ok(std::env::var("ALEPHGRID_BACKUP_PASSPHRASE").ok().filter(|p| !p.is_empty()).map(zeroize::Zeroizing::new))
+}
+
+fn master_key_source(cli: &Cli) -> anyhow::Result<alephgrid_auth::KeySource> {
+    alephgrid_server::auth::providers::source(
+        &cli.data_dir.join(".control"),
+        cli.master_key_file.as_deref(),
+        cli.master_key_keychain.as_deref(),
+        cli.master_key_command.as_deref(),
+        cli.master_key_kms.as_deref(),
+        cli.master_key_kms_region.as_deref(),
+    )
+}
+
+/// `alephgrid keys rotate-master|compromise [--data-dir DIR] [--master-key-file FILE]`:
+/// rekey the control database with the server stopped (docs/OPERATIONS.md, "Keys").
+fn keys_command() -> anyhow::Result<()> {
+    #[derive(Parser, Debug)]
+    #[command(name = "alephgrid keys", about = "Rotate the master key with the server stopped.")]
+    struct KeysCli {
+        #[command(subcommand)]
+        command: KeysCommand,
+        /// The server's data directory.
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data", global = true)]
+        data_dir: PathBuf,
+        /// The master key file, when it is not `.control/keys/master.key`.
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_FILE", global = true)]
+        master_key_file: Option<PathBuf>,
+        /// The keychain entry holding the master key (SERVICE[/ACCOUNT]).
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", global = true)]
+        master_key_keychain: Option<String>,
+        /// The AWS KMS key wrapping the master key.
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS", global = true)]
+        master_key_kms: Option<String>,
+        #[arg(long, env = "ALEPHGRID_MASTER_KEY_KMS_REGION", global = true)]
+        master_key_kms_region: Option<String>,
+        /// Do it without asking.
+        #[arg(long, global = true)]
+        yes: bool,
+    }
+    #[derive(clap::Subcommand, Debug)]
+    enum KeysCommand {
+        /// A new master key: every sign-in session, service token, agent connection, OAuth
+        /// grant and invitation ends. Stored lake credentials are sealed again and kept.
+        RotateMaster,
+        /// After a suspected key leak: rotate-master, and also a new workload identity key.
+        /// The receipt key is kept, so old receipts still verify.
+        Compromise,
+        /// New signing keys for one use: receipts, checkpoints, evidence or root. The rotation
+        /// is a receipt signed by the old receipt key and the root key; the old public keys stay
+        /// published, so what they signed still verifies.
+        RotateSigning {
+            /// receipts, checkpoints, evidence or root.
+            role: String,
+        },
+    }
+    let args = std::iter::once("alephgrid keys".to_string()).chain(std::env::args().skip(2));
+    let cli = KeysCli::parse_from(args);
+    let compromise = matches!(cli.command, KeysCommand::Compromise);
+    let key = alephgrid_server::auth::providers::source(
+        &cli.data_dir.join(".control"),
+        cli.master_key_file.as_deref(),
+        cli.master_key_keychain.as_deref(),
+        None,
+        cli.master_key_kms.as_deref(),
+        cli.master_key_kms_region.as_deref(),
+    )?;
+    if let KeysCommand::RotateSigning { role } = &cli.command {
+        if !cli.yes {
+            eprint!("This makes new {role} signing keys and records the rotation as a receipt. The server must be stopped. Continue? [y/N] ");
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                anyhow::bail!("nothing changed");
+            }
+        }
+        let control = cli.data_dir.join(".control");
+        let store = alephgrid_server::auth::Store::open_keyed(&control.join("control.duckdb"), &[], &key).context("open the control database (stop the server first)")?;
+        let r = alephgrid_server::governance::signing::rotate(&control, &store, role)?;
+        println!("rotated the {role} keys: receipt {} records it; the old public keys stay at /.well-known/alephgrid/signing-keys.json", r.seq);
+        println!("back up the new key files in {} (alephgrid --backup-to … --include-keys)", control.join("keys").display());
+        return Ok(());
+    }
+    if !cli.yes {
+        eprint!("This ends every sign-in session, service token, agent connection and invitation. The server must be stopped. Continue? [y/N] ");
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            anyhow::bail!("nothing changed");
+        }
+    }
+    let control = cli.data_dir.join(".control");
+    let r = alephgrid_server::auth::keys::rotate_master(&control, &key, compromise)?;
+    println!("rotated the master key: pepper version {}, {} sealed secret(s) kept, {} credential(s) ended", r.version, r.resealed, r.ended);
+    if compromise {
+        println!("a new workload identity key is made at the next start; trust policies that pin the old key id must be updated");
+    }
+    println!("back up the new master key apart from the data; people sign in again and agent connections are made again");
+    Ok(())
+}
+
+/// `alephgrid open [--data-dir DIR] [--print] [PATH]`: open a browser window that holds the
+/// local session of the `--auth local` server using DIR (or print the launch page).
+fn open_command() -> anyhow::Result<()> {
+    #[derive(Parser, Debug)]
+    #[command(name = "alephgrid open", about = "Open Alephgrid in your browser, able to make changes (--auth local).")]
+    struct OpenCli {
+        /// The server's data directory.
+        #[arg(long, env = "ALEPHGRID_DATA_DIR", default_value = "./alephgrid-data")]
+        data_dir: PathBuf,
+        /// Print the launch page's path instead of opening it.
+        #[arg(long)]
+        print: bool,
+        /// Page to open, such as `w/<workbook id>`.
+        #[arg(default_value = "")]
+        path: String,
+    }
+    let cli = OpenCli::parse_from(std::iter::once("alephgrid open".to_string()).chain(std::env::args().skip(2)));
+    let page = alephgrid_server::auth::local::open_command(&cli.data_dir, &cli.path, cli.print)?;
+    if cli.print {
+        println!("{}", page.display());
+    }
+    Ok(())
 }

@@ -5,6 +5,7 @@ use crate::{
     sql::{ident, lit},
     storage, Workbook,
 };
+use crate::external::{ArgumentType, CallResult, Engine, PendingCall, WorkerValue};
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::Connection;
 use ironcalc::base::expressions::{
@@ -127,6 +128,12 @@ pub struct FunctionDefinition {
     pub name: String,
     pub kind: FunctionKind,
     pub arguments: Vec<String>,
+    /// What each argument takes, in the order of `arguments`; empty when none is declared.
+    /// Python and SQL functions get each value converted to its type. Formula functions get
+    /// what the caller passes: there the types only document the function.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<crate::external::ArgumentType>>", optional)]
+    pub argument_types: Vec<ArgumentType>,
     pub source: String,
     pub documentation: String,
     pub tests: Vec<FunctionTest>,
@@ -204,6 +211,10 @@ pub struct FunctionUsage {
     pub columns: Vec<FunctionUseColumn>,
     /// Active versions of other workbook functions that call it, and the version they call.
     pub dependents: Vec<FunctionDependent>,
+    /// Everything else that calls it: saved queries, checks, key figures and Tables made
+    /// from a query, as a message names them.
+    #[serde(default)]
+    pub others: Vec<String>,
     /// The Python runtime this server has: a Python version published with another one
     /// cannot compute here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -287,7 +298,7 @@ fn usage(conn: &Connection, sheets: &crate::sheets::Sheets, cache: &crate::exter
     let mut stmt = conn.prepare("SELECT table_name, name, formula FROM _rf_columns ORDER BY table_name, position")?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
         let (table, column, formula) = row?;
-        if formula_calls(&formula, &name) {
+        if sql_calls_name(&formula, &name) {
             columns.push(FunctionUseColumn { table, column });
         }
     }
@@ -296,6 +307,7 @@ fn usage(conn: &Connection, sheets: &crate::sheets::Sheets, cache: &crate::exter
         .filter_map(|v| v.dependencies.get(&name).map(|uses| FunctionDependent { name: v.definition.name.clone(), version: v.version, uses: *uses }))
         .collect();
     Ok(FunctionUsage {
+        others: sql_uses(conn, &name)?,
         name,
         cells: cells.into_iter().map(|(sheet, cell, formula)| FunctionUseCell { sheet, cell, formula }).collect(),
         cell_count: cell_count as u32,
@@ -306,8 +318,43 @@ fn usage(conn: &Connection, sheets: &crate::sheets::Sheets, cache: &crate::exter
     })
 }
 
+/// Saved SQL that calls `name`: the version in use of each saved query, checks, key figures,
+/// and the queries Tables were made from.
+fn sql_uses(conn: &Connection, name: &str) -> Result<Vec<String>> {
+    let mut sources = vec![
+        ("saved query", "SELECT q.name, v.sql FROM _rf_queries q JOIN _rf_query_versions v ON v.query_id = q.id WHERE v.version = (SELECT max(version) FROM _rf_query_versions WHERE query_id = q.id) ORDER BY lower(q.name)"),
+        ("check", "SELECT name, sql FROM _rf_checks ORDER BY lower(name)"),
+        ("the query behind Table", "SELECT table_name, sql FROM _rf_materialized ORDER BY lower(table_name)"),
+    ];
+    let figures: i64 = conn.query_row("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' AND table_name = '_rf_key_figures'", [], |r| r.get(0))?;
+    if figures > 0 {
+        sources.push(("key figure", "SELECT name, query FROM _rf_key_figures ORDER BY lower(name)"));
+    }
+    let mut out = Vec::new();
+    for (what, sql) in sources {
+        let mut stmt = conn.prepare(sql)?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (title, text) = row?;
+            if sql_calls_name(&text, name) {
+                out.push(format!("{what} {title:?}"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Whether SQL text calls `name`, also written as a quoted name (`"NAME"(…)`). A name in a
+/// comment counts: refusing once too often is the safe mistake.
+fn sql_calls_name(sql: &str, name: &str) -> bool {
+    formula_calls(sql, name) || sql.to_uppercase().contains(&format!("\"{name}\"")) || sql.lines().any(|l| formula_calls(l, name))
+}
+
 pub(crate) fn list(conn: &Connection) -> Result<Vec<WorkbookFunction>> {
     Ok(serde_json::from_str(&storage::meta_get(conn, KEY)?.unwrap_or_else(|| "[]".into()))?)
+}
+/// The version in use of the function `name` (capitals), if there is one.
+pub(crate) fn in_use(conn: &Connection, name: &str) -> Result<Option<FunctionDefinition>> {
+    Ok(list(conn)?.into_iter().find(|f| f.name == name).and_then(|f| f.versions.into_iter().find(|v| v.version == f.pinned)).map(|v| v.definition))
 }
 fn save_registry(conn: &Connection, items: &[WorkbookFunction]) -> Result<()> {
     let json = serde_json::to_string(items)?;
@@ -332,6 +379,11 @@ fn active(items: &[WorkbookFunction]) -> Result<Vec<FunctionVersion>> {
         .map(|f| f.versions.iter().find(|v| v.version == f.pinned).cloned().ok_or_else(|| anyhow!("missing pinned version of {}", f.name)))
         .collect()
 }
+/// Whether the sheet engine has a function of its own with this name.
+fn is_built_in(name: &str) -> bool {
+    let mut parser = new_parser_english(vec!["Sheet1".into()], vec![], Default::default());
+    !matches!(parser.parse(&format!("{name}(0)"), &CellReferenceRC { sheet: "Sheet1".into(), row: 1, column: 1 }), Node::NamedFunctionKind { .. })
+}
 fn validate(conn: &Connection, d: &FunctionDefinition, items: &[WorkbookFunction]) -> Result<BTreeMap<String, u32>> {
     let max_source = if d.kind == FunctionKind::Python { MAX_PYTHON_SOURCE } else { 4096 };
     if !name_ok(&d.name)
@@ -343,6 +395,9 @@ fn validate(conn: &Connection, d: &FunctionDefinition, items: &[WorkbookFunction
     {
         bail!("invalid function name or size (1–16 arguments, source ≤{max_source} bytes, ≤32 tests)");
     }
+    if !d.argument_types.is_empty() && d.argument_types.len() != d.arguments.len() {
+        bail!("declare a type for every argument, or for none");
+    }
     if d.kind != FunctionKind::Python && (d.returns.is_some() || d.volatile) {
         bail!("only Python functions declare a result type or volatility");
     }
@@ -353,11 +408,7 @@ fn validate(conn: &Connection, d: &FunctionDefinition, items: &[WorkbookFunction
         }
     }
     let n = d.name.to_uppercase();
-    let mut name_parser = new_parser_english(vec!["Sheet1".into()], vec![], Default::default());
-    if !matches!(
-        name_parser.parse(&format!("{n}(0)"), &CellReferenceRC { sheet: "Sheet1".into(), row: 1, column: 1 }),
-        Node::NamedFunctionKind { .. }
-    ) {
+    if is_built_in(&n) {
         bail!("function name conflicts with a built-in spreadsheet function");
     }
     let builtin: i64 =
@@ -610,13 +661,26 @@ fn check_sql_definition(conn: &Connection, d: &FunctionDefinition) -> Result<()>
     sql_calls(&tree, &mut BTreeSet::new())?;
     Ok(())
 }
+/// The macro holding the body of a SQL function that declares argument types. No function a
+/// person defines can have this name (`name_ok` refuses `rf_`).
+fn body_macro(name: &str) -> String {
+    format!("rf_body_{name}")
+}
 fn macro_sql(d: &FunctionDefinition) -> String {
-    format!(
-        "CREATE OR REPLACE MACRO {}({}) AS (\n{}\n);",
-        ident(&d.name),
-        d.arguments.iter().map(|a| ident(a)).collect::<Vec<_>>().join(","),
-        crate::sql::formula_to_sql(&d.source)
-    )
+    let list = d.arguments.iter().map(|a| ident(a)).collect::<Vec<_>>().join(",");
+    let define = |name: &str, body: &str| format!("CREATE OR REPLACE MACRO {}({list}) AS (\n{body}\n);", ident(name));
+    let source = crate::sql::formula_to_sql(&d.source);
+    if d.argument_types.iter().all(|t| t.sql().is_none()) {
+        return define(&d.name, &source);
+    }
+    // The function converts its arguments, then calls its body. A value that cannot be
+    // converted is NULL, so one bad row never fails a whole Table.
+    let converted = d.arguments.iter().zip(&d.argument_types).map(|(a, t)| match t.sql() {
+        Some(ty) => format!("TRY_CAST({} AS {ty})", ident(a)),
+        None => ident(a),
+    });
+    let call = format!("{}({})", ident(&body_macro(&d.name)), converted.collect::<Vec<_>>().join(","));
+    format!("{}\n{}", define(&body_macro(&d.name), &source), define(&d.name, &call))
 }
 impl Workbook {
     pub fn functions(&self) -> Result<Vec<WorkbookFunction>> {
@@ -640,6 +704,9 @@ impl Workbook {
     /// is for exactly this definition and the runtime this workbook has now.
     pub fn publish_function_tested(&mut self, mut definition: FunctionDefinition, tested: Option<TestedPython>) -> Result<WorkbookFunction> {
         definition.name = definition.name.to_uppercase();
+        if definition.argument_types.iter().all(|t| *t == ArgumentType::Any) {
+            definition.argument_types.clear();
+        }
         self.mutating("publish_function", None, |wb| {
             let mut items = wb.functions()?;
             if items.len() >= 128 && !items.iter().any(|f| f.name == definition.name) {
@@ -647,6 +714,11 @@ impl Workbook {
             }
             if !items.iter().any(|f| f.name == definition.name) && wb.sheets().has_function_name(&definition.name) {
                 bail!("name conflicts with an existing named range or imported sheet name definition");
+            }
+            // A function published before the engine had a built-in with its name keeps
+            // working, but gets no new version until it has another name.
+            if items.iter().any(|f| f.name == definition.name) && name_ok(&definition.name) && is_built_in(&definition.name) {
+                bail!("{} is a built-in spreadsheet function now; rename this function before you publish a new version", definition.name);
             }
             let dependencies = validate(&wb.conn, &definition, &items)?;
             let runtime = if definition.kind == FunctionKind::Python {
@@ -714,6 +786,104 @@ impl Workbook {
             Ok(items)
         })
     }
+    /// Refuse `verb`ing `name` while anything calls it, saying how much does.
+    fn refuse_in_use(&self, name: &str, verb: &str) -> Result<()> {
+        let u = self.function_usage(name)?;
+        let count = |n: usize, one: &str| (n > 0).then(|| format!("{n} {one}{}", if n == 1 { "" } else { "s" }));
+        // Cells that read a Table keep their formula apart from the sheet's.
+        let mut cells: BTreeSet<String> = self.table_cells_in_use()?.into_iter().filter(|(_, f)| formula_calls(f, name)).map(|(c, _)| c.text((false, false)).to_uppercase()).collect();
+        cells.extend(u.cells.iter().map(|c| format!("{}!{}", c.sheet, c.cell).to_uppercase()));
+        let cells = cells.len().max(u.cell_count as usize) + self.sheets().hidden_cells_using(name);
+        let mut functions: Vec<String> = Vec::new();
+        for f in self.functions()? {
+            // Any version: an older one can be put back in use.
+            if f.name != name && f.versions.iter().any(|v| v.dependencies.contains_key(name)) {
+                functions.push(f.name);
+            }
+        }
+        let names = self.sheets().names_using(name);
+        let uses: Vec<String> = [
+            count(cells, "cell"),
+            count(u.columns.len(), "Table column"),
+            (!functions.is_empty()).then(|| format!("the function{} {}", if functions.len() == 1 { "" } else { "s" }, functions.join(", "))),
+            (!names.is_empty()).then(|| format!("the name{} {}", if names.len() == 1 { "" } else { "s" }, names.join(", "))),
+            (!u.others.is_empty()).then(|| u.others.join(", ")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !uses.is_empty() {
+            bail!("{name} cannot be {verb} while it is used by {}; change those first", uses.join(" and "));
+        }
+        Ok(())
+    }
+
+    /// Take `name` out of the engines: its macros, its sheet name and its stored results.
+    fn drop_function(&mut self, f: &WorkbookFunction) -> Result<()> {
+        let name = &f.name;
+        self.conn.execute_batch(&format!("DROP MACRO IF EXISTS {};\nDROP MACRO IF EXISTS {};", ident(name), ident(&body_macro(name))))?;
+        self.conn.execute("DELETE FROM _rf_fn_results WHERE name = ?", [name])?;
+        if f.versions.iter().any(|v| v.definition.kind == FunctionKind::Formula) {
+            self.with_sheets(|s| s.remove_function(name))?;
+        }
+        Ok(())
+    }
+
+    /// Delete a function with all its versions. Refused while anything calls it: deleting it
+    /// would turn those results into errors.
+    pub fn delete_function(&mut self, name: &str) -> Result<()> {
+        let name = name.trim().to_uppercase();
+        let mut items = self.functions()?;
+        let at = items.iter().position(|f| f.name == name).ok_or_else(|| anyhow!("unknown function {name}"))?;
+        self.refuse_in_use(&name, "deleted")?;
+        self.mutating("delete_function", None, |wb| {
+            let gone = items.remove(at);
+            // The registry first: a change of the sheets puts the functions it lists back.
+            save_registry(&wb.conn, &items)?;
+            wb.drop_function(&gone)?;
+            wb.apply_functions(&items)
+        })
+    }
+
+    /// Give a function another name, in all its versions. Refused while anything calls it: a
+    /// call may stand in saved SQL or in an older version, where a rewrite could go wrong
+    /// without anyone seeing it.
+    pub fn rename_function(&mut self, name: &str, new_name: &str) -> Result<WorkbookFunction> {
+        let (name, new) = (name.trim().to_uppercase(), new_name.trim().to_uppercase());
+        let mut items = self.functions()?;
+        let at = items.iter().position(|f| f.name == name).ok_or_else(|| anyhow!("unknown function {name}"))?;
+        if new == name {
+            return Ok(items.swap_remove(at));
+        }
+        if items.iter().any(|f| f.name == new) {
+            bail!("there is already a function named {new}");
+        }
+        if self.sheets().has_function_name(&new) {
+            bail!("name conflicts with an existing named range or imported sheet name definition");
+        }
+        self.refuse_in_use(&name, "renamed")?;
+        self.mutating("rename_function", None, |wb| {
+            let old = items[at].clone();
+            let f = &mut items[at];
+            f.name = new.clone();
+            for v in &mut f.versions {
+                v.definition.name = new.clone();
+                if v.definition.kind == FunctionKind::Python {
+                    v.definition.source = rename_entry(&v.definition.source, &python_entry(&name), &python_entry(&new));
+                }
+            }
+            // The name must suit every version (built-in names, Python keywords, arguments).
+            for v in &items[at].versions {
+                validate(&wb.conn, &v.definition, &items).with_context(|| format!("version {} cannot take the name {new}", v.version))?;
+            }
+            // The registry first: a change of the sheets puts the functions it lists back.
+            save_registry(&wb.conn, &items)?;
+            wb.drop_function(&old)?;
+            wb.apply_functions(&items)?;
+            Ok(items[at].clone())
+        })
+    }
+
     pub(crate) fn apply_functions(&mut self, items: &[WorkbookFunction]) -> Result<()> {
         let versions = ordered(items)?;
         let epoch = epoch(&self.conn)?;
@@ -744,6 +914,7 @@ impl Workbook {
             Ok(())
         })?;
         // Every calculated projection may depend on a changed SQL function.
+        crate::queries::recalculated(&self.conn, &items.iter().map(|f| f.name.clone()).collect::<Vec<_>>())?;
         self.conn.execute_batch("UPDATE _rf_tables SET gen=gen+1, data_rev=-1;")?;
         Ok(())
     }
@@ -753,6 +924,23 @@ const NO_RUNTIME: &str = "this server has no Python runtime; Python functions ca
 
 fn upper(d: &FunctionDefinition) -> FunctionDefinition {
     FunctionDefinition { name: d.name.to_uppercase(), ..d.clone() }
+}
+
+/// `source` with its entry function called `new`: the `def` and calls of itself.
+fn rename_entry(source: &str, old: &str, new: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(source.len());
+    let mut from = 0;
+    for (i, _) in source.match_indices(&format!("{old}(")) {
+        // Not part of a longer name, nor another object's method.
+        if source[..i].chars().next_back().is_some_and(|c| word(c) || c == '.') {
+            continue;
+        }
+        out.push_str(&source[from..i]);
+        out.push_str(new);
+        from = i + old.len();
+    }
+    out + &source[from..]
 }
 
 fn epoch(conn: &Connection) -> Result<u64> {
@@ -785,7 +973,22 @@ pub fn test_python(definition: &FunctionDefinition, runtime: &dyn crate::externa
             _ => None,
         })
     };
-    let called: Vec<&FunctionTest> = d.tests.iter().filter(|t| error_of(t).is_none()).collect();
+    // Each test's arguments as the function gets them, or the result it has without a call.
+    let prepared: Vec<std::result::Result<Vec<WorkerValue>, CallResult>> = d
+        .tests
+        .iter()
+        .map(|t| match error_of(t) {
+            Some(code) => Err(CallResult::error(&code, "an argument is this error", false)),
+            None => {
+                let args = t.arguments.iter().map(|a| match a {
+                    TestValue::Entered(s) => test_value(s),
+                    TestValue::Typed(TypedTestValue::Text { value }) => WorkerValue::Text(value.clone()),
+                    TestValue::Typed(_) => WorkerValue::Null,
+                });
+                crate::external::coerce_arguments(&d.name, &d.arguments, &d.argument_types, args.collect())
+            }
+        })
+        .collect();
     let job = WorkerJob {
         function: d.name.clone(),
         version: 0,
@@ -794,26 +997,14 @@ pub fn test_python(definition: &FunctionDefinition, runtime: &dyn crate::externa
         arguments: d.arguments.clone(),
         returns,
         context: CallContext::Sheet,
-        calls: called
-            .iter()
-            .map(|t| {
-                t.arguments
-                    .iter()
-                    .map(|a| match a {
-                        TestValue::Entered(s) => test_value(s),
-                        TestValue::Typed(TypedTestValue::Text { value }) => crate::external::WorkerValue::Text(value.clone()),
-                        TestValue::Typed(_) => crate::external::WorkerValue::Null,
-                    })
-                    .collect()
-            })
-            .collect(),
+        calls: prepared.iter().filter_map(|p| p.as_ref().ok().cloned()).collect(),
     };
     let mut ran = if job.calls.is_empty() { vec![] } else { runtime.run(&job, cancel).map_err(|e| anyhow!("the tests could not run: {e}"))? }.into_iter();
     let mut results = Vec::with_capacity(d.tests.len());
-    for t in &d.tests {
-        let r = match error_of(t) {
-            Some(code) => crate::external::CallResult::error(&code, "an argument is this error", false),
-            None => check_result(ran.next().ok_or_else(|| anyhow!("the worker returned too few results"))?, returns, CallContext::Sheet),
+    for (t, p) in d.tests.iter().zip(prepared) {
+        let r = match p {
+            Err(result) => result,
+            Ok(_) => check_result(ran.next().ok_or_else(|| anyhow!("the worker returned too few results"))?, returns, CallContext::Sheet),
         };
         let (kind, message) = match &r {
             crate::external::CallResult::Number(_) => (TestValueKind::Number, None),
@@ -873,9 +1064,12 @@ impl Workbook {
         let disabled = cache.disabled.read().unwrap().clone();
         let mut active = std::collections::HashMap::new();
         let mut load = Vec::new();
-        for v in versions.iter().filter(|v| v.definition.kind == FunctionKind::Python) {
+        for v in versions.iter().filter(|v| v.definition.kind != FunctionKind::Formula) {
             let d = &v.definition;
-            let unavailable = if let Some(why) = &disabled {
+            let engine = if d.kind == FunctionKind::Sql { Engine::Sql } else { Engine::Worker };
+            let unavailable = if engine == Engine::Sql {
+                None
+            } else if let Some(why) = &disabled {
                 Some(why.clone())
             } else {
                 match (&runtime, &v.runtime) {
@@ -889,7 +1083,15 @@ impl Workbook {
             };
             active.insert(
                 d.name.clone(),
-                ActiveFunction { version: v.version, returns: d.returns.unwrap_or(crate::external::ResultType::Text), volatile: d.volatile, arity: d.arguments.len(), unavailable },
+                ActiveFunction {
+                    engine,
+                    version: v.version,
+                    returns: d.returns.unwrap_or(crate::external::ResultType::Text),
+                    volatile: d.volatile,
+                    arguments: d.arguments.clone(),
+                    types: d.argument_types.clone(),
+                    unavailable,
+                },
             );
             load.push((d.name.clone(), v.version));
         }
@@ -910,7 +1112,8 @@ impl Workbook {
         let items = self.functions()?;
         let pinned = items.iter().find(|f| f.name == function).map(|f| f.pinned);
         let cache = self.shared.functions.clone();
-        let allowed = cache.disabled.read().unwrap().is_none() && cache.active.read().unwrap().get(function).is_some_and(|a| a.version == version && a.unavailable.is_none());
+        let python = cache.disabled.read().unwrap().is_none();
+        let allowed = cache.active.read().unwrap().get(function).is_some_and(|a| a.version == version && a.unavailable.is_none() && (python || a.engine == Engine::Sql));
         if pinned != Some(version) || !allowed {
             return Ok(StoredResults::default());
         }
@@ -1060,28 +1263,9 @@ pub(crate) fn test_definition(source_conn: &Connection, definition: &FunctionDef
     check_runtime(source_conn, &scratch)?;
     let versions = ordered(&scratch)?;
     let started = std::time::Instant::now();
-    let conn = Connection::open_in_memory()?;
-    conn.execute_batch("SET enable_external_access=false; SET memory_limit='64MB'; SET threads=1; SET max_temp_directory_size='0B';")?;
-    let interrupt = conn.interrupt_handle();
-    let (finished, wait) = std::sync::mpsc::channel::<()>();
+    let conn = scratch_database()?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped = stop.clone();
-    let timer = std::thread::spawn(move || {
-        // Interrupt at the deadline, or as soon as the tests are cancelled.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match wait.recv_timeout(std::time::Duration::from_millis(20)) {
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if stopped.load(std::sync::atomic::Ordering::SeqCst) || std::time::Instant::now() >= deadline {
-                        interrupt.interrupt();
-                        return;
-                    }
-                }
-                _ => return,
-            }
-        }
-    });
-    let _deadline = TestDeadline { finished: Some(finished), timer: Some(timer) };
+    let _deadline = TestDeadline::start(&conn, std::time::Duration::from_secs(2), stop.clone());
     // The caller's flag, seen by the timer thread through `stop`.
     let cancelled = || {
         if cancel.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1155,9 +1339,133 @@ pub(crate) fn test_definition(source_conn: &Connection, definition: &FunctionDef
     Ok(results)
 }
 
+/// An empty in-memory database that reaches no file and no network, with little memory: where
+/// SQL functions run for tests and for sheet cells.
+fn scratch_database() -> Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch("SET enable_external_access=false; SET memory_limit='64MB'; SET threads=1; SET max_temp_directory_size='0B'; SET lock_configuration=true;")?;
+    Ok(conn)
+}
+
+/// Longest time one batch of a SQL function's calls may take.
+const SQL_BATCH_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Compute sheet cells' calls of the SQL function `name`, in the version in use: one result
+/// for each call, in order. They run in a database of their own that holds no data of the
+/// workbook, so this needs no lock and a call can read nothing but its arguments.
+pub fn run_sql_calls(items: &[WorkbookFunction], name: &str, calls: &[PendingCall], cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Vec<CallResult>> {
+    let conn = scratch_database()?;
+    for v in ordered(items)?.iter().filter(|v| v.definition.kind == FunctionKind::Sql) {
+        check_sql_definition(&conn, &v.definition)?;
+        conn.execute_batch(&macro_sql(&v.definition))?;
+    }
+    let started = std::time::Instant::now();
+    let _deadline = TestDeadline::start(&conn, SQL_BATCH_TIME, cancel.clone());
+    let late = || started.elapsed() >= SQL_BATCH_TIME;
+    let slow = || CallResult::error("#CALC!", format!("{name} took longer than {} seconds", SQL_BATCH_TIME.as_secs()), true);
+    let mut out: Vec<Option<CallResult>> = vec![None; calls.len()];
+    // Calls whose arguments have the same types share one statement.
+    let mut groups: BTreeMap<Vec<&'static str>, Vec<usize>> = BTreeMap::new();
+    for (i, c) in calls.iter().enumerate() {
+        groups.entry(c.args.iter().map(|a| sql_argument(a).0).collect()).or_default().push(i);
+    }
+    for places in groups.values() {
+        let rows: Vec<String> = places.iter().map(|&i| format!("({i}{})", calls[i].args.iter().map(|a| format!(", {}", sql_argument(a).1)).collect::<String>())).collect();
+        let args = |prefix: &str| (0..calls[places[0]].args.len()).map(|k| format!("{prefix}{k}")).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT i, {}({}) FROM (VALUES {}) t(i, {})", ident(name), args("a"), rows.join(", "), args("a"));
+        let together = (|| -> Result<Vec<(i64, CallResult)>> {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, sql_result(r.get::<_, duckdb::types::Value>(1)?))))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })();
+        if let Ok(results) = together {
+            for (i, r) in results {
+                out[i as usize] = Some(r);
+            }
+            continue;
+        }
+        // One call that fails, fails the statement: ask one by one, so only it is an error.
+        for &i in places {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) || late() {
+                break;
+            }
+            let args: Vec<String> = calls[i].args.iter().map(|a| sql_argument(a).1).collect();
+            let r = conn.query_row(&format!("SELECT {}({})", ident(name), args.join(", ")), [], |r| r.get::<_, duckdb::types::Value>(0));
+            out[i] = Some(match r {
+                Ok(v) => sql_result(v),
+                Err(_) if late() => slow(),
+                Err(e) => CallResult::error("#VALUE!", e.to_string().lines().next().unwrap_or_default().chars().take(300).collect::<String>(), false),
+            });
+        }
+    }
+    Ok(out.into_iter().map(|r| r.unwrap_or_else(slow)).collect())
+}
+
+/// A cell's value as SQL: its type and a literal of it.
+fn sql_argument(v: &WorkerValue) -> (&'static str, String) {
+    match v {
+        WorkerValue::Number(n) => ("DOUBLE", format!("CAST({} AS DOUBLE)", lit(&format!("{n:?}")))),
+        WorkerValue::Integer(s) | WorkerValue::Decimal(s) => ("DOUBLE", format!("CAST({} AS DOUBLE)", lit(s))),
+        WorkerValue::Text(s) => ("VARCHAR", lit(s)),
+        WorkerValue::Boolean(b) => ("BOOLEAN", b.to_string()),
+        WorkerValue::Date(d) => ("DATE", format!("CAST({} AS DATE)", lit(d))),
+        // Ranges never get here (the hook refuses them).
+        WorkerValue::Null | WorkerValue::Array(_) => ("NULL", "NULL".into()),
+    }
+}
+
+/// What a cell holds for a SQL value: dates and times are serial numbers, as in any sheet.
+fn sql_result(v: duckdb::types::Value) -> CallResult {
+    use duckdb::types::{TimeUnit, Value};
+    let number = |n: f64| if n.is_finite() { CallResult::Number(n) } else { CallResult::error("#NUM!", "the function returned a number that is not finite", false) };
+    match v {
+        Value::Timestamp(unit, t) => {
+            let per_day = 86_400.0
+                * match unit {
+                    TimeUnit::Second => 1.0,
+                    TimeUnit::Millisecond => 1e3,
+                    TimeUnit::Microsecond => 1e6,
+                    TimeUnit::Nanosecond => 1e9,
+                };
+            number(t as f64 / per_day + 25_569.0)
+        }
+        Value::Date32(days) => number(days as f64 + 25_569.0),
+        Value::List(_) | Value::Struct(_) | Value::Map(_) | Value::Array(_) | Value::Blob(_) => CallResult::error("#VALUE!", "the function returned a value a cell cannot hold", false),
+        v => match crate::external::db_value(v) {
+            WorkerValue::Null => CallResult::Empty,
+            WorkerValue::Number(n) => number(n),
+            WorkerValue::Integer(s) | WorkerValue::Decimal(s) => number(s.parse().unwrap_or(f64::NAN)),
+            WorkerValue::Boolean(b) => CallResult::Boolean(b),
+            WorkerValue::Text(s) if s.chars().count() > crate::external::MAX_TEXT => CallResult::error("#VALUE!", format!("the function returned more than {} characters", crate::external::MAX_TEXT), false),
+            WorkerValue::Text(s) => CallResult::Text(s),
+            _ => CallResult::error("#VALUE!", "the function returned a value a cell cannot hold", false),
+        },
+    }
+}
+
+/// Interrupts a database's statements at a deadline, or as soon as `stop` is set.
 struct TestDeadline {
     finished: Option<std::sync::mpsc::Sender<()>>,
     timer: Option<std::thread::JoinHandle<()>>,
+}
+impl TestDeadline {
+    fn start(conn: &Connection, after: std::time::Duration, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let interrupt = conn.interrupt_handle();
+        let (finished, wait) = std::sync::mpsc::channel::<()>();
+        let deadline = std::time::Instant::now() + after;
+        let timer = std::thread::spawn(move || loop {
+            match wait.recv_timeout(std::time::Duration::from_millis(20)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) || std::time::Instant::now() >= deadline {
+                        interrupt.interrupt();
+                        return;
+                    }
+                }
+                _ => return,
+            }
+        });
+        TestDeadline { finished: Some(finished), timer: Some(timer) }
+    }
 }
 impl Drop for TestDeadline {
     fn drop(&mut self) {

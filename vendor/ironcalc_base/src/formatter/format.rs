@@ -817,6 +817,17 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
 /// "$ 123,345.678" => (123345.678, "$#,##0.00")
 /// "30.34%" => (0.3034, "0.00%")
 /// 100€ => (100, "100€")
+/// The number that typed text makes in a cell, if it makes one: as written, with a percent or
+/// money sign, or as a date (its serial number). For hosts that check what is typed.
+pub fn number_typed(text: &str, locale: &Locale) -> Option<f64> {
+    let mut currencies = vec!["$", "€"];
+    let own = &locale.currency.symbol;
+    if !currencies.iter().any(|c| c == own) {
+        currencies.push(own);
+    }
+    parse_formatted_number(text, &currencies, locale).ok().map(|(v, _)| v)
+}
+
 pub(crate) fn parse_formatted_number(
     original: &str,
     currencies: &[&str],

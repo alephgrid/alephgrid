@@ -156,7 +156,12 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".to_string());
         }
 
-        let trimmed = text.trim();
+        // Spaces do not count, also between digits; no text at all is 0
+        let text: String = text.split_whitespace().collect();
+        if text.is_empty() {
+            return CalcResult::Number(0.0);
+        }
+        let trimmed = text.as_str();
 
         // Handle percentage suffix
         let (trimmed, pct_count) = {

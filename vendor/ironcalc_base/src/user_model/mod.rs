@@ -11,6 +11,7 @@ mod links;
 mod merged_cells;
 mod named_cell_styles;
 mod sequence_detector;
+mod steps;
 mod ui;
 mod undo_redo;
 
@@ -21,3 +22,4 @@ pub use ui::SelectedView;
 
 pub use clipboard::ClipboardData;
 pub use common::BorderArea;
+pub use steps::{LineChange, StepCell, StepDiffs, StepFootprint, StepLines};

@@ -52,7 +52,8 @@ async fn import_returns_tagged_table_or_sheets() {
     let (_, info) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(info["tables"][0]["name"], "people");
     let mut ws = server.ws(&wb).await;
-    let block = ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 2, "column_count": 1 })).await;
+    // The table's own sheet comes first.
+    let block = ws.ok("sheet_fetch", json!({ "sheet": 1, "row_start": 0, "row_count": 2, "column_count": 1 })).await;
     assert_eq!(block["rows"][1][0][0], "42");
 
     // Bad input fails with a message and leaves nothing behind.
@@ -130,8 +131,9 @@ async fn interrupted_upload_leaves_no_file_and_no_table() {
     let wb = server.create_workbook("interrupted").await;
     // Promise 1 MB, send 100 bytes, then hang up.
     let mut tcp = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    let local = server.local.as_deref().map(|s| format!("{}: {s}\r\n", alephgrid_server::auth::local::HEADER)).unwrap_or_default();
     let head = format!(
-        "POST /api/workbooks/{wb}/import?filename=big.csv HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\n"
+        "POST /api/workbooks/{wb}/import?filename=big.csv HTTP/1.1\r\nHost: 127.0.0.1\r\n{local}Content-Length: 1000000\r\n\r\n"
     );
     tcp.write_all(head.as_bytes()).await.unwrap();
     tcp.write_all(&b"a,b\n1,2\n".repeat(13)[..100]).await.unwrap();
@@ -229,8 +231,9 @@ async fn delete_waits_for_the_running_operation() {
     // A slow write runs while the delete arrives.
     let addr = server.addr;
     let wb2 = wb.clone();
+    let local = server.local.clone();
     let slow = tokio::spawn(async move {
-        let mut w = Ws::connect(addr, &wb2).await;
+        let mut w = Ws::connect_local(addr, &wb2, local.as_deref()).await;
         w.call("create_demo_table", json!({ "rows": 3_000_000 })).await
     });
     eventually("slow op holds the workbook", || {
@@ -330,10 +333,26 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "Stats" => conforms::<Stats>(op, v),
         "FindResult" => conforms::<alephgrid_core::FindResult>(op, v),
         "SheetMatches[]" => conforms::<Vec<alephgrid_core::SheetMatches>>(op, v),
+        "Buckets | null" => conforms::<Option<alephgrid_core::Buckets>>(op, v),
         "SheetChart[]" => conforms::<Vec<alephgrid_core::SheetChart>>(op, v),
         "SheetLayout" => conforms::<alephgrid_core::SheetLayout>(op, v),
         "ValueCount[]" => conforms::<Vec<alephgrid_core::ValueCount>>(op, v),
         "(number | null)[][]" => conforms::<Vec<Vec<Option<f64>>>>(op, v),
+        "RuleList" => conforms::<alephgrid_core::RuleList>(op, v),
+        "RuleProblem[]" => conforms::<Vec<alephgrid_core::RuleProblem>>(op, v),
+        "RuleScale[]" => conforms::<Vec<alephgrid_core::RuleScale>>(op, v),
+        "LockedSheet[]" => conforms::<Vec<alephgrid_core::LockedSheet>>(op, v),
+        "CellLink[]" => conforms::<Vec<alephgrid_core::CellLink>>(op, v),
+        "DrawnSparkline[]" => conforms::<Vec<alephgrid_core::DrawnSparkline>>(op, v),
+        "GoalSought" => conforms::<alephgrid_core::GoalSought>(op, v),
+        "SheetImage[]" => conforms::<Vec<alephgrid_core::SheetImage>>(op, v),
+        "SheetImage" => conforms::<alephgrid_core::SheetImage>(op, v),
+        "ImageFile" => conforms::<alephgrid_server::ws::ImageFile>(op, v),
+        "CellNote[]" => conforms::<Vec<alephgrid_core::CellNote>>(op, v),
+        "SheetTrace" => conforms::<alephgrid_core::SheetTrace>(op, v),
+        "RepeatCount" => conforms::<alephgrid_core::RepeatCount>(op, v),
+        "SplitPreview" => conforms::<alephgrid_core::SplitPreview>(op, v),
+        "SheetOutline" => conforms::<alephgrid_core::SheetOutline>(op, v),
         "SheetRules" => conforms::<alephgrid_core::SheetRules>(op, v),
         "CellComment" => conforms::<alephgrid_core::CellComment>(op, v),
         "CellComment[]" => conforms::<Vec<alephgrid_core::CellComment>>(op, v),
@@ -342,6 +361,13 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "SheetInfo[]" => conforms::<Vec<SheetInfo>>(op, v),
         "SheetInfo" => conforms::<SheetInfo>(op, v),
         "SheetBlock" => conforms::<SheetBlock>(op, v),
+        "SheetTable" => conforms::<alephgrid_core::SheetTable>(op, v),
+        "AreaRead" => conforms::<alephgrid_core::AreaRead>(op, v),
+        "AreaStats" => conforms::<alephgrid_core::AreaStats>(op, v),
+        "AreaEdge" => conforms::<alephgrid_core::AreaEdge>(op, v),
+        "AreaWritten" => conforms::<alephgrid_core::AreaWritten>(op, v),
+        "ViewRecords" => conforms::<alephgrid_core::ViewRecords>(op, v),
+        "SheetTableBlock[]" => conforms::<Vec<alephgrid_core::SheetTableBlock>>(op, v),
         "SheetCopy" => conforms::<alephgrid_core::SheetCopy>(op, v),
         "NamedRange[]" => conforms::<Vec<alephgrid_core::NamedRange>>(op, v),
         "CellDetail" => conforms::<alephgrid_core::CellDetail>(op, v),
@@ -351,6 +377,8 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "SavedView[]" => conforms::<Vec<alephgrid_core::SavedView>>(op, v),
         "HistoryEntry[]" => conforms::<Vec<alephgrid_core::HistoryEntry>>(op, v),
         "UndoOutcome | null" => conforms::<Option<alephgrid_core::UndoOutcome>>(op, v),
+        "StepList" => conforms::<alephgrid_core::StepList>(op, v),
+        "StepOutcome | null" => conforms::<Option<alephgrid_core::StepOutcome>>(op, v),
         "QueryResult" => conforms::<alephgrid_core::QueryResult>(op, v),
         "TableSchema[]" => conforms::<Vec<alephgrid_core::TableSchema>>(op, v),
         "QueryExport" => conforms::<alephgrid_server::ws::QueryExport>(op, v),
@@ -363,6 +391,12 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "Dashboard" => conforms::<alephgrid_core::reports::Dashboard>(op, v),
         "Dashboard[]" => conforms::<Vec<alephgrid_core::reports::Dashboard>>(op, v),
         "DashboardResult" => conforms::<alephgrid_core::reports::DashboardResult>(op, v),
+        "(number | null)[]" => conforms::<Vec<Option<u64>>>(op, v),
+        "AgentFeed" => conforms::<alephgrid_server::governance::direct::AgentFeed>(op, v),
+        "AgentWriting" => conforms::<alephgrid_server::governance::direct::AgentWriting>(op, v),
+        "AssistantState" => conforms::<alephgrid_server::governance::assistant::AssistantState>(op, v),
+        "CalculatedColumn | null" => conforms::<Option<alephgrid_core::CalculatedColumn>>(op, v),
+        "SummaryPlaced" => conforms::<alephgrid_server::ws::SummaryPlaced>(op, v),
         "ViewSpec" => conforms::<alephgrid_core::ViewSpec>(op, v),
         "string[]" => conforms::<Vec<String>>(op, v),
         "Validation[]" => conforms::<Vec<alephgrid_core::tools::Validation>>(op, v),
@@ -376,6 +410,15 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         other => panic!("no checker for result type {other}"),
     }
 }
+
+/// Operations this workbook cannot answer, and the refusal: no table is connected to a source
+/// (replies: tests/sources.rs) and no provider key is set (replies: tests/assistant.rs).
+const REFUSED: &[(&str, &str)] = &[
+    ("source_drafts", "not connected to a source"),
+    ("source_drafts_resolve", "not connected to a source"),
+    ("assistant_send", "key"),
+    ("assistant_sql", "key"),
+];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_operation_replies_with_its_declared_type() {
@@ -398,6 +441,9 @@ async fn every_operation_replies_with_its_declared_type() {
     let mut dashboard_id = String::new();
     let mut preview_revision = Value::Null;
     let mut undo_revision = Value::Null;
+    let mut records: Vec<Value> = Vec::new();
+    let (status, agent) = server.send(Method::POST, "/api/agents", Some(json!({ "name": "A", "workbooks": [wb], "days": 7, "scopes": ["read", "propose"] }))).await;
+    assert_eq!(status, 200, "{agent}");
     for (op, mut params) in script {
         if params["analysis"]=="ANALYSIS" {params["analysis"]=json!(analysis_id);}
         if params["tiles"][0]["analysis"]=="ANALYSIS" {params["tiles"][0]["analysis"]=json!(analysis_id);}
@@ -416,7 +462,20 @@ async fn every_operation_replies_with_its_declared_type() {
         if params["saved"] == "QUERY" {
             params["saved"] = json!(query_id);
         }
+        if params["source"] == "RECORDS" {
+            params["source"] = json!([records[0]]);
+            params["target"] = json!([records[1]]);
+        }
+        if params["connection"] == "AGENT" {
+            params["connection"] = agent["connection"]["id"].clone();
+        }
+        if let Some((_, why)) = REFUSED.iter().find(|(o, _)| *o == op) {
+            let e = ws.call(op, params).await.unwrap_err();
+            assert!(e.contains(why), "{op}: {e}");
+            continue;
+        }
         let v = ws.call(op, params.clone()).await.unwrap_or_else(|e| panic!("{op} {params}: {e}"));
+        if op == "view_records" { records = v["ids"].as_array().unwrap().clone(); }
         check_result(op, declared[op], &v);
         if op=="save_analysis" {analysis_id=v["id"].as_str().unwrap().to_string();}
         if op=="add_comment" {comment_id=v["id"].as_str().unwrap().to_string();}
@@ -454,11 +513,11 @@ async fn sheet_cells_read_by_tables_notify_their_readers() {
     let mut b = server.ws(&wb).await;
     a.ok("create_table_from_query", json!({ "name": "customers", "sql": "SELECT * FROM (VALUES (1, 'Ann')) v(id, name)" })).await;
     a.ok("create_table_from_query", json!({ "name": "orders", "sql": "SELECT * FROM (VALUES (10, 1)) v(id, cid)" })).await;
-    a.ok("sheet_create", json!({ "name": "Settings" })).await;
-    a.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": " (vip)" }] })).await;
+    let sheet = a.ok("sheet_create", json!({ "name": "Settings" })).await["index"].clone();
+    a.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": " (vip)" }] })).await;
     a.ok("add_formula_column", json!({ "table": "customers", "name": "label", "formula": "=[@name]&Settings!A1", "language": "sheet" })).await;
     a.ok("add_formula_column", json!({ "table": "orders", "name": "who", "formula": "=XLOOKUP([@cid],customers[id],customers[label])", "language": "sheet" })).await;
-    let id = a.send("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 0, "value": " (gold)" }] })).await;
+    let id = a.send("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": " (gold)" }] })).await;
     let rev = a.reply(id).await.unwrap()["revision"].clone();
     for ws in [&mut a, &mut b] {
         let mut tables = Vec::new();
@@ -472,7 +531,7 @@ async fn sheet_cells_read_by_tables_notify_their_readers() {
     }
     let v = b.ok("open_view", json!({ "spec": { "table": "orders" } })).await["view_id"].as_u64().unwrap();
     assert_eq!(b.ok("fetch", json!({ "view_id": v, "row_start": 0, "row_count": 1 })).await["rows"], json!([[10, 1, "Ann (gold)"]]));
-    let err = a.call("sheet_delete", json!({ "sheet": 0 })).await.unwrap_err();
+    let err = a.call("sheet_delete", json!({ "sheet": sheet })).await.unwrap_err();
     assert!(err.contains("read by formula column"), "{err}");
     a.close().await;
     b.close().await;
@@ -489,12 +548,12 @@ async fn sheet_cells_that_read_tables_follow_table_edits() {
     let mut a = server.ws(&wb).await;
     let mut b = server.ws(&wb).await;
     a.ok("create_table_from_query", json!({ "name": "orders", "sql": "SELECT * FROM (VALUES (1, 2.0), (2, 1.0)) v(id, amount)" })).await;
-    a.ok("sheet_create", json!({ "name": "Report" })).await;
-    let problem = a.ok("sheet_check_formula", json!({ "sheet": 0, "row": 0, "column": 1, "formula": "=SUM(orders[nope])" })).await;
+    let sheet = a.ok("sheet_create", json!({ "name": "Report" })).await["index"].clone();
+    let problem = a.ok("sheet_check_formula", json!({ "sheet": sheet, "row": 0, "column": 1, "formula": "=SUM(orders[nope])" })).await;
     assert_eq!(problem["position"], json!(5), "{problem}");
-    a.ok("sheet_set", json!({ "sheet": 0, "inputs": [{ "row": 0, "column": 1, "value": "=SUM(orders[amount])" }] })).await;
+    a.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 1, "value": "=SUM(orders[amount])" }] })).await;
     let cell = |block: &Value| block["rows"][0][1].clone();
-    assert_eq!(cell(&a.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await), json!(["3", "right", "=SUM(orders[amount])"]));
+    assert_eq!(cell(&a.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await), json!(["3", "right", "=SUM(orders[amount])"]));
     let v = b.ok("open_view", json!({ "spec": { "table": "orders" } })).await["view_id"].as_u64().unwrap();
     let id = b.send("edit", json!({ "view_id": v, "edits": [{ "row": 0, "column": "amount", "value": "5" }] })).await;
     let rev = b.reply(id).await.unwrap()["revision"].clone();
@@ -508,7 +567,7 @@ async fn sheet_cells_that_read_tables_follow_table_edits() {
             }
         }
     }
-    assert_eq!(cell(&a.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 1, "column_count": 2 })).await), json!(["6", "right", "=SUM(orders[amount])"]));
+    assert_eq!(cell(&a.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await), json!(["6", "right", "=SUM(orders[amount])"]));
     a.close().await;
     b.close().await;
     server.stop().await;
@@ -557,4 +616,30 @@ async fn stored_results_are_recalculated_in_the_background() {
     a.close().await;
     b.close().await;
     server.stop().await;
+}
+
+/// A CSV file in another encoding is previewed in it and says so; with the options, the import
+/// reads what the preview showed.
+#[tokio::test(flavor = "multi_thread")]
+async fn csv_files_in_other_encodings_can_be_previewed_and_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("encodings").await;
+    let text = "name;n\ncafé;1\nzoë;2\n";
+    let latin: Vec<u8> = text.chars().map(|c| c as u32 as u8).collect();
+    let wide: Vec<u8> = [0xFF, 0xFE].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+    for (table, bytes, encoding) in [("a", latin, Some("latin-1")), ("b", wide, Some("utf-16")), ("c", text.as_bytes().to_vec(), None)] {
+        let r = server.request(reqwest::Method::POST, &format!("/api/workbooks/{wb}/uploads?filename={table}.csv")).body(bytes).send().await.unwrap();
+        let up: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(up["encoding"].as_str(), encoding, "{up}");
+        assert_eq!(up["preview"]["preview"]["rows"][0][0], "café", "{up}");
+        let path = format!("/api/workbooks/{wb}/uploads/{}", up["upload_id"].as_str().unwrap());
+        let options = serde_json::json!({ "table": table, "delimiter": ";", "header": false, "encoding": encoding });
+        let (_, again) = server.send(reqwest::Method::POST, &format!("{path}/preview"), Some(options.clone())).await;
+        assert_eq!(again["preview"]["rows"][0], serde_json::json!(["name", "n"]), "the first row is data now: {again}");
+        let bad = serde_json::json!({ "encoding": "ebcdic" });
+        assert_eq!(server.send(reqwest::Method::POST, &format!("{path}/preview"), Some(bad)).await.0, 400);
+        let (status, done) = server.send(reqwest::Method::POST, &format!("{path}/import"), Some(options)).await;
+        assert_eq!((status, done["table"]["row_count"].as_i64()), (200, Some(3)), "{done}");
+    }
 }

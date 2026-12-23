@@ -253,16 +253,19 @@ fn exports_hold_every_row_of_one_snapshot() {
     let mut t = setup();
     let n: i64 = 100_000;
     t.wb.create_table_from_query("big", &format!("SELECT i, i::VARCHAR || '''x' AS s, (i * 2)::HUGEINT * 4611686018427387904 AS h FROM range({n}) r(i)")).unwrap();
-    for format in [ExportFormat::Csv, ExportFormat::Parquet, ExportFormat::Json] {
+    for format in [ExportFormat::Csv, ExportFormat::Parquet, ExportFormat::Json, ExportFormat::Arrow] {
         let path = t.dir.path().join(format!("out.{}", format.extension()));
         let (written, revision) = t.wb.export_query("SELECT * FROM big WHERE i >= $lo", &[p("lo", ParamType::Integer, Some("0"))], &path, format).unwrap();
         assert_eq!(written, n as u64);
         assert_eq!(revision, t.wb.revision().unwrap());
+        // DuckDB here has no Arrow reader: its rows are checked through the copy an import makes.
+        let path = if format == ExportFormat::Arrow { crate::arrowio::parquet_copy(&path).unwrap() } else { path };
         // Read back with DuckDB's readers (unrestricted in this test) and compare with closed forms.
         let reader = match format {
             ExportFormat::Csv | ExportFormat::CsvExcel => "read_csv",
             ExportFormat::Parquet => "read_parquet",
             ExportFormat::Json => "read_json",
+            ExportFormat::Arrow => "read_parquet",
         };
         // JSON numbers beyond a double are left out of the check for the JSON reader, whose
         // type inference is not the oracle here; CSV and Parquet carry them exactly.
@@ -532,4 +535,31 @@ fn view_sql_reads_the_rows_the_grid_view_shows() {
     assert_eq!(rows[0][0], json!(5));
     assert_eq!(rows[0][5], json!("O'Brien; DROP TABLE orders; --"));
     assert!(t.wb.view_sql(&ViewSpec { table: "orders".into(), hidden: vec!["nope".into()], ..Default::default() }).is_err());
+}
+
+#[test]
+fn publishing_a_function_does_not_look_like_an_edit() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("orders", "SELECT i::INTEGER AS n FROM range(5) r(i)").unwrap();
+    t.wb.create_table_from_query_with("big", "SELECT n FROM orders WHERE n > 2", &[], None).unwrap();
+    let f = crate::functions::FunctionDefinition {
+        name: "TWICE".into(),
+        kind: crate::functions::FunctionKind::Sql,
+        arguments: vec!["v".into()],
+        argument_types: vec![],
+        source: "v * 2".into(),
+        documentation: String::new(),
+        tests: vec![],
+        dependencies: Default::default(),
+        returns: None,
+        volatile: false,
+    };
+    t.wb.publish_function(f).unwrap();
+    let mat = |t: &TempWb| t.wb.materialized().unwrap().into_iter().find(|m| m.table == "big").unwrap();
+    let m = mat(&t);
+    assert!(!m.edited && !m.stale, "no cell was edited and no source changed");
+    // A real edit still shows.
+    let v = t.wb.open_view(spec("big")).unwrap().view_id;
+    t.wb.edit(v, &[edit(0, "n", "9")]).unwrap();
+    assert!(mat(&t).edited);
 }

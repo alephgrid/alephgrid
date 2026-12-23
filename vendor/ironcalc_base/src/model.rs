@@ -233,6 +233,12 @@ pub struct Model<'a> {
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
     /// Functions evaluated by the host (Alephgrid patch 2, see `external.rs`).
     pub(crate) external: Option<crate::external::ExternalHook>,
+    /// Columns the host keeps elsewhere, `(sheet id, first, last)` from 1: their cells are
+    /// empty here, so a reference that `INDIRECT` or `OFFSET` works out may not read them
+    /// (Alephgrid patch).
+    pub(crate) guarded_columns: Vec<(u32, i32, i32)>,
+    /// Set while only the place of a reference is asked for (`ROW`, `COLUMNS`, …).
+    pub(crate) place_only: bool,
 }
 
 /// Formula text to index in `Worksheet::shared_formulas`, for one sheet.
@@ -664,7 +670,28 @@ impl<'a> Model<'a> {
         self.external = hook;
     }
 
-    fn call_external(
+    /// Say which columns the host keeps elsewhere (see `guarded_columns`). The caller
+    /// evaluates again if formulas may read them.
+    pub fn set_guarded_columns(&mut self, columns: Vec<(u32, i32, i32)>) {
+        self.guarded_columns = columns;
+    }
+
+    /// The range a function worked out as it ran, or an error when it lies over guarded
+    /// columns, which would read as empty.
+    pub(crate) fn computed_range(&self, function: &str, left: CellReferenceIndex, right: CellReferenceIndex, cell: CellReferenceIndex) -> CalcResult {
+        let (first, last) = (left.column.min(right.column), left.column.max(right.column));
+        let id = self.workbook.worksheet(left.sheet).map(|w| w.sheet_id).ok();
+        if !self.place_only && self.guarded_columns.iter().any(|(s, a, b)| Some(*s) == id && first <= *b && last >= *a) {
+            return CalcResult::new_error(
+                Error::REF,
+                cell,
+                format!("{function} cannot point into a Table; write the address itself, or use INDEX with a Table range"),
+            );
+        }
+        CalcResult::Range { left, right }
+    }
+
+    pub(crate) fn call_external(
         &mut self,
         hook: &crate::external::ExternalHook,
         name: &str,
@@ -2043,6 +2070,8 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            guarded_columns: Vec::new(),
+            place_only: false,
             shared_strings,
             parsed_defined_names: HashMap::new(),
             parser,
@@ -3285,7 +3314,7 @@ impl<'a> Model<'a> {
             None => {
                 let style_index = cell.get_style();
                 let style = self.workbook.styles.get_style(style_index)?;
-                if style.quote_prefix {
+                if style.quote_prefix && !matches!(*cell, Cell::EmptyCell { .. }) {
                     Ok(format!(
                         "'{}",
                         cell.get_localized_text(

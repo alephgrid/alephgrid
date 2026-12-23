@@ -36,7 +36,9 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::VALUE, cell, "col_num must be >= 1".to_string());
         }
 
-        let abs_num = if args.len() >= 3 {
+        // An argument that is left out, `ADDRESS(1,1,,,"Sheet2")`, has its default
+        let left_out = |i: usize| matches!(args.get(i), None | Some(Node::EmptyArgKind));
+        let abs_num = if !left_out(2) {
             match self.get_number(&args[2], cell) {
                 Ok(n) => n as i32,
                 Err(e) => return e,
@@ -53,7 +55,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let use_a1 = if args.len() >= 4 {
+        let use_a1 = if !left_out(3) {
             match self.get_boolean(&args[3], cell) {
                 Ok(b) => b,
                 Err(e) => return e,
@@ -121,16 +123,18 @@ impl<'a> Model<'a> {
 
     /// `=AREAS(reference)`
     ///
-    /// Returns the number of areas in a reference. IronCalc does not support
-    /// multi-area references, so this always returns 1.
+    /// Returns the number of areas in a reference: more than one for a union, `(A1:B2,C3)`.
     pub(crate) fn fn_areas(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let result = self.evaluate_node_in_context(&args[0], cell);
-        if result.is_error() {
-            return result;
+        let areas = crate::functions::extra::without_unions(args);
+        for area in &areas {
+            let result = self.evaluate_node_with_reference(area, cell);
+            if result.is_error() {
+                return result;
+            }
         }
-        CalcResult::Number(1.0)
+        CalcResult::Number(areas.len() as f64)
     }
 }

@@ -43,6 +43,8 @@ export function dockPanel(host: HTMLElement, panel: HTMLElement, label: string, 
   const dock = el("section", { class: "dock", role: "region", "aria-labelledby": heading?.id ?? false, "aria-label": heading ? false : label },
     handle, el("div", { class: "dock-controls" }, collapseBtn, maxBtn, closeBtn), panel);
 
+  /** The height it has, in per cent: what it holds can keep it higher than the height chosen. */
+  const height = () => (dock.isConnected && host.clientHeight ? Math.max(state.height, (dock.offsetHeight / host.clientHeight) * 100) : state.height);
   const persist = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch { /* this page only */ } };
   const render = () => {
     dock.style.height = state.max || collapsed ? "" : `${state.height}%`;
@@ -54,8 +56,11 @@ export function dockPanel(host: HTMLElement, panel: HTMLElement, label: string, 
       collapseBtn.setAttribute("aria-label", collapsed ? `Expand ${label} panel` : `Collapse ${label} panel`);
       collapseBtn.title = collapsed ? "Expand" : "Collapse to the title bar";
     }
-    handle.setAttribute("aria-valuenow", String(state.max ? MAX : Math.round(state.height)));
-    handle.setAttribute("aria-valuetext", state.max ? "maximized" : `${Math.round(state.height)}% of the height`);
+    if (!collapsed) {
+      const now = Math.round(state.max ? MAX : height());
+      handle.setAttribute("aria-valuenow", String(now));
+      handle.setAttribute("aria-valuetext", state.max ? "maximized" : `${now}% of the height`);
+    }
     maxBtn.replaceChildren(icon(state.max ? "restore" : "maximize"));
     maxBtn.setAttribute("aria-label", state.max ? `Restore ${label} panel` : `Maximize ${label} panel`);
     maxBtn.setAttribute("aria-pressed", state.max ? "true" : "false");
@@ -67,10 +72,11 @@ export function dockPanel(host: HTMLElement, panel: HTMLElement, label: string, 
   collapseBtn?.addEventListener("click", () => { collapsed = !collapsed; render(); });
   handle.addEventListener("keydown", (e) => {
     const step = { ArrowUp: STEP, ArrowDown: -STEP }[e.key];
-    if (step) { e.preventDefault(); setHeight(state.height + step); }
+    if (step) { e.preventDefault(); setHeight(height() + step); }
     else if (e.key === "Home") { e.preventDefault(); setHeight(MIN); }
     else if (e.key === "End") { e.preventDefault(); setHeight(MAX); }
   });
+  handle.addEventListener("focus", render);
   handle.addEventListener("pointerdown", (e) => pointerDrag(handle, e, (m) => {
     const r = host.getBoundingClientRect();
     setHeight(((r.bottom - m.clientY) / r.height) * 100);
@@ -88,8 +94,8 @@ export function dockPanel(host: HTMLElement, panel: HTMLElement, label: string, 
   for (const box of panel.querySelectorAll<HTMLElement>(".sql-side, .sql-main, .sql-results")) {
     if (!box.hasAttribute("tabindex")) box.tabIndex = -1;
   }
-  render();
   host.append(dock);
+  render();
   return {
     expand: () => { if (collapsed) { collapsed = false; render(); } },
     close: () => {

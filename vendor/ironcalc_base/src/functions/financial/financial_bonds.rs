@@ -1036,7 +1036,7 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if issue >= first_coupon || first_coupon > maturity || settlement >= maturity {
+        if issue >= settlement || settlement >= first_coupon || first_coupon >= maturity {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || yld < 0.0 || redemption <= 0.0 {
@@ -1116,7 +1116,7 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if issue >= first_coupon || first_coupon > maturity || settlement >= maturity {
+        if issue >= settlement || settlement >= first_coupon || first_coupon >= maturity {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || pr <= 0.0 || redemption <= 0.0 {
@@ -1197,7 +1197,7 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if last_interest >= maturity || settlement >= maturity {
+        if last_interest >= settlement || settlement >= maturity {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || yld < 0.0 || redemption <= 0.0 {
@@ -1272,7 +1272,7 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if last_interest >= maturity || settlement >= maturity {
+        if last_interest >= settlement || settlement >= maturity {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || pr <= 0.0 || redemption <= 0.0 {

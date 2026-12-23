@@ -9,7 +9,7 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const HEADER_H = 32, ROW_H = 24;
+const HEADER_H = 24, ROW_H = 24;
 
 /** The fill handle of the current selection, found where the pointer turns into a crosshair
  *  along the bottom edge of row `r`. */
@@ -53,7 +53,8 @@ test("dragging the fill handle continues a series and counts on text", async ({ 
   await page.keyboard.press("Shift+ArrowDown");
   const h = await handleAt(page, 1);
   await page.mouse.down();
-  await page.mouse.move(h.x, h.y + ROW_H * 3, { steps: 6 });
+  // End inside row 5, not on its lower edge: an edge pixel belongs to the row below.
+  await page.mouse.move(h.x, h.y + ROW_H * 3 - ROW_H / 2, { steps: 6 });
   await page.mouse.up();
   await expect.poll(() => column(ws, 0, 5)).toEqual(["2", "4", "6", "8", "10"]);
   await expect(page.locator(".cell-ref")).toHaveText("A1:A5");

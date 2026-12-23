@@ -34,9 +34,13 @@ impl<'a> Model<'a> {
         let num_rows = data.len();
         let num_cols = data[0].len();
 
-        let rows_arg = match self.get_number(&args[1], cell) {
-            Ok(n) => n as i64,
-            Err(e) => return e,
+        // `TAKE(A1:C3,,2)`: all the rows
+        let rows_arg = match &args[1] {
+            Node::EmptyArgKind => num_rows as i64,
+            arg => match self.get_number(arg, cell) {
+                Ok(n) => n as i64,
+                Err(e) => return e,
+            },
         };
         if rows_arg == 0 {
             return CalcResult::new_error(Error::CALC, cell, "rows cannot be 0".to_string());
@@ -50,7 +54,7 @@ impl<'a> Model<'a> {
             (num_rows - take)..num_rows
         };
 
-        let col_range = if args.len() == 3 {
+        let col_range = if args.len() == 3 && !matches!(args[2], Node::EmptyArgKind) {
             let cols_arg = match self.get_number(&args[2], cell) {
                 Ok(n) => n as i64,
                 Err(e) => return e,

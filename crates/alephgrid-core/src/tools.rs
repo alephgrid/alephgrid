@@ -32,6 +32,29 @@ pub enum Rule {
         #[ts(optional)]
         max: Option<f64>,
     },
+    /// A whole number between `min` and `max`.
+    Whole {
+        #[ts(optional)]
+        min: Option<f64>,
+        #[ts(optional)]
+        max: Option<f64>,
+    },
+    /// A date from `min` to `max` (`YYYY-MM-DD`).
+    Date {
+        #[ts(optional)]
+        min: Option<String>,
+        #[ts(optional)]
+        max: Option<String>,
+    },
+    /// A text of `min` to `max` characters that contains `contains`.
+    Text {
+        #[ts(optional)]
+        min: Option<u32>,
+        #[ts(optional)]
+        max: Option<u32>,
+        #[ts(optional)]
+        contains: Option<String>,
+    },
     /// Not blank.
     Required,
 }
@@ -40,6 +63,10 @@ pub enum Rule {
 pub struct Validation {
     pub column: String,
     pub rule: Rule,
+    /// Allow what breaks the rule; it is counted and shown, not refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub warn: bool,
 }
 
 /// Saving rules reports what they find in the data already there.
@@ -70,6 +97,28 @@ fn violation_sql(v: &Validation) -> String {
             if let Some(m) = max { parts.push(format!("{n} > {m}")); }
             format!("({})", parts.join(" OR "))
         }
+        Rule::Whole { min, max } => {
+            let n = format!("TRY_CAST({c} AS DOUBLE)");
+            let mut parts = vec![format!("({c} IS NOT NULL AND ({n} IS NULL OR {n} <> floor({n})))")];
+            if let Some(m) = min { parts.push(format!("{n} < {m}")); }
+            if let Some(m) = max { parts.push(format!("{n} > {m}")); }
+            format!("coalesce({}, false)", parts.join(" OR "))
+        }
+        Rule::Date { min, max } => {
+            let d = format!("TRY_CAST({c} AS DATE)");
+            let mut parts = vec![format!("({c} IS NOT NULL AND {d} IS NULL)")];
+            if let Some(m) = min { parts.push(format!("{d} < CAST({} AS DATE)", lit(m))); }
+            if let Some(m) = max { parts.push(format!("{d} > CAST({} AS DATE)", lit(m))); }
+            format!("coalesce({}, false)", parts.join(" OR "))
+        }
+        Rule::Text { min, max, contains } => {
+            let t = format!("CAST({c} AS VARCHAR)");
+            let mut parts = Vec::new();
+            if let Some(m) = min { parts.push(format!("length({t}) < {m}")); }
+            if let Some(m) = max { parts.push(format!("length({t}) > {m}")); }
+            if let Some(w) = contains { parts.push(format!("NOT contains(lower({t}), {})", lit(&w.to_lowercase()))); }
+            if parts.is_empty() { "false".into() } else { format!("coalesce({}, false)", parts.join(" OR ")) }
+        }
         Rule::Required => format!("({c} IS NULL OR CAST({c} AS VARCHAR) = '')"),
     }
 }
@@ -81,20 +130,42 @@ fn violations_now(conn: &duckdb::Connection, table: &str, rules: &[Validation]) 
     }).collect()
 }
 
+/// The day of an ISO date or a date with a time.
+fn day_of(s: &str) -> Option<&str> {
+    let d = s.trim().get(..10)?;
+    let ok = d.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+    ok.then_some(d)
+}
+
 /// Refuse a typed value that breaks a rule of its column (`None`: cleared).
 pub(crate) fn check_value(rules: &[Validation], column: &str, value: Option<&str>) -> Result<()> {
-    for v in rules.iter().filter(|v| v.column == column) {
+    for v in rules.iter().filter(|v| v.column == column && !v.warn) {
         let ok = match (&v.rule, value) {
             (Rule::Required, None) => false,
             (Rule::Required, Some(s)) => !s.is_empty(),
             (_, None) => true,
             (Rule::OneOf { values }, Some(s)) => values.iter().any(|x| x == s),
             (Rule::Between { min, max }, Some(s)) => s.trim().parse::<f64>().is_ok_and(|n| min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
+            (Rule::Whole { min, max }, Some(s)) => s.trim().parse::<f64>().is_ok_and(|n| n.fract() == 0.0 && min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m)),
+            // ISO dates compare as text; what is typed otherwise is refused with an example.
+            (Rule::Date { min, max }, Some(s)) => day_of(s).is_some_and(|d| min.as_deref().is_none_or(|m| d >= m) && max.as_deref().is_none_or(|m| d <= m)),
+            (Rule::Text { min, max, contains }, Some(s)) => {
+                let n = s.chars().count() as u32;
+                min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m) && contains.as_ref().is_none_or(|c| s.to_lowercase().contains(&c.to_lowercase()))
+            }
         };
         if !ok {
             let what = match &v.rule {
                 Rule::OneOf { values } => format!("one of {}", values.iter().take(10).map(|x| format!("{x:?}")).collect::<Vec<_>>().join(", ")),
                 Rule::Between { min, max } => format!("a number{}{}", min.map(|m| format!(" ≥ {m}")).unwrap_or_default(), max.map(|m| format!(" ≤ {m}")).unwrap_or_default()),
+                Rule::Whole { min, max } => format!("a whole number{}{}", min.map(|m| format!(" ≥ {m}")).unwrap_or_default(), max.map(|m| format!(" ≤ {m}")).unwrap_or_default()),
+                Rule::Date { min, max } => format!("a date such as 2026-01-31{}{}", min.as_ref().map(|m| format!(", {m} or later")).unwrap_or_default(), max.as_ref().map(|m| format!(", {m} or earlier")).unwrap_or_default()),
+                Rule::Text { min, max, contains } => format!(
+                    "text{}{}{}",
+                    min.map(|m| format!(" of {m} characters or more")).unwrap_or_default(),
+                    max.map(|m| format!(" of {m} characters or less")).unwrap_or_default(),
+                    contains.as_ref().map(|c| format!(" that contains {c:?}")).unwrap_or_default()
+                ),
                 Rule::Required => "not blank".into(),
             };
             bail!("{:?} is not allowed in column {column:?}: it must be {what}", value.unwrap_or(""));
@@ -122,6 +193,9 @@ pub(crate) fn refuse_new_violations(conn: &duckdb::Connection, before: &[(String
         for (k, n) in after.iter().enumerate() {
             if *n > prior.get(k).copied().unwrap_or(0) {
                 let rule = validations(conn, &t)?.get(k).cloned();
+                if rule.as_ref().is_some_and(|r| r.warn) {
+                    continue;
+                }
                 bail!("this change breaks the validation of {t}.{:?} ({n} rows would not be allowed); change the values or the rule", rule.map(|r| r.column).unwrap_or_default());
             }
         }
@@ -239,6 +313,16 @@ impl Workbook {
             match &v.rule {
                 Rule::OneOf { values } if values.is_empty() || values.len() > MAX_LIST_VALUES => bail!("a list needs 1–{MAX_LIST_VALUES} values"),
                 Rule::Between { min: Some(a), max: Some(b) } if a > b => bail!("the minimum is above the maximum"),
+                Rule::Whole { min: Some(a), max: Some(b) } if a > b => bail!("the minimum is above the maximum"),
+                Rule::Text { min: Some(a), max: Some(b), .. } if a > b => bail!("the minimum is above the maximum"),
+                Rule::Date { min, max } => {
+                    if [min, max].into_iter().flatten().any(|d| d.len() != 10 || day_of(d).is_none()) {
+                        bail!("write a date as 2026-01-31");
+                    }
+                    if matches!((min, max), (Some(a), Some(b)) if a > b) {
+                        bail!("the first day is after the last");
+                    }
+                }
                 _ => {}
             }
         }
@@ -256,6 +340,10 @@ impl Workbook {
 
     /// Apply a transform as a new table `name`; the source is not changed.
     pub fn apply_transform(&mut self, table: &str, t: &Transform, name: &str) -> Result<TableInfo> {
+        // A transform never changes its source; it may not replace a table with locked rows.
+        if crate::storage::user_tables(&self.conn)?.iter().any(|x| x.eq_ignore_ascii_case(name.trim())) {
+            self.refuse_schema_change(name.trim(), "replaced by a transform")?;
+        }
         let (sql, _) = transform_sql(&self.db(), table, t)?;
         self.create_table_from_query(name, &sql)
     }
@@ -299,6 +387,8 @@ fn inspect(db: &Db, table: &str, column: &str) -> Result<FormulaInspection> {
                     Reference::Column { table, column, .. } => out.reads_tables.push(format!("{table}[{column}]")),
                     Reference::Table { table, .. } => out.reads_tables.push(table),
                     Reference::Cell { cell, .. } => out.reads_cells.push(cell.text((false, false))),
+                    Reference::Range { range, .. } => out.reads_cells.push(range.text()),
+                    Reference::Columns { table, .. } => out.reads_tables.push(table),
                 }
             }
             let upper = formula.to_uppercase();

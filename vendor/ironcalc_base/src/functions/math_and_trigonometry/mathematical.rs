@@ -214,7 +214,7 @@ impl<'a> Model<'a> {
         match i64::from_str_radix(&text, radix as u32) {
             Ok(n) => CalcResult::Number(n as f64),
             Err(_) => CalcResult::Error {
-                error: Error::VALUE,
+                error: Error::NUM,
                 origin: cell,
                 message: format!("'{}' is not a valid number in base {}", text, radix),
             },
@@ -410,9 +410,11 @@ impl<'a> Model<'a> {
                     }
                 }
                 error @ CalcResult::Error { .. } => return error,
-                _ => {
-                    // We ignore booleans and strings
-                }
+                value => match self.typed_argument(arg, value, false, cell) {
+                    Ok(Some(v)) => result += v * v,
+                    Ok(None) => {}
+                    Err(error) => return error,
+                },
             };
         }
         CalcResult::Number(result)
@@ -1012,8 +1014,11 @@ impl<'a> Model<'a> {
     } else {
         Ok(0.5 * (f64::ln((f + 1.0) / (f - 1.0))))
     });
-    single_number_fn!(fn_cot, |f| if f == 0.0 {
+    // COT, CSC and SEC take angles below 2^27, as documented
+    single_number_fn!(fn_cot, |f: f64| if f == 0.0 {
         Err(Error::DIV)
+    } else if f.abs() >= 134_217_728.0 {
+        Err(Error::NUM)
     } else {
         Ok(f64::cos(f) / f64::sin(f))
     });
@@ -1025,8 +1030,10 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::cosh(f) / f64::sinh(f))
     });
-    single_number_fn!(fn_csc, |f| if f == 0.0 {
+    single_number_fn!(fn_csc, |f: f64| if f == 0.0 {
         Err(Error::DIV)
+    } else if f.abs() >= 134_217_728.0 {
+        Err(Error::NUM)
     } else {
         Ok(1.0 / f64::sin(f))
     });
@@ -1035,7 +1042,11 @@ impl<'a> Model<'a> {
     } else {
         Ok(1.0 / f64::sinh(f))
     });
-    single_number_fn!(fn_sec, |f| Ok(1.0 / f64::cos(f)));
+    single_number_fn!(fn_sec, |f: f64| if f.abs() >= 134_217_728.0 {
+        Err(Error::NUM)
+    } else {
+        Ok(1.0 / f64::cos(f))
+    });
     single_number_fn!(fn_sech, |f| Ok(1.0 / f64::cosh(f)));
     single_number_fn!(fn_exp, |f: f64| Ok(f64::exp(f)));
     single_number_fn!(fn_fact, |x: f64| {

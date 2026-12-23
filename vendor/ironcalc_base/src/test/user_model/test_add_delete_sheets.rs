@@ -107,3 +107,23 @@ fn new_sheet_selects_it() {
     model.new_sheet().unwrap();
     assert_eq!(model.get_selected_sheet(), 1);
 }
+
+#[test]
+fn deleting_an_earlier_sheet_keeps_the_selection_on_its_sheet() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.new_sheet().unwrap();
+    assert_eq!(model.get_selected_sheet(), 2);
+
+    model.delete_sheet(0).unwrap();
+    assert_eq!(model.get_selected_sheet(), 1);
+    // Reads the selection, which used to point past the last sheet
+    model.move_sheet(0, 1).unwrap();
+    assert_eq!(model.get_selected_sheet(), 0);
+
+    model.undo().unwrap();
+    model.undo().unwrap();
+    model.set_selected_sheet(2).unwrap();
+    model.redo().unwrap();
+    assert_eq!(model.get_selected_sheet(), 1);
+}

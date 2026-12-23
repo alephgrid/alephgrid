@@ -1,0 +1,12 @@
+---
+// A picture of the app in its window. The "Preview" chip marks work that is not released; the home page
+// says once, under the hero buttons, what it means.
+import type { ComponentProps } from 'astro/types';
+import AppPicture from './AppPicture.astro';
+type Props = Omit<ComponentProps<typeof AppPicture>, 'hero' | 'class'> & { title: string };
+const { title, ...picture } = Astro.props;
+---
+<div class="win" data-sel="out">
+  <p class="title"><span>{title}</span><span class="chip">Preview</span></p>
+  <AppPicture {...picture} class="view" />
+</div>

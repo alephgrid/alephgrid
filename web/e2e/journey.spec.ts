@@ -3,7 +3,7 @@
 // bar) and in persisted state (export, after a server restart).
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, filterBy } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -19,6 +19,7 @@ async function activeCell(page: Page): Promise<{ ref: string; value: string }> {
 }
 
 /** Move the active cell with the keyboard (the grid is a canvas). */
+/** `row` counts sheet rows from 0: a Table's header is row 0, its first record row 1. */
 async function goTo(page: Page, row: number, col: number): Promise<void> {
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
@@ -43,37 +44,32 @@ test("table journey: import, edit, reject bad input, filter, export, restart, re
 
   // Import through the file picker.
   await page.locator('input[type="file"]').setInputFiles({ name: "people.csv", mimeType: "text/csv", buffer: Buffer.from(CSV) });
-  await page.getByRole("dialog", { name: "Import people.csv" }).getByRole("button", { name: "Import table" }).click();
+  await page.getByRole("dialog", { name: "Get data" }).getByRole("button", { name: "Add to workbook" }).click();
   await expect(page.getByRole("tab", { name: /people/ })).toBeVisible();
   await expect(page.locator(".toast-success")).toContainText("3 rows imported");
   const wb = workbookId(page);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "id · 1", value: "1" });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "A2", value: "1" });
 
   // Edit a text cell and append a row by typing below the end.
-  await typeInto(page, 1, 1, "Linus T.");
-  await typeInto(page, 3, 0, "4");
-  await goTo(page, 1, 1);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "name · 2", value: "Linus T." });
+  await typeInto(page, 2, 1, "Linus T.");
+  await typeInto(page, 4, 0, "4");
+  await goTo(page, 2, 1);
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "B3", value: "Linus T." });
   await expect.poll(() => server.exportCsv(wb, { table: "people" }))
     .toBe("id,name,amount\n1,Ada,10.5\n2,Linus T.,-3.0\n3,東京,0.0\n4,,\n");
 
   // Invalid input is refused with a visible error and changes nothing.
-  await typeInto(page, 0, 2, "lots");
-  await expect(page.locator(".toast-error")).toContainText("not a valid");
-  await goTo(page, 0, 2);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "amount · 1", value: "10.5" });
+  await typeInto(page, 1, 2, "lots");
+  await expect(page.locator(".toast-error")).toContainText("is not a number");
+  await goTo(page, 1, 2);
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "C2", value: "10.5" });
   expect(await server.exportCsv(wb, { table: "people" })).toContain("1,Ada,10.5\n");
 
   // Filter through the dialog.
-  await page.getByRole("button", { name: "Filter", exact: true }).click();
-  const dialog = page.locator("form.dialog");
-  await dialog.locator('select[name="column"]').selectOption("amount");
-  await dialog.locator('select[name="op"]').selectOption("gte");
-  await dialog.locator('input[name="value"]').fill("0");
-  await dialog.getByRole("button", { name: "Apply filter" }).click();
-  await expect(page.locator(".chip-filter")).toContainText("amount");
-  await goTo(page, 1, 1);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "name · 2", value: "東京" });
+  await filterBy(page, "amount", "is greater than or equal to", "0");
+  await expect(page.locator(".footer")).toContainText("2 of 4 rows");
+  await goTo(page, 2, 1);
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "B3", value: "東京" });
 
   // Restart the server; the page reconnects by itself and shows the same data.
   await server.stop("SIGTERM");
@@ -84,9 +80,16 @@ test("table journey: import, edit, reject bad input, filter, export, restart, re
   await expect(page.getByRole("tab", { name: /people/ })).toBeVisible();
   // The tab shows before the table finishes opening, and opening puts the cursor on the
   // first cell; wait for that so the moves below are not undone.
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "id · 1", value: "1" });
-  await goTo(page, 1, 1);
-  await expect.poll(() => activeCell(page)).toEqual({ ref: "name · 2", value: "Linus T." });
+  await expect.poll(() => activeCell(page)).toEqual({ ref: "A2", value: "1" });
+  // The filter belongs to the Table: it is still on. Cleared, every record is back.
+  await expect(page.locator(".footer")).toContainText("2 of 4 rows");
+  await page.getByRole("button", { name: "Clear filter" }).click();
+  await expect(page.locator(".footer")).toContainText(/(^|\D)4 rows/);
+  // Clearing ends by putting the cursor on the first record, which can fall between the moves below.
+  await expect(async () => {
+    await goTo(page, 2, 1);
+    expect(await activeCell(page)).toEqual({ ref: "B3", value: "Linus T." });
+  }).toPass();
   expect(await server.exportCsv(wb, { table: "people" })).toBe("id,name,amount\n1,Ada,10.5\n2,Linus T.,-3.0\n3,東京,0.0\n4,,\n");
 });
 
@@ -95,7 +98,7 @@ test("typing a value and pressing Enter moves down without reopening the editor"
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "Enter" }),
   });
   await page.goto(`${server.url}/w/${wb.id}`);
-  await page.getByRole("button", { name: "New table or sheet" }).click();
+  await page.getByRole("button", { name: "New sheet", exact: true }).click();
   await page.getByRole("menuitem", { name: /New sheet/ }).click();
   await expect(page.getByRole("grid", { name: /Sheet/ })).toBeVisible();
   await page.locator(".grid-host").focus();

@@ -111,9 +111,9 @@ fn invalid_cell_in_a_batch_changes_nothing() {
     assert!(t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 20_000, "bad column")])).is_err());
     assert!(t.wb.with_sheets(|sh| sh.set(9, &[sheet_input(0, 0, "bad sheet")])).is_err());
     // A batch rejected up front keeps the undo history of earlier edits.
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 0, 0), None);
-    t.wb.with_sheets(|sh| sh.redo()).unwrap();
+    t.wb.undo_sheet_step(true).unwrap();
     t.reopen();
     assert_eq!(cell_text(&t.wb, s, 0, 0).as_deref(), Some("keep"));
 }
@@ -140,20 +140,23 @@ fn undo_reverts_a_whole_batch_and_redo_reapplies_it() {
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 0, "1"), sheet_input(1, 0, "2")])).unwrap();
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(2, 0, "=A1+A2"), sheet_input(0, 0, "10"), sheet_input(0, 1, "x")])).unwrap();
     assert_eq!(cell_text(&t.wb, s, 2, 0).as_deref(), Some("12"));
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 0, 0).as_deref(), Some("1"));
     assert_eq!(cell_text(&t.wb, s, 0, 1), None);
     assert_eq!(cell_text(&t.wb, s, 2, 0), None, "the whole paste is one undo step");
-    assert!(t.wb.with_sheets(|sh| sh.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 2, 0).as_deref(), Some("12"));
     // Two undos go back past both batches; creating the sheet is a separate step.
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
-    assert!(t.wb.with_sheets(|sh| sh.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(cell_text(&t.wb, s, 0, 0), None);
     // Undone state is persisted: reopening shows the same thing.
     t.reopen();
     assert_eq!(cell_text(&t.wb, s, 0, 0), None);
-    assert!(!t.wb.with_sheets(|sh| sh.undo()).unwrap(), "history does not survive a restart");
+    // The log survives a restart; making the first sheet of a workbook is not a step.
+    assert!(!t.wb.undo_sheet_step(false).unwrap().changed);
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
+    assert_eq!(cell_text(&t.wb, s, 1, 0).as_deref(), Some("2"));
 }
 
 #[test]
@@ -163,9 +166,9 @@ fn recalculation_after_undo_redo_and_reopen() {
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 0, "2"), sheet_input(0, 1, "=A1*A1")])).unwrap();
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 0, "5")])).unwrap();
     assert_eq!(cell_text(&t.wb, s, 0, 1).as_deref(), Some("25"));
-    t.wb.with_sheets(|sh| sh.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(cell_text(&t.wb, s, 0, 1).as_deref(), Some("4"));
-    t.wb.with_sheets(|sh| sh.redo()).unwrap();
+    t.wb.undo_sheet_step(true).unwrap();
     t.reopen();
     assert_eq!(cell_text(&t.wb, s, 0, 1).as_deref(), Some("25"));
     t.wb.with_sheets(|sh| sh.set(s, &[sheet_input(0, 0, "-3")])).unwrap();
@@ -180,11 +183,11 @@ fn structural_edits_are_single_undo_steps() {
     t.wb.with_sheets(|sh| sh.insert_rows(s, 1, 2)).unwrap();
     assert_eq!(cell_text(&t.wb, s, 4, 0).as_deref(), Some("3"));
     assert_eq!(t.wb.sheets().fetch(s, 4, 1, 1).unwrap().rows[0][0].as_ref().unwrap().2.as_deref(), Some("=SUM(A1:A4)"));
-    t.wb.with_sheets(|sh| sh.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(cell_text(&t.wb, s, 2, 0).as_deref(), Some("3"));
     t.wb.with_sheets(|sh| sh.delete_columns(s, 0, 1)).unwrap();
     assert_eq!(cell_text(&t.wb, s, 0, 0), None);
-    t.wb.with_sheets(|sh| sh.undo()).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
     assert_eq!(cell_text(&t.wb, s, 0, 0).as_deref(), Some("1"));
 }
 
@@ -261,22 +264,22 @@ fn undo_moves_addresses_only_when_the_step_moved_them() {
     let before = layout(&t.wb);
     t.wb.with_sheets(|s| s.set(sheet, &[sheet_input(1, 0, "42")])).unwrap();
     assert_eq!(layout(&t.wb), before, "editing a value moves nothing");
-    assert!(t.wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(layout(&t.wb), before, "taking back a value change moves nothing");
-    assert!(t.wb.with_sheets(|s| s.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(layout(&t.wb), before, "redoing it moves nothing");
     // Inserting rows moves addresses; taking it back and redoing it moves them again.
     t.wb.with_sheets(|s| s.insert_rows(sheet, 1, 2)).unwrap();
     let inserted = layout(&t.wb);
     assert_ne!(inserted, before, "inserting rows moves addresses");
-    assert!(t.wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     let undone = layout(&t.wb);
     assert_ne!(undone, inserted, "taking back an insert moves addresses");
-    assert!(t.wb.with_sheets(|s| s.redo()).unwrap());
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
     assert_ne!(layout(&t.wb), undone, "redoing an insert moves addresses");
     // And a value step taken back after the insert still moves nothing.
     let now = layout(&t.wb);
     t.wb.with_sheets(|s| s.set(sheet, &[sheet_input(2, 1, "x")])).unwrap();
-    assert!(t.wb.with_sheets(|s| s.undo()).unwrap());
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(layout(&t.wb), now);
 }

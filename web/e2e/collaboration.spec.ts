@@ -24,7 +24,7 @@ async function goTo(page: Page, row: number, col: number): Promise<void> {
   for (let i = 0; i < col; i++) await page.keyboard.press("ArrowRight");
 }
 
-/** The value at a cell (data row `row`, column `col`), as the page shows it. */
+/** The value at a cell (rows and columns from 0; row 0 of a Table's sheet is its header), as the page shows it. */
 async function valueAt(page: Page, row: number, col: number): Promise<string> {
   await goTo(page, row, col);
   return (await activeCell(page)).value;
@@ -44,8 +44,8 @@ async function workbookWithTable(name: string): Promise<string> {
 
 async function open(page: Page, wb: string): Promise<void> {
   await page.goto(`${server.url}/w/${wb}`);
-  await expect(page.getByRole("grid", { name: "Table t" })).toBeVisible();
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("a");
+  await expect(page.getByRole("grid", { name: "Sheet t" })).toBeVisible();
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("a");
 }
 
 /** `name` of row `id`, read on the server. */
@@ -67,10 +67,10 @@ test("a stale edit of the same cell is refused and can be overwritten; other cel
   await open(b, wb);
 
   // B starts editing "a"; A saves another value there first.
-  await goTo(b, 0, 1);
+  await goTo(b, 1, 1);
   await b.keyboard.press("Enter");
   await expect(b.getByRole("textbox", { name: "Edit cell" })).toHaveValue("a");
-  await typeInto(a, 0, 1, "from A");
+  await typeInto(a, 1, 1, "from A");
   await expect.poll(() => stored(wb, 1)).toBe("from A");
   // B finishes (the editor's text is selected, so typing replaces it): refused, and B now
   // sees A's value.
@@ -79,18 +79,18 @@ test("a stale edit of the same cell is refused and can be overwritten; other cel
   const toast = b.locator(".toast-error").filter({ hasText: "someone else changed" });
   await expect(toast).toBeVisible();
   expect(await stored(wb, 1)).toBe("from A");
-  await expect.poll(() => valueAt(b, 0, 1)).toBe("from A");
+  await expect.poll(() => valueAt(b, 1, 1)).toBe("from A");
   // B chooses to overwrite.
   await toast.getByRole("button", { name: "Overwrite" }).click();
   await expect.poll(() => stored(wb, 1)).toBe("from B");
-  await expect.poll(() => valueAt(a, 0, 1)).toBe("from B");
+  await expect.poll(() => valueAt(a, 1, 1)).toBe("from B");
 
   // Different cells merge.
-  await typeInto(a, 1, 1, "A two");
-  await typeInto(b, 2, 1, "B three");
+  await typeInto(a, 2, 1, "A two");
+  await typeInto(b, 3, 1, "B three");
   for (const page of [a, b]) {
-    await expect.poll(() => valueAt(page, 1, 1)).toBe("A two");
-    await expect.poll(() => valueAt(page, 2, 1)).toBe("B three");
+    await expect.poll(() => valueAt(page, 2, 1)).toBe("A two");
+    await expect.poll(() => valueAt(page, 3, 1)).toBe("B three");
   }
   // Closed, so their pages stop reconnecting once this file's server is gone.
   for (const c of contexts) await c.close();
@@ -132,12 +132,12 @@ test("dropped, repeated and late events still leave the page showing the workboo
   mode.drop = "table_changed";
   await other.call("sql_change", { sql: "UPDATE t SET name = 'after drop' WHERE id = 1" });
   await unrelated();
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("after drop");
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("after drop");
 
   // Every event twice: applied as usual.
   mode.duplicate = true;
   await other.call("sql_change", { sql: "UPDATE t SET name = 'twice' WHERE id = 2" });
-  await expect.poll(() => valueAt(page, 1, 1)).toBe("twice");
+  await expect.poll(() => valueAt(page, 2, 1)).toBe("twice");
   mode.duplicate = false;
 
   // An event delivered after the next one: the page catches up before it arrives, and the
@@ -145,60 +145,61 @@ test("dropped, repeated and late events still leave the page showing the workboo
   mode.hold = "table_changed";
   await other.call("sql_change", { sql: "UPDATE t SET name = 'after late' WHERE id = 3" });
   await unrelated();
-  await expect.poll(() => valueAt(page, 2, 1)).toBe("after late");
+  await expect.poll(() => valueAt(page, 3, 1)).toBe("after late");
   await expect.poll(() => !!held).toBe(true);
   held!();
-  await expect.poll(() => valueAt(page, 2, 1)).toBe("after late");
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("after drop");
+  await expect.poll(() => valueAt(page, 3, 1)).toBe("after late");
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("after drop");
 
   // The connection drops; changes made meanwhile show once it is back.
   await sockets.at(-1)!.close();
   await other.call("sql_change", { sql: "UPDATE t SET name = 'while away' WHERE id = 1" });
   await expect.poll(() => sockets.length).toBeGreaterThan(1);
   await expect(page.locator(".status-dot.status-open")).toBeVisible({ timeout: 30_000 });
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("while away");
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("while away");
   other.close();
 });
 
 test("table undo takes back your change; history refuses an undo whose cells changed since", async ({ page }) => {
   const wb = await workbookWithTable("Undo");
   await open(page, wb);
-  await typeInto(page, 0, 1, "mine");
+  await typeInto(page, 1, 1, "mine");
   await expect.poll(() => stored(wb, 1)).toBe("mine");
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+z");
-  await expect(page.locator(".toast-success").filter({ hasText: "Undid your change to t" })).toBeVisible();
+  await expect(page.locator(".toast-success").filter({ hasText: "Edit undone" })).toBeVisible();
   await expect.poll(() => stored(wb, 1)).toBe("a");
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("a");
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("a");
   await page.keyboard.press("ControlOrMeta+Shift+z");
   await expect.poll(() => stored(wb, 1)).toBe("mine");
-  await expect.poll(() => valueAt(page, 0, 1)).toBe("mine");
+  await expect.poll(() => valueAt(page, 1, 1)).toBe("mine");
 
   // Someone else edits the same cell after this page's change.
-  await typeInto(page, 1, 1, "page edit");
+  await typeInto(page, 2, 1, "page edit");
   await expect.poll(() => stored(wb, 2)).toBe("page edit");
   const other = await server.connect(wb);
   await other.call("sql_change", { sql: "UPDATE t SET name = 'theirs' WHERE id = 2" });
   other.close();
-  await expect.poll(() => valueAt(page, 1, 1)).toBe("theirs");
+  await expect.poll(() => valueAt(page, 2, 1)).toBe("theirs");
 
-  await page.getByRole("button", { name: "History" }).click();
+  await page.getByRole("button", { name: "Tools", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Change history…" }).click();
   const dialog = page.getByRole("dialog", { name: "Change history" });
   const rows = dialog.getByRole("row");
   // Newest first: the other session's change, then this page's edit of the same cell.
   await expect(rows.first()).toContainText("sql change");
   await expect(rows.nth(1)).toContainText("edit");
-  await rows.nth(1).getByRole("button", { name: /Undo revision/ }).click();
+  await rows.nth(1).getByRole("button", { name: /Undo edit/ }).click();
   await expect(page.locator(".toast-error").filter({ hasText: "cannot be undone" })).toBeVisible();
   expect(await stored(wb, 2)).toBe("theirs");
   // Their change itself can be taken back; it then says so.
-  await rows.first().getByRole("button", { name: /Undo revision/ }).click();
+  await rows.first().getByRole("button", { name: /Undo SQL change/ }).click();
   await expect.poll(() => stored(wb, 2)).toBe("page edit");
-  await expect(rows.filter({ hasText: "sql change" })).toContainText(/Undone in revision \d+/);
+  await expect(rows.filter({ hasText: "sql change:" })).toContainText("Undone");
   // The newest entry is that undo, by this page.
-  await expect(rows.first()).toContainText("Undo of revision");
+  await expect(rows.first()).toContainText("Undo of SQL change");
   await dialog.getByRole("button", { name: "Close" }).click();
-  await expect.poll(() => valueAt(page, 1, 1)).toBe("page edit");
+  await expect.poll(() => valueAt(page, 2, 1)).toBe("page edit");
 });
 
 test("an edit of a cell this page just saved is not taken for someone else's change", async ({ page }) => {

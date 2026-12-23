@@ -12,9 +12,9 @@ routes), the guards in `http.rs` and the per-operation check in `ws.rs`. Tests:
 | Space | control database | Belongs to one organization; holds workbooks; grants roles. The first start creates *General*. |
 | Workbook | its directory | `workbook.json` names its `space`. Its data never enters the control database. |
 | User | control database | Email (unique, case-insensitive), name, Argon2id password hash and/or an identity-provider identity (issuer + subject), the groups of the last sign-in. |
-| Session | control database | SHA-256 of the cookie secret, user, expiry. |
-| Service token | control database | One space, `viewer` or `editor`, an expiry (at most 366 days); SHA-256 of its secret. |
-| Invitation | control database | Organization role, optionally a space role, an email, an expiry (1–30 days); SHA-256 of its secret. |
+| Session | control database | Keyed hash of the cookie secret, user, expiry. |
+| Service token | control database | One space, read-only (`viewer`), an expiry (at most 366 days); keyed hash of its secret. |
+| Invitation | control database | Organization role, optionally a space role, an email, an expiry (1–30 days); keyed hash of its secret. |
 | Audit event | control database | Actor, action, organization/space/workbook, outcome, detail. |
 
 The control database is `<data-dir>/.control/control.duckdb`. Backups (`backup.rs`, format 2) copy
@@ -46,7 +46,13 @@ invitation lookup/accept routes:
 * **Session cookie** `alephgrid_session`: `HttpOnly`, `SameSite=Lax`, `Secure` when `--public-url`
   is https, lasting `--session-hours` (default 12). Signing out deletes the session.
 * **Service token** `Authorization: Bearer agt_<id>_<secret>`, header only. A token in a URL
-  is never accepted.
+  is never accepted. The scheme is matched in any case; a request whose `Authorization` header
+  uses another scheme is refused, not answered from its session cookie.
+* **Only people change data and decide.** A service token reads: whatever role it was made
+  with, it acts as a viewer, and deciding on what an agent proposes needs a signed-in person.
+  Tokens made as `editor` before 0.5.0 keep writing only while the server runs with
+  `--legacy-writing-tokens` (for one release). Each change they make is recorded in the audit log
+  with `"unreviewed_automation": true`, and the server warns at start.
 
 Setup: with no user, the server prints a one-time setup code at start (on its own console), and
 `/setup` asks for it to create the **instance admin**, who is an admin of every organization and
@@ -65,22 +71,37 @@ A principal's role in a space is the highest of:
 * its direct role in the space;
 * the roles the space grants to identity-provider groups the user was in at their last sign-in.
 
-Only members of the space's organization receive the last two. A service token has exactly its
-role in its own space and nothing elsewhere.
+Only members of the space's organization receive the last two. A service token is a viewer in
+its own space and has nothing elsewhere (see Sign-in for `--legacy-writing-tokens`).
 
-| Capability | viewer | editor | owner |
-|---|---|---|---|
-| view: see the space, open and read its workbooks | ✓ | ✓ | ✓ |
-| query: run read-only SQL (still `--disable-sql`, the SQL policy) | ✓ | ✓ | ✓ |
-| export: table, query and XLSX downloads | ✓ | ✓ | ✓ |
-| edit: cells, tables, sheets, saved queries/views/analyses, imports, recalculation, stop a workbook | | ✓ | ✓ |
-| publish: function versions and pins | | ✓ | ✓ |
-| choose compute: resize a workbook to a profile granted to the space | | | ✓ |
-| create workbooks here, duplicate, rename, star, move in | | ✓ | ✓ |
-| delete workbooks (to the trash) and restore them | | ✓ | ✓ |
-| purge trashed workbooks | | | ✓ |
-| manage members and service tokens | | | ✓ |
-| rename or delete the space | | | ✓ |
+| Capability | viewer | auditor | editor | owner |
+|---|---|---|---|---|
+| view: see the space, open and read its workbooks, their history and changesets | ✓ | ✓ | ✓ | ✓ |
+| query: run read-only SQL (still `--disable-sql`, the SQL policy) | ✓ | ✓ | ✓ | ✓ |
+| export: table, query and XLSX downloads | ✓ | ✓ | ✓ | ✓ |
+| audit: evidence packs of a workbook or the space: receipts, changesets, decisions ([SECURITY.md](SECURITY.md#evidence-packs)) | | ✓ | | ✓ |
+| edit: cells, tables, sheets, saved queries/views/analyses, imports, recalculation, stop a workbook | | | ✓ | ✓ |
+| publish: function versions and pins | | | ✓ | ✓ |
+| choose compute: resize a workbook to a profile granted to the space | | | | ✓ |
+| create workbooks here, duplicate, rename, star, move in | | | ✓ | ✓ |
+| delete workbooks (to the trash) and restore them | | | ✓ | ✓ |
+| purge trashed workbooks | | | | ✓ |
+| decide on what agents propose (the space's deciding role, owner by default) | | | (✓) | ✓ |
+| manage members, service tokens and agent connections | | | | ✓ |
+| rename or delete the space | | | | ✓ |
+
+**Auditor.** A read-only role for someone who checks the work rather than does it: an internal
+or external auditor, or a reviewer for a compliance team. An auditor opens workbooks, their
+history and changesets, sees who has access, and exports evidence packs. An auditor never
+changes data, decides on a changeset, creates agent connections or tokens, or changes a
+setting: each of those needs editor or owner, and every HTTP route and WebSocket operation
+checks it. Workbooks of spaces where they have no role stay "not found". Roles rank viewer,
+auditor, editor, owner, and a person's highest grant wins, so someone who is both an auditor
+(directly) and an editor (through a group) is an editor and does not export evidence; keep
+auditors out of the groups that edit. The deciding and publishing roles, and the role an
+approval rule requires, cannot be auditor or viewer, and a service token cannot be an auditor.
+An auditor sees checks, period locks and approval rules, may run the checks and verify a lock,
+and finds all of them in an evidence pack; changing them needs editor or owner.
 
 Rules:
 
@@ -93,6 +114,58 @@ Rules:
   An organization always keeps at least one enabled admin.
 * Any organization member may create a space and becomes its owner.
 * Starring is shared by everyone who can change the workbook; it is not per user yet.
+
+### Deciding on what agents propose
+
+People can be told where they work: a space's approval channels post notices to Slack, Teams or
+email, and an agent may ask a named person to look now (push approval). Every link opens the
+review page; approving happens there, under the rules below ([INTEGRATIONS.md](INTEGRATIONS.md#approvals-where-people-are)).
+
+Agents propose changes; people decide (docs/MCP.md). By default one person with the space's
+deciding role (owner, or editor when the owner allows it) approves each change, and never the
+person the agent acts for unless an owner allows self-approval.
+
+* **The guided tour's sample** (`POST /api/tour/sample`, docs/DESIGN.md "Guided tour"): its
+  built-in Sample agent acts for the person taking the tour, so the sample workbook goes into a
+  space of their own, "Sample space of …", made on their first sample with self-approval
+  allowed and reused afterwards. Their other spaces keep their settings. An owner can turn
+  self-approval off there (`PATCH /api/spaces/{id}` with `"allow_self_approval": false`; a
+  later sample then makes a new space) or delete the space once it is empty.
+
+* **Approval rules** (owners, *Settings → Approval rules*, `GET/PUT /api/spaces/{id}/policy`): an
+  ordered list kept in the control database, so every node of a cluster applies the same one. The
+  first rule that matches a change (its tables, kinds of change, row count, changed columns,
+  taint, proposing agent) decides: `require` N approvals from different people of at least a role
+  (never the person the agent acts for; the change applies on the Nth, and the review page shows
+  the approvals so far), `auto_approve` (approval in advance for agents that earned it: the rule
+  names a kept rate and a least number of outcomes the agent's record must meet on every column
+  the change touches; never deletes, tainted runs, failing checks, or more than its row ceiling,
+  1,000 by default), or `block` (refused). Rules can also match evidence that moved since the
+  agent read it, and changes to rows the agent never read (read proof); a `require` rule can
+  refuse those. No match: one person decides. Saving rules needs a recent sign-in and leaves a
+  receipt with each rule's digest; an automatic approval's receipt names the rule, its digest,
+  the bar and the records it relied on.
+* **Approver scorecards** (owners and auditors, *Settings → Approver scorecards…*,
+  `GET /api/spaces/{id}/approvers`): per person who decides, the changes they decided, how often
+  what they approved held (not reverted, not overwritten by a person within the window), how
+  often they checked a sample first, and how many approvals came within a minute.
+* **Sampled check** (a `require` rule's option): above a row count, the change is approved after
+  a person marks each row of a random sample correct or wrong. The seed is made after the change
+  was proposed and committed in the receipt ledger first; agents never see the sample. The marks
+  decide: approval, a full review the approver confirms, or rejection. The decision receipt holds
+  the seed, the rows and the math (docs/GOVERNED_SCALE_PLAN.md G1).
+* **Earned trust and the overwrite guard** (owners, *Settings → Overwrite guard…*,
+  `GET/PUT /api/spaces/{id}/trust`): each writer earns a record per column from what happened to
+  what it wrote (kept, rejected, reverted, overwritten by a person within 30 days). With the guard
+  on, a change that would overwrite values a better-kept writer set is flagged on its review page
+  or refused at proposal. The review page and Agent connections show the records
+  (docs/GOVERNED_SCALE_PLAN.md G2).
+* **Tie-out checks** (editors) and **period locks** (people who decide, recent sign-in), per
+  workbook under *Checks and locks…*: checks must pass for a change to apply; locked periods
+  cannot be changed by anyone until the lock is removed. Locks leave receipts with a proof.
+* **Batch approval**: the review inbox approves several changes in one sign-off, applied in the
+  order they were proposed, one receipt each; it stops at the first that cannot apply and says
+  which. A passkey signs the whole list once.
 
 ## Enforcement
 
@@ -124,7 +197,11 @@ Rules:
   `Sec-Fetch-Site: same-origin`.
 * No secret is placed in a URL: sessions are cookies, tokens are headers, invitation links carry
   their code in the fragment (`/invite#<code>`), which browsers send neither to servers nor in
-  `Referer`. The setup code is shown only on the server's console. Only hashes are stored.
+  `Referer`. The setup code is shown only on the server's console. Only hashes are stored: each secret
+  as `HMAC-SHA256(pepper, SHA-256(secret))`, where the pepper is derived from the master key
+  (`.control/keys/master.key`, `--master-key-file` or `ALEPHGRID_MASTER_KEY`). The control
+  database alone, or a backup, cannot be used to check a guessed secret or to plant one; see
+  OPERATIONS.md, Backups.
 * Errors and the admin session list never contain cookies, tokens or hashes; error messages have
   the data directory redacted.
 
@@ -135,6 +212,12 @@ OpenID Connect authorization code flow with PKCE (S256), `state` and `nonce`
 confidential client, `ALEPHGRID_OIDC_CLIENT_SECRET`; register
 `<public-url>/api/auth/oidc/callback` as the redirect URI. Discovery must report exactly the
 configured issuer; endpoints must be https (http only for loopback, for tests).
+
+Without those flags, an instance admin can set single sign-on up in Administration → Single
+sign-on (`PUT /api/admin/sso`): the issuer's discovery document is read first, the client
+secret is sealed under the `enc` key (and sealed again when `enc` or the master key rotates),
+and the new provider is used at once. Flags, when given, win at every start. Each realm sets
+up its own provider the same way.
 
 The ID token must be signed with an asymmetric algorithm (RS/PS 256–512, ES256/384, EdDSA) by a key
 in the issuer's JWKS (refetched once for an unknown key), and its `iss`, `aud`, `azp` (when
@@ -163,6 +246,21 @@ Removing someone from the identity provider, or from a group, takes effect at th
 Alephgrid does not poll the identity provider. Removing an organization member or a space role
 takes effect immediately.
 
+## Provisioning with SCIM
+
+An identity provider can create, update and deactivate people, and keep group memberships in
+step, through SCIM 2.0 at `<public-url>/scim/v2`. An instance admin makes the token once
+(`POST /api/admin/scim/token`, recent sign-in; making a new one stops the old) and gives the
+base URL and token to the identity provider.
+
+- `userName` (or the primary email) is the email; `displayName` the name; `externalId` is
+  kept. New people join the default organization as members with no space roles.
+- `active: false` and `DELETE` disable the person: their sessions end and their agents are
+  suspended. Nothing is erased; history and receipts keep naming them.
+- A SCIM group's `displayName` is a group name, the same names group grants use. A person SCIM
+  manages keeps the groups SCIM gives them; single sign-on does not overwrite them.
+- Filters: `attribute eq "value"` on `userName`, `externalId`, `id` and group `displayName`.
+
 ## Sharing: space libraries
 
 Saved queries, saved views and function versions are shared within a space through its library
@@ -176,7 +274,8 @@ workbook they came from; their versions never change.
 | use one: copy it into a workbook of the space, to run or adapt | `edit` on that workbook; for a function, `publish` there (it becomes that workbook's next version) | `POST /api/workbooks/{id}/library` |
 | rename or retire an entry | its publisher, or an owner | `PATCH /api/spaces/{id}/library/{entry}` |
 
-The publish role also governs `publish_function` and `pin_functions` in the space's workbooks, so
+The publish role also governs `publish_function`, `pin_functions`, `rename_function` and
+`delete_function` in the space's workbooks, so
 publication stays separate from editing; owners set it with `PATCH /api/spaces/{id}`
 (`publish_role`). Executing a function needs only the right to read the workbook its formulas are
 in. Libraries do not cross spaces: publishing from, or using in, a workbook of another space is
@@ -223,17 +322,101 @@ The control database's `audit` table, newest first through `GET /api/orgs/{id}/a
 | Workbook changes | `workbook_changed` (operation, revision, summary) for every committed change of every connection | batched within 250 ms |
 | Data in and out | `data_imported` (file, bytes, revision), `data_exported` (table/query/xlsx, bytes, rows), `export_downloaded` | batched |
 | Functions | `function_published` (name, version), `functions_pinned` | batched |
-| Other | `backup_deleted`, `agent_connection_created/revoked`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
+| Agent reads | `agent_read` (connection, workbook, tables, columns, masked columns, rows and bytes; never values), `agent_read_budget_exhausted` (once a day per connection) | — |
+| Column labels | `column_labels_set` (table, column, label, mask) | — |
+| Other | `backup_deleted`, `backup_failed` (actor `system` for scheduled backups), `agent_connection_created/revoked/changed`, `agent_proposal_approved/rejected`, `agent_<tool>` (each agent tool call), `library_published/changed/used`, `space_python_changed`, `space_publish_role_changed` | — |
+| Evidence | `evidence_exported` (period, manifest digest; also a receipt), `controls_report_read` | before the reply |
 
 Batched records do not delay the change they describe. Shutdown writes what is queued; a crash can
 lose the records of the last quarter second, but the workbook's own history (written in the same
 transaction as each change, last 10,000 revisions) names every change's actor too. Refused requests
 change nothing and are not `workbook_changed`. The log is not pruned yet.
 
+## Column labels and agent connections
+
+Editors label table columns `public`, `internal`, `confidential` or `restricted` (a column with
+no label is `internal`). The label shows quietly in the column's header: a dashed `PUBLIC`
+tag, a framed `CONF` tag, an inverted `RESTR` tag; internal draws nothing. Labels are part of
+the workbook and its history; viewers see them and cannot change them; tokens cannot set them.
+
+Space owners decide what each agent connection may read: the highest label (default
+`internal`) and a daily read budget in rows and megabytes (default: the server's). Columns above
+the label reach the agent masked, and its proposals may not use them. Raising a connection's
+label asks the owner to confirm it is them. The Agent connections dialog shows each
+connection's label and today's reads against its budget. Details: MCP.md, "Column labels and
+masked reads" and "Read budgets and the read audit".
+
+## Integrations
+
+Space owners set up how the systems around agents work with a space under **Integrations…**
+in its menu ([INTEGRATIONS.md](INTEGRATIONS.md)). Each change needs a recent sign-in and is in
+the audit log.
+
+- **Gateway hooks** (`/api/spaces/{id}/hooks`): a gateway asks before a tool runs, and writes
+  become changesets. Each hook makes its own agent connection, acting for the owner who made it;
+  revoking the hook revokes the connection. Audit: `gateway_hook_created`, `gateway_hook_changed`,
+  `gateway_hook_revoked`, and `agent_hook_call` for each call.
+- **Trusted issuers** (`/api/spaces/{id}/issuers`): identity providers whose agent tokens can
+  be exchanged for agent tokens here, and which outside identities map to which agent
+  connections. A new connection made for a mapping is of kind `external` and acts for the owner
+  who made it. Audit: `issuer_trusted`, `issuer_untrusted`, `issuer_mapping_added`,
+  `issuer_mapping_removed`, `agent_token_exchanged`.
+- **Approval channels** (`/api/spaces/{id}/approvals`): notices of proposed (and, if chosen,
+  decided) changes to a Slack or Teams webhook and by email to the people who decide, and
+  whether agents may ask a named person to approve now (push approval). Notices carry a link to
+  the review page; deciding still needs signing in there. Push approval requests show at
+  `/approve/<id>` for the person asked, who opens the review or declines. Audit:
+  `approval_channels_changed`, `approval_requested`, `approval_request_declined`.
+- **Receipt feeds** (`/api/receipt-feeds`): a space's receipts, pulled with a token or pushed
+  to a URL, for backup and recovery tools. Space owners make feeds of their space (the same
+  receipts its evidence packs hold); instance admins can make one of every receipt. Audit:
+  `receipt_feed_created`, `receipt_feed_revoked`.
+
+## Realms
+
+A realm is a separate tenant on one server: its own people, organizations, sign-in, agent
+grants, OAuth clients and tokens, passkeys, receipts and workbooks. Most servers need one
+realm; a second is for unrelated tenants, such as a consultancy hosting two clients. A second
+identity provider is not a reason for a second realm.
+
+Realms come with the `realms` module (build with `--features realms`) and need accounts mode
+and `--public-url`. An instance admin opens Administration → Realms → New realm, chooses a
+short name, and gives the realm's first admin the setup address
+(`https://grid.example.com/realms/<name>/setup`) and the one-time code shown. From then on the
+realm's own admins run it; the default realm's admins can only disable or enable it.
+
+How it is kept apart:
+
+* Each realm lives in `<data dir>/.realms/<name>/` with its own control database, its own
+  master key, its own receipt chain and its own workbooks. A row of one realm cannot be found
+  from another; the store's `realm_id` filter stays as a second wall.
+* The server reaches a realm only through `/realms/<name>/…`. A realm sees only its own
+  cookies (`__Host-alephgrid_session_<name>`), so a session or token of one realm never
+  authenticates in another, and consent in one realm never grants access to another's spaces.
+* Its OAuth issuer is `https://grid.example.com/realms/<name>`, with metadata at
+  `/.well-known/oauth-authorization-server/realms/<name>` and
+  `/.well-known/oauth-protected-resource/realms/<name>/mcp`. MCP clients connect to
+  `https://grid.example.com/realms/<name>/mcp`.
+
+Each realm's admins set up its own single sign-on (Administration → Single sign-on inside the
+realm); its callback is `https://grid.example.com/realms/<name>/api/auth/oidc/callback`.
+
+Moving an organization (Administration → Realms → Move an organization, or
+`POST /api/admin/realms/move-org {org, from, to}`, instance admins of the default realm):
+its spaces, members, passkeys, libraries, lake connections (credentials sealed again under the
+new realm's key) and workbooks go to the other realm. In the realm it leaves, every session of
+its members ends, and every agent grant, service token and invitation of its spaces is
+revoked; members who belong to no other organization there are disabled. Agents need new
+grants in the new realm. Receipts stay in the old realm's chain; both realms record the move.
+
+In a cluster with a shared control database, each realm keeps its tables in its own
+PostgreSQL schema (`realm_<name>`), its workbooks stay on the node that made them and are
+reached from any node, and a realm made on one node opens on the others at its first request.
+
 ## Limits and not yet done
 
 * One process serves every space (`shared_process`); roles are an authorization boundary, not a
   resource-isolation boundary (see DURABILITY.md). Quotas and profiles bound DuckDB's memory and
   threads per workbook and per space, not the process's total memory.
-* No per-user stars, per-workbook grants, SCIM provisioning or identity-provider back-channel logout.
+* No per-user stars, per-workbook grants or identity-provider back-channel logout.
 * The audit log has no retention limit or export yet.

@@ -117,6 +117,9 @@ fn aggregate_sql(db: &Db, table: &str, m: &Measure) -> Result<String> {
             if matches!(a, Aggregate::Sum | Aggregate::Average) && !c.kind.is_numeric() {
                 bail!("sum and average require a numeric column ({:?} is {})", name, c.sql_type);
             }
+            if a == Aggregate::CountDistinct {
+                return Ok(format!("count(DISTINCT {})", ident(name)));
+            }
             let op = match a { Aggregate::Sum => "sum", Aggregate::Average => "avg", Aggregate::Min => "min", _ => "max" };
             format!("{op}({})", ident(name))
         }
@@ -163,7 +166,7 @@ pub(crate) fn compile_report(db: &Db, table: &str, groups: &[String], measures: 
     }
     let source = format!(
         "(SELECT * FROM ({}){}) t",
-        db.base_select(table)?,
+        db.relation(table)?,
         if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) }
     );
     let mut select: Vec<String> = groups.iter().map(|g| ident(g)).collect();
@@ -357,7 +360,7 @@ fn dashboard_results(db: &Db, conn: &duckdb::Connection, id: &str) -> Result<Das
         let out = match &a.spec {
             AnalysisSpec::Report { table, groups, measures, calculated, totals, filters, pivot } => {
                 db.snapshot(|| {
-                    let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default() };
+                    let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
                     let sql = compile_report(&snap, table, groups, measures, calculated, *totals, filters, pivot.as_ref(), &dashboard.slicers)?;
                     Ok(AnalysisResult { result: snap.run_query(&sql, &[], crate::analysis::OUTPUT_ROWS)?, diagnostics: None })
                 })

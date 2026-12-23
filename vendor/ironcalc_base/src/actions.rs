@@ -503,6 +503,22 @@ impl<'a> Model<'a> {
         };
         let style = source_cell.get_style();
 
+        // Alephgrid: a value moves as it is. Typing it in again would make a formula of the
+        // text "=1+1" and a number of the text "007".
+        if matches!(
+            source_cell,
+            Cell::EmptyCell { .. }
+                | Cell::BooleanCell { .. }
+                | Cell::NumberCell { .. }
+                | Cell::ErrorCell { .. }
+                | Cell::SharedString { .. }
+        ) {
+            self.prepare_cell_for_user_input(sheet, target_row, target_column)?;
+            let worksheet = self.workbook.worksheet_mut(sheet)?;
+            worksheet.update_cell(target_row, target_column, source_cell)?;
+            return worksheet.remove_cell(source_row, source_column);
+        }
+
         let mut array = None;
 
         match &source_cell {
