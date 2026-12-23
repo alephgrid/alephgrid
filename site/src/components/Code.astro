@@ -1,7 +1,0 @@
----
-// A code box. Lines that start with "$ " are commands: the sign is drawn but not copied. A line that
-// starts with a space continues the command above it. Keep lines under 52 characters: no box scrolls.
-import Copy from './Copy.astro';
-const { title = 'Terminal', label, lines, ...rest } = Astro.props as { title?: string; label: string; lines: string[] };
----
-<div class="code" {...rest}><div class="codebar"><span>{title}</span><Copy label={label} /></div><pre tabindex="0" role="region" aria-label={label}><code>{lines.map((l, i) => <Fragment>{i > 0 && '\n'}{l.startsWith('$ ') ? <Fragment><span class="d">$ </span><span data-cmd>{l.slice(2)}</span></Fragment> : <span data-cmd>{l}</span>}</Fragment>)}</code></pre></div>

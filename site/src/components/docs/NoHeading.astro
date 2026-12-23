@@ -1,4 +1,0 @@
----
-const html = (await Astro.slots.render('default')).replace(/<h2(?=[\s>])/g, '<p').replaceAll('</h2>', '</p>');
----
-<Fragment set:html={html} />
