@@ -1,6 +1,6 @@
 //! Keys in operation (docs/AUTH_ARCHITECTURE.md §11.2, §11.4; backlog EA.12).
 //!
-//! * The `mac` key signs short-lived state (the OIDC flow cookie). [`Store::mac_tag`].
+//! * The `mac` key signs short-lived state (the OIDC flow cookie). [`Store::mac_key`].
 //! * Online rotation for an instance admin: `mac` (ends flows in progress) and `enc` (every
 //!   sealed secret is opened under the old key and sealed again under the new one, in one
 //!   transaction). [`Store::rotate`].
@@ -18,14 +18,10 @@ use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
 use duckdb::{params, Connection, OptionalExt};
-use ring::hmac;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
 use super::store::Store;
-
-/// Purposes an instance admin may rotate on a running server.
-pub const ONLINE_PURPOSES: &[&str] = &["mac", "enc", "wid"];
 
 /// Tables whose rows hold a keyed hash of a secret, and what ends them on a pepper change.
 const DELETED_ON_PEPPER_CHANGE: &[&str] = &["sessions", "oauth_tokens"];
@@ -103,22 +99,6 @@ pub struct Rotated {
 }
 
 impl Store {
-    /// HMAC-SHA256 of `data` under the current `mac` key, with the key's version:
-    /// `(version, tag)`.
-    pub fn mac_tag(&self, data: &[u8]) -> (u32, [u8; 32]) {
-        let mac = self.mac.read().unwrap();
-        let tag = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &mac.1[..]), data);
-        let mut out = [0u8; 32];
-        out.copy_from_slice(tag.as_ref());
-        (mac.0, out)
-    }
-
-    /// Whether `tag` is `data`'s tag under the current `mac` key version `version`.
-    pub fn mac_verify(&self, version: u32, data: &[u8], tag: &[u8]) -> bool {
-        let mac = self.mac.read().unwrap();
-        mac.0 == version && hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, &mac.1[..]), data, tag).is_ok()
-    }
-
     /// The current `mac` key itself, for libraries that take a key (JWT signing).
     pub fn mac_key(&self) -> (u32, Zeroizing<[u8; 32]>) {
         let mac = self.mac.read().unwrap();

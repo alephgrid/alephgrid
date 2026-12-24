@@ -18,7 +18,6 @@
 //! * Objects a principal cannot see are reported as not found, never as forbidden, so an id
 //!   from another space reveals nothing.
 
-pub mod backend;
 pub mod cache;
 pub mod csrf;
 pub mod dpop;

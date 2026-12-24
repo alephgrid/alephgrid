@@ -4,6 +4,12 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+- Sign-in tokens are checked with newer versions of the `jsonwebtoken` and `rsa` libraries. This
+  closes the advisory GHSA-c38w-74pg-36hr.
+- Code that nothing used is removed.
+
 ## 0.5.0 - 2026-12-24
 
 The first release since 0.1.0. Large Tables and ordinary cells now live on the same sheets, and

@@ -241,24 +241,3 @@ pub fn subject_of(p: &crate::auth::Principal, on_behalf_of: Option<&str>) -> Opt
         _ => None,
     }
 }
-
-/// Where queries over lake data run (backlog E10.2). `LocalReader` is the reader child; later
-/// executors push a query down to a warehouse engine (Athena, Databricks SQL) for tables too
-/// large or too governed to read directly, with results landing in handles the same way.
-#[allow(async_fn_in_trait)]
-pub trait Executor {
-    fn name(&self) -> &'static str;
-    async fn run(&self, job: &super::lake::ReaderJob) -> Result<super::lake::ReaderReply>;
-}
-
-pub struct LocalReader;
-
-impl Executor for LocalReader {
-    fn name(&self) -> &'static str {
-        "local_reader"
-    }
-
-    async fn run(&self, job: &super::lake::ReaderJob) -> Result<super::lake::ReaderReply> {
-        super::lake::run_job(job).await
-    }
-}

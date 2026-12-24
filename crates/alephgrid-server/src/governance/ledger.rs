@@ -635,11 +635,6 @@ impl Keyring {
         !self.pq.is_empty()
     }
 
-    /// The key ids it holds (Ed25519 first).
-    pub fn kids(&self) -> Vec<String> {
-        self.ed.iter().map(|(k, _)| k.clone()).chain(self.pq.iter().map(|(k, _)| k.clone())).collect()
-    }
-
     fn check_ed(&self, n: u64, hash: &str, alg: &str, kid: &str, sig: &str) -> Result<()> {
         if alg != ALG {
             bail!("entry {n}: unknown signature algorithm {alg:?}");

@@ -1132,11 +1132,6 @@ pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySour
 /// key, when present.
 pub type BackedUpKeys = (zeroize::Zeroizing<String>, Option<zeroize::Zeroizing<Vec<u8>>>, Option<zeroize::Zeroizing<Vec<u8>>>);
 
-pub fn read_keys(src: &Path, passphrase: &str) -> Result<BackedUpKeys> {
-    let bundle = read_bundle(src, passphrase)?;
-    keys_of(&bundle)
-}
-
 fn keys_of(bundle: &KeyBundle) -> Result<BackedUpKeys> {
     let receipts = bundle.receipts.as_ref().map(|r| alephgrid_auth::unhex(r).map(zeroize::Zeroizing::new).context("receipt key")).transpose()?;
     let receipts_pq = bundle.receipts_pq.as_ref().map(|r| alephgrid_auth::unhex(r).map(zeroize::Zeroizing::new).context("post-quantum receipt key")).transpose()?;

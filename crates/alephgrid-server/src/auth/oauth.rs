@@ -623,13 +623,8 @@ pub struct AccessToken {
     pub expires_at: u64,
 }
 
-/// The connection an `ago_` access token stands for, if it is valid for `resource`, and the
-/// DPoP key thumbprint it is bound to, if any.
-pub fn access_connection(state: &Shared, token: &str) -> Result<(String, Option<String>)> {
-    access_token(state, token).map(|t| (t.connection, t.jkt))
-}
-
-/// [`access_connection`], with the token's id and expiry.
+/// The `ago_` access token `token`, if it is valid for `resource`: its id, connection, expiry and
+/// the DPoP key thumbprint it is bound to, if any.
 pub fn access_token(state: &Shared, token: &str) -> Result<AccessToken> {
     let (id, secret) = token.strip_prefix(ACCESS_PREFIX).and_then(|r| r.split_once('_')).ok_or(super::Denied::Unauthenticated)?;
     #[allow(clippy::type_complexity)]

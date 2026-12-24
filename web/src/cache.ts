@@ -419,8 +419,6 @@ export class RowCache extends BlockCache<RowsBlock> {
   }
 }
 
-export const FETCH_LIMIT = 5000;
-
 interface CellsBlock extends CachedBlock {
   rows: (SheetCell | null)[][];
   /** Formats of its cells that have one (S.01), by cell key. */

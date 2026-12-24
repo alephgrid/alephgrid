@@ -243,7 +243,7 @@ impl Oidc {
         let (version, key) = store.mac_key();
         let mut header = Header::new(Algorithm::HS256);
         header.kid = Some(format!("mac-v{version}"));
-        let cookie = jsonwebtoken::encode(&header, &flow, &EncodingKey::from_secret(&key[..])).context("signing the sign-in")?;
+        let cookie = jsonwebtoken::encode(&header, &flow, &EncodingKey::from_secret(&key[..]).context("signing the sign-in")?).context("signing the sign-in")?;
         let mut url = reqwest::Url::parse(&d.authorization_endpoint).context("the identity provider's authorization endpoint")?;
         url.query_pairs_mut()
             .append_pair("response_type", "code")
@@ -282,7 +282,7 @@ impl Oidc {
         let kid = format!("mac-v{version}");
         let p = flow
             .filter(|f| jsonwebtoken::decode_header(f).ok().and_then(|h| h.kid).as_deref() == Some(kid.as_str()))
-            .and_then(|f| jsonwebtoken::decode::<Flow>(f, &DecodingKey::from_secret(&key[..]), &v).ok())
+            .and_then(|f| jsonwebtoken::decode::<Flow>(f, &DecodingKey::from_secret(&key[..]).ok()?, &v).ok())
             .map(|d| d.claims)
             .filter(|p| super::same(&p.state, state))
             .ok_or_else(again)?;
