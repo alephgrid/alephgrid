@@ -14,9 +14,6 @@ export const whatIsSent = (provider: string): string =>
 export const whatSqlSends = (provider: string): string =>
   `Writes a query below, replacing what is there. Nothing runs until you press Run. Sends ${provider} your question and the tables’ names, columns, types and a few sample values.`;
 
-export const modelName = (s: AssistantSettings, id?: string): string =>
-  s.providers.flatMap((p) => p.models).find((m) => m.id === (id ?? s.key?.model))?.name ?? id ?? "";
-
 /** Open the settings; `changed` runs after each change that was saved. With `replace` the dialog
  *  starts at the field for another key. */
 export async function assistantSettings(changed: (what: "key" | "model" | "removed") => void = () => {}, o: { replace?: boolean } = {}): Promise<void> {

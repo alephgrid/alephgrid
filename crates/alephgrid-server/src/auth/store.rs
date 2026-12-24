@@ -684,15 +684,11 @@ impl Store {
         Store::open_keyed(path, &[], &alephgrid_auth::KeySource::Default)
     }
 
-    /// [`Store::open`], also allowing backups into `extra` directories. A control database
+    /// [`Store::open`] with the master key from `key`, also allowing backups into `extra`
+    /// directories. A control database
     /// may come from a backup archive someone else made, so, like a workbook, it is opened
     /// with the engine locked down before anything in it is read: no extensions, and files
     /// only in its own directory and the data directory's `.backups`.
-    pub fn open_allowing(path: &Path, extra: &[PathBuf]) -> Result<Store> {
-        Store::open_keyed(path, extra, &alephgrid_auth::KeySource::Default)
-    }
-
-    /// [`Store::open_allowing`] with the master key from `key`.
     pub fn open_keyed(path: &Path, extra: &[PathBuf], key: &alephgrid_auth::KeySource) -> Result<Store> {
         let dir = path.parent().unwrap_or(Path::new("."));
         let mut allowed = vec![dir.to_path_buf()];
@@ -1795,12 +1791,7 @@ fn agent_row(r: &duckdb::Row) -> duckdb::Result<AgentConnection> {
 pub const AGENT_ACTIVITY_KEPT: i64 = 2_000;
 
 impl Store {
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_agent(&self, id: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64) -> Result<AgentConnection> {
-        self.create_agent_scoped(id, hash, name, space, workbooks, by, expires_at, &["read", "propose"])
-    }
-
-    /// [`Store::create_agent`] with explicit scopes. The person it acts for is its creator when
+    /// A new agent connection with explicit scopes. The person it acts for is its creator when
     /// that is a user.
     #[allow(clippy::too_many_arguments)]
     pub fn create_agent_scoped(&self, id: &str, hash: &str, name: &str, space: &str, workbooks: Option<&[String]>, by: &str, expires_at: u64, scopes: &[&str]) -> Result<AgentConnection> {

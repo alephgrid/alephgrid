@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
-use super::{ChangeOp, Changeset, Effect, Held, Scope, Snap, TableEffect};
+use super::{Changeset, Effect, Held, Scope, Snap, TableEffect};
 use crate::limits::{self, TooLarge};
 use crate::sheets::{column_name, CellArea, SheetInput, StylePatch};
 use crate::sheettables::SheetTable;
@@ -1134,16 +1134,6 @@ impl ChartPatch {
         c.height = p.height.unwrap_or(c.height);
         if p.options.is_some() {
             c.options = p.options;
-        }
-    }
-}
-
-impl ChangeOp {
-    /// The workbook changes of a batch.
-    pub fn sheet_ops(&self) -> Option<&[SheetOp]> {
-        match self {
-            ChangeOp::Batch { ops } => Some(ops),
-            _ => None,
         }
     }
 }

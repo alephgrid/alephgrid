@@ -362,19 +362,6 @@ pub async fn run(job: &ReaderJob) -> Result<ReaderReply> {
     }
 }
 
-/// Athena and Databricks SQL as [`super::broker::Executor`]s.
-pub struct Warehouse;
-
-impl super::broker::Executor for Warehouse {
-    fn name(&self) -> &'static str {
-        "warehouse"
-    }
-
-    async fn run(&self, job: &ReaderJob) -> Result<ReaderReply> {
-        run(job).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,7 +23,7 @@ argon2 = "0.5"
 base64 = "0.22"
 getrandom = "0.3"
 libc = "0.2"
-jsonwebtoken = { version = "10.3", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 # gzip: Snowflake sends result partitions after the first compressed.
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "gzip", "rustls-tls", "rustls-tls-native-roots"] }
 # Cluster mode: a node passes a WebSocket on to the node that holds the workbook.
@@ -78,7 +78,7 @@ security-framework = "3"
 [dev-dependencies]
 base64 = "0.22"
 libc = "0.2"
-jsonwebtoken = { version = "10.3", default-features = false, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tokio-tungstenite = "0.29"
