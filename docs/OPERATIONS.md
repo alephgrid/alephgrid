@@ -180,9 +180,9 @@ Two ways for a server you run yourself: the install script (a service on the hos
 checks its SHA-256, installs the binary and runs it as a service:
 
 ```bash
-sh tools/install.sh --version 0.5.0                      # Linux: accounts on 127.0.0.1:7878
-sh tools/install.sh --version 0.5.0 --host 0.0.0.0 --public-url https://grid.example.com
-sh tools/install.sh --version 0.5.0 --dry-run            # print every step, change nothing
+sh tools/install.sh --version 0.5.1                      # Linux: accounts on 127.0.0.1:7878
+sh tools/install.sh --version 0.5.1 --host 0.0.0.0 --public-url https://grid.example.com
+sh tools/install.sh --version 0.5.1 --dry-run            # print every step, change nothing
 ```
 
 - **Linux** (systemd): the system user `alephgrid`, data in `/var/lib/alephgrid`, backups in
@@ -217,8 +217,8 @@ as [tools/release/package.sh](../tools/release/package.sh) writes them:
 
 ```bash
 cargo build --release -p alephgrid-server
-tools/release/package.sh 0.5.0 aarch64-apple-darwin target/release/alephgrid dist
-sh tools/install.sh --version 0.5.0 --archive dist/alephgrid-0.5.0-aarch64-apple-darwin.tar.gz
+tools/release/package.sh 0.5.1 aarch64-apple-darwin target/release/alephgrid dist
+sh tools/install.sh --version 0.5.1 --archive dist/alephgrid-0.5.1-aarch64-apple-darwin.tar.gz
 ```
 
 To remove it: Linux `sudo systemctl disable --now alephgrid` and delete the unit, the env file
