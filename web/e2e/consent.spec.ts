@@ -30,7 +30,10 @@ test.afterAll(async () => {
 /** Start as the client does; returns the answers the page posts. */
 async function authorize(page: Page): Promise<Record<string, unknown>[]> {
   const answers: Record<string, unknown>[] = [];
-  await page.route("**/oauth/authorize?*", (r) => r.fulfill({ status: 303, headers: { location: "/oauth/consent?request=req1" } }));
+  // The server answers authorize with a redirect. A test cannot fulfill a route with a redirect
+  // in every browser (WebKit refuses), so the stand-in is a page that goes there at once.
+  await page.route("**/oauth/authorize?*", (r) => r.fulfill({ contentType: "text/html",
+    body: `<script>location.replace("/oauth/consent?request=req1")</script>` }));
   await page.route("**/api/oauth/requests/req1", (r) => r.fulfill({ json: {
     client: "Desk agent", client_id: "https://agent.example/client.json", redirect_host: "an app on your computer", scopes: ["read", "propose"], verified: false } }));
   await page.route("**/api/oauth/consent", (r) => {
