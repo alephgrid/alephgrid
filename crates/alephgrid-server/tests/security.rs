@@ -352,3 +352,43 @@ async fn the_public_receipt_page_shows_no_names_and_hides_what_is_not_public() {
     drop(state);
     server.stop().await;
 }
+
+/// The page that asks a person to connect an agent (`/oauth/consent`) is a page of the web
+/// client: the OAuth authorize step sends the browser there. Other unknown addresses under
+/// `/oauth/` stay "not found".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_consent_page_is_served_and_cannot_be_framed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let cookie = format!("alephgrid_session={}", server.admin().await.cookie.expect("a session cookie"));
+    let get = |path: &str, cookie: Option<&str>| {
+        let mut req = server.http.get(server.url(path));
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        async move {
+            let res = req.send().await.unwrap();
+            (res.status().as_u16(), res.headers().clone(), res.text().await.unwrap())
+        }
+    };
+    for cookie in [None, Some(cookie.as_str())] {
+        let (home_status, home_headers, home) = get("/", cookie).await;
+        let (status, headers, body) = get("/oauth/consent?request=x", cookie).await;
+        // The same answer as the client's other pages, also in a build without the web client.
+        assert_eq!((status, &body), (home_status, &home));
+        for name in ["content-type", "cache-control", "content-security-policy", "referrer-policy", "x-content-type-options", "x-frame-options"] {
+            assert_eq!(headers.get(name), home_headers.get(name), "{name}");
+        }
+        assert!(headers["content-security-policy"].to_str().unwrap().contains("frame-ancestors 'none'"));
+        assert_eq!(headers["x-frame-options"], "DENY");
+        if !home.starts_with("Web UI not built") {
+            assert_eq!(status, 200);
+            assert!(headers["content-type"].to_str().unwrap().starts_with("text/html"));
+        }
+        for path in ["/oauth/other", "/oauth/consent/other", "/oauth/"] {
+            let (status, headers, body) = get(path, cookie).await;
+            assert_eq!(status, 404, "{path}: {body}");
+            assert!(headers["content-type"].to_str().unwrap().starts_with("application/json"), "{path}");
+        }
+    }
+}

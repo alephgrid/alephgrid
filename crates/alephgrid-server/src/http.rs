@@ -1567,8 +1567,9 @@ async fn web_page(web_dir: Option<PathBuf>, name: &'static str) -> Response {
 }
 
 async fn static_asset(uri: axum::http::Uri) -> Response {
-    // An unknown API address is "not found", never the web app's page with 200.
-    if ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/", "/log/"].iter().any(|p| uri.path().starts_with(p)) {
+    // An unknown API address is "not found", never the web app's page with 200. The consent page
+    // is the one page of the web client under such a prefix (`web/src/main.ts`).
+    if uri.path() != "/oauth/consent" && ["/api/", "/oauth/", "/scim/", "/internal/", "/.well-known/", "/mcp/", "/log/"].iter().any(|p| uri.path().starts_with(p)) {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "not found" }))).into_response();
     }
     let path = uri.path().trim_start_matches('/');
