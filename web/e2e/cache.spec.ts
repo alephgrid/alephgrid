@@ -141,8 +141,9 @@ test("column-range values equal the slice of a full-width fetch (real server)", 
     const cache = new RowCache(rpc, () => {}, (e) => { throw e; });
     cache.reset(view.view_id, 80);
     cache.ensure(110, 140, 45, 60);
-    // Row blocks 0..2 × column blocks 0..2 (visible block 1,1 and its margin).
-    await expect.poll(() => [0, 249].every((r) => [0, 79].every((c) => cache.value(r, c) !== undefined))).toBe(true);
+    // Row blocks 0..2 × column blocks 0..2 (visible block 1,1 and its margin): nine fetches, which
+    // arrive in any order. Wait for a cell of each, not only for the corners.
+    await expect.poll(() => [0, 149, 249].every((r) => [0, 40, 79].every((c) => cache.value(r, c) !== undefined))).toBe(true);
     expect(rpc.calls.every((c) => c.column_count === COL_BLOCK)).toBe(true);
     expect(new Set(rpc.calls.map((c) => c.column_start))).toEqual(new Set([0, 32, 64]));
     for (let r = 0; r < 250; r++) {
