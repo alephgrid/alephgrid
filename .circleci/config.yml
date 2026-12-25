@@ -12,6 +12,9 @@
 #            check the artifacts, make a private draft GitHub release, wait for approval in
 #            CircleCI, then publish (docs/RELEASING.md)
 #
+#   windows  run_windows = true (tools/ci.sh windows): the native Windows build, its tests and a
+#            smoke test, alone; not part of the other tiers yet
+#
 # A failing test fails its job in every tier: no retries, no "|| true" (tools/test_gate.py checks).
 
 version: 2.1
@@ -33,6 +36,9 @@ parameters:
   release_version:
     type: string
     default: ""
+  run_windows:
+    type: boolean
+    default: false
 
 executors:
   node:
@@ -121,6 +127,82 @@ commands:
             node --version && npm --version
 
 jobs:
+  # The native Windows build (tools/ci.sh windows): one job, so the machine is paid for once.
+  # Stages run in order and the first that fails ends the job. Each long command stops at a
+  # deadline counted from the start, which caps what one run can cost and leaves time to keep
+  # the cache.
+  windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+      # The assembler output shipped with aws-lc, so the machine needs no NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      PROPTEST_CASES: "32"
+      PYTHONUTF8: "1"
+    steps:
+      - checkout
+      - run:
+          name: Rust (from rust-toolchain.toml), Node 22 and Python
+          command: |
+            echo "deadline=$(( $(date +%s) + 52 * 60 ))" > ~/ci-env
+            echo 'left() { local s=$(( deadline - $(date +%s) )); echo $(( s > 1 ? s : 1 )); }' >> ~/ci-env
+            curl -fsSL -o ~/rustup-init.exe https://win.rustup.rs/x86_64
+            ~/rustup-init.exe -y --profile minimal --default-toolchain none
+            v=22.12.0
+            curl -fsSL -o ~/node.zip "https://nodejs.org/dist/v$v/node-v$v-win-x64.zip"
+            unzip -q ~/node.zip -d ~
+            echo "export PATH=\"$HOME/node-v$v-win-x64:$HOME/.cargo/bin:\$PATH\"" >> ~/ci-env
+            source ~/ci-env
+            rustup toolchain install
+            echo complete > cache-name
+            rustc -vV; node --version; python --version; nproc
+      - run:
+          name: "Stage 1: client (npm ci, tsc, build)"
+          command: |
+            source ~/ci-env; cd web
+            PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
+            npx tsc --noEmit
+            npm run build
+      - restore_cache:
+          keys:
+            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
+            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-
+      - run:
+          name: "Stage 2: build (DuckDB compiles here on a cold cache)"
+          command: source ~/ci-env; timeout "$(left)" cargo build -p alephgrid-server --locked; touch ~/built
+          no_output_timeout: 55m
+      # Kept after a failure too, under a name of its own: the next run starts from what did
+      # compile. A complete cache is saved once per Cargo.lock.
+      - run:
+          name: Name the cache
+          when: always
+          command: "[ -f ~/built ] || date > cache-name"
+      - save_cache:
+          when: always
+          key: v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+          paths:
+            - ~/.cargo/registry
+            - target
+      - run:
+          name: "Stage 3: smoke test"
+          command: source ~/ci-env; python tools/windows_smoke.py target/debug/alephgrid.exe
+      - run:
+          name: "Stage 4: compile the tests"
+          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast
+          no_output_timeout: 55m
+      - run:
+          name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
+          command: source ~/ci-env; bash tools/windows_tests.sh "$deadline"
+          no_output_timeout: 15m
+      - store_artifacts:
+          path: windows-test-logs
+
   web:
     executor: node
     steps:
@@ -645,6 +727,11 @@ jobs:
               python3 -m twine upload --non-interactive "${upload[@]}"
 
 workflows:
+  windows:
+    when: << pipeline.parameters.run_windows >>
+    jobs:
+      - windows
+
   pr:
     when:
       and:
