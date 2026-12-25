@@ -263,14 +263,14 @@ review did not cover the whole code.
   out. The preview of such an XLSX file says so too.
 - Importing a file that holds only tables counts their sheets. It said that none were imported.
 - *Replace all* in a Table is no longer limited to 10,000 matches. It takes up to 1,000,000 records at
-  once. The server can also replace in several columns and in selected rows, and says which columns it
-  skipped and why.
+  once.
 - `alephgrid mcp --serve` says what to do when the app is open on the same folder. A later session sees
   the changes that an earlier one left waiting. For this, a folder keeps one agent connection for the
   command: give each change a new `operation_id`, in later sessions too.
 - Messages say "1 sheet" and "3 sheets", and write large numbers with separators.
-- Find on a table keeps to the selected cells. Replace changes one match at a time there too. The bar says
-  which columns it works in, its limit of 10,000 cells, and why a button is not available.
+- Find and replace on a table keep to the selected cells, and replace in one column or in all of them.
+  Replace changes one match at a time there too. The bar says which columns it works in, which it left as
+  they are and why, and why a button is not available.
 - Replace all in ordinary cells takes up to 1,000,000 cells. The window stopped at 10,000.
 - The fields of a pivot table open again when you select it after the workbook was closed.
 - In a narrow window a submenu opens under its item and no longer covers the menu.
@@ -280,7 +280,6 @@ review did not cover the whole code.
 - A cell keeps its earlier value until the result of a new formula is there. The formula showed first.
 - Inside the brackets of a table formula, columns are suggested and functions are not.
 - The footer stays on one line in a narrow window, and the name of the open sheet is not cut.
-- Screen readers get a number as the cell draws it.
 - Undo replace is offered when the find bar is ready for it. A quick press could be lost.
 - Space ticks new checkboxes as soon as the message says that they were added.
 - More counts in messages have thousands separators and the right plural.

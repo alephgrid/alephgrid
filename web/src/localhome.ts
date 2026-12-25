@@ -3,7 +3,7 @@
 
 import { api, downloadFile, seg, type Me, type SpaceListing } from "./api";
 import { appPath } from "./base";
-import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
+import { bytes, exportSays, formatCompact, formatCount, shortDay, shortStamp } from "./format";
 import { brandMark, icon, type IconName } from "./icons";
 import { IMPORT_ACCEPT } from "./importer";
 import type { WorkbookPreview } from "./protocol";
@@ -145,7 +145,11 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
       { label: "Duplicate", disabled: no, action: act(async () => { toast(`Created “${(await api.duplicate(w.id)).name}”`, "success"); }, w.id) },
       { label: "Export Excel workbook (.xlsx)", disabled: !w.summary?.sheets ? "Empty" : rows > EXCEL_ROWS && "Too many rows", action: async () => {
         toast(`Preparing “${w.name}.xlsx”…`);
-        try { await downloadFile(api.xlsxUrl(w.id, true), `${w.name}.xlsx`); } catch (e) { toastError(e); }
+        try {
+          const file = await api.prepareXlsx(w.id, true), said = exportSays(file);
+          await downloadFile(api.downloadUrl(w.id, file.download), file.file_name);
+          toast(said.text, said.cut ? "info" : "success", said.cut ? 20_000 : undefined);
+        } catch (e) { toastError(e); }
       } },
       "sep",
       { label: "Delete…", danger: true, disabled: no, action: async () => {

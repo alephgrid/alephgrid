@@ -3,9 +3,9 @@
 
 import type { Rpc } from "./api";
 import type { FindBar, FindProvider } from "./findbar";
-import { formatCount } from "./format";
+import { counted, formatCount } from "./format";
 import type { Cell, Range } from "./grid";
-import type { CellArea, Column, FindHit, FindResult, SheetInfo, SheetSearch } from "./protocol";
+import type { CellArea, Column, FindHit, FindResult, ReplaceSpec, SheetInfo, SheetSearch, SkippedColumn } from "./protocol";
 import { areaOf } from "./sheetarea";
 import type { TableArea } from "./sheetmodel";
 import { areaText } from "./shell/rulespanel";
@@ -59,11 +59,18 @@ const cellsIn = (hits: FindHit[]) => hits.reduce((n, h) => n + h.columns.length,
 const replaced = (text: string, find: string, replacement: string, matchCase: boolean) =>
   text.replace(new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), matchCase ? "g" : "gi"), () => replacement);
 
-/** A few names in a line: "region, customer and 3 more". */
-const few = (names: string[]) => names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${formatCount(names.length - 3)} more` : names.join(", ");
+/** A few names in a line: "region and customer", "id, region, customer and 3 more". */
+const few = (names: string[]) => names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${formatCount(names.length - 3)} more` : [names.slice(0, -1).join(", "), names[names.length - 1]].filter(Boolean).join(" and ");
 
-/** The most cells the server replaces at once in a Table, and in the cells of the sheets. */
-const TABLE_MOST = 10_000, SHEET_MOST = 1_000_000;
+/** The most the server replaces at once: rows of a Table (one undo step holds no more), and cells of the sheets. */
+const TABLE_MOST = 1_000_000, SHEET_MOST = 1_000_000;
+
+/** The columns a replacement left alone, with the server's reason once for those that share it. */
+function leftAlone(skipped: SkippedColumn[]): string {
+  const by = new Map<string, string[]>();
+  for (const { column, reason } of skipped) by.set(reason, [...(by.get(reason) ?? []), column]);
+  return [...by].map(([reason, names]) => `Left as ${names.length === 1 ? "it is" : "they are"}: ${few(names)}. ${reason}`).join(" ");
+}
 
 /** The part of a selection that is a Table's records: what Find can be kept to. Null when that is
  *  one cell or none, or every record. */
@@ -75,11 +82,11 @@ export function recordsIn(area: TableArea, sel: Range): CellArea | null {
 }
 
 /** Find in a whole Table, or in the selected cells of it. Replace changes the current match;
- *  Replace all previews, applies and undoes one column. */
+ *  Replace all previews, applies and undoes a column or all of them. */
 export function tableFinder(host: FinderHost, table: string): FindProvider {
   const key = `alephgrid-replace-${host.workbook}`;
   let revisionToUndo = 0, asked = 0;
-  let pending: { column: string; find: string; replacement: string; revision: number } | null = null;
+  let pending: { spec: ReplaceSpec; revision: number } | null = null;
   const isText = (c: Column) => c.kind === "text" && !c.formula;
   /** The text columns, those of the selection when the bar is kept to one. */
   const columns = () => {
@@ -119,25 +126,31 @@ export function tableFinder(host: FinderHost, table: string): FindProvider {
         if (no) return { why: no, one: false };
         if (!area) return null;
         if (!columns().length) return { why: `Replace works in text columns, and ${scope ? "the selection" : "this table"} has none.`, one: false };
-        // The server replaces in a whole column, with the rows a filter hides.
-        if (scope && (area.filtered || scope.row > 1 || scope.row + scope.rows <= area.lastRow)) {
-          return { why: "Replace changes one match of the selection at a time. Replace all works on a whole column: to use it, search in “This table”.", one: true };
-        }
         return null;
       },
+      every: () => "All columns",
       preview: async (column, find, replacement) => {
-        const p = await host.rpc.call("replace_preview", { spec: { table, column, find, replacement } });
-        pending = { column, find, replacement, revision: p.sample.revision };
-        return p.matches;
+        const area = host.table(table), scope = host.bar.area;
+        const spec: ReplaceSpec = { table, find, replacement };
+        if (column) spec.column = column;
+        if (scope && area) {
+          // The rows of the view, which has no header row; without a column, those of the selection.
+          spec.rows = { view_id: area.info.view_id, start: scope.row - 1, count: scope.rows };
+          if (!column) spec.columns = area.info.columns.slice(scope.column - area.c0, scope.column - area.c0 + scope.columns).map((c) => c.name);
+        }
+        const p = await host.rpc.call("replace_preview", { spec });
+        pending = { spec, revision: p.sample.revision };
+        finder.more = false;
+        return { cells: p.matches, left: leftAlone(p.skipped) };
       },
       apply: async () => {
         if (!pending) throw new Error("Nothing was counted to replace");
-        const { revision, ...rest } = pending;
-        const r = await host.rpc.call("replace_apply", { spec: { ...rest, table }, revision });
+        const r = await host.rpc.call("replace_apply", pending);
         revisionToUndo = r.undo_revision;
         store(key, String(r.undo_revision));
         pending = null;
-        return `Replaced ${formatCount(r.rows)} ${r.rows === 1 ? "cell" : "cells"}. Undo (⌘Z) takes it back in one step.`;
+        const left = r.skipped.map((c) => c.column);
+        return `Replaced ${counted(r.cells, "cell")}.${left.length ? ` ${few(left)} ${left.length === 1 ? "was" : "were"} left as ${left.length === 1 ? "it was" : "they were"}.` : ""} Undo (⌘Z) takes it back in one step.`;
       },
       undo: async () => {
         const revision = revisionToUndo || Number(stored(key)) || 0;
@@ -148,7 +161,15 @@ export function tableFinder(host: FinderHost, table: string): FindProvider {
         return "Replacement undone";
       },
       undoable: () => !!(revisionToUndo || stored(key)),
-      note: (matchCase) => `Find looks in every column. Replace works in text columns: ${few(columns())}. Replace all changes one column, at most ${formatCount(TABLE_MOST)} cells at once${host.table(table)?.filtered ? ", with the rows the filter hides" : ""}${matchCase ? "." : ", and keeps to capital letters: “north” leaves “North” as it is."}`,
+      note: (matchCase) => {
+        const area = host.table(table), scope = host.bar.area;
+        return [
+          `${scope ? "Find looks in the selection" : "Find looks in every column"}. Replace works in text columns: ${few(columns())}.`,
+          matchCase ? "" : "Replace all keeps to capital letters: “north” leaves “North” as it is.",
+          area?.filtered && !scope ? "It also changes the rows the filter hides." : "",
+          (scope ? scope.rows : area?.info.total_rows ?? 0) > TABLE_MOST ? `It changes at most ${formatCount(TABLE_MOST)} rows at once.` : "",
+        ].filter(Boolean).join(" ");
+      },
       one: async (find, replacement, matchCase) => {
         const { r, c } = host.active(), area = host.table(table), col = area?.column(c);
         if (!area || !col || !area.isRecord(r)) return;
@@ -231,10 +252,10 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
         if (area) {
           const all = await count(area, search);
           finder.more = all.more;
-          return cellsIn(all.hits);
+          return { cells: cellsIn(all.hits) };
         }
-        if (host.bar.allSheets) return (await host.rpc.call("sheet_find_all", { search })).reduce((n, s) => n + s.matches, 0);
-        return (await host.rpc.call("sheet_find", { sheet: current(), search, count: true })).matches ?? 0;
+        if (host.bar.allSheets) return { cells: (await host.rpc.call("sheet_find_all", { search })).reduce((n, s) => n + s.matches, 0) };
+        return { cells: (await host.rpc.call("sheet_find", { sheet: current(), search, count: true })).matches ?? 0 };
       },
       apply: async () => {
         const replacement = host.bar.replacementText;

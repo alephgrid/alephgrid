@@ -1,5 +1,5 @@
 import { RevisionTracker } from "./revisions";
-import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus } from "./protocol";
+import type { AssistantSettings, ComputeProfile, ErrorCode, ProfileChoice, RuntimeRequest, RuntimeStatus, SheetsExported } from "./protocol";
 import type {
   AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label,
   AuditEvent, AuthMode, ImportProblem, ImportRequest, Imported, Invite, JobStatus, MemberKind, Org, OrgMember, OrgRole, OpName, Params,
@@ -276,11 +276,12 @@ export const api = {
   cancelJob: (id: string, job: string) => http<void>("DELETE", `/api/workbooks/${seg(id)}/jobs/${seg(job)}`),
   // Downloads are authorized by the session cookie; no secret goes into these URLs.
   /** `tables`: every table becomes a sheet too (live formulas where a calculated column reads
-   *  only its own row); importing the file here makes them tables again. */
-  xlsxUrl(id: string, tables = false, ods = false): string {
-    return `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}${tables ? "?tables=1" : ""}`;
+   *  only its own row); importing the file here makes them tables again. The file waits on the
+   *  server and is fetched once with `downloadUrl`. */
+  prepareXlsx(id: string, tables = false, ods = false): Promise<SheetsExported> {
+    return http("GET", `/api/workbooks/${seg(id)}/export.${ods ? "ods" : "xlsx"}?prepare=1${tables ? "&tables=1" : ""}`);
   },
-  /** A finished `export_query` file; it can be downloaded once. */
+  /** A finished `export_query` or `prepareXlsx` file; it can be downloaded once. */
   downloadUrl(id: string, download: string): string {
     return `/api/workbooks/${seg(id)}/downloads/${seg(download)}`;
   },

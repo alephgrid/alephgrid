@@ -47,7 +47,7 @@ import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./s
 import { describeFilter, TableColumns } from "./tablecolumns";
 import { SavedViews } from "./savedviews";
 import { UndoLog, undoneText } from "./undolog";
-import { columnLetter, counted, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
+import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
 import { parseTsv, tsvCell } from "./tsv";
 import { parseClipboardHtml } from "./clipboardhtml";
 import { staysInside } from "./clipboardshape";
@@ -6074,7 +6074,7 @@ export class WorkbookScreen {
   private async downloadXlsx(ods = false): Promise<void> {
     let notes: string[] = [];
     try { notes = await this.rpc.call("xlsx_compatibility", {}); } catch (e) { toastError(e); return; }
-    if (ods) notes = ["Rules, locks, groups, charts, sparklines, pictures, borders, page setup and frozen panes", ...notes];
+    if (ods) notes = ["Allowed values, locks, charts, comments, sparklines, pictures and page setup", ...notes];
     const more = notes.length - 40, items = [...notes.slice(0, 40), ...(more > 0 ? [`and ${formatCount(more)} more`] : [])];
     const lost = notes.length ? [el("section", { class: "dialog-lost" }, el("h3", { id: "dialog-lost" }, "Left out of this file"),
       moreBelow(el("ul", { tabindex: "0", "aria-labelledby": "dialog-lost" }, ...items.map((t) => el("li", {}, t.replace(/\.$/, ""))))))] : [];
@@ -6083,14 +6083,24 @@ export class WorkbookScreen {
         { value: "tables", label: "Sheets and tables (each table as a sheet)" }, { value: "sheets", label: "Sheets only" }] },
     ], "Export", undefined, { parts: lost });
     if (!v) return;
-    this.navigateDownload(api.xlsxUrl(this.meta.id, v.what === "tables", ods));
+    toast("Preparing the file…");
+    try {
+      const file = await api.prepareXlsx(this.meta.id, v.what === "tables", ods);
+      this.fetchFile(api.downloadUrl(this.meta.id, file.download));
+      const said = exportSays(file);
+      toast(said.text, said.cut ? "info" : "success", said.cut ? 20_000 : undefined);
+    } catch (e) { toastError(e); }
   }
 
-  private navigateDownload(href: string): void {
+  private fetchFile(href: string): void {
     const a = el("a", { href, download: "" });
     document.body.append(a);
     a.click();
     a.remove();
+  }
+
+  private navigateDownload(href: string): void {
+    this.fetchFile(href);
     toast("Preparing the file…");
   }
 

@@ -34,7 +34,10 @@ export interface FindProvider {
     refused?(column: string): { why: string; one: boolean } | null;
     /** Tables replace in one column; sheets in every matching cell (no column). */
     columns?(): string[];
-    preview(column: string, find: string, replacement: string): Promise<number>;
+    /** Offered beside the columns when there are several: replace in all of them (column ""). */
+    every?(): string;
+    /** The cells that would change, and what is left as it is, as a sentence. */
+    preview(column: string, find: string, replacement: string): Promise<{ cells: number; left?: string }>;
     /** Replace what the last preview counted. The bar previews what its fields say right before. */
     apply(): Promise<string>;
     undo(): Promise<string>;
@@ -209,11 +212,15 @@ export class FindBar {
     if (this.broken) return false;
     this.fail(null);
     const mine = ++this.seq, column = r.columns ? this.column.value : "";
-    const n = await r.preview(column, this.input.value, this.replacement.value);
+    const { cells: n, left = "" } = await r.preview(column, this.input.value, this.replacement.value);
     if (mine !== this.seq) return false;
     this.previewed = true;
-    this.over = n > r.most;
-    this.count.textContent = n === 0 ? "No cell to replace" : `${this.provider?.more ? "More than " : ""}${formatCount(n)} ${n === 1 ? "cell" : "cells"} ${this.over ? n === 1 ? "matches" : "match" : "will change"}${column ? ` in ${column}` : this.area ? ` in ${areaText(this.area)}` : ""}`;
+    // Several columns: a row counts once towards the limit, and only the server knows how many there are.
+    this.over = n > r.most && (!r.columns || !!column);
+    this.left = left;
+    this.explainReplace();
+    const where = [column, this.area ? areaText(this.area) : ""].filter(Boolean);
+    this.count.textContent = n === 0 ? "No cell to replace" : `${this.provider?.more ? "More than " : ""}${formatCount(n)} ${n === 1 ? "cell" : "cells"} ${this.over ? n === 1 ? "matches" : "match" : "will change"}${where.length ? ` in ${where.join(", ")}` : ""}`;
     this.count.title = this.count.textContent;
     if (this.over) this.fail(`${formatCount(n)} cells match, and at most ${formatCount(r.most)} can be replaced at once. Find a longer text that fewer cells have${r.one ? ", or use Replace for one match at a time" : ""}.`);
     return n > 0 && !this.over;
@@ -262,11 +269,17 @@ export class FindBar {
   private previewed = false;
   /** The preview counted more cells than can be replaced at once. */
   private over = false;
-  private setCount(text: string): void { this.previewed = this.over = false; this.count.textContent = this.count.title = text; }
+  /** What the preview said is left as it is. */
+  private left = "";
+  private setCount(text: string): void {
+    this.previewed = this.over = false;
+    this.count.textContent = this.count.title = text;
+    if (this.left) { this.left = ""; this.explainReplace(); }
+  }
 
   private explainReplace(): void {
     const why = this.refusal()?.why;
-    const note = this.replaceRow.hidden ? "" : why ?? this.provider?.replace?.note?.(this.matchCase) ?? "";
+    const note = this.replaceRow.hidden ? "" : why ?? [this.left, this.provider?.replace?.note?.(this.matchCase)].filter(Boolean).join(" ");
     this.noteEl.textContent = note;
     this.noteEl.hidden = !note;
     this.previewBtn.title = why ?? "Count the cells that would change";
@@ -282,6 +295,8 @@ export class FindBar {
     const kept = !this.el.hidden && !selected && this.provider?.label === provider.label;
     this.provider = provider;
     if (!kept) {
+      // What was counted before was counted elsewhere.
+      this.setCount("");
       this.scope = selected;
       this.scopeBox.setOptions(...(this.scope ? [el("option", { value: "selection" }, `Selection (${areaText(this.scope)})`)] : []), el("option", { value: "all" }, provider.everything));
       this.scopeBox.value = this.scope ? "selection" : "all";
@@ -323,9 +338,10 @@ export class FindBar {
     const r = this.provider?.replace;
     if (this.replaceRow.hidden || !r?.columns) return;
     const cols = r.columns(), before = this.column.value, here = this.provider!.columnName?.(this.provider!.active().c);
-    this.column.setOptions(...cols.map((c) => el("option", { value: c }, c)));
-    const chosen = (opening ? [here, before] : [before, here]).find((c) => c && cols.includes(c));
-    if (chosen) this.column.value = chosen;
+    const several = cols.length > 1 && !!r.every;
+    this.column.setOptions(...(several ? [el("option", { value: "" }, r.every!())] : []), ...cols.map((c) => el("option", { value: c }, c)));
+    // Selected columns are all meant; otherwise the one of the current cell, or the first.
+    this.column.value = several && this.area ? "" : (opening ? [here, before] : [before, here]).find((c) => c && cols.includes(c)) ?? cols[0] ?? "";
     this.column.hidden = !cols.length;
   }
 

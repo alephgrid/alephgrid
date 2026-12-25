@@ -3,7 +3,7 @@
 // that showed before their result.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, choose, goToCell, menuCommand, type WsClient } from "./server";
+import { Server, choose, goToCell, menuCommand, moreTool, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -31,37 +31,70 @@ async function replaceBar(page: Page) {
   return bar;
 }
 
-test("find on a Table keeps to the selection, and Replace changes one match of it", async ({ page }) => {
+test("find and replace on a Table keep to the selection", async ({ page }) => {
   const { wb } = await setUp(page, "Selection", table(12, REGIONS));
+  const rows = async () => (await server.exportCsv(wb, { table: "orders" })).trim().split(/\r?\n/).slice(1);
   await goToCell(page, "B2:B5");
-  const bar = await replaceBar(page), scope = bar.getByRole("combobox", { name: "Search in" });
+  const bar = await replaceBar(page), scope = bar.getByRole("combobox", { name: "Search in" }), status = bar.getByRole("status");
   await expect(scope).toHaveText("Selection (B2:B5)");
-  await expect(bar.getByRole("status")).toHaveText("3 matches");
-  // The server replaces a whole column, so that is not offered for a part of one, and says so.
-  await expect(bar.getByRole("button", { name: "Replace all" })).toBeDisabled();
-  await expect(bar).toContainText("Replace all works on a whole column");
+  await expect(status).toHaveText("3 matches");
+  // One match at a time.
   await bar.getByRole("button", { name: "Replace", exact: true }).click();
-  await expect(bar.getByRole("status")).toHaveText("2 matches");
-  const csv = await server.exportCsv(wb, { table: "orders" });
-  expect(csv.match(/,East,/g)).toHaveLength(1);
-  expect(csv).toContain("1,East,South 1");
-  // The whole table is one choice away; it has every column.
+  await expect(status).toHaveText("2 matches");
+  expect((await rows())[0]).toBe("1,East,South 1");
+  // All of the selection, and nothing outside it.
+  await bar.getByRole("button", { name: "Preview" }).click();
+  await expect(status).toHaveText("2 cells will change in region, B2:B5");
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(page.getByText("Replaced 2 cells.")).toBeVisible();
+  expect((await rows()).slice(0, 5)).toEqual(["1,East,South 1", "2,East,South 2", "3,East,South 3", "4,North,South 4", "5,South,South 5"]);
+  // The whole table is one choice away.
   await choose(scope, "This table");
-  await expect(bar.getByRole("status")).toHaveText("20 matches");
-  await expect(bar.getByRole("button", { name: "Replace all" })).toBeEnabled();
+  await expect(status).toHaveText("18 matches");
 });
 
-test("the replace row says what it works in, and its limit before it is pressed", async ({ page }) => {
+test("replace in several columns counts cells, and says what is left as it is and why", async ({ page }) => {
+  const { wb } = await setUp(page, "Several", table(4, REGIONS));
+  await goToCell(page, "A2:C3");
+  const bar = await replaceBar(page), status = bar.getByRole("status");
+  await expect(bar.getByRole("combobox", { name: "Replace in column" })).toHaveText("All columns");
+  await expect(bar).toContainText("Replace all keeps to capital letters");
+  await bar.getByRole("button", { name: "Preview" }).click();
+  // Two rows, two text columns of each.
+  await expect(status).toHaveText("4 cells will change in A2:C3");
+  await expect(bar).toContainText("Left as it is: id. It holds numbers, and only text is replaced.");
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(page.getByText("Replaced 4 cells. id was left as it was.")).toBeVisible();
+  const csv = await server.exportCsv(wb, { table: "orders" });
+  expect(csv).toContain("2,East,East 2");
+  expect(csv).toContain("3,South,South 3");
+  await bar.getByRole("button", { name: "Undo replace" }).click();
+  await expect(page.getByText("Replacement undone")).toBeVisible();
+  expect(await server.exportCsv(wb, { table: "orders" })).not.toContain("East");
+});
+
+test("Replace all on a Table takes more than 10,000 cells", async ({ page }) => {
   await setUp(page, "Limit", table(20_000, REGIONS));
   await goToCell(page, "B2");
   const bar = await replaceBar(page);
-  await expect(bar).toContainText("Replace works in text columns: region, customer.");
-  await expect(bar).toContainText("at most 10,000 cells at once");
+  await expect(bar).toContainText("Replace works in text columns: region and customer.");
   await bar.getByRole("button", { name: "Preview" }).click();
-  await expect(bar.getByRole("status")).toHaveText("15,000 cells match in region");
-  await expect(bar).toContainText("15,000 cells match, and at most 10,000 can be replaced at once.");
-  await expect(bar.getByRole("button", { name: "Replace all" })).toBeDisabled();
-  await expect(bar.getByRole("button", { name: "Replace", exact: true })).toBeEnabled();
+  await expect(bar.getByRole("status")).toHaveText("15,000 cells will change in region");
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(page.getByText("Replaced 15,000 cells.")).toBeVisible();
+});
+
+test("an Excel export says how many rows it holds and how many it left out", async ({ page }) => {
+  // A table sheet takes 500,000 cells.
+  await setUp(page, "Big export", table(260_000, "i AS id, i * 2 AS amount"));
+  await moreTool(page, "Export");
+  await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
+  const file = page.waitForEvent("download");
+  await page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" }).getByRole("button", { name: "Export", exact: true }).click();
+  expect((await file).suggestedFilename()).toBe("Big export.xlsx");
+  const said = page.locator(".toasts");
+  await expect(said).toContainText(/Exported 2\d\d,\d{3} rows of 1 table in Big export\.xlsx\./);
+  await expect(said).toContainText(/[\d,]+ rows did not fit and are not in the file: orders has its first 2\d\d,\d{3} of 260,000 rows\./);
 });
 
 test("a Table without text columns says why nothing can be replaced", async ({ page }) => {
