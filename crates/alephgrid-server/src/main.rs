@@ -842,7 +842,7 @@ async fn main() -> Result<()> {
                 alephgrid_server::realms::checkpoint_all();
                 s.checkpoint_all()
             });
-            tokio::spawn(async move {
+            let at_once = async move {
                 second.await;
                 tracing::warn!("second signal: exiting without waiting for running work (committed changes are safe)");
                 // `_exit`, not `exit`: running exit handlers and static destructors while
@@ -850,6 +850,17 @@ async fn main() -> Result<()> {
                 // it exit with 130. Committed changes are already on disk.
                 // SAFETY: `_exit` only ends the process.
                 unsafe { libc::_exit(130) }
+            };
+            #[cfg(not(windows))]
+            tokio::spawn(at_once);
+            // Windows ends the process itself, with a status of its own, when nobody listens
+            // for the event. A thread listens until the process is gone; a task would stop
+            // with the runtime, while the last work is still ending.
+            #[cfg(windows)]
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+                    rt.block_on(at_once);
+                }
             });
             let _ = begun_tx.send(());
         });
