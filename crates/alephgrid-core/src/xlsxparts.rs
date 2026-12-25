@@ -1320,7 +1320,7 @@ impl Workbook {
                 }
             }
             if others > 0 {
-                notes.push(format!("{name}: {others} shape(s) of a kind that is not drawn here, or in a group, were left out"));
+                notes.push(format!("{name}: {} of a kind that is not drawn here, or in a group, {} left out", crate::words::counted(others as u64, "shape"), crate::words::either(others as u64, "was", "were")));
             }
             let (threads, more) = threads::read(&package, &part, &people);
             if more { notes.push(format!("{name}: the sheet has more comments than are kept; the first ones were imported")); }
@@ -1349,7 +1349,7 @@ impl Workbook {
         }
         let charts = package.parts.iter().filter(|(n, _)| n.starts_with("xl/charts/chart") && n.ends_with(".xml")).count();
         if charts > seen {
-            notes.push(format!("{} chart(s) of the file stand on no sheet that was read and were left out.", charts - seen));
+            notes.push(format!("{} of the file {} on no sheet that was read and {} left out.", crate::words::counted((charts - seen) as u64, "chart"), crate::words::either((charts - seen) as u64, "stands", "stand"), crate::words::either((charts - seen) as u64, "was", "were")));
         }
         Ok((notes, later))
     }

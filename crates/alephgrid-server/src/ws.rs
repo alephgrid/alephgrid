@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Result};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use alephgrid_core::{CellEdit, ExportFormat, Mutation, QueryKind, QueryParam, Reader, SheetInput, ViewSpec, Workbook};
+use alephgrid_core::{words::counted, CellEdit, ExportFormat, Mutation, QueryKind, QueryParam, Reader, SheetInput, ViewSpec, Workbook};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
@@ -970,6 +970,7 @@ fn view_of(op: &Op) -> Option<u64> {
     match op {
         Op::Edit { view_id, .. } | Op::InsertRows { view_id, .. } | Op::DeleteRows { view_id, .. } | Op::TableFill { view_id, .. } | Op::AreaWrite { view_id, .. }
         | Op::TableToSheet { view_id, .. } | Op::TableFromView { view_id, .. } => Some(*view_id),
+        Op::ReplacePreview { spec } | Op::ReplaceApply { spec, .. } => spec.rows.as_ref().map(|r| r.view_id),
         _ => None,
     }
 }
@@ -986,19 +987,6 @@ fn op_name(op: &Op) -> String {
         out.push(c.to_ascii_lowercase());
     }
     out
-}
-
-/// `1 row`, `2,500 rows`.
-fn counted(n: u64, what: &str) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, d) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(d);
-    }
-    format!("{out} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// `B2:D10`, or `B2` for one cell.

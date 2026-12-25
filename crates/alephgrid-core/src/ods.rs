@@ -832,7 +832,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
             for c in g.start..g.start + g.count { m.set_column_hidden(at, c as i32 + 1, true).map_err(e)?; }
         }
         let (colors, odd) = odsrules::rules_in(s.rules, |name| formats.styles.get(name).copied().and_then(odsrules::fill_of));
-        if odd > 0 { notes.push(format!("{}: {odd} color rule(s) have no equal here and were left out.", names[i])); }
+        if odd > 0 { notes.push(format!("{}: {} {} no equal here and {} left out.", names[i], crate::words::counted(odd as u64, "color rule"), crate::words::either(odd as u64, "has", "have"), crate::words::either(odd as u64, "was", "were"))); }
         let mut told = Vec::new();
         for c in s.cells {
             let (r, k) = (c.row as i32 + 1, c.column as i32 + 1);
@@ -1096,9 +1096,14 @@ impl Reader {
     /// Export the sheets, and with `tables` every Table as a sheet, as an .ods file. Returns the
     /// notes: what was cut, left out or written as values.
     pub fn export_ods(&self, path: &Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
+        Ok(self.export_ods_report(path, functions, tables)?.notes)
+    }
+
+    /// [`Reader::export_ods`], saying also how much of each table the file holds.
+    pub fn export_ods_report(&self, path: &Path, functions: &[String], tables: bool) -> Result<crate::xlsx::SheetsExport> {
         let dir = tempfile::tempdir()?;
         let xlsx = dir.path().join("sheets.xlsx");
-        let (mut notes, _) = self.export_xlsx_cells(&xlsx, functions, tables)?;
+        let (mut notes, records) = self.export_xlsx_cells(&xlsx, functions, tables)?;
         let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", "UTC").map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
         let mut m = Model::from_workbook(m, "en").map_err(|e| anyhow!(e))?;
         m.evaluate();
@@ -1108,7 +1113,7 @@ impl Reader {
             Ok((s.name, Extras { notes: self.cell_notes(s.index)?, outline: self.sheet_outline(s.index)?, colors: rules.colors }))
         }).collect::<Result<HashMap<_, _>>>()?;
         notes.extend(write(&m, &told, path)?);
-        Ok(notes)
+        Ok(crate::xlsx::SheetsExport { notes, tables: records.into_iter().map(Into::into).collect() })
     }
 }
 

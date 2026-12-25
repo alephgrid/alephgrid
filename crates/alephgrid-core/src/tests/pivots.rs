@@ -337,3 +337,39 @@ fn a_format_nobody_chose_hides_no_fraction() {
     assert_eq!(cell_text(&t.wb, s, last, 1).as_deref(), Some("$735,416.50"));
     assert_eq!(cell_text(&t.wb, s, last, 2).as_deref(), Some("735,417"), "a format a person chose stays, and a half is rounded up");
 }
+
+/// A sheet made after another was deleted is not taken for it: it had the old one's id, and the
+/// cells under the old pivot could not be changed.
+#[test]
+fn a_new_sheet_never_has_the_id_of_a_deleted_one() {
+    let (mut t, s) = sales();
+    let pivot = t.wb.create_pivot(Some(s), (0, 0), over(table(), &["region"], &["year"], vec![value(Aggregate::Sum, "amount")])).unwrap();
+    let old = t.wb.sheets().info(s).unwrap().id;
+    t.wb.delete_sheet(s).unwrap();
+    let new = t.wb.with_sheets(|x| x.create("New")).unwrap();
+    assert!(new.id > old, "{} after {old}", new.id);
+    t.wb.set_sheet_cells(new.index, &[sheet_input(0, 0, "mine"), sheet_input(2, 1, "7")]).unwrap();
+    assert_eq!(cell_text(&t.wb, new.index, 2, 1).as_deref(), Some("7"));
+    assert!(t.wb.sheet_pivots(new.index).unwrap().is_empty());
+
+    // The same after the file was closed, when the deleted sheet is the last one made.
+    t.wb.delete_sheet(new.index).unwrap();
+    t.reopen();
+    let later = t.wb.with_sheets(|x| x.create("Later")).unwrap();
+    assert!(later.id > new.id, "{} after {}", later.id, new.id);
+
+    // A file from before the highest id was kept: what is stored for the old sheet says it.
+    t.wb.delete_sheet(later.index).unwrap();
+    t.wb.conn.execute("DELETE FROM _rf_meta WHERE key = 'ids_of_sheets'", []).unwrap();
+    t.reopen();
+    let again = t.wb.with_sheets(|x| x.create("Again")).unwrap();
+    assert!(again.id > old, "{} after {old}", again.id);
+    t.wb.set_sheet_cells(again.index, &[sheet_input(0, 0, "mine")]).unwrap();
+
+    // Undoing a deletion brings the sheet back with its pivot, under the id it had.
+    let s = t.wb.create_pivot(Some(again.index), (4, 0), pivot.spec.clone()).unwrap();
+    t.wb.delete_sheet(again.index).unwrap();
+    t.wb.undo_sheet_step(false).unwrap();
+    let back = t.wb.sheets().list().into_iter().find(|i| i.name == "Again").unwrap();
+    assert_eq!((back.id, t.wb.sheet_pivots(back.index).unwrap().remove(0).id), (again.id, s.id));
+}

@@ -133,7 +133,7 @@ fn unsupported_parts_are_reported() {
     let mut wb = Workbook::open_in_memory().unwrap();
     let Imported::Sheets { warnings, .. } = wb.import_any(&path, None).unwrap() else { panic!() };
     let joined = warnings.join("\n");
-    for expected in ["1 chart(s)", "Macros", "Other shapes"] {
+    for expected in ["1 chart ", "Macros", "Other shapes"] {
         assert!(joined.contains(expected), "missing {expected}: {joined}");
     }
     assert!(!joined.contains("Pivot"), "only parts that exist are reported: {joined}");
@@ -384,4 +384,60 @@ fn a_file_that_stops_the_reader_is_refused_in_words() {
         assert!(e.contains("nothing was brought in") && !e.contains("panic") && !e.contains("index out of bounds"), "{e}");
     }
     assert_eq!(wb.sheets().list().len(), 1);
+}
+
+/// A table larger than the export takes: the export says how many rows it wrote, and the file
+/// says it again where it is read.
+#[test]
+fn a_cut_table_is_told_at_both_ends() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("orders", "SELECT i AS id, i * 2 AS n FROM range(15000) r(i)").unwrap();
+    t.wb.create_table_from_query("small", "SELECT 1 AS a").unwrap();
+    let kept = crate::xlsx::TABLE_CELLS / 2 - 1;
+    let (xlsx, ods) = (t.dir.path().join("cut.xlsx"), t.dir.path().join("cut.ods"));
+    let r = t.wb.reader().unwrap();
+    let whole = crate::xlsx::ExportedTable { table: "small".into(), sheet: "small".into(), rows: 1, written: 1 };
+    let cut = crate::xlsx::ExportedTable { table: "orders".into(), sheet: "orders".into(), rows: 15_000, written: kept };
+    assert_eq!((kept, cut.left_out(), whole.left_out()), (9_999, 5_001, 0));
+    for made in [r.export_xlsx_report(&xlsx, &[], true).unwrap(), r.export_ods_report(&ods, &[], true).unwrap()] {
+        let mut tables = made.tables.clone();
+        tables.sort_by(|a, b| a.table.cmp(&b.table));
+        assert_eq!(tables, [cut.clone(), whole.clone()]);
+        assert!(made.notes.iter().any(|n| n.contains("9,999 of its 15,000 rows")), "{:?}", made.notes);
+    }
+    let told = "This file holds 9,999 of the 15,000 rows of table \"orders\": the export left out the other 5,001.";
+    for file in [&xlsx, &ods] {
+        let crate::UploadPreview::Sheets { warnings, .. } = Workbook::preview_xlsx_file(file).unwrap() else { panic!() };
+        assert_eq!(warnings.iter().filter(|w| w.starts_with("This file holds")).collect::<Vec<_>>(), [told], "{warnings:?}");
+    }
+    let mut other = Workbook::open_in_memory().unwrap();
+    let Imported::Sheets { sheets, warnings } = other.import_any(&xlsx, None).unwrap() else { panic!() };
+    assert!(warnings.iter().any(|w| w.contains("the export held 9,999 of its 15,000 rows")), "{warnings:?}");
+    // Tables come in on sheets, and those count.
+    let mut names: Vec<&str> = sheets.iter().map(|s| s.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["orders", "small"]);
+}
+
+/// A sum that is off by the last bits: people read the rounded number, the file keeps the exact
+/// one in its shortest form.
+#[test]
+fn a_sum_is_shown_without_its_noise() {
+    let mut t = TempWb::new();
+    let s = t.wb.with_sheets(|s| s.create("S")).unwrap().index;
+    t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "62666510.429999687"), sheet_input(0, 1, "=A1*1"), sheet_input(1, 0, "=0.1+0.2")]).unwrap();
+    assert_eq!(cell_text(&t.wb, s, 0, 1).as_deref(), Some("62666510.43"));
+    assert_eq!(cell_text(&t.wb, s, 1, 0).as_deref(), Some("0.3"));
+    let (xlsx, ods) = (t.dir.path().join("sum.xlsx"), t.dir.path().join("sum.ods"));
+    t.wb.reader().unwrap().export_xlsx_round_trip(&xlsx, &[], false).unwrap();
+    t.wb.reader().unwrap().export_ods(&ods, &[], false).unwrap();
+    let part = |path: &std::path::Path, name: &str| {
+        let mut text = String::new();
+        zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    };
+    let sheet = part(&xlsx, "xl/worksheets/sheet1.xml");
+    let exact = format!("{}", 62666510.429999687_f64);
+    assert!(sheet.contains(&format!("<v>{exact}</v>")), "{sheet}");
+    assert!(part(&ods, "content.xml").contains(">62666510.43<"));
 }

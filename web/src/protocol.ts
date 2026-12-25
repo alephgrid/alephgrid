@@ -314,11 +314,48 @@ export type SavedAnalysis = { id: string, name: string, spec: AnalysisSpec, char
  */
 chart_kind: ChartKind, };
 
-export type ReplaceSpec = { table: string, column: string, find: string, replacement: string, };
+export type ReplaceSpec = { table: string, 
+/**
+ * The one column to replace in. It is refused when its values cannot be replaced.
+ */
+column?: string, 
+/**
+ * The columns to replace in; those that cannot be are skipped, and the reply says why.
+ * Without this and `column`: every column, or with `rows` every column the view shows.
+ */
+columns?: Array<string>, find: string, replacement: string, 
+/**
+ * Only the records at these rows of a view; without it, every record of the table.
+ */
+rows?: ReplaceRows, };
 
-export type ReplacePreview = { matches: number, sample: QueryResult, };
+export type ReplaceRows = { view_id: number, start: number, count: number, };
 
-export type ReplaceOutcome = { table: string, rows: number, undo_revision: number, };
+export type SkippedColumn = { column: string, 
+/**
+ * Why, as a sentence for people.
+ */
+reason: string, };
+
+export type ReplacePreview = { 
+/**
+ * Cells that hold the text.
+ */
+matches: number, 
+/**
+ * The first 50 of them: `before`, `after` (1,000 characters of each) and `column`.
+ */
+sample: QueryResult, skipped: Array<SkippedColumn>, };
+
+export type ReplaceOutcome = { table: string, 
+/**
+ * Records it changed.
+ */
+rows: number, 
+/**
+ * Cells it changed. An undo counts records only, and gives their number here too.
+ */
+cells: number, undo_revision: number, skipped: Array<SkippedColumn>, };
 
 export type DisplayKind = "general" | "number" | "percent" | "currency" | "date" | "datetime";
 
@@ -1946,6 +1983,38 @@ download: string, file_name: string, rows: number, bytes: number,
  * Workbook revision of the snapshot that was exported.
  */
 revision: number, };
+
+export type SheetsExported = { 
+/**
+ * Fetch it once, soon, from `/api/workbooks/{id}/downloads/{download}`.
+ */
+download: string, file_name: string, bytes: number, 
+/**
+ * The tables that have a sheet in the file, with the rows written of each.
+ */
+tables: Array<ExportedTable>, 
+/**
+ * Rows of those tables that are not in the file.
+ */
+rows_left_out: number, 
+/**
+ * What was cut, left out or written as values.
+ */
+notes: Array<string>, };
+
+export type ExportedTable = { table: string, 
+/**
+ * Its sheet in the file.
+ */
+sheet: string, 
+/**
+ * Rows the table has.
+ */
+rows: number, 
+/**
+ * Rows the file has: the first ones, in the table's order.
+ */
+written: number, };
 
 export type ExportFormat = "csv" | "csv_excel" | "parquet" | "json" | "arrow";
 

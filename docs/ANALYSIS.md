@@ -57,15 +57,18 @@ result rows. Delete removes the saved plan, not its sources or previously create
 ## Find and replace
 
 From a table, open the find bar (Mod+F) and its replace row (Mod+H, or Mod+Shift+H on macOS).
-Replace works on literal, case-sensitive substrings in one editable VARCHAR column. It affects the whole table, including rows hidden by
-filters. NULL cells remain NULL. Find text must be nonempty; regex and multi-column replacement
-are not supported.
+Replace works on literal, case-sensitive substrings in text (VARCHAR) columns: one column, some, or
+all. Columns that hold numbers, dates or TRUE/FALSE and calculated columns are left alone, and the
+reply names each with the reason. It affects the whole table, including rows hidden by filters,
+unless the request names rows of an open view (`rows`). NULL cells remain NULL. Find text must be
+nonempty; regex is not supported.
 
 In the find bar's replace row, **Preview** gives the total affected-cell count and up to 50
 before/after examples. **Replace all** is tied to that workbook revision: any intervening
 workbook change requires a new preview.
-A replacement is limited to 10,000 affected cells and 4 MiB of old/new value data and serialized
-undo data. Expansion beyond that budget fails before changing data.
+A replacement changes at most 1,000,000 records, the most one undo step holds. No cell may grow
+beyond 4 MiB of text, and the text read and written may be 512 MiB in all. A larger replacement
+fails before changing data.
 
 A replacement is one step of the workbook's undo log ([COLLABORATION.md](COLLABORATION.md)).
 **Undo replace** restores it unless a value it wrote changed since. The browser retains the undo
