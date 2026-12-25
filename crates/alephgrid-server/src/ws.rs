@@ -3115,6 +3115,11 @@ pub async fn serve_socket(socket: WebSocket, state: Shared, lease: crate::state:
     if handle.sessions() == 0 && !handle.is_closing() {
         let _ = crate::preview::refresh(&state, &handle).await;
     }
+    // A socket dropped with something unread (a ping sent meanwhile) is reset, and a Windows
+    // client then loses what it had not read yet, such as why the workbook closed. Read until
+    // the client has answered the close, for a moment at most.
+    #[cfg(windows)]
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while let Some(Ok(_)) = stream.next().await {} }).await;
 }
 
 /// Answer an operation of the built-in assistant.

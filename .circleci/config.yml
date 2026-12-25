@@ -202,8 +202,21 @@ jobs:
           command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast
           no_output_timeout: 55m
       - run:
+          name: A small drive for the disk-full tests (tests/storage_faults.rs)
+          shell: powershell.exe
+          command: |
+            @"
+            create vdisk file=C:\rfsmall.vhdx maximum=80 type=expandable
+            attach vdisk
+            create partition primary
+            format fs=ntfs quick label=rfsmall
+            assign letter=S
+            "@ | Set-Content -Encoding ascii $env:TEMP\small.txt
+            diskpart /s $env:TEMP\small.txt
+            Get-PSDrive S
+      - run:
           name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
-          command: source ~/ci-env; bash tools/windows_tests.sh "$deadline"
+          command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline"
           no_output_timeout: 32m
       - store_artifacts:
           path: windows-test-logs
