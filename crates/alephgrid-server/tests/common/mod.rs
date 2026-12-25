@@ -34,8 +34,78 @@ impl Drop for TestServer {
             if let Some(j) = self.janitor.take() {
                 j.abort();
             }
+            // A job that no interrupt ends would hold this for good.
+            let _limit = Limit::new(Duration::from_secs(120), "stopping the server of a failed test");
             self.state.checkpoint_all();
         }
+    }
+}
+
+thread_local! {
+    /// What the last panic of this thread said. A test that hangs after it never prints it.
+    static PANIC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn keep_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = PANIC.try_with(|p| *p.borrow_mut() = info.to_string());
+            before(info);
+        }));
+    });
+}
+
+/// A limit for work that nothing else can end: a thread that waits on a lock or in the
+/// database engine cannot be stopped, and the runtime waits for it when the test ends. If this
+/// is not dropped in time, the test program says what it was doing, prints the stacks of its
+/// threads where a debugger is installed, and ends.
+pub struct Limit {
+    doing: std::sync::Arc<std::sync::Mutex<String>>,
+    _done: std::sync::mpsc::Sender<()>,
+}
+
+impl Limit {
+    pub fn new(within: Duration, doing: &str) -> Limit {
+        let doing = std::sync::Arc::new(std::sync::Mutex::new(doing.to_string()));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (now, panic) = (doing.clone(), PANIC.with(|p| p.borrow().clone()));
+        std::thread::spawn(move || {
+            if rx.recv_timeout(within) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            // Straight to stderr: the test harness keeps what `eprintln!` writes, and shows it
+            // only when the test ends.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "\nHANG: not finished within {within:?}: {}\nthe test's last panic: {panic:?}\n{}", now.lock().unwrap(), stacks());
+            std::process::abort();
+        });
+        Limit { doing, _done: tx }
+    }
+
+    /// What is being done now, for the message.
+    pub fn at(&self, doing: impl Into<String>) {
+        *self.doing.lock().unwrap() = doing.into();
+    }
+}
+
+/// The stacks of this program's threads, from gdb (on CI, where sudo asks nothing) or macOS's
+/// `sample`; or why there are none.
+fn stacks() -> String {
+    let pid = std::process::id().to_string();
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("sample");
+        c.args([&pid, "1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sudo");
+        c.args(["-n", "timeout", "300", "gdb", "-p", &pid, "-batch", "-ex", "thread apply all bt 40"]);
+        c
+    };
+    match cmd.output() {
+        Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Err(e) => format!("no stacks: {e}"),
     }
 }
 
@@ -45,6 +115,7 @@ impl TestServer {
     }
 
     pub async fn start_with(data_dir: &Path, configure: impl FnOnce(&mut Config)) -> TestServer {
+        keep_panics();
         // Reader processes are the program itself, which these tests are not.
         let _ = alephgrid_server::governance::lake::READER_PROGRAM.set(env!("CARGO_BIN_EXE_alephgrid").into());
         let mut config = Config::new(data_dir);

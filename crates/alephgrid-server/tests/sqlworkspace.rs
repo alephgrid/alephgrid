@@ -143,6 +143,9 @@ async fn cancel_hits_one_query_and_interactive_reads_are_not_starved() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
+    // It once hung on CI until the job was killed, 40 minutes later, without saying where.
+    // It takes seconds.
+    let limit = Limit::new(Duration::from_secs(420), "downloads");
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start(dir.path()).await;
     let wb = server.create_workbook("export").await;
@@ -183,12 +186,15 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
     assert!(export_files(&server, &wb).is_empty());
 
     // A cancelled export, a failing export and a disconnect during an export leave no file.
+    limit.at("cancelling a running export");
     let id = ws.send("export_query", json!({ "sql": SLOW_SQL, "format": "csv" })).await;
     until_load(&server, &wb, 1).await;
     ws.ok("cancel", json!({ "request": id })).await;
     assert_eq!(reply_code(&mut ws, id).await["code"], "cancelled");
+    limit.at("an export that fails");
     let err = ws.call("export_query", json!({ "sql": "SELECT CASE WHEN i = 100000 THEN error('boom') ELSE i END FROM big", "format": "csv" })).await.unwrap_err();
     assert!(err.contains("boom"), "{err}");
+    limit.at("a client that leaves during its export");
     let mut gone = server.ws(&wb).await;
     gone.send("export_query", json!({ "sql": SLOW_SQL, "format": "csv" })).await;
     until_load(&server, &wb, 1).await;
@@ -199,7 +205,8 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
     assert!(export_files(&server, &wb).is_empty(), "{:?}", export_files(&server, &wb));
     assert!(server.state.downloads.is_empty());
     // Cancel racing completion: either a usable download or a cancellation with no file.
-    for _ in 0..20 {
+    for round in 0..20 {
+        limit.at(format!("a cancel racing its export, round {round}"));
         let id = ws.send("export_query", json!({ "sql": "SELECT * FROM big LIMIT 1000", "format": "csv" })).await;
         let cancelled = ws.ok("cancel", json!({ "request": id })).await;
         let r = reply_code(&mut ws, id).await;
@@ -212,6 +219,7 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
         }
         assert!(export_files(&server, &wb).is_empty());
     }
+    limit.at("stopping");
     ws.close().await;
     server.stop().await;
 }
