@@ -318,6 +318,25 @@ review did not cover the whole code.
   down, and goes when the edit ends.
 - A double click on a sheet tab renames it. What was typed next went into a cell.
 - After cells entered with Tab, Enter goes to the next row at the column where they began.
+- After you press a sheet tab, rename a sheet or choose one from the list of sheets, what you type goes to
+  the cells. The arrow keys still move along the tabs. F6 and Shift+F6 go from part to part of the window.
+- What you type in the formula bar is saved by Tab, Shift+Tab or a click on another cell. It was
+  thrown away without a word. A refused entry comes back to the bar with its reason.
+- A value or formula that a table refuses stays in its cell with the reason, and Escape brings the old value
+  back. It was thrown away.
+- Get data counts and marks every value that does not fit the chosen type. It counted only those equal to the
+  first one. An empty file offers nothing to add.
+- A formula that reads too many cells gives the number that is over the limit.
+- *Refresh all* names each pivot table that could not be refreshed, and why. It said that all were.
+- Screen readers hear when a change is not saved yet and when it is saved again, what a question says before
+  you answer it, and that a file is being added. The focus stays on the button meanwhile.
+- Pressed buttons have an outline, so they do not differ by a pale tint only.
+- A double click on a sheet tab renames the sheet in every browser. In some, the second press could be lost.
+  So could a press on *New function* while the list of functions was being read.
+- *Rename table* refuses an empty name, a cell address and signs that a table name cannot have, and says why.
+- XLSX files keep to the format in two more places: `#CIRC!` and `#ERROR!` are written as `#VALUE!` or as
+  text, and number formats of your own no longer use reserved numbers. The export notes say so, and
+  name the hidden sheet `_alephgrid`.
 
 ### Known limits
 

@@ -153,14 +153,15 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
     help.classList.toggle("help-only", !matches.length);
     // In a cell the suggestions hang under it, inside the grid.
     if (input.classList.contains("grid-editor") && !help.hidden) {
-      const room = input.parentElement!, below = input.offsetTop + input.offsetHeight + 4;
+      const room = input.parentElement!, below = room.offsetTop + input.offsetTop + input.offsetHeight + 4;
       // On the cell's left edge, moved left only as far as the window needs.
-      help.style.left = `${Math.max(8, Math.min(input.offsetLeft, room.clientWidth - help.offsetWidth - 8))}px`;
-      help.style.top = `${below + help.offsetHeight > room.clientHeight ? Math.max(8, input.offsetTop - help.offsetHeight - 4) : below}px`;
+      help.style.left = `${room.offsetLeft + Math.max(8, Math.min(input.offsetLeft, room.clientWidth - help.offsetWidth - 8))}px`;
+      help.style.top = `${below + help.offsetHeight > room.offsetTop + room.clientHeight ? room.offsetTop + Math.max(8, input.offsetTop - help.offsetHeight - 4) : below}px`;
     }
   };
   const focus = async () => {
-    if (!help.isConnected) input.parentElement!.append(help, said);
+    // A grid may hold only rows: what is read out stands outside it.
+    if (!help.isConnected) (input.closest("[role=grid]")?.parentElement ?? input.parentElement!).append(help, said);
     try { functions = await rpc.call("functions", {}); if (!disposed && document.activeElement === input) update(); }
     catch { /* The workbook already displays connection errors. */ }
   };

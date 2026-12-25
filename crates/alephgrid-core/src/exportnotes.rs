@@ -142,7 +142,9 @@ impl Reader {
         }
         if !out.tables.is_empty() {
             let n = out.tables.len() as u64;
-            out.notes.push(ExportNote { text: format!("{} {} a sheet{}", counted(n, "table"), either(n, "becomes", "become"), match (ods, n) { (true, _) => "", (_, 1) => " of its own; importing the file here makes it a table again", _ => " each; importing the file here makes them tables again" }), lost: false, tables: true });
+            // For the person who finds it in the file, or sends the file on.
+            let keeps = if ods { String::new() } else { format!(". A hidden sheet, {}, keeps {} name, formulas and look for that", crate::xlsx::RECORD_SHEET, either(n, "its", "their")) };
+            out.notes.push(ExportNote { text: format!("{} {} a sheet{}{keeps}", counted(n, "table"), either(n, "becomes", "become"), match (ods, n) { (true, _) => "", (_, 1) => " of its own; importing the file here makes it a table again", _ => " each; importing the file here makes them tables again" }), lost: false, tables: true });
         }
         Ok(())
     }

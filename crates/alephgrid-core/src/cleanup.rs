@@ -220,8 +220,11 @@ impl Sheets {
             if text.is_empty() || (header && i == 0) { Vec::new() } else { by.split(&text) }
         }).collect();
         let parts = rows.iter().map(Vec::len).max().unwrap_or(0);
-        if parts > MAX_PARTS || area.column + parts as u32 > MAX_COLUMNS {
+        if parts > MAX_PARTS {
             bail!("this makes {parts} columns; at most {MAX_PARTS} fit");
+        }
+        if area.column + parts as u32 > MAX_COLUMNS {
+            bail!("this makes {parts} columns; the sheet has {} from here on", MAX_COLUMNS - area.column.min(MAX_COLUMNS));
         }
         Ok((rows, parts))
     }

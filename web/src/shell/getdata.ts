@@ -241,7 +241,9 @@ export function getData(o: GetDataOptions): () => void {
 
   const body = el("div", { class: "gd-pane", role: "tabpanel", id: "gd-pane", tabindex: "-1" });
   const note = el("span", { class: "gd-note", role: "status" });
-  const primary = el("button", { class: "btn btn-primary", type: "button", onclick: () => run?.() }, "Add to workbook");
+  /** Read out when work starts; what comes of it is said by a message or an error. */
+  const said = el("span", { class: "sr-only", role: "status" });
+  const primary = el("button", { class: "btn btn-primary", type: "button", onclick: () => { if (!busy) run?.(); } }, "Add to workbook");
   const cancel = el("button", { class: "btn", type: "button", onclick: () => stop() }, o.setup ? "Close" : "Cancel");
   const list = el("div", { class: "gd-sources", role: "tablist", "aria-label": "Sources", "aria-orientation": "vertical" });
   const picker = el("input", { type: "file", hidden: true, multiple: true, accept: IMPORT_ACCEPT, onchange: () => {
@@ -252,16 +254,20 @@ export function getData(o: GetDataOptions): () => void {
     el("header", { class: "gd-head" }, el("h2", {}, "Get data"), el("p", {}, o.setup ? "Sources this server can read once they are set up." : "Tables open on a sheet of their own."),
       el("button", { class: "icon-btn", type: "button", "aria-label": "Close", title: "Close (Esc)", onclick: () => shut() }, icon("x"))),
     el("div", { class: "gd-main" }, edges(moreBelow(list)), body),
-    el("footer", { class: "gd-foot" }, note, cancel, primary), picker);
+    el("footer", { class: "gd-foot" }, note, said, cancel, primary), picker);
 
   const frame: PaneFrame = {
     body,
     note: (text) => { note.textContent = text; },
-    primary: (f, label = "Add to workbook") => { run = f; primary.textContent = label; primary.disabled = !f || busy; },
-    working: (on, label = "Cancel") => {
+    primary: (f, label = "Add to workbook") => { run = f; primary.textContent = label; primary.disabled = !f; },
+    working: (on, label = "Cancel", words = "Reading…") => {
       busy = on;
-      primary.disabled = on || !run;
-      if (on) primary.setAttribute("aria-busy", "true"); else primary.removeAttribute("aria-busy");
+      primary.disabled = !run;
+      // Not `disabled`: that would drop the focus to the page. It says that it cannot be pressed.
+      for (const name of ["aria-busy", "aria-disabled"]) if (on) primary.setAttribute(name, "true"); else primary.removeAttribute(name);
+      // The field that Enter was pressed in is turned off while this runs.
+      if (on && body.contains(document.activeElement)) (run ? primary : cancel).focus();
+      said.textContent = on ? words : "";
       cancel.textContent = on ? label : "Cancel";
       for (const b of list.querySelectorAll("button")) b.disabled = on;
     },
@@ -547,7 +553,7 @@ export function getData(o: GetDataOptions): () => void {
           markInvalid(inputs.get("port")!.field, error);
           return;
         }
-        frame.working(true);
+        frame.working(true, undefined, "Connecting…");
         connect.disabled = true;
         hint.textContent = "Connecting…";
         const typed = { config, ...(Object.keys(secret).length ? { secret } : {}) };

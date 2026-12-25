@@ -54,6 +54,7 @@ Ctrl+C still copies when the key types `с`.
 | Find and replace… | Mod+H, Mod+Shift+H | macOS keeps ⌘H for hiding the browser; use ⌘⇧H |
 | Function help | Shift+F3 | |
 | Command palette | Mod+Shift+K | |
+| Next / previous part of the window | F6 / Shift+F6 | Toolbar, formula bar, cells, sheet tabs and the open side panel. Also while editing: what is typed is saved |
 | Keyboard shortcuts | Mod+/ | |
 | Move | Arrows, Tab, Home/End, PageUp/PageDown | Handled by the grid; Shift extends the selection |
 | Move to the edge of the filled cells | Mod+arrows | A Table counts as ordinary cells, so a jump crosses its edge; Shift extends the selection |
@@ -111,10 +112,11 @@ Keys go to whatever has focus, in this order of precedence:
 2. **The cell editor or the formula bar** while editing. They keep every key, so Mod+A, Mod+C,
    Mod+V and Mod+Z act on the text, except Enter, Tab, Escape, F2 and F4, and the arrows while they pick cells (below). In the formula
    bar, Escape and a saved Enter return focus to the grid (a formula that does not parse stays
-   where you typed it, in the cell or the bar, with the problem shown beside it); leaving the cell editor by clicking elsewhere saves the
-   edit.
+   where you typed it, in the cell or the bar, with the problem shown beside it); leaving the cell editor or the
+   formula bar by clicking elsewhere saves the edit. A value that a table refuses stays the same way.
 3. **The grid.** The command registry gets each key first, then movement keys; typing a
    character replaces the active cell. Escape drops the copied outline.
+   On a sheet tab, the arrows, Home and End open other sheets and stay on the tabs. Enter goes to the cells.
 4. **Other fields** (find bar, side panels, the SQL editor) keep their own keys; grid
    shortcuts do not run there.
 
@@ -125,7 +127,7 @@ Keys go to whatever has focus, in this order of precedence:
 | Save and move down | Enter. After Tab it goes to the column where the row of entries began; Shift+Enter does the same upwards |
 | Line break in the text | Alt+Enter (Option+Enter) |
 | Expand the formula bar | Mod+Shift+U |
-| Save and move right | Tab (accepts a suggestion first) |
+| Save and move right / left | Tab (accepts a suggestion first) / Shift+Tab. In the formula bar with nothing typed, Tab leaves the bar |
 | Choose a suggestion | Down and Up, then Tab or Enter. The list has functions, tables, and the columns of a table after `[` |
 | Discard | Escape |
 | Cycle `$` anchors | F4 |

@@ -17,7 +17,7 @@
 .fc-chip { height: 28px; max-width: 100%; padding: 2px 8px 0; gap: 6px; font-weight: 400; }
 .fc-chip .swatch-chip { flex: none; margin-top: -2px; }
 .fc-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.fc-chip[aria-pressed="true"] { border-color: var(--accent-line); background: var(--accent-tint); color: var(--accent-strong); }
+.fc-chip[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-tint); color: var(--accent-strong); }
 .find-bar .find-pattern { font-family: var(--font-mono); font-size: 12px; }
 @media (max-width: 640px) {
   .sort-level { grid-template-columns: minmax(0, 1fr) auto; }

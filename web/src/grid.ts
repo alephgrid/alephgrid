@@ -129,7 +129,9 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 
 /** One cell edit; `base` is the cell's value when the user started editing it. */
 /** `from`: the cells of this workbook that the value was copied from. */
-export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[] };
+export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
+  /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
+  typed?: boolean };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -329,6 +331,10 @@ export class Grid {
     this.ctx = this.canvas.getContext("2d")!;
     this.scroller = document.createElement("div");
     this.scroller.className = "grid-scroller";
+    // It only holds the scroll bars: the keyboard scrolls by moving in the cells.
+    this.scroller.tabIndex = -1;
+    this.scroller.setAttribute("role", "rowgroup");
+    this.scroller.setAttribute("aria-label", "Cells");
     this.spacer = document.createElement("div");
     this.spacer.className = "grid-spacer";
     this.scroller.appendChild(this.spacer);
@@ -343,6 +349,7 @@ export class Grid {
     const cellId = `grid-active-${Grid.nextId++}`;
     this.a11yRow = document.createElement("div");
     this.a11yRow.className = "sr-only";
+    this.a11yRow.id = `${cellId}-row`;
     this.a11yRow.setAttribute("role", "row");
     this.a11yCell = document.createElement("div");
     this.a11yCell.id = cellId;
@@ -354,6 +361,7 @@ export class Grid {
     this.announcer.className = "sr-only";
     this.announcer.setAttribute("aria-live", "polite");
     this.announcer.setAttribute("aria-atomic", "true");
+    this.scroller.setAttribute("aria-owns", this.a11yRow.id);
     this.host.append(this.canvas, this.scroller, this.editor, this.a11yRow);
     this.bars = new SplitBars(this.host, {
       move: (axis, to) => this.moveSplit(axis, to / this.zoom - (axis === "x" ? this.rowHeaderWidth() : HEADER_H)),
@@ -1924,7 +1932,7 @@ export class Grid {
       if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
     if (value !== before) {
-      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase }]);
+      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
     }
   }
 

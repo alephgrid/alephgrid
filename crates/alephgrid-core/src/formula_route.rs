@@ -1705,14 +1705,16 @@ impl<'a, 'b> Router<'a, 'b> {
         let height = asked.filter(|h| h * width <= MAX_BLOCK_CELLS).unwrap_or_else(|| present.min(asked.unwrap_or(u64::MAX)));
         let cells = height * width;
         if f.cells.get() + cells > MAX_BLOCK_CELLS {
-            let n = grouped(cells.max(1));
-            let who = around.function.as_deref().unwrap_or("this formula");
+            // The limit is for all ranges of the formula: the number is what was compared with it.
+            // The ranges after this one are not counted yet.
+            let limit = grouped(MAX_BLOCK_CELLS);
+            let would = match f.cells.get() {
+                0 => format!("{} would read {} cells of {name} at once, more than the {limit} it can", around.function.as_deref().unwrap_or("this formula"), grouped(cells.max(1))),
+                before => format!("this formula would read at least {} cells at once in its ranges, more than the {limit} it can", grouped(before + cells)),
+            };
             let message = match &around.hint {
-                Some(h) => format!("{who} would read {n} cells of {name} at once, more than the {} it can: {h}", grouped(MAX_BLOCK_CELLS)),
-                None => format!(
-                    "{who} would read {n} cells of {name} at once, more than the {} it can. Use a shorter range, or a function that reads whole columns, such as SUMIFS, COUNTIFS, AVERAGEIFS or XLOOKUP.",
-                    grouped(MAX_BLOCK_CELLS)
-                ),
+                Some(h) => format!("{would}: {h}"),
+                None => format!("{would}. Use a shorter range, or a function that reads whole columns, such as SUMIFS, COUNTIFS, AVERAGEIFS or XLOOKUP."),
             };
             return Err(Stop::Refuse(Refusal { error: FormulaError { message, span: e.span }, large: true }));
         }

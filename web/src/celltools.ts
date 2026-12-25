@@ -255,16 +255,18 @@ export class CellTools {
     const all: Refreshable[] = [], skipped: string[] = [];
     try {
       // Tables first: the results and pivots after them read the new rows.
-      for (const t of await sourcesApi.list(host.workbook)) all.push({ name: t.link.table, run: async () => { await sourcesApi.refresh(host.workbook, t.link.id, true); return true; } });
+      for (const t of await sourcesApi.list(host.workbook)) all.push({ name: t.link.table, run: async () => { await sourcesApi.refresh(host.workbook, t.link.id, true); return null; } });
     } catch { /* A server without sources, or a person who may not see them. */ }
     for (const m of host.kept()) {
       if (m.edited) skipped.push(m.table);
-      else all.push({ name: m.table, run: async () => { await host.rpc.call("refresh_materialized", { table: m.table }); return true; } });
+      else all.push({ name: m.table, run: async () => { await host.rpc.call("refresh_materialized", { table: m.table }); return null; } });
     }
     for (const s of host.sheets()) {
       try {
         const pivots = await host.rpc.call("sheet_pivots", { sheet: s.index });
-        if (pivots.length) all.push({ name: pivots.length === 1 ? `the pivot table on ${s.name}` : `the pivot tables on ${s.name}`, run: async () => { await host.rpc.call("pivot_refresh", { sheet: s.index }); return true; } });
+        for (const p of pivots) all.push({ name: pivots.length === 1 ? `the pivot table on ${s.name}` : `the pivot table at ${s.name}!${columnLetter(p.column)}${p.row + 1}`,
+          // One that cannot be made again keeps its last numbers, and the answer says why.
+          run: async () => (await host.rpc.call("pivot_refresh", { sheet: s.index, pivot: p.id })).find((x) => x.id === p.id)?.problem ?? null });
       } catch (e) { toastError(e); }
     }
     await refreshAll(all, skipped, (text) => host.busy(text));

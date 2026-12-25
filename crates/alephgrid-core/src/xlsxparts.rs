@@ -1150,6 +1150,12 @@ impl Reader {
             done.push((part, xml));
         }
         put_sheets(&mut package, done, &dxfs, known.len())?;
+        let mut errors = crate::xlsxerrors::Errors::default();
+        for (_, part) in package.sheets()? {
+            let mended = package.get(&part).and_then(|xml| errors.mend(std::str::from_utf8(xml).ok()?));
+            if let Some(xml) = mended { package.put(&part, xml.into_bytes()); }
+        }
+        notes.extend(errors.notes());
         people.write(&mut package);
         helper.write(&mut package)?;
         if let Some(styles) = package.get("xl/styles.xml") {

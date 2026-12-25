@@ -66,6 +66,7 @@ pub mod premises;
 pub mod readproof;
 pub mod sheetlabels;
 pub mod xlsx;
+mod xlsxerrors;
 mod xlsxpage;
 mod xlsxparts;
 mod xlsxstyles;
@@ -161,7 +162,7 @@ pub use sheetcharts::{ChartOptions, ChartSource, LegendPlace, SheetChart, Stacki
 pub use sheettables::{SheetTable, SheetTableBlock, SheetTableInfo, TableSource, TableSourceKind};
 pub use exportnotes::{ExportNote, ExportNotes};
 pub use sheets::{SheetMatches, SheetReplacePreview, SheetReplaced, Axis, LineSize, MergeMode, SheetLayout, SortBy, SortOn, ColorFilter, ColorOf, RangeColors, SheetSearch, CellFormat, CellLine, CellLines, CellStyle, FormatPreview, LinePatch, LinesPatch, NamedCellStyle, RowHeights, StyledCell, StylePatch, Align, CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedBorder, PastedCell, PasteMode, PasteShape, SheetBlock, SheetInfo, SheetInput};
-pub use import::{guess_encoding, ColumnType, FilePreview, ImportOptions, ImportProblem, PreviewColumn, TypeChanges};
+pub use import::{guess_encoding, ColumnType, FilePreview, ImportOptions, ImportProblem, Misfits, PreviewColumn, TypeChanges};
 pub use queries::SchemaChanged;
 pub use results::{ResultsActivity, RESULTS_MIN_ROWS};
 pub use sqlpolicy::{BadParameter, IsChange, NotAllowed, ParamType, QueryParam};

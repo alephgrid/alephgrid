@@ -586,6 +586,20 @@ impl Workbook {
             wb.place_new_table(&name, &TableSource::file(path))?;
             wb.table_info(&name)
         })
+        .map_err(|e| self.with_misfits(e, path, types, options))
+    }
+
+    /// The refusal of a file, with every value that does not fit the type of the refused column.
+    fn with_misfits(&self, mut e: anyhow::Error, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> anyhow::Error {
+        let Some(p) = e.downcast_mut::<import::ImportProblem>() else { return e };
+        let (Some(column), Some(value)) = (p.column.clone(), p.value.clone()) else { return e };
+        let chosen = types.iter().find(|t| t.name == column).map(|t| t.sql_type.clone());
+        let target = chosen.or_else(|| {
+            let found = import::reader_select_with(path, &[], options).ok()?;
+            self.db().describe(&found).ok()?.into_iter().find(|c| c.name == column).map(|c| c.sql_type)
+        });
+        p.misfits = target.and_then(|t| import::misfits(&self.conn, path, &column, &t, &value, types, options));
+        e
     }
 
     /// Detected columns and the first rows of a file, as they would be imported.
@@ -610,7 +624,7 @@ impl Workbook {
             (count > 0).then(|| import::TypeChanges { count: count as u64, of_first: more.then_some(import::CHECKED_ROWS), from: from.unwrap_or_default(), to: to.unwrap_or_default() })
         };
         let select = if types.is_empty() { found.clone() } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
-        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(import::import_error)?;
+        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(|e| self.with_misfits(import::import_error(e), path, types, options))?;
         let columns = rows
             .columns
             .iter()

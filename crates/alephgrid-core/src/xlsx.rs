@@ -228,10 +228,11 @@ impl Reader {
     pub fn export_xlsx_report(&self, path: &std::path::Path, functions: &[String], tables: bool) -> Result<SheetsExport> {
         let (mut notes, records) = self.export_xlsx_cells(path, functions, tables)?;
         if !records.is_empty() {
+            let hidden = format!("a hidden sheet, {RECORD_SHEET}, keeps what that needs");
             notes.push(if records.len() == 1 {
-                "1 table is a sheet of its own; importing this file here makes it a table again".to_string()
+                format!("1 table is a sheet of its own; importing this file here makes it a table again ({hidden})")
             } else {
-                format!("{} are sheets of their own; importing this file here makes them tables again", crate::words::counted(records.len() as u64, "table"))
+                format!("{} are sheets of their own; importing this file here makes them tables again ({hidden})", crate::words::counted(records.len() as u64, "table"))
             });
         }
         notes.extend(self.write_xlsx_parts(path, &records)?);

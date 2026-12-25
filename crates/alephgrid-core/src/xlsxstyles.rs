@@ -216,10 +216,24 @@ fn each(xml: &str, list: &str, item: &str, mut change: impl FnMut(usize, &str) -
     out
 }
 
+/// The format keeps the ids below 164 for formats of its own, and gives a meaning to some of them
+/// only. The sheet engine numbers a workbook's formats from 50: those get an id of their own.
+fn own_format_ids(xml: &str) -> String {
+    let mut used: Vec<u32> = Vec::new();
+    each(xml, "numFmts", "numFmt", |_, f| { used.extend(attr(f, "numFmtId").and_then(|i| i.parse::<u32>().ok())); String::new() });
+    let mut next = used.iter().copied().max().unwrap_or(0).max(163) + 1;
+    let mut out = xml.to_string();
+    for id in used.into_iter().filter(|id| matches!(id, 23..=36 | 50..=163)) {
+        out = out.replace(&format!(" numFmtId=\"{id}\""), &format!(" numFmtId=\"{next}\""));
+        next += 1;
+    }
+    out
+}
+
 /// The styles part as it should have been written.
 pub(crate) fn write(xml: &str, borders: &[[Option<BorderStyle>; 5]]) -> String {
     let mut fonts: Vec<Font> = Vec::new();
-    let xml = each(xml, "fonts", "font", |_, f| {
+    let xml = each(&own_format_ids(xml), "fonts", "font", |_, f| {
         let family = f.find("<family val=\"").and_then(|at| f[at + 13..].split('"').next()).unwrap_or("2");
         let font = Font { family: family.parse().unwrap_or(2), ..Default::default() };
         let more = font.more();

@@ -327,7 +327,15 @@ export class RowCache extends BlockCache<RowsBlock> {
   settled(cells: string[], ok: boolean): void {
     if (ok) this.own.committed(cells, this.generation);
     else this.own.drop(cells);
+    for (const k of cells) {
+      const was = this.replaced.get(k);
+      this.replaced.delete(k);
+      // Refused: what was there is shown at once, and is what the next edit starts from.
+      if (!ok) was?.();
+    }
   }
+  /** How to put back what stood in a loaded cell before this client's unsaved value. */
+  private replaced = new Map<string, () => void>();
 
   /** Rows `start…` of generation `generation` have these record ids (consecutive from `first`). */
   learn(start: number, first: number, count: number, generation: number): void {
@@ -388,15 +396,21 @@ export class RowCache extends BlockCache<RowsBlock> {
 
   /** Optimistically show an edit before the server confirms it. */
   patch(r: number, c: number, value: CellValue): void {
-    this.own.write(cellKey(r, c), value);
+    const key = cellKey(r, c);
+    this.own.write(key, value);
     const block = this.blockAt(r, c);
     const row = block?.rows[r % ROW_BLOCK];
     if (!block || !row) return;
     const cost = (v: CellValue) => (typeof v === "string" ? 2 * v.length + 16 : 16);
-    const delta = cost(value) - cost(row[c % COL_BLOCK] ?? null);
-    row[c % COL_BLOCK] = value;
-    block.bytes += delta;
-    this.total += delta;
+    const put = (v: CellValue) => {
+      const delta = cost(v) - cost(row[c % COL_BLOCK] ?? null);
+      row[c % COL_BLOCK] = v;
+      block.bytes += delta;
+      this.total += delta;
+    };
+    const was = row[c % COL_BLOCK] ?? null;
+    if (!this.replaced.has(key)) this.replaced.set(key, () => { if (this.blockAt(r, c) === block) put(was); });
+    put(value);
   }
 
   protected async read(k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<RowsBlock | null> {
@@ -503,7 +517,15 @@ export class SheetCache extends BlockCache<CellsBlock> {
   settled(cells: string[], ok: boolean): void {
     if (ok) this.own.committed(cells, this.generation);
     else this.own.drop(cells);
+    for (const k of cells) {
+      const was = this.replaced.get(k);
+      this.replaced.delete(k);
+      // Refused: what was there is shown at once, and is what the next edit starts from.
+      if (!ok) was?.();
+    }
   }
+  /** How to put back what stood in a loaded cell before this client's unsaved value. */
+  private replaced = new Map<string, () => void>();
 
   /** Layouts of the rows [r0, r1] on screen; see `RowCache.generations`. */
   layoutsIn(r0: number, r1: number): Set<number> {
@@ -544,10 +566,13 @@ export class SheetCache extends BlockCache<CellsBlock> {
   }
 
   patch(r: number, c: number, value: string): void {
-    const before = this.cell(r, c);
-    this.own.write(cellKey(r, c), value);
+    const before = this.cell(r, c), key = cellKey(r, c);
+    this.own.write(key, value);
     const block = this.blockAt(r, c);
-    if (block) (block.rows[r % ROW_BLOCK] ??= [])[c % COL_BLOCK] = isFormula(value) ? [before?.[0] ?? "", before?.[1] ?? "left", value] : typed(value);
+    if (!block) return;
+    const row = block.rows[r % ROW_BLOCK] ??= [], was = row[c % COL_BLOCK];
+    if (!this.replaced.has(key)) this.replaced.set(key, () => { if (this.blockAt(r, c) === block) row[c % COL_BLOCK] = was; });
+    row[c % COL_BLOCK] = isFormula(value) ? [before?.[0] ?? "", before?.[1] ?? "left", value] : typed(value);
   }
 
   protected async read(_k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<CellsBlock | null> {

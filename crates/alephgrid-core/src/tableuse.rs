@@ -45,8 +45,10 @@ pub struct TableUse {
     pub pivots: Vec<String>,
     pub charts: Vec<String>,
     pub slicers: Vec<String>,
-    /// Names of the saved queries and analyses that read it.
+    /// Names of the saved queries that read it.
     pub queries: Vec<String>,
+    /// Names of the saved analyses that read it.
+    pub analyses: Vec<String>,
     /// Tables made from it by a query, which can no longer be refreshed without it.
     pub results: Vec<String>,
 }
@@ -151,7 +153,7 @@ impl Reader {
                 AnalysisSpec::Join { left, right, .. } => same(left) || same(right),
             };
             if reads {
-                found.queries.push(a.name);
+                found.analyses.push(a.name);
             }
         }
         found.results = crate::queries::materialized(&db)?.into_iter().filter(|m| !same(&m.table) && m.sources.iter().any(|s| same(&s.table))).map(|m| m.table).collect();

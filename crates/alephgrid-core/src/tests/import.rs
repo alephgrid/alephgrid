@@ -279,3 +279,34 @@ fn a_type_that_changes_values_is_told_in_the_preview() {
     let c = wb.preview_file(&zips, &types(&[("zip", "BIGINT")]));
     assert!(c.is_err() || c.unwrap().columns[0].changes.as_ref().is_some_and(|c| c.from == "00123" && c.to == "123"));
 }
+
+/// The reader stops at the first value it cannot read; the refusal names every one of them.
+#[test]
+fn a_refused_type_counts_every_value_that_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let mut check = |name: &str, values: &[&str], ty: &str, rows: &[u32]| {
+        let text: String = values.iter().enumerate().map(|(i, v)| format!("{i};\"{v}\"\n")).collect();
+        let path = write(&dir, name, &format!("id;v\n{text}"));
+        for error in [wb.preview_file(&path, &types(&[("v", ty)])).err(), wb.import_file_with(&path, None, &types(&[("v", ty)])).err()] {
+            let error = error.unwrap_or_else(|| panic!("{name}: {ty} was taken"));
+            let problem = error.downcast_ref::<ImportProblem>().unwrap();
+            let found = problem.misfits.as_ref().unwrap_or_else(|| panic!("{name}: nothing said"));
+            assert_eq!((found.count, found.of_first, found.rows.as_slice()), (rows.len() as u64, None, rows), "{name}");
+        }
+    };
+    check("notes.csv", &["Call first", "", "Gift", "Call first", "2026-12-25", "Fragile", ""], "DATE", &[0, 2, 3, 5]);
+    // The file's own way to write dates counts, as it does for the reader.
+    check("days.csv", &["24/12/2026", "25/12/2026", "26/12/2026", "soon", "later"], "DATE", &[3, 4]);
+    check("flags.csv", &["yes", "no", "maybe", "true", "?"], "BOOLEAN", &[2, 4]);
+    check("whole.csv", &["1", "1.5", "x", "99999999999999999999", "y"], "BIGINT", &[2, 3, 4]);
+    // With a decimal comma, `12,5` is a number.
+    check("comma.csv", &["12,5", "7,25", "none", "3", "n/a"], "DOUBLE", &[2, 4]);
+
+    // More rows than the preview shows: all are counted, and those of the preview are named.
+    let many: String = (0..500).map(|i| if i % 2 == 0 { format!("{i},text {i}\n") } else { format!("{i},{i}\n") }).collect();
+    let path = write(&dir, "many.csv", &format!("id,v\n{many}"));
+    let error = wb.import_file_with(&path, None, &types(&[("v", "BIGINT")])).unwrap_err();
+    let found = error.downcast_ref::<ImportProblem>().unwrap().misfits.clone().unwrap();
+    assert_eq!((found.count, found.rows), (250, (0..20).step_by(2).collect::<Vec<u32>>()));
+}

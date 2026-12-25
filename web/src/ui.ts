@@ -623,6 +623,10 @@ export function openModal(dialog: HTMLElement, onCancel: () => void, role: "dial
     dialog.setAttribute("aria-labelledby", heading.id);
   };
   name();
+  // Read out with the name: what a question is about, and what cannot be taken back.
+  const words = dialog.hasAttribute("aria-describedby") ? [] : [...dialog.querySelectorAll<HTMLElement>("[data-describes], .signoff > p:not(.eyebrow, .mono)")];
+  for (const w of words) w.id ||= `dialog-words-${++modalSeq}`;
+  if (words.length) dialog.setAttribute("aria-describedby", words.map((w) => w.id).join(" "));
   /** What Tab reaches in the dialog, in order. */
   const stops = () => [...dialog.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex]")]
     .filter((x) => x.tabIndex >= 0 && !(x as HTMLButtonElement).disabled && x.offsetParent !== null);
@@ -860,7 +864,7 @@ export function confirmDialog(title: string, message: string, confirmLabel = "De
     } }, confirmLabel);
     const cancel = el("button", { class: "btn", onclick: () => done(false) }, "Cancel");
     const modal = openModal(
-      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", {}, message), error], [cancel, ok], () => done(false))),
+      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", { "data-describes": true }, message), error], [cancel, ok], () => done(false))),
       () => done(false),
       "alertdialog",
     );
@@ -883,7 +887,7 @@ export function choiceDialog(
     const buttons = choices.map((c) =>
       el("button", { class: `btn${c.primary ? " btn-primary" : ""}`, onclick: () => done(c.value) }, c.label));
     const modal = openModal(
-      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", {}, message)],
+      el("div", { class: "dialog confirm-dialog sheet-dialog" }, ...dialogParts(title, [el("p", { "data-describes": true }, message)],
         [el("button", { class: "btn", onclick: () => done(null) }, "Cancel"), ...buttons], () => done(null))),
       () => done(null),
       "alertdialog",

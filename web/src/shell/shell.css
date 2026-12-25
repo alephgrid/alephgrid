@@ -32,7 +32,7 @@
 :is(.agent-pill, .ask-pill)[data-state="none"] .icon { color: var(--text-2); }
 :is(.agent-pill, .ask-pill):hover { background: var(--hover); }
 :is(.agent-pill, .ask-pill):active { background: var(--press); }
-:is(.agent-pill, .ask-pill):focus-visible, .dd:focus-visible, .cell-ref:focus-visible, .tab-add:focus-visible, .swatch:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+:is(.agent-pill, .ask-pill):focus-visible, .dd:focus-visible, .cell-ref:focus-visible, .tab-add:focus-visible, .swatch:focus-visible, .table-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
 .appbar .btn-small { padding-left: 12px; padding-right: 12px; font-size: var(--text-md); }
 .appbar .theme-btn { flex: none; width: var(--control-h); height: var(--control-h); }
 .appbar .theme-btn:hover { background: var(--hover); }
@@ -56,7 +56,7 @@
 .tool:hover:not(:disabled), .dd:hover:not(:disabled), .dd[aria-expanded="true"], .tool[aria-expanded="true"]:not([aria-pressed]) { background: var(--hover); color: var(--text); }
 .tool:active:not(:disabled), .dd:active:not(:disabled) { background: var(--press); }
 .tool:disabled, .dd:disabled { opacity: 0.4; cursor: not-allowed; }
-.tool[aria-pressed="true"], .tool[aria-pressed="true"]:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.tool[aria-pressed="true"], .tool[aria-pressed="true"]:hover { background: var(--accent-soft); color: var(--accent-strong); box-shadow: inset 0 0 0 1px var(--accent); }
 .tool-text { padding: 0 10px 0 8px; }
 .tool-sep { flex: none; width: 1px; height: 16px; margin: 0 4px; background: var(--line-strong); }
 /* The Table the selection is in, at the row's right end: its name, then what acts on it. */

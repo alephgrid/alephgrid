@@ -262,6 +262,22 @@ pub struct ImportProblem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub suggested_type: Option<String>,
+    /// Every value of `column` that its type refuses, not only the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub misfits: Option<Misfits>,
+}
+
+/// The values of a column that cannot be read as the type chosen for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct Misfits {
+    pub count: u64,
+    /// The rows looked at, when the file has more: the count is of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub of_first: Option<u64>,
+    /// Which of the rows of the preview hold one, from 0.
+    pub rows: Vec<u32>,
 }
 
 impl std::fmt::Display for ImportProblem {
@@ -309,25 +325,7 @@ pub(crate) fn reader_select_with(path: &Path, overrides: &[ColumnType], options:
     }
     let file = lit(&path.to_string_lossy());
     Ok(match Format::from_path(path) {
-        Format::Csv => {
-            let types = if overrides.is_empty() {
-                String::new()
-            } else {
-                let pairs: Vec<String> = overrides.iter().map(|o| format!("{}: {}", lit(&o.name), lit(&o.sql_type))).collect();
-                format!(", types = {{{}}}", pairs.join(", "))
-            };
-            // When our own scan settles the delimiter it read the file with standard quoting
-            // (`"…"`, `""` inside), so DuckDB is told the same: its sniffer, left to guess the
-            // quote, can take `'` (from a value like `"'"`) and then misread the header.
-            let delimiter = settled_delimiter(path, options);
-            let decimal = if comma_decimals(path, options) { ", decimal_separator = ','" } else { "" };
-            let delim = delimiter
-                .map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d)))
-                .unwrap_or_default();
-            let header = options.header.map(|h| format!(", header = {h}")).unwrap_or_default();
-            let encoding = options.encoding.as_deref().map(|e| format!(", encoding = {}", lit(e))).unwrap_or_default();
-            format!("SELECT * FROM read_csv({file}, auto_detect = true, sample_size = 100000{delim}{decimal}{header}{encoding}{types})")
-        }
+        Format::Csv => format!("SELECT * FROM read_csv({})", csv_arguments(path, overrides, options)),
         format => {
             let reader = match format {
                 Format::Parquet => format!("read_parquet({file})"),
@@ -343,6 +341,67 @@ pub(crate) fn reader_select_with(path: &Path, overrides: &[ColumnType], options:
             }
         }
     })
+}
+
+/// How a CSV file is read, as the arguments of DuckDB's reader (and of its sniffer).
+fn csv_arguments(path: &Path, overrides: &[ColumnType], options: &ImportOptions) -> String {
+    let types = if overrides.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = overrides.iter().map(|o| format!("{}: {}", lit(&o.name), lit(&o.sql_type))).collect();
+        format!(", types = {{{}}}", pairs.join(", "))
+    };
+    // When our own scan settles the delimiter it read the file with standard quoting
+    // (`"…"`, `""` inside), so DuckDB is told the same: its sniffer, left to guess the
+    // quote, can take `'` (from a value like `"'"`) and then misread the header.
+    let delim = settled_delimiter(path, options).map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d))).unwrap_or_default();
+    let decimal = if comma_decimals(path, options) { ", decimal_separator = ','" } else { "" };
+    let header = options.header.map(|h| format!(", header = {h}")).unwrap_or_default();
+    let encoding = options.encoding.as_deref().map(|e| format!(", encoding = {}", lit(e))).unwrap_or_default();
+    format!("{}, auto_detect = true, sample_size = 100000{delim}{decimal}{header}{encoding}{types}", lit(&path.to_string_lossy()))
+}
+
+/// Every value of `column` in a CSV file that cannot be read as `target`, where `value` is one the
+/// reader refused. The reader stops at the first, so the column is read as text and each value is
+/// tried. `None` when that cannot be told: nothing is said then, rather than a wrong count.
+pub(crate) fn misfits(conn: &duckdb::Connection, path: &Path, column: &str, target: &str, value: &str, types: &[ColumnType], options: &ImportOptions) -> Option<Misfits> {
+    if Format::from_path(path) != Format::Csv || !valid_override_type(target) {
+        return None;
+    }
+    // The reader settles on one way to write the dates of a file, and takes no other.
+    let kind = Kind::from_sql_type(target);
+    let sniffed = match kind {
+        Kind::Date => Some("DateFormat"),
+        Kind::Datetime => Some("TimestampFormat"),
+        _ => None,
+    };
+    let own_format: Option<String> = match sniffed {
+        Some(f) => {
+            let sql = format!("SELECT CAST({f} AS VARCHAR) FROM sniff_csv({})", csv_arguments(path, types, options));
+            conn.query_row(&sql, [], |r| r.get::<_, Option<String>>(0)).ok()?.filter(|f| !f.is_empty() && !f.starts_with("%Y-%m-%d"))
+        }
+        None => None,
+    };
+    let numbers = matches!(kind, Kind::Int | Kind::Number) && comma_decimals(path, options);
+    let read = |v: &str| match &own_format {
+        Some(f) => format!("try_strptime({v}, {})", lit(f)),
+        None if numbers => format!("CASE WHEN contains({v}, '.') THEN NULL ELSE TRY_CAST(replace({v}, ',', '.') AS {target}) END"),
+        None => format!("TRY_CAST({v} AS {target})"),
+    };
+    let as_text = [ColumnType { name: column.to_string(), sql_type: "VARCHAR".into() }];
+    let sql = format!(
+        "SELECT count(*) FILTER (bad AND n <= {CHECKED_ROWS}), coalesce(string_agg(CAST(n - 1 AS VARCHAR), ',' ORDER BY n) FILTER (bad AND n <= {PREVIEW_ROWS}), ''), count(*), any_value({} IS NULL)
+         FROM (SELECT row_number() OVER () AS n, (v IS NOT NULL AND {} IS NULL) AS bad FROM (SELECT {} AS v FROM ({}) LIMIT {}))",
+        read(&lit(value)),
+        read("v"),
+        ident(column),
+        reader_select_with(path, &as_text, options).ok()?,
+        CHECKED_ROWS + 1
+    );
+    let (count, rows, read, agrees): (i64, String, i64, Option<bool>) = conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?;
+    // The value that was refused must be refused here too, or this is not how the reader reads.
+    agrees.filter(|a| *a)?;
+    Some(Misfits { count: count as u64, of_first: (read as u64 > CHECKED_ROWS).then_some(CHECKED_ROWS), rows: rows.split(',').filter_map(|n| n.parse().ok()).collect() })
 }
 
 /// Whether a CSV file's numbers have a decimal comma: chosen, or worked out.
@@ -579,6 +638,7 @@ pub fn explain_error(raw: &str) -> ImportProblem {
             column: Some(column),
             value: Some(value),
             suggested_type: Some("VARCHAR".into()),
+            misfits: None,
         },
         None => {
             let first = raw.lines().next().unwrap_or(raw).trim();
@@ -593,7 +653,7 @@ pub fn explain_error(raw: &str) -> ImportProblem {
             } else {
                 first.to_string()
             };
-            ImportProblem { message, line, column: None, value: None, suggested_type: None }
+            ImportProblem { message, line, column: None, value: None, suggested_type: None, misfits: None }
         }
     }
 }

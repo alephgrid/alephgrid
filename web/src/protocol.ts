@@ -271,9 +271,13 @@ formulas: Array<string>,
  */
 pivots: Array<string>, charts: Array<string>, slicers: Array<string>, 
 /**
- * Names of the saved queries and analyses that read it.
+ * Names of the saved queries that read it.
  */
 queries: Array<string>, 
+/**
+ * Names of the saved analyses that read it.
+ */
+analyses: Array<string>, 
 /**
  * Tables made from it by a query, which can no longer be refreshed without it.
  */
@@ -3212,7 +3216,21 @@ export type ImportProblem = { message: string, line?: number, column?: string, v
 /**
  * A type that would accept the failing value (always Text for conversion errors).
  */
-suggested_type?: string, };
+suggested_type?: string, 
+/**
+ * Every value of `column` that its type refuses, not only the first one.
+ */
+misfits?: Misfits, };
+
+export type Misfits = { count: number, 
+/**
+ * The rows looked at, when the file has more: the count is of these.
+ */
+of_first?: number, 
+/**
+ * Which of the rows of the preview hold one, from 0.
+ */
+rows: Array<number>, };
 
 export type UploadCreated = { upload_id: string, filename: string, size_bytes: number, preview: UploadPreview, 
 /**
