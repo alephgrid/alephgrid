@@ -478,6 +478,7 @@ fn label_of(op: &str) -> String {
         "apply_changeset" => "approved change",
         "agent_change" => "agent change",
         "insert_rows" => "insert rows",
+        "refresh_source" | "refresh_materialized" => "refresh",
         "sheet_rename" => "rename sheet",
         "sheet_delete" => "delete sheet",
         "sheet_duplicate" => "copy sheet",

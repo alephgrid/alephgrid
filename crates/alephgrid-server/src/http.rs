@@ -1492,10 +1492,13 @@ async fn export(
             None,
             Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
                 let _held = job_holds;
-                let view = r.open_view(spec)?;
-                let done = r.export_view(view.view_id, &out, format);
-                r.close_view(view.view_id);
-                done
+                // Opening a sorted view sorts it, which can take as much room as writing the file.
+                let written = r.open_view(spec).and_then(|view| {
+                    let done = r.export_view(view.view_id, &out, format);
+                    r.close_view(view.view_id);
+                    done
+                });
+                written.map_err(|e| alephgrid_core::limits::temp_space(e, "this export"))
             })),
         )
         .await
