@@ -675,6 +675,42 @@ jobs:
       - store_artifacts:
           path: dist
 
+  # A trial, once: does it cross-compile for Windows on ARM64?
+  windows-arm64-trial:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - windows-setup
+      - run:
+          name: What the machine has
+          command: |
+            source ~/ci-env; rustup target add aarch64-pc-windows-msvc
+            ls -d "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/MSVC/*/bin/Hostx64/* || true
+            ls "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/Llvm/x64/bin/clang.exe "/c/Program Files/LLVM/bin/clang.exe" || true
+            which clang cmake ninja || true
+      - run:
+          name: The crates with assembly first, then all
+          no_output_timeout: 58m
+          command: |
+            source ~/ci-env
+            for d in "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/Llvm/x64/bin "/c/Program Files/LLVM/bin"; do [ -d "$d" ] && export PATH="$PATH:$d"; done
+            t=aarch64-pc-windows-msvc
+            timeout "$(left)" cargo build --release --locked --target $t -p ring -p aws-lc-rs
+            timeout "$(left)" cargo build --release --locked --target $t -p alephgrid-server
+            ls -l target/$t/release/alephgrid.exe
+      - store_artifacts:
+          path: target/aarch64-pc-windows-msvc/release/alephgrid.exe
+
   # The npm package, the wheel and tools/install.ps1, each installed from the built files on a
   # machine that did not build them.
   release-windows-install:
@@ -884,6 +920,8 @@ workflows:
     jobs:
       - web
       - release-windows:
+          requires: [web]
+      - windows-arm64-trial:
           requires: [web]
       - release-windows-install:
           requires: [release-windows]
