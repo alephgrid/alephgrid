@@ -29,6 +29,25 @@ archive someone else made or from a data directory someone else could write to.
 * **The control database is opened the same way.** `control.duckdb` (users, roles, tokens) can
   come from an archive too: no extensions, and files only in `.control/` and `.backups/`.
 
+## The data folder on Windows
+
+Windows has access lists where macOS and Linux have file modes. Where this documentation says that a
+file is 0600 or a folder is 0700, on Windows:
+
+* **Key files** and other private files are created with an access list that names only the account
+  that runs the server, and takes nothing from the folder above. So do the folders made for them.
+* **A data folder that the server creates** is private in the same way.
+* **A data folder that already exists keeps its own access list.** The server does not change it. If
+  other accounts can read the folder, they can read your workbooks, but not the key files. Let the
+  server create the folder, or set its access list yourself.
+* **The drive must keep access lists.** The server refuses to start on FAT and exFAT drives, because a
+  key file there could be read by everyone.
+* Administrators of the computer can always take access. This is the same as root elsewhere.
+
+Not available on Windows: Python functions, because their sandbox does not exist there, and keeping
+the master key in the system's credential store. Both are refused with a message. The Windows
+program is not code-signed yet: [OPERATIONS.md](OPERATIONS.md#windows) says how to check a download.
+
 ## The browser boundary
 
 * Every response carries `Content-Security-Policy` (scripts and connections only to this
