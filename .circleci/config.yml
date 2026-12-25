@@ -127,7 +127,8 @@ commands:
             node --version && npm --version
 
 jobs:
-  # The native Windows build (tools/ci.sh windows): one job, so the machine is paid for once.
+  # The native Windows build (tools/ci.sh windows). Two machines, so that all of it fits in an
+  # hour: the first runs the library tests, the second the smoke test and the server's suites.
   # Stages run in order and the first that fails ends the job. Each long command stops at a
   # deadline counted from the start, which caps what one run can cost and leaves time to keep
   # the cache.
@@ -135,6 +136,7 @@ jobs:
     machine:
       image: windows-server-2022-gui:current
     resource_class: windows.medium
+    parallelism: 2
     shell: bash.exe --login -eo pipefail
     environment:
       CARGO_INCREMENTAL: "0"
@@ -196,10 +198,10 @@ jobs:
             - target
       - run:
           name: "Stage 3: smoke test"
-          command: source ~/ci-env; python tools/windows_smoke.py target/debug/alephgrid.exe
+          command: source ~/ci-env; [ "$CIRCLE_NODE_INDEX" = 0 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
       - run:
           name: "Stage 4: compile the tests"
-          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast
+          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" != 0 ] || echo --lib --bins)
           no_output_timeout: 55m
       - run:
           name: A small drive for the disk-full tests (tests/storage_faults.rs)
@@ -216,7 +218,7 @@ jobs:
             Get-PSDrive S
       - run:
           name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
-          command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline"
+          command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline" $([ "$CIRCLE_NODE_INDEX" = 0 ] && echo libraries || echo server)
           no_output_timeout: 32m
       - store_artifacts:
           path: windows-test-logs
