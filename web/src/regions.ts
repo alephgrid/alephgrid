@@ -1,4 +1,4 @@
-// F6 and Shift+F6 go from one part of the window to the next: the toolbar, the formula bar, the
+// F6 and Shift+F6 go from one part of the window to the next: the toolbar, the formula bar, the open find bar, the
 // cells, the sheet tabs and the panel at the side. Tab alone takes a press for every column.
 
 /** One part: where it is, and what takes the focus in it (its first control when left out). */

@@ -345,7 +345,22 @@ review did not cover the whole code.
 - *Rename table* refuses an empty name, a cell address and signs that a table name cannot have, and says why.
 - XLSX files keep to the format in two more places: `#CIRC!` and `#ERROR!` are written as `#VALUE!` or as
   text, and number formats of your own no longer use reserved numbers. The export notes say so, and
-  name the hidden sheet `_alephgrid`.
+  name the hidden sheets `_alephgrid` and `_alephgrid_data`.
+- What is typed in a cell or in the formula bar is saved when you click a sheet tab, or go to another sheet
+  through the list of sheets or a menu. A refused entry keeps you where you are, with the text and the reason.
+  The text was lost, and a message said that someone else had changed the cell.
+- An export to CSV, Parquet, Arrow or JSON that fails says why. It said nothing. One that works says so too.
+- Each sheet keeps its selection and scroll position while the workbook is open.
+- `TODAY()` and `NOW()` use the time zone of the computer when Alephgrid runs there for you alone. They used
+  UTC, so the date was wrong for some hours each day. A team server stays at UTC, or uses the zone that the
+  operator gives with `--time-zone`. A workbook that is opened again works out its date anew.
+- *Rename table* renames the table and its sheet as one step, and refuses `TRUE`, `2024` and `R1C1`.
+- A file that is not a table is refused in plain words. The message showed a path on the server.
+- The note of an error names no internal sheet, and *Go to source* is there only when it leads somewhere.
+- The chart button says what it needs, as the menu does. After a rename that is given up the cells have the
+  keyboard.
+- F6 stops at the find bar while it is open. The arrow keys stay in the sheet tabs when they leave a pivot
+  table. The active row in the list of sheets and in the command search has a mark that is easy to see.
 
 ### Known limits
 

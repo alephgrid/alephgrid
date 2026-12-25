@@ -252,7 +252,7 @@ impl Reader {
             return Ok((notes, Vec::new()));
         }
         let bytes = std::fs::read(path)?;
-        let wb = ironcalc::import::load_from_xlsx_bytes(&bytes, "export", "en", "UTC").map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
+        let wb = ironcalc::import::load_from_xlsx_bytes(&bytes, "export", "en", crate::clock::zone()).map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
         drop(bytes);
         let mut model = ironcalc::base::Model::from_workbook(wb, "en").map_err(|e| anyhow!(e))?;
         model.set_calculation(self.sheets().calculation);

@@ -58,6 +58,8 @@ export class PivotPanel {
   readonly dismissed = new Set<string>();
   /** The panel closes because its pivot is gone, or another sheet is open. */
   private leaving = false;
+  /** It closed with the focus in it, which needs a new place then. */
+  private inside = false;
   private columns: PivotColumn[] = [];
   private body: HTMLElement | null = null;
   private problem = "";
@@ -78,7 +80,7 @@ export class PivotPanel {
     this.dismissed.delete(p.id);
     this.problem = "";
     if (right.openId !== ID) {
-      right.open(ID, { title: "Pivot table fields", onClose: (replaced) => { if (this.shown && !replaced && !this.leaving) this.dismissed.add(this.shown); this.shown = null; this.body = null; if (!replaced) this.host.leave(); } }, (body) => { this.body = body; });
+      right.open(ID, { title: "Pivot table fields", onClose: (replaced) => { if (this.shown && !replaced && !this.leaving) this.dismissed.add(this.shown); this.shown = null; this.body = null; if (!replaced && (!this.leaving || this.inside)) this.host.leave(); } }, (body) => { this.body = body; });
     }
     this.columns = [];
     this.gone = "";
@@ -89,7 +91,7 @@ export class PivotPanel {
   sync(): void {
     if (!this.shown) return;
     const p = this.host.find(this.shown);
-    if (!p) { this.leaving = true; try { this.host.right.close(ID); } finally { this.leaving = false; } return; }
+    if (!p) { this.leaving = true; this.inside = this.host.right.el.contains(document.activeElement); try { this.host.right.close(ID); } finally { this.leaving = false; } return; }
     if (JSON.stringify(p) !== this.drawn) void this.read(p);
   }
 

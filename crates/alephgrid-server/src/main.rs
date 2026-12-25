@@ -134,6 +134,11 @@ struct Cli {
     #[arg(long, env = "ALEPHGRID_THREADS")]
     threads: Option<usize>,
 
+    /// The time zone of TODAY() and NOW(), such as Asia/Kolkata. Defaults to the computer's own
+    /// zone when the server serves only the person at it (--auth local), and to UTC otherwise.
+    #[arg(long, env = "ALEPHGRID_TIME_ZONE")]
+    time_zone: Option<String>,
+
     /// Temporary disk for DuckDB spill files and staged uploads (half each), e.g. "100GB".
     #[arg(long, env = "ALEPHGRID_TEMP_BUDGET", value_parser = parse_size, default_value = "64GiB")]
     temp_budget: u64,
@@ -528,6 +533,19 @@ struct Cli {
     /// GET /metrics. Instance admins can always read it; without a token nobody else can.
     #[arg(long, env = "ALEPHGRID_METRICS_TOKEN", hide_env_values = true)]
     metrics_token: Option<String>,
+}
+
+/// Which day `TODAY()` says: the operator's zone; else the computer's, when the person is at it; else
+/// UTC. A computer whose zone is not known to the engine keeps UTC.
+fn set_time_zone(asked: Option<&str>, person_here: bool) -> anyhow::Result<()> {
+    use alephgrid_core::clock;
+    if let Some(zone) = asked {
+        return clock::set_zone(zone.trim()).map_err(|e| anyhow::anyhow!("--time-zone: {e}"));
+    }
+    match iana_time_zone::get_timezone().ok().filter(|z| clock::is_zone(z)) {
+        Some(zone) if person_here => clock::set_zone(&zone),
+        _ => Ok(()),
+    }
 }
 
 /// What the server flags say about integrations (docs/INTEGRATIONS.md).
@@ -956,6 +974,8 @@ fn build_config(cli: &Cli) -> Result<Config> {
     // trusted, a connection could reach what its maker cannot, so the operator decides.
     let own_computer = cli.auth == AuthMode::Local && loopback && !cli.unsafe_trust_loopback && public_url.is_none() && cli.cluster_node.is_none();
     alephgrid_server::governance::lake::ALLOW_OWN_POSTGRES.store(own_computer, std::sync::atomic::Ordering::Relaxed);
+    let person_here = cli.auth == AuthMode::Local && loopback && public_url.is_none() && cli.cluster_node.is_none();
+    set_time_zone(cli.time_zone.as_deref(), person_here)?;
     {
         use alephgrid_server::governance::outbound::{OAuthClient, SaasOAuth};
         let client = |id: &Option<String>, secret: &Option<String>| match (id, secret) {

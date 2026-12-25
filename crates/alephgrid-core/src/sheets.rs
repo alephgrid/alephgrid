@@ -372,6 +372,20 @@ impl Sheets {
         })
     }
 
+    /// Take `zone` as the one of `TODAY()` and `NOW()`, and work the sheets out again when they
+    /// use them: the day they were saved on can be over. Not a change of the workbook: it is
+    /// stored with the next one.
+    pub(crate) fn follow_clock(&mut self, zone: &str) -> Result<()> {
+        let Some(m) = self.model.as_mut() else { return Ok(()) };
+        m.follow_timezone(zone).map_err(|e| anyhow!(e))?;
+        let tells = |f: &str| { let f = f.to_ascii_uppercase(); f.contains("TODAY(") || f.contains("NOW(") };
+        let book = &m.get_model().workbook;
+        if book.defined_names.iter().any(|n| tells(&n.formula)) || book.worksheets.iter().any(|w| w.shared_formulas.iter().any(|f| tells(f))) {
+            self.reevaluate();
+        }
+        Ok(())
+    }
+
     /// Evaluate every formula again (worker results arrived). No input changes, nothing
     /// enters the undo history. False when there are no sheets.
     pub fn reevaluate(&mut self) -> bool {
@@ -750,7 +764,7 @@ impl Sheets {
         self.changes += 1;
         let index = match &mut self.model {
             None => {
-                let mut model = ironcalc::base::Model::new_empty("workbook", "en", "UTC", LANG).map_err(|e| anyhow!(e))?;
+                let mut model = ironcalc::base::Model::new_empty("workbook", "en", crate::clock::zone(), LANG).map_err(|e| anyhow!(e))?;
                 model.number_sheets_after(self.ids_used);
                 self.model = Some(UserModel::from_model(model));
                 self.attach();
@@ -1170,7 +1184,7 @@ impl Sheets {
         let (books, calculation) = crate::xlsxparts::outside_and_calculation(&bytes);
         let bytes = crate::xlsxparts::without_comments(&bytes)?.unwrap_or(bytes);
         let mut workbook = unless_it_stops(|| {
-            let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", "UTC")
+            let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", crate::clock::zone())
                 .map_err(|e| anyhow!("could not read xlsx: {e}"))?;
             crate::xlsxstyles::mend(&mut workbook);
             crate::xlsxstyles::read(&bytes, &mut workbook.styles);

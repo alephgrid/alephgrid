@@ -154,7 +154,7 @@ fn xlsx_charts_are_real_parts_and_come_back() {
     t.wb.set_sheet_charts(1, vec![SheetChart { data_sheet: Some(id), ..chart("z", "column", 1, None) }]).unwrap();
     let path = t.dir.path().join("charts.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
-    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(notes, ["A hidden sheet, _alephgrid_data, holds values that charts and lists in the file read"]);
     let parts = parts_of(&path);
     check_package(&parts);
     if let Ok(keep) = std::env::var("KEEP_XLSX") { std::fs::copy(&path, keep).unwrap(); }
@@ -355,6 +355,7 @@ fn xlsx_long_lists_go_to_a_hidden_sheet() {
     let path = t.dir.path().join("lists.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
     assert!(!notes.iter().any(|n| n.contains("list of allowed values")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("A hidden sheet, _alephgrid_data, holds")), "{notes:?}");
     let parts = parts_of(&path);
     check_package(&parts);
     assert!(text(&parts, "xl/workbook.xml").contains(r#"name="_alephgrid_data""#));

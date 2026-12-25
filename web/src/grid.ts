@@ -20,6 +20,8 @@ import { drawLine } from "./cellborders";
 import { editorLines, insertLineBreak, isLineBreak } from "./textlines";
 
 export interface Cell { r: number; c: number }
+/** The selection of a sheet and how far it is scrolled, in pixels. */
+export interface GridPlace { active: Cell; anchor: Cell; x: number; y: number }
 export interface Range { r0: number; c0: number; r1: number; c1: number }
 
 /** What to draw in a cell. */
@@ -316,6 +318,7 @@ export class Grid {
   private disposed = false;
   /** Screen-reader view of the canvas: the active cell and a polite announcer. */
   private a11yRow: HTMLDivElement;
+  private editorRow: HTMLDivElement;
   private a11yCell: HTMLDivElement;
   private announcer: HTMLDivElement;
   private announced = "";
@@ -362,7 +365,15 @@ export class Grid {
     this.announcer.setAttribute("aria-live", "polite");
     this.announcer.setAttribute("aria-atomic", "true");
     this.scroller.setAttribute("aria-owns", this.a11yRow.id);
-    this.host.append(this.canvas, this.scroller, this.editor, this.a11yRow);
+    // A grid holds only rows and their cells: the editor stands in one of its own, there while it is open.
+    this.editorRow = document.createElement("div");
+    this.editorRow.setAttribute("role", "row");
+    this.editorRow.hidden = true;
+    const editorCell = document.createElement("div");
+    editorCell.setAttribute("role", "gridcell");
+    editorCell.append(this.editor);
+    this.editorRow.append(editorCell);
+    this.host.append(this.canvas, this.scroller, this.editorRow, this.a11yRow);
     this.bars = new SplitBars(this.host, {
       move: (axis, to) => this.moveSplit(axis, to / this.zoom - (axis === "x" ? this.rowHeaderWidth() : HEADER_H)),
       step: (axis, by) => { if (this.split) this.moveSplit(axis, this.split[axis] + by); },
@@ -410,7 +421,7 @@ export class Grid {
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
     this.editor.addEventListener("mousedown", () => this.handlers.editorPressed?.(), { signal });
     this.editor.addEventListener("input", () => { this.placeEditor(); this.handlers.editing?.(this.editor.value); }, { signal });
-    this.editor.addEventListener("blur", () => this.editing && this.commitEditor(0, 0), { signal });
+    this.editor.addEventListener("blur", () => void this.leaveEditor(), { signal });
   }
 
   /** Detach everything: listeners, the resize observer and any pending frame. */
@@ -755,7 +766,32 @@ export class Grid {
   }
 
   scrollToTop(): void {
+    this.placed = null;
     this.scrollY = 0;
+    this.syncScroller();
+    this.invalidate();
+  }
+
+  /** Where the person is in the sheet: what is selected, and how far it is scrolled. */
+  place(): GridPlace { return { active: { ...this.active }, anchor: { ...this.anchor }, x: this.scrollX, y: this.scrollY }; }
+
+  /** Go back to a place. The sizes of the lines come later than the sheet: `settle` then puts the
+   *  scroll right, unless the person scrolled in the meantime. */
+  setPlace(place: GridPlace): void {
+    this.select(place.active, place.anchor, false);
+    this.scrollTo(place);
+    this.placed = { place, x: this.scrollX, y: this.scrollY };
+  }
+  settle(): void {
+    const p = this.placed;
+    this.placed = null;
+    if (p && Math.abs(p.x - this.scrollX) < 2 && Math.abs(p.y - this.scrollY) < 2) this.scrollTo(p.place);
+  }
+  private placed: { place: GridPlace; x: number; y: number } | null = null;
+
+  private scrollTo({ x, y }: GridPlace): void {
+    this.scrollX = Math.max(0, x);
+    this.scrollY = Math.max(0, Math.min(this.maxScrollY(), y));
     this.syncScroller();
     this.invalidate();
   }
@@ -767,6 +803,7 @@ export class Grid {
     this.editingBase = this.model.base(this.active.r, this.active.c);
     this.editor.value = initial ?? this.currentText(this.active);
     this.placeEditor();
+    this.editorRow.hidden = false;
     this.editor.style.display = "block";
     this.editor.style.textAlign = cell?.owned && cell.align === "right" && initial === undefined ? "right" : "left";
     this.editor.focus();
@@ -1879,6 +1916,7 @@ export class Grid {
     if (!this.editing) return null;
     const { value, selectionStart, selectionEnd } = this.editor, cell = this.editing;
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length };
   }
@@ -1909,15 +1947,31 @@ export class Grid {
 
   private cancelEditor(): void {
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     this.focus();
     this.handlers.editing?.(null);
   }
 
-  private async commitEditor(dr: number, dc: number): Promise<void> {
+  /** Whether something is typed in a cell, or its saving is under way since the focus went elsewhere. */
+  get typing(): boolean { return !!this.editing || !!this.left; }
+  private left: Promise<boolean> | null = null;
+
+  /** The editor closes because the person goes elsewhere: true once what it held is saved, false when
+   *  it was refused. */
+  leaveEditor(): Promise<boolean> {
+    if (this.editing) {
+      const left: Promise<boolean> = this.commitEditor(0, 0).finally(() => { if (this.left === left) this.left = null; });
+      this.left = left;
+    }
+    return this.left ?? Promise.resolve(true);
+  }
+
+  private async commitEditor(dr: number, dc: number): Promise<boolean> {
     const cell = this.editing;
-    if (!cell) return;
+    if (!cell) return true;
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     const value = this.editor.value;
     // The editor writes every line break as \n.
@@ -1931,9 +1985,8 @@ export class Grid {
       this.select(next, next);
       if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
-    if (value !== before) {
-      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
-    }
+    if (value === before) return true;
+    return this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
   }
 
   // --------------------------------------------------------------- drawing

@@ -22,6 +22,11 @@ export function tableName(typed: string, taken: string[]): string {
   if (odd.length) throw new Error(`Table names can have letters, digits and _, and not ${odd.join(" or ")}.`);
   if (!/[\p{L}\p{N}]/u.test(name)) throw new Error("A table name needs a letter or a digit.");
   if (parseAddress(name)) throw new Error(`“${name}” is the address of a cell, so a formula could not tell the two apart. Choose another name.`);
+  // The rest of what a formula reads as something else: a table formula could not name the table.
+  const reads = /^\d/.test(name) ? "starts with a digit, so a formula would read a number"
+    : /^(true|false)$/i.test(name) ? "is a value in formulas, so a formula could not tell the two apart"
+    : /^r\d*(c\d*)?$|^c\d*$/i.test(name) ? "is a way to write the address of a cell, so a formula could not tell the two apart" : "";
+  if (reads) throw new Error(`“${name}” ${reads}. Choose another name.`);
   if (taken.some((t) => t.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a table named “${name}”.`);
   return name;
 }

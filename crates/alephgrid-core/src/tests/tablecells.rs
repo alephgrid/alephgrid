@@ -369,3 +369,13 @@ fn a_refused_formula_says_what_is_missing_in_words() {
         assert_eq!((p.message, p.position), (format!("A value is missing before \"{sign}\""), at), "{formula}");
     }
 }
+
+/// The note of an error names no sheet that only the program has, and leads to none.
+#[test]
+fn an_error_from_a_table_names_no_internal_sheet() {
+    let (mut t, r) = report();
+    t.wb.set_sheet_cells(r, &[sheet_input(0, 0, "=SUM(orders[id]*customers[id])")]).unwrap();
+    let e = t.wb.sheets().cell_detail(r, 0, 0).unwrap().error.unwrap();
+    assert_eq!((e.code.as_str(), e.origin.as_str()), ("#N/A", ""), "{e:?}");
+    assert!(!e.message.contains("_rf_"), "{e:?}");
+}

@@ -109,8 +109,10 @@ async fn a_small_temp_budget_is_explained() {
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": format!("SELECT i AS n, {text} AS s FROM range(800000) r(i)") })).await;
     let spec = json!({ "table": "t", "sort": [{ "column": "s", "desc": true }] });
     for format in ["parquet", "csv"] {
-        let (status, v) = server.get(&format!("/api/workbooks/{wb}/export?spec={}&format={format}", urlencode(&spec.to_string()))).await;
-        assert_eq!((status, v["error"].as_str()), (507, Some("This export needs more temporary disk space than the server may use (4 MiB). Start Alephgrid with a larger --temp-budget, or use fewer rows.")), "{format}: {v}");
+        for prepare in ["", "&prepare=1"] {
+            let (status, v) = server.get(&format!("/api/workbooks/{wb}/export?spec={}&format={format}{prepare}", urlencode(&spec.to_string()))).await;
+            assert_eq!((status, v["error"].as_str()), (507, Some("This export needs more temporary disk space than the server may use (4 MiB). Start Alephgrid with a larger --temp-budget, or use fewer rows.")), "{format}{prepare}: {v}");
+        }
     }
     // The same for a query, and the workbook goes on working.
     let e = ws.call("query", json!({ "sql": "SELECT max(k) FROM (SELECT row_number() OVER (ORDER BY s) AS k, s FROM t)" })).await.unwrap_err();

@@ -51,6 +51,12 @@ export function sentence(text: string): string {
   return /[\p{L}\p{N})”"\]!]$/u.test(first) && !first.endsWith("!") && /\s/.test(first) ? `${first}.` : first;
 }
 
+/** The same after a colon, where only a name keeps its capital. */
+export function clause(text: string): string {
+  const s = sentence(text);
+  return /^(An?|All|Any|At|Choose|For|In|It|No|Nothing|Only|Open|Ordinary|Rows|Some|The|There|These|This|To|Type|You|Your)\b/.test(s) ? s[0].toLowerCase() + s.slice(1) : s;
+}
+
 export function toastError(e: unknown, near?: Element | null): void {
   const message = sentence(e instanceof Error ? e.message : String(e));
   toast(message, "error");
@@ -734,8 +740,8 @@ interface FormOptions {
   parts?: Child[];
   /** The same, after the fields. */
   after?: Child[];
-  /** The id of what is read out with the dialog's name. */
-  described?: string;
+  /** The id of what is read out with the dialog's name, asked again when a value changes. */
+  described?: () => string | null;
   /** Called with the values at the start and whenever they change. */
   changed?: (v: Record<string, string>) => void;
   /** A second way out, at the left of the foot: it runs as the form's check does. */
@@ -796,14 +802,15 @@ export function formDialog(
     const reveal = () => {
       const v = values();
       options.changed?.(v);
+      const id = options.described?.();
+      if (id) form.setAttribute("aria-describedby", id); else if (options.described) form.removeAttribute("aria-describedby");
       for (const c of conditional) c.node.hidden = !c.f.when!(v);
       for (const h of headings) h.node.hidden = ![...form.querySelectorAll<HTMLElement>(`.field[data-group="${CSS.escape(h.group)}"]`)].some((n) => !n.hidden);
     };
     if (conditional.length || options.changed) { form.addEventListener("input", reveal); form.addEventListener("change", reveal); }
-    if (options.described) form.setAttribute("aria-describedby", options.described);
     const errors = formErrors(form, error);
-    const modal = openModal(form, () => finish(null));
     reveal();
+    const modal = openModal(form, () => finish(null));
     (inputs.values().next().value as HTMLElement | undefined)?.focus();
 
     function values(): Record<string, string> {

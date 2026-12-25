@@ -486,6 +486,14 @@ test("export writes every row of the result, downloaded once", async ({ page }) 
   expect(again.status).toBe(404);
 });
 
+test("an export of a query that fails says why, and it is read out", async ({ page }) => {
+  const dialog = await openSql(page, await workbook("Export fault"));
+  await page.locator(".sql-editor").fill("SELECT * FROM nothing_here");
+  await dialog.getByRole("button", { name: "Export…" }).click();
+  await page.getByRole("dialog", { name: "Export the query result" }).getByRole("button", { name: "Export" }).click();
+  await expect(dialog.getByRole("alert").filter({ hasText: "nothing_here" })).toBeVisible();
+});
+
 test("refused statements change nothing; a change is applied only after confirmation", async ({ page }) => {
   const wb = await workbook("Errors");
   const client = await server.connect(wb);

@@ -801,7 +801,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
         bail!("the file has no sheets");
     }
     let e = |e: String| anyhow!("could not read ods: {e}");
-    let mut m = Model::new_empty("import", "en", "UTC", "en").map_err(e)?;
+    let mut m = Model::new_empty("import", "en", crate::clock::zone(), "en").map_err(e)?;
     let mut taken = HashSet::new();
     let names: Vec<String> = sheets.iter().map(|s| sheet_name(&s.name, &mut taken)).collect();
     let by_old: HashMap<String, String> = sheets.iter().map(|s| s.name.clone()).zip(names.iter().cloned()).collect();
@@ -1126,7 +1126,7 @@ impl Reader {
         let dir = tempfile::tempdir()?;
         let xlsx = dir.path().join("sheets.xlsx");
         let (mut notes, records) = self.export_xlsx_cells(&xlsx, functions, tables)?;
-        let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", "UTC").map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
+        let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", crate::clock::zone()).map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
         let mut m = Model::from_workbook(m, "en").map_err(|e| anyhow!(e))?;
         m.evaluate();
         let sheets = self.sheets().list();

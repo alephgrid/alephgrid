@@ -1459,6 +1459,28 @@ struct ExportQuery {
     spec: String,
     #[serde(default = "default_format")]
     format: ExportFormat,
+    /// `1`: write the file and answer with [`SheetsExported`], as the export of all sheets does:
+    /// a refusal is an answer then, and not a download that fails.
+    #[serde(default)]
+    prepare: Option<String>,
+}
+
+fn yes(v: &Option<String>) -> bool {
+    matches!(v.as_deref(), Some("1") | Some("true"))
+}
+
+/// Keep the exported file at `path` until it is fetched: its new directory (the job's own goes
+/// with the request, as for query exports), its place there and its length.
+fn kept_file(state: &Shared, id: &str, path: &std::path::Path) -> ApiResult<(std::path::PathBuf, std::path::PathBuf, u64)> {
+    let dir = state.scratch_dir(crate::state::EXPORTS, id)?;
+    let to = dir.join(path.file_name().unwrap_or_default());
+    match std::fs::rename(path, &to).and_then(|()| std::fs::metadata(&to)) {
+        Ok(m) => Ok((dir, to, m.len())),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            Err(ApiError::from(anyhow::Error::from(e)))
+        }
+    }
 }
 
 fn default_format() -> ExportFormat {
@@ -1503,9 +1525,18 @@ async fn export(
         )
         .await
         .map_err(ApiError::from);
+    let audit = |len: u64| state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "table", "table": table, "format": format.extension(), "bytes": len }));
+    if yes(&q.prepare) {
+        written?;
+        let (dir, file, bytes) = kept_file(&state, &id, &path)?;
+        drop(held);
+        audit(bytes);
+        let download = state.downloads.register(&id, dir, file, &file_name);
+        return Ok(Json(SheetsExported { download, file_name, bytes, tables: Vec::new(), rows_left_out: 0, notes: Vec::new() }).into_response());
+    }
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
     drop(held);
-    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "table", "table": table, "format": format.extension(), "bytes": len }));
+    audit(len);
     Ok(file_response(file, len, "application/octet-stream", &file_name))
 }
 
@@ -1593,7 +1624,6 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
         Some("python") => true,
         Some(other) => return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("values is \"python\" or absent, not {other:?}"))),
     };
-    let yes = |v: &Option<String>| matches!(v.as_deref(), Some("1") | Some("true"));
     let (tables, prepare) = (yes(&q.tables), yes(&q.prepare));
     let (space, role) = entered(&state, &p, &id, Cap::Export).await?;
     // One of the space's bulk-job slots while this runs (7.07).
@@ -1616,21 +1646,7 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
         .map_err(ApiError::from);
     let report = written?;
     let rows_left_out: u64 = report.tables.iter().map(|t| t.left_out()).sum();
-    let kept = if prepare {
-        // `held` removes its directory: the file waits in one of its own, as query exports do.
-        let dir = state.scratch_dir(crate::state::EXPORTS, &id)?;
-        let to = dir.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
-        let moved = std::fs::rename(&path, &to).and_then(|()| std::fs::metadata(&to));
-        match moved {
-            Ok(m) => Some((dir, to, m.len())),
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&dir);
-                return Err(ApiError::from(anyhow::Error::from(e)));
-            }
-        }
-    } else {
-        None
-    };
+    let kept = if prepare { Some(kept_file(&state, &id, &path)?) } else { None };
     let audit = |len: u64| state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables, "rows_left_out": rows_left_out }));
     if let Some((dir, file, bytes)) = kept {
         drop(held);

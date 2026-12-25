@@ -615,6 +615,15 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
     Format::from_path(path).label()
 }
 
+/// The text with only the names of the files it quotes: where the server keeps them is not told.
+fn without_paths(text: &str) -> String {
+    let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
+        Some(name) if i % 2 == 1 && Path::new(part).is_absolute() => name.to_string(),
+        _ => part.to_string(),
+    };
+    text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
+}
+
 /// Turn a DuckDB import error into a message that says what to change.
 pub fn explain_error(raw: &str) -> ImportProblem {
     let line = raw.split("CSV Error on Line: ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok());
@@ -641,13 +650,15 @@ pub fn explain_error(raw: &str) -> ImportProblem {
             misfits: None,
         },
         None => {
-            let first = raw.lines().next().unwrap_or(raw).trim();
+            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim());
             let message = if first.starts_with("INTERRUPT") {
                 "Cancelled.".to_string()
             } else if first.contains("No files found") || first.contains("No such file") {
                 "The uploaded file could not be found on the server; upload it again.".to_string()
             } else if raw.contains("Invalid Input Error: No magic bytes found") || raw.contains("is not a Parquet file") {
                 "This file is not a valid Parquet file.".to_string()
+            } else if first.contains("Error when sniffing file") {
+                "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.".to_string()
             } else if raw.contains("Malformed JSON") || raw.contains("JSON") && raw.contains("Invalid Input Error") {
                 format!("The JSON could not be read: {first}")
             } else {
@@ -706,6 +717,14 @@ pub(crate) fn import_error(e: impl std::fmt::Display) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_no_table_is_said_without_its_path() {
+        let raw = "Invalid Input Error: Error when sniffing file \"/data/.uploads/2408/image.csv\".\nIt was not possible to detect the dialect";
+        assert_eq!(explain_error(raw).message, "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.");
+        let raw = "IO Error: Could not read \"/data/.uploads/2408/a b.csv\": the value \"x/y\" is odd";
+        assert_eq!(explain_error(raw).message, "IO Error: Could not read \"a b.csv\": the value \"x/y\" is odd");
+    }
 
     #[test]
     fn csv_delimiter_reads_quoted_values_as_data() {

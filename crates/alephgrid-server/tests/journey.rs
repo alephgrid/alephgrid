@@ -198,6 +198,29 @@ async fn read(ws: &mut Ws) -> Value {
     ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 4, "column_count": 2 })).await["rows"].clone()
 }
 
+/// The rows of a table are prepared the same way: the answer is the file to fetch, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_export_can_be_prepared_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Orders").await;
+    let csv = b"id,n\n1,10\n2,20\n".to_vec();
+    assert_eq!(server.upload(&wb, "orders.csv", csv.clone()).await.0, 200);
+    let at = |table: &str| format!("/api/workbooks/{wb}/export?format=csv&prepare=1&spec=%7B%22table%22%3A%22{table}%22%7D");
+    let (status, made) = server.send(Method::GET, &at("orders"), None).await;
+    assert_eq!(status, 200, "{made}");
+    let made: alephgrid_server::http::SheetsExported = serde_json::from_value(made).unwrap();
+    assert_eq!((made.file_name.as_str(), made.bytes, made.rows_left_out, made.tables.len(), made.notes.len()), ("orders.csv", csv.len() as u64, 0, 0, 0));
+    let file = format!("/api/workbooks/{wb}/downloads/{}", made.download);
+    let (status, headers, bytes) = server.download(&file).await;
+    assert_eq!((status, bytes.to_vec()), (200, csv));
+    assert!(headers["content-disposition"].to_str().unwrap().contains("orders.csv"));
+    assert_eq!(server.download(&file).await.0, 404, "a file is fetched once");
+    let (status, refused) = server.send(Method::GET, &at("nope"), None).await;
+    assert!(status >= 400 && refused["error"].as_str().is_some_and(|e| e.contains("nope")), "{status} {refused}");
+    server.stop().await;
+}
+
 /// An export says what it wrote: with the file as a header, or first, with the file to fetch.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_export_says_how_many_rows_it_wrote() {

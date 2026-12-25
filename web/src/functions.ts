@@ -153,7 +153,7 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
     help.classList.toggle("help-only", !matches.length);
     // In a cell the suggestions hang under it, inside the grid.
     if (input.classList.contains("grid-editor") && !help.hidden) {
-      const room = input.parentElement!, below = room.offsetTop + input.offsetTop + input.offsetHeight + 4;
+      const room = input.closest<HTMLElement>("[role=grid]") ?? input.parentElement!, below = room.offsetTop + input.offsetTop + input.offsetHeight + 4;
       // On the cell's left edge, moved left only as far as the window needs.
       help.style.left = `${room.offsetLeft + Math.max(8, Math.min(input.offsetLeft, room.clientWidth - help.offsetWidth - 8))}px`;
       help.style.top = `${below + help.offsetHeight > room.offsetTop + room.clientHeight ? room.offsetTop + Math.max(8, input.offsetTop - help.offsetHeight - 4) : below}px`;

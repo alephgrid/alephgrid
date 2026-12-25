@@ -216,6 +216,7 @@ impl Workbook {
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
+        wb.sheets().follow_clock(crate::clock::zone())?;
         wb.load_waiting();
         Ok(wb)
     }
@@ -884,6 +885,20 @@ impl Workbook {
             })?;
             wb.after_commit.push(AfterCommit::RenameTable { from: table.to_string(), to: new_name.clone() });
             Ok(new_name)
+        })
+    }
+
+    /// Rename a table, and with it the sheet that carries its name, as one step. Refused as a
+    /// whole when the sheet cannot have the name.
+    pub fn rename_table_and_sheet(&mut self, table: &str, new_name: &str) -> Result<String> {
+        self.mutating("rename_table", None, |wb| {
+            let sheet = wb.sheets().list().iter().find(|s| s.name == table).map(|s| s.index);
+            let next = wb.rename_table(table, new_name)?;
+            if let Some(sheet) = sheet.filter(|_| next != table) {
+                wb.with_sheets(|s| s.rename(sheet, &next))?;
+                wb.rule_formulas_renamed(table, &next)?;
+            }
+            Ok(next)
         })
     }
 

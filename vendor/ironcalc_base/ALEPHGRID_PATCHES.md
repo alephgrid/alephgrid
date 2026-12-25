@@ -392,6 +392,13 @@ Regression: the tests in `sheet_ids.rs` and alephgrid-core `tests::pivots::a_new
 
 Regression: `formatter/test/test_general.rs` (`general_shows_at_most_ten_digits`).
 
+## The time zone follows the host (26 December 2026)
+
+- `clock.rs`: `UserModel::follow_timezone` takes the zone of `TODAY` and `NOW` without a step in the history.
+  `set_timezone` is a change that a person can undo; a server that knows its own zone is not one.
+
+Regression: alephgrid-core `clock::tests`.
+
 ## The engine's own suite (25 December 2026)
 
 Rerun with every patch above: 2780 pass, none fails, 8 ignored (as upstream).

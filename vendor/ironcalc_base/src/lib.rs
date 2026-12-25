@@ -45,6 +45,7 @@ pub mod new_empty;
 pub mod number_format;
 pub mod outside;
 pub mod sheet_data;
+mod clock;
 mod sheet_ids;
 pub mod themes;
 pub mod types;

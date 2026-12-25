@@ -376,6 +376,16 @@ On the same host or a clean one:
 table and a sheet; back up elsewhere, lose the original, restore into an empty directory, sign
 in and read everything back).
 
+## The time zone of TODAY and NOW
+
+`TODAY()` and `NOW()` are worked out on the server, in one time zone for all its workbooks:
+
+- `--auth local` on your own computer: the zone of the computer. It is read when the server starts.
+- Any other server: UTC. `--time-zone Asia/Kolkata` (or `ALEPHGRID_TIME_ZONE`) sets another one.
+
+The zone is not kept with a workbook. A workbook that moves to another server says the date there. SQL and
+table formulas do not use this zone.
+
 ## Upgrades
 
 1. Make a backup and copy it off the host.

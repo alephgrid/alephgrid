@@ -1157,6 +1157,7 @@ impl Reader {
         }
         notes.extend(errors.notes());
         people.write(&mut package);
+        notes.extend(helper.note());
         helper.write(&mut package)?;
         if let Some(styles) = package.get("xl/styles.xml") {
             let styles = crate::xlsxstyles::write(std::str::from_utf8(styles)?, &self.sheets().border_table());

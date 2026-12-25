@@ -122,7 +122,7 @@ a { color: var(--text); text-underline-offset: 2px; }
 .command-reason { margin-left: auto; }
 .command-item > kbd { flex: none; margin-left: auto; }
 .command-palette kbd { padding: 0 5px; border-width: 1px; border-color: var(--line); border-radius: 4px; background: var(--head); color: var(--text-3); font: 400 11px/18px var(--font-mono); }
-.command-item.active { background: var(--hover); }
+.command-item.active { background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent); }
 .command-item[aria-disabled="true"] > .command-name, .command-item[aria-disabled="true"] > .icon { color: var(--text-3); }
 .command-none { margin: 0; padding: 20px 16px; }
 .command-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex: none; height: 40px; padding: 0 16px; border-top: 1px solid var(--line); background: var(--head); font-size: 12px; }
@@ -1561,7 +1561,8 @@ button.side-rule:hover strong { text-decoration: underline; }
 .sheet-list-search:focus { outline: 2px solid var(--focus); outline-offset: -1px; }
 .sheet-list-options { list-style: none; margin: 8px 0 0; padding: 0; max-height: min(320px, 50vh); overflow: auto; }
 .sheet-list-option { display: flex; align-items: center; gap: 8px; padding: 8px 8px; border-radius: var(--radius); font-size: 13px; cursor: pointer; }
-.sheet-list-option:hover, .sheet-list-option.highlighted { background: var(--control); }
+.sheet-list-option:hover { background: var(--control); }
+.sheet-list-option.highlighted { background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent); }
 .sheet-list-option[aria-selected="true"] .sheet-list-name { color: var(--text); font-weight: 500; }
 .sheet-list-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet-list-detail { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }

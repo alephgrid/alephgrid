@@ -285,9 +285,10 @@ export const api = {
   downloadUrl(id: string, download: string): string {
     return `/api/workbooks/${seg(id)}/downloads/${seg(download)}`;
   },
-  exportUrl(id: string, spec: unknown, format: string): string {
-    const q = new URLSearchParams({ spec: JSON.stringify(spec), format });
-    return `/api/workbooks/${seg(id)}/export?${q}`;
+  /** Write the rows of a table's view to a file, to be fetched once with `downloadUrl`. */
+  prepareExport(id: string, spec: unknown, format: string): Promise<SheetsExported> {
+    const q = new URLSearchParams({ spec: JSON.stringify(spec), format, prepare: "1" });
+    return http("GET", `/api/workbooks/${seg(id)}/export?${q}`);
   },
 };
 

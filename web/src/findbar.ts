@@ -446,6 +446,8 @@ export class FindBar {
 
   get isOpen(): boolean { return !this.el.hidden; }
 
+  focus(): void { this.input.focus(); }
+
   open({ provider, scope }: FindTarget, replace: boolean): void {
     // Going from match to match leaves one cell selected: the scope stays while the bar is open.
     const kept = this.isOpen && !scope && this.provider?.key === provider.key;

@@ -382,7 +382,8 @@ pub enum Op {
     },
     CreateDemoTable { #[serde(default = "default_demo_rows")] #[ts(optional, as = "Option<u64>")] rows: u64 },
     DropTable { table: String },
-    RenameTable { table: String, new_name: String },
+    /// `sheet`: the sheet that carries the table's name is renamed with it, in the same step.
+    RenameTable { table: String, new_name: String, #[serde(default)] #[ts(optional, as = "Option<bool>")] sheet: bool },
     // Sheets (IronCalc). Rows/columns are 0-based. `layout` (see `SheetInfo::layout`) guards
     // changes that address cells by position; `SheetInput::base` guards each cell's value.
     Sheets,
@@ -1052,7 +1053,7 @@ fn summary(op: &Op) -> String {
         Op::DropColumn { table, name } => format!("Deleted column {name:?} of {table:?}"),
         Op::RenameColumn { table, name, new_name } => format!("Renamed column {name:?} of {table:?} to {new_name:?}"),
         Op::DropTable { table } => format!("Deleted table {table:?}"),
-        Op::RenameTable { table, new_name } => format!("Renamed table {table:?} to {new_name:?}"),
+        Op::RenameTable { table, new_name, .. } => format!("Renamed table {table:?} to {new_name:?}"),
         Op::CreateDemoTable { rows } => format!("Added a demo table with {}", counted(*rows, "row")),
         Op::CreateTableFromQuery { name, .. } => format!("Made table {name:?} from a query"),
         Op::CreateSheetFromQuery { name, .. } => format!("Made sheet {name:?} from a query"),
@@ -1650,7 +1651,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             wb.drop_table(&table)?;
             (Value::Null, tables())
         }
-        Op::RenameTable { table, new_name } => (json!(wb.rename_table(&table, &new_name)?), tables()),
+        Op::RenameTable { table, new_name, sheet } => (json!(if sheet { wb.rename_table_and_sheet(&table, &new_name)? } else { wb.rename_table(&table, &new_name)? }), tables()),
         Op::SheetCreate { name } => {
             let name = if name.trim().is_empty() { "Sheet".to_string() } else { name };
             (json!(wb.with_sheets(|s| s.create(&name))?), tables())

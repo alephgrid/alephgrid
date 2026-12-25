@@ -54,7 +54,7 @@ Ctrl+C still copies when the key types `с`.
 | Find and replace… | Mod+H, Mod+Shift+H | macOS keeps ⌘H for hiding the browser; use ⌘⇧H |
 | Function help | Shift+F3 | |
 | Command palette | Mod+Shift+K | |
-| Next / previous part of the window | F6 / Shift+F6 | Toolbar, formula bar, cells, sheet tabs and the open side panel. Also while editing: what is typed is saved |
+| Next / previous part of the window | F6 / Shift+F6 | Toolbar, formula bar, the open find bar, cells, sheet tabs and the open side panel. Also while editing: what is typed is saved |
 | Keyboard shortcuts | Mod+/ | |
 | Move | Arrows, Tab, Home/End, PageUp/PageDown | Handled by the grid; Shift extends the selection |
 | Move to the edge of the filled cells | Mod+arrows | A Table counts as ordinary cells, so a jump crosses its edge; Shift extends the selection |

@@ -89,6 +89,7 @@ the first start. Without them the server prints a setup code that works once.
 |---|---|---|
 | `--memory-budget SIZE` | 80% of memory | Database memory that all open workbooks share. It does not bound the whole process. `--memory-limit` is another name for it |
 | `--threads N` | all cores | Database threads that all open workbooks share. Each gets one at the least, so it does not limit how many are open |
+| `--time-zone NAME` | the computer's own with `--auth local` on this computer, else `UTC` | The time zone of `TODAY()` and `NOW()` in every workbook, such as `Asia/Kolkata` |
 | `--temp-budget SIZE` | `64GiB` | Disk for temporary files and for uploads, half each |
 | `--disk-reserve SIZE` | `32MiB` | Disk kept back, so that the server can still record its state when the disk is full. `0` turns it off |
 | `--min-workbook-memory SIZE` | `256MiB` | The least memory an open workbook gets. When there is less left, workbooks that nobody uses are closed, or new ones wait and are then refused |
