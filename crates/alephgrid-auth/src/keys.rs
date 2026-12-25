@@ -138,7 +138,7 @@ fn create_key_file(path: &Path) -> Result<Zeroizing<[u8; KEY_LEN]>> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    match options.open(path) {
+    match crate::private::open_new(&options, path) {
         Ok(mut f) => {
             f.write_all(&key[..])?;
             f.sync_all()?;
@@ -186,7 +186,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(dir).with_context(|| format!("creating {}", dir.display()))
+    crate::private::create_dir(&builder, dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 /// The master key given as 64 hex characters (`ALEPHGRID_MASTER_KEY`).
@@ -294,6 +294,8 @@ mod tests {
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
         }
+        #[cfg(windows)]
+        assert!(crate::private::is_private(&path).unwrap() && crate::private::is_private(path.parent().unwrap()).unwrap());
         std::fs::write(&path, b"short").unwrap();
         assert!(p.master().is_err(), "a key of the wrong length is refused, never replaced");
     }

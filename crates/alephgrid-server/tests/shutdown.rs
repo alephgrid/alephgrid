@@ -35,7 +35,11 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
     // parallel tests and a TCP readiness probe can connect to the wrong child.
     args.extend(["--port", "0"]);
     args.extend(extra);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alephgrid")).args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alephgrid"));
+    // A process group of its own, so that `signal` reaches the server and not this test.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x200);
+    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -60,6 +64,16 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
 }
 
 impl Proc {
+    /// Windows has no SIGTERM: a Ctrl-Break event is what another program can send there.
+    #[cfg(windows)]
+    fn signal(&self, _sig: &str) {
+        use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+        // SAFETY: takes two numbers; the id is of a process group this test started.
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) };
+        assert!(ok != 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(not(windows))]
     fn signal(&self, sig: &str) {
         let ok = Command::new("kill").args([sig, &self.child.id().to_string()]).status().unwrap().success();
         assert!(ok);

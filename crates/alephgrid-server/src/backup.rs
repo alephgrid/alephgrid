@@ -389,6 +389,18 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
 }
 
 /// Free bytes on the file system holding `dir`, when the platform says.
+#[cfg(windows)]
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let path: Vec<u16> = std::path::absolute(dir).ok()?.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: `path` is zero-terminated and `free` writable; the totals are not asked for.
+    let ok = unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(path.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+/// Free bytes on the file system holding `dir`, when the platform says.
+#[cfg(not(windows))]
 pub fn free_bytes(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
@@ -1118,7 +1130,13 @@ pub fn write_keys(dest: &Path, control_dir: &Path, key: &alephgrid_auth::KeySour
         ciphertext: alephgrid_auth::hex(&data),
     };
     let path = dest.join(KEYS_FILE);
+    #[cfg(not(windows))]
     std::fs::write(&path, serde_json::to_vec_pretty(&sealed)?)?;
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_file(&path);
+        std::io::Write::write_all(&mut alephgrid_auth::private::open_new(&std::fs::OpenOptions::new(), &path)?, &serde_json::to_vec_pretty(&sealed)?)?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1183,7 +1201,7 @@ pub fn restore_with_keys(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeyS
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        std::io::Write::write_all(&mut o.open(&path)?, bytes)?;
+        std::io::Write::write_all(&mut alephgrid_auth::private::open_new(&o, &path)?, bytes)?;
         Ok(())
     };
     if matches!(key, alephgrid_auth::KeySource::Default) {

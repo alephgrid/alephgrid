@@ -57,6 +57,9 @@ fn clean_env(cmd: &mut Command) -> &mut Command {
 }
 
 pub fn create(opts: &Options) -> Result<Manifest> {
+    if cfg!(windows) {
+        bail!(super::NOT_ON_WINDOWS);
+    }
     if opts.dir.exists() && std::fs::read_dir(&opts.dir)?.next().is_some() {
         bail!("{} is not empty; choose a new directory for the runtime", opts.dir.display());
     }

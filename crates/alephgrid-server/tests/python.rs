@@ -5,6 +5,9 @@
 //! the code under test. Needs a CPython 3.9+ (`ALEPHGRID_TEST_PYTHON`, else the first of a
 //! few usual places); the tests fail, not skip, without one.
 
+// Python functions are refused on Windows (src/python/mod.rs has the test that they are).
+#![cfg(unix)]
+
 mod common;
 
 use std::path::{Path, PathBuf};
