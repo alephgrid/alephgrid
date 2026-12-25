@@ -187,6 +187,21 @@ impl Row {
         }
     }
 
+    /// The columns of the first and the last cell.
+    pub(super) fn first_and_last_column(&self) -> Option<(i32, i32)> {
+        match self {
+            Row::Cells(cells) => Some((cells.first()?.0, cells.last()?.0)),
+            Row::Numbers {
+                first_column,
+                values,
+                ..
+            } => {
+                let after_first = values.len().checked_sub(1)?;
+                Some((*first_column, *first_column + after_first as i32))
+            }
+        }
+    }
+
     /// Where the column is among the numbers of a row of numbers.
     #[inline]
     pub(super) fn offset(first_column: i32, values: &[f64], column: i32) -> Option<usize> {

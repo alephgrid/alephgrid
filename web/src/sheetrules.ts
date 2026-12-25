@@ -2,8 +2,11 @@
 // list, and the mark on a value its rule does not allow. The panel that edits them is
 // shell/rulespanel.ts.
 
+import { chipsOf } from "./chips";
 import { parseColor } from "./contrast";
+import type { GridCell } from "./grid";
 import type { CellStyle, ColorScale, RuleProblem, RuleScale, SheetColorRule, SheetRules, SheetValidation } from "./protocol";
+import { SWATCHES } from "./shell/dropdown";
 import { areaContains } from "./sheetarea";
 
 /** The bar a rule draws in a cell, in shares of the cell's width: from the zero line to the
@@ -39,14 +42,41 @@ export function scaleColor(s: ColorScale, at: RuleScale, n: number): string {
   return points[points.length - 1][1];
 }
 
+/** A light colour of the picker, painted by a rule: on the dark sheet a tint of the strong colour
+ *  of its name, so that light green stays green. A person's own colours stay as chosen. */
+export function ruleFill(color: string, paper: boolean): string {
+  const strong = paper || document.documentElement.dataset.theme !== "dark" ? undefined : STRONG.get(color.toUpperCase());
+  return strong ? `${strong}80` : color;
+}
+const STRONG = new Map(SWATCHES.flatMap(([name, code]) => {
+  const strong = name !== "Light gray" && name.startsWith("Light ") && SWATCHES.find(([n]) => n.toLowerCase() === name.slice(6));
+  return strong ? [[code, strong[1]] as const] : [];
+}));
+
 /** A scale's colour on the dark sheet: a tint of it, so the light text stays; white, the usual
  *  middle, is no tint at all. The rule keeps the colour that was chosen. */
-function onTheme(color: string): string {
-  if (document.documentElement.dataset.theme !== "dark") return color;
+
+export function onTheme(color: string, paper: boolean): string {
+  if (paper || document.documentElement.dataset.theme !== "dark") return color;
   const c = parseColor(color);
   if (!c) return color;
   const strength = Math.min(1, (1 - Math.min(...c) / 255) * 2);
   return `${color}${Math.round(strength * 0.45 * 255).toString(16).padStart(2, "0")}`;
+}
+
+/** A part of a day as `HH:MM`, with seconds when it has some. */
+export function timeText(part: number): string {
+  const s = Math.round(part * 86_400), two = (n: number) => String(n).padStart(2, "0");
+  return `${two(Math.floor(s / 3600))}:${two(Math.floor(s / 60) % 60)}${s % 60 ? `:${two(s % 60)}` : ""}`;
+}
+
+/** Why a value typed in a cell was not taken, and what is. */
+export function refused(v: SheetValidation, value: string, at: string, day: (n: number) => string, cells: (f: NonNullable<SheetValidation["from"]>) => string): string {
+  const kind = v.kind ?? (v.list?.length || v.from ? "list" : "number"), list = v.list ?? [];
+  const use = kind === "custom" ? `The rule is ${v.formula}` : kind === "checkbox" ? "Use TRUE or FALSE"
+    : kind !== "list" ? `Enter ${allows(v, day, cells)}` : v.from ? `Use a value from ${cells(v.from)}`
+      : `Use ${list.length > 8 ? `${list.slice(0, 8).join(", ")} or another value of the list` : [list.slice(0, -1).join(", "), list[list.length - 1]].filter(Boolean).join(" or ")}`;
+  return `“${value}” is not allowed in ${at}. ${use}.`;
 }
 
 /** What is typed for each kind of rule, in words: "a number from 1 to 5". */
@@ -57,11 +87,13 @@ export function allows(v: SheetValidation, day: (n: number) => string, cells: (f
     const some = (v.list ?? []).slice(0, 4).join(", ");
     return `${some}${(v.list?.length ?? 0) > 4 ? ` and ${v.list!.length - 4} more` : ""}`;
   }
-  const w = kind === "date" ? day : (n: number) => String(n);
+  if (kind === "custom") return `Formula: ${v.formula ?? ""}`;
+  if (kind === "checkbox") return "Checkbox";
+  const w = kind === "date" ? day : kind === "time" ? timeText : (n: number) => String(n);
   const span = v.min !== undefined && v.max !== undefined ? ` from ${w(v.min)} to ${w(v.max)}`
-    : v.min !== undefined ? ` ${w(v.min)} or ${kind === "date" ? "later" : "more"}` : v.max !== undefined ? ` ${w(v.max)} or ${kind === "date" ? "earlier" : "less"}` : "";
+    : v.min !== undefined ? ` ${w(v.min)} or ${kind === "date" || kind === "time" ? "later" : "more"}` : v.max !== undefined ? ` ${w(v.max)} or ${kind === "date" || kind === "time" ? "earlier" : "less"}` : "";
   if (kind === "text") return `text${span ? ` of${span} characters` : ""}${v.contains ? ` that contains “${v.contains}”` : ""}`;
-  return `${kind === "date" ? "a date" : kind === "whole" ? "a whole number" : "a number"}${span}`;
+  return `${kind === "date" ? "a date" : kind === "time" ? "a time" : kind === "whole" ? "a whole number" : "a number"}${span}`;
 }
 
 /** The rules of the open sheet, with what the server found out about them. */
@@ -70,9 +102,13 @@ export class SheetRuleView {
   private scales = new Map<number, RuleScale>();
   private wrong = new Map<string, string>();
 
+  /** `paper`: colours for the light page, whatever the theme. */
+  constructor(private paper = false) {}
+
   set(rules: SheetRules): void { this.rules = rules; }
   setScales(list: RuleScale[]): void { this.scales = new Map(list.map((s) => [s.rule, s])); }
   setProblems(list: RuleProblem[]): void { this.wrong = new Map(list.map((p) => [`${p.row}:${p.column}`, p.why])); }
+  get problems(): number { return this.wrong.size; }
   get hasScales(): boolean { return this.rules.colors.some((r) => r.scale || r.bar); }
 
   /** Why a cell's value breaks its rule, if it does. */
@@ -83,15 +119,28 @@ export class SheetRuleView {
     return this.rules.validations.find((v) => (v.list?.length || v.from) && areaContains(v.area, r, c));
   }
 
+  /** The rule on a cell that has something to say or to show for itself. */
+  find(r: number, c: number, has: (v: SheetValidation) => unknown): SheetValidation | undefined {
+    return this.rules.validations.find((v) => has(v) && areaContains(v.area, r, c));
+  }
+
+  /** An ordinary cell as its rule draws it: a checkbox for TRUE and FALSE, chips for a list. */
+  decorate(r: number, c: number, cell: GridCell): GridCell {
+    const v = this.find(r, c, (x) => x.kind === "checkbox" || x.chips);
+    if (!v) return cell;
+    if (v.kind === "checkbox") return /^(true|false)$/i.test(cell.text) ? { ...cell, align: "center", kind: "check", on: /^true$/i.test(cell.text) } : cell;
+    return { ...cell, chips: chipsOf(v, cell.text, !this.paper && document.documentElement.dataset.theme === "dark") };
+  }
+
   /** Cell (r, c)'s own style with the fill of the first matching colour rule; its own fill wins.
    *  `text` and `number` are read only when a rule covers the cell. */
   style(own: CellStyle | undefined, r: number, c: number, text: () => string, number: () => number | null): CellStyle | undefined {
     if (own?.fill) return own;
     for (const [i, x] of this.rules.colors.entries()) {
       if (x.bar || !areaContains(x.area, r, c) || !ruleMatches(x, text(), number())) continue;
-      if (x.condition !== "scale") return { ...(own ?? {}), fill: x.color };
+      if (x.condition !== "scale") return { ...(own ?? {}), fill: ruleFill(x.color, this.paper) };
       const at = this.scales.get(i);
-      if (x.scale) return at ? { ...(own ?? {}), fill: onTheme(scaleColor(x.scale, at, number()!)) } : own;
+      if (x.scale) return at ? { ...(own ?? {}), fill: onTheme(scaleColor(x.scale, at, number()!), this.paper) } : own;
       // A shade by "low,high", from before scales had points.
       const [lo, hi] = x.value.split(",").map(Number);
       const t = Math.max(0, Math.min(1, (number()! - lo) / ((hi - lo) || 1)));

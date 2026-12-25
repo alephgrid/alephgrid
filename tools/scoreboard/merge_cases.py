@@ -182,8 +182,8 @@ def merge(cases_dir, crosscheck_dir):
                 status = "known_gap"
                 note = KNOWN_GAPS[new_id] + (f" Collector's note: {note}" if note else "")
             out = {"fn": case["fn"], "id": new_id, "formula": case["formula"]}
-            if case.get("cells"):
-                out["cells"] = case["cells"]
+            # "pivot" is the pivot table the cells show (see tests/scoreboard.rs).
+            out.update({k: case[k] for k in ("cells", "pivot") if case.get(k)})
             out.update(expect=case["expect"], tol=case.get("tol", 1e-9), status=status,
                        confidence=case.get("confidence"), source=case.get("source"), note=note)
             if (p := problem(out)):

@@ -211,7 +211,7 @@ test("a selection made while a new column is read stays", async ({ page }) => {
   await page.getByRole("button", { name: "Add column" }).click();
   const dialog = page.getByRole("dialog", { name: "Add column" });
   await dialog.getByLabel("Name").fill("double");
-  await dialog.getByLabel("Formula (for formula columns)").fill("=[@amount]*2");
+  await dialog.getByRole("textbox", { name: /^Formula/ }).fill("=[@amount]*2");
   answers.start();
   await dialog.getByRole("button", { name: "Add column" }).click();
   await expect(dialog).toBeHidden();
@@ -327,7 +327,7 @@ td
 const CLASS_RULES_TEXT = "$1,234.50\t12.50%\t2024-01-15\t007\n\"Two\nlines\"\tmerged\t\tu\n";
 
 // Hand-written after the HTML a web spreadsheet puts on the clipboard: inline styles, typed
-// values and number formats as JSON attributes, formulas in R1C1 (not pasted as formulas).
+// values and number formats as JSON attributes, formulas in R1C1.
 const q = (o: unknown) => JSON.stringify(o).replace(/"/g, "&quot;");
 const INLINE_HTML = `<meta charset="utf-8"><style type="text/css"><!--td {border: 1px solid #cccccc;}br {mso-data-placement:same-cell;}--></style>`
   + `<table xmlns="http://www.w3.org/1999/xhtml" cellspacing="0" cellpadding="0" dir="ltr" border="1" style="table-layout:fixed;font-size:10pt;font-family:Arial;width:0px;border-collapse:collapse;border:none" data-sheets-root="1">`
@@ -380,7 +380,8 @@ test("cells copied in other spreadsheets paste with their values and formats", a
   expect(got.style(4, 1)).toMatchObject({ b: true, color: "#0000FF" });
   expect([got.display(4, 2), got.content(4, 2)]).toEqual(["25%", "0.25"]);
   expect(got.style(4, 2)).toMatchObject({ fill: "#FFFF00", num_fmt: "0%" });
-  expect(got.content(4, 3)).toBe("42");
+  // Its formula reads only the pasted cells, so it comes along.
+  expect([got.content(4, 3), got.display(4, 3)]).toEqual(["=C5*168", "42"]);
   expect(got.display(5, 1)).toBe("TRUE");
   expect(got.style(5, 1)).toMatchObject({ i: true });
   expect(got.display(5, 2)).toBe("=not a formula");
@@ -531,7 +532,7 @@ test("cells copy between sheets, and from a table into a sheet with their types"
   await page.getByRole("tab", { name: /^Data/ }).click();
   await go(page, "B1");
   await page.keyboard.press("ControlOrMeta+c");
-  await expect(page.locator(".toast").last()).toContainText(/Copied 1 cell$/);
+  await expect(page.locator(".toast").last()).toContainText(/Copied 1 cell\.$/);
   // Pasted on Other at B2: unqualified references are relative to Other, `$` parts stay,
   // references naming a sheet keep naming it, as in other spreadsheets.
   await page.getByRole("tab", { name: /^Other/ }).click();
@@ -668,7 +669,7 @@ test("formulas from other spreadsheets: Mod+V pastes their values, paste special
   // calling a function Alephgrid lacks pastes as its value.
   await setClipboard(page, FORMULA_TEXT, FORMULA_HTML);
   await go(page, "C1");
-  await page.keyboard.press("ControlOrMeta+Shift+v");
+  await page.keyboard.press("ControlOrMeta+Alt+v");
   await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: "Formulas (no formats)" }).click();
   await expect.poll(async () => (await cells(ws, 0, 2, 3)).content(0, 2)).toBe("=B1*2");
   let got = await cells(ws, 0, 2, 3);
@@ -700,7 +701,7 @@ test("paste special works on text and HTML from other apps", async ({ page }) =>
   await expect(page.locator(".cell-ref")).toHaveText("A1");
   const special = async (cell: string, item: string) => {
     await go(page, cell);
-    await page.keyboard.press("ControlOrMeta+Shift+v");
+    await page.keyboard.press("ControlOrMeta+Alt+v");
     await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: item, exact: true }).click();
   };
   // Tab-separated text, values transposed at E1.
@@ -851,12 +852,14 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     await expect(page.locator(".cell-ref")).toHaveText("A1");
     await page.locator(".grid-host").focus();
     await paste(page, "new\tcells\nmore\tcells", `<table><tr><td style="font-weight:bold">new</td></tr></table>`);
-    await expect(page.locator(".grid-note")).toContainText("Nothing was pasted: you can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("You can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("Nothing was pasted.");
     expect(await shown()).toEqual(before);
     await page.keyboard.press("Escape");
     await page.keyboard.press("Shift+ArrowDown");
     await page.keyboard.press("ControlOrMeta+x");
-    await expect(page.locator(".grid-note")).toContainText("Nothing was cut: you can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("You can only view this workbook");
+    await expect(page.locator(".lock-popover")).toContainText("Nothing was cut.");
     expect(await shown()).toEqual(before);
     await adminContext.close();
     await viewerContext.close();

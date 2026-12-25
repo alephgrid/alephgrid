@@ -280,3 +280,58 @@ async fn a_mysql_table_is_read_refreshed_and_never_written() {
     assert!(e.contains("connected"), "{e}");
     source.query_drop("DROP TABLE alephgrid_mysql_test").await.unwrap();
 }
+
+/// A Postgres source that signs the server in and then says nothing does not hold up the
+/// reconciler: the scheduler that calls it goes on, and another space's intents are asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_source_does_not_hold_up_the_reconciler() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    alephgrid_server::governance::lake::ALLOW_PRIVATE_ENDPOINTS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                // AuthenticationOk, ReadyForQuery; then silence.
+                s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I']).await.unwrap();
+                if s.read(&mut b).await.unwrap_or(0) > 0 {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let (_, spaces) = server.get("/api/spaces").await;
+    let space = spaces[0]["id"].as_str().unwrap().to_string();
+    let config = json!({ "kind": "postgres", "host": "127.0.0.1", "port": port, "database": "d", "user": "u", "sslmode": "disable" });
+    let config: alephgrid_server::governance::lake::LakeConfig = serde_json::from_value(config).unwrap();
+    let store = &server.state.auth.store;
+    let secret: alephgrid_server::governance::lake::LakeSecret = serde_json::from_value(json!({ "secret": "p" })).unwrap();
+    let conn = alephgrid_server::governance::lake::create(store, &space, "db", &config, Some(&secret), "t").unwrap();
+    store
+        .txn(|c| {
+            for attempt in ["a1", "a2"] {
+                c.execute(
+                    "INSERT INTO source_writebacks (attempt, workbook, changeset, kind, link_id, connection_id, space_id, source_table, actor, status, started_at) VALUES (?, 'w', ?, 'apply', 'l', ?, ?, 'public.t', 'a', 'intent', 1)",
+                    duckdb::params![attempt, attempt, conn.id, space],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(5), alephgrid_server::governance::writeback::settle(&server.state)).await.expect("the scheduler goes on");
+    }
+    eventually("the source to be asked", || asked.load(std::sync::atomic::Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "one question at a time for a space");
+    // Not stopped in order: the question still waits for its answer.
+}

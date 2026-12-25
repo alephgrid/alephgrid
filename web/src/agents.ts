@@ -11,7 +11,7 @@ import type { BudgetUsage, Direction, ExposureAction, ExposureBudget, ExposureKi
 import type { AgentActivity, AgentConnection, AgentProposal, AgentReadUsage, Label } from "./types";
 import { shortDay, shortStamp } from "./format";
 import { LABELS, labelChip, labelName } from "./labels";
-import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
+import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError, wrong } from "./ui";
 import { recordDialog, recordLine, trustApi } from "./trust";
 import { selectBox } from "./shell/dropdown";
 
@@ -25,12 +25,12 @@ export async function withStepUp<T>(f: () => Promise<T>): Promise<T> {
     if (me?.user && !me.user.sign_in.includes("password")) {
       // Single sign-on: the identity provider asks the person to sign in again, then brings
       // them back here; they repeat the action.
-      const ok = await confirmDialog("Confirm it is you", "Deciding on agent changes needs a recent sign-in. Your identity provider will ask you to sign in again, then bring you back here.", "Continue");
+      const ok = await confirmDialog("Confirm it is you", "This needs a recent sign-in. Your identity provider will ask you to sign in again, then bring you back here.", "Continue");
       if (ok) location.assign(withBase(`/api/auth/oidc/start?reauth=1&next=${encodeURIComponent(appPath() + location.search + location.hash)}`));
       throw e;
     }
     const ok = await formDialog("Confirm it is you", [
-      { name: "password", label: "Password", type: "password", hint: "Deciding on agent proposals needs a recent sign-in." },
+      { name: "password", label: "Password", type: "password", hint: "This needs a recent sign-in." },
     ], "Confirm", async (v) => {
       try { await api.reauth(v.password); return null; } catch (err) { return (err as Error).message; }
     });
@@ -83,7 +83,7 @@ async function limitsDialog(c: AgentConnection, done: () => void): Promise<void>
     { name: "mb", label: "Megabytes per day", type: "number", value: c.read_bytes_per_day === undefined ? "" : String(c.read_bytes_per_day / 1e6), hint: "Blank: the server's default. 0: no limit." },
   ], "Save", async (v) => {
     const rows = limitOf(v.rows), bytes = limitOf(v.mb, 1e6);
-    if (rows === undefined || bytes === undefined) return "Budgets are whole numbers of 0 or more, or blank.";
+    if (rows === undefined || bytes === undefined) return wrong(rows === undefined ? "rows" : "mb", "Budgets are whole numbers of 0 or more, or blank.");
     const limits: AgentLimits = { max_label: v.label as Label, read_rows_per_day: rows, read_bytes_per_day: bytes };
     try {
       await withStepUp(() => api.updateAgent(c.id, limits));
@@ -152,13 +152,13 @@ async function budgetForm(c: AgentConnection, workbooks: { id: string; name: str
     { name: "action", label: "Past the limit", type: "select", value: existing?.action ?? "refuse", options: ACTIONS },
   ], existing ? "Save" : "Add budget", async (vals) => {
     const limit = Number(vals.limit), window = Number(vals.window);
-    if (!Number.isFinite(limit) || limit <= 0) return "The limit is a number above 0.";
-    if (!Number.isInteger(window) || window < 1 || window > 366) return "The window is 1 to 366 days.";
+    if (!Number.isFinite(limit) || limit <= 0) return wrong("limit", "The limit is a number above 0.");
+    if (!Number.isInteger(window) || window < 1 || window > 366) return wrong("window", "The window is 1 to 366 days.");
     let figure = vals.figure.trim();
     if (vals.kind === "figure" && figure) {
       // People name the figure; the server keeps its id.
       const found = (await figuresApi.list(vals.workbook).catch(() => [])).find((f) => f.id === figure || f.name.toLowerCase() === figure.toLowerCase());
-      if (!found) return `There is no key figure named “${figure}” in that workbook. Pin it under Checks and locks first.`;
+      if (!found) return wrong("figure", `There is no key figure named “${figure}” in that workbook. Pin it under Checks and locks first.`);
       figure = found.id;
     }
     const b: ExposureBudget = {
@@ -400,7 +400,7 @@ async function headlessDialog(space: SpaceListing, done: () => void, show: (n: H
     { name: "dpop", label: "Require key-bound tokens (yes/no)", value: "no", hint: "The agent then proves it holds the key with each token request and each call: a DPoP proof (RFC 9449) or a signed request (RFC 9421). A stolen token is useless without its key." },
   ], "Create", async (v) => {
     let jwk: unknown;
-    try { jwk = JSON.parse(v.jwk); } catch { return "The public key must be a JSON object (a JWK)."; }
+    try { jwk = JSON.parse(v.jwk); } catch { return wrong("jwk", "The public key must be a JSON object (a JWK)."); }
     try {
       const out = await withStepUp(() => api.createKeyClient({
         name: v.name.trim(), space: space.id, days: Number(v.days) || 90, jwk,

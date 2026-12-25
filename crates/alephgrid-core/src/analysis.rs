@@ -13,7 +13,7 @@ use ts_rs::TS;
 pub const OUTPUT_ROWS: usize = 500;
 const COPY_ROWS: usize = 10_000;
 const ANALYSES: &str = "analyses";
-const PRESENTATIONS: &str = "presentations";
+pub(crate) const PRESENTATIONS: &str = "presentations";
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum Aggregate {
@@ -139,6 +139,26 @@ pub struct Presentation {
     pub frozen: u8,
     pub formats: BTreeMap<String, DisplayFormat>,
     pub rules: Vec<ColorRule>,
+    /// Text formats by column: bold, italic, underline, strikethrough, colours, alignment and
+    /// wrapping (see `tablelook.rs`, as for the rest).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<BTreeMap<String, crate::CellStyle>>")]
+    pub styles: BTreeMap<String, crate::CellStyle>,
+    /// Colour rules of columns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<crate::tablelook::ColumnColorRule>>")]
+    pub colors: Vec<crate::tablelook::ColumnColorRule>,
+    /// The row of totals, by column. It is shown while it names one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<BTreeMap<String, crate::tablelook::TotalKind>>")]
+    pub totals: BTreeMap<String, crate::tablelook::TotalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub style: Option<crate::tablelook::TableStyle>,
+    /// The first column in bold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub bold_first: bool,
 }
 pub(crate) fn read_meta<T: serde::de::DeserializeOwned + Default>(conn: &duckdb::Connection, key: &str) -> Result<T> {
     match storage::meta_get(conn, key)? {
@@ -168,6 +188,7 @@ pub(crate) fn presentation(db: &Db, table: &str) -> Result<Presentation> {
     }
     p.formats.retain(|n, _| valid.contains(n.as_str()));
     p.rules.retain(|r| valid.contains(r.column.as_str()));
+    crate::tablelook::retain(&mut p, &valid);
     Ok(p)
 }
 pub(crate) fn column(db: &Db, table: &str, name: &str) -> Result<Column> {
@@ -496,9 +517,8 @@ impl Workbook {
                     bail!("invalid conditional format");
                 }
             }
-            let mut all: BTreeMap<String, Presentation> = read_meta(&wb.conn, PRESENTATIONS)?;
-            all.insert(table.into(), p.clone());
-            save_meta(&wb.conn, PRESENTATIONS, &all)?;
+            crate::tablelook::check(&wb.db(), table, &p)?;
+            wb.put_look(table, &p)?;
             Ok(p)
         })
     }

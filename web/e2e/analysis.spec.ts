@@ -22,7 +22,7 @@ test("no-SQL gate: import, join, summarize, chart, save and reopen", async ({ pa
   await getFile(page, { name: "people.csv", mimeType: "text/csv", buffer: Buffer.from("id,name\n1,Ada\n1,Grace\n2,Lin\n") });
   await page.getByRole("dialog", { name: "Get data" }).getByRole("button", { name: "Add to workbook", exact: true }).click();
   await expect(page.getByRole("tab", { name: /people/ })).toBeVisible();
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const d = pane(page);
   // A side pane, not a modal: the grid stays usable beside it.
   await expect(d).toBeVisible();
@@ -59,7 +59,7 @@ test("no-SQL gate: import, join, summarize, chart, save and reopen", async ({ pa
   await d.getByRole("textbox", { name: "Analysis name" }).fill("Revenue by person");
   await d.getByRole("button", { name: "Save", exact: true }).click();
   await expect(d.getByRole("status")).toContainText("Saved");
-  await page.reload(); await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await page.reload(); await menuCommand(page, "Data", /^Analyze…/);
   await choose(pane(page).getByRole("combobox", { name: "Open a saved analysis" }), "Revenue by person");
   await expect(pane(page).getByRole("status")).toContainText("3 rows");
   const ws = await server.connect(wb); await ws.call("sql_change", { sql: "UPDATE joined SET left_amount=left_amount*2" }); ws.close();
@@ -68,7 +68,7 @@ test("no-SQL gate: import, join, summarize, chart, save and reopen", async ({ pa
   await expect(results(page).locator("table.result-table tbody tr").first()).toContainText("60");
   expect((await new AxeBuilder({ page }).include(".analyze-pane").analyze()).violations).toEqual([]);
   const schemaWriter = await server.connect(wb); await schemaWriter.call("drop_column", { table: "joined", name: "right_name" }); schemaWriter.close();
-  await page.reload(); await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await page.reload(); await menuCommand(page, "Data", /^Analyze…/);
   await choose(pane(page).getByRole("combobox", { name: "Open a saved analysis" }), "Revenue by person");
   // U.11a: a refusal is the pane's alert, not its status line.
   await expect(pane(page).getByRole("alert")).toContainText("unknown column");
@@ -80,7 +80,7 @@ test("pivot values are picked from the column, and charts stay bounded", async (
   await page.goto(`${server.url}/w/${wb}`);
   // Opening the table brings its tools into the toolbar, which moves Analyze: click it after.
   await expect(page.getByRole("grid", { name: "Sheet many" })).toBeVisible();
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const d = pane(page);
   const rows = d.getByRole("region", { name: "Rows" });
   await expect(rows).toContainText("category");
@@ -179,13 +179,15 @@ test("find bar: a preview right after typing keeps its count", async ({ page }) 
 test("presentation persists, preserves exact display and freezes hit testing", async ({ page }) => {
   const wb = await server.createWorkbook("Presentation"); const ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "data", sql: "SELECT 9007199254740993.145::DECIMAL(22,3) AS amount, DATE '2024-02-29' AS day, TIMESTAMP '2024-01-01 23:30:00' AS stamp, 'text' AS label, 1 AS a, 2 AS b, 3 AS c, 4 AS d, 5 AS e, 6 AS f, 7 AS g" });
-  await page.goto(`${server.url}/w/${wb}`); await expect(page.locator(".cell-ref")).toHaveText("A2"); await menuCommand(page, "Format", "Format columns of the table…");
-  const d = page.getByRole("dialog", { name: "Table presentation" });
-  await choose(d.getByRole("combobox", { name: "Format amount", exact: true }), "number");
-  await choose(d.getByRole("combobox", { name: "Display locale" }), "de-DE"); await choose(d.getByRole("combobox", { name: "Display timezone" }), "Asia/Kolkata");
-  await choose(d.getByRole("combobox", { name: "Format day", exact: true }), "date"); await choose(d.getByRole("combobox", { name: "Format stamp", exact: true }), "datetime");
-  await d.getByRole("checkbox", { name: "Hide label", exact: true }).check(); await d.getByRole("spinbutton", { name: "Frozen columns" }).fill("1");
-  await d.getByRole("button", { name: "Save presentation" }).click(); await expect(d).not.toBeVisible();
+  // Frozen columns are set in the View menu now; the dialog keeps the number it finds.
+  await ws.call("save_presentation", { table: "data", presentation: { ...await ws.call("presentation", { table: "data" }), frozen: 1 } });
+  await page.goto(`${server.url}/w/${wb}`); await expect(page.locator(".cell-ref")).toHaveText("A2"); await menuCommand(page, "Format", "Column formats…");
+  const d = page.getByRole("dialog", { name: "Column formats" });
+  await choose(d.getByRole("combobox", { name: "Format amount", exact: true }), "Number");
+  await choose(d.getByRole("combobox", { name: "Language and region" }), "German (Germany)"); await choose(d.getByRole("combobox", { name: "Time zone" }), "Kolkata");
+  await choose(d.getByRole("combobox", { name: "Format day", exact: true }), "Date"); await choose(d.getByRole("combobox", { name: "Format stamp", exact: true }), "Date and time");
+  await d.getByRole("checkbox", { name: "Show label", exact: true }).uncheck();
+  await d.getByRole("button", { name: "Save", exact: true }).click(); await expect(d).not.toBeVisible();
   await expect(page.getByRole("gridcell")).toHaveText("9.007.199.254.740.993,15"); await page.reload();
   await expect(page.getByRole("gridcell")).toHaveText("9.007.199.254.740.993,15");
   const grid = page.locator(".grid-host"); await grid.focus(); await page.keyboard.press("ArrowRight"); await expect(page.getByRole("gridcell")).toHaveText("29.02.2024");
@@ -229,7 +231,7 @@ test("F.11: a report with totals, a line chart, drill-down and a sliced dashboar
   const wb = await server.createWorkbook("Reports"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "orders", sql: "SELECT * FROM (VALUES (1, 'West', 100), (2, 'East', 50), (3, 'West', 25)) v(id, region, amount)" });
   await page.goto(`${server.url}/w/${wb}`);
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const d = pane(page);
   await choose(d.getByRole("combobox", { name: "Source table", exact: true }), "orders");
   await expect(d.getByRole("region", { name: "Rows" })).toContainText("region");
@@ -259,7 +261,7 @@ test("F.11: a report with totals, a line chart, drill-down and a sliced dashboar
   await d.getByRole("button", { name: "Close Analyze" }).click();
   await expect(d).toBeHidden();
   // A dashboard sliced to East, from lists.
-  await menuCommand(page, "Data", "Dashboards…");
+  await menuCommand(page, "Tools", "Dashboards");
   const b = page.getByRole("dialog", { name: "Dashboards" });
   await b.getByRole("group", { name: "Analyses on the dashboard" }).getByRole("checkbox", { name: "Revenue by region" }).check();
   await choose(b.getByRole("combobox", { name: "Slicer table" }), "orders");

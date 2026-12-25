@@ -46,8 +46,16 @@ executors:
       image: ubuntu-2404:current
     resource_class: large
 
+# Caches. A job of any branch can write a cache under any key, so a release takes nothing from the
+# shared ones: its npm packages and crates come from the registries, checked against the lock
+# files. Its test jobs share a cargo cache of their own pipeline. The jobs that make what is
+# published (release-*) restore no cache at all.
 commands:
   rust-setup:
+    parameters:
+      cache:
+        type: boolean
+        default: true
     steps:
       - run:
           name: Install Rust (version from rust-toolchain.toml)
@@ -57,18 +65,40 @@ commands:
             source "$HOME/.cargo/env"
             rustup toolchain install   # reads rust-toolchain.toml; a no-op once installed
             rustc --version
-      - restore_cache:
-          keys:
-            - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
-            - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-
+      - when:
+          condition:
+            and: [<< parameters.cache >>, << pipeline.parameters.run_release >>]
+          steps:
+            - restore_cache:
+                keys:
+                  - release-cargo-<< pipeline.id >>-{{ arch }}
+      - when:
+          condition:
+            and:
+              - << parameters.cache >>
+              - not: << pipeline.parameters.run_release >>
+          steps:
+            - restore_cache:
+                keys:
+                  - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
+                  - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-
   rust-save:
     steps:
-      - save_cache:
-          key: v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
-          paths:
-            - ~/.cargo/registry
-            - ~/.cargo/git
-            - target
+      - when:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - save_cache:
+                key: release-cargo-<< pipeline.id >>-{{ arch }}
+                paths: &cargo-cache
+                  - ~/.cargo/registry
+                  - ~/.cargo/git
+                  - target
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - save_cache:
+                key: v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
+                paths: *cargo-cache
   python-sandbox:
     steps:
       - run:
@@ -95,19 +125,25 @@ jobs:
     executor: node
     steps:
       - checkout
-      - restore_cache:
-          keys:
-            - v1-npm-{{ checksum "web/package-lock.json" }}
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - restore_cache:
+                keys:
+                  - v1-npm-{{ checksum "web/package-lock.json" }}
       - run:
           name: Install
           working_directory: web
           command: npm ci
           environment:
             PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-      - save_cache:
-          key: v1-npm-{{ checksum "web/package-lock.json" }}
-          paths:
-            - ~/.npm
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - save_cache:
+                key: v1-npm-{{ checksum "web/package-lock.json" }}
+                paths:
+                  - ~/.npm
       - run:
           name: Type check and bundle
           working_directory: web
@@ -346,6 +382,15 @@ jobs:
             [ "$v" = "$cargo_v" ] || { echo "release_version $v is not Cargo.toml's $cargo_v"; exit 1; }
             [ "${CIRCLE_TAG:-}" = "v$v" ] || { echo "run the release on tag v$v (this is '${CIRCLE_TAG:-no tag}')"; exit 1; }
             grep -q "^## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+      - run:
+          name: The tagged commit is on main
+          command: |
+            # What is on main went through a reviewed pull request; a tag can name any commit.
+            # This file comes from the tag too, so the check stops a mistake, not a person who
+            # may push tags: the settings in docs/RELEASING.md ("Once: who can release") do that.
+            if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow origin; fi
+            git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            git merge-base --is-ancestor HEAD refs/remotes/origin/main || { echo "$(git rev-parse HEAD) is not on main: not releasing it"; exit 1; }
 
   release-linux:
     parameters:
@@ -437,7 +482,8 @@ jobs:
     executor: vm
     steps:
       - checkout
-      - rust-setup
+      - rust-setup:
+          cache: false
       - node-setup
       - run:
           name: CycloneDX SBOMs (cargo-cyclonedx 0.5.9, npm sbom)
@@ -527,12 +573,14 @@ jobs:
       - attach_workspace:
           at: .
       - run:
-          name: npm packages (platform packages first), skipping only our own earlier publish
+          name: npm packages (platform packages, wait, then the launcher), skipping only our own earlier publish
+          no_output_timeout: 20m
           command: |
             v="<< pipeline.parameters.release_version >>"
             node tools/release/npm.mjs "$v" dist npm-out
             echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN:?set NPM_TOKEN in the release context}" > ~/.npmrc
-            for d in npm-out/cli-* npm-out/alephgrid; do
+            publish() {
+              local d=$1 name published local
               name=$(node -p "require('./$d/package.json').name")
               # A version already on npm is skipped only if it is exactly this package (a
               # re-run). Anything else under that name and version (someone else's upload)
@@ -540,12 +588,20 @@ jobs:
               published=$(npm view "$name@$v" dist.integrity 2>/dev/null || true)
               if [ -n "$published" ]; then
                 local=$(cd "$d" && npm pack --dry-run --json 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].integrity))')
-                if [ "$published" = "$local" ]; then echo "$name@$v is already published (same contents)"; continue; fi
+                if [ "$published" = "$local" ]; then echo "$name@$v is already published (same contents)"; return; fi
                 echo "$name@$v is on npm with other contents ($published, this build is $local): not publishing on top of it" >&2
                 exit 1
               fi
               (cd "$d" && npm publish --access public)
+            }
+            platforms=()
+            for d in npm-out/cli-*; do
+              publish "$d"
+              platforms+=("$(node -p "require('./$d/package.json').name")")
             done
+            # The launcher goes last, once npm serves every package it depends on.
+            node tools/release/npm_wait.mjs "$v" "${platforms[@]}"
+            publish npm-out/alephgrid
 
   release-pypi:
     docker:
@@ -561,8 +617,8 @@ jobs:
             v="<< pipeline.parameters.release_version >>"
             export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)   # same commit, same wheel bytes
             python3 tools/release/pypi.py "$v" dist pypi-out
-            # Pinned; update deliberately in its own pull request (docs/CI.md, "Release safety").
-            python3 -m pip install -q twine==7.0.0
+            # twine and all it depends on, by hash; update in its own pull request (docs/CI.md, "Release safety").
+            python3 -m pip install -q --require-hashes --only-binary :all: -r tools/release/pypi-requirements.txt
             python3 -m twine check --strict pypi-out/*.whl
             upload=()
             for w in pypi-out/*.whl; do

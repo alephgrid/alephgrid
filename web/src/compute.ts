@@ -168,7 +168,7 @@ export function waitForCompute(workbook: string, host: HTMLElement, leave: () =>
 export function pausedText(s: RuntimeStatus | null): string {
   const idle = s ? minutes(s.policy.idle_timeout_ms) : "a while";
   const kept = s ? ` (${bytes(s.storage_bytes)} on disk)` : "";
-  return `This workbook was closed after ${idle} without use, to free memory. Everything is saved${kept}. Opening it again takes a moment.`;
+  return `This workbook was closed to free memory: it was not used for ${idle}, or the server needed room for another workbook. Everything is saved${kept}. Opening it again takes a moment.`;
 }
 
 /**

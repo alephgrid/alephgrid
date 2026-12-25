@@ -100,6 +100,22 @@ fn reconcile_link(state: &Shared, workbook: &str, link: &str) {
     });
 }
 
+/// What a partial revert's attempt holds in place of the digest of the rows it writes. Its
+/// marker or transaction at the source says that a part was taken back, never all of it.
+const PARTIAL: &str = "partial";
+
+/// Whether an attempt to revert this changeset in part may have reached the source (it is open,
+/// or committed there and not here).
+fn partly_reverted_at_source(state: &Shared, workbook: &str, changeset: &str) -> Result<bool> {
+    state.auth.store.txn(|c| {
+        Ok(c.query_row(
+            "SELECT count(*) FROM source_writebacks WHERE workbook = ? AND changeset = ? AND kind = 'revert' AND rows_digest = ? AND status NOT IN ('applied', 'aborted')",
+            params![workbook, changeset, PARTIAL],
+            |r| r.get::<_, i64>(0),
+        )? > 0)
+    })
+}
+
 /// Open attempts of a changeset (`kind` apply or revert) with their source transaction ids.
 fn open_attempts(state: &Shared, workbook: &str, changeset: &str, kind: &str) -> Result<Vec<(String, Option<String>)>> {
     state.auth.store.txn(|c| {
@@ -411,6 +427,9 @@ pub fn revert(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &
     let space = state.workbook_space(workbook)?;
     let connection = sources::connection_of(state, &space, &link.connection)?;
     let w = Writeback { link, connection };
+    if partly_reverted_at_source(state, workbook, id)? {
+        bail!(crate::auth::conflict("a part of this change may have been taken back at the source already, and the workbook does not have it; refresh the table, then propose the opposite change for the rest"));
+    }
     let mut target = write_target(state, wb, &w)?;
     let attempt = crate::auth::random_id();
     begin(state, &attempt, workbook, id, "revert", &w, actor, Some(&rows_digest(&inverse(&rows))))?;
@@ -512,12 +531,15 @@ pub fn revert_plan(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, 
 /// changeset, the plan and the source's record.
 pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &str, wb: &mut Workbook, id: &str, actor: &str, digest: &str) -> Result<(Changeset, alephgrid_core::RevertPlan, Option<Value>)> {
     let Some(x) = written_back(state, workbook, wb, id)? else {
-        return wb.revert_changeset_partial(id, actor, digest, &[], None, None);
+        let left = usage_left(state, workbook, wb, id, &[], None);
+        let done = wb.revert_changeset_partial(id, actor, digest, &[], None, None)?;
+        give_back_part(state, &done.0, &left);
+        return Ok(done);
     };
     let mut target = write_target(state, wb, &x.w)?;
     let moved = rt.block_on(moved_at_source(&mut target, &x.rows))?;
     let attempt = crate::auth::random_id();
-    begin(state, &attempt, workbook, id, "revert", &x.w, actor, None)?;
+    begin(state, &attempt, workbook, id, "revert", &x.w, actor, Some(PARTIAL))?;
     let (st, att, wbid, csid, table, handle, conn_id, rows, key) =
         (state.clone(), attempt.clone(), workbook.to_string(), id.to_string(), x.w.link.qualified(), rt.clone(), x.w.connection.id.clone(), x.rows.clone(), x.rows.key.clone());
     #[allow(clippy::type_complexity)]
@@ -542,8 +564,10 @@ pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &st
         })
     });
     let exclude = alephgrid_core::ExcludeKeys { columns: &x.key_columns, keys: &moved };
+    let left = usage_left(state, workbook, wb, id, &x.key_columns, Some(&exclude));
     match wb.revert_changeset_partial(id, actor, digest, &x.key_columns, Some(&exclude), Some(commit)) {
         Ok((cs, plan, source)) => {
+            give_back_part(state, &cs, &left);
             let mut v = source.unwrap_or(Value::Null);
             v["source"] = json!(x.w.writes_to());
             v["attempt"] = json!(attempt);
@@ -565,6 +589,32 @@ pub fn revert_partial(state: &Shared, rt: &tokio::runtime::Handle, workbook: &st
             }
             Err(e)
         }
+    }
+}
+
+/// What the changeset would still use of its agent's exposure budgets after a partial revert now
+/// (exposure.rs). Empty when it cannot be worked out: then all of it stays counted.
+fn usage_left(state: &Shared, workbook: &str, wb: &Workbook, id: &str, key_columns: &[String], exclude: Option<&alephgrid_core::ExcludeKeys>) -> Vec<alephgrid_core::ValuationResult> {
+    let work = || -> Result<Vec<alephgrid_core::ValuationResult>> {
+        let Some(cs) = wb.changeset(id)? else { return Ok(Vec::new()) };
+        let owners = super::exposure::owners_of_proposer(&state.auth.store, &cs.proposer)?;
+        let budgets = super::exposure::budgets_of(&state.auth.store, &owners)?;
+        wb.valuations_left(id, key_columns, exclude, &super::exposure::valuations(&budgets, workbook))
+    };
+    work().unwrap_or_else(|e| {
+        tracing::warn!(workbook, changeset = id, "what a partial revert gives back of the exposure budgets is not known, so all of it stays counted: {e:#}");
+        Vec::new()
+    })
+}
+
+/// Give back to the budgets the part of a changeset that a partial revert took back. One
+/// reverted whole gives everything back with its state.
+fn give_back_part(state: &Shared, cs: &Changeset, left: &[alephgrid_core::ValuationResult]) {
+    if cs.state != "partly_reverted" || left.is_empty() {
+        return;
+    }
+    if let Err(e) = super::exposure::keep_left(&state.auth.store, &cs.id, left) {
+        tracing::warn!(changeset = %cs.id, "a partial revert could not give back its part of the exposure budgets: {e:#}");
     }
 }
 
@@ -624,12 +674,71 @@ struct OpenIntent {
 /// workbook's write lane after the original apply.
 pub const ASK_IN_DOUBT_AFTER_MS: u64 = 60 * 1000;
 
+/// How long a source may take to say what became of one intent. The source is not trusted to
+/// keep its own limits.
+const ASK_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Intents of one space asked about in one pass.
+const PER_SPACE: usize = 5;
+/// An intent that could not be settled is asked about again after this long, then after twice
+/// as long each time, up to [`ASK_AGAIN_MAX_MS`].
+const ASK_AGAIN_MS: u64 = 30 * 1000;
+const ASK_AGAIN_MAX_MS: u64 = 60 * 60 * 1000;
+
+/// What the reconciler of this process is doing: the spaces it is busy with, and the intents
+/// that wait before they are asked about again (tries, not before). A restart asks at once.
+#[derive(Default)]
+pub struct Settling {
+    busy: std::sync::Mutex<std::collections::HashSet<String>>,
+    waiting: std::sync::Mutex<std::collections::HashMap<String, (u32, u64)>>,
+}
+
+/// A space the reconciler works on, until dropped.
+struct Busy(std::sync::Arc<Settling>, String);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+    }
+}
+
+impl Settling {
+    /// What to ask about now, of all `open` intents (oldest first): a few of each space that is
+    /// not being worked on, without those that wait. So neither a space nor an intent that
+    /// cannot be settled takes the place of another.
+    fn pick(self: &std::sync::Arc<Self>, open: Vec<OpenIntent>, now: u64) -> Vec<(Busy, Vec<OpenIntent>)> {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let known: std::collections::HashSet<&str> = open.iter().map(|i| i.attempt.as_str()).collect();
+        waiting.retain(|a, _| known.contains(a.as_str()));
+        let mut spaces: std::collections::BTreeMap<String, Vec<OpenIntent>> = Default::default();
+        for it in open {
+            if waiting.get(&it.attempt).is_some_and(|(_, at)| *at > now) {
+                continue;
+            }
+            let of = spaces.entry(it.space.clone()).or_default();
+            if of.len() < PER_SPACE {
+                of.push(it);
+            }
+        }
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        spaces.into_iter().filter(|(space, _)| busy.insert(space.clone())).map(|(space, its)| (Busy(self.clone(), space), its)).collect()
+    }
+
+    /// `attempt` could not be settled at `now`.
+    fn wait(&self, attempt: &str, now: u64) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let (tries, at) = waiting.entry(attempt.to_string()).or_default();
+        *at = now + (ASK_AGAIN_MS << (*tries).min(16)).min(ASK_AGAIN_MAX_MS);
+        *tries += 1;
+    }
+}
+
+/// Open intents old enough to ask about, the oldest first.
 fn stale_intents(state: &Shared, before: u64) -> Result<Vec<OpenIntent>> {
     let in_doubt = crate::auth::now_ms().saturating_sub(ASK_IN_DOUBT_AFTER_MS);
     state.auth.store.txn(|c| {
         let mut s = c.prepare(
             "SELECT attempt, workbook, changeset, kind, link_id, connection_id, space_id, actor, source_txid, source_table FROM source_writebacks
-             WHERE status = 'intent' AND (started_at < ? OR (source_txid IS NOT NULL AND started_at < ?)) ORDER BY started_at LIMIT 20",
+             WHERE status = 'intent' AND (started_at < ? OR (source_txid IS NOT NULL AND started_at < ?)) ORDER BY started_at",
         )?;
         let r = s.query_map(params![before as i64, in_doubt as i64], |r| {
             Ok(OpenIntent {
@@ -730,23 +839,45 @@ async fn reopen(state: &Shared, it: &OpenIntent, to: &str, reason: &str) {
 }
 
 /// Settle open write-back intents older than [`SETTLE_AFTER_MS`] (run with the refresh
-/// schedule, so also soon after a start).
+/// schedule, so also soon after a start). Each space is worked on by itself, in the background:
+/// a source that does not answer holds up neither the schedule nor another space.
 pub async fn settle(state: &Shared) {
     let st = state.clone();
     let open = match tokio::task::spawn_blocking(move || stale_intents(&st, crate::auth::now_ms().saturating_sub(SETTLE_AFTER_MS))).await {
         Ok(Ok(v)) => v,
         _ => return,
     };
-    for it in open {
-        let status = match ask(state, &it).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("cannot settle write-back attempt {} yet: {e:#}", it.attempt);
-                continue;
+    for (busy, its) in state.settling.pick(open, crate::auth::now_ms()) {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _busy = busy;
+            for it in its {
+                if state.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                settle_one(&state, it).await;
             }
-        };
-        match status {
-            CommitStatus::InProgress => {}
+        });
+    }
+}
+
+async fn settle_one(state: &Shared, it: OpenIntent) {
+    // An earlier pass may have settled it after the list was read.
+    let (st, attempt) = (state.clone(), it.attempt.clone());
+    let open = tokio::task::spawn_blocking(move || {
+        st.auth.store.txn(|c| Ok(c.query_row("SELECT count(*) FROM source_writebacks WHERE attempt = ? AND status = 'intent'", params![attempt], |r| r.get::<_, i64>(0))? > 0))
+    });
+    if !matches!(open.await, Ok(Ok(true))) {
+        return;
+    }
+    let asked = tokio::time::timeout(ASK_WITHIN, ask(state, &it)).await.unwrap_or_else(|_| Err(anyhow::anyhow!("the source did not answer within {} s", ASK_WITHIN.as_secs())));
+    match asked {
+        Err(e) => {
+            tracing::debug!("cannot settle write-back attempt {} yet: {e:#}", it.attempt);
+            state.settling.wait(&it.attempt, crate::auth::now_ms());
+        }
+        Ok(status) => match status {
+            CommitStatus::InProgress => state.settling.wait(&it.attempt, crate::auth::now_ms()),
             CommitStatus::Aborted => {
                 let s2 = state.clone();
                 let a = it.attempt.clone();
@@ -821,13 +952,49 @@ pub async fn settle(state: &Shared) {
                 }
                 settled_receipt(state, &it, if recorded { "committed_recorded" } else { "committed_unreconciled" }, finished.unwrap_or_else(|e| json!({ "error": format!("{e:#}") })));
             }
-        }
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn intent(space: &str, attempt: &str) -> OpenIntent {
+        let s = |x: &str| x.to_string();
+        OpenIntent { attempt: s(attempt), workbook: s("w"), changeset: s("c"), kind: s("apply"), link: s("l"), connection: s("x"), space: s(space), actor: s("a"), txid: None, table: s("t") }
+    }
+
+    #[test]
+    fn intents_that_cannot_be_settled_do_not_keep_others_waiting() {
+        let settling = std::sync::Arc::new(Settling::default());
+        // Thirty old ones of one space, then a newer one of the same space and one of another.
+        let open = || (0..30).map(|i| intent("s1", &format!("old{i}"))).chain([intent("s1", "new"), intent("s2", "other")]).collect::<Vec<_>>();
+        let names = |p: &[(Busy, Vec<OpenIntent>)], space: &str| p.iter().filter(|(b, _)| b.1 == space).flat_map(|(_, v)| v.iter().map(|i| i.attempt.clone())).collect::<Vec<_>>();
+        let first = settling.pick(open(), 0);
+        assert_eq!(names(&first, "s2"), ["other"], "each space has its own place");
+        assert_eq!(names(&first, "s1").len(), PER_SPACE);
+        // While a source keeps the pass over s1 waiting, s2 goes on.
+        let (slow, rest): (Vec<_>, Vec<_>) = first.into_iter().partition(|(b, _)| b.1 == "s1");
+        drop(rest);
+        let second = settling.pick(open(), 0);
+        assert!(names(&second, "s1").is_empty() && names(&second, "s2").len() == 1);
+        drop((slow, second));
+        // Each one that fails steps back, so the newest is reached.
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            let picked = names(&settling.pick(open(), 0), "s1");
+            picked.iter().for_each(|a| settling.wait(a, 0));
+            seen.extend(picked);
+        }
+        assert!(seen.contains(&"new".to_string()), "{seen:?}");
+        // They come back, later each time, and are forgotten once settled.
+        assert_eq!(names(&settling.pick(open(), ASK_AGAIN_MS), "s1")[0], "old0");
+        settling.wait("old0", ASK_AGAIN_MS);
+        assert_eq!(names(&settling.pick(open(), 2 * ASK_AGAIN_MS), "s1")[0], "old1");
+        settling.pick(vec![], 0);
+        assert!(settling.waiting.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn rows_kept_in_a_file_by_an_earlier_version_still_read() {

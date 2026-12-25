@@ -26,7 +26,7 @@ use crate::auth::store::AgentConnection;
 use crate::auth::{Cap, Principal, SpaceRole};
 use crate::sched::Class;
 use crate::state::{Shared, Work};
-use alephgrid_core::{ChangeOp, Changeset, NewChangeset};
+use alephgrid_core::{ChangeOp, Changeset, Hiding, NewChangeset};
 
 use super::policy::{self, Approval, Facts, Route, RuleAction};
 
@@ -131,6 +131,15 @@ pub fn view(workbook: &str, cs: &Changeset) -> Value {
         "created_at": cs.created_at,
         "review_link": format!("/w/{workbook}?changeset={}", cs.id),
     })
+}
+
+/// [`view`] for an agent, or for a person who only reads: without formulas once a sheet hides any.
+fn view_for_readers(wb: &alephgrid_core::Workbook, workbook: &str, cs: &Changeset, hiding: Hiding) -> Value {
+    let mut v = view(workbook, cs);
+    if hiding == Hiding::Every || hiding == Hiding::Hidden && wb.has_hidden_formulas().unwrap_or(true) {
+        super::protection::without_formulas(&mut v);
+    }
+    v
 }
 
 /// Whether an operation runs SQL that someone wrote: refused, like the SQL console, while
@@ -303,8 +312,11 @@ pub async fn propose(state: &Shared, conn: &AgentConnection, workbook: &str, p: 
         }
         // Evidence that moved since it was read refuses the proposal: nothing is recorded.
         let premises = super::premises::at_proposal(&st, &wb_id, wb, &premises)?;
-        // Amounts may be named to the agent only when nothing is masked for it.
-        let numbers = wb.reader()?.masking_for(label)?.is_empty();
+        // Amounts may be named to the agent only when nothing is masked for it, column or cell.
+        let numbers = {
+            let r = wb.reader()?;
+            r.masking_for(label)?.is_empty() && !r.sheet_ranges_masked(label)?
+        };
         // A linked table with write-back on (E2): the preview also collects every row the
         // change would write to the source, so the source's rules refuse it here, not later.
         let writeback = super::sources::writeback_for(&st, &wb_id, wb, &op)?;
@@ -522,7 +534,7 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
     let w = workbook.to_string();
     let (mut v, cs) = on_workbook(state, workbook, Class::Interactive, move |wb| {
         let cs = wb.changeset(&id2)?.filter(|c| c.proposer == who).ok_or_else(|| crate::auth::not_found("no such changeset"))?;
-        Ok((view(&w, &cs), cs))
+        Ok((view_for_readers(wb, &w, &cs, Hiding::Hidden), cs))
     })
     .await?;
     // Outcome unknown (intents.rs): agents must not propose it again; nothing is resent.
@@ -560,11 +572,11 @@ pub async fn status(state: &Shared, conn: &AgentConnection, workbook: &str, id: 
 }
 
 /// Changesets in a workbook: all of them for people, the agent's own for agents.
-pub async fn list(state: &Shared, workbook: &str, proposer: Option<String>, filter: Option<String>) -> Result<Value> {
+pub async fn list(state: &Shared, workbook: &str, proposer: Option<String>, filter: Option<String>, hiding: Hiding) -> Result<Value> {
     let w = workbook.to_string();
     on_workbook(state, workbook, Class::Interactive, move |wb| {
         let all = wb.changesets(filter.as_deref(), proposer.as_deref())?;
-        Ok(json!(all.iter().map(|c| view(&w, c)).collect::<Vec<_>>()))
+        Ok(json!(all.iter().map(|c| view_for_readers(wb, &w, c, hiding)).collect::<Vec<_>>()))
     })
     .await
 }
@@ -1373,20 +1385,29 @@ pub mod routes {
     /// `GET /api/workbooks/{id}/changesets[?state=pending]`
     pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
         let (s, pp, w) = (state.clone(), p.clone(), id.clone());
-        crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View).map(|_| ())).await?;
-        Ok(Json(super::list(&state, &id, None, q.state).await?))
+        let hiding = crate::http::blocking(move || {
+            let (_, role) = s.require_workbook(&pp, &w, Cap::View)?;
+            s.hiding_from(&pp, &w, role)
+        })
+        .await?;
+        Ok(Json(super::list(&state, &id, None, q.state, hiding).await?))
     }
 
     /// `GET /api/workbooks/{id}/changesets/{changeset}`, with the approval rule that applies
     /// now and the approvals so far.
     pub async fn get(State(state): State<Shared>, Extension(p): Extension<Principal>, Path((id, cs)): Path<(String, String)>) -> ApiResult<Json<Value>> {
         let (s, pp, w) = (state.clone(), p.clone(), id.clone());
-        let (space, _) = crate::http::blocking(move || s.require_workbook(&pp, &w, Cap::View)).await?;
+        let (space, hiding) = crate::http::blocking(move || {
+            let (space, role) = s.require_workbook(&pp, &w, Cap::View)?;
+            let hiding = s.hiding_from(&pp, &w, role)?;
+            Ok((space, hiding))
+        })
+        .await?;
         let w = id.clone();
         let (mut v, c, link) = super::on_workbook(&state, &id, crate::sched::Class::Interactive, move |wb| {
             let c = wb.changeset(&cs)?.ok_or_else(|| crate::auth::not_found("no such changeset"))?;
             let link = super::super::sources::linked_target(wb, &c.op).ok().flatten();
-            Ok((super::view(&w, &c), c, link))
+            Ok((super::view_for_readers(wb, &w, &c, hiding), c, link))
         })
         .await?;
         // A linked table (E2): whether approving writes to its source, or what was written.

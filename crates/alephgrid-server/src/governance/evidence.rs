@@ -22,8 +22,8 @@
 //!   checkpoints of the period with their public anchors (docs/SECURITY.md, "Tamper evidence").
 //! * `keys/`: the receipt, checkpoint and evidence keys and the root-signed list of keys.
 //! * `manifest.json` (every file with its SHA-256, its Merkle root and its proof up to the
-//!   pack's content id), `manifest.sig.json` (the evidence key's signatures over the manifest's
-//!   SHA-256), `manifest.cose`/`manifest.mldsa.cose` (the same as COSE_Sign1), `README.md` and
+//!   pack's content id), `manifest.sig.json` (the evidence key's and the receipt key's signatures
+//!   over the manifest's SHA-256), `manifest.cose`/`manifest.mldsa.cose` (the same as COSE_Sign1), `README.md` and
 //!   `verify_receipts.py`. The pack is named by its content id (format 2; format 1 packs,
 //!   signed by the receipt key, still verify).
 //!
@@ -750,7 +750,8 @@ fn write_pack(
         if let Some(l) = ledger_key {
             // Signed by the evidence key (Ed25519 and ML-DSA-65), apart from the receipt key.
             let statement = format!("{STATEMENT}{digest}");
-            let sig = l.sign_evidence(&statement)?;
+            // The receipt key signs it too, so that key alone is enough to trust the pack's others.
+            let sig = l.sign_pack(&statement)?;
             w.zip.start_file("manifest.sig.json", options(false))?;
             w.zip.write_all(&serde_json::to_vec_pretty(&sig)?)?;
             // The same as COSE_Sign1 messages over manifest.json (detached payload).
@@ -798,7 +799,7 @@ This archive is the evidence for {what}, from {} to {} (UTC).
 | File | What |
 | --- | --- |
 | `manifest.json` | What the pack covers, counts, notes, its content id, and every other file with its SHA-256, its own Merkle root and its proof |
-| `manifest.sig.json` | The evidence key signs `alephgrid-evidence\n` + the SHA-256 of `manifest.json` (Ed25519 and ML-DSA-65) |
+| `manifest.sig.json` | The evidence key signs `alephgrid-evidence\n` + the SHA-256 of `manifest.json` (Ed25519 and ML-DSA-65). The receipt key signs the same, under `receipts` |
 | `manifest.cose`, `manifest.mldsa.cose` | The same signatures as COSE_Sign1 messages (RFC 9052) over `manifest.json` |
 | `keys/` | The public keys: receipts, checkpoints (`log.pub.json`, with the C2SP verifier key), evidence, and `signing-keys.json`: every key and its use, signed by the root key (SLH-DSA) |
 | `receipts/chain.jsonl` | Every receipt written in the period, in order. Receipts of this scope are in full; others are stubs with only their number, `prev`, `hash`, Ed25519 signature and leaf hash |
@@ -842,7 +843,7 @@ then follow its `proof` to the content id, which the evidence key signs through 
 
 1. **Trust the keys first.** Compare `keys/` with the server's `/.well-known/alephgrid/` documents,
    or with copies you kept earlier, and check `keys/signing-keys.json` against the root key.
-2. **With Alephgrid:** `alephgrid evidence verify <this zip> [--keys signing-keys.json]`. It checks
+2. **With Alephgrid:** `alephgrid evidence verify <this zip> [--keys signing-keys.json | --public-key receipts.pub]`. It checks
    the manifest signatures (Ed25519, ML-DSA-65, COSE), every file and the content id, the receipt
    chain, the range proof against the checkpoint, the checkpoint's signature and the anchors.
    `--only <path>` checks one file alone.
@@ -1177,6 +1178,41 @@ fn key_hex(doc: &Value) -> Option<String> {
     doc["public_key"].as_str().map(str::to_string)
 }
 
+/// The files of a pack that hold keys.
+const KEY_FILES: [&str; 4] = ["keys/receipts.pub.json", "keys/evidence.pub.json", "keys/log.pub.json", "keys/signing-keys.json"];
+
+/// Which key a pack's manifest was found to be signed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignedBy {
+    Receipts,
+    Evidence,
+}
+
+/// Whether the key `given` (a key document with its retired keys, or a hex key) signed this
+/// manifest, as the receipt key or as the evidence key. The manifest names every key file with
+/// its SHA-256, so a key that signed it vouches for the other keys in the pack. Returns the
+/// document of the key that signed. A post-quantum key in that document must have signed too
+/// (packs signed by one key only may predate those signatures).
+fn vouched(given: &Value, sig: &Value, statement: &str) -> Option<(SignedBy, Value)> {
+    let mut docs = vec![given];
+    docs.extend(given["previous"].as_array().into_iter().flatten());
+    let own = if sig["key"] == "evidence" { SignedBy::Evidence } else { SignedBy::Receipts };
+    [(SignedBy::Receipts, &sig["receipts"]), (own, sig)].into_iter().find_map(|(by, s)| {
+        docs.iter().find_map(|d| {
+            let k = key_hex(d).or_else(|| d.as_str().map(str::to_string))?;
+            ledger::verify_statement(&k, statement.as_bytes(), s["sig"].as_str()?).ok()?;
+            if let Some(pq) = d["pq"]["public_key"].as_str() {
+                match s["pq_sig"].as_str() {
+                    Some(h) => alephgrid_auth::pq::verify(&alephgrid_auth::unhex(pq)?, ledger::EVIDENCE_CONTEXT, statement.as_bytes(), &alephgrid_auth::unhex(h)?).then_some(())?,
+                    None if sig["receipts"].is_null() => {}
+                    None => return None,
+                }
+            }
+            Some((by, (*d).clone()))
+        })
+    })
+}
+
 /// Check one file alone against the manifest: its SHA-256, its Merkle root, and its proof up
 /// to the content id. The other files need not be present.
 fn check_one(src: &mut Source, manifest: &Value, name: &str, report: &mut PackReport) -> Result<()> {
@@ -1203,7 +1239,8 @@ fn check_one(src: &mut Source, manifest: &Value, name: &str, report: &mut PackRe
     Ok(())
 }
 
-/// Check a pack: the manifest's signatures (with the keys given, else the pack's own), every
+/// Check a pack: the manifest's signatures (with the keys given, else the pack's own; a single
+/// key given must have signed the manifest, which vouches for the pack's other keys), every
 /// file's SHA-256 and Merkle root and the content id, the receipt chain, the period's receipts
 /// against the log's checkpoint, and the anchors. Packs of format 1 (signed with the receipt key,
 /// before the log existed) are checked as they were made. With `only`, one file alone.
@@ -1211,8 +1248,7 @@ pub fn verify_pack(path: &Path, public: Option<&str>) -> Result<PackReport> {
     verify_pack_with(path, public, None, None)
 }
 
-/// [`verify_pack`] with a trusted key list (`signing-keys.json`, checked against its root key
-/// when `root` is given) and, with `only`, one file alone.
+/// [`verify_pack`] with a trusted key list (`signing-keys.json`) and, with `only`, one file alone.
 pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Value>, only: Option<&str>) -> Result<PackReport> {
     let mut src = Source::open(path)?;
     let mut report = PackReport::default();
@@ -1236,8 +1272,30 @@ pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Val
     let pack_evidence = read_json(&mut src, "keys/evidence.pub.json")?;
     let pack_log = read_json(&mut src, "keys/log.pub.json")?;
     let given = public.map(ledger::key_doc).transpose()?;
+    let digest = sha_hex(&manifest_bytes);
+    let statement = format!("{STATEMENT}{digest}");
+    let pack_sig = src.read("manifest.sig.json")?;
+    // One key given: it must have signed the manifest. The pack's own word for its other keys
+    // is worth nothing, since whoever forges a pack writes that too.
+    let mut signed_by = None;
+    if let (None, Some(g)) = (keys_doc, &given) {
+        let sig = pack_sig.as_deref().map(serde_json::from_slice::<Value>).transpose()?.unwrap_or(Value::Null);
+        signed_by = vouched(g, &sig, &statement);
+        if signed_by.is_none() {
+            report.problems.push("the key you gave did not sign this pack, so the evidence and log keys in it are not proven; a pack made by 0.5.1 or earlier needs --keys (the server's signing-keys.json)".into());
+        }
+        for name in KEY_FILES {
+            let Some(b) = src.read(name)? else { continue };
+            let listed = manifest["files"].as_array().into_iter().flatten().any(|f| f["path"] == name && f["sha256"].as_str() == Some(sha_hex(&b).as_str()));
+            if !listed {
+                report.problems.push(format!("{name} is not the file the manifest names"));
+            }
+        }
+    }
+    let evidence_given = matches!(signed_by, Some((SignedBy::Evidence, _)));
     let (receipts_doc, evidence_doc, log_doc) = match (keys_doc, &given) {
         (Some(k), _) => (k["keys"]["receipts"].clone(), k["keys"]["evidence"].clone(), k["keys"]["checkpoints"].clone()),
+        (None, Some(_)) if evidence_given => (pack_receipts.clone(), pack_evidence.clone(), pack_log.clone()),
         (None, Some(g)) => (g.clone(), pack_evidence.clone(), pack_log.clone()),
         (None, None) => {
             report.notes.push("checked with the keys inside the pack; pass --keys (the server's signing-keys.json) or --public-key to trust them".into());
@@ -1245,7 +1303,8 @@ pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Val
         }
     };
     if let (Some(g), Some(pk)) = (given.as_ref().and_then(|g| key_hex(g).or(g.as_str().map(str::to_string))), key_hex(&pack_receipts)) {
-        if g.trim() != pk {
+        let retired = given.iter().flat_map(|g| g["previous"].as_array().into_iter().flatten()).any(|d| key_hex(d).as_deref() == Some(pk.as_str()));
+        if g.trim() != pk && !retired && !evidence_given {
             report.problems.push("the pack's keys/receipts.pub.json is not the key you gave".into());
         }
     }
@@ -1253,12 +1312,14 @@ pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Val
         report.problems.push("the pack's evidence key is not the one in the key list".into());
     }
     // The manifest's signature: the evidence key from format 2, the receipt key before.
-    let digest = sha_hex(&manifest_bytes);
-    match src.read("manifest.sig.json")? {
+    match pack_sig {
         Some(b) => {
             let sig: Value = serde_json::from_slice(&b)?;
-            let statement = format!("{STATEMENT}{digest}");
-            let signer = if sig["key"] == "evidence" { &evidence_doc } else { &receipts_doc };
+            let signer = match &signed_by {
+                _ if sig["key"] == "evidence" => &evidence_doc,
+                Some((SignedBy::Receipts, d)) => d,
+                _ => &receipts_doc,
+            };
             if sig["statement"].as_str() != Some(statement.as_str()) {
                 report.problems.push("manifest.sig.json signs another manifest".into());
             } else {
@@ -1352,6 +1413,24 @@ pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Val
                 }
                 Err(e) => report.problems.push(format!("receipts: {e:#}")),
             }
+            // Every key rotation carries the root key's signature. The root keys are those of
+            // the list given, else of the list in the pack (vouched for with the other keys).
+            let list = match keys_doc {
+                Some(k) => k.clone(),
+                None => read_json(&mut src, "keys/signing-keys.json")?,
+            };
+            let mut roots = crate::governance::signing::roots_of(&list);
+            let rotations: Vec<&ChainEntry> = segment.iter().filter(|e| e.kind.as_deref() == Some("key")).collect();
+            if roots.is_empty() && !rotations.is_empty() {
+                report.notes.push("the pack has no list of keys, so the root key's signatures on its key rotations were not checked".into());
+            }
+            let known = !roots.is_empty();
+            for e in rotations.into_iter().filter(|_| known) {
+                match crate::governance::signing::check_rotation_receipt(e.seq, e.body.as_deref().unwrap_or(""), &mut roots) {
+                    Ok(()) => {}
+                    Err(e) => report.problems.push(format!("receipts: {e:#}")),
+                }
+            }
         }
     }
     if let (Some(note_bytes), Value::Object(_)) = (src.read("log/checkpoint.txt")?, read_json(&mut src, "log/range.json")?) {
@@ -1422,7 +1501,7 @@ pub fn verify_pack_with(path: &Path, public: Option<&str>, keys_doc: Option<&Val
 
 /// `alephgrid evidence verify PACK [--public-key HEX_OR_FILE] [--keys signing-keys.json] [--only PATH] [--json]`.
 pub fn command(args: Vec<String>) -> Result<()> {
-    let usage = "usage: alephgrid evidence verify PACK [--keys FILE] [--public-key HEX_OR_FILE] [--only PATH] [--json]\n  PACK: the zip archive, or the directory it was unzipped into\n  --keys: the server's signing-keys.json (/.well-known/alephgrid/signing-keys.json) you trust\n  --public-key: the receipt key you trust (the hex, or the receipts.pub document)\n  --only: check one file alone against the manifest and the content id\n  default keys: the pack's own";
+    let usage = "usage: alephgrid evidence verify PACK [--keys FILE] [--public-key HEX_OR_FILE] [--only PATH] [--json]\n  PACK: the zip archive, or the directory it was unzipped into\n  --keys: the server's signing-keys.json (/.well-known/alephgrid/signing-keys.json) you trust\n  --public-key: the receipt key you trust, or the evidence key (the hex, or the receipts.pub or evidence.pub document); it must have signed the pack, and vouches for the pack's other keys\n  --only: check one file alone against the manifest and the content id\n  default keys: the pack's own";
     let mut it = args.into_iter();
     if it.next().as_deref() != Some("verify") {
         bail!(usage);

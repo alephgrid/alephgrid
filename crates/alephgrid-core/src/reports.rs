@@ -106,14 +106,19 @@ pub struct DashboardResult {
 }
 
 fn aggregate_sql(db: &Db, table: &str, m: &Measure) -> Result<String> {
+    aggregate_of(m, |name| column(db, table, name))
+}
+
+/// The SQL of a measure over columns that `find` knows.
+pub(crate) fn aggregate_of(m: &Measure, find: impl Fn(&str) -> Result<crate::Column>) -> Result<String> {
     Ok(match m.aggregate {
         Aggregate::Count => match &m.value {
             None => "count(*)".into(),
-            Some(v) => { column(db, table, v)?; format!("count({})", ident(v)) }
+            Some(v) => { find(v)?; format!("count({})", ident(v)) }
         },
         a => {
             let name = m.value.as_deref().ok_or_else(|| anyhow!("measure {:?} needs a value column", m.name))?;
-            let c = column(db, table, name)?;
+            let c = find(name)?;
             if matches!(a, Aggregate::Sum | Aggregate::Average) && !c.kind.is_numeric() {
                 bail!("sum and average require a numeric column ({:?} is {})", name, c.sql_type);
             }

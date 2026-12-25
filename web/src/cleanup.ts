@@ -4,7 +4,7 @@ import type { Rpc } from "./api";
 import { columnLetter, formatCount } from "./format";
 import type { CellArea, Repeats, SplitBy, SplitPlace } from "./protocol";
 import { selectBox } from "./shell/dropdown";
-import { dialogParts, el, openModal, toast } from "./ui";
+import { busy, dialogParts, el, isBusy, openModal, toast, type ToastAction } from "./ui";
 
 /** What is selected: cells of a sheet, or a Table with its stored columns. */
 export type CleanTarget =
@@ -17,19 +17,21 @@ export interface CleanDone {
   room: (count: number, column?: number) => Promise<void>;
   /** Read again what changed. */
   changed: () => Promise<void>;
-  undo: () => void;
+  /** The Undo of a message about the change just made. */
+  back: () => ToastAction;
 }
 
 interface Shell { form: HTMLFormElement; note: HTMLElement; error: HTMLElement; submit: HTMLButtonElement; close: () => void }
 
-function shell(title: string, lede: string, submitLabel: string, body: HTMLElement[], last: HTMLElement | null, run: () => Promise<string>, undo: () => void): Shell {
+function shell(title: string, lede: string, submitLabel: string, body: HTMLElement[], last: HTMLElement | null, run: () => Promise<string>, back: () => ToastAction): Shell {
   const note = el("p", { class: "dialog-note", role: "status" }), error = el("div", { class: "dialog-error", role: "alert" });
   const submit = el("button", { type: "submit", class: "btn btn-primary" }, submitLabel);
   const form = el("form", { class: "dialog sheet-dialog", onsubmit: (e: Event) => {
     e.preventDefault();
-    if (submit.disabled) return;
-    submit.disabled = true;
-    run().then((said) => { modal.close(); toast(said, "success", 5000, { label: "Undo", run: undo }); }, (x: Error) => { error.textContent = x.message; submit.disabled = false; });
+    if (submit.disabled || isBusy(submit)) return;
+    error.textContent = "";
+    const free = busy(submit);
+    run().then((said) => { modal.close(); toast(said, "success", 5000, back()); }, (x: Error) => { free(); error.textContent = x.message; });
   } }, ...dialogParts(title, [el("p", {}, lede), ...body, note, last, error],
     [el("button", { type: "button", class: "btn", onclick: () => modal.close() }, "Cancel"), submit], () => modal.close()));
   const modal = openModal(form, () => modal.close());
@@ -53,7 +55,7 @@ let lists = 0;
 
 export function removeRepeatsDialog(rpc: Rpc, target: CleanTarget, done: CleanDone): void {
   const table = target.kind === "table";
-  const header = check("The first row holds the column names", !table && target.headers !== null);
+  const header = check("First row has column names", !table && target.headers !== null);
   const boxes = (table ? target.columns : target.names).map((name) => check(name, true));
   const label = () => { if (target.kind === "cells") boxes.forEach((b, i) => rename(b, header.input.checked && target.headers?.[i] ? `${target.headers[i]} (${target.names[i]})` : `Column ${target.names[i]}`)); };
   label();
@@ -72,7 +74,7 @@ export function removeRepeatsDialog(rpc: Rpc, target: CleanTarget, done: CleanDo
     const n = await rpc.call("remove_repeats", { place: place() });
     await done.changed();
     return `${things(n.repeated)} removed, ${formatCount(n.rows - n.repeated)} left`;
-  }, done.undo);
+  }, done.back);
   const name = (n: number) => { s.submit.textContent = n ? `Remove ${things(n)}` : "Remove"; s.submit.disabled = !n; };
   let seq = 0;
   const look = latest(async () => {
@@ -110,7 +112,7 @@ export function splitColumnDialog(rpc: Rpc, target: CleanTarget, sample: string,
   const textField = el("label", { class: "field" }, el("span", {}, "Text to split at"), text);
   const widthField = el("label", { class: "field" }, el("span", {}, "Split after these characters"), widths, el("small", {}, "3, 8 makes three parts: the first 3 characters, the next 5, and the rest."));
   // The name of a column is not split with its values.
-  const header = check("The first row holds the column name", target.kind === "cells" && target.area.rows > 1 && target.headers !== null);
+  const header = check("First row has column names", target.kind === "cells" && target.area.rows > 1 && target.headers !== null);
   const replace = check("", false);
   replace.node.hidden = true;
   const preview = el("div", { class: "clean-preview", tabindex: "0", role: "region", "aria-label": "Preview" });
@@ -131,7 +133,7 @@ export function splitColumnDialog(rpc: Rpc, target: CleanTarget, sample: string,
     const p = await rpc.call("split_column", { place: place(), by: spec(), replace: replace.input.checked, ...(names.length ? { names } : {}) });
     await done.changed();
     return `${from()} split into ${p.parts} columns`;
-  }, done.undo);
+  }, done.back);
   const ready = () => { s.submit.disabled = parts < 2 || (blocked > 0 && !replace.input.checked); };
   let seq = 0;
   const look = latest(async () => {

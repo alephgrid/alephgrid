@@ -12,7 +12,7 @@ These pages are the detailed reference and the contributor documentation.
 | [SHEET_TOOLS.md](SHEET_TOOLS.md) | How to use rules, locks, groups, clean-up, links, notes, pictures, charts, goal seek, connected Tables and file export |
 | [KEYBOARD.md](KEYBOARD.md) | Keyboard shortcuts, browser conflicts and per-browser notes |
 | [FORMULA_CATALOG.md](FORMULA_CATALOG.md) | Built-in sheet functions, their test evidence, and the formula editor |
-| [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) | Every built-in function with its test result: 574 names, 546 calculated, 28 that refuse with a reason |
+| [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) | Every built-in function with its test result: 587 names, 561 calculated, 26 that refuse with a reason |
 | [FORMULA_GAPS.md](FORMULA_GAPS.md) | Why some formulas differ from Excel, what is accepted and what is not verified |
 | [TABLE_FORMULAS.md](TABLE_FORMULAS.md) | Spreadsheet formulas over whole tables (`XLOOKUP`, `SUMIFS`, …): the full contract |
 | [FUNCTIONS.md](FUNCTIONS.md) | Your own functions in formulas or SQL: the panel, tests, versions, pins, rename and delete |

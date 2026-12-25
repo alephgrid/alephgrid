@@ -51,6 +51,8 @@ archive someone else made or from a data directory someone else could write to.
 | An .xlsx import | parts may expand to at most 256 MiB and 100× the file's size (at least 16 MiB is always allowed); at most 2 M cells; the preview is parsed off the workbook's writer, two at a time per server, once per upload |
 | Text in the cells of an .xlsx or .ods | at most 256 MiB, with a text counted once for each cell that shows it; an .ods is counted before repeated cells and rows are copied |
 | Goal seek | one at a time in a workbook, at most 200 tries and 10 seconds, sheets of at most 500,000 cells |
+| Solver | one at a time in a workbook, at most 60 seconds, 200 changing cells (50 for the search) and 500 limits |
+| Data tables | at most 2,500 tried values and 1.5 seconds with a change, 10 seconds when asked for |
 | Undo | the newest 200 steps of people, with 500,000 cell changes, and beside them the newest 1,000 steps of agents, with 1,000,000 cell changes. An agent's steps never push out a person's; the engine keeps no queue of changes for remote copies |
 | A workbook's database | `--max-workbook-size` (no limit by default): past it, operations that add data are refused (imports, agent proposals, linking or refreshing a source table included) and deleting stays possible; shown in `/api/admin/resources` |
 | Demo tables | 3 per workbook and 10 M rows each over the protocol (`--demo-rows` is the operator's and not capped) |
@@ -257,10 +259,14 @@ server's network surface. What holds:
   and those without TLS. The person using it could reach them anyway. The check is on the
   resolved addresses, with IPv4 inside IPv6 unwrapped, so another spelling does not change the
   answer; link-local and metadata addresses stay refused, and every address of a name must pass.
-* **S3 and Iceberg look a name up twice.** Every address of the name is checked before a read. The
-  reader process then resolves the name again itself. So whoever
-  controls the name can answer with a public address first and a private one after. Only owners make
-  such connections. Use egress rules where that is not enough ([OPERATIONS.md](OPERATIONS.md)).
+* **S3, Iceberg and Lance go through a proxy of the server's own.** The reader process connects by
+  name, follows redirects, and takes storage addresses from a catalog. So it is given a proxy that
+  the server runs for that one read: it looks each name up once, refuses private addresses as
+  above, and connects to the address it checked. TLS stays between the reader and the far end;
+  plain http is refused. The reader is asked to use the proxy, not forced to: egress rules
+  ([OPERATIONS.md](OPERATIONS.md)) still help against a fault in the reader itself. With the
+  server's own AWS identity (`--allow-lake-server-identity`) the AWS metadata addresses are
+  reached directly.
 * **A read is limited.** One read takes at most 10 million rows; reads through the server's own
   clients (MySQL, Redshift, warehouses, online sheets) also at most 16 GB of data.
 * **Post-quantum key exchange.** Every outbound TLS connection (sources, warehouses, sign-in
@@ -439,7 +445,7 @@ Evidence pack, or with `GET /api/workbooks/{id}/evidence?from=MS&to=MS` and
 | `keys/log.pub.json`, `keys/evidence.pub.json`, `keys/signing-keys.json` | the checkpoint and evidence keys, and every signing key with its use, signed by the root key ([Signing keys](#signing-keys)) |
 | `log/checkpoint.txt`, `log/range.json`, `log/checkpoint.cose.json` | a checkpoint of the receipt log that covers the period, the hashes left and right of the period's receipts (they rebuild its root), and the checkpoint as COSE_Sign1 |
 | `log/sealed/` | sealed checkpoints made in the period and their public anchors (`.tsr`, `.ots`), with each checkpoint's text alone for `openssl ts -verify` and `ots verify` |
-| `manifest.json`, `manifest.sig.json` | every file with its SHA-256, its Merkle root and its proof, and the pack's content id; the evidence key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256 |
+| `manifest.json`, `manifest.sig.json` | every file with its SHA-256, its Merkle root and its proof, and the pack's content id; the evidence key's signatures (Ed25519 and ML-DSA-65) over `alephgrid-evidence\n` + the manifest's SHA-256, and the receipt key's over the same (under `receipts`) |
 | `manifest.cose`, `manifest.mldsa.cose` | the same signatures as COSE_Sign1 messages over `manifest.json` (detached payload) |
 | `README.md`, `verify_receipts.py` | how to verify it, and a checker that needs only Python 3 |
 
@@ -457,16 +463,23 @@ What it shows and withholds:
 
 How to check one: `alephgrid evidence verify PACK.zip --keys signing-keys.json` (the list the
 server publishes at `/.well-known/alephgrid/signing-keys.json`, or a copy kept earlier; or
-`--public-key receipts.pub.json` for the receipt key alone) checks the manifest signatures
+`--public-key` with the receipt key or the evidence key alone, below) checks the manifest signatures
 (Ed25519, ML-DSA-65, COSE), every file's SHA-256 and Merkle root and the content id, the chain
 (consecutive numbers, links, each full receipt's hash recomputed from its body, every Ed25519
-signature, every ML-DSA-65 signature of a full receipt, key changes only at rotation receipts),
+signature, every ML-DSA-65 signature of a full receipt, key changes only at rotation receipts,
+the root key's signature on each rotation),
 that the period's receipts rebuild the root of the log checkpoint and that the checkpoint is
 signed, and each sealed checkpoint with its anchors. `--only PATH` checks one file alone.
 Without Alephgrid, `python3 verify_receipts.py` in the unzipped pack checks the files, the
 content id, the chain and the rebuilt checkpoint root, and the Ed25519 signatures when the
 `cryptography` package is installed. A pack proves only what the keys' holder signed: trust the
 keys first, and compare the checkpoint with one a witness cosigned.
+
+With `--public-key`, the key you give is the only one trusted at first: it must have signed the
+manifest, which names the pack's key files by their SHA-256 and so vouches for the evidence and
+log keys in them. A pack it did not sign fails, whatever keys the pack carries. Packs made by
+0.5.1 and earlier have no signature by the receipt key: check them with `--keys`, or with the
+evidence key.
 
 Packs made before the receipt log (format 1: signed with the receipt key, no `log/`, no content
 id) still verify as they were made.
@@ -718,7 +731,9 @@ set. SLH-DSA comes from the pinned `slh-dsa` crate (RustCrypto).
 and records the rotation as a `key` receipt, signed with the old receipt key, holding the old and
 new public keys and the root key's SLH-DSA signature over both (a root rotation is signed by the
 old and the new root). The old public keys stay published under `previous`; a chain verifier
-accepts a change of receipt key only right after a rotation receipt naming the new key. A
+accepts a change of receipt key only right after a rotation receipt naming the new key.
+Self-verification and `alephgrid evidence verify` also check the root signature of every rotation
+receipt they read (`receipts verify` has no root key to check it with). A
 rotation that stops half way is finished or undone at the next start. Backups with keys
 (`--include-keys`) carry every key set. Not done: keeping the root key offline or in a KMS or
 HSM (it is a file like the others).
@@ -726,7 +741,7 @@ HSM (it is a file like the others).
 ### Self-verification
 
 Every `--verify-every` (1h; `off` to stop) the server checks its own record: the chain (numbers,
-links, hashes, every signature), that the receipts rebuild the root of every checkpoint, that
+links, hashes, every signature, the root key's on each rotation), that the receipts rebuild the root of every checkpoint, that
 the stored tree gives the same root and a valid consistency proof, the signatures of new
 checkpoints (all three on sealed ones) and of witness cosignatures, and every anchor. A run
 continues from where the last one stopped; once a day, and on **Verify now** (Administration →
@@ -768,6 +783,31 @@ and `to` set the period of the changes (default 90 days).
 
 CSV cells that a spreadsheet would run as a formula start with `'`. Reading the report is
 audited (`controls_report_read`).
+
+## Protected sheets, links and saved copies
+
+- A sheet's password never replaces a role. It is kept as a keyed hash, and as the salted hash the
+  XLSX format defines, which has to go into the file. Neither is sent to a client.
+- Hidden formulas are taken out where the engine reads cells, for viewers, for links that do not edit,
+  and for every agent. So each reply and export is covered, not only the grid.
+- No formula tells a hidden one: `FORMULATEXT` of a hidden cell is `#N/A` for everyone, because what a
+  cell shows is the same for all who read it.
+- On a protected sheet a Table is sorted, filtered or shown with fewer columns only when the sheet
+  allows that. Its view is one for everyone.
+- A link to a workbook is a principal of its own, with no role in any space. Every route refuses it
+  except the few in `auth/sharelinks.rs`. No reply or event tells it who works on the workbook. See
+  [TEAMS.md](TEAMS.md#share-by-link).
+- Named versions and templates open with the role of a viewer at most, for everyone, and never for an
+  agent. They show no more than their workbook does today. See
+  [TEAMS.md](TEAMS.md#versions-and-templates).
+- Restoring a version keeps today's labels. The workbook remembers when names and cells last moved, by
+  revision. If a column or Table was renamed, or cells moved, between the version and a label set since,
+  the restore is refused and the message names the label. A sheet's labels go with it to the name it had.
+- What a person makes from masked columns is masked: a Table or a sheet from a query, a view or an
+  analysis. In a plain `SELECT` each column of the result has the label of what it reads. In any other
+  query that reads a masked column, all of them have the strictest label. A person can change it.
+- A deleted Table takes its labels along. They come back when a restore brings the Table back. Cells
+  pasted after their sheet was deleted get the strictest label that sheet had.
 
 ## Ids
 

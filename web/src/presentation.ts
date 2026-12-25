@@ -1,7 +1,8 @@
 import { Rpc } from "./api";
-import { el, openModal } from "./ui";
+import { busy, dialogParts, el, FieldError, formErrors, isBusy, openModal } from "./ui";
+import { kindIcon } from "./icons";
 import { formatValue } from "./format";
-import type { CellValue, Column, Presentation, DisplayFormat, DisplayKind, ColorRule, Condition } from "./protocol";
+import type { CellValue, Column, Presentation, DisplayFormat, DisplayKind, ColorRule } from "./protocol";
 import { selectBox } from "./shell/dropdown";
 export const emptyPresentation = (): Presentation => ({ hidden: [], frozen: 0, formats: {}, rules: [] });
 const numberFormats = new Map<string, Intl.NumberFormat>();
@@ -77,44 +78,58 @@ export function cellColor(value: CellValue, column: string, rules: ColorRule[]):
     if (match) return colors[rule.color];
   }
 }
+const KIND_NAMES: Record<DisplayKind, string> = { general: "General", number: "Number", percent: "Percent", currency: "Currency", date: "Date", datetime: "Date and time" };
+const LANGUAGES: [string, string][] = [["en-US", "English (United States)"], ["en-GB", "English (United Kingdom)"], ["de-DE", "German (Germany)"], ["fr-FR", "French (France)"], ["hi-IN", "Hindi (India)"], ["ja-JP", "Japanese (Japan)"]];
+const ZONES: [string, string][] = [["UTC", "UTC"], ["Asia/Kolkata", "Kolkata"], ["America/New_York", "New York"], ["Europe/London", "London"], ["Asia/Tokyo", "Tokyo"]];
+
+/** Column formats: which columns of a table show, and how their values read. */
 export async function presentationDialog(rpc: Rpc, table: string, changed: () => Promise<void>): Promise<() => void> {
   const columns = (await rpc.call("schema", {})).find(t => t.name === table)?.columns ?? [];
   const p = await rpc.call("presentation", { table });
-  const field = (label: string, input: HTMLElement) => el("label", { class: "analysis-field" }, label, input);
-  const choice = (label: string, values: string[], selected: string) => { const e = selectBox({ "aria-label": label }, ...values.map(v => el("option", { value: v }, v))); e.value = selected; return e; };
+  const field = (label: string, input: HTMLElement) => el("label", { class: "field" }, el("span", {}, label), input);
+  // A choice made elsewhere, that is not in the list, stays one of the choices.
+  const choice = (label: string, values: [string, string][], selected: string) => {
+    const e = selectBox({ "aria-label": label }, ...[...values, ...(values.some(([v]) => v === selected) ? [] : [[selected, selected] as [string, string]])].map(([v, text]) => el("option", { value: v }, text)));
+    e.value = selected;
+    return e;
+  };
   const first = Object.values(p.formats)[0];
-  const locale = choice("Display locale", ["en-US", "en-GB", "de-DE", "fr-FR", "hi-IN", "ja-JP"], first?.locale ?? "en-US");
-  const timezone = choice("Display timezone", ["UTC", "Asia/Kolkata", "America/New_York", "Europe/London", "Asia/Tokyo"], first?.timezone ?? "UTC");
+  const locale = choice("Language and region", LANGUAGES, first?.locale ?? "en-US");
+  const timezone = choice("Time zone", ZONES, first?.timezone ?? "UTC");
   const decimals = el("input", { type: "number", min: 0, max: 12, value: first?.decimals ?? 2, "aria-label": "Decimal places" });
   const symbol = el("input", { value: Object.values(p.formats).find(f => f.symbol)?.symbol ?? "$", maxlength: 5, "aria-label": "Currency symbol" });
-  const frozen = el("input", { type: "number", min: 0, max: 8, value: p.frozen, "aria-label": "Frozen columns" });
   const rows = columns.map(c => {
-    const hidden = el("input", { type: "checkbox", checked: p.hidden.includes(c.name), "aria-label": `Hide ${c.name}` });
-    const kinds = ["general", ...(["int", "number"].includes(c.kind) ? ["number", "percent", "currency"] : []), ...(["date", "datetime"].includes(c.kind) ? ["date", "datetime"] : [])];
-    const format = choice(`Format ${c.name}`, kinds, p.formats[c.name]?.kind ?? "general");
-    return { c, hidden, format, row: el("div", { class: "presentation-row" }, el("span", {}, c.name), el("label", {}, "Hide ", hidden), format) };
+    const show = el("input", { type: "checkbox", checked: !p.hidden.includes(c.name), "aria-label": `Show ${c.name}` });
+    const kinds: DisplayKind[] = ["general", ...(["int", "number"].includes(c.kind) ? ["number", "percent", "currency"] as const : []), ...(["date", "datetime"].includes(c.kind) ? ["date", "datetime"] as const : [])];
+    const format = choice(`Format ${c.name}`, kinds.map((k) => [k, KIND_NAMES[k]]), p.formats[c.name]?.kind ?? "general");
+    return { c, show, format, row: el("tr", {}, el("th", { scope: "row" }, el("span", { class: "format-column" }, kindIcon(c.kind, 14), el("span", {}, c.name))), el("td", {}, show), el("td", {}, format)) };
   });
-  const ruleColumn = choice("Rule column", columns.map(c => c.name), columns[0]?.name ?? "");
-  const condition = choice("Rule condition", ["greater", "less", "equal", "empty"], "greater");
-  const value = el("input", { type: "number", step: "any", value: 0, "aria-label": "Rule threshold" });
-  const color = choice("Rule color", ["red", "green", "amber"], "green");
-  const rules = [...p.rules], ruleList = el("div"), status = el("p", { role: "status" });
-  const renderRules = () => ruleList.replaceChildren(...rules.map((r, i) => el("p", {}, `${r.column} ${r.condition} ${r.value} → ${r.color} `,
-    el("button", { class: "btn", onclick: () => { rules.splice(i, 1); renderRules(); }, "aria-label": `Remove rule ${i + 1}` }, "Remove")))); renderRules();
-  const save = el("button", { class: "btn btn-primary", onclick: async () => {
-    save.disabled = true;
+  // Marks from before conditional formatting had its own panel: they can be taken off here.
+  const rules = [...p.rules], ruleList = el("div", { class: "format-marks" }), error = el("p", { class: "dialog-error", role: "alert" });
+  const renderRules = () => ruleList.replaceChildren(...(rules.length ? [el("p", {}, "Older colors, from before Conditional formatting:")] : []), ...rules.map((r, i) => el("div", {}, el("span", {}, `${r.column}: ${r.condition === "empty" ? "empty" : `${{ greater: "greater than", less: "less than", equal: "equal to" }[r.condition]} ${r.value}`}, ${r.color === "amber" ? "yellow" : r.color}`),
+    el("button", { class: "btn", type: "button", onclick: () => { rules.splice(i, 1); renderRules(); }, "aria-label": `Remove rule ${i + 1}` }, "Remove"))));
+  renderRules();
+  const save = el("button", { class: "btn btn-primary", type: "submit" }, "Save");
+  const submit = async () => {
+    if (isBusy(save)) return;
+    error.textContent = "";
+    if (rows.length && rows.every((r) => !r.show.checked)) { error.textContent = "Show at least one column."; return; }
+    const places = Number(decimals.value);
+    if (decimals.value.trim() === "" || !Number.isInteger(places) || places < 0 || places > 12) { errors.show(new FieldError(decimals, "Enter a whole number from 0 to 12.")); return; }
+    const free = busy(save);
     try {
       const formats: Record<string, DisplayFormat> = {};
-      for (const r of rows) if (r.format.value !== "general") formats[r.c.name] = { kind: r.format.value as DisplayKind, decimals: Number(decimals.value), locale: locale.value, timezone: timezone.value, ...(r.format.value === "number" && p.formats[r.c.name]?.plain ? { plain: true } : {}), ...(r.format.value === "currency" ? { symbol: symbol.value.trim() || "$" } : {}) };
-      await rpc.call("save_presentation", { table, presentation: { hidden: rows.filter(r => r.hidden.checked).map(r => r.c.name), frozen: Number(frozen.value), formats, rules } });
+      for (const r of rows) if (r.format.value !== "general") formats[r.c.name] = { kind: r.format.value as DisplayKind, decimals: places, locale: locale.value, timezone: timezone.value, ...(r.format.value === "number" && p.formats[r.c.name]?.plain ? { plain: true } : {}), ...(r.format.value === "currency" ? { symbol: symbol.value.trim() || "$" } : {}) };
+      await rpc.call("save_presentation", { table, presentation: { ...p, hidden: rows.filter(r => !r.show.checked).map(r => r.c.name), formats, rules } });
       await changed(); modal.close();
-    } catch (e) { status.textContent = String(e); } finally { save.disabled = false; }
-  } }, "Save presentation");
-  const dialog = el("section", { class: "dialog analysis-dialog" }, el("h2", {}, "Table presentation"),
-    el("p", { class: "dialog-lede" }, "Display only: raw values remain unchanged; view exports respect hidden columns. DATE values keep their calendar date; timestamps without an offset are treated as UTC. Frozen columns stay on the left while space permits. Conditional rules use safe-range numeric comparisons, at most 16 rules per visible cell."),
-    field("Locale", locale), field("Timezone", timezone), field("Decimal places", decimals), field("Currency symbol", symbol), field("Freeze first visible columns (0–8)", frozen), ...rows.map(r => r.row),
-    el("h3", {}, "Conditional formatting"), field("Column", ruleColumn), field("Condition", condition), field("Threshold", value), field("Color", color),
-    el("button", { class: "btn", onclick: () => { if (rules.length >= 16) { status.textContent = "At most 16 rules."; return; } rules.push({ column: ruleColumn.value, condition: condition.value as Condition, value: Number(value.value), color: color.value }); renderRules(); } }, "Add rule"), ruleList,
-    el("div", { class: "dialog-actions" }, save, el("button", { class: "btn", onclick: () => modal.close() }, "Cancel")), status);
-  const modal = openModal(dialog, () => modal.close()); locale.focus(); return () => modal.close();
+    } catch (e) { errors.show(e); } finally { free(); }
+  };
+  const form = el("form", { class: "dialog sheet-dialog wide formats-dialog", novalidate: true, onsubmit: (e: Event) => { e.preventDefault(); void submit(); } }, ...dialogParts("Column formats", [
+    el("p", { class: "dialog-lede" }, "Changes how the values look, not the values. Hidden columns are left out of exports too."),
+    el("div", { class: "formats-scroll" }, el("table", { class: "formats-table" }, el("thead", {}, el("tr", {}, ...["Column", "Show", "Format"].map((h) => el("th", { scope: "col" }, h)))), el("tbody", {}, ...rows.map((r) => r.row)))),
+    el("div", { class: "formats-all" }, field("Language and region", locale), field("Time zone", timezone), field("Decimal places", decimals), field("Currency symbol", symbol)),
+    ruleList, error],
+    [el("button", { class: "btn", type: "button", onclick: () => modal.close() }, "Cancel"), save], () => modal.close()));
+  const errors = formErrors(form, error);
+  const modal = openModal(form, () => modal.close()); (rows[0]?.format ?? locale).focus(); return () => modal.close();
 }

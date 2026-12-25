@@ -208,7 +208,7 @@ pub fn backup_online(state: &Shared, dest: &Path) -> Result<BackupManifest> {
     let result = (|| {
         let mut entries = Vec::new();
         let mut files = FileList::new();
-        for listing in state.list()? {
+        for listing in state.list_all()? {
             let id = listing.meta.id.clone();
             let handle = state.get(&id)?;
             let dir = dest.join(&id);
@@ -536,7 +536,7 @@ pub fn run_online(state: &Shared, trigger: &'static str, by: Option<&crate::auth
     let root = root(&state.config);
     let result = (|| -> Result<Made> {
         std::fs::create_dir_all(&root).with_context(|| format!("creating the backup directory {}", root.display()))?;
-        let needed: u64 = state.list()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
+        let needed: u64 = state.list_all()?.iter().map(|w| crate::state::database_bytes(&state.workbook_dir(&w.meta.id))).sum();
         if let Some(free) = free_bytes(&root) {
             if free < needed + needed / 10 + (64 << 20) {
                 bail!(alephgrid_core::limits::TooLarge(format!(

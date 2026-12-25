@@ -5,7 +5,7 @@ import type { Rpc } from "./api";
 import { columnLetter } from "./format";
 import { icon } from "./icons";
 import type { ImagePlace, SheetImage } from "./protocol";
-import { el, formDialog, refusal, toast, toastError } from "./ui";
+import { el, formDialog, refusal, toast, toastError, wrong } from "./ui";
 
 const MAX_BYTES = 5 << 20;
 const MIN = 8, MAX = 4000;
@@ -93,7 +93,7 @@ export class SheetImagesLayer {
 
   private build(p: SheetImage): void {
     const id = p.image, img = el("img", { alt: "", draggable: "false" }) as HTMLImageElement;
-    const box = el("div", { class: "sheet-image", role: "img", tabindex: "0" }, img, ...(this.host.locked() ? [] : EDGES.map((e) => el("span", { class: `sheet-chart-handle at-${e}`, "data-edge": e, "aria-hidden": "true" }))));
+    const box = el("div", { class: "sheet-image", role: "group", "aria-roledescription": "picture", tabindex: "0" }, img, ...(this.host.locked() ? [] : EDGES.map((e) => el("span", { class: `sheet-chart-handle at-${e}`, "data-edge": e, "aria-hidden": "true" }))));
     this.bar.before(box);
     this.nodes.set(id, { box, img, file: p.file });
     this.file(p.file).then((url) => { img.src = url; }, () => { box.classList.add("missing"); });
@@ -119,6 +119,8 @@ export class SheetImagesLayer {
       const b = this.host.cellBox(p.row, p.column), size = p.in_cell ? { w: Math.max(0, b.w - 4), h: Math.max(0, b.h - 4) } : { w: p.width * z, h: p.height * z }, pad = p.in_cell ? 2 : 0;
       Object.assign(n.box.style, { left: `${b.x - o.x + pad}px`, top: `${b.y - o.y + pad}px`, width: `${size.w}px`, height: `${size.h}px` });
       n.box.classList.toggle("in-cell", p.in_cell);
+      // Said by the frame, which is what can be moved and sized; again on the picture itself.
+      n.img.alt = p.alt;
       n.box.setAttribute("aria-label", p.alt || `Picture on ${columnLetter(p.column)}${p.row + 1}`);
     }
     const n = this.picked && this.nodes.get(this.picked);
@@ -227,7 +229,7 @@ export class SheetImagesLayer {
       { name: "width", label: "Width in pixels", value: String(p.width), hint: "The height follows. Not used when the picture is in a cell." },
     ], "Save", (x) => {
       const width = Number(x.width);
-      if (!(width >= MIN && width <= MAX)) return `Write a width from ${MIN} to ${MAX}`;
+      if (!(width >= MIN && width <= MAX)) return wrong("width", `Write a width from ${MIN} to ${MAX}.`);
       return refusal(() => this.host.rpc.call("sheet_image_set", { sheet, image: p.image, place: { ...placeOf(p), ...(width === p.width ? {} : this.sized(p, width)), alt: x.alt, in_cell: x.where === "in" } }));
     }, { parts: [] });
     if (v) await this.load(sheet);

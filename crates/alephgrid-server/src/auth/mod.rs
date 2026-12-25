@@ -31,6 +31,7 @@ pub mod providers;
 pub mod realm;
 pub mod routes;
 pub mod scim;
+pub mod sharelinks;
 pub mod store;
 pub mod tickets;
 
@@ -72,6 +73,8 @@ pub const IDENTITY_HEADERS: &[&str] =
 #[serde(rename_all = "snake_case")]
 pub enum SpaceRole {
     Viewer,
+    /// Reads like a viewer and adds comments. What a shared link gives; a space may grant it too.
+    Commenter,
     /// Reads like a viewer and exports evidence (receipts, changesets, decisions, history).
     /// Never edits, decides, publishes, creates agents or changes settings. It ranks below
     /// `editor`: a person with both an auditor and an editor grant is an editor.
@@ -84,6 +87,7 @@ impl SpaceRole {
     pub fn as_str(self) -> &'static str {
         match self {
             SpaceRole::Viewer => "viewer",
+            SpaceRole::Commenter => "commenter",
             SpaceRole::Auditor => "auditor",
             SpaceRole::Editor => "editor",
             SpaceRole::Owner => "owner",
@@ -93,6 +97,7 @@ impl SpaceRole {
     pub fn parse(s: &str) -> Option<SpaceRole> {
         match s {
             "viewer" => Some(SpaceRole::Viewer),
+            "commenter" => Some(SpaceRole::Commenter),
             "auditor" => Some(SpaceRole::Auditor),
             "editor" => Some(SpaceRole::Editor),
             "owner" => Some(SpaceRole::Owner),
@@ -105,6 +110,7 @@ impl SpaceRole {
     pub fn allows(self, cap: Cap) -> bool {
         match cap {
             Cap::Audit => matches!(self, SpaceRole::Auditor | SpaceRole::Owner),
+            Cap::Comment => matches!(self, SpaceRole::Commenter | SpaceRole::Editor | SpaceRole::Owner),
             _ => self >= cap.least_role(),
         }
     }
@@ -150,6 +156,8 @@ pub enum Cap {
     Query,
     /// Download data (table, query and XLSX exports).
     Export,
+    /// Add comments to a workbook.
+    Comment,
     /// Change workbook contents: cells, tables, sheets, saved queries and views, imports.
     Edit,
     /// Publish workbook function versions and change their pins.
@@ -181,6 +189,7 @@ impl Cap {
             Cap::View | Cap::Query | Cap::Export => SpaceRole::Viewer,
             Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook => SpaceRole::Editor,
             Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide => SpaceRole::Owner,
+            Cap::Comment => SpaceRole::Commenter,
             // Not by rank: see [`SpaceRole::allows`].
             Cap::Audit => SpaceRole::Auditor,
         }
@@ -191,6 +200,7 @@ impl Cap {
             Cap::View => "view this space",
             Cap::Query => "run SQL in this space",
             Cap::Export => "download data from this space",
+            Cap::Comment => "comment in this space",
             Cap::Edit => "change workbooks in this space",
             Cap::Publish => "publish functions in this space",
             Cap::CreateWorkbook => "add or change workbooks in this space",
@@ -282,6 +292,9 @@ pub enum Principal {
     LocalReader,
     User { user: Arc<User>, session: String, expires_at: u64 },
     Token { id: String, name: String, space: String, role: SpaceRole, expires_at: u64 },
+    /// Whoever holds a link to one workbook (see [`sharelinks`]), signed in (`user`) or not. It
+    /// has no role in any space.
+    Link { id: String, workbook: String, role: SpaceRole, user: Option<String>, expires_at: u64 },
 }
 
 impl Principal {
@@ -292,6 +305,8 @@ impl Principal {
             Principal::LocalReader => "local:reader".into(),
             Principal::User { user, .. } => format!("user:{}", user.id),
             Principal::Token { id, .. } => format!("token:{id}"),
+            Principal::Link { user: Some(user), .. } => format!("user:{user}"),
+            Principal::Link { id, .. } => format!("link:{id}"),
         }
     }
 
@@ -307,7 +322,7 @@ impl Principal {
             Principal::Local => true,
             Principal::LocalReader => false,
             Principal::User { user, .. } => user.instance_admin,
-            Principal::Token { .. } => false,
+            Principal::Token { .. } | Principal::Link { .. } => false,
         }
     }
 
@@ -321,7 +336,7 @@ impl Principal {
     pub fn expires_at(&self) -> Option<u64> {
         match self {
             Principal::Local | Principal::LocalReader => None,
-            Principal::User { expires_at, .. } | Principal::Token { expires_at, .. } => Some(*expires_at),
+            Principal::User { expires_at, .. } | Principal::Token { expires_at, .. } | Principal::Link { expires_at, .. } => Some(*expires_at),
         }
     }
 }
@@ -533,6 +548,12 @@ pub fn normalize_email(email: &str) -> Result<String> {
     Ok(e)
 }
 
+/// On a refused sign-in that leaves no audit event: anyone can send any number of them, and
+/// the log is never pruned. The failures before a lockout and its first refusal are recorded.
+#[derive(Debug, thiserror::Error)]
+#[error("sign-in refused")]
+pub struct NotAudited;
+
 /// A counting gate for blocking threads: at most `n` holders at once.
 struct Gate {
     free: Mutex<usize>,
@@ -711,16 +732,33 @@ impl Auth {
     /// Count a sign-in attempt for `key` before checking it, in one step, so attempts made
     /// at the same time cannot all slip under the limit. Refused (with the time left) when
     /// `key` already has `MAX_FAILURES` failures within `LOCKOUT`.
-    fn begin_attempt(&self, key: &str) -> Result<std::result::Result<(), Duration>> {
-        Ok(self.store.throttle_attempt(&format!("email:{key}"), MAX_FAILURES, LOCKOUT.as_millis() as u64)?.map_err(Duration::from_millis))
+    fn begin_attempt(&self, key: &str) -> Result<()> {
+        let Err(t) = self.store.throttle_attempt(&format!("email:{key}"), MAX_FAILURES, LOCKOUT.as_millis() as u64)? else { return Ok(()) };
+        let e = refused(format!("too many failed sign-ins; try again in {} minute(s)", Duration::from_millis(t.left_ms).as_secs().div_ceil(60)));
+        Err(if t.first { e } else { e.context(NotAudited) })
     }
 
-    /// Check an email and password; the same message whatever was wrong.
-    pub fn password_login(&self, email: &str, password: &str) -> Result<User> {
-        let key = email.trim().to_lowercase();
-        if let Err(left) = self.begin_attempt(&key)? {
-            bail!(Denied::Refused(format!("too many failed sign-ins; try again in {} minute(s)", left.as_secs().div_ceil(60))));
+    /// Whether `password` is the current one of `user`, who is signed in. It counts as a sign-in
+    /// attempt, so a held session is no way around the limit on guesses.
+    pub fn confirm_password(&self, user: &User, password: &str) -> Result<bool> {
+        let Some(hash) = user.password_hash.as_deref() else { return Ok(false) };
+        let key = user.email.trim().to_lowercase();
+        self.begin_attempt(&key)?;
+        let _hashing = self.hashing.acquire();
+        let ok = verify_password(password, hash);
+        if ok {
+            self.store.throttle_clear(&format!("email:{key}"))?;
         }
+        Ok(ok)
+    }
+
+    /// Check an email and password; the same message whatever was wrong. Something that is not
+    /// an email address names no account: it is refused before anything is written about it.
+    pub fn password_login(&self, email: &str, password: &str) -> Result<User> {
+        let Ok(key) = normalize_email(email) else {
+            return Err(refused("the email or password is wrong").context(NotAudited));
+        };
+        self.begin_attempt(&key)?;
         // Argon2 holds about 19 MiB while it runs: a few at a time.
         let _hashing = self.hashing.acquire();
         let user = self.store.user_by_email(&key)?;
@@ -741,6 +779,17 @@ impl Auth {
         let s = secret();
         let expires = now_ms() + self.config.session_ttl.as_millis() as u64;
         self.store.create_session(&self.store.hash(&s), &user.id, expires, via)?;
+        Ok((s, expires))
+    }
+
+    /// [`Auth::start_session`] after single sign-on. The provider may have asked the person for
+    /// nothing, so the session counts as authenticated when the provider says they last were
+    /// (`auth_time`, seconds). A provider that does not say gives a session that needs a
+    /// step-up first.
+    pub fn start_sso_session(&self, user: &User, auth_time: Option<u64>) -> Result<(String, u64)> {
+        let (s, expires) = self.start_session(user, "sso")?;
+        let at = auth_time.map_or(0, |t| t.saturating_mul(1000).min(now_ms()));
+        self.store.set_auth_time(&self.store.hash(&s), at)?;
         Ok((s, expires))
     }
 
@@ -797,7 +846,7 @@ impl Auth {
         let rest = token.strip_prefix(TOKEN_PREFIX).ok_or(Denied::Unauthenticated)?;
         let (id, secret) = rest.split_once('_').ok_or(Denied::Unauthenticated)?;
         let Some((t, stored)) = self.store.token(id)? else { bail!(Denied::Unauthenticated) };
-        if !self.store.verify(secret, &stored) || t.revoked_at.is_some() || t.expires_at <= now_ms() {
+        if !self.store.verify(secret, &stored) || t.revoked_at.is_some() || t.creator_disabled || t.expires_at <= now_ms() {
             bail!(Denied::Unauthenticated);
         }
         if self.store.space(&t.space_id)?.is_none() {
@@ -822,8 +871,13 @@ impl Auth {
                     _ => bail!(Denied::Unauthenticated),
                 }
             }
+            // The link itself is looked up again on every use (`AppState::enter`).
+            Principal::Link { expires_at, .. } if *expires_at <= now_ms() => bail!(Denied::Unauthenticated),
+            // It writes under the name of the person who opened it signed in: not once they are disabled.
+            Principal::Link { user: Some(id), .. } if self.store.user(id)?.is_none_or(|u| u.disabled) => bail!(Denied::Unauthenticated),
+            Principal::Link { .. } => Ok(p.clone()),
             Principal::Token { id, .. } => match self.store.token(id)? {
-                Some((t, _)) if t.revoked_at.is_none() && t.expires_at > now_ms() && self.store.space(&t.space_id)?.is_some() => {
+                Some((t, _)) if t.revoked_at.is_none() && !t.creator_disabled && t.expires_at > now_ms() && self.store.space(&t.space_id)?.is_some() => {
                     Ok(Principal::Token { id: t.id, name: t.name, space: t.space_id, role: t.role, expires_at: t.expires_at })
                 }
                 _ => bail!(Denied::Unauthenticated),
@@ -890,7 +944,7 @@ impl Auth {
             Principal::LocalReader => Some(OrgRole::Member),
             Principal::User { user, .. } if user.instance_admin => Some(OrgRole::Admin),
             Principal::User { user, .. } => self.store.org_role(org, &user.id)?,
-            Principal::Token { .. } => None,
+            Principal::Token { .. } | Principal::Link { .. } => None,
         })
     }
 
@@ -900,6 +954,7 @@ impl Auth {
         match p {
             Principal::Local => Ok(Some(SpaceRole::Owner)),
             Principal::LocalReader => Ok(Some(SpaceRole::Viewer)),
+            Principal::Link { .. } => Ok(None),
             Principal::Token { space: s, role, .. } => Ok((s == &space.id).then_some(self.token_role(*role))),
             Principal::User { user, .. } => {
                 match self.org_role(p, &space.org_id)? {

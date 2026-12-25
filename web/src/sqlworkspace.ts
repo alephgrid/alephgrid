@@ -14,7 +14,7 @@ import type {
 } from "./protocol";
 import { completionAt, findParams, isInternal, mentionedNames, quoteIdent, type Completion } from "./sqltext";
 import type { ServerEvent } from "./types";
-import { choiceDialog, confirmDialog, edges, el, formDialog, openModal, pointerDrag, showMenu, toast, toastError } from "./ui";
+import { choiceDialog, confirmDialog, edges, el, formDialog, openModal, pointerDrag, showMenu, toast, toastError, wrong } from "./ui";
 import { selectBox } from "./shell/dropdown";
 import { assistantSettings, whatSqlSends } from "./shell/assistantsettings";
 import { providerName } from "./shell/chat";
@@ -1137,7 +1137,7 @@ export class SqlWorkspace {
         { value: "live", label: "Live query — opening it runs it on current data" },
       ], hint: "Neither is a copy of the data: to keep a snapshot of the rows, use “Save as table”." },
     ], "Save", async (vals) => {
-      if (!vals.name.trim()) return "Give the query a name";
+      if (!vals.name.trim()) return wrong("name", "Give the query a name");
       try {
         savedQuery = await this.rpc.call("save_query", { name: vals.name.trim(), kind: vals.kind as QueryKind, sql, params });
         return null;

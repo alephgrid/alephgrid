@@ -91,6 +91,26 @@ impl SheetOutline {
     fn of_mut(&mut self, axis: Axis) -> &mut Vec<LineGroup> {
         match axis { Axis::Rows => &mut self.rows, Axis::Columns => &mut self.columns }
     }
+
+    /// Add groups of rows made together, as subtotals make them.
+    pub(crate) fn add_rows(&mut self, groups: Vec<LineGroup>) -> Result<()> {
+        if self.rows.len() + groups.len() > MAX_GROUPS {
+            bail!("a sheet holds at most {MAX_GROUPS} groups of rows");
+        }
+        self.rows.extend(groups);
+        settle(&mut self.rows);
+        if depth(&self.rows) > MAX_LEVELS {
+            bail!("groups go at most {MAX_LEVELS} deep");
+        }
+        Ok(())
+    }
+
+    /// Drop the groups that end right above one of `lines`; returns the folded ones.
+    pub(crate) fn drop_rows_above(&mut self, lines: &[u32]) -> Vec<LineGroup> {
+        let (gone, left): (Vec<LineGroup>, Vec<LineGroup>) = std::mem::take(&mut self.rows).into_iter().partition(|g| lines.contains(&g.end()));
+        self.rows = left;
+        gone.into_iter().filter(|g| g.collapsed).collect()
+    }
 }
 
 impl SheetThing for SheetOutline {

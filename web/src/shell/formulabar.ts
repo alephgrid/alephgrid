@@ -1,7 +1,9 @@
 // The formula bar: the name box (where the selection is; click it to go somewhere else), the
 // fx mark and the input.
 
+import { isMac } from "../commands";
 import { icon } from "../icons";
+import { store, stored, unstore } from "../storage";
 import { el, toast } from "../ui";
 
 interface NameBoxHost {
@@ -45,8 +47,27 @@ export function nameBox(ref: HTMLButtonElement, host: NameBoxHost): HTMLElement 
   return box;
 }
 
-export function formulaBar(name: HTMLElement, input: HTMLElement, legend: HTMLElement, ...end: HTMLElement[]): HTMLElement {
-  return el("div", { class: "formula-bar" }, name,
-    el("span", { class: "fx", "aria-hidden": "true" }, icon("fx")),
-    el("div", { class: "formula-field" }, input, legend), ...end);
+/** The bar shows one line; the button at its end, or Ctrl+Shift+U, opens it for long formulas and
+ *  text of several lines. How it was left is kept in this browser. */
+export type FormulaBar = HTMLElement & { toggle(): void };
+const OPEN_KEY = "alephgrid-formula-bar";
+
+export function formulaBar(name: HTMLElement, input: HTMLElement, legend: HTMLElement, insert: () => void, ...end: HTMLElement[]): FormulaBar {
+  const button = el("button", { class: "icon-btn formula-open", type: "button", onclick: () => bar.toggle() }, icon("chevron", 12));
+  const node = el("div", { class: "formula-bar" }, name,
+    el("button", { class: "fx", type: "button", title: "Function help: find a function and insert it", "aria-label": "Function help", onclick: insert }, icon("fx")),
+    el("div", { class: "formula-field" }, input, legend), ...end, button);
+  const show = (open: boolean) => {
+    node.classList.toggle("open", open);
+    button.setAttribute("aria-expanded", String(open));
+    button.title = `${open ? "Show one line" : "Show more lines"} (${isMac() ? "⇧⌘U" : "Ctrl+Shift+U"})`;
+    button.setAttribute("aria-label", open ? "Show one line of the formula bar" : "Show more lines of the formula bar");
+  };
+  const bar = Object.assign(node, { toggle: () => {
+    const open = !node.classList.contains("open");
+    show(open);
+    if (open) store(OPEN_KEY, "open"); else unstore(OPEN_KEY);
+  } });
+  show(stored(OPEN_KEY) === "open");
+  return bar;
 }

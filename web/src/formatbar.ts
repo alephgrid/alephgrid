@@ -3,7 +3,8 @@
 // formatting. Each change is one undo step on the server.
 
 import type { IconName } from "./icons";
-import { dropdown, swatchButton } from "./shell/dropdown";
+import { LINE_STYLES } from "./cellborders";
+import { dropdown, swatchButton, swatchPopup } from "./shell/dropdown";
 import { divider, extra, tool } from "./shell/toolbar";
 import { disabledFor, el, formDialog, type MenuItem } from "./ui";
 import type { CellStyle, StylePatch } from "./protocol";
@@ -13,9 +14,13 @@ export interface FormatHost {
   current(): CellStyle | undefined;
   apply(patch: StylePatch): Promise<void>;
   clear(): Promise<void>;
-  border(kind: string): Promise<void>;
+  /** Draw lines of a style (`thin`, `double`, ...) and colour (`#RRGGBB`, or empty). */
+  border(kind: string, line: string, color: string): Promise<void>;
+  /** Open the Format cells dialog. */
+  more(tab: "Number" | "Border"): void;
   merge(mode: "merge" | "center" | "across" | "unmerge"): Promise<void>;
-  /** The active cell is in a Table: only its column's number format can change. */
+  /** The active cell is in a Table: a format goes to the whole column, and some are for ordinary
+   *  cells only. */
   inTable(): boolean;
 }
 
@@ -124,8 +129,14 @@ export function formatBar(host: FormatHost): HTMLElement & { sync(): void } {
     label: String(n), checked: n === (host.current()?.size ?? DEFAULT_SIZE), action: () => void host.apply({ size: n }) })) });
   const vertical = dropdown({ label: "Vertical alignment", icon: "alignBottom", items: () => VERTICAL.map((v) => ({
     label: v.label, icon: v.icon, checked: v.value === (host.current()?.v ?? "bottom"), action: () => void host.apply({ v: v.value === "bottom" ? "" : v.value }) })) });
-  const borders = dropdown({ label: "Borders", icon: "borders", items: () => BORDERS.map((b) => ({
-    label: b.label, icon: b.icon, action: () => void host.border(b.kind) })) });
+  // The line that the borders are drawn with; choosing one opens the menu again to say where.
+  let line = "thin", lineColor = "";
+  const again = () => setTimeout(() => borders.click());
+  const borders = dropdown({ label: "Borders", icon: "borders", items: () => [
+    ...BORDERS.map((b): MenuItem => ({ label: b.label, icon: b.icon, action: () => void host.border(b.kind, line, lineColor) })),
+    "sep", ...LINE_STYLES.map((l): MenuItem => ({ label: `${l.label} line`, checked: l.value === line, action: () => { line = l.value; again(); } })),
+    "sep", { label: "Line color…", hint: lineColor || "Automatic", action: () => setTimeout(() => swatchPopup(borders, { label: "Line color", none: "Automatic", current: () => lineColor || undefined, pick: (c) => { lineColor = c; again(); } })) },
+    { label: "More borders…", action: () => host.more("Border") }] });
   const text = swatchButton({ label: "Text color", icon: "textColor", none: "Automatic", current: () => host.current()?.color, pick: (color) => void host.apply({ color }) });
   const fill = swatchButton({ label: "Fill color", icon: "fillColor", none: "No fill", current: () => host.current()?.fill, pick: (color) => void host.apply({ fill: color }) });
   const clear = tool("clearFormat", "Clear formatting", () => void host.clear());
@@ -134,7 +145,7 @@ export function formatBar(host: FormatHost): HTMLElement & { sync(): void } {
     format, ...numbers, decimals(false), decimals(true), divider(),
     size, toggles.b, toggles.i, toggles.u, extra(toggles.s), text, fill, borders, divider(),
     align, merge, extra(vertical), extra(toggles.wrap), extra(clear));
-  const cellOnly = [size, ...Object.values(toggles), text, fill, borders, align, merge, vertical];
+  const cellOnly = [size, borders, merge, vertical];
   const titles = new Map(cellOnly.map((b) => [b, b.title]));
   /** Show the active cell's format on the controls. */
   const sync = () => {
@@ -148,7 +159,7 @@ export function formatBar(host: FormatHost): HTMLElement & { sync(): void } {
     for (const b of numbers) b.show();
     format.setValue(shortName(known()?.label ?? "Custom"));
     const inTable = host.inTable();
-    for (const b of cellOnly) disabledFor(b, inTable && "For ordinary cells. A table's columns take a number format", titles.get(b) ?? "");
+    for (const b of cellOnly) disabledFor(b, inTable && "For ordinary cells only", titles.get(b) ?? "");
     format.title = inTable ? "Number format of the whole column" : "Number format";
   };
   // The grid does not exist yet: start from the defaults, not from `host`.

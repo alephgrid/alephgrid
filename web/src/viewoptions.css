@@ -1,0 +1,39 @@
+/* Split panes, full screen, calculation options and links to other workbooks. */
+.split-bar { position: absolute; z-index: 4; background: var(--head); touch-action: none; }
+.split-bar[hidden] { display: none; }
+.split-bar-x { top: 0; bottom: 0; width: 6px; border-inline: 1px solid var(--control-line); cursor: col-resize; }
+.split-bar-y { left: 0; right: 0; height: 6px; border-block: 1px solid var(--control-line); cursor: row-resize; }
+/* The bar is thin; the pointer takes it from a little beside it too. */
+.split-bar::before { content: ""; position: absolute; }
+.split-bar-x::before { inset: 0 -9px; }
+.split-bar-y::before { inset: -9px 0; }
+.split-bar:hover { background: var(--hover); }
+.split-bar:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; }
+
+.grid-wrap.is-split > :is(.sheet-charts, .sheet-images) { right: var(--pane-right); bottom: var(--pane-bottom); }
+
+/* The formula bar stays: a formula that picks cells of another sheet is written in it. */
+.workbook-full > :is(.appbar, .toolbar) { display: none; }
+
+.calc-group { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-width: 0; }
+.calc-group legend { padding: 0 0 8px; font-weight: 600; font-size: 13px; }
+.calc-choice { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; align-items: start; font-size: 13px; }
+.calc-choice input { margin: 2px 0 0; accent-color: var(--accent-fill); }
+.calc-choice small { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; }
+.calc-numbers { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding-left: 24px; align-items: end; }
+
+.book-links { display: grid; gap: 16px; }
+.book-links-dialog { width: min(680px, calc(100vw - 32px)); max-width: none; }
+.book-links > p { margin: 0; }
+.book-link { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; }
+.book-link > header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--muted); }
+.book-link h3 { flex: 0 1 auto; min-width: 0; margin: 0; font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-link > header .btn { margin-left: auto; flex: none; }
+.book-link-cells { max-height: 240px; overflow: auto; }
+.book-link-cells > [role="row"] { display: grid; grid-template-columns: minmax(80px, 5fr) minmax(0, 9fr) minmax(64px, 2fr); gap: 12px; align-items: baseline; padding: 6px 12px; font-size: 13px; border-top: 1px solid var(--grid-line); }
+.book-link-cells > [role="row"]:first-child { border-top: 0; }
+.book-link-cells code { font-family: var(--font-mono); font-size: 12px; overflow-wrap: anywhere; }
+.book-link-value { text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.book-link-go { padding: 0; border: 0; background: none; color: var(--accent-strong); font: inherit; text-align: left; cursor: pointer; }
+.book-link-go:hover { text-decoration: underline; text-underline-offset: 3px; }
+.book-link-go:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 2px; }

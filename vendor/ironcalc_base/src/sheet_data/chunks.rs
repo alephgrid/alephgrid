@@ -2,6 +2,7 @@
 //! they are needed.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use bitcode::{Decode, Encode};
 
@@ -29,6 +30,49 @@ pub struct SheetData {
     chunks: Vec<Option<Box<Chunk>>>,
     /// How many rows exist.
     row_count: usize,
+    /// What [`SheetData::bounds`] found, until a change makes it untrue. It is
+    /// not saved with the sheet.
+    #[bitcode(skip)]
+    bounds: OnceLock<Option<Bounds>>,
+}
+
+/// The smallest area that holds every cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub min_row: i32,
+    pub max_row: i32,
+    pub min_column: i32,
+    pub max_column: i32,
+}
+
+impl Bounds {
+    fn add(&mut self, row: i32, first_column: i32, last_column: i32) {
+        self.min_row = self.min_row.min(row);
+        self.max_row = self.max_row.max(row);
+        self.min_column = self.min_column.min(first_column);
+        self.max_column = self.max_column.max(last_column);
+    }
+
+    /// Whether the area is the same without the cell at this position: only a
+    /// cell on its edge can hold it open.
+    fn stands_without(&self, row: i32, column: i32) -> bool {
+        self.min_row < row
+            && row < self.max_row
+            && self.min_column < column
+            && column < self.max_column
+    }
+}
+
+#[cfg(debug_assertions)]
+thread_local! {
+    static WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often this thread has gone over the rows of a sheet to find its bounds.
+/// For tests, in debug builds only.
+#[cfg(debug_assertions)]
+pub fn bounds_walks() -> u64 {
+    WALKS.with(|w| w.get())
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -120,17 +164,59 @@ impl SheetData {
 
     /// Puts a cell at a position and returns the one that was there.
     pub fn set_cell(&mut self, row: i32, column: i32, cell: Cell) -> Option<Cell> {
-        self.row_or_insert(row)?.insert(column, cell)
+        let old = self.row_or_insert(row)?.insert(column, cell);
+        if old.is_none() {
+            if let Some(known) = self.bounds.get_mut() {
+                known
+                    .get_or_insert(Bounds {
+                        min_row: row,
+                        max_row: row,
+                        min_column: column,
+                        max_column: column,
+                    })
+                    .add(row, column, column);
+            }
+        }
+        old
     }
 
     /// Removes the cell at a position and returns it.
     pub fn remove_cell(&mut self, row: i32, column: i32) -> Option<Cell> {
         let row_data = self.row_mut(row)?;
         let cell = row_data.remove(column)?;
-        if row_data.is_empty() {
-            self.remove_row(row);
+        let emptied = row_data.is_empty();
+        if !matches!(self.bounds.get(), Some(Some(b)) if b.stands_without(row, column)) {
+            self.bounds = OnceLock::new();
+        }
+        if emptied {
+            self.drop_row(row);
         }
         Some(cell)
+    }
+
+    /// The smallest area that holds every cell, or `None` without cells.
+    /// Formulas over ranges ask for it once per range, so it is kept until a
+    /// change makes it untrue.
+    pub fn bounds(&self) -> Option<Bounds> {
+        *self.bounds.get_or_init(|| {
+            #[cfg(debug_assertions)]
+            WALKS.with(|w| w.set(w.get() + 1));
+            let mut found: Option<Bounds> = None;
+            for (row, row_data) in self.rows_in_order() {
+                let Some((first, last)) = row_data.first_and_last_column() else {
+                    continue;
+                };
+                found
+                    .get_or_insert(Bounds {
+                        min_row: row,
+                        max_row: row,
+                        min_column: first,
+                        max_column: last,
+                    })
+                    .add(row, first, last);
+            }
+            found
+        })
     }
 
     /// True if the sheet has no rows.
@@ -211,6 +297,12 @@ impl SheetData {
 
     /// Removes every cell of a row, and the row.
     pub fn remove_row(&mut self, row: i32) {
+        self.bounds = OnceLock::new();
+        self.drop_row(row);
+    }
+
+    /// `remove_row` for a caller that has seen to the bounds.
+    fn drop_row(&mut self, row: i32) {
         let Some((chunk_index, index)) = locate(row) else {
             return;
         };
@@ -229,6 +321,7 @@ impl SheetData {
     /// Replaces the cells of a row. The row exists afterwards, even with no
     /// cells. If a column is given twice the last one stays.
     pub fn set_row(&mut self, row: i32, cells: impl IntoIterator<Item = (i32, Cell)>) {
+        self.bounds = OnceLock::new();
         let Some(row_data) = self.row_or_insert(row) else {
             return;
         };

@@ -22,7 +22,12 @@ test("disabled menu items say why; they work where they apply", async ({ page })
   const edit = page.getByRole("menu", { name: "Edit" });
   const pasteSpecial = edit.getByRole("menuitem", { name: /^Paste special…/ });
   await expect(pasteSpecial).toBeDisabled();
-  await expect(pasteSpecial).toContainText("Not for table rows");
+  // Commands of a group that share the reason say it once, under them: the two that paste.
+  // Inserting and deleting cells become whole rows of the table.
+  await expect(edit.getByText("Not for table rows")).toHaveCount(1);
+  await expect(edit.getByRole("menuitem", { name: /^Insert table rows above/ })).toBeEnabled();
+  await expect(edit.getByRole("menuitem", { name: /^Delete table rows/ })).toBeEnabled();
+  await expect(edit.getByText("Not for table rows").first()).toBeVisible();
   await expect(pasteSpecial).toHaveAttribute("title", "Not for table rows");
   // Table commands are enabled and show their shortcut, not a reason.
   const find = edit.getByRole("menuitem", { name: /^Find…/ });

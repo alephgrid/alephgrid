@@ -334,6 +334,10 @@ export class SheetModel {
   /** What to draw in a cell: null when empty, undefined while an ordinary cell loads. */
   /** Formulas are shown in place of their results. */
   showsFormulas = false;
+  /** How a formula of a cell is written for this person. */
+  notation: (formula: string, r: number, c: number) => string = (formula) => formula;
+  /** How a rule draws an ordinary cell: as a checkbox or as chips. */
+  decorate: ((r: number, c: number, cell: GridCell) => GridCell) | null = null;
 
   cell(r: number, c: number): GridCell | null | undefined {
     const area = this.at(c);
@@ -343,8 +347,11 @@ export class SheetModel {
     // A formula whose cells are still being worked out says 0, which nobody should read as a result.
     // The server marks every formula that reads one as waiting too.
     if (cell && this.cells.waits(r, c) && /^-?[$€£]?0([.,]0+)?%?$/.test(cell[0])) return { text: "…", align: cell[1], stale: true, waiting: true };
-    if (cell?.[2]?.startsWith("=") && this.showsFormulas) return { text: cell[2], align: "left", code: true };
-    if (cell) return { text: cell[0], align: cell[1], ...(this.cells.waits(r, c) ? { stale: true } : {}) };
+    if (cell?.[2]?.startsWith("=") && this.showsFormulas) return { text: this.notation(cell[2], r, c), align: "left", code: true };
+    if (cell) {
+      const plain: GridCell = { text: cell[0], align: cell[1], ...(this.cells.waits(r, c) ? { stale: true } : {}) };
+      return this.decorate && cell[0] ? this.decorate(r, c, plain) : plain;
+    }
     if (r === 0 && cell === null && this.addsColumnTo(c)) return { text: "Add column", align: "left", kind: "add" };
     return cell;
   }
@@ -369,6 +376,7 @@ export class SheetModel {
       const sort = area.info.view.sort.find((s) => s.column === col.name);
       return {
         text: col.name, align: "left", kind: "header", owned: true, field: col.name,
+        ...(area.presentation.style?.startsWith("accent") ? { band: true } : {}),
         glyph: col.formula ? "formula" : isNumericKind(col.kind) ? "number" : col.kind === "text" ? "text" : col.kind === "bool" ? "bool" : "date",
         ...(sort ? { sort: sort.desc ? "desc" as const : "asc" as const } : {}),
         filtered: area.info.view.filters.some((f) => f.column === col.name),
@@ -378,7 +386,7 @@ export class SheetModel {
     const align = isNumericKind(col.kind) || col.kind === "date" || col.kind === "datetime" ? "right" as const : "left" as const;
     const record = area.drafts && area.isRecord(r) ? area.record(r - 1) : undefined;
     const mark = record === undefined ? undefined : area.drafts!.mark(record, col.name);
-    const blank: GridCell = { text: "", align, owned: true, field: col.name, computed: !!col.formula && area.isRecord(r), ...mark };
+    const blank: GridCell = { text: "", align, owned: true, field: col.name, computed: !!col.formula && area.isRecord(r), ...(r % 2 === 0 && area.isRecord(r) && area.presentation.style?.endsWith("banded") ? { band: true } : {}), ...mark };
     if (!area.isRecord(r)) return blank;
     const v = area.value(r, c);
     if (v === undefined) return { ...blank, loading: true };

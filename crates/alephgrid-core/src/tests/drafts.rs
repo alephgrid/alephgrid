@@ -103,6 +103,24 @@ fn drafts_wait_beside_the_copy_and_undo_takes_them_back() {
 }
 
 #[test]
+fn a_locked_sheet_holds_waiting_changes_against_undo_and_redo() {
+    let (mut t, _) = linked(true);
+    let v = view(&t);
+    person(&mut t, |wb| wb.edit(v, &[edit(Some(0), 0, "city", "Oslo")])).unwrap();
+    let step = t.wb.steps(1).unwrap().steps[0].step;
+    let sheet = t.wb.sheet_table("orders").unwrap().unwrap().sheet;
+    for (redo, waiting) in [(false, 1), (true, 0)] {
+        t.wb.set_sheet_locks(sheet, crate::SheetLocks { sheet: true, ..Default::default() }).unwrap();
+        let e = format!("{:#}", t.wb.undo_step(Some(step), redo).unwrap_err());
+        assert!(e.contains("lies on a locked sheet"), "{e}");
+        assert_eq!(t.wb.source_drafts("orders").unwrap().cells.len(), waiting);
+        t.wb.set_sheet_locks(sheet, Default::default()).unwrap();
+        t.wb.undo_step(Some(step), redo).unwrap();
+        assert_eq!(t.wb.source_drafts("orders").unwrap().cells.len(), 1 - waiting);
+    }
+}
+
+#[test]
 fn a_refresh_keeps_drafts_and_marks_what_changed_at_the_source() {
     let (mut t, id) = linked(true);
     let v = view(&t);

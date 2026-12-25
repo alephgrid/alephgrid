@@ -111,6 +111,9 @@ CREATE TABLE IF NOT EXISTS oauth_clients(
 CREATE TABLE IF NOT EXISTS webauthn_credentials(
     id VARCHAR PRIMARY KEY, realm_id VARCHAR NOT NULL DEFAULT 'default', user_id VARCHAR NOT NULL, public_key VARCHAR NOT NULL, alg INTEGER NOT NULL,
     sign_count BIGINT NOT NULL DEFAULT 0, label VARCHAR NOT NULL, registered_receipt BIGINT, created_at BIGINT NOT NULL, last_used BIGINT, revoked_at BIGINT);
+CREATE TABLE IF NOT EXISTS share_links(
+    id VARCHAR PRIMARY KEY, hash VARCHAR NOT NULL, workbook VARCHAR NOT NULL, space_id VARCHAR NOT NULL, role VARCHAR NOT NULL,
+    created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, stopped_at BIGINT, opened_at BIGINT, opens BIGINT NOT NULL);
 CREATE TABLE IF NOT EXISTS realms(id VARCHAR PRIMARY KEY, slug VARCHAR UNIQUE, issuer_path VARCHAR NOT NULL DEFAULT '', created_at BIGINT NOT NULL);
 INSERT INTO realms (id, slug, issuer_path, created_at) SELECT 'default', 'default', '', 0 WHERE NOT EXISTS (SELECT 1 FROM realms WHERE id = 'default');
 ALTER TABLE users ADD COLUMN IF NOT EXISTS idp_seen_at BIGINT;
@@ -224,6 +227,16 @@ CREATE TABLE IF NOT EXISTS lake_labels(
     connection_id VARCHAR NOT NULL, column_name VARCHAR NOT NULL, label VARCHAR NOT NULL, mask VARCHAR NOT NULL,
     updated_by VARCHAR NOT NULL, updated_at BIGINT NOT NULL, PRIMARY KEY (connection_id, column_name));
 ALTER TABLE exposure_usage ADD COLUMN IF NOT EXISTS person VARCHAR;
+UPDATE exposure_budgets SET connection_id = 'person:' || space_id || ':' || substr(connection_id, 8)
+    WHERE connection_id LIKE 'person:%' AND connection_id NOT LIKE 'person:%:%';
+UPDATE exposure_usage SET connection_id = (SELECT min(b.connection_id) FROM exposure_budgets b
+        WHERE b.id = exposure_usage.budget_id AND b.connection_id = 'person:' || b.space_id || ':' || substr(exposure_usage.connection_id, 8))
+    WHERE connection_id LIKE 'person:%' AND connection_id NOT LIKE 'person:%:%' AND EXISTS (SELECT 1 FROM exposure_budgets b
+        WHERE b.id = exposure_usage.budget_id AND b.connection_id = 'person:' || b.space_id || ':' || substr(exposure_usage.connection_id, 8));
+UPDATE exposure_keys SET connection_id = (SELECT min(b.connection_id) FROM exposure_budgets b
+        WHERE b.id = exposure_keys.budget_id AND b.connection_id = 'person:' || b.space_id || ':' || substr(exposure_keys.connection_id, 8))
+    WHERE connection_id LIKE 'person:%' AND connection_id NOT LIKE 'person:%:%' AND EXISTS (SELECT 1 FROM exposure_budgets b
+        WHERE b.id = exposure_keys.budget_id AND b.connection_id = 'person:' || b.space_id || ':' || substr(exposure_keys.connection_id, 8));
 CREATE TABLE IF NOT EXISTS assistant_keys(
     id VARCHAR PRIMARY KEY, actor VARCHAR NOT NULL, provider VARCHAR NOT NULL, secret VARCHAR NOT NULL, last4 VARCHAR NOT NULL,
     model VARCHAR NOT NULL, created_at BIGINT NOT NULL);
@@ -434,6 +447,8 @@ pub struct Token {
     #[ts(optional)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_used: Option<u64>,
+    /// The person who made it is disabled: the token is refused until they are enabled again.
+    pub creator_disabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -564,10 +579,35 @@ fn token_row(r: &duckdb::Row) -> duckdb::Result<Token> {
         expires_at: r.get::<_, i64>(6)? as u64,
         revoked_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
         last_used: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        creator_disabled: r.get(9)?,
     })
 }
 
-const TOKEN_COLS: &str = "id, name, space_id, role, created_by, created_at, expires_at, revoked_at, last_used";
+const TOKEN_COLS: &str = "id, name, space_id, role, created_by, created_at, expires_at, revoked_at, last_used, \
+    created_by IN (SELECT 'user:' || u.id FROM users u WHERE u.disabled) AS creator_disabled";
+/// Longest `signin_throttle` key kept as written, in bytes; a longer one is kept as its hash.
+const MAX_THROTTLE_KEY: usize = 300;
+/// Emails counted at once at most. Each costs its sender a password check, so this is reached
+/// only under attack; the ones with the fewest failures make room.
+const MAX_THROTTLED: usize = 50_000;
+
+/// The key of a `signin_throttle` row, of bounded length.
+fn throttle_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.len() <= MAX_THROTTLE_KEY {
+        return key.into();
+    }
+    use sha2::Digest;
+    format!("sha256:{}", alephgrid_auth::hex(&sha2::Sha256::digest(key.as_bytes()))).into()
+}
+
+/// A sign-in attempt refused by the throttle.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Throttled {
+    /// Milliseconds left.
+    pub left_ms: u64,
+    /// The first refusal since the limit was reached (the one the audit log records).
+    pub first: bool,
+}
 
 fn invite_row(r: &duckdb::Row) -> duckdb::Result<Invite> {
     Ok(Invite {
@@ -1073,7 +1113,8 @@ impl Store {
     }
 
     /// Disable or re-enable a user; disabling also ends their sessions and forgets their
-    /// assistant's key.
+    /// assistant's key. The service tokens they made are refused while they are disabled
+    /// (`Token::creator_disabled`).
     pub fn set_disabled(&self, user: &str, disabled: bool) -> Result<()> {
         self.txn(|c| {
             if c.execute("UPDATE users SET disabled = ? WHERE realm_id = 'default' AND id = ?", params![disabled, user])? == 0 {
@@ -1407,6 +1448,14 @@ impl Store {
         })
     }
 
+    /// Set when the person behind a session last authenticated (ms).
+    pub fn set_auth_time(&self, hash: &str, at: u64) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE sessions SET auth_time = ? WHERE realm_id = 'default' AND hash = ?", params![at as i64, hash])?;
+            Ok(())
+        })
+    }
+
     /// Record a re-authentication on a session (step-up).
     pub fn reauthenticated(&self, hash: &str, amr: &str) -> Result<()> {
         self.txn(|c| {
@@ -1465,7 +1514,7 @@ impl Store {
     /// A token and its secret's hash.
     pub fn token(&self, id: &str) -> Result<Option<(Token, String)>> {
         self.read(|c| {
-            Ok(c.query_row(&format!("SELECT {TOKEN_COLS}, hash FROM tokens WHERE id = ?"), params![id], |r| Ok((token_row(r)?, r.get::<_, String>(9)?)))
+            Ok(c.query_row(&format!("SELECT {TOKEN_COLS}, hash FROM tokens WHERE id = ?"), params![id], |r| Ok((token_row(r)?, r.get::<_, String>(10)?)))
                 .optional()?)
         })
     }
@@ -1492,9 +1541,10 @@ impl Store {
 
     /// Count a sign-in attempt for `key` (`email:<address>`) before it is checked, in one
     /// transaction, so attempts at the same time cannot all slip under the limit, and a restart
-    /// does not reset the count. `Err(ms)`: refused, `key` already has `max` failures within the
-    /// last `window_ms`; `ms` is the time left.
-    pub fn throttle_attempt(&self, key: &str, max: u32, window_ms: u64) -> Result<std::result::Result<(), u64>> {
+    /// does not reset the count. Refused when `key` already has `max` failures within the last
+    /// `window_ms`. Rows whose window has passed are deleted as new ones are made.
+    pub fn throttle_attempt(&self, key: &str, max: u32, window_ms: u64) -> Result<std::result::Result<(), Throttled>> {
+        let key = &*throttle_key(key);
         self.txn(|c| {
             let now = now_ms();
             let row: Option<(i64, i64)> = c.query_row("SELECT failures, window_start FROM signin_throttle WHERE key = ?", params![key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -1503,11 +1553,23 @@ impl Store {
                 (failures, start) = (0, now);
             }
             if failures >= max {
-                return Ok(Err(window_ms.saturating_sub(now.saturating_sub(start))));
+                let first = failures == max;
+                if first {
+                    c.execute("UPDATE signin_throttle SET failures = ? WHERE key = ?", params![max as i64 + 1, key])?;
+                }
+                return Ok(Err(Throttled { left_ms: window_ms.saturating_sub(now.saturating_sub(start)), first }));
             }
             failures += 1;
             start = now;
             if c.execute("UPDATE signin_throttle SET failures = ?, window_start = ? WHERE key = ?", params![failures as i64, start as i64, key])? == 0 {
+                c.execute("DELETE FROM signin_throttle WHERE window_start <= ?", params![now.saturating_sub(window_ms) as i64])?;
+                let kept: i64 = c.query_row("SELECT count(*) FROM signin_throttle", [], |r| r.get(0))?;
+                if kept as usize >= MAX_THROTTLED {
+                    c.execute(
+                        "DELETE FROM signin_throttle WHERE key IN (SELECT key FROM signin_throttle ORDER BY failures, window_start LIMIT ?)",
+                        params![kept - MAX_THROTTLED as i64 + 1],
+                    )?;
+                }
                 c.execute("INSERT INTO signin_throttle VALUES (?, ?, ?)", params![key, failures as i64, start as i64])?;
             }
             Ok(Ok(()))
@@ -1517,7 +1579,7 @@ impl Store {
     /// Forget the attempts of `key` (a successful sign-in).
     pub fn throttle_clear(&self, key: &str) -> Result<()> {
         self.txn(|c| {
-            c.execute("DELETE FROM signin_throttle WHERE key = ?", params![key])?;
+            c.execute("DELETE FROM signin_throttle WHERE key = ?", params![&*throttle_key(key)])?;
             Ok(())
         })
     }
@@ -2042,15 +2104,14 @@ impl Store {
 
     /// Settle a pending proposal; false when it was no longer pending. A changeset's exposure
     /// usage follows its state whatever the proposal row says (a revert, too, gives the budget
-    /// back): only `pending` and `applied` count (docs/MCP.md).
+    /// back): see `governance::exposure::follow`.
     pub fn decide_proposal(&self, id: &str, status: &str, by: &str, result: Option<&serde_json::Value>) -> Result<bool> {
         self.txn(|c| {
             let n = c.execute(
                 "UPDATE agent_proposals SET status = ?, decided_by = ?, decided_at = ?, result = ? WHERE id = ? AND status IN ('pending', 'deciding')",
                 params![status, by, super::now_ms() as i64, result.map(|r| r.to_string()), id],
             )?;
-            c.execute("UPDATE exposure_usage SET state = ? WHERE changeset = ?", params![status, id])?;
-            c.execute("UPDATE exposure_keys SET state = ? WHERE changeset = ?", params![status, id])?;
+            crate::governance::exposure::follow(c, id, status)?;
             Ok(n > 0)
         })
     }
@@ -2066,8 +2127,7 @@ impl Store {
                    AND (status IN ('pending', 'deciding', 'unknown') OR (status = 'applied' AND ? IN ('reverted', 'partly_reverted')))",
                 params![status, by, super::now_ms() as i64, result.map(|r| r.to_string()), id, status],
             )?;
-            c.execute("UPDATE exposure_usage SET state = ? WHERE changeset = ?", params![status, id])?;
-            c.execute("UPDATE exposure_keys SET state = ? WHERE changeset = ?", params![status, id])?;
+            crate::governance::exposure::follow(c, id, status)?;
             Ok(n > 0)
         })
     }

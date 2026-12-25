@@ -1,13 +1,15 @@
 // The Chart panel in the right-hand slot: everything about the selected chart that is not done
 // on the chart itself. Changes show at once and are saved by the charts layer.
 
-import { MAX_BINS, placesOf, seriesColor, startsAtZero, takesRightAxis, type ChartOptions, type ChartType, type LegendPlace } from "../charts";
+import { readsRecords } from "../chartdata";
+import { chosenColor, MAX_BINS, placesOf, seriesColor, startsAtZero, takesRightAxis, type ChartOptions, type ChartType, type LegendPlace } from "../charts";
 import { columnLetter } from "../format";
 import { referenceRanges } from "../references";
 import { areaOf } from "../sheetarea";
 import { chartColumns, countedColumn, KINDS, rangeText, readsText, type SheetChartsLayer } from "../sheetcharts";
 import type { CellArea } from "../protocol";
 import { el } from "../ui";
+import { colorButton, columnsPart, errorsPart, kindPart, labelsOn, labelsPart, logsFor, marksPart, oneColor, trendsPart } from "./chartoptions";
 import { selectBox } from "./dropdown";
 import type { RightPanel } from "./rightpanel";
 
@@ -35,6 +37,16 @@ const PREVIEWS: Record<Tile, string> = {
   area: '<path d="M4 22v-5l9-7 8 4 15-9v17z" fill="currentColor" stroke="none" opacity=".3"/><path d="M4 17l9-7 8 4 15-9" stroke-width="2"/>',
   scatter: '<g fill="currentColor" stroke="none"><circle cx="8" cy="18" r="2.2"/><circle cx="15" cy="11" r="2.2"/><circle cx="21" cy="16" r="2.2"/><circle cx="26" cy="8" r="2.2"/><circle cx="34" cy="5" r="2.2"/></g>',
   histogram: '<path d="M7 22v-4M13 22v-9M19 22V4M25 22v-12M31 22v-6" stroke-width="5.4"/>',
+  bubble: '<g fill="currentColor" stroke="none"><circle cx="9" cy="17" r="3"/><circle cx="20" cy="9" r="5.5" opacity=".45"/><circle cx="32" cy="14" r="4"/></g>',
+  waterfall: '<path d="M7 22V12M31 22V5" stroke-width="5.4"/><path d="M15 12V5M23 5v5" stroke-width="5.4" opacity=".45"/>',
+  funnel: '<path d="M4 4h32M9 12h22M15 20h10" stroke-width="5.4"/>',
+  pareto: '<path d="M7 22V9M15 22v-8M23 22v-5M31 22v-3" stroke-width="5.4" opacity=".45"/><path d="M7 9l8-4 8-2 8-1" stroke-width="2"/>',
+  box: '<path d="M12 2v4M12 16v5M28 5v4M28 18v4" stroke-width="1.6"/><path d="M8 6h8v10H8zM24 9h8v9h-8zM8 11h8M24 13h8" stroke-width="1.6"/>',
+  stock: '<path d="M8 4v16M20 2v14M32 7v15" stroke-width="1.6"/><path d="M8 8v8M20 5v7M32 11v7" stroke-width="5"/>',
+  radar: '<path d="M20 2l10 7-4 12H14L10 9z" stroke-width="1.4" opacity=".5"/><path d="M20 6l6 4-2 8-7-1-3-6z" stroke-width="2"/>',
+  treemap: '<path d="M6 2h15v20H6z" fill="currentColor" stroke="none"/><path d="M23 2h11v11H23zM23 15h11v7H23z" fill="currentColor" stroke="none" opacity=".45"/>',
+  sunburst: '<path d="M20 5a7 7 0 1 1-7 7" stroke-width="4"/><path d="M20 1.5a10.5 10.5 0 0 1 10.5 10.5" stroke-width="2.4" opacity=".5" transform="translate(0 0)"/><path d="M13 12a7 7 0 0 1 7-7" stroke-width="4" opacity=".45"/>',
+  gauge: '<path d="M8 20a12 12 0 0 1 24 0" stroke-width="5" opacity=".38"/><path d="M8 20A12 12 0 0 1 23 8.4" stroke-width="5"/>',
   pie: '<g fill="currentColor" stroke="none"><path d="M19 13V2.5a10.5 10.5 0 1 0 9.7 14.5z" opacity=".38"/><path d="M21.5 11V1.5a10.5 10.5 0 0 1 9 14z"/></g>',
 };
 
@@ -99,17 +111,16 @@ export class ChartPanel {
       const text = range.value.trim();
       const r = referenceRanges(text.startsWith("=") ? text : `=${text}`)[0];
       const area = r ? areaOf(r) : null;
-      const counts = layer.selected?.kind === "histogram";
+      const now = layer.selected, counts = now?.kind === "histogram" || (now?.kind === "box" && layer.keeps.kinds);
       const why = !area ? "Write the range as A1:C10."
-        : counts && layer.keeps.single && area.rows < 2 ? "A histogram reads at least two rows."
+        : counts && layer.keeps.single && area.rows < 2 ? "This chart reads at least two rows."
         : !(counts && layer.keeps.single) && (area.rows < 2 || area.columns < 2) ? "A chart reads at least two rows and two columns."
         : area.rows > 1001 || area.columns > 21 ? "A chart reads at most 1,000 rows and 20 series."
-        : this.host.refuses(area);
+        : now?.data_sheet === undefined ? this.host.refuses(area) : null;
       problem.hidden = !(say && why);
       problem.textContent = why ?? "";
       range.setAttribute("aria-invalid", String(!problem.hidden));
-      const now = layer.selected;
-      if (!why && area && now && rangeText(area) !== rangeText(now.data)) layer.update({ data: area, ...(now.options ? { options: { ...now.options, hidden: undefined, category: undefined, lines: undefined, right: undefined } } : {}) });
+      if (!why && area && now && rangeText(area) !== rangeText(now.data)) layer.update({ data: area, ...(now.options ? { options: { ...now.options, hidden: undefined, category: undefined, lines: undefined, right: undefined, totals: undefined } } : {}) });
     };
     range.addEventListener("input", () => { clearTimeout(wait); wait = window.setTimeout(() => readRange(false), 500); });
     range.addEventListener("change", () => readRange(true));
@@ -117,7 +128,7 @@ export class ChartPanel {
 
     const series = el("div", { class: "chart-series" });
     const seriesField = el("div", { class: "side-field" }, el("span", {}, "Series"), series);
-    const extra = this.options(), buckets = this.buckets();
+    const extra = this.options(), buckets = this.buckets(), columns = columnsPart(layer);
     const rangeField = labelled("Data range", range, problem);
     // A chart of a grouped Table reads no cells.
     const reads = el("p", { class: "side-note" });
@@ -126,9 +137,9 @@ export class ChartPanel {
     const faint = el("p", { class: "side-note side-small", hidden: true });
     const limits = el("p", { class: "side-note side-small", hidden: true }, "A histogram reads up to 1,000 cells of one column. For more, select a column of a table and insert a chart: every record is counted.");
     body.append(section("Type", grid, faint),
-      el("section", { class: "side-section" }, labelled("Title", title), extra.subtitle),
+      section("Titles", labelled("Title", title), extra.subtitle),
       section("Data", rangeField, limits, reads, extra.category, seriesField),
-      buckets.section,
+      ...columns.sections, buckets.section,
       ...extra.sections);
 
     let listed = "";
@@ -151,16 +162,17 @@ export class ChartPanel {
       if (document.activeElement !== range) { range.value = rangeText(c.data); problem.hidden = true; range.removeAttribute("aria-invalid"); }
       const counts = c.kind === "histogram";
       rangeField.hidden = !!c.source;
-      extra.category.hidden = !!c.source || c.data.columns < 2;
+      columns.sync();
+      extra.category.hidden = !!c.source || c.data.columns < 2 || c.kind === "treemap" || c.kind === "sunburst";
       seriesField.hidden = counts;
       buckets.sync();
-      reads.hidden = !c.source;
-      reads.textContent = c.source ? `Reads the table ${readsText(c)}${c.source.filters.length ? ", only the filtered rows" : ""}. It updates when the table changes.` : "";
+      reads.hidden = !c.source && c.data_sheet === undefined;
+      reads.textContent = !c.source ? "The cells are on another sheet. The chart follows them." : c.source ? `Reads ${readsRecords(c) ? "" : "the table "}${readsText(c)}${c.source.filters.length ? ", only the filtered rows" : ""}. It updates when the table changes.` : "";
       extra.sync();
       if (counts) { listed = ""; return; }
       const names = data?.series.map((s) => s.name) ?? [], given = c.options?.names ?? [];
       const places = data ? placesOf(c.kind, c.options ?? {}, data.series) : [];
-      const key = JSON.stringify([names, c.options?.hidden, c.kind, places, layer.keeps.more, c.options?.stacking]);
+      const key = JSON.stringify([names, c.options?.hidden, c.kind, places, layer.keeps.more, layer.keeps.kinds, c.options?.stacking, c.options?.colors]);
       if (key === listed || (series.contains(document.activeElement) && (document.activeElement as HTMLInputElement).type === "text")) return;
       listed = key;
       const hidden = new Set(c.options?.hidden ?? []);
@@ -182,8 +194,14 @@ export class ChartPanel {
         pick.addEventListener("change", () => this.option({ ...(forms ? { lines: set("line", -1, false) } : {}), right: set("right", -1, false), [what === "line" ? "lines" : "right"]: set(what, i, !!pick.value) }));
         return pick;
       };
-      series.replaceChildren(...names.map((name, i) => {
-        const swatch = el("i", { class: c.kind === "pie" || hidden.has(i) ? "chart-rest" : seriesColor(drawnAs.indexOf(i)), "aria-hidden": "true" });
+      // The lists beside the names say what they choose.
+      const caption = forms || sides ? el("div", { class: "chart-series-head", "aria-hidden": "true" }, forms ? el("span", {}, "Draw as") : null, sides ? el("span", {}, "Axis") : null) : null;
+      series.replaceChildren(...(caption ? [caption] : []), ...names.map((name, i) => {
+        const color = c.options?.colors?.[i] ?? "", { slot, hex } = chosenColor(color);
+        const swatch: HTMLElement = layer.keeps.kinds && oneColor(c) && !hidden.has(i) ? colorButton(name, { ...data!.series[i], color: slot ?? drawnAs.indexOf(i) }, i, hex ?? color, (next) => {
+          const all = names.map((_, k) => (k === i ? next : layer.selected?.options?.colors?.[k] ?? ""));
+          this.option({ colors: all.some(Boolean) ? all : undefined });
+        }) : el("i", { class: c.kind === "pie" || hidden.has(i) ? "chart-rest" : seriesColor(drawnAs.indexOf(i)), "aria-hidden": "true" });
         const text = el("input", { class: "side-input", type: "text", maxlength: "200", autocomplete: "off", value: name, "aria-label": `Name of series ${i + 1}` });
         text.addEventListener("input", () => {
           const next = names.map((_, k) => layer.selected?.options?.names?.[k] ?? given[k] ?? "");
@@ -198,8 +216,8 @@ export class ChartPanel {
           this.option({ hidden: hidden.size ? [...hidden].sort((a, b) => a - b) : undefined });
         });
         if (forms && places[i].line) swatch.classList.add("chart-swatch-line");
-        return el("div", { class: "chart-series-row" }, box, swatch, text,
-          forms ? choice("line", i, "Draw as bars or a line:", "Bars", "Line", "A mixed chart keeps at least one series of bars") : null,
+        return el("div", { class: "chart-series-row" }, el("label", { class: "chart-show" }, box), swatch, text,
+          forms ? choice("line", i, "Draw as bars or a line:", "Bars", "Line", "A combo chart keeps at least one series of bars") : null,
           sides ? choice("right", i, "Axis of", "Left", "Right", "One series stays on the left axis") : null);
       }));
       if (used) [...series.querySelectorAll<HTMLElement>("[aria-label]")].find((e) => e.getAttribute("aria-label") === used)?.focus({ preventScroll: true });
@@ -276,14 +294,14 @@ export class ChartPanel {
       });
       return input;
     };
-    const check = (key: "log" | "labels", label: string) => {
+    const check = (key: "log" | "log_x" | "right_log" | "labels", label: string) => {
       const input = el("input", { type: "checkbox" });
-      input.addEventListener("change", () => this.option({ [key]: input.checked || (key === "labels" ? false : undefined) }));
+      input.addEventListener("change", () => this.option({ [key]: input.checked || (key === "labels" || (key === "right_log" && layer.selected?.options?.log) ? false : undefined) }));
       return { input, row: el("label", { class: "side-check" }, input, label) };
     };
     const subtitle = text("subtitle", "None"), unit = text("unit", "For example $ or flights"), min = bound("min"), max = bound("max");
     const unit2 = text("right_unit", "For example % or minutes"), min2 = bound("right_min"), max2 = bound("right_max");
-    const log = check("log", "Logarithmic scale"), labels = check("labels", "Value labels");
+    const log = check("log", "Logarithmic scale"), labels = check("labels", "Data labels"), logX = check("log_x", "Logarithmic horizontal axis"), log2 = check("right_log", "Logarithmic scale");
     const zeroInput = el("input", { type: "checkbox" });
     zeroInput.addEventListener("change", () => {
       const on = zeroInput.checked, usual = startsAtZero(layer.selected?.kind ?? "");
@@ -298,18 +316,20 @@ export class ChartPanel {
       this.option({ category: counts ? at : at || undefined, ...(counts ? {} : { hidden: undefined, lines: undefined, right: undefined }) });
     });
     const categoryField = labelled("Categories", category);
-    const legend = selectBox({ "aria-label": "Legend" }, ...([["auto", "Automatic"], ["top", "Top"], ["right", "Right"], ["bottom", "Bottom"], ["none", "None"]] as const).map(([v, t]) => el("option", { value: v }, t)));
+    const legend = selectBox({ "aria-label": "Legend" }, ...([["auto", "Automatic"], ["top", "Top"], ["right", "Right"], ["bottom", "Bottom"], ["left", "Left"], ["none", "None"]] as const).map(([v, t]) => el("option", { value: v }, t)));
     legend.addEventListener("change", () => this.option({ legend: legend.value === "auto" ? undefined : legend.value as LegendPlace }));
     const stacking = selectBox({ "aria-label": "Stacking" }, ...([["none", "Side by side"], ["stacked", "Stacked"], ["percent", "Stacked to 100%"]] as const).map(([v, t]) => el("option", { value: v }, t)));
     stacking.addEventListener("change", () => this.option({ stacking: stacking.value === "none" ? undefined : stacking.value as ChartOptions["stacking"] }));
     const stack = labelled("Stacking", stacking);
-    const axis = section("Axis", el("div", { class: "side-pair" }, labelled("Minimum", min), labelled("Maximum", max)), labelled("Unit", unit), zero.row, labels.row, log.row);
+    const axis = section("Axis", el("div", { class: "side-pair" }, labelled("Minimum", min), labelled("Maximum", max)), labelled("Unit", unit), zero.row, log.row, logX.row);
     const heading = axis.querySelector("h3")!;
-    const axis2 = section("Right axis", el("div", { class: "side-pair" }, labelled("Minimum", min2), labelled("Maximum", max2)), labelled("Unit", unit2));
+    const axis2 = section("Right axis", el("div", { class: "side-pair" }, labelled("Minimum", min2), labelled("Maximum", max2)), labelled("Unit", unit2), log2.row);
     const layout = section("Layout", stack, labelled("Legend", legend));
+    const change = (patch: ChartOptions, typed?: boolean) => this.option(patch, typed);
+    const parts = [labelsPart(layer, change, labels.row), marksPart(layer, change), kindPart(layer, change), trendsPart(layer, change), errorsPart(layer, change)];
     return {
       subtitle: labelled("Subtitle", subtitle), category: categoryField,
-      sections: [layout, axis, axis2],
+      sections: [layout, axis, axis2, ...parts.flatMap((p) => p.sections)],
       sync: () => {
         const c = layer.selected, head = layer.values?.text[0] ?? [];
         if (!c) return;
@@ -320,24 +340,30 @@ export class ChartPanel {
         const counts = c.kind === "histogram", two = !!layer.data && layer.keeps.more && placesOf(c.kind, o, layer.data.series).some((p, i) => p.right && !o.hidden?.includes(i));
         axis2.hidden = !two;
         heading.textContent = two ? "Left axis" : "Axis";
-        layout.hidden = counts;
+        const has = layer.keeps.kinds, logs = logsFor(c.kind, o);
+        layout.hidden = counts || ["funnel", "treemap", "sunburst", "gauge", "box"].includes(c.kind) && !(c.kind === "box" && many);
         const name = categoryField.querySelector("span")!;
         name.textContent = counts ? "Column to count" : "Categories";
         category.setAttribute("aria-label", counts ? "Column to count" : "Categories");
         log.input.checked = !!o.log;
-        labels.input.checked = o.labels ?? (layer.data ? layer.data.labels.length * layer.data.series.filter((_, k) => !o.hidden?.includes(k)).length <= 12 : false);
+        labels.input.checked = labelsOn(layer);
+        logX.input.checked = !!o.log_x;
+        log2.input.checked = o.right_log ?? !!o.log;
+        log2.row.hidden = !has;
         category.setOptions(...Array.from({ length: c.data.columns }, (_, j) => el("option", { value: String(j) }, head[j] || `Column ${columnLetter(c.data.column + j)}`)));
         category.value = String(counts && layer.values ? countedColumn(layer.values, c.data.columns, o.category) : o.category ?? 0);
         legend.value = o.legend ?? "auto";
         stacking.value = o.stacking ?? "none";
         zero.input.checked = o.min === undefined ? startsAtZero(c.kind, o) : o.min === 0;
         // Only what applies to this type.
-        zero.row.hidden = c.kind === "pie" || !!o.log || (many && o.stacking === "percent");
+        zero.row.hidden = ["pie", "gauge", "waterfall", "pareto", "radar"].includes(c.kind) || !!o.log || (many && o.stacking === "percent");
         const bars = c.kind === "column" || c.kind === "bar" || counts;
         stack.hidden = !many || !((bars && !counts) || c.kind === "area");
-        axis.hidden = c.kind === "pie";
-        log.row.hidden = c.kind !== "line" && c.kind !== "scatter";
-        labels.row.hidden = !bars || !!o.stacking;
+        axis.hidden = ["pie", "funnel", "treemap", "sunburst"].includes(c.kind);
+        log.row.hidden = has ? !logs.left : c.kind !== "line" && c.kind !== "scatter";
+        logX.row.hidden = !has || !logs.across;
+        labels.row.hidden = !has && (!bars || !!o.stacking);
+        for (const p of parts) p.sync();
       },
     };
   }

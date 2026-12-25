@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use ironcalc::base::expressions::parser::Node;
@@ -40,13 +40,13 @@ impl Block {
 
 /// A reference as the parser keeps it: a relative row or column is a distance from the cell.
 #[derive(Clone, Copy)]
-struct Ref {
+pub(super) struct Ref {
     sheet: u32,
     at: [(bool, i32); 4],
 }
 
 impl Ref {
-    fn from(&self, row: i32, column: i32) -> Block {
+    pub(super) fn from(&self, row: i32, column: i32) -> Block {
         let place = |(absolute, v): (bool, i32), here: i32| if absolute { v } else { v + here };
         let [r0, c0, r1, c1] = [place(self.at[0], row), place(self.at[1], column), place(self.at[2], row), place(self.at[3], column)];
         Block { sheet: self.sheet, r0: r0.min(r1), c0: c0.min(c1), r1: r0.max(r1), c1: c0.max(c1) }
@@ -54,7 +54,7 @@ impl Ref {
 }
 
 /// The references in a parsed formula, and the text behind the names it uses.
-fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>) {
+pub(super) fn collect(node: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>) {
     let both = |a: &Node, b: &Node, refs: &mut Vec<Ref>, names: &mut Vec<String>| {
         collect(a, refs, names);
         collect(b, refs, names);
@@ -120,6 +120,7 @@ impl Sheets {
                             let (mut refs, mut names) = (Vec::new(), Vec::new());
                             if let Some((node, _)) = model.parsed_formulas.get(info.index as usize).and_then(|s| s.get(*f as usize)) {
                                 collect(node, &mut refs, &mut names);
+                                model.spans_read(node).iter().for_each(|n| collect(n, &mut refs, &mut names));
                             }
                             let fixed = names.iter().flat_map(|t| self.blocks_of(info.index, t)).collect();
                             (refs, fixed)
@@ -140,22 +141,23 @@ impl Sheets {
 
     /// The cells a formula written on sheet `on` names.
     pub(crate) fn blocks_of(&self, on: u32, formula: &str) -> Vec<Block> {
+        // A reference to the same cells of several sheets is one block on each.
         let at = |sheet: &Option<String>| match sheet {
-            Some(n) => self.visible_sheet(n).map(|(i, _)| i),
-            None => Some(on),
+            Some(n) if n.contains(':') => self.model.as_ref().map(|m| m.get_model().sheets_meant(n)).unwrap_or_default(),
+            Some(n) => self.visible_sheet(n).map(|(i, _)| i).into_iter().collect(),
+            None => vec![on],
         };
         tokens(formula)
             .into_iter()
-            .filter_map(|t| match t {
-                TokenType::Reference { sheet, row, column, .. } => Some(Block { sheet: at(&sheet)?, r0: row, c0: column, r1: row, c1: column }),
-                TokenType::Range { sheet, left, right } => Some(Block {
-                    sheet: at(&sheet)?,
-                    r0: left.row.min(right.row),
-                    c0: left.column.min(right.column),
-                    r1: left.row.max(right.row),
-                    c1: left.column.max(right.column),
-                }),
-                _ => None,
+            .flat_map(|t| {
+                let (sheet, [r0, c0, r1, c1]) = match t {
+                    TokenType::Reference { sheet, row, column, .. } => (sheet, [row, column, row, column]),
+                    TokenType::Range { sheet, left, right } => {
+                        (sheet, [left.row.min(right.row), left.column.min(right.column), left.row.max(right.row), left.column.max(right.column)])
+                    }
+                    _ => return Vec::new(),
+                };
+                at(&sheet).into_iter().map(|sheet| Block { sheet, r0, c0, r1, c1 }).collect()
             })
             .collect()
     }
@@ -211,6 +213,7 @@ impl Sheets {
                     let (mut refs, mut names) = (Vec::new(), Vec::new());
                     if let Some((node, _)) = model.parsed_formulas.get(index as usize).and_then(|s| s.get(f as usize)) {
                         collect(node, &mut refs, &mut names);
+                        model.spans_read(node).iter().for_each(|n| collect(n, &mut refs, &mut names));
                     }
                     refs.iter().map(|x| x.from(r, c)).chain(names.iter().flat_map(|t| self.blocks_of(index, t))).collect()
                 }
@@ -298,6 +301,7 @@ impl crate::Reader {
                 }
             }
             None => {
+                if s.is_veiled(sheet, row as i32 + 1, column as i32 + 1) { bail!("the formula of this cell is hidden"); }
                 let input = s.shown_input(sheet, s.model()?.get_cell_content(sheet, row as i32 + 1, column as i32 + 1).unwrap_or_default());
                 if input.starts_with('=') { tables_in(&input, &mut out); }
                 s.precedents(sheet, row, column)?
@@ -305,7 +309,7 @@ impl crate::Reader {
         };
         let place = |b: &Block| {
             let (r, c) = (b.r0.max(1), b.c0.max(1));
-            let text = s.model().map(|m| m.get_cell_content(b.sheet, r, c).unwrap_or_default()).map(|t| s.shown_input(b.sheet, t)).unwrap_or_default();
+            let text = s.shown_input(b.sheet, s.seen_content(b.sheet, r, c));
             TracePlace { sheet: b.sheet, area: super::CellArea { row: r as u32 - 1, column: c as u32 - 1, rows: (b.r1 - r + 1).max(1) as u32, columns: (b.c1 - c + 1).max(1) as u32 }, text: text.chars().take(200).collect() }
         };
         out.reads = blocks.iter().map(place).collect();
@@ -313,6 +317,8 @@ impl crate::Reader {
         if home.is_none() {
             let (mut readers, more) = s.dependents(here, MAX_READERS);
             out.more = more;
+            // That a hidden formula reads this cell is part of the formula.
+            readers.retain(|(i, r, c)| !s.is_veiled(*i, *r, *c));
             // A formula filled down is one entry.
             readers.sort_unstable_by_key(|(s, r, c)| (*s, *c, *r));
             let mut runs: Vec<Block> = Vec::new();

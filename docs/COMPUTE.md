@@ -14,7 +14,7 @@ A **profile** is a named amount of compute an allocation reserves out of the hos
 
 | Profile | Reserves | Defined by |
 |---|---|---|
-| `standard` | an equal share of what fixed profiles leave, never below `--min-workbook-memory` and one thread | built in; every workbook may use it |
+| `standard` | an equal share of what fixed profiles leave, never below `--min-workbook-memory` and one thread. The one thread is given even when there are more open workbooks than threads | built in; every workbook may use it |
 | any other, e.g. `large` | exactly its memory and threads, whatever else is open | `--profile large=4GiB:4` (repeatable) |
 | dedicated, e.g. `dedicated` | as above, and it is never closed to make room for another workbook | `--profile dedicated=8GiB:8:dedicated` |
 
@@ -53,7 +53,10 @@ A **profile** is a named amount of compute an allocation reserves out of the hos
   overtake the line. Space quotas are not queued: they are refused at once, since waiting would not
   free them.
 * **Making room.** A workbook may be closed to make room when nothing runs on it and nobody has it
-  open, or when it has been idle for the idle timeout anyway. One started for someone who has not
+  open, or when it is open but was not used for `--make-room-after` (30 s). Those nobody has open
+  go first, then the least recently used. Its pages show it as paused, and it opens again when
+  somebody uses it. A space can take the place of another space's workbook in this second way only
+  while that space has at least as many workbooks open as itself. One started for someone who has not
   connected yet (the page follows the start, then connects) is spared for 10 s. Dedicated
   allocations are never closed to make room.
 * **One owner, every collaborator routed to it.** All opens of a workbook go through one
@@ -108,6 +111,8 @@ unacknowledged changes.
 * One host: the Local provider runs allocations inside the server process (`shared_process`).
   Profiles bound DuckDB's memory and threads per workbook, not the process's whole memory, which an
   OS limit must cap (see `runtime/budget.rs`).
+* Memory bounds how many workbooks are open; threads do not. An open workbook with nothing to do
+  uses no processor time. When many are busy at once they share the cores, and all get slower.
 * Resizing is a stop-and-restart; there is no live resize.
 * There are no prices: the status shows reserved memory and threads and the idle timeout, not cost
   in money.

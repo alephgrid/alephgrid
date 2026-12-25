@@ -55,9 +55,11 @@ pub async fn decide(state: &Shared, p: &Principal, proposal: &str, action: &str)
     .await??;
     let pl = prop.payload.clone();
     let lc = pl["connection"].as_str().unwrap_or("").to_string();
-    let (s, l) = (state.clone(), lc.clone());
+    let (s, l, here) = (state.clone(), lc.clone(), space.id.clone());
     let (lake, secret) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let lake = super::lake::get(&s.auth.store, &l)?.ok_or_else(|| crate::auth::not_found("the lake connection is gone"))?;
+        // The connection belongs to the space the proposal was made in. After the workbook
+        // moved, a role in its new space says nothing about that space's credential.
+        let lake = super::lake::get(&s.auth.store, &l)?.filter(|x| x.space_id == here).ok_or_else(|| crate::auth::not_found("the lake connection is not in this workbook's space"))?;
         let secret = super::lake::secret(&s.auth.store, &l)?;
         Ok((lake, secret))
     })

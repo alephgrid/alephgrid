@@ -183,7 +183,7 @@ test("table undo takes back your change; history refuses an undo whose cells cha
   await expect.poll(() => valueAt(page, 2, 1)).toBe("theirs");
 
   await page.getByRole("button", { name: "Tools", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Change history…" }).click();
+  await page.getByRole("menuitem", { name: "Change history" }).click();
   const dialog = page.getByRole("dialog", { name: "Change history" });
   const rows = dialog.getByRole("row");
   // Newest first: the other session's change, then this page's edit of the same cell.

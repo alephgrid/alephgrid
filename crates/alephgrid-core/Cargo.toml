@@ -19,9 +19,16 @@ ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # The parts of an .xlsx file the sheet engine does not read or write (xlsxparts.rs).
 quick-xml = "0.42"
+# How large a compressed CSV or JSON file is, before it is imported (import.rs).
+flate2 = "1"
+zstd = "0.14"
+# Find with wildcards or a regular expression (sheets/find.rs): time in proportion to the text.
+regex = "1"
 # Read proof (readproof.rs): compressed row-id bitmaps and the Merkle tree over reads.
 roaring = "0.10"
 sha2 = "0.10"
+# The salted password hash of a protected sheet in an .xlsx file (sheetlocks.rs).
+base64 = "0.22"
 tempfile = "3"
 
 [dev-dependencies]

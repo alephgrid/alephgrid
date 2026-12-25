@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use anyhow::{anyhow, bail, Context, Result};
 use quick_xml::events::{BytesStart, Event};
 
-use crate::sheetrules::{ColorScale, DataBar, ListCells, RuleKind, ScaleAt, ScalePoint, SheetColorRule, SheetRules, SheetValidation};
+use crate::sheetrules::{AlertStyle, RuleCell, ColorScale, DataBar, ListCells, RuleKind, ScaleAt, ScalePoint, SheetColorRule, SheetRules, SheetValidation};
 use crate::images::ImagePlace;
 use crate::notes::CellNote;
 use crate::sparklines::{SparkKind, Sparkline};
@@ -20,6 +20,11 @@ use crate::sheetlocks::SheetLocks;
 use crate::sheets::{column_name, CellArea, MAX_COLUMNS, MAX_ROWS};
 use crate::workbook::Workbook;
 use crate::Reader;
+
+mod charts;
+mod helper;
+mod shapes;
+mod threads;
 
 /// An element of a small XML part: names without their prefix.
 #[derive(Debug, Default, Clone)]
@@ -169,12 +174,12 @@ fn areas_of(sqref: &str) -> Vec<CellArea> {
     sqref.split_whitespace().filter_map(area_of).collect()
 }
 
-fn quoted(sheet: &str) -> String {
+pub(crate) fn quoted(sheet: &str) -> String {
     format!("'{}'", sheet.replace('\'', "''"))
 }
 
 /// `Sheet!A1:B2` taken apart; the sheet is none for the rule's own.
-fn place_of(formula: &str) -> Option<(Option<String>, CellArea)> {
+pub(crate) fn place_of(formula: &str) -> Option<(Option<String>, CellArea)> {
     let f = formula.trim().trim_start_matches('=');
     match f.rsplit_once('!') {
         Some((sheet, cells)) => {
@@ -266,7 +271,9 @@ impl Package {
             _ => format!("/{target}"),
         };
         let at = xml.rfind("</Relationships>").unwrap_or(xml.len());
-        xml.insert_str(at, &format!(r#"<Relationship Id="{id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{to}"/>"#));
+        // Kinds that came later have a whole address as their name.
+        let kind = if kind.starts_with("http") { kind.to_string() } else { format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}") };
+        xml.insert_str(at, &format!(r#"<Relationship Id="{id}" Type="{kind}" Target="{to}"/>"#));
         self.put(&path, xml.into_bytes());
         id
     }
@@ -301,12 +308,25 @@ impl Package {
     }
 }
 
-/// The file without what points to its comments, or None when it has none. The library that
-/// reads the cells finds comments only where some programs put them, and refuses the whole
-/// file otherwise; notes are read here ([`read_notes`]).
+/// The file without what points to its comments and without the hidden sheet of an own export
+/// (`helper.rs`), and with every list of styles; None when there is nothing to change. The
+/// library that reads the cells finds comments only where some programs put them, and refuses
+/// the whole file otherwise; notes are read here ([`read_notes`]). It also counts on lists of
+/// styles that a file may leave out ([`crate::xlsxstyles::complete`]).
 pub(crate) fn without_comments(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut package = Package::read(std::io::Cursor::new(bytes))?;
     let mut any = false;
+    if let Some(styles) = crate::xlsxstyles::complete(package.get("xl/styles.xml")) {
+        package.put("xl/styles.xml", styles.into_bytes());
+        any = true;
+    }
+    if let Some(mut book) = package.get("xl/workbook.xml").map(|b| String::from_utf8_lossy(b).into_owned()) {
+        if let Some(at) = helper::named_last(&book) {
+            book.replace_range(at, "");
+            package.put("xl/workbook.xml", book.into_bytes());
+            any = true;
+        }
+    }
     for (name, part) in &mut package.parts {
         if !(name.starts_with("xl/worksheets/_rels/") && name.ends_with(".rels")) {
             continue;
@@ -340,14 +360,36 @@ pub(crate) fn without_comments(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(Some(out.into_inner()))
 }
 
+/// The names of the workbooks that a file's formulas read, in the order formulas number them,
+/// and how the file wants to be calculated. Nothing is opened but the file.
+pub(crate) fn outside_and_calculation(bytes: &[u8]) -> (Vec<String>, Option<crate::CalculationOptions>) {
+    let Ok(package) = Package::read(std::io::Cursor::new(bytes)) else { return Default::default() };
+    let Some(book) = package.get("xl/workbook.xml") else { return Default::default() };
+    let calculation = crate::calculation::read_xlsx(book);
+    let Ok(tree) = parse(book, &["sheets"]) else { return (Vec::new(), calculation) };
+    let parts = package.relations("xl/workbook.xml");
+    let name = |id: Option<&str>| {
+        let (dir, file) = parts.get(id?)?.rsplit_once('/')?;
+        let rels = parse(package.get(&format!("{dir}/_rels/{file}.rels"))?, &[]).ok()?;
+        rels.child("Relationship").and_then(|r| r.attr("Target")).map(crate::booklinks::book_name)
+    };
+    let books = tree.child("externalReferences").into_iter().flat_map(|r| r.all("externalReference"))
+        .enumerate().map(|(i, r)| name(r.attr("id")).unwrap_or_else(|| format!("workbook {}", i + 1))).collect();
+    (books, calculation)
+}
+
 /// The names of a file's sheets, in order.
 pub(crate) fn sheet_names(path: &std::path::Path) -> Result<Vec<String>> {
-    Ok(Package::open(path)?.sheets()?.into_iter().map(|(n, _)| n).collect())
+    let package = Package::open(path)?;
+    let mut names: Vec<String> = package.sheets()?.into_iter().map(|(n, _)| n).collect();
+    if package.get("xl/workbook.xml").is_some_and(|b| helper::named_last(&String::from_utf8_lossy(b)).is_some()) { names.pop(); }
+    Ok(names)
 }
 
 /// What is read from a sheet's part.
 #[derive(Default)]
 struct Parts {
+    scenarios: Vec<crate::scenarios::Scenario>,
     locks: SheetLocks,
     outline: SheetOutline,
     notes: Vec<CellNote>,
@@ -356,9 +398,17 @@ struct Parts {
     rules: SheetRules,
     /// Lists on other sheets, by the validation's position and the sheet's name.
     lists: Vec<(usize, String)>,
+    /// With notes about what of it has no place here.
+    page: (crate::PageSetup, Vec<String>),
+    shows: crate::SheetShows,
 }
 
-fn number(s: Option<&str>) -> Option<f64> {
+/// One part of a package that is in memory.
+pub(crate) fn part_of(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
+    Package::read(std::io::Cursor::new(bytes)).ok()?.get(name).map(<[u8]>::to_vec)
+}
+
+pub(crate) fn number(s: Option<&str>) -> Option<f64> {
     s.and_then(|t| t.trim().trim_start_matches('=').parse::<f64>().ok()).filter(|n| n.is_finite())
 }
 
@@ -369,7 +419,7 @@ fn color_of(n: &Node) -> Option<String> {
     hex.bytes().all(|b| b.is_ascii_hexdigit()).then(|| format!("#{}", hex.to_uppercase()))
 }
 
-fn argb(color: &str) -> String {
+pub(crate) fn argb(color: &str) -> String {
     format!("FF{}", color.trim_start_matches('#').get(..6).unwrap_or("FFFFFF").to_uppercase())
 }
 
@@ -384,10 +434,16 @@ fn fills(styles: Option<&[u8]>) -> Vec<Option<String>> {
 fn validation_of(n: &Node) -> Option<(SheetValidation, Option<String>)> {
     let text = |name: &str| n.child(name).map(|f| f.words()).filter(|t| !t.trim().is_empty());
     let (f1, f2) = (text("formula1"), text("formula2"));
+    let says = |name: &str, most: usize| n.attr(name).map(|m| m.chars().take(most).collect::<String>()).filter(|m| !m.trim().is_empty());
+    let shows = n.on("showErrorMessage") != Some(false);
     let mut v = SheetValidation {
-        area: CellArea { row: 0, column: 0, rows: 1, columns: 1 }, kind: None, list: vec![], from: None, min: None, max: None, contains: None,
-        warn: n.on("showErrorMessage") == Some(false) || matches!(n.attr("errorStyle"), Some("warning" | "information")),
-        message: n.attr("error").map(|m| m.chars().take(256).collect::<String>()).filter(|m| !m.trim().is_empty()),
+        warn: !shows || matches!(n.attr("errorStyle"), Some("warning" | "information")),
+        alert: match n.attr("errorStyle") { Some("warning") if shows => Some(AlertStyle::Warning), Some("information") if shows => Some(AlertStyle::Information), _ => None },
+        message: says("error", 256),
+        title: says("errorTitle", 64),
+        prompt: says("prompt", 256),
+        prompt_title: says("promptTitle", 64),
+        ..SheetValidation::new(CellArea { row: 0, column: 0, rows: 1, columns: 1 })
     };
     let whole = match n.attr("type")? {
         "list" => {
@@ -404,7 +460,13 @@ fn validation_of(n: &Node) -> Option<(SheetValidation, Option<String>)> {
         "whole" => { v.kind = Some(RuleKind::Whole); true }
         "decimal" => { v.kind = Some(RuleKind::Number); false }
         "date" => { v.kind = Some(RuleKind::Date); true }
+        "time" => { v.kind = Some(RuleKind::Time); false }
         "textLength" => { v.kind = Some(RuleKind::Text); true }
+        "custom" => {
+            v.kind = Some(RuleKind::Custom);
+            v.formula = Some(format!("={}", f1?.trim().trim_start_matches('=')));
+            return Some((v, None));
+        }
         _ => return None,
     };
     let (a, b) = (number(f1.as_deref()), number(f2.as_deref()));
@@ -484,7 +546,7 @@ fn color_rule_of(n: &Node, fills: &[Option<String>]) -> Option<SheetColorRule> {
 
 fn read_sheet(xml: &[u8], fills: &[Option<String>]) -> Result<Parts> {
     let tree = parse(xml, &["sheetData"])?;
-    let mut out = Parts { locks: read_locks(&tree), outline: read_outline(xml, &tree)?, sparklines: read_sparklines(&tree), ..Default::default() };
+    let mut out = Parts { locks: read_locks(&tree), outline: read_outline(xml, &tree)?, sparklines: read_sparklines(&tree), page: crate::xlsxpage::read(&tree), shows: crate::xlsxstyles::read_shows(&tree), scenarios: crate::scenarios::read_xlsx(&tree), ..Default::default() };
     let mut colors: Vec<(i64, SheetColorRule)> = Vec::new();
     for c in tree.all("conditionalFormatting") {
         for r in c.all("cfRule") {
@@ -530,12 +592,25 @@ fn all_but(areas: &[CellArea]) -> Vec<CellArea> {
     left
 }
 
-/// A locked sheet is a protected one, whose open cells are ranges anyone may edit. There is no
-/// password: the lock is kept, not secret.
+/// A locked sheet is a protected one, whose open cells are ranges anyone may edit. A password is
+/// written as the salted hash the format defines: it tells a program to ask, and protects nothing.
 fn write_locks(locks: &SheetLocks) -> (String, String) {
     let open = if locks.sheet { locks.open.clone() } else if locks.ranges.is_empty() { return Default::default() } else { all_but(&locks.ranges.iter().map(|r| r.area).collect::<Vec<_>>()) };
     let ranges: String = open.iter().enumerate().map(|(i, a)| format!(r#"<protectedRange sqref="{}" name="Open{}"/>"#, area_ref(a), i + 1)).collect();
-    (r#"<sheetProtection sheet="1" objects="1" scenarios="1"/>"#.to_string(), if ranges.is_empty() { ranges } else { format!("<protectedRanges>{ranges}</protectedRanges>") })
+    let a = locks.allow;
+    // In the file "1" means refused. What a range lock leaves alone stays allowed.
+    let mut p = r#"<sheetProtection"#.to_string();
+    if let Some(w) = locks.password.as_ref().filter(|w| !w.hash.is_empty()) {
+        p += &format!(r#" algorithmName="{}" hashValue="{}" saltValue="{}" spinCount="{}""#, w.algorithm, w.hash, w.salt, w.rounds);
+    }
+    p += r#" sheet="1" scenarios="1""#;
+    for (name, allowed, refused_by_default) in [("objects", a.objects, false), ("formatCells", a.format_cells, true), ("formatColumns", a.format_columns, true), ("formatRows", a.format_rows, true), ("insertColumns", a.insert_columns, true), ("insertRows", a.insert_rows, true), ("deleteColumns", a.delete_columns, true), ("deleteRows", a.delete_rows, true), ("sort", a.sort, true), ("autoFilter", a.filter, true), ("selectLockedCells", a.select_locked, false), ("selectUnlockedCells", a.select_open, false)] {
+        if allowed == refused_by_default {
+            p += &format!(r#" {name}="{}""#, u8::from(!allowed));
+        }
+    }
+    p += "/>";
+    (p, if ranges.is_empty() { ranges } else { format!("<protectedRanges>{ranges}</protectedRanges>") })
 }
 
 fn read_locks(tree: &Node) -> SheetLocks {
@@ -545,38 +620,36 @@ fn read_locks(tree: &Node) -> SheetLocks {
     // A range with a password is closed to whoever does not have it.
     let open = tree.child("protectedRanges").into_iter().flat_map(|p| p.all("protectedRange")).filter(|r| r.attr("password").is_none() && r.attr("hashValue").is_none())
         .flat_map(|r| areas_of(r.attr("sqref").unwrap_or(""))).take(200).collect();
-    SheetLocks { sheet: true, open, ranges: vec![] }
+    let p = tree.child("sheetProtection");
+    let refused = |name: &str, or: bool| p.and_then(|p| p.on(name)).unwrap_or(or);
+    let text = |name: &str| p.and_then(|p| p.attr(name)).unwrap_or("");
+    let password = crate::sheetlocks::SheetPassword::from_file(text("algorithmName"), text("saltValue"), text("hashValue"), text("spinCount").parse().unwrap_or(0)).filter(|w| !w.hash.is_empty());
+    let allow = crate::SheetAllowed {
+        select_locked: !refused("selectLockedCells", false),
+        select_open: !refused("selectUnlockedCells", false),
+        format_cells: !refused("formatCells", true),
+        format_columns: !refused("formatColumns", true),
+        format_rows: !refused("formatRows", true),
+        insert_columns: !refused("insertColumns", true),
+        insert_rows: !refused("insertRows", true),
+        delete_columns: !refused("deleteColumns", true),
+        delete_rows: !refused("deleteRows", true),
+        sort: !refused("sort", true),
+        filter: !refused("autoFilter", true),
+        objects: !refused("objects", false),
+    };
+    SheetLocks { sheet: true, open, allow, password, ..Default::default() }
 }
 
 const REL: &str = r#"xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
 
-/// Write notes as the format's old comments, which every program shows as notes: a part with
-/// the texts, and a drawing with a hidden box for each.
-fn write_notes(package: &mut Package, part: &str, xml: &mut String, notes: &[CellNote]) {
-    if notes.is_empty() || package.relations(part).values().any(|t| t.contains("comments")) {
-        return;
-    }
-    let texts: String = notes.iter().map(|n| format!(r#"<comment ref="{}{}" authorId="0"><text><r><t xml:space="preserve">{}</t></r></text></comment>"#, column_name(n.column), n.row + 1, esc(&n.text))).collect();
-    let comments = package.free("xl/comments", "xml");
-    package.put(&comments, format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author></author></authors><commentList>{texts}</commentList></comments>"#).into_bytes());
-    package.content_type(&comments, "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml");
-    package.relate(part, "comments", &comments);
-    let boxes: String = notes.iter().enumerate().map(|(i, n)| format!(
-        r##"<v:shape id="_x0000_s{}" type="#_x0000_t202" style="position:absolute;margin-left:60pt;margin-top:2pt;width:160pt;height:70pt;z-index:{};visibility:hidden" fillcolor="#ffffe1" o:insetmode="auto"><v:fill color2="#ffffe1"/><v:path o:connecttype="none"/><v:textbox/><x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/><x:AutoFill>False</x:AutoFill><x:Row>{}</x:Row><x:Column>{}</x:Column></x:ClientData></v:shape>"##,
-        1025 + i, i + 1, n.row, n.column)).collect();
-    let drawing = package.free("xl/drawings/vmlDrawing", "vml");
-    package.put(&drawing, format!(r##"<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel"><o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="1"/></o:shapelayout><v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe"><v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>{boxes}</xml>"##).into_bytes());
-    package.content_type(".vml", "application/vnd.openxmlformats-officedocument.vmlDrawing");
-    let id = package.relate(part, "vmlDrawing", &drawing);
-    insert(xml, "legacyDrawing", &format!(r#"<legacyDrawing {REL} r:id="{id}"/>"#));
-}
-
 /// Grid pixels in the format's unit of length.
 const EMU: u64 = 9_525;
 
-/// Write pictures as a drawing over the cells; one inside a cell stands over its cell.
-fn write_images(package: &mut Package, part: &str, xml: &mut String, images: &[(crate::SheetImage, String, Vec<u8>)]) {
-    if images.is_empty() || xml.contains("<drawing ") {
+/// Write pictures and charts as a drawing over the cells; a picture inside a cell stands over
+/// its cell.
+fn write_drawing(package: &mut Package, part: &str, xml: &mut String, images: &[(crate::SheetImage, String, Vec<u8>)], charts: &[(crate::SheetChart, String)]) {
+    if images.is_empty() && charts.is_empty() || xml.contains("<drawing ") {
         return;
     }
     let drawing = package.free("xl/drawings/drawing", "xml");
@@ -596,6 +669,7 @@ fn write_images(package: &mut Package, part: &str, xml: &mut String, images: &[(
             r#"<xdr:oneCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="{w}" cy="{h}"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id="{}" name="Picture {}" descr="{}"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip r:embed="{id}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="{w}" cy="{h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>"#,
             p.column, p.row, i + 2, i + 1, esc(&p.alt)));
     }
+    each += &charts::anchors(package, &drawing, charts, images.len());
     package.put(&drawing, format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" {REL}>{each}</xdr:wsDr>"#).into_bytes());
     package.content_type(&drawing, "application/vnd.openxmlformats-officedocument.drawing+xml");
     let id = package.relate(part, "drawing", &drawing);
@@ -651,18 +725,57 @@ fn read_sparklines(tree: &Node) -> Vec<(Option<String>, Sparkline)> {
     }).take(1_000).collect()
 }
 
-/// Put notes in a finished file, a list for each sheet in order.
-pub(crate) fn add_notes(path: &std::path::Path, notes: &[Vec<CellNote>]) -> Result<()> {
-    if notes.iter().all(Vec::is_empty) {
+/// What a file of another format holds beside its cells, for one sheet.
+#[derive(Default)]
+pub(crate) struct Extras {
+    pub notes: Vec<CellNote>,
+    pub outline: SheetOutline,
+    pub colors: Vec<SheetColorRule>,
+}
+
+/// Put those in a finished file, one for each sheet in order.
+pub(crate) fn add_extras(path: &std::path::Path, extras: &[Extras]) -> Result<()> {
+    if extras.iter().all(|e| e.notes.is_empty() && e.colors.is_empty() && e.outline == SheetOutline::default()) {
         return Ok(());
     }
     let mut package = Package::open(path)?;
-    for ((_, part), notes) in package.sheets()?.into_iter().zip(notes) {
+    let known = fills(package.get("xl/styles.xml")).len();
+    let (mut dxfs, mut done) = (Vec::new(), Vec::new());
+    for ((name, part), e) in package.sheets()?.into_iter().zip(extras) {
         let Some(mut xml) = package.get(&part).map(|b| String::from_utf8_lossy(b).into_owned()) else { continue };
-        write_notes(&mut package, &part, &mut xml, notes);
+        write_outline(&mut xml, &e.outline);
+        threads::write(&mut package, &part, &mut xml, &name, &e.notes, &[], &mut Default::default(), &mut Vec::new());
+        insert(&mut xml, "conditionalFormatting", &write_colors(&e.colors, &mut dxfs));
+        done.push((part, xml));
+    }
+    put_sheets(&mut package, done, &dxfs, known)?;
+    package.write(path)
+}
+
+/// Put finished sheets in the package, and the formats of their rules after the `known` ones.
+fn put_sheets(package: &mut Package, done: Vec<(String, String)>, dxfs: &[String], known: usize) -> Result<()> {
+    for (part, mut xml) in done {
+        for i in (0..dxfs.len()).rev() {
+            xml = xml.replace(&format!("dxfId=\"@{i}\""), &format!("dxfId=\"{}\"", known + i));
+        }
         package.put(&part, xml.into_bytes());
     }
-    package.write(path)
+    if dxfs.is_empty() {
+        return Ok(());
+    }
+    let mut styles = String::from_utf8(package.get("xl/styles.xml").context("the file has no styles")?.to_vec())?;
+    let start = styles.find("<dxfs").context("the styles have no place for formats")?;
+    let head = start + styles[start..].find('>').context("the styles are cut off")? + 1;
+    let open = format!("<dxfs count=\"{}\">", known + dxfs.len());
+    if styles[start..head].ends_with("/>") {
+        styles.replace_range(start..head, &format!("{open}{}</dxfs>", dxfs.concat()));
+    } else {
+        let end = head + styles[head..].find("</dxfs>").context("the styles are cut off")?;
+        styles.insert_str(end, &dxfs.concat());
+        styles.replace_range(start..head, &open);
+    }
+    package.put("xl/styles.xml", styles.into_bytes());
+    Ok(())
 }
 
 /// The notes of a sheet, from the part that holds them.
@@ -806,7 +919,7 @@ const ORDER: &[&str] = &[
 ];
 
 /// Put `new`, elements named `name`, at their place in the worksheet part `xml`.
-fn insert(xml: &mut String, name: &str, new: &str) {
+pub(crate) fn insert(xml: &mut String, name: &str, new: &str) {
     let after = ORDER.iter().position(|o| *o == name).map_or(ORDER.len(), |i| i + 1);
     let body = xml.find("<sheetData").unwrap_or(0);
     // Cells hold no element of these names, so the first hit is the element itself.
@@ -830,7 +943,19 @@ fn without_known_formats(xml: &mut String, fills: &[Option<String>]) {
     }
 }
 
-fn write_colors(rules: &[SheetColorRule], dxfs: &mut Vec<String>) -> String {
+/// The colour scale of a rule; a shade by "low,high" is a scale from white.
+pub(crate) fn scale_of(r: &SheetColorRule) -> Option<ColorScale> {
+    if r.condition != "scale" {
+        return None;
+    }
+    r.scale.clone().or_else(|| {
+        let (a, b) = r.value.split_once(',')?;
+        let point = |v: f64, color: &str| ScalePoint { at: ScaleAt::Number, value: Some(v), color: color.into() };
+        Some(ColorScale { low: point(number(Some(a))?, "#FFFFFF"), mid: None, high: point(number(Some(b))?, &r.color) })
+    })
+}
+
+pub(crate) fn write_colors(rules: &[SheetColorRule], dxfs: &mut Vec<String>) -> String {
     let mut out = String::new();
     for (i, r) in rules.iter().enumerate() {
         let (priority, at) = (i + 1, area_ref(&r.area));
@@ -845,14 +970,10 @@ fn write_colors(rules: &[SheetColorRule], dxfs: &mut Vec<String>) -> String {
                 ScaleAt::Percentile => format!(r#"<cfvo type="percentile" val="{v}"/>"#),
             }
         };
-        // A shade by "low,high" is a scale from white.
-        let old = r.value.split_once(',').and_then(|(a, b)| Some((number(Some(a))?, number(Some(b))?))).map(|(a, b)| ColorScale {
-            low: ScalePoint { at: ScaleAt::Number, value: Some(a), color: "#FFFFFF".into() }, mid: None, high: ScalePoint { at: ScaleAt::Number, value: Some(b), color: r.color.clone() },
-        });
         let rule = if let Some(b) = &r.bar {
             let edge = |n: Option<f64>, auto: &str| n.map_or(format!(r#"<cfvo type="{auto}"/>"#), |n| format!(r#"<cfvo type="num" val="{n}"/>"#));
             format!(r#"<cfRule type="dataBar" priority="{priority}"><dataBar>{}{}<color rgb="{}"/></dataBar></cfRule>"#, edge(b.low, "min"), edge(b.high, "max"), argb(&r.color))
-        } else if let Some(s) = if r.condition == "scale" { r.scale.clone().or(old) } else { None } {
+        } else if let Some(s) = scale_of(r) {
             let points: Vec<&ScalePoint> = [Some(&s.low), s.mid.as_ref(), Some(&s.high)].into_iter().flatten().collect();
             let (at, colors): (String, String) = (points.iter().map(|p| point(p)).collect(), points.iter().map(|p| format!(r#"<color rgb="{}"/>"#, argb(&p.color))).collect());
             format!(r#"<cfRule type="colorScale" priority="{priority}"><colorScale>{at}{colors}</colorScale></cfRule>"#)
@@ -877,7 +998,7 @@ fn write_colors(rules: &[SheetColorRule], dxfs: &mut Vec<String>) -> String {
     out
 }
 
-fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Option<String>, notes: &mut Vec<String>, on: &str) -> String {
+fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Option<String>, notes: &mut Vec<String>, on: &str, helper: &mut helper::Helper) -> String {
     let mut out = String::new();
     let mut n = 0;
     for v in rules {
@@ -894,13 +1015,38 @@ fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Opt
                         format!("{}!${}${}:${}${}", quoted(&s), column_name(a.column), a.row + 1, column_name(a.column + a.columns - 1), a.row + a.rows)
                     }
                     None if v.list.iter().any(|t| t.contains(',')) || v.list.join(",").chars().count() > 255 => {
-                        notes.push(format!("{on}!{at}: the list of allowed values does not fit in the file (255 characters, no commas inside a value) and was left out; put the values in cells to keep it"));
-                        continue;
+                        // Too long for the rule itself, or its commas would cut it: the values
+                        // go to cells of the hidden sheet.
+                        let count = v.list.len() as u32;
+                        let (row, column) = helper.room(1, 1 + count);
+                        helper.put(row, column, helper::Value::Text(format!("{on}!{at}")));
+                        for (i, t) in v.list.iter().enumerate() {
+                            let value = match t.parse::<f64>() { Ok(n) if n.to_string() == *t => helper::Value::Number(n), _ => helper::Value::Text(t.clone()) };
+                            helper.put(row + 1 + i as u32, column, value);
+                        }
+                        helper.reference(&CellArea { row: row + 1, column, rows: count, columns: 1 })
                     }
                     None => format!("\"{}\"", v.list.join(",").replace('"', "\"\"")),
                 };
                 formulas = format!("<formula1>{}</formula1>", esc(&f));
+                if v.several || v.chips {
+                    notes.push(format!("{on}!{at}: the file has the list, but not its chips{}", if v.several { ", and offers one value at a time" } else { "" }));
+                }
                 "list"
+            }
+            RuleKind::Checkbox => {
+                notes.push(format!("{on}!{at}: checkboxes are in the file as cells with TRUE or FALSE"));
+                formulas = "<formula1>\"TRUE,FALSE\"</formula1>".into();
+                "list"
+            }
+            RuleKind::Custom => {
+                let Some((f, _)) = v.formula_parts() else { continue };
+                if f.chars().count() > 255 {
+                    notes.push(format!("{on}!{at}: the formula of a rule is longer than the file allows (255 characters) and was left out"));
+                    continue;
+                }
+                formulas = format!("<formula1>{}</formula1>", esc(f));
+                "custom"
             }
             _ => {
                 if v.contains.is_some() {
@@ -914,17 +1060,23 @@ fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Opt
                     (None, None) if kind == RuleKind::Text => continue,
                     (None, None) => "greaterThanOrEqual",
                 };
-                let least = if kind == RuleKind::Date { 0.0 } else { -1e307 };
+                let least = if matches!(kind, RuleKind::Date | RuleKind::Time) { 0.0 } else { -1e307 };
                 for (i, x) in [v.min, v.max].into_iter().flatten().chain((v.min.is_none() && v.max.is_none()).then_some(least)).enumerate() {
                     formulas.push_str(&format!("<formula{0}>{x}</formula{0}>", i + 1));
                 }
-                match kind { RuleKind::Whole => "whole", RuleKind::Date => "date", RuleKind::Text => "textLength", _ => "decimal" }
+                match kind { RuleKind::Whole => "whole", RuleKind::Date => "date", RuleKind::Time => "time", RuleKind::Text => "textLength", _ => "decimal" }
             }
         };
-        let style = if v.warn { r#" errorStyle="warning""# } else { "" };
+        let style = match (v.warn, v.alert) { (false, _) => "", (true, Some(AlertStyle::Information)) => r#" errorStyle="information""#, _ => r#" errorStyle="warning""# };
+        let says = |name: &str, text: &Option<String>, most: usize| text.as_ref().filter(|t| !t.trim().is_empty()).map(|t| format!(r#" {name}="{}""#, esc(&t.chars().take(most).collect::<String>()))).unwrap_or_default();
+        let prompt = format!("{}{}", says("promptTitle", &v.prompt_title, 32), says("prompt", &v.prompt, 255));
+        let shows = if prompt.is_empty() { "" } else { r#" showInputMessage="1""# };
+        let title = says("errorTitle", &v.title, 32);
         let operator = if operator.is_empty() || operator == "between" { String::new() } else { format!(r#" operator="{operator}""#) };
+        // A rule that only marks says nothing when a value is entered.
+        let error_shows = !(v.warn && v.alert.is_none()) as u8;
         let error = v.message.as_ref().map(|m| format!(r#" error="{}""#, esc(&m.chars().take(225).collect::<String>()))).unwrap_or_default();
-        out.push_str(&format!(r#"<dataValidation type="{name}"{style}{operator} allowBlank="1" showErrorMessage="1"{error} sqref="{at}">{formulas}</dataValidation>"#));
+        out.push_str(&format!(r#"<dataValidation type="{name}"{style}{operator} allowBlank="1"{shows} showErrorMessage="{error_shows}"{title}{error}{prompt} sqref="{at}">{formulas}</dataValidation>"#));
         n += 1;
     }
     if n == 0 { String::new() } else { format!(r#"<dataValidations count="{n}">{out}</dataValidations>"#) }
@@ -932,71 +1084,184 @@ fn write_validations(rules: &[SheetValidation], sheet_name: &impl Fn(u32) -> Opt
 
 impl Reader {
     /// Add to the file at `path`, which holds this workbook's sheets, what the sheet engine left
-    /// out. Returns notes about what the format cannot hold.
-    pub(crate) fn write_xlsx_parts(&self, path: &std::path::Path) -> Result<Vec<String>> {
+    /// out. `tables` are those the file has a sheet for. Returns notes about what the format
+    /// cannot hold.
+    pub(crate) fn write_xlsx_parts(&self, path: &std::path::Path, tables: &[crate::xlsx::TableRecord]) -> Result<Vec<String>> {
         let mut notes = Vec::new();
+        // A hidden sheet is still a sheet: it keeps its rules, charts and the rest.
+        let _all = crate::sheets::HiddenToo::new();
         let sheets = self.sheets().list();
         let ids: HashMap<u32, String> = { let s = self.sheets(); sheets.iter().filter_map(|i| Some((s.sheet_id(i.index).ok()?, i.name.clone()))).collect() };
         let mut package = Package::open(path)?;
         let mut dxfs = Vec::new();
         let known = fills(package.get("xl/styles.xml"));
         let mut done = Vec::new();
-        for (name, part) in package.sheets()? {
-            let Some(info) = sheets.iter().find(|s| s.name == name) else { continue };
+        let mut print_names = String::new();
+        let mut helper = helper::Helper::new(&package.sheets()?);
+        let mut people = threads::People::default();
+        for (at, (name, part)) in package.sheets()?.into_iter().enumerate() {
+            // The colour rules of the Table whose records are here.
+            let of_table = |dxfs: &mut Vec<String>| tables.iter().find(|t| t.sheet == name).and_then(|t| Some(crate::xlsxtables::write_rules(t.look.as_ref()?, &t.columns, t.kept, dxfs))).unwrap_or_default();
+            let Some(info) = sheets.iter().find(|s| s.name == name) else {
+                let added = of_table(&mut dxfs);
+                if let Some(xml) = package.get(&part).filter(|_| !added.is_empty()) {
+                    let mut xml = String::from_utf8(xml.to_vec()).context("a sheet's part is not text")?;
+                    insert(&mut xml, "conditionalFormatting", &added);
+                    done.push((part, xml));
+                }
+                continue;
+            };
             let rules: SheetRules = self.thing(info.index)?;
             let Some(xml) = package.get(&part) else { continue };
             let mut xml = String::from_utf8(xml.to_vec()).context("a sheet's part is not text")?;
             write_outline(&mut xml, &self.sheet_outline(info.index)?);
+            crate::xlsxstyles::write_shows(&mut xml, &self.sheet_shows(info.index)?);
             let (locked, open) = write_locks(&self.thing(info.index)?);
             insert(&mut xml, "sheetProtection", &locked);
             insert(&mut xml, "protectedRanges", &open);
+            let (fit, large): (Vec<_>, Vec<_>) = self.scenarios(info.index)?.into_iter().partition(|s| s.cells.len() <= crate::scenarios::FILE_CELLS);
+            notes.extend(large.iter().map(|s| format!("{name}: the scenario {:?} changes more than {} cells, more than a file holds, and was left out", s.name, crate::scenarios::FILE_CELLS)));
+            insert(&mut xml, "scenarios", &crate::scenarios::write_xlsx(&fit));
+            let page: crate::PageSetup = self.thing(info.index)?;
+            crate::xlsxpage::write(&mut xml, &page, &name, &mut notes);
+            print_names += &crate::xlsxpage::names(&page, &name, at);
             write_sparklines(&mut xml, &self.sparkline_list(info.index)?, &name);
             let mut pictures = Vec::new();
             for p in self.images(info.index)? {
                 let (kind, bytes) = self.image_data(&p.file)?;
                 pictures.push((p, kind, bytes));
             }
-            write_images(&mut package, &part, &mut xml, &pictures);
-            write_notes(&mut package, &part, &mut xml, &self.cell_notes(info.index)?);
+            let charts = self.chart_parts(info.index, &name, tables, &mut helper, &mut notes)?;
+            write_drawing(&mut package, &part, &mut xml, &pictures, &charts);
+            shapes::write(&mut package, &part, &mut xml, &self.shapes(info.index)?);
+            threads::write(&mut package, &part, &mut xml, &name, &self.cell_notes(info.index)?, &self.comments(info.index)?, &mut people, &mut notes);
             without_known_formats(&mut xml, &known);
-            insert(&mut xml, "conditionalFormatting", &write_colors(&rules.colors, &mut dxfs));
-            insert(&mut xml, "dataValidations", &write_validations(&rules.validations, &|id| ids.get(&id).cloned(), &mut notes, &name));
+            let colors = write_colors(&rules.colors, &mut dxfs) + &of_table(&mut dxfs);
+            insert(&mut xml, "conditionalFormatting", &colors);
+            // In the file a formula is written for the first cell of its area.
+            let mut validations = rules.validations.clone();
+            for v in validations.iter_mut().filter(|v| v.is() == RuleKind::Custom) {
+                let first = RuleCell { row: v.area.row, column: v.area.column };
+                if let Some(f) = self.sheets().formula_for(info.index, v, first) {
+                    v.formula = Some(f);
+                }
+            }
+            insert(&mut xml, "dataValidations", &write_validations(&validations, &|id| ids.get(&id).cloned(), &mut notes, &name, &mut helper));
             done.push((part, xml));
         }
-        for (part, mut xml) in done {
-            for i in (0..dxfs.len()).rev() {
-                xml = xml.replace(&format!("dxfId=\"@{i}\""), &format!("dxfId=\"{}\"", known.len() + i));
-            }
-            package.put(&part, xml.into_bytes());
-        }
-        if !dxfs.is_empty() {
-            let mut styles = String::from_utf8(package.get("xl/styles.xml").context("the file has no styles")?.to_vec())?;
-            let start = styles.find("<dxfs").context("the styles have no place for formats")?;
-            let head = start + styles[start..].find('>').context("the styles are cut off")? + 1;
-            let open = format!("<dxfs count=\"{}\">", known.len() + dxfs.len());
-            if styles[start..head].ends_with("/>") {
-                styles.replace_range(start..head, &format!("{open}{}</dxfs>", dxfs.concat()));
-            } else {
-                let end = head + styles[head..].find("</dxfs>").context("the styles are cut off")?;
-                styles.insert_str(end, &dxfs.concat());
-                styles.replace_range(start..head, &open);
-            }
+        put_sheets(&mut package, done, &dxfs, known.len())?;
+        people.write(&mut package);
+        helper.write(&mut package)?;
+        if let Some(styles) = package.get("xl/styles.xml") {
+            let styles = crate::xlsxstyles::write(std::str::from_utf8(styles)?, &self.sheets().border_table());
             package.put("xl/styles.xml", styles.into_bytes());
         }
+        let mut book = String::from_utf8(package.get("xl/workbook.xml").context("the file has no workbook part")?.to_vec())?;
+        crate::xlsxpage::write_names(&mut book, &print_names);
+        crate::calculation::write_xlsx(&mut book, &self.sheets().calculation().options);
+        package.put("xl/workbook.xml", book.into_bytes());
         package.write(path)?;
         Ok(notes)
     }
 }
 
+/// What waits until the sheets that were tables are tables again: that gives them new sheets.
+pub(crate) struct Later {
+    /// The name of each sheet in the file, and its name now.
+    names: Vec<(String, String)>,
+    sheets: Vec<LaterSheet>,
+}
+
+struct LaterSheet {
+    name: String,
+    charts: Vec<charts::Filed>,
+    threads: Vec<crate::comments::FiledThread>,
+    locks: SheetLocks,
+}
+
+impl Reader {
+    /// What an export says about the charts of a sheet, when the file does not hold the tables.
+    pub(crate) fn chart_notes(&self, sheet: u32, name: &str) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
+        self.chart_parts(sheet, name, &[], &mut helper::Helper::new(&[]), &mut notes)?;
+        Ok(notes.into_iter().map(|n| n.replace(", which is not in the file: it shows", ": unless the file includes tables, it shows")).collect())
+    }
+}
+
 impl Workbook {
+    /// Put on the sheets what waited. `tables` pairs the name of each table in the file with
+    /// its name now. Returns notes.
+    pub(crate) fn finish_xlsx_import(&mut self, later: Later, tables: &[(String, String)]) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
+        let _all = crate::sheets::HiddenToo::new();
+        for s in later.sheets {
+            let name = &s.name;
+            let now = self.sheets().list();
+            let index_of = |name: &str| now.iter().find(|i| i.name.eq_ignore_ascii_case(name)).map(|i| i.index);
+            let Some(index) = index_of(name) else { continue };
+            let mut charts: Vec<crate::SheetChart> = Vec::new();
+            for f in s.charts {
+                let mut c = f.chart;
+                if let Some(to) = f.to {
+                    let layout = self.sheets().layout(index)?;
+                    (c.width, c.height) = charts::size_to(&layout, &c, to);
+                }
+                let at = format!("{name}: the chart at {}{}", column_name(c.column), c.row + 1);
+                if let Some(other) = &f.cells {
+                    let other = later.names.iter().find(|(n, _)| n.eq_ignore_ascii_case(other)).map_or(other, |(_, n)| n);
+                    let Some(i) = index_of(other) else { notes.push(format!("{at} was left out: it reads the sheet {other:?}, which was not imported")); continue };
+                    c.data_sheet = if i == index { None } else { Some(self.sheets().sheet_id(i)?) };
+                }
+                if let Some(source) = &mut c.source {
+                    let Some((_, made)) = tables.iter().find(|(t, _)| *t == source.table) else { notes.push(format!("{at} was left out: it draws the table {:?}, which is not in the file", source.table)); continue };
+                    source.table = made.clone();
+                }
+                c.chart = crate::comments::new_id(&self.conn)?;
+                // Each is tried with those before it: one that is refused costs no other.
+                charts.push(c);
+                if let Err(e) = self.set_sheet_charts(index, charts.clone()) {
+                    charts.pop();
+                    notes.push(format!("{at} was left out ({e:#})"));
+                }
+            }
+            if !s.threads.is_empty() {
+                self.add_filed_threads(index, &s.threads)?;
+            }
+            // Last: a locked sheet takes nothing more.
+            if s.locks.sheet {
+                notes.push(match self.set_sheet_locks(index, s.locks) {
+                    Ok(()) => format!("{name}: the sheet was protected in the file and is locked here; an owner can unlock it."),
+                    Err(e) => format!("{name}: the sheet's protection was not kept ({e:#})"),
+                });
+            }
+        }
+        Ok(notes)
+    }
+
     /// Read from an imported file what the sheet engine leaves out. `made` pairs each sheet's
-    /// name in the file with where it is now. Returns notes.
-    pub(crate) fn read_xlsx_parts(&mut self, path: &std::path::Path, made: &[(String, u32)]) -> Result<Vec<String>> {
+    /// name in the file with where it is now. Returns notes, and what
+    /// [`Workbook::finish_xlsx_import`] adds.
+    pub(crate) fn read_xlsx_parts(&mut self, path: &std::path::Path, made: &[(String, u32)]) -> Result<(Vec<String>, Later)> {
         let package = Package::open(path)?;
         let fills = fills(package.get("xl/styles.xml"));
         let mut notes = Vec::new();
-        for (name, part) in package.sheets()? {
+        let _all = crate::sheets::HiddenToo::new();
+        let book = crate::xlsxpage::workbook(package.get("xl/workbook.xml"));
+        let now = self.sheets().list();
+        let names = made.iter().filter_map(|(n, i)| Some((n.clone(), now.iter().find(|s| s.index == *i)?.name.clone()))).collect::<Vec<_>>();
+        let mut later = Later { names, sheets: Vec::new() };
+        let people = threads::people(&package);
+        let mut seen = 0;
+        // The hidden sheet of an own export is read when something points at it.
+        let hidden = package.sheets()?.into_iter().find(|(n, _)| helper::is_helper(n));
+        let mut texts: Option<HashMap<(u32, u32), String>> = None;
+        let mut text_at = |row: u32, column: u32| {
+            let (_, part) = hidden.as_ref()?;
+            texts.get_or_insert_with(|| helper::texts(&package, part).unwrap_or_default()).get(&(row, column)).cloned()
+        };
+        for (at, (name, part)) in package.sheets()?.into_iter().enumerate() {
             let Some((_, index)) = made.iter().find(|(n, _)| *n == name) else { continue };
+            if !now.iter().any(|s| s.index == *index) { continue; }
             let Some(xml) = package.get(&part) else { continue };
             let mut parts = match read_sheet(xml, &fills) {
                 Ok(p) => p,
@@ -1005,6 +1270,14 @@ impl Workbook {
             // The lists' sheets by the ids they have here; one that was left out takes its rule along.
             let mut gone = Vec::new();
             for (at, sheet) in &parts.lists {
+                if helper::is_helper(sheet) {
+                    let v = &mut parts.rules.validations[*at];
+                    if let Some(a) = v.from.take().map(|f| f.area) {
+                        v.list = (a.row..a.row + a.rows.min(1_000)).filter_map(|r| text_at(r, a.column)).collect();
+                    }
+                    if v.list.is_empty() { gone.push(*at); }
+                    continue;
+                }
                 let sheet = if sheet.is_empty() { &name } else { sheet };
                 let id = made.iter().find(|(n, _)| n.eq_ignore_ascii_case(sheet)).and_then(|(_, i)| self.sheets().sheet_id(*i).ok());
                 match (id, parts.rules.validations[*at].from.as_mut()) {
@@ -1018,6 +1291,12 @@ impl Workbook {
             if parts.rules != SheetRules::default() {
                 if let Err(e) = self.set_sheet_rules(*index, parts.rules) {
                     notes.push(format!("{name}: its rules were not kept ({e:#})"));
+                }
+            }
+            for s in std::mem::take(&mut parts.scenarios) {
+                let called = s.name.clone();
+                if let Err(e) = self.set_scenario(*index, None, s) {
+                    notes.push(format!("{name}: the scenario {called:?} was left out ({e:#})"));
                 }
             }
             if !parts.sparklines.is_empty() {
@@ -1034,22 +1313,45 @@ impl Workbook {
                     notes.push(format!("{name}: a picture was left out ({e:#})"));
                 }
             }
-            parts.notes = read_notes(&package, &part);
+            let (drawn, others) = shapes::read(&package, &part);
+            if !drawn.is_empty() {
+                if let Err(e) = self.edit_shapes(*index, crate::ShapeEdit { put: drawn, ..Default::default() }) {
+                    notes.push(format!("{name}: its shapes were left out ({e:#})"));
+                }
+            }
+            if others > 0 {
+                notes.push(format!("{name}: {others} shape(s) of a kind that is not drawn here, or in a group, were left out"));
+            }
+            let (threads, more) = threads::read(&package, &part, &people);
+            if more { notes.push(format!("{name}: the sheet has more comments than are kept; the first ones were imported")); }
+            let (charts, looked) = charts::read(&package, &part, &name, &mut text_at, &mut notes);
+            seen += looked;
+            // The old comment beside a thread says the same.
+            parts.notes = read_notes(&package, &part).into_iter().filter(|n| !threads.iter().any(|t| (t.row, t.column) == (n.row, n.column))).collect();
             if !parts.notes.is_empty() {
                 self.set_cell_notes(*index, std::mem::take(&mut parts.notes))?;
             }
             if parts.outline != SheetOutline::default() {
                 self.set_sheet_outline(*index, &parts.outline)?;
             }
-            // Last: a locked sheet takes nothing more.
-            if parts.locks.sheet {
-                notes.push(match self.set_sheet_locks(*index, parts.locks) {
-                    Ok(()) => format!("{name}: the sheet was protected in the file and is locked here; an owner can unlock it."),
-                    Err(e) => format!("{name}: the sheet's protection was not kept ({e:#})"),
-                });
+            if parts.shows != crate::SheetShows::default() {
+                self.set_sheet_shows(*index, Some(parts.shows.gridlines), Some(parts.shows.headings))?;
+            }
+            let (mut page, mut lost) = std::mem::take(&mut parts.page);
+            crate::xlsxpage::read_names(book.as_ref(), at, &mut page, &mut lost);
+            if page != crate::PageSetup::default() {
+                if let Err(e) = self.set_sheet_page_setup(*index, page) { lost.push(format!("its page setup was not kept ({e:#})")); }
+            }
+            notes.extend(lost.iter().map(|l| format!("{name}: {l}")));
+            if let Some((_, now)) = later.names.iter().find(|(n, _)| *n == name) {
+                later.sheets.push(LaterSheet { name: now.clone(), charts, threads, locks: parts.locks });
             }
         }
-        Ok(notes)
+        let charts = package.parts.iter().filter(|(n, _)| n.starts_with("xl/charts/chart") && n.ends_with(".xml")).count();
+        if charts > seen {
+            notes.push(format!("{} chart(s) of the file stand on no sheet that was read and were left out.", charts - seen));
+        }
+        Ok((notes, later))
     }
 }
 

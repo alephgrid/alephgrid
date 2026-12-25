@@ -24,11 +24,11 @@ test("a spreadsheet formula column computes over the table and shows errors", as
   const dialog = page.getByRole("dialog", { name: "Add column" });
   await dialog.getByLabel("Name").fill("unit_price");
   await expect(dialog.getByRole("combobox", { name: "Type" })).toHaveText("Formula");
-  await dialog.getByLabel("Formula (for formula columns)").fill("=[@amount]/[@unit]");
+  await dialog.getByRole("textbox", { name: /^Formula/ }).fill("=[@amount]/[@unit]");
   await dialog.getByRole("button", { name: "Add column" }).click();
   await expect(dialog).toContainText("no column named \"unit\"");
   await expect(dialog).toContainText("character 12");
-  await dialog.getByLabel("Formula (for formula columns)").fill("=[@amount]/[@units]");
+  await dialog.getByRole("textbox", { name: /^Formula/ }).fill("=[@amount]/[@units]");
   await dialog.getByRole("button", { name: "Add column" }).click();
   await expect(dialog).toBeHidden();
   await expect.poll(() => shown(page, 1, 3)).toContain("25");
@@ -115,7 +115,7 @@ test("a view sorted by a lookup column shows stale stored results while they are
   await ws.call("save_view", { name: "by customer", spec: { table: "orders", sort: [{ column: "who", desc: false }], filters: [], hidden: [] }, widths: {} });
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /orders/ }).click();
-  await menuCommand(page, "Data", "Saved views…");
+  await menuCommand(page, "View", "Saved views");
   await page.getByRole("menuitem", { name: /by customer/ }).click();
   // Wait for the sorted rows themselves: they are what builds the stored results that the edit
   // below makes stale. The first record is c000000 in either order; the second is c007919 until

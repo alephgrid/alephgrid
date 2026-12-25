@@ -229,6 +229,23 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// `PERCENTIF(range, criterion)`: the part of the cells of a range that meet a criterion.
+    pub(super) fn fn_percentif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 2 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let range = match self.get_reference(&args[0], cell) {
+            Ok(r) => r,
+            Err(error) => return error,
+        };
+        let cells = (f64::from(range.right.row - range.left.row) + 1.0)
+            * (f64::from(range.right.column - range.left.column) + 1.0);
+        match self.fn_countif(args, cell) {
+            CalcResult::Number(n) => CalcResult::Number(n / cells),
+            other => other,
+        }
+    }
+
     /// The rows of a sheet that are hidden, by hand or by a filter.
     fn hidden_rows(&self, sheet: u32) -> std::collections::HashSet<i32> {
         match self.workbook.worksheet(sheet) {

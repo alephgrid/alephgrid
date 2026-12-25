@@ -102,7 +102,7 @@ test("a key, a question, a change that waits, and the switch", async ({ page }) 
 
 test("a question becomes a query that runs only when Run is pressed", async ({ page }) => {
   await open(page, "Ask SQL");
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.keyboard.type("Open SQL");
   await page.keyboard.press("Enter");
   const question = page.getByLabel("What the query should answer");

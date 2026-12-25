@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::sheetlabels::Along;
 use crate::sheets::{CellArea, SheetInput, Sheets, MAX_COLUMNS};
 use crate::workbook::Workbook;
 use crate::sql::{ident, lit};
@@ -189,6 +190,7 @@ impl Sheets {
         }
         if !inputs.is_empty() {
             self.set(sheet, &inputs)?;
+            self.carry_values(sheet, *area, *area, Along::Rows)?;
         }
         Ok(gone)
     }
@@ -364,7 +366,10 @@ impl Workbook {
                     bail!("the split writes over {} filled cells to the right; clear them or allow it", preview.replaces);
                 }
                 self.refuse_area_over_tables(*sheet, area.column, preview.parts, "splitting cells")?;
-                self.mutating("split_column", None, |wb| wb.with_sheets(|s| {
+                // The parts of what a formula gave are plain values.
+                let worked_out = self.sheets().holds_formula(*sheet, area)?;
+                let label = if worked_out { self.label_of_values(*sheet, area, crate::labelcarry::Taken::Derived)? } else { None };
+                self.mutating("split_column", None, |wb| { wb.with_sheets(|s| {
                     let (mut rows, parts) = s.split_area(*sheet, area, by, *header)?;
                     if let (true, Some(first)) = (*header && !preview.names.is_empty(), rows.first_mut()) {
                         first.clone_from(&preview.names);
@@ -375,8 +380,10 @@ impl Workbook {
                         let value = if v.starts_with('=') || v.starts_with('\'') { format!("'{v}") } else { v };
                         SheetInput { row: area.row + i as u32, column: area.column + j as u32, value, base: None }
                     })).collect();
-                    s.set(*sheet, &inputs)
-                }))?;
+                    s.set(*sheet, &inputs)?;
+                    s.carry_values(*sheet, *area, CellArea { columns: parts as u32, ..*area }, Along::Columns)
+                })?;
+                wb.carry_label(label, *sheet, &CellArea { columns: preview.parts, ..*area }, "split from worked-out cells") })?;
             }
             SplitPlace::Table { table, column } => {
                 self.mutating("split_column", None, |wb| {

@@ -6,11 +6,11 @@
 
 use anyhow::{anyhow, bail, Result};
 use ironcalc::base::cell::CellValue;
-use ironcalc::base::StepLines;
+use ironcalc::base::{LineChange, StepLines};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::sheetfollow::{area_after, follow_areas, SheetThing};
+use crate::sheetfollow::{area_after, follow_areas, line_after, SheetThing};
 use crate::sheets::{column_name, CellArea, SheetInput, Sheets};
 use crate::sql::ident;
 use crate::workbook::Workbook;
@@ -124,6 +124,42 @@ pub struct SheetValidation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message: Option<String>,
+    /// The heading of that message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+    /// How a person hears about it. `warning` asks whether to keep the value and `information`
+    /// says so and keeps it: both go with `warn`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub alert: Option<AlertStyle>,
+    /// What to say beside the cell while it is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prompt_title: Option<String>,
+    /// For `custom`: a formula that is true for what is allowed, as `=B2>0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub formula: Option<String>,
+    /// The cell the formula is written for; the first of the area when left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub formula_at: Option<RuleCell>,
+    /// Draw the values of a list as chips.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub chips: bool,
+    /// The colours somebody chose for chips; the others get one in turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<ChipColor>>")]
+    pub chip_colors: Vec<ChipColor>,
+    /// A cell may hold several values of the list, as `red, green`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub several: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -133,7 +169,56 @@ pub enum RuleKind {
     Number,
     Whole,
     Date,
+    /// A time of day; its limits are parts of a day, so 0.5 is noon.
+    Time,
     Text,
+    /// Whatever makes `formula` true.
+    Custom,
+    /// TRUE or FALSE, drawn as a checkbox.
+    Checkbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertStyle {
+    Stop,
+    Warning,
+    Information,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RuleCell {
+    pub row: u32,
+    pub column: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ChipColor {
+    pub value: String,
+    /// One of the names in [`CHIP_COLORS`].
+    pub color: String,
+}
+
+/// The colours a chip may have. The client has a light and a dark tone for each.
+pub const CHIP_COLORS: &[&str] = &["gray", "green", "teal", "red", "pink", "olive", "brown", "slate"];
+
+/// What a value about to be entered would break.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RuleAnswer {
+    pub alert: AlertStyle,
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub title: Option<String>,
+}
+
+/// What putting checkboxes in cells did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Checkboxes {
+    /// Empty cells that now hold FALSE.
+    pub filled: u32,
+    /// Cells left as they were, because they hold something else.
+    pub others: u32,
 }
 
 /// Cells of a sheet, by the sheet's stable id.
@@ -172,6 +257,10 @@ const CONDITIONS: &[&str] = &["greater", "less", "equal", "contains", "empty", "
 const MAX_LIST: usize = 500;
 /// Most problems named for one part of a sheet.
 const MAX_PROBLEMS: usize = 1000;
+/// Most cells made checkboxes at once.
+const MAX_CHECKBOXES: u64 = 10_000;
+/// Most cells of a workbook that has rules by formula: they are checked on a copy.
+const MAX_COPIED: usize = 500_000;
 /// Most cells looked at for one answer.
 const MAX_CHECKED: u64 = 500_000;
 
@@ -203,6 +292,48 @@ pub(crate) fn inside(a: &CellArea, row: u32, column: u32) -> bool {
     row >= a.row && row - a.row < a.rows && column >= a.column && column - a.column < a.columns
 }
 
+/// The cells two areas share.
+fn common(a: &CellArea, b: &CellArea) -> Option<CellArea> {
+    let (row, column) = (a.row.max(b.row), a.column.max(b.column));
+    let end = (a.row.saturating_add(a.rows).min(b.row.saturating_add(b.rows)), a.column.saturating_add(a.columns).min(b.column.saturating_add(b.columns)));
+    (row < end.0 && column < end.1).then(|| CellArea { row, column, rows: end.0 - row, columns: end.1 - column })
+}
+
+/// What is left of `a` without `b`: up to four areas.
+pub(crate) fn area_without(a: &CellArea, b: &CellArea) -> Vec<CellArea> {
+    let Some(x) = common(a, b) else { return vec![*a] };
+    let (end, x_end) = (a.row + a.rows, x.row + x.rows);
+    let (right, x_right) = (a.column + a.columns, x.column + x.columns);
+    [
+        CellArea { rows: x.row - a.row, ..*a },
+        CellArea { row: x_end, rows: end - x_end, ..*a },
+        CellArea { row: x.row, rows: x.rows, column: a.column, columns: x.column - a.column },
+        CellArea { row: x.row, rows: x.rows, column: x_right, columns: right - x_right },
+    ].into_iter().filter(|p| p.rows > 0 && p.columns > 0).collect()
+}
+
+/// A formula with the name of a sheet changed, in references and not in texts.
+fn renamed(formula: &str, from: &str, to: &str) -> String {
+    let quote = |s: &str| format!("'{}'!", s.replace('\'', "''"));
+    let (quoted, plain) = (quote(from).to_lowercase(), format!("{from}!").to_lowercase());
+    let (mut out, mut rest, mut before) = (String::new(), formula, ' ');
+    while let Some(c) = rest.chars().next() {
+        let starts = |p: &str| rest.char_indices().map(|(i, _)| i).chain([rest.len()]).find(|i| rest[..*i].to_lowercase() == p);
+        let word = before.is_alphanumeric() || ['_', '.', '\''].contains(&before);
+        let name = if c == '\'' { starts(&quoted) } else if !word { starts(&plain) } else { None };
+        let len = match (name, c) {
+            (Some(n), _) => { out += &quote(to); before = '!'; rest = &rest[n..]; continue; }
+            // A text or another quoted name is copied whole.
+            (None, '"' | '\'') => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
+            _ => c.len_utf8(),
+        };
+        out += &rest[..len];
+        before = rest[..len].chars().last().unwrap_or(' ');
+        rest = &rest[len..];
+    }
+    out
+}
+
 /// What a cell holds, or would hold once typed.
 enum Held {
     Number(f64),
@@ -210,6 +341,9 @@ enum Held {
 }
 
 fn typed_number(text: &str) -> Option<f64> {
+    if let Some((time, _)) = crate::sheets::times::typed_time(text) {
+        return Some(time);
+    }
     let locale = ironcalc::base::locale::get_locale("en").ok()?;
     ironcalc::base::formatter::format::number_typed(text, locale)
 }
@@ -223,17 +357,32 @@ fn reads_as_date(shown: &str) -> bool {
     shown.replace(',', "").trim().parse::<f64>().is_err() && !shown.contains(['%', '$', '€', '£', '(']) && shown.contains(|c: char| c.is_ascii_digit())
 }
 
+/// A part of a day as people write it.
+fn time_text(n: f64) -> String {
+    let seconds = (n.rem_euclid(1.0) * 86_400.0).round() as u64;
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if n >= 1.0 { "24:00".into() } else if s == 0 { format!("{h:02}:{m:02}") } else { format!("{h:02}:{m:02}:{s:02}") }
+}
+
 fn day_text(n: f64) -> String {
     ironcalc::base::formatter::dates::from_excel_date(n.floor() as i64).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_else(|_| number_text(n))
 }
 
 impl SheetValidation {
-    fn is(&self) -> RuleKind {
+    /// A rule for `area` that says nothing yet.
+    pub(crate) fn new(area: CellArea) -> SheetValidation {
+        SheetValidation {
+            area, kind: None, list: vec![], from: None, min: None, max: None, contains: None, warn: false, message: None, title: None, alert: None,
+            prompt: None, prompt_title: None, formula: None, formula_at: None, chips: false, chip_colors: vec![], several: false,
+        }
+    }
+
+    pub(crate) fn is(&self) -> RuleKind {
         self.kind.unwrap_or(if self.list.is_empty() && self.from.is_none() { RuleKind::Number } else { RuleKind::List })
     }
 
     /// Why typed text is refused, if it is; `list` holds the allowed values of a list rule.
-    /// Formulas and empty cells are not checked.
+    /// Formulas and empty cells are not checked, and rules by formula are not looked at here.
     fn refuses(&self, typed: &str, list: &[String]) -> Option<String> {
         if typed.is_empty() || typed.starts_with('=') {
             return None;
@@ -262,6 +411,17 @@ impl SheetValidation {
             })
         };
         let must = match (self.is(), held) {
+            (RuleKind::Custom, _) => return None,
+            (RuleKind::Checkbox, _) if ["true", "false"].iter().any(|b| shown.eq_ignore_ascii_case(b)) => return None,
+            (RuleKind::Checkbox, _) => "TRUE or FALSE".into(),
+            (RuleKind::Time, Held::Number(n)) if (0.0..1.0).contains(n) && reads_as_date(shown) => format!("a time {}", between(*n, &time_text)?.replace("or more", "or later").replace("or less", "or earlier")),
+            // Text that reads as a time, as in a cell of text.
+            (RuleKind::Time, Held::Text) => match ironcalc::base::formula_rule::typed_time(shown) {
+                Some(n) => format!("a time {}", between(n, &time_text)?.replace("or more", "or later").replace("or less", "or earlier")),
+                None => "a time of day, such as 14:30".into(),
+            },
+            (RuleKind::Time, _) => "a time of day, such as 14:30".into(),
+            (RuleKind::List, _) if self.several && shown.split(',').all(|one| list.iter().any(|v| v == one.trim())) => return None,
             (RuleKind::List, _) => {
                 let same = |v: &String| v == shown || matches!(held, Held::Number(n) if typed_number(v) == Some(*n));
                 if list.iter().any(same) {
@@ -284,15 +444,68 @@ impl SheetValidation {
                 }
             }
         };
+        Some(self.says(shown, &format!("it must be {must}")))
+    }
+
+    /// The words for a value that breaks the rule.
+    fn says(&self, shown: &str, must: &str) -> String {
         let short: String = shown.chars().take(60).collect();
-        Some(match self.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        match self.message.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
             Some(m) => m.to_string(),
-            None => format!("{short:?} is not allowed here: it must be {must}"),
-        })
+            None => format!("{short:?} is not allowed here: {must}"),
+        }
+    }
+
+    fn breaks_formula(&self, shown: &str) -> String {
+        self.says(shown, &format!("the rule {} is not met", self.formula.as_deref().unwrap_or("")))
+    }
+
+    /// The rule's formula without `=`, and the cell it is written for.
+    pub(crate) fn formula_parts(&self) -> Option<(&str, RuleCell)> {
+        let f = self.formula.as_deref().filter(|_| self.is() == RuleKind::Custom)?.trim();
+        Some((f.strip_prefix('=').unwrap_or(f), self.formula_at.unwrap_or(RuleCell { row: self.area.row, column: self.area.column })))
+    }
+
+    /// Fill in what other fields say already, so that every reader finds it in one place.
+    fn settle(&mut self) {
+        if self.alert.is_some_and(|a| a != AlertStyle::Stop) {
+            self.warn = true;
+        }
+        if self.is() == RuleKind::Custom {
+            self.formula_at.get_or_insert(RuleCell { row: self.area.row, column: self.area.column });
+        } else {
+            self.formula = None;
+            self.formula_at = None;
+        }
     }
 
     fn check(&self) -> Result<()> {
         let kind = self.is();
+        if kind == RuleKind::Custom {
+            match self.formula_parts() {
+                Some((f, _)) if !f.trim().is_empty() && f.chars().count() <= 1_000 => {}
+                Some((f, _)) if !f.trim().is_empty() => bail!("the formula of a rule takes at most 1,000 characters"),
+                _ => bail!("a rule by formula needs its formula, such as =B2>0"),
+            }
+        }
+        if self.warn && self.alert == Some(AlertStyle::Stop) {
+            bail!("a rule refuses a value or marks it, not both");
+        }
+        if kind != RuleKind::List && (self.chips || self.several) {
+            bail!("chips and several values are for lists");
+        }
+        if self.several && self.list.iter().any(|v| v.contains(',')) {
+            bail!("a list that allows several values has no commas inside a value");
+        }
+        if self.chip_colors.len() > MAX_LIST || self.chip_colors.iter().any(|c| !CHIP_COLORS.contains(&c.color.as_str())) {
+            bail!("a chip is one of these colours: {}", CHIP_COLORS.join(", "));
+        }
+        if kind == RuleKind::Time && [self.min, self.max].into_iter().flatten().any(|v| !(0.0..=1.0).contains(&v)) {
+            bail!("the limits of a time are between 00:00 and 24:00");
+        }
+        if [&self.title, &self.prompt_title].into_iter().flatten().any(|t| t.chars().count() > 64) {
+            bail!("a heading takes at most 64 characters");
+        }
         if kind == RuleKind::List {
             if self.list.is_empty() == self.from.is_none() {
                 bail!("a list rule needs its values, or the cells that hold them");
@@ -318,11 +531,35 @@ impl SheetValidation {
         if kind == RuleKind::Text && self.min.is_none() && self.max.is_none() && self.contains.as_deref().unwrap_or("").is_empty() {
             bail!("a text rule needs a length or words to contain");
         }
-        if [&self.message, &self.contains].into_iter().flatten().any(|t| t.chars().count() > 256) {
+        if [&self.message, &self.contains, &self.prompt].into_iter().flatten().any(|t| t.chars().count() > 256) {
             bail!("the words of a rule take at most 256 characters");
         }
         Ok(())
     }
+}
+
+/// Whether a colour scale and a bar can be drawn as they are written.
+pub(crate) fn check_scale_and_bar(scale: Option<&ColorScale>, bar: Option<&DataBar>) -> Result<()> {
+    if let Some(s) = scale {
+        for p in [Some(&s.low), s.mid.as_ref(), Some(&s.high)].into_iter().flatten() {
+            if !crate::sheets::is_hex_color(&p.color) {
+                bail!("colours are written #RRGGBB");
+            }
+            match (p.at, p.value) {
+                (ScaleAt::Lowest | ScaleAt::Highest, _) => {}
+                (ScaleAt::Number, Some(v)) if v.is_finite() => {}
+                (ScaleAt::Percent | ScaleAt::Percentile, Some(v)) if (0.0..=100.0).contains(&v) => {}
+                (ScaleAt::Number, _) => bail!("a point of a colour scale needs its number"),
+                _ => bail!("a point of a colour scale is from 0 to 100 percent"),
+            }
+        }
+    }
+    if let Some(b) = bar {
+        if [b.low, b.high].into_iter().flatten().any(|v| !v.is_finite()) || matches!((b.low, b.high), (Some(a), Some(z)) if a >= z) {
+            bail!("a bar goes from a smaller number to a larger one");
+        }
+    }
+    Ok(())
 }
 
 impl SheetColorRule {
@@ -330,28 +567,11 @@ impl SheetColorRule {
         if !CONDITIONS.contains(&self.condition.as_str()) {
             bail!("unknown condition {:?}", self.condition);
         }
-        let mut colors = vec![&self.color];
-        if let Some(s) = &self.scale {
-            for p in [Some(&s.low), s.mid.as_ref(), Some(&s.high)].into_iter().flatten() {
-                colors.push(&p.color);
-                match (p.at, p.value) {
-                    (ScaleAt::Lowest | ScaleAt::Highest, _) => {}
-                    (ScaleAt::Number, Some(v)) if v.is_finite() => {}
-                    (ScaleAt::Percent | ScaleAt::Percentile, Some(v)) if (0.0..=100.0).contains(&v) => {}
-                    (ScaleAt::Number, _) => bail!("a point of a colour scale needs its number"),
-                    _ => bail!("a point of a colour scale is from 0 to 100 percent"),
-                }
-            }
-        }
-        if let Some(b) = &self.bar {
-            if [b.low, b.high].into_iter().flatten().any(|v| !v.is_finite()) || matches!((b.low, b.high), (Some(a), Some(z)) if a >= z) {
-                bail!("a bar goes from a smaller number to a larger one");
-            }
-        }
+        check_scale_and_bar(self.scale.as_ref(), self.bar.as_ref())?;
         if (self.condition == "bar") != self.bar.is_some() || (self.scale.is_some() && self.condition != "scale") {
             bail!("a rule draws a scale or a bar, or fills the cells that meet its condition");
         }
-        if !colors.iter().all(|c| crate::sheets::is_hex_color(c)) {
+        if !crate::sheets::is_hex_color(&self.color) {
             bail!("colours are written #RRGGBB");
         }
         Ok(())
@@ -386,7 +606,7 @@ impl SheetColorRule {
 
 impl Sheets {
     /// The filled cells of an area: what each holds and shows. Formulas give their result.
-    fn held(&self, index: u32, area: &CellArea, mut each: impl FnMut(u32, u32, Held, &str)) -> Result<()> {
+    fn held_in(&self, index: u32, area: &CellArea, mut each: impl FnMut(u32, u32, Held, &str)) -> Result<()> {
         let m = self.model()?;
         let model = m.get_model();
         let ws = model.workbook.worksheet(index).map_err(|e| anyhow!(e))?;
@@ -412,11 +632,68 @@ impl Sheets {
 /// The values list rules read, by rule: what a check needs beside the rules.
 type Lists = Vec<Vec<String>>;
 
+/// Cells a rule by formula does not allow, by the rule's position.
+type Unmet = std::collections::HashSet<(usize, u32, u32)>;
+
 impl Sheets {
+    /// Which cells break the rules by formula. `typed` are values not entered yet: they are put
+    /// in a copy, and the formulas read them there. Other formulas give the results they have.
+    fn unmet(&self, index: u32, rules: &[SheetValidation], cells: &[(u32, u32)], typed: &[&SheetInput]) -> Result<Unmet> {
+        let mut out = Unmet::new();
+        if cells.is_empty() || !rules.iter().any(|v| v.is() == RuleKind::Custom) {
+            return Ok(out);
+        }
+        let model = self.model()?.get_model();
+        if model.workbook.worksheets.iter().map(|w| w.sheet_data.cells().count()).sum::<usize>() > MAX_COPIED {
+            bail!(crate::limits::TooLarge(format!("rules by formula work in workbooks with at most {MAX_COPIED} cells outside Tables")));
+        }
+        let mut copy = model.copy_to_read().map_err(|e| anyhow!(e))?;
+        copy.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, None);
+        for i in typed {
+            copy.set_user_input(index, i.row as i32 + 1, i.column as i32 + 1, i.value.clone()).map_err(|e| anyhow!(e))?;
+        }
+        for (n, v) in rules.iter().enumerate() {
+            let Some((formula, at)) = v.formula_parts() else { continue };
+            let own: Vec<(u32, u32)> = cells.iter().copied().filter(|(r, c)| inside(&v.area, *r, *c)).collect();
+            let from_one: Vec<(i32, i32)> = own.iter().map(|(r, c)| (*r as i32 + 1, *c as i32 + 1)).collect();
+            let held = copy.evaluate_rule(formula, index, (at.row as i32 + 1, at.column as i32 + 1), &from_one).map_err(|e| anyhow!("the rule {formula:?} could not be worked out: {e}"))?;
+            out.extend(own.iter().zip(held).filter(|(_, ok)| !ok).map(|((r, c), _)| (n, *r, *c)));
+        }
+        Ok(out)
+    }
+
+    /// A rule's formula after `line`, with the cell it is then written for.
+    fn formula_after(&self, sheet_id: u32, v: &SheetValidation, line: &StepLines) -> Option<(String, RuleCell)> {
+        let (index, changed) = (self.index_of(sheet_id)?, self.index_of(line.sheet)?);
+        let (formula, at) = v.formula_parts()?;
+        // The cell it is written for may be deleted: then the next one that stays stands in.
+        let mut kept = at;
+        if sheet_id == line.sheet && line.change == LineChange::Deleted {
+            let (first, n) = (line.at as u32 - 1, line.count as u32);
+            let place = if line.rows { &mut kept.row } else { &mut kept.column };
+            if *place >= first && *place < first + n {
+                *place = first + n;
+            }
+        }
+        let one = |c: RuleCell| (c.row as i32 + 1, c.column as i32 + 1);
+        let text = self.model().ok()?.get_model().rule_after(formula, index, one(at), one(kept), line, changed)?;
+        if sheet_id == line.sheet {
+            let place = if line.rows { &mut kept.row } else { &mut kept.column };
+            *place = line_after(*place, line)?;
+        }
+        Some((format!("={text}"), kept))
+    }
+
+    /// The same formula, written for another cell.
+    pub(crate) fn formula_for(&self, index: u32, v: &SheetValidation, cell: RuleCell) -> Option<String> {
+        let (formula, at) = v.formula_parts()?;
+        let still = StepLines { sheet: 0, rows: true, at: i32::MAX, count: 0, change: LineChange::Inserted };
+        self.model().ok()?.get_model().rule_after(formula, index, (at.row as i32 + 1, at.column as i32 + 1), (cell.row as i32 + 1, cell.column as i32 + 1), &still, index)
+    }
     /// The different texts shown in an area, row by row.
     fn shown_values(&self, index: u32, area: &CellArea) -> Result<Vec<String>> {
         let (mut out, mut seen) = (Vec::new(), std::collections::HashSet::new());
-        self.held(index, area, |_, _, _, shown| {
+        self.held_in(index, area, |_, _, _, shown| {
             if !shown.is_empty() && out.len() <= MAX_LIST && seen.insert(shown.to_string()) {
                 out.push(shown.to_string());
             }
@@ -480,14 +757,104 @@ list_reads!(Reader);
 
 impl Workbook {
     /// Replace a sheet's rules (at most 100 of each kind).
-    pub fn set_sheet_rules(&mut self, sheet: u32, rules: SheetRules) -> Result<()> {
+    pub fn set_sheet_rules(&mut self, sheet: u32, mut rules: SheetRules) -> Result<()> {
         if rules.colors.len() > 100 || rules.validations.len() > 100 {
             bail!("a sheet takes at most 100 colour rules and 100 validation rules");
         }
         rules.colors.iter().try_for_each(SheetColorRule::check)?;
+        rules.validations.iter_mut().for_each(SheetValidation::settle);
         rules.validations.iter().try_for_each(SheetValidation::check)?;
+        for (f, _) in rules.validations.iter().filter_map(SheetValidation::formula_parts) {
+            self.sheets().model()?.get_model().check_rule(f, sheet).map_err(|e| anyhow!("the formula of a rule cannot be read: {e}"))?;
+        }
         self.expect_unlocked(sheet)?;
         self.put_thing(sheet, &rules)
+    }
+
+    /// Rules by formula follow the rows and columns they read, on whatever sheet the rule is.
+    /// Before the areas move: a formula is written for a cell of its area.
+    pub(crate) fn rule_formulas_follow(&mut self, lines: &[StepLines]) -> Result<()> {
+        let sheets: Vec<(u32, u32)> = { let s = self.sheets(); s.list().into_iter().filter_map(|i| Some((i.index, s.sheet_id(i.index).ok()?))).collect() };
+        for (index, id) in sheets {
+            let mut rules: SheetRules = self.thing(index)?;
+            let mut changed = false;
+            for line in lines {
+                for v in rules.validations.iter_mut().filter(|v| v.is() == RuleKind::Custom) {
+                    let after = self.sheets().formula_after(id, v, line);
+                    if let Some((formula, at)) = after {
+                        changed |= v.formula.as_ref() != Some(&formula) || v.formula_at != Some(at);
+                        v.formula = Some(formula);
+                        v.formula_at = Some(at);
+                    }
+                }
+            }
+            if changed {
+                self.put_thing(index, &rules)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rules by formula that read a sheet by its name follow a new name.
+    pub fn rule_formulas_renamed(&mut self, from: &str, to: &str) -> Result<()> {
+        let sheets: Vec<u32> = self.sheets().list().into_iter().map(|i| i.index).collect();
+        for index in sheets {
+            let mut rules: SheetRules = self.thing(index)?;
+            let mut changed = false;
+            for f in rules.validations.iter_mut().filter_map(|v| v.formula.as_mut()) {
+                let new = renamed(f, from, to);
+                changed |= new != *f;
+                *f = new;
+            }
+            if changed {
+                self.put_thing(index, &rules)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the cells of an area checkboxes (`on`), or ordinary cells again. Empty ones become
+    /// FALSE; what else a cell holds stays. One step to undo.
+    pub fn set_checkboxes(&mut self, sheet: u32, area: CellArea, on: bool) -> Result<Checkboxes> {
+        area.check("make checkboxes of")?;
+        if area.rows as u64 * area.columns as u64 > MAX_CHECKBOXES {
+            bail!(crate::limits::TooLarge(format!("at most {MAX_CHECKBOXES} cells are made checkboxes at once")));
+        }
+        self.refuse_area_over_tables(sheet, area.column, area.columns, "a checkbox")?;
+        self.mutating("sheet_checkboxes", None, |wb| {
+            let mut rules: SheetRules = wb.thing(sheet)?;
+            // Other rules of these cells would refuse TRUE and FALSE.
+            rules.validations = rules.validations.into_iter().flat_map(|v| {
+                let covers = on || v.is() == RuleKind::Checkbox;
+                let areas = if covers { area_without(&v.area, &area) } else { vec![v.area] };
+                areas.into_iter().map(move |a| SheetValidation { area: a, ..v.clone() })
+            }).collect();
+            let mut out = Checkboxes { filled: 0, others: 0 };
+            if on {
+                rules.validations.push(SheetValidation { area, kind: Some(RuleKind::Checkbox), ..SheetValidation::new(area) });
+            }
+            wb.set_sheet_rules(sheet, rules)?;
+            if on {
+                let mut taken = std::collections::HashSet::new();
+                wb.sheets().held_in(sheet, &area, |r, c, _, shown| {
+                    taken.insert((r, c));
+                    out.others += u32::from(!["TRUE", "FALSE"].contains(&shown));
+                })?;
+                // Nothing to show a checkbox in: leave the cells and their rules as they are.
+                if out.others as u64 == area.rows as u64 * area.columns as u64 {
+                    bail!("No checkboxes added. {}", if out.others == 1 { "The cell holds something else.".into() } else { format!("The {} cells hold something else.", out.others) });
+                }
+                let empty: Vec<SheetInput> = (area.row..area.row + area.rows).flat_map(|r| (area.column..area.column + area.columns).map(move |c| (r, c)))
+                    .filter(|at| !taken.contains(at))
+                    .map(|(row, column)| SheetInput { row, column, value: "FALSE".into(), base: None })
+                    .collect();
+                out.filled = empty.len() as u32;
+                if !empty.is_empty() {
+                    wb.set_sheet_cells(sheet, &empty)?;
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Refuse cell inputs the sheet's validation rules do not allow (before writing them).
@@ -498,7 +865,13 @@ impl Workbook {
             return Ok(());
         }
         let lists = self.rule_lists(&rules)?;
+        let typed: Vec<&SheetInput> = inputs.iter().filter(|i| rules.iter().any(|v| v.is() == RuleKind::Custom) && !i.value.starts_with('=')).collect();
+        let cells: Vec<(u32, u32)> = typed.iter().filter(|i| !i.value.is_empty()).map(|i| (i.row, i.column)).collect();
+        let unmet = self.sheets().unmet(sheet, &rules, &cells, &typed)?;
         for i in inputs {
+            if let Some(v) = rules.iter().enumerate().find(|(n, _)| unmet.contains(&(*n, i.row, i.column))).map(|(_, v)| v) {
+                bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(&i.value));
+            }
             for (v, list) in rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, i.row, i.column)) {
                 if let Some(why) = v.refuses(&i.value, list) {
                     bail!("{}{}: {why}", column_name(i.column), i.row + 1);
@@ -519,6 +892,24 @@ impl Reader {
         Ok(RuleList { values, more })
     }
 
+    /// What entering `value` in a cell would break, for a person to decide on. Formulas and
+    /// empty values break nothing.
+    pub fn sheet_rule_check(&self, sheet: u32, row: u32, column: u32, value: &str) -> Result<Option<RuleAnswer>> {
+        let rules: Vec<SheetValidation> = self.sheet_rules(sheet)?.validations.into_iter().filter(|v| inside(&v.area, row, column)).collect();
+        if rules.is_empty() || value.is_empty() || value.starts_with('=') {
+            return Ok(None);
+        }
+        let lists = self.rule_lists(&rules)?;
+        let input = SheetInput { row, column, value: value.to_string(), base: None };
+        let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[&input])?;
+        Ok(rules.iter().zip(&lists).enumerate().find_map(|(n, (v, list))| {
+            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(value, list)? };
+            // A rule that only marks says nothing when a value is entered.
+            let alert = match (v.alert, v.warn) { (Some(a), _) => a, (None, false) => AlertStyle::Stop, (None, true) => return None };
+            Some(RuleAnswer { alert, why, title: v.title.clone().filter(|t| !t.trim().is_empty()) })
+        }))
+    }
+
     /// The cells of an area that hold what their rule does not allow, results of formulas too.
     pub fn sheet_rule_problems(&self, sheet: u32, area: CellArea) -> Result<Vec<RuleProblem>> {
         let rules: Vec<SheetValidation> = self.sheet_rules(sheet)?.validations;
@@ -527,11 +918,20 @@ impl Reader {
             return Ok(out);
         }
         let lists = self.rule_lists(&rules)?;
-        self.sheets().held(sheet, &area, |row, column, held, shown| {
+        let mut cells = Vec::new();
+        for v in rules.iter().filter(|v| v.is() == RuleKind::Custom) {
+            if let Some(part) = common(&v.area, &area) {
+                self.sheets().held_in(sheet, &part, |r, c, _, _| cells.push((r, c)))?;
+            }
+        }
+        let unmet = self.sheets().unmet(sheet, &rules, &cells, &[])?;
+        self.sheets().held_in(sheet, &area, |row, column, held, shown| {
             if out.len() >= MAX_PROBLEMS {
                 return;
             }
-            let why = rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, row, column)).find_map(|(v, list)| v.breaks(&held, shown, list));
+            let why = rules.iter().zip(&lists).enumerate().filter(|(_, (v, _))| inside(&v.area, row, column)).find_map(|(n, (v, list))| {
+                if unmet.contains(&(n, row, column)) { Some(v.breaks_formula(shown)) } else { v.breaks(&held, shown, list) }
+            });
             out.extend(why.map(|why| RuleProblem { row, column, why }));
         })?;
         Ok(out)
@@ -543,7 +943,7 @@ impl Reader {
         let mut out = Vec::new();
         for (i, r) in rules.colors.iter().enumerate().filter(|(_, r)| r.scale.is_some() || r.bar.is_some()) {
             let mut numbers = Vec::new();
-            self.sheets().held(sheet, &r.area, |_, _, held, _| if let Held::Number(n) = held { numbers.push(n) })?;
+            self.sheets().held_in(sheet, &r.area, |_, _, held, _| if let Held::Number(n) = held { numbers.push(n) })?;
             numbers.sort_by(f64::total_cmp);
             out.extend(r.points(i as u32, &numbers));
         }

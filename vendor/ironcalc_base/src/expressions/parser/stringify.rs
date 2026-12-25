@@ -924,6 +924,12 @@ fn stringify(
             locale,
             language,
         ),
+        // The cells two references have in common: `A1:B3 B2:C9` (Alephgrid patch)
+        FunctionKind { args, .. } if crate::functions::extra::is_intersection(node) => args
+            .iter()
+            .map(|a| stringify(a, context, displace_data, export_to_excel, locale, language))
+            .collect::<Vec<_>>()
+            .join(" "),
         FunctionKind { kind, args } => {
             let name = if export_to_excel {
                 kind.to_xlsx_string()
@@ -1221,11 +1227,9 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
                 }
             }
         }
-        Node::WrongRangeKind { sheet_name, .. } => {
-            if sheet_name.is_some() {
-                *sheet_name = Some(new_name.to_owned());
-            }
-        }
+        // Alephgrid: left as it is, like a wrong reference. Upstream pointed every range on a
+        // sheet that is gone at whichever sheet was renamed next. Spans: see `spans`.
+        Node::WrongRangeKind { .. } => {}
 
         // Go next level
         Node::OpRangeKind { left, right } => {

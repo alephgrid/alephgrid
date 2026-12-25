@@ -233,6 +233,10 @@ pub struct Model<'a> {
     pub(crate) shared_formula_lookup: Vec<SharedFormulaLookup>,
     /// Functions evaluated by the host (Alephgrid patch 2, see `external.rs`).
     pub(crate) external: Option<crate::external::ExternalHook>,
+    /// The host's pivots, for `GETPIVOTDATA` (Alephgrid patch 6, see `functions/extra/pivot.rs`).
+    pub(crate) pivots: Option<crate::functions::PivotHook>,
+    /// Cells whose formulas `FORMULATEXT` does not tell (Alephgrid patch, see `hidden_formulas.rs`).
+    pub(crate) hidden_formulas: Vec<crate::hidden_formulas::HiddenFormulas>,
     /// Columns the host keeps elsewhere, `(sheet id, first, last)` from 1: their cells are
     /// empty here, so a reference that `INDIRECT` or `OFFSET` works out may not read them
     /// (Alephgrid patch).
@@ -845,6 +849,13 @@ impl<'a> Model<'a> {
                     row: row1,
                     column: column1,
                 })
+            }
+            WrongReferenceKind { .. } | WrongRangeKind { .. } if crate::spans::span_of(node).is_some() => {
+                CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Cells of several sheets can only be read by a function such as SUM".to_string(),
+                )
             }
             WrongReferenceKind { .. } => {
                 CalcResult::new_error(Error::REF, cell, "Wrong reference".to_string())
@@ -2070,6 +2081,8 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            pivots: None,
+            hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
             place_only: false,
             shared_strings,

@@ -288,6 +288,7 @@ pub fn redacted_config(c: &Config) -> Value {
         "python_isolation": if c.python_isolation.is_some() { "none" } else { "auto" },
         "python_limits": c.python_limits,
         "start_queue_timeout_seconds": c.start_queue_timeout.as_secs(),
+        "make_room_after_seconds": c.make_room_after.as_secs(),
         "view_ttl_seconds": c.view_ttl.as_secs(),
         "shutdown_grace_seconds": c.shutdown_grace.as_secs(),
         "max_message_bytes": c.max_message_bytes,

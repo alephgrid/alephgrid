@@ -255,6 +255,7 @@ pub fn open(path: &Path) -> Result<(Connection, OpenReport)> {
 /// [`open`] with the engine locked down before the file is read (see [`Lockdown`]).
 pub fn open_with(path: &Path, lock: Option<&Lockdown>) -> Result<(Connection, OpenReport)> {
     let conn = connect(path, lock)?;
+    conn.set_prepared_statement_cache_capacity(KEPT_STATEMENTS);
     let found = format_of(&conn)?;
     if found > FORMAT {
         bail!(TooNew { found });
@@ -457,14 +458,29 @@ fn migrate_v2_to_v3(conn: &Connection) -> Result<()> {
 
 // ------------------------------------------------------------------ metadata
 
+/// Statements kept per connection for [`one`] and [`run`].
+const KEPT_STATEMENTS: usize = 64;
+
+/// One row of a statement every change asks. The statement is kept: DuckDB plans one that reads
+/// tables when it is prepared and again when it runs, and this leaves out the first. (It never
+/// runs an old plan over tables: it marks such statements to be planned at each run.)
+pub(crate) fn one<T>(conn: &Connection, sql: &str, params: impl duckdb::Params, f: impl FnOnce(&duckdb::Row<'_>) -> duckdb::Result<T>) -> duckdb::Result<T> {
+    conn.prepare_cached(sql)?.query_row(params, f)
+}
+
+/// Run a statement every change runs, kept as in [`one`].
+pub(crate) fn run(conn: &Connection, sql: &str, params: impl duckdb::Params) -> duckdb::Result<usize> {
+    conn.prepare_cached(sql)?.execute(params)
+}
+
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
     // Only "no such row" is None; any other failure (an interrupt) must not be swallowed,
     // or the caller's transaction is left aborted behind its back.
-    Ok(conn.query_row("SELECT value FROM _rf_meta WHERE key = ?", [key], |r| r.get(0)).optional()?)
+    Ok(one(conn, "SELECT value FROM _rf_meta WHERE key = ?", [key], |r| r.get(0)).optional()?)
 }
 
 pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
-    let n = conn.execute("UPDATE _rf_meta SET value = ? WHERE key = ?", duckdb::params![value, key])?;
+    let n = run(conn, "UPDATE _rf_meta SET value = ? WHERE key = ?", duckdb::params![value, key])?;
     if n == 0 {
         conn.execute("INSERT INTO _rf_meta VALUES (?, ?)", duckdb::params![key, value])?;
     }
@@ -515,7 +531,7 @@ pub fn changing_tables(conn: &Connection) -> Result<Vec<String>> {
 
 pub fn data_revisions(conn: &Connection) -> Result<std::collections::HashMap<String, u64>> {
     Ok(conn
-        .prepare("SELECT table_name, data_rev FROM _rf_tables")?
+        .prepare_cached("SELECT table_name, data_rev FROM _rf_tables")?
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64)))?
         .collect::<Result<_, _>>()?)
 }
@@ -749,16 +765,17 @@ pub fn record(conn: &Connection, mutation_id: Option<&str>, op: &str, actor: Opt
     let summary = truncate(summary, SUMMARY_BYTES);
     let result = (result.len() <= RESULT_BYTES).then_some(result);
     faults::check("history")?;
-    conn.execute(
+    run(
+        conn,
         "INSERT INTO _rf_history VALUES (?, ?, ?, ?, ?, ?, ?)",
         duckdb::params![next as i64, mutation_id, op, actor, now_ms() as i64, summary, result],
     )?;
     meta_set(conn, "revision", &next.to_string())?;
     // Stamp what this transaction changed with its revision.
-    conn.execute("UPDATE _rf_tables SET data_rev = ? WHERE data_rev = -1", [next as i64])?;
-    conn.execute("UPDATE _rf_materialized SET revision = ? WHERE revision = -1", [next as i64])?;
-    conn.execute("UPDATE _rf_materialized SET own_rev = ? WHERE own_rev = -1", [next as i64])?;
-    conn.execute("UPDATE _rf_query_versions SET revision = ? WHERE revision = -1", [next as i64])?;
+    run(conn, "UPDATE _rf_tables SET data_rev = ? WHERE data_rev = -1", [next as i64])?;
+    run(conn, "UPDATE _rf_materialized SET revision = ? WHERE revision = -1", [next as i64])?;
+    run(conn, "UPDATE _rf_materialized SET own_rev = ? WHERE own_rev = -1", [next as i64])?;
+    run(conn, "UPDATE _rf_query_versions SET revision = ? WHERE revision = -1", [next as i64])?;
     if next > HISTORY_KEEP {
         conn.execute("DELETE FROM _rf_history WHERE revision <= ?", [(next - HISTORY_KEEP) as i64])?;
         // Outcomes the server has not read by then are dropped with the history (provenance.rs).

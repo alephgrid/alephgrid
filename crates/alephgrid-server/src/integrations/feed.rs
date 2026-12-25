@@ -359,13 +359,17 @@ pub async fn list(State(state): State<Shared>, Extension(p): Extension<Principal
 
 /// `POST /api/receipt-feeds` (recent sign-in): the token and the signing secret are shown once.
 pub async fn create(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<CreateBody>) -> ApiResult<Json<Value>> {
+    let (state, p, b) = blocking(move || {
+        may_manage(&state, &p, b.space.as_deref())?;
+        state.auth.require_recent_auth(&p, "make a receipt feed")?;
+        Ok((state, p, b))
+    })
+    .await?;
     if let Some(u) = &b.url {
         super::net::check("the receipt feed URL", u).await?;
     }
     Ok(Json(
         blocking(move || {
-            may_manage(&state, &p, b.space.as_deref())?;
-            state.auth.require_recent_auth(&p, "make a receipt feed")?;
             let name = b.name.trim();
             if name.is_empty() || name.chars().count() > 80 {
                 bail!(crate::auth::bad_request("name the feed after the tool that reads it (1 to 80 characters)"));

@@ -11,7 +11,8 @@ concat  => term ('&' term)*
 term    => factor (opFactor factor)*
 factor  => prod (opProd prod)*
 prod    => power ('^' power)*
-power   => (unaryOp)* range '%'*
+power   => (unaryOp)* common '%'*
+common  => range (' ' range)*
 range   => implicit (':' primary)?
 implicit=> '@' primary | primary '#' | primary
 primary => '(' expr ')'
@@ -654,7 +655,7 @@ impl<'a> Parser<'a> {
             next_token = self.lexer.peek_token();
         }
 
-        let mut t = self.parse_range();
+        let mut t = self.parse_common_cells();
         if let Node::ParseErrorKind { .. } = t {
             return t;
         }
@@ -675,6 +676,44 @@ impl<'a> Parser<'a> {
                 right: Box::new(t),
             };
             next_token = self.lexer.peek_token();
+        }
+        t
+    }
+
+    /// `B2:D4 C1:C9`: a space between two references stands for the cells they have in common
+    /// (Alephgrid patch).
+    fn parse_common_cells(&mut self) -> Node {
+        let mut t = self.parse_range();
+        while extra::can_be_a_reference(&t)
+            && matches!(
+                self.lexer.peek_token(),
+                TokenType::Reference { .. }
+                    | TokenType::Range { .. }
+                    | TokenType::StructuredReference { .. }
+                    | TokenType::Ident(_)
+                    | TokenType::LeftParenthesis
+            )
+        {
+            if let Some(e) = self.operator() {
+                return e;
+            }
+            let position = self.lexer.get_position() as usize;
+            let next = self.parse_range();
+            if let Node::ParseErrorKind { .. } = next {
+                return next;
+            }
+            if !extra::can_be_a_reference(&next) {
+                return Node::ParseErrorKind {
+                    formula: self.lexer.get_formula(),
+                    expecting: vec![ExpectedTokens::Other],
+                    position,
+                    message: "Unexpected input after the end of the formula".to_string(),
+                };
+            }
+            t = Node::FunctionKind {
+                kind: Function::Extra(ExtraFunction::Intersect),
+                args: vec![t, next],
+            };
         }
         t
     }
@@ -836,6 +875,12 @@ impl<'a> Parser<'a> {
                         kind: Function::Extra(ExtraFunction::Union),
                         args,
                     };
+                } else if extra::is_intersection(&t) {
+                    // Its brackets are kept: `(A1:B3 B2:C9)#` is not `A1:B3 B2:C9#`
+                    t = Node::FunctionKind {
+                        kind: Function::Extra(ExtraFunction::Union),
+                        args: vec![t],
+                    };
                 }
 
                 if let Err(err) = self.lexer.expect(TokenType::RightParenthesis) {
@@ -898,6 +943,7 @@ impl<'a> Parser<'a> {
                 absolute_column,
                 absolute_row,
             } => {
+                let sheet = sheet.map(|name| crate::spans::canonical(name, &self.worksheets));
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),
@@ -933,6 +979,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenType::Range { sheet, left, right } => {
+                let sheet = sheet.map(|name| crate::spans::canonical(name, &self.worksheets));
                 let context = &self.context;
                 let sheet_index = match &sheet {
                     Some(name) => self.get_sheet_index_by_name(name),

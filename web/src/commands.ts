@@ -5,7 +5,7 @@
  * input-source switching) are never bound; see docs/KEYBOARD.md.
  */
 import { icon, type IconName } from "./icons";
-import { el, openModal } from "./ui";
+import { el, intoPanel, openModal } from "./ui";
 
 /** Where focus is when the key is pressed. `grid`: the spreadsheet grid; `editor`: a cell
  *  or formula editor (its keys are handled there and listed here for help and audits). */
@@ -32,6 +32,8 @@ export interface Command {
   unavailable?: () => string | null;
   /** Commands the editor handles itself have no `run` here. */
   run?: () => void | Promise<void>;
+  /** Other words and phrases people type for it, with commas between: search finds them, nobody sees them. */
+  words?: string;
   /** Known conflicts on some systems, shown in the shortcut help. */
   note?: string;
 }
@@ -58,18 +60,26 @@ function eventLetter(e: KeyboardEvent): string {
   return k;
 }
 
+/** Where keys that print something else with Shift or Option are. */
+const CODES: Record<string, string> = { "/": "Slash", "=": "Equal", "-": "Minus", ";": "Semicolon" };
+
 export function matches(s: Shortcut, e: KeyboardEvent): boolean {
   const mod = e.metaKey || e.ctrlKey;
   // `ctrl` shortcuts need the Control key; `mod` ones accept Cmd or Ctrl.
   if (s.ctrl ? !e.ctrlKey || e.metaKey : !!s.mod !== mod) return false;
   if (!!s.shift !== e.shiftKey || !!s.alt !== e.altKey) return false;
   const want = s.key.length === 1 ? s.key.toLowerCase() : s.key;
-  // Shift changes some printed characters (Shift+/ is ?); compare the unshifted key too.
-  return eventLetter(e) === want || (s.key === "/" && e.code === "Slash");
+  if (eventLetter(e) === want) return true;
+  // Shift changes some printed characters (Shift+/ is ?), and Option on a Mac most of them;
+  // compare the key itself too. Not with AltGr, which types characters.
+  const code = s.key === "/" || s.shift || s.alt ? CODES[s.key] ?? (s.alt && /^[a-z]$/.test(want) ? `Key${want.toUpperCase()}` : "") : "";
+  return !!code && e.code === code && !e.getModifierState("AltGraph");
 }
 
 export class CommandRegistry {
   private commands: Command[] = [];
+  /** How a reason reads to this person. */
+  say: (reason: string) => string = (reason) => reason;
 
   register(...commands: Command[]): void {
     for (const c of commands) {
@@ -110,7 +120,7 @@ export class CommandRegistry {
     const c = this.find(e, context);
     if (!c) return false;
     const reason = c.unavailable?.();
-    if (reason) explain(reason);
+    if (reason) explain(this.say(reason));
     else void c.run!();
     return true;
   }
@@ -119,10 +129,30 @@ export class CommandRegistry {
 /** Somewhere the palette goes: a sheet or a table. */
 export interface PalettePlace { group: "Sheets" | "Tables"; icon: IconName; name: string; detail: string; run: () => void | Promise<void> }
 
+/** How well a command answers what was typed; null when it does not. Every word typed must start
+ *  a word of the command's name, its group or its hidden words. Its name counts most. */
+export function commandRank(c: Pick<Command, "label" | "group" | "words">, typed: string): number | null {
+  const split = (s: string) => s.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const words = split(typed), q = words.join(" "), name = split(c.label), plain = name.join(" ");
+  if (!words.length) return null;
+  const all = (of: string[]) => words.every((w) => of.some((x) => x.startsWith(w)));
+  if (plain.startsWith(q)) return 0;
+  if (` ${plain}`.includes(` ${q}`)) return 1;
+  if (all(name)) return 2;
+  const said = (c.words ?? "").split(",").map((p) => split(p));
+  if (said.some((p) => p.join(" ").startsWith(q))) return 3;
+  if (all([...name, ...split(c.group), ...said.flat()])) return 4;
+  // "open sql", "how to freeze a row": the words around the thing are not part of its name.
+  const thing = words.filter((w) => !AROUND.has(w));
+  return thing.length && thing.length < words.length && commandRank(c, thing.join(" ")) !== null ? 5 : null;
+}
+const AROUND = new Set(["open", "show", "go", "how", "do", "i", "to", "the", "a", "an", "my", "of", "in", "with"]);
+
 /** What an empty search offers first. */
 const SUGGESTED = ["app.getData", "data.filter", "data.summarize", "data.addColumn", "nav.goTo", "agent.connect"];
 const ICONS: Record<string, IconName> = { "app.askSettings": "key",
   "app.getData": "upload", "app.sources": "database", "app.sql": "database", "app.agent": "plug", "app.ask": "comment", "agent.connect": "plug", "app.history": "clock", "app.compute": "cpu",
+  "insert.pivot": "pivot", "insert.comment": "comment", "view.comments": "comment", "file.xlsx": "export", "file.ods": "export", "file.csv": "export", "data.sort": "sort", "data.refreshAll": "refresh", "formulas.sum": "sigma",
   "data.filter": "filter", "data.summarize": "sigma", "data.addColumn": "columnPlus", "nav.goTo": "target", "insert.chart": "chart", "select.chart": "chart", "functions.manage": "fx",
   "names.manage": "tag", "edit.undo": "undo", "edit.redo": "redo", "edit.copy": "copy", "edit.find": "search", "edit.replace": "search", "format.bold": "bold", "format.italic": "italic",
   "format.underline": "underline", "format.painter": "brush", "sheet.delete": "trash", "sheet.rename": "pencil",
@@ -138,12 +168,15 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
   const search = el("input", { type: "text", "aria-label": "Search commands", placeholder: "Search commands, sheets and tables", autocomplete: "off", spellcheck: "false",
     role: "combobox", "aria-expanded": "true", "aria-controls": "command-list", "aria-autocomplete": "list" });
   const list = el("div", { id: "command-list", role: "listbox", "aria-label": "Commands", class: "command-list" });
+  // Beside the list, not in it: a list holds only what can be chosen.
+  const none = el("p", { class: "command-none", hidden: true });
   const chosen = el("span", { class: "command-chosen" });
   const status = el("span", { role: "status", class: "sr-only" });
   const mac = isMac();
   const all = registry.list().filter((c) => c.run);
+  const why = (c: Command) => { const reason = c.unavailable?.(); return reason ? registry.say(reason) : null; };
   const ofCommand = (c: Command, group: string): PaletteRow => ({ id: `command-${c.id.replace(/\W/g, "-")}`, group, icon: ICONS[c.id] ?? GROUP_ICONS[c.group] ?? "chevron", name: c.label, detail: "",
-    keys: c.shortcuts[0] ? shortcutLabel(c.shortcuts[0], mac) : "", reason: c.unavailable?.() ?? null, run: () => c.run!() });
+    keys: c.shortcuts[0] ? shortcutLabel(c.shortcuts[0], mac) : "", reason: why(c), run: () => c.run!() });
   const there = places().map((p, i): PaletteRow => ({ id: `command-place-${i}`, group: p.group, icon: p.icon, name: p.name, detail: p.detail, keys: "", reason: null, run: p.run }));
   let shown: PaletteRow[] = [];
   let active = 0;
@@ -151,15 +184,17 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
   const rows = (): PaletteRow[] => {
     const q = search.value.trim().toLowerCase();
     if (!q) {
-      const first = SUGGESTED.flatMap((id) => all.filter((c) => c.id === id));
+      // What cannot run now is not worth suggesting; it stays in its group, with the reason.
+      const first = SUGGESTED.flatMap((id) => all.filter((c) => c.id === id && !c.unavailable?.()));
       return [...first.map((c) => ofCommand(c, "Suggested")),
         ...["Sheets", "Tables"].flatMap((g) => there.filter((p) => p.group === g).slice(0, FEW)),
-        ...all.filter((c) => !SUGGESTED.includes(c.id)).map((c) => ofCommand(c, c.group))];
+        ...all.filter((c) => !first.includes(c)).map((c) => ofCommand(c, c.group))];
     }
     // A name that starts with the words comes before one that only holds them.
     const rank = (name: string) => { const n = name.toLowerCase(); return n.startsWith(q) ? 0 : n.includes(` ${q}`) ? 1 : 2; };
     const by = <T>(items: T[], name: (x: T) => string) => items.map((x, i) => ({ x, i, r: rank(name(x)) })).sort((a, b) => a.r - b.r || a.i - b.i).map(({ x }) => x);
-    return [...by(all.filter((c) => `${c.label} ${c.group}`.toLowerCase().includes(q)), (c) => c.label).map((c) => ofCommand(c, "Commands")),
+    const found = all.map((c, i) => ({ c, i, r: commandRank(c, q) })).filter((x) => x.r !== null).sort((a, b) => a.r! - b.r! || a.i - b.i);
+    return [...found.map(({ c }) => ofCommand(c, "Commands")),
       ...by(there.filter((p) => p.name.toLowerCase().includes(q)), (p) => p.name).slice(0, 40).sort((a, b) => a.group.localeCompare(b.group))];
   };
   const mark = () => {
@@ -171,7 +206,8 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
     if (!active) list.scrollTop = 0;
     const row = shown[active];
     if (row) search.setAttribute("aria-activedescendant", row.id); else search.removeAttribute("aria-activedescendant");
-    chosen.textContent = row ? row.name : "";
+    // The marked row says its name itself; here stands only why it cannot run.
+    chosen.textContent = row?.reason ? `Not now: ${row.reason}` : "";
     chosen.classList.toggle("off", !!row?.reason);
   };
   const render = () => {
@@ -190,8 +226,10 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
           icon(r.icon), el("span", { class: "command-name" }, r.name), r.detail ? el("span", { class: "command-detail" }, `· ${r.detail}`) : null,
           r.reason ? el("span", { class: "command-reason" }, r.reason) : r.keys ? el("kbd", {}, r.keys) : null);
       }))));
-    if (!shown.length) list.replaceChildren(el("p", { class: "command-none" }, `Nothing is called “${search.value.trim()}”.`));
-    status.textContent = search.value.trim() ? `${shown.length} result${shown.length === 1 ? "" : "s"}` : "";
+    list.hidden = !shown.length;
+    none.hidden = !!shown.length;
+    none.textContent = shown.length ? "" : `No command, sheet or table matches “${search.value.trim()}”. Try another word for it.`;
+    status.textContent = !shown.length ? none.textContent : search.value.trim() ? `${shown.length} result${shown.length === 1 ? "" : "s"}` : "";
     mark();
   };
   /** The pointer moved to another row: mark it without scrolling the list under the pointer. */
@@ -201,7 +239,9 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
     if (!row) return;
     if (row.reason) { status.textContent = row.reason; mark(); return; }
     modal.close();
-    await row.run();
+    let done: void | Promise<void> = undefined;
+    intoPanel(() => { done = row.run(); });
+    await done;
   };
   search.addEventListener("input", () => { active = 0; render(); });
   search.addEventListener("keydown", (e) => {
@@ -212,7 +252,7 @@ export function commandPalette(registry: CommandRegistry, places: () => PaletteP
   });
   const key = (...keys: string[]) => keys.map((k) => el("kbd", {}, k));
   const panel = el("section", { class: "dialog command-palette" }, el("h2", {}, "Commands"),
-    el("div", { class: "command-find" }, icon("search"), search), list,
+    el("div", { class: "command-find" }, icon("search"), search), list, none,
     el("div", { class: "command-foot" }, chosen, el("span", { class: "command-keys", "aria-hidden": "true" }, ...key("↑", "↓"), "move", ...key("↵"), "run", ...key("esc"), "close")), status);
   const modal = openModal(panel, () => modal.close());
   render();

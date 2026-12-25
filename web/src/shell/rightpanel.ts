@@ -51,6 +51,16 @@ export class RightPanel {
     placeToast();
   }
 
+  /** Another name for the open panel. */
+  retitle(id: string, title: string): void {
+    if (this.current?.id !== id) return;
+    const { node } = this.current;
+    node.setAttribute("aria-label", title);
+    const head = node.querySelector("h2");
+    if (head) head.textContent = title;
+    node.querySelector(".right-panel-head .icon-btn")?.setAttribute("aria-label", `Close ${title}`);
+  }
+
   close(id: string): void {
     if (this.current?.id === id) this.current.close(false);
   }

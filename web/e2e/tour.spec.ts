@@ -166,7 +166,7 @@ test("keyboard, Escape, Help menu, command palette, reload and the screen a step
 
   // The command palette starts it too; a reload resumes the same step.
   await page.locator(".grid-host").click({ position: { x: 200, y: 120 } });
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.getByRole("combobox", { name: "Search commands" }).fill("Take the tour");
   await page.keyboard.press("Enter");
   await atStep(page, 2, "A table of any size");

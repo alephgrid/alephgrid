@@ -7,7 +7,9 @@
 //!   for the one start in progress (single flight), so duplicates never allocate twice.
 //! * A start is admitted under its space's quotas and reserved in the host ledger under one
 //!   lock, with its record: concurrent starts never pass a space's or the host's budget.
-//! * When the host is full, a start waits in a first-come queue for capacity (7.14).
+//! * When the host is full, workbooks that rest are closed, the ones nobody has open first
+//!   ([`Controller::capacity_victim`]); with none to close, a start waits in a first-come queue
+//!   for capacity (7.14).
 //! * Every transition is persisted before it takes effect for callers.
 //! * Operations carry ids. Repeating an operation id that already moved this workbook's
 //!   allocation returns the current status without doing anything again.
@@ -135,6 +137,9 @@ pub struct Controller {
     hook: Option<StageHook>,
     /// Grace period for draining before an allocation is stopped.
     pub drain_grace: Duration,
+    /// A workbook that is open somewhere may be closed to make room for another after this
+    /// long without activity (`--make-room-after`), long before the idle timeout.
+    pub rest: Duration,
     /// How long a background job of an allocation may take (`--job-timeout`).
     pub job_timeout: Duration,
     /// Where worker (Python) functions run (phase 8).
@@ -163,6 +168,9 @@ pub fn operation_id(kind: &str) -> String {
 /// closed to make room.
 pub const START_GRACE_MS: u64 = 10_000;
 
+/// Default of [`Controller::rest`].
+pub const DEFAULT_REST: Duration = Duration::from_secs(30);
+
 fn quota(message: String) -> RuntimeFailure {
     RuntimeFailure::new(FailureKind::Quota, message)
 }
@@ -189,6 +197,7 @@ impl Controller {
             changed: Condvar::new(),
             hook,
             drain_grace: Duration::from_secs(30),
+            rest: DEFAULT_REST,
             job_timeout: crate::state::DEFAULT_JOB_TIMEOUT,
             function_runtime: None,
             disk_reserve: crate::reserve::DiskReserve::disabled(),
@@ -429,7 +438,7 @@ impl Controller {
             if first {
                 if let Some(victim) = self.capacity_victim(&slots, workbook) {
                     drop(slots);
-                    self.stop_if_evictable(&victim);
+                    self.stop_for(&victim, workbook);
                     slots = self.slots();
                     continue;
                 }
@@ -671,16 +680,33 @@ impl Controller {
         !slot.profile.dedicated && Self::is_quiet(slot) && (unused || self.is_idle(slot, now))
     }
 
-    /// The least recently used workbook that may be closed to make room for `for_workbook`.
+    /// Open somewhere, but nothing was asked of it for [`Self::rest`]: it may be closed to make
+    /// room for `for_workbook` (its pages say that it is paused and open it again when used).
+    /// A space takes this from another only while that one has at least as many workbooks open
+    /// as itself, the starting one counted: opening many never closes those of a space that
+    /// holds fewer.
+    fn may_give_way(&self, slots: &Slots, slot: &Slot, for_workbook: &str, now: u64) -> bool {
+        let rests = !slot.profile.dedicated
+            && Self::is_quiet(slot)
+            && slot.handle.as_ref().is_some_and(|h| h.had_session() && now.saturating_sub(h.last_activity_ms()) >= self.rest.as_millis() as u64);
+        let live = |space: &str| slots.map.values().filter(|s| s.space == space && s.record.state.is_live()).count();
+        rests && slots.map.get(for_workbook).is_some_and(|f| f.space == slot.space || live(&slot.space) >= live(&f.space))
+    }
+
+    /// The workbook to close to make room for `for_workbook`: one that nobody uses, else one
+    /// that rests; the least recently used of them.
     fn capacity_victim(&self, slots: &Slots, for_workbook: &str) -> Option<String> {
         let now = alephgrid_core::storage::now_ms();
         slots
             .map
             .iter()
-            .filter(|(k, s)| k.as_str() != for_workbook && self.is_evictable(s, now))
-            .map(|(k, s)| (k.clone(), s.handle.as_ref().unwrap().last_activity_ms()))
-            .min_by_key(|(_, t)| *t)
-            .map(|(k, _)| k)
+            .filter(|(k, _)| k.as_str() != for_workbook)
+            .filter_map(|(k, s)| {
+                let unused = self.is_evictable(s, now);
+                (unused || self.may_give_way(slots, s, for_workbook, now)).then(|| (!unused, s.handle.as_ref().unwrap().last_activity_ms(), k))
+            })
+            .min()
+            .map(|(_, _, k)| k.clone())
     }
 
     /// Whether a cancellation of `workbook`'s start has been requested and not yet seen.
@@ -788,17 +814,17 @@ impl Controller {
             let slots = self.slots();
             slots.map.iter().filter(|(_, s)| self.is_idle(s, now)).map(|(k, _)| k.clone()).collect()
         };
-        candidates.into_iter().filter(|wb| self.stop_when(wb, StopReason::Evicted, |c, s| c.is_idle(s, now))).collect()
+        candidates.into_iter().filter(|wb| self.stop_when(wb, StopReason::Evicted, |c, _, s| c.is_idle(s, now))).collect()
     }
 
     /// Stop `workbook` if `still` holds, deciding and moving it to Draining under one lock,
     /// so a request arriving at the same moment either got the handle first (and keeps it
     /// open) or waits for the new allocation.
-    fn stop_when(&self, workbook: &str, reason: StopReason, still: impl Fn(&Self, &Slot) -> bool) -> bool {
+    fn stop_when(&self, workbook: &str, reason: StopReason, still: impl Fn(&Self, &Slots, &Slot) -> bool) -> bool {
         let operation = operation_id("evict");
         let handle = {
             let mut slots = self.slots();
-            if !slots.map.get(workbook).is_some_and(|s| still(self, s)) {
+            if !slots.map.get(workbook).is_some_and(|s| still(self, &slots, s)) {
                 return false;
             }
             match self.begin_stop(&mut slots, workbook, &operation) {
@@ -809,10 +835,10 @@ impl Controller {
         self.close_allocation(handle, workbook, &operation, reason, false).0.is_ok()
     }
 
-    /// Close to make room, if it still may be.
-    fn stop_if_evictable(&self, workbook: &str) -> bool {
+    /// Close to make room for `for_workbook`, if it still may be.
+    fn stop_for(&self, workbook: &str, for_workbook: &str) -> bool {
         let now = alephgrid_core::storage::now_ms();
-        self.stop_when(workbook, StopReason::Evicted, |c, s| c.is_evictable(s, now))
+        self.stop_when(workbook, StopReason::Evicted, |c, slots, s| c.is_evictable(s, now) || c.may_give_way(slots, s, for_workbook, now))
     }
 
     /// Controlled restart (7.15): check that `adm` (the new profile) fits, counting the

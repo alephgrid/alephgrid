@@ -96,7 +96,7 @@ fn key<T: SheetThing>(sheet_id: u32) -> String {
     format!("{}:{sheet_id}", T::KEY)
 }
 
-fn stored<T: SheetThing>(conn: &duckdb::Connection, sheet_id: u32) -> Result<Option<T>> {
+pub(crate) fn stored<T: SheetThing>(conn: &duckdb::Connection, sheet_id: u32) -> Result<Option<T>> {
     storage::meta_get(conn, &key::<T>(sheet_id))?.map(|v| serde_json::from_str(&v).with_context(|| format!("the {} of a sheet cannot be read", T::NAME))).transpose()
 }
 
@@ -121,14 +121,24 @@ impl Workbook {
     /// Let everything kept beside the cells follow the rows and columns a change moved.
     pub(crate) fn things_follow(&mut self, lines: &[StepLines]) -> Result<()> {
         if lines.is_empty() || self.is_flipping().is_some() {
-            return Ok(()); // An undo puts each setting back as it was.
+            // An undo puts each setting back as it was; locks set since follow in `flip_step`.
+            return Ok(());
         }
+        self.rule_formulas_follow(lines)?;
         self.thing_follows::<crate::SheetRules>(lines)?;
         self.thing_follows::<crate::SheetLocks>(lines)?;
         self.thing_follows::<crate::SheetOutline>(lines)?;
+        self.thing_follows::<crate::PageSetup>(lines)?;
         self.thing_follows::<crate::notes::SheetNotes>(lines)?;
         self.thing_follows::<crate::images::SheetImages>(lines)?;
+        self.thing_follows::<crate::shapes::SheetShapes>(lines)?;
         self.thing_follows::<crate::sparklines::SheetSparklines>(lines)?;
+        self.thing_follows::<crate::booklinks::SheetBookLinks>(lines)?;
+        self.thing_follows::<crate::slicers::SheetSlicers>(lines)?;
+        self.thing_follows::<crate::datatables::SheetDataTables>(lines)?;
+        self.thing_follows::<crate::scenarios::SheetScenarios>(lines)?;
+        self.thing_follows::<crate::sheetpivots::SheetPivots>(lines)?;
+        self.pivots_follow(lines)?;
         // Lists of allowed values are read from cells of any sheet.
         let ids = self.sheets().sheet_ids();
         for id in ids {
@@ -166,9 +176,18 @@ impl Workbook {
             }
         }
         one::<crate::SheetRules>(self, from, to)?;
+        let (a, b) = { let s = self.sheets(); (s.sheet_id(from)?, s.sheet_id(to)?) };
+        self.copy_pivots(a, b)?;
         one::<crate::SheetOutline>(self, from, to)?;
+        one::<crate::PageSetup>(self, from, to)?;
+        one::<crate::sheetshows::Headings>(self, from, to)?;
         one::<crate::notes::SheetNotes>(self, from, to)?;
         one::<crate::sparklines::SheetSparklines>(self, from, to)?;
+        one::<crate::booklinks::SheetBookLinks>(self, from, to)?;
+        one::<crate::slicers::SheetSlicers>(self, from, to)?;
+        one::<crate::datatables::SheetDataTables>(self, from, to)?;
+        one::<crate::scenarios::SheetScenarios>(self, from, to)?;
+        one::<crate::shapes::SheetShapes>(self, from, to)?;
         one::<crate::images::SheetImages>(self, from, to)
     }
 }

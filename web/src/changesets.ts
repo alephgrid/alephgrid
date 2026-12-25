@@ -7,7 +7,7 @@
 import { http, seg } from "./api";
 import { needsPasskey, signBatch, signDecision, type PasskeyAssertion } from "./passkeys";
 import type { TrustView } from "./trust";
-import type { Approval, BudgetUsage, Check, CheckResult, CitedRows, CoveredTable, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum, TrustBar, UnreadRows } from "./protocol";
+import type { Approval, BudgetUsage, Check, CheckResult, CitedRows, CoveredTable, ExposureBudget, ExposureLine, FigureImpact, FigureSource, KeyFigure, LockVerification, MentionNotice, PeriodLock, Premise, RevertPlan, RevertRefusal, RuleAction, SampleEvaluation, SampleRule, SpaceRole, Stratum, TrustBar, UnreadRows } from "./protocol";
 
 /** How a changeset is approved under the space's rules (docs/TEAMS.md). */
 export type ChangesetPolicy = {
@@ -172,6 +172,13 @@ export type BatchOutcome = {
   /** The changeset the batch stopped at, and why. */
   stopped: { workbook: string; changeset: string; title?: string; reason: string } | null;
   digest: string; receipt?: { seq: number; hash: string; kid: string }; passkey_signed?: boolean;
+};
+
+/** Comments that name the person who is signed in. */
+export const mentionApi = {
+  list: () => http<MentionNotice[]>("GET", "/api/mentions"),
+  /** They have looked at one, or at all of them. */
+  seen: (comment?: string) => http<void>("POST", "/api/mentions/seen", comment ? { comment } : {}),
 };
 
 export const changesetApi = {

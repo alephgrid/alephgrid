@@ -103,6 +103,10 @@ pub struct WorkbookMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub profile: Option<String>,
+    /// Set for a kept copy (a named version, a template), which is in no list of workbooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub kept: Option<crate::kept::Kept>,
 }
 
 /// What the workbook list shows: metadata plus size on disk.
@@ -807,7 +811,11 @@ impl WorkbookHandle {
             _ => "failed",
         };
         self.count_job(job.class, outcome);
-        let result = result.map_err(|e| anyhow!("internal error: {e}"))?;
+        // What a panic says is for the log, not for the person who asked.
+        let result = result.map_err(|e| {
+            job_span.in_scope(|| tracing::error!("job stopped: {e}"));
+            anyhow!("internal error: this could not be finished because of a fault in the server; its log has the details")
+        })?;
         if let Some(why) = &stopped {
             job_span.in_scope(|| tracing::info!("job stopped: {why}"));
         }
@@ -1108,6 +1116,9 @@ pub struct Config {
     pub python_limits: crate::python::Limits,
     /// How long a start waits in line for host capacity.
     pub start_queue_timeout: Duration,
+    /// When the server is full, a workbook that is open but was not used for this long is closed
+    /// to make room for another.
+    pub make_room_after: Duration,
     /// Drop sorted/filtered view materializations unused for this long.
     pub view_ttl: Duration,
     /// Time running work gets to finish when a workbook is drained (shutdown, stop).
@@ -1217,6 +1228,7 @@ impl Config {
             python_isolation: self.python_isolation.clone(),
             python_limits: self.python_limits,
             start_queue_timeout: self.start_queue_timeout,
+            make_room_after: self.make_room_after,
             view_ttl: self.view_ttl,
             shutdown_grace: self.shutdown_grace,
             stage_hook: None,
@@ -1272,6 +1284,7 @@ impl Config {
             python_isolation: None,
             python_limits: crate::python::Limits::default(),
             start_queue_timeout: Duration::from_secs(60),
+            make_room_after: crate::runtime::controller::DEFAULT_REST,
             view_ttl: Duration::from_secs(900),
             shutdown_grace: Duration::from_secs(30),
             stage_hook: None,
@@ -1292,12 +1305,53 @@ impl Config {
     }
 }
 
+/// The directory of one upload and the bytes reserved for it in the server's upload budget.
+/// Both go back when the last holder drops it: the request, the job that reads the file, or
+/// the list of staged uploads. So a request that is cut off leaves nothing behind.
+pub struct UploadFiles {
+    pub dir: PathBuf,
+    reserved: AtomicU64,
+    state: std::sync::Weak<AppState>,
+}
+
+impl UploadFiles {
+    pub fn new(state: &Shared, dir: PathBuf) -> Arc<UploadFiles> {
+        Arc::new(UploadFiles { dir, reserved: AtomicU64::new(0), state: Arc::downgrade(state) })
+    }
+
+    /// Reserve `bytes` more, or say how much is left. Expired uploads make room first.
+    pub fn reserve(&self, bytes: u64) -> std::result::Result<(), u64> {
+        let Some(state) = self.state.upgrade() else { return Err(0) };
+        if state.controller.reserve_upload(bytes).is_err() {
+            state.expire_uploads();
+            state.controller.reserve_upload(bytes)?;
+        }
+        self.reserved.fetch_add(bytes, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Drop for UploadFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(state) = self.state.upgrade() {
+            state.controller.release_upload(self.reserved.load(Ordering::SeqCst));
+        }
+    }
+}
+
+impl std::fmt::Debug for UploadFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadFiles").field("dir", &self.dir).finish_non_exhaustive()
+    }
+}
+
 /// A file uploaded for preview, waiting for "Import" or "Cancel".
 #[derive(Debug, Clone)]
 pub struct Upload {
     pub workbook: String,
     pub path: PathBuf,
-    pub dir: PathBuf,
+    pub files: Arc<UploadFiles>,
     pub size_bytes: u64,
     pub touched: std::time::Instant,
     /// An .xlsx preview, parsed once when the file was staged (SEC.08).
@@ -1378,11 +1432,15 @@ pub struct AppState {
     /// Tries of lake connections, per person (`lake::routes`).
     pub lake_tests: crate::governance::verify::Limiter,
     pub uploads: Mutex<HashMap<String, Upload>>,
+    /// The write-back reconciler's work under way and its back-off.
+    pub settling: Arc<crate::governance::writeback::Settling>,
     pub controller: Controller,
     /// Identities, roles and sessions.
     pub auth: crate::auth::Auth,
     /// Serializes space deletion with workbooks moving into spaces.
     spaces: Mutex<()>,
+    /// Held while a version or a template is saved, so their limits hold.
+    pub(crate) keeping: Mutex<()>,
     /// Running jobs, starts and measured storage per space (quotas).
     pub quota: crate::quota::Counters,
     next_session: AtomicU64,
@@ -1576,6 +1634,7 @@ impl AppState {
         let mut controller = Controller::with_spec(&config.data_dir, budget, policy, config.stage_hook.clone(), crate::runtime::RuntimeSpec::current().with_python(python_id.as_deref()))?;
         controller.function_runtime = python.clone().map(|p| p as Arc<dyn alephgrid_core::external::FunctionRuntime>);
         controller.drain_grace = config.shutdown_grace;
+        controller.rest = config.make_room_after;
         controller.job_timeout = config.job_timeout;
         let metrics = controller.metrics.clone();
         // Before reconciling, which writes records: on a full disk the reserve is given back.
@@ -1627,9 +1686,11 @@ impl AppState {
             verify_limiter: Default::default(),
             lake_tests: Default::default(),
             uploads: open_uploads(),
+            settling: Default::default(),
             controller,
             auth,
             spaces: Mutex::new(()),
+            keeping: Mutex::new(()),
             quota: crate::quota::Counters::default(),
             next_session: AtomicU64::new(1),
             _dir_lock: dir_lock,
@@ -1659,23 +1720,27 @@ impl AppState {
         self.config.data_dir.join(TRASH)
     }
 
-    /// Register a staged upload; also drops uploads nobody claimed within [`UPLOAD_TTL`].
+    /// Register a staged upload.
     pub fn add_upload(&self, upload: Upload) -> String {
+        self.expire_uploads();
         let id = new_id();
-        let mut uploads = self.uploads.lock().unwrap();
-        uploads.retain(|_, u| {
-            let keep = u.touched.elapsed() < UPLOAD_TTL;
-            if !keep {
-                let _ = std::fs::remove_dir_all(&u.dir);
-                self.controller.release_upload(u.size_bytes);
-            }
-            keep
-        });
-        uploads.insert(id.clone(), upload);
+        self.uploads.lock().unwrap().insert(id.clone(), upload);
         id
     }
 
-    /// A staged upload of `workbook`, marked as used now.
+    /// Drop uploads nobody claimed within [`UPLOAD_TTL`]: on a timer, and before an upload is
+    /// refused for want of room. One that a job is reading stays.
+    pub fn expire_uploads(&self) {
+        let old = |u: &Upload| u.touched.elapsed() >= UPLOAD_TTL && Arc::strong_count(&u.files) == 1;
+        let expired: Vec<Upload> = {
+            let mut uploads = self.uploads.lock().unwrap();
+            let ids: Vec<String> = uploads.iter().filter(|(_, u)| old(u)).map(|(id, _)| id.clone()).collect();
+            ids.iter().filter_map(|id| uploads.remove(id)).collect()
+        };
+        // Their files are removed here, outside the lock.
+        drop(expired);
+    }
+
     /// Refuse adding data to a workbook at its size limit (SEC.11).
     pub fn check_workbook_size(&self, id: &str) -> Result<()> {
         let Some(limit) = self.config.max_workbook_bytes else { return Ok(()) };
@@ -1690,6 +1755,27 @@ impl AppState {
         Ok(())
     }
 
+    /// Refuse a compressed table whose expanded size does not fit in the space's storage or
+    /// under the workbook size limit. A file sent as it is was charged for as it arrived; a
+    /// compressed one was charged for its small form only. Reads the file, up to what fits.
+    pub fn check_expanded(&self, id: &str, space: &str, path: &Path) -> Result<()> {
+        let quota = self.limits(space)?.storage_bytes;
+        let used = quota.map(|_| self.storage_used(space)).transpose()?.unwrap_or(0);
+        let size = database_bytes(&self.workbook_dir(id));
+        let in_space = quota.map(|q| q.saturating_sub(used));
+        let in_workbook = self.config.max_workbook_bytes.map(|m| m.saturating_sub(size));
+        let Some(room) = in_space.into_iter().chain(in_workbook).min() else { return Ok(()) };
+        let Some(bytes) = alephgrid_core::import::expanded_size(path, room)?.filter(|b| *b > room) else { return Ok(()) };
+        if in_space.is_some_and(|r| bytes > r) {
+            crate::quota::check_storage(used, bytes, quota)?;
+        }
+        bail!(alephgrid_core::limits::TooLarge(format!(
+            "this file expands to more than the {} MiB this workbook has left; import a smaller part, or ask an admin to raise the limit",
+            room >> 20
+        )))
+    }
+
+    /// A staged upload of `workbook`, marked as used now.
     pub fn upload(&self, workbook: &str, id: &str) -> Result<Upload> {
         let mut uploads = self.uploads.lock().unwrap();
         match uploads.get_mut(id) {
@@ -1702,10 +1788,8 @@ impl AppState {
     }
 
     pub fn remove_upload(&self, id: &str) {
-        if let Some(u) = self.uploads.lock().unwrap().remove(id) {
-            let _ = std::fs::remove_dir_all(u.dir);
-            self.controller.release_upload(u.size_bytes);
-        }
+        let removed = self.uploads.lock().unwrap().remove(id);
+        drop(removed);
     }
 
     /// A fresh private directory for one request under `.uploads/<workbook>` or
@@ -1733,7 +1817,15 @@ impl AppState {
 
     // ------------------------------------------------------------- workbooks
 
+    /// The live workbooks, without the kept copies.
     pub fn list(&self) -> Result<Vec<WorkbookListing>> {
+        let mut all = self.list_all()?;
+        all.retain(|w| w.meta.kept.is_none());
+        Ok(all)
+    }
+
+    /// [`AppState::list`] with the kept copies: for backups and sizes.
+    pub fn list_all(&self) -> Result<Vec<WorkbookListing>> {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&self.config.data_dir)? {
             let dir = entry?.path();
@@ -1784,6 +1876,7 @@ impl AppState {
             deleted_at: None,
             runtime_spec: None,
             profile: None,
+            kept: None,
         };
         write_meta(&dir, &meta)?;
         self.place_local(&id);
@@ -1905,7 +1998,7 @@ impl AppState {
     }
 
     /// Change metadata without opening the workbook's database.
-    fn edit_meta(&self, id: &str, f: impl FnOnce(&mut WorkbookMeta) -> Result<()>) -> Result<WorkbookMeta> {
+    pub(crate) fn edit_meta(&self, id: &str, f: impl FnOnce(&mut WorkbookMeta) -> Result<()>) -> Result<WorkbookMeta> {
         if !valid_id(id) {
             bail!("invalid workbook id");
         }
@@ -1955,6 +2048,7 @@ impl AppState {
             // counts against that space's quotas.
             if let Ok(meta) = &out {
                 self.controller.moved(id, &meta.space);
+                self.move_versions(id, &meta.space);
             }
             self.auth.bump();
         }
@@ -1981,34 +2075,35 @@ impl AppState {
     /// Copy a workbook (tables, formulas, sheets and history) into a new one, from one
     /// snapshot while the source keeps working.
     pub fn duplicate(&self, id: &str) -> Result<WorkbookMeta> {
+        let space = self.get(id)?.meta.lock().unwrap().space.clone();
+        self.check_new_workbook(&space, dir_size(&self.workbook_dir(id)))?;
+        self.copy_of(id, |src, _| WorkbookMeta { name: format!("Copy of {}", src.name), kept: None, ..src })
+    }
+
+    /// A new workbook with everything `id` holds now; `named` turns its data into the copy's.
+    /// The caller checked the limits.
+    pub(crate) fn copy_of(&self, id: &str, named: impl FnOnce(WorkbookMeta, u64) -> WorkbookMeta) -> Result<WorkbookMeta> {
         let src = self.get(id)?;
         let src_meta = src.meta.lock().unwrap().clone();
-        self.check_new_workbook(&src_meta.space, dir_size(&self.workbook_dir(id)))?;
         let new = new_id();
         let dir = self.workbook_dir(&new);
         std::fs::create_dir_all(&dir)?;
-        let copied = (|| -> Result<()> {
+        let copied = (|| -> Result<u64> {
             let target = dir.join(DB_FILE);
-            self.snapshot_to(&src, id, &target)?;
+            let revision = self.snapshot_to(&src, id, &target)?;
             // The copy is a new workbook: bind it to its own id.
             Workbook::open_locked(&target, &alephgrid_core::storage::Lockdown::default())?.rebind_identity(&new)?;
-            Ok(())
+            Ok(revision)
         })();
-        if let Err(e) = copied {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
-        }
-        let (t, changed) = (now(), src_meta.updated_at);
-        let meta = WorkbookMeta {
-            id: new.clone(),
-            name: format!("Copy of {}", src_meta.name),
-            created_at: t,
-            opened_at: t,
-            updated_at: t,
-            starred: false,
-            deleted_at: None,
-            ..src_meta
+        let revision = match copied {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(e);
+            }
         };
+        let (t, changed) = (now(), src_meta.updated_at);
+        let meta = WorkbookMeta { id: new.clone(), created_at: t, opened_at: t, updated_at: t, starred: false, deleted_at: None, ..named(src_meta, revision) };
         write_meta(&dir, &meta)?;
         crate::preview::copy(&self.workbook_dir(id), changed, &dir, t);
         self.place_local(&new);
@@ -2055,7 +2150,7 @@ impl AppState {
             }
             std::fs::create_dir_all(to)?;
             std::fs::rename(&dir, to.join(id)).with_context(|| format!("moving workbook {id}"))?;
-            Ok(())
+            crate::kept::carry_out(self, id, &to.join(id))
         })();
         self.controller.unblock(id);
         self.unplace_local(id);
@@ -2074,7 +2169,7 @@ impl AppState {
         }
         std::fs::rename(from, &target).with_context(|| format!("adopting workbook {id}"))?;
         self.place_local(id);
-        Ok(())
+        crate::kept::carry_in(self, &target)
     }
 
     fn move_to_trash(&self, id: &str, dir: &Path) -> Result<()> {
@@ -2143,15 +2238,22 @@ impl AppState {
                 }
                 std::fs::remove_dir_all(dir)?;
                 self.unplace_local(id);
+                self.forget_versions_of(id);
             }
             None => {
                 if self.trash_dir().exists() {
+                    let mut gone = Vec::new();
                     if let Ok(entries) = std::fs::read_dir(self.trash_dir()) {
                         for e in entries.flatten() {
-                            self.unplace_local(&e.file_name().to_string_lossy());
+                            let id = e.file_name().to_string_lossy().to_string();
+                            self.unplace_local(&id);
+                            gone.push(id);
                         }
                     }
                     std::fs::remove_dir_all(self.trash_dir())?;
+                    for id in gone {
+                        self.forget_versions_of(&id);
+                    }
                 }
             }
         }
@@ -2199,6 +2301,10 @@ impl AppState {
         if !valid_id(id) {
             bail!("invalid workbook id");
         }
+        // A version is where its workbook is now.
+        if let Some(of) = self.kept(id).and_then(|k| k.version_of).filter(|of| of != id && valid_id(of)) {
+            return self.workbook_space(&of);
+        }
         if let Some(h) = self.controller.handle(id) {
             return Ok(h.meta.lock().unwrap().space.clone());
         }
@@ -2207,11 +2313,22 @@ impl AppState {
         meta.map(|m| m.space).map_err(|_| anyhow!("workbook {id} not found"))
     }
 
+    /// Whether the workbook exists and is not in the trash.
+    pub fn workbook_is_here(&self, id: &str) -> bool {
+        valid_id(id) && self.workbook_dir(id).join(META_FILE).exists()
+    }
+
     /// The space of a workbook, if `p` may do `cap` there. A workbook in a space `p` cannot
     /// see is "not found", like one that does not exist.
     pub fn require_workbook(&self, p: &crate::auth::Principal, id: &str, cap: crate::auth::Cap) -> Result<(crate::auth::Space, crate::auth::SpaceRole)> {
         let missing = || crate::auth::not_found(format!("workbook {id} not found"));
         let space = self.workbook_space(id).map_err(|_| missing())?;
+        if let Some(kept) = self.kept(id) {
+            // A saved copy is only read, by whom it is for.
+            let (space, role) = self.auth.require_space(p, &space, crate::auth::Cap::View).map_err(|_| missing())?;
+            let role = self.role_in_kept(p, &kept, role, cap)?;
+            return Ok((space, role));
+        }
         match self.auth.require_space(p, &space, cap) {
             Err(e) if matches!(e.downcast_ref::<crate::auth::Denied>(), Some(crate::auth::Denied::NotFound(_))) => Err(missing()),
             other => other,
@@ -2248,6 +2365,8 @@ impl AppState {
                 "this space still holds {live} workbook(s) and {trashed} in the trash; move or delete them first"
             )));
         }
+        // Their own templates that people saved from its workbooks go with it.
+        self.forget_templates_of(id)?;
         self.auth.store.delete_space(id)?;
         self.auth.bump();
         Ok(())
@@ -2369,6 +2488,7 @@ pub fn start_janitor(state: &Shared) -> tokio::task::JoinHandle<()> {
                 s.controller.disk_reserve.ensure();
                 s.controller.refresh_sheet_estimates();
                 s.downloads.expire(DOWNLOAD_TTL);
+                s.expire_uploads();
             })
             .await;
         }

@@ -106,7 +106,7 @@ for (const theme of ["light", "dark"] as const) {
   test(`the Analyze pane, its chart and the find bar pass axe in the ${theme} theme`, async ({ page }) => {
     await page.addInitScript((t) => { try { localStorage.setItem("alephgrid-theme", t); localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } }, theme);
     await open(page, `Axe ${theme}`);
-    await page.getByRole("button", { name: "Analyze", exact: true }).click();
+    await menuCommand(page, "Data", /^Analyze…/);
     const pane = page.getByRole("complementary", { name: "Analyze" });
     await pane.getByRole("checkbox", { name: "Totals and subtotals" }).uncheck();
     await pane.getByRole("button", { name: "Run", exact: true }).click();

@@ -105,7 +105,7 @@ fn register_local(state: &Shared) {
     if state.config.control_db.is_none() {
         return;
     }
-    match state.list() {
+    match state.list_all() {
         Ok(all) => {
             for w in &all {
                 state.place_local(&w.meta.id);

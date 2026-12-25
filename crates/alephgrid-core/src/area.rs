@@ -335,7 +335,7 @@ fn jump(at: u64, back: bool, filled: impl Fn(u64) -> Result<bool>, find: impl Fn
 }
 
 /// A cell that shows or holds something.
-fn is_filled(cell: &Cell) -> bool {
+pub(crate) fn is_filled(cell: &Cell) -> bool {
     !matches!(cell, Cell::EmptyCell { .. })
 }
 

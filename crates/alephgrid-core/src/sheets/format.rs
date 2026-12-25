@@ -5,10 +5,12 @@
 
 use anyhow::{anyhow, bail, Result};
 use ironcalc::base::expressions::types::Area;
+use ironcalc::base::types::{BorderItem, BorderStyle, Color, Font};
+use ironcalc::base::{AreaLines, Script, STACKED};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::{CellArea, Sheets};
+use super::{CellArea, MergeMode, Sheets};
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -59,6 +61,60 @@ pub struct CellStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub borders: Option<String>,
+    /// The lines of those borders, when any is not a plain thin one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lines: Option<CellLines>,
+    /// Two lines under the text (`u` is set too).
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[ts(optional, as = "Option<bool>")]
+    pub uu: bool,
+    /// `super` or `sub`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub script: Option<String>,
+    /// The font's name, when not the workbook's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub font: Option<String>,
+    /// Steps of indent, 1 to 15.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub indent: Option<u8>,
+    /// Degrees the text is turned to the left (down to -90, to the right); 255 writes it top
+    /// to bottom.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rotation: Option<i32>,
+    /// Drawn smaller when it does not fit.
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[ts(optional, as = "Option<bool>")]
+    pub shrink: bool,
+}
+
+/// One line of a border.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct CellLine {
+    /// `thin`, `medium`, `thick`, `dashed`, `dotted`, `double` (and others files have).
+    pub style: String,
+    /// None for the colour of the text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub color: Option<String>,
+}
+
+/// The lines around a cell.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+#[ts(optional_fields)]
+pub struct CellLines {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t: Option<CellLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r: Option<CellLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub b: Option<CellLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l: Option<CellLine>,
 }
 
 /// An `#RRGGBB` colour from the engine's colour, if it is a plain RGB one.
@@ -78,9 +134,45 @@ pub(crate) fn rgb(c: &ironcalc::base::types::Color) -> Option<String> {
     }
 }
 
+/// Whether a font's name may be kept and shown: a file may bring any text.
+pub(crate) fn is_font_name(name: &str) -> bool {
+    (1..=64).contains(&name.chars().count()) && name.trim() == name && name.chars().all(|c| c.is_alphanumeric() || " -_.&+()@".contains(c))
+}
+
+fn line_of(item: &Option<BorderItem>) -> Option<CellLine> {
+    item.as_ref().map(|b| CellLine { style: b.style.to_string(), color: rgb(&b.color).filter(|c| c != "#000000") })
+}
+
+/// The turn of a text as the engine keeps it, and back.
+fn degrees(rotation: u8) -> i32 {
+    match rotation {
+        0..=90 => rotation as i32,
+        91..=180 => 90 - rotation as i32,
+        _ => STACKED as i32,
+    }
+}
+
+fn rotation(degrees: i32) -> Result<u8> {
+    Ok(match degrees {
+        0..=90 => degrees as u8,
+        -90..=-1 => (90 - degrees) as u8,
+        255 => STACKED,
+        _ => bail!("text turns by -90 to 90 degrees, or is written top to bottom (255)"),
+    })
+}
+
 impl CellStyle {
+    /// Without the font that every cell of the workbook has.
+    pub(crate) fn beside(mut self, own_font: &str) -> CellStyle {
+        self.font = self.font.filter(|f| f != own_font);
+        self
+    }
+
     pub(crate) fn of(s: &ironcalc::base::types::Style) -> CellStyle {
         let align = s.alignment.as_ref();
+        let more = s.font.more();
+        let lines = CellLines { t: line_of(&s.border.top), r: line_of(&s.border.right), b: line_of(&s.border.bottom), l: line_of(&s.border.left) };
+        let plain = [&lines.t, &lines.r, &lines.b, &lines.l].into_iter().flatten().all(|l| l.style == "thin" && l.color.is_none());
         let text = |v: String| (v != "general" && !v.is_empty()).then_some(v);
         CellStyle {
             b: s.font.b,
@@ -99,6 +191,13 @@ impl CellStyle {
                 let f: String = [(b.top.is_some(), 't'), (b.right.is_some(), 'r'), (b.bottom.is_some(), 'b'), (b.left.is_some(), 'l')].iter().filter(|x| x.0).map(|x| x.1).collect();
                 (!f.is_empty()).then_some(f)
             },
+            lines: (!plain).then_some(lines),
+            uu: s.font.u && more.double_underline,
+            script: match more.script { Script::None => None, Script::Super => Some("super".into()), Script::Sub => Some("sub".into()) },
+            font: (s.font.name != Font::default().name && is_font_name(&s.font.name)).then(|| s.font.name.clone()),
+            indent: (more.indent > 0).then_some(more.indent),
+            rotation: (more.rotation > 0).then(|| degrees(more.rotation)),
+            shrink: more.shrink,
         }
     }
 
@@ -131,6 +230,85 @@ pub struct StylePatch {
     pub v: Option<String>,
     pub wrap: Option<bool>,
     pub num_fmt: Option<String>,
+    /// `none`, `single` or `double`.
+    pub underline: Option<String>,
+    /// `super`, `sub` or empty.
+    pub script: Option<String>,
+    /// The font's name; empty for the workbook's own.
+    pub font: Option<String>,
+    pub indent: Option<u8>,
+    /// Degrees to the left, -90 to 90; 255 writes top to bottom.
+    pub rotation: Option<i32>,
+    pub shrink: Option<bool>,
+}
+
+/// A line to draw (`none` takes it off).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
+pub struct LinePatch {
+    pub style: String,
+    /// `#RRGGBB`, or empty for the colour of the text.
+    #[serde(default)]
+    #[ts(optional, as = "Option<String>")]
+    pub color: String,
+}
+
+/// Lines to draw on an area; a side left out stays as it is.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
+#[ts(optional_fields)]
+pub struct LinesPatch {
+    pub top: Option<LinePatch>,
+    pub right: Option<LinePatch>,
+    pub bottom: Option<LinePatch>,
+    pub left: Option<LinePatch>,
+    pub between_rows: Option<LinePatch>,
+    pub between_columns: Option<LinePatch>,
+}
+
+/// Everything the Format cells dialog sets, as one change.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
+#[ts(optional_fields)]
+pub struct CellFormat {
+    pub style: Option<StylePatch>,
+    pub lines: Option<LinesPatch>,
+    pub merge: Option<MergeMode>,
+    /// Rows of the area that grow with it, so that turned, wrapped or larger text shows.
+    pub heights: Option<Vec<RowHeights>>,
+}
+
+/// `count` rows from `start` with one height, in grid pixels.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
+pub struct RowHeights {
+    pub start: u32,
+    pub count: u32,
+    pub size: u32,
+}
+
+/// A number under a format code.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct FormatPreview {
+    pub text: String,
+    /// Whether the code can be read.
+    pub valid: bool,
+    /// The cell holds no number, so this is what another one looks like.
+    pub sample: bool,
+}
+
+/// A border line of the engine from what the wire says.
+pub(crate) fn border_item(style: &str, c: &str) -> Result<BorderItem> {
+    let known = serde_json::from_value(serde_json::Value::String(style.to_string()));
+    let style: BorderStyle = known.map_err(|_| anyhow!("borders are thin, medium, thick, dashed, dotted or double, not {style:?}"))?;
+    let c = color(c)?;
+    Ok(BorderItem { style, color: if c.is_empty() { Color::None } else { Color::Rgb(c) } })
+}
+
+impl LinesPatch {
+    pub(crate) fn lines(&self) -> Result<AreaLines> {
+        let one = |l: &Option<LinePatch>| l.as_ref().map(|l| if l.style == "none" { Ok(None) } else { border_item(&l.style, &l.color).map(Some) }).transpose();
+        Ok(AreaLines {
+            top: one(&self.top)?, right: one(&self.right)?, bottom: one(&self.bottom)?, left: one(&self.left)?,
+            between_rows: one(&self.between_rows)?, between_columns: one(&self.between_columns)?,
+        })
+    }
 }
 
 const H: &[&str] = &["general", "left", "center", "right", "fill", "justify", "centercontinuous", "distributed"];
@@ -171,7 +349,7 @@ impl StylePatch {
         if let Some(h) = &self.h {
             let h = if h.is_empty() { "general".to_string() } else { h.to_lowercase() };
             if !H.contains(&h.as_str()) { bail!("unknown horizontal alignment {h:?}"); }
-            out.push(("alignment.horizontal", h));
+            out.push(("alignment.horizontal", if h == "centercontinuous" { "centerContinuous".into() } else { h }));
         }
         if let Some(v) = &self.v {
             let v = if v.is_empty() { "bottom".to_string() } else { v.to_lowercase() };
@@ -183,6 +361,24 @@ impl StylePatch {
             if f.len() > 255 { bail!("a number format is at most 255 characters"); }
             out.push(("num_fmt", if f.is_empty() { "general".into() } else { f.clone() }));
         }
+        if let Some(u) = &self.underline {
+            if !["none", "single", "double"].contains(&u.as_str()) { bail!("an underline is none, single or double"); }
+            out.push(("font.underline", u.clone()));
+        }
+        if let Some(s) = &self.script {
+            if !["", "super", "sub"].contains(&s.as_str()) { bail!("text is raised (super), lowered (sub) or neither"); }
+            out.push(("font.script", if s.is_empty() { "none".into() } else { s.clone() }));
+        }
+        if let Some(f) = &self.font {
+            if !f.is_empty() && !is_font_name(f) { bail!("{f:?} is not the name of a font"); }
+            out.push(("font.name", f.clone()));
+        }
+        if let Some(n) = self.indent {
+            if n > 15 { bail!("an indent goes up to 15 steps"); }
+            out.push(("alignment.indent", n.to_string()));
+        }
+        if let Some(d) = self.rotation { out.push(("alignment.rotation", rotation(d)?.to_string())); }
+        if let Some(b) = self.shrink { out.push(("alignment.shrink", flag(b))); }
         if out.is_empty() {
             bail!("the style change sets nothing");
         }
@@ -195,11 +391,72 @@ pub(super) fn area(index: u32, a: &CellArea) -> Area {
 }
 
 impl Sheets {
+    /// The font every cell has that names none of its own.
+    pub(crate) fn own_font(&self) -> String {
+        let Ok(m) = self.model() else { return Font::default().name };
+        let styles = &m.get_model().workbook.styles;
+        styles.cell_xfs.first().and_then(|xf| styles.fonts.get(xf.font_id as usize)).map_or(Font::default().name, |f| f.name.clone())
+    }
+
+    /// The paths of a patch, with the workbook's own font where it names none.
+    pub(super) fn style_paths(&self, patch: &StylePatch) -> Result<Vec<(&'static str, String)>> {
+        let mut paths = patch.paths()?;
+        for (path, value) in &mut paths {
+            if *path == "font.name" && value.is_empty() { *value = self.own_font(); }
+        }
+        Ok(paths)
+    }
+
+    /// What the number in a cell looks like under `code`; an empty cell and text show a sample.
+    pub fn preview_format(&self, index: u32, row: u32, column: u32, code: &str) -> Result<FormatPreview> {
+        self.check_index(index)?;
+        if code.len() > 255 { bail!("a number format is at most 255 characters"); }
+        let number = match self.model()?.get_model().get_cell_value_by_index(index, row as i32 + 1, column as i32 + 1) {
+            Ok(ironcalc::base::cell::CellValue::Number(n)) => Some(n),
+            _ => None,
+        };
+        let code = if code.trim().is_empty() { "general" } else { code };
+        let shown = ironcalc::base::number_format::format_number(number.unwrap_or(1234.567), code, "en");
+        Ok(FormatPreview { text: shown.text, valid: shown.error.is_none(), sample: number.is_none() })
+    }
+
+    /// Everything the Format cells dialog sets, together.
+    pub fn format_cells(&mut self, index: u32, a: CellArea, format: &CellFormat) -> Result<()> {
+        self.check_index(index)?;
+        a.check("format")?;
+        if format.heights.as_ref().is_some_and(|h| h.len() > 1_000) {
+            bail!("too many rows to grow at once");
+        }
+        if format.style.is_none() && format.lines.is_none() && format.merge.is_none() {
+            bail!("the format sets nothing");
+        }
+        // The lines are read first: nothing is drawn when one of them is wrong.
+        let lines = format.lines.as_ref().map(LinesPatch::lines).transpose()?;
+        if let Some(style) = &format.style {
+            self.set_style(index, a, style)?;
+        }
+        if let Some(mode) = format.merge {
+            self.merge(index, &a, mode)?;
+        }
+        if let Some(lines) = lines {
+            let m = self.model_mut()?;
+            m.set_area_lines(&area(index, &a), &lines).map_err(|e| anyhow!(e))?;
+            self.record(1);
+        }
+        for h in format.heights.iter().flatten() {
+            if h.start < a.row || h.start.saturating_add(h.count) > a.row + a.rows {
+                bail!("only rows of the formatted cells grow with them");
+            }
+            self.resize(index, super::Axis::Rows, h.start, h.count, h.size)?;
+        }
+        Ok(())
+    }
+
     /// Apply `patch` to every cell of `a`, as one undo step (S.01, S.02).
     pub fn set_style(&mut self, index: u32, a: CellArea, patch: &StylePatch) -> Result<()> {
         self.check_index(index)?;
         a.check("format")?;
-        let paths = patch.paths()?;
+        let paths = self.style_paths(patch)?;
         let m = self.model_mut()?;
         let mut entries = 0;
         for (path, value) in paths {
@@ -234,7 +491,10 @@ impl Sheets {
         let m = self.model_mut()?;
         m.duplicate_sheet(index).map_err(|e| anyhow!(e))?;
         self.record(1);
-        self.list().into_iter().find(|s| !before.contains(&s.name)).ok_or_else(|| anyhow!("the copy did not appear"))
+        let copy = self.list().into_iter().find(|s| !before.contains(&s.name)).ok_or_else(|| anyhow!("the copy did not appear"))?;
+        let (from, to) = (self.sheet_id(index)?, self.sheet_id(copy.index)?);
+        self.carried.push(crate::sheetlabels::LabelMove::Sheet { from, to });
+        Ok(copy)
     }
 
     /// Colour a sheet's tab (`#RRGGBB`, or empty for none), as one undo step (S.07).
@@ -249,8 +509,13 @@ impl Sheets {
     }
 
     /// Draw borders on an area (S.01): `kind` is all, outer, inner, top, bottom, left, right
-    /// or none; `weight` thin, medium or thick. One undo step.
+    /// or none; `weight` thin, medium, thick, dashed, dotted or double. One undo step.
     pub fn set_border(&mut self, index: u32, a: CellArea, kind: &str, weight: &str) -> Result<()> {
+        self.set_border_line(index, a, kind, weight, "")
+    }
+
+    /// [`Self::set_border`] with a colour, `#RRGGBB`, or empty for the colour of the text.
+    pub fn set_border_line(&mut self, index: u32, a: CellArea, kind: &str, weight: &str, color: &str) -> Result<()> {
         self.check_index(index)?;
         a.check("format")?;
         let kind = match kind {
@@ -258,11 +523,9 @@ impl Sheets {
             "left" => "Left", "right" => "Right", "none" => "None",
             other => bail!("unknown border {other:?}"),
         };
-        if !["thin", "medium", "thick"].contains(&weight) {
-            bail!("borders are thin, medium or thick");
-        }
+        let item = border_item(weight, color)?;
         let border: ironcalc::base::BorderArea =
-            serde_json::from_value(serde_json::json!({ "item": { "style": weight }, "type": kind })).map_err(|e| anyhow!("border: {e}"))?;
+            serde_json::from_value(serde_json::json!({ "item": item, "type": kind })).map_err(|e| anyhow!("border: {e}"))?;
         let m = self.model_mut()?;
         m.set_area_with_border(&area(index, &a), &border).map_err(|e| anyhow!(e))?;
         self.record(1);
@@ -326,10 +589,9 @@ impl Sheets {
     }
 
     /// The style of one cell (row and column 0-based).
-    #[cfg(test)]
     pub fn cell_style(&self, index: u32, row: u32, column: u32) -> Result<CellStyle> {
         let m = self.model()?;
-        Ok(CellStyle::of(&m.get_cell_style(index, row as i32 + 1, column as i32 + 1).map_err(|e| anyhow!(e))?))
+        Ok(CellStyle::of(&m.get_cell_style(index, row as i32 + 1, column as i32 + 1).map_err(|e| anyhow!(e))?).beside(&self.own_font()))
     }
 }
 

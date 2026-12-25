@@ -12,19 +12,19 @@ A pass covers the listed inputs only. It does not prove that a function is right
 
 | What | Count |
 |---|---:|
-| Function names the engine knows | 574 |
-| Functions it calculates | 546 |
-| Functions: pass | 536 |
+| Function names the engine knows | 587 |
+| Functions it calculates | 561 |
+| Functions: pass | 555 |
 | Functions: fail | 0 |
-| Functions: known-gap | 1 |
-| Functions: disputed-only | 3 |
+| Functions: known-gap | 0 |
+| Functions: disputed-only | 1 |
 | Functions: stub | 0 |
 | Functions: volatile | 5 |
-| Functions: untested | 1 |
-| Functions: not-available | 28 |
-| Verified cases that pass | 2395 of 2395 |
-| Disputed cases (not counted) | 36 |
-| Known gaps (not counted) | 1 |
+| Functions: untested | 0 |
+| Functions: not-available | 26 |
+| Verified cases that pass | 2479 of 2479 |
+| Disputed cases (not counted) | 31 |
+| Known gaps (not counted) | 0 |
 
 What each state means:
 
@@ -153,7 +153,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Engineering
 
-56 functions; 258 of 258 verified cases pass.
+59 functions; 274 of 274 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
@@ -191,11 +191,13 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | IMCOS | pass | 4 of 4 |  |
 | IMCOSH | pass | 4 of 4 |  |
 | IMCOT | pass | 4 of 4 |  |
+| IMCOTH | pass | 5 of 5 |  |
 | IMCSC | pass | 4 of 4 |  |
 | IMCSCH | pass | 4 of 4 |  |
 | IMDIV | pass | 3 of 3 |  |
 | IMEXP | pass | 4 of 4 |  |
 | IMLN | pass | 5 of 5 |  |
+| IMLOG | pass | 4 of 4 |  |
 | IMLOG10 | pass | 5 of 5 |  |
 | IMLOG2 | pass | 5 of 5 |  |
 | IMPOWER | pass | 5 of 5 |  |
@@ -209,6 +211,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | IMSUB | pass | 3 of 3 |  |
 | IMSUM | pass | 4 of 4 |  |
 | IMTAN | pass | 4 of 4 |  |
+| IMTANH | pass | 7 of 7 |  |
 | OCT2BIN | pass | 4 of 4 |  |
 | OCT2DEC | pass | 3 of 3 |  |
 | OCT2HEX | pass | 4 of 4 |  |
@@ -278,14 +281,14 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Information
 
-22 functions; 76 of 76 verified cases pass.
+22 functions; 88 of 88 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
 | CELL | pass | 8 of 8 |  |
 | ERROR.TYPE | pass | 6 of 6 |  |
 | FORMULATEXT | pass | 3 of 3 |  |
-| INFO | disputed-only | 0 of 0 | 3 |
+| INFO | pass | 6 of 6 |  |
 | ISBLANK | pass | 3 of 3 |  |
 | ISERR | pass | 3 of 3 |  |
 | ISERROR | pass | 3 of 3 |  |
@@ -301,7 +304,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | ISTEXT | pass | 3 of 3 |  |
 | N | pass | 6 of 6 |  |
 | NA | pass | 3 of 3 |  |
-| SHEET | disputed-only | 0 of 0 | 3 |
+| SHEET | pass | 6 of 6 |  |
 | SHEETS | pass | 2 of 2 | 1 |
 | TYPE | pass | 5 of 5 |  |
 
@@ -333,18 +336,19 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Lookup and reference
 
-38 functions; 195 of 195 verified cases pass.
+39 functions; 205 of 205 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
 | ADDRESS | pass | 13 of 13 |  |
-| AREAS | known-gap | 2 of 2 |  |
+| AREAS | pass | 5 of 5 |  |
 | CHOOSECOLS | pass | 5 of 5 |  |
 | CHOOSEROWS | pass | 4 of 4 |  |
 | DROP | pass | 5 of 5 |  |
 | EXPAND | pass | 5 of 5 |  |
 | FILTER | pass | 6 of 6 |  |
 | FLATTEN | pass | 3 of 3 |  |
+| GETPIVOTDATA | pass | 7 of 7 |  |
 | GROUPBY | pass | 6 of 6 |  |
 | HAS | pass | 5 of 5 |  |
 | HASALL | pass | 4 of 4 |  |
@@ -378,7 +382,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Mathematical and trigonometry
 
-83 functions; 380 of 380 verified cases pass.
+83 functions; 383 of 383 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
@@ -454,7 +458,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | SINH | pass | 3 of 3 |  |
 | SQRT | pass | 4 of 4 |  |
 | SQRTPI | pass | 3 of 3 |  |
-| SUM | pass | 6 of 6 |  |
+| SUM | pass | 9 of 9 |  |
 | SUMIF | pass | 6 of 6 |  |
 | SUMIFS | pass | 5 of 5 |  |
 | SUMPRODUCT | pass | 6 of 6 |  |
@@ -468,7 +472,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Not available
 
-28 functions; 0 of 0 verified cases pass.
+26 functions; 0 of 0 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
@@ -483,7 +487,6 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | DETECTLANGUAGE | not-available | 0 of 0 |  |
 | ENTITY | not-available | 0 of 0 |  |
 | FIELDVALUE | not-available | 0 of 0 |  |
-| GETPIVOTDATA | not-available | 0 of 0 |  |
 | GOOGLEFINANCE | not-available | 0 of 0 |  |
 | GOOGLETRANSLATE | not-available | 0 of 0 |  |
 | IMAGE | not-available | 0 of 0 |  |
@@ -496,7 +499,6 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | IMPORTXML | not-available | 0 of 0 |  |
 | REGISTER.ID | not-available | 0 of 0 |  |
 | RTD | not-available | 0 of 0 |  |
-| SPARKLINE | not-available | 0 of 0 |  |
 | STOCKHISTORY | not-available | 0 of 0 |  |
 | TRANSLATE | not-available | 0 of 0 |  |
 | WEBSERVICE | not-available | 0 of 0 |  |
@@ -524,7 +526,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Other spreadsheets
 
-21 functions; 71 of 71 verified cases pass.
+32 functions; 103 of 103 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
@@ -533,22 +535,33 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | AVERAGE.WEIGHTED | pass | 4 of 4 |  |
 | COUNTUNIQUE | pass | 3 of 3 |  |
 | COUNTUNIQUEIFS | pass | 3 of 3 | 1 |
+| DAYSINMONTH | pass | 4 of 4 |  |
+| DAYSINYEAR | pass | 3 of 3 |  |
+| EASTERSUNDAY | pass | 4 of 4 |  |
 | EPOCHTODATE | pass | 4 of 4 |  |
 | ISBETWEEN | pass | 4 of 4 |  |
 | ISDATE | pass | 3 of 3 |  |
 | ISEMAIL | pass | 3 of 3 |  |
+| ISLEAPYEAR | pass | 3 of 3 |  |
 | ISURL | pass | 3 of 3 |  |
 | JOIN | pass | 3 of 3 |  |
 | MARGINOFERROR | pass | 3 of 3 |  |
+| MONTHS | pass | 3 of 3 |  |
+| PERCENTIF | pass | 3 of 3 |  |
 | QUERY | pass | 4 of 4 | 2 |
 | REGEXMATCH | pass | 3 of 3 | 1 |
+| ROT13 | pass | 2 of 2 |  |
 | SORTN | pass | 5 of 5 |  |
+| SPARKLINE | disputed-only | 0 of 0 | 3 |
 | SPLIT | pass | 5 of 5 | 1 |
 | TO_DATE | pass | 3 of 3 |  |
 | TO_DOLLARS | pass | 3 of 3 |  |
 | TO_PERCENT | pass | 3 of 3 |  |
 | TO_PURE_NUMBER | pass | 3 of 3 |  |
 | TO_TEXT | pass | 3 of 3 |  |
+| WEEKS | pass | 3 of 3 |  |
+| WEEKSINYEAR | pass | 4 of 4 |  |
+| YEARS | pass | 3 of 3 |  |
 
 ### Statistical
 
@@ -664,7 +677,7 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 
 ### Text
 
-51 functions; 207 of 207 verified cases pass.
+51 functions; 218 of 218 verified cases pass.
 
 | Function | State | Cases | Disputed |
 |---|---|---:|---:|
@@ -678,8 +691,8 @@ spreadsheet programs have under these names. "Cases" is verified cases that pass
 | CONCATENATE | pass | 4 of 4 |  |
 | DBCS | pass | 4 of 4 |  |
 | DOLLAR | pass | 5 of 5 |  |
-| ECMA.CEILING | untested | 0 of 0 |  |
-| ENCODEURL | disputed-only | 0 of 0 | 3 |
+| ECMA.CEILING | pass | 7 of 7 | 1 |
+| ENCODEURL | pass | 4 of 4 |  |
 | EXACT | pass | 4 of 4 |  |
 | FIND | pass | 6 of 6 |  |
 | FINDB | pass | 3 of 3 |  |
@@ -734,11 +747,7 @@ None.
 
 ## Known gaps
 
-The expected value is right and the engine gives another one. We know why.
-
-| Case | Formula | Expected | Got | Why |
-|---|---|---|---|---|
-| areas-03 | `=AREAS(B2:D4 B2)` | `1` | `#ERROR!` | The formula reader has no operator for the intersection of two references (a space). |
+None.
 
 ## Disputed cases
 
@@ -751,15 +760,10 @@ We run them and show the result. They never count for or against a function.
 | amordegrc-04 | `=AMORDEGRC(2400,DATE(2008,8,19),DATE(2008,12,31),300,1,0.22,1)` | `#NUM!` | `#NUM!` | yes | Second reviewer cannot judge: sources conflict on asset lives between four and five years. |
 | column-01 | `=COLUMN()` | `26` | `26` | yes | Second reviewer cannot judge: the result depends on which cell holds the formula (here Z100). |
 | countuniqueifs-04 | `=COUNTUNIQUEIFS(A1:A5,B1:B4,">20")` | `#VALUE!` | `#VALUE!` | yes | Second reviewer none; the reference does not state this result, so the collector could not confirm it. Collector's note: error value not stated on the page |
-| encodeurl-01 | `=ENCODEURL("http://contoso.sharepoint.com/Finance/Profit and Loss Statement.xlsx")` | `"http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx"` | `"http%3A%2F%2Fcontoso.sharepoint.com%2FFinance%2FProfit%20and%20Loss%20Statement.xlsx"` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. |
-| encodeurl-02 | `=ENCODEURL("a&b=c d")` | `"a%26b%3Dc%20d"` | `"a%26b%3Dc%20d"` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. |
-| encodeurl-03 | `=ENCODEURL("100% sure?")` | `"100%25%20sure%3F"` | `"100%25%20sure%3F"` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. |
+| ecma.ceiling-08 | `=ECMA.CEILING(-2.5,2)` | `-2` | `-2` | yes | The reference does not say what different signs give. An older page of CEILING calls it an error; the newer one rounds towards zero, as here. |
 | filterxml-06 | `=FILTERXML("<t><s>red</s><s>green</s><s>blue</s></t>","//z")` | `#VALUE!` | `#VALUE!` | yes | Second reviewer none; the reference does not state this result, so the collector could not confirm it. Collector's note: no node matches; widely observed, not stated on the page |
 | growth-01 | `=GROWTH(B1:B6,A1:A6,C1:C2)` | `{320196.7183634715; 468536.0541840472}` | `{320196.71836348687; 468536.05418407544}` | yes | Second reviewer cannot judge: the last digits are too sensitive to rounding for a strict tolerance. |
 | growth-02 | `=GROWTH(B1:B6,A1:A6)` | `{32618.20377353977; 47729.42261474775; 69841.30085621744; 102197.0733788324; 149542.4867400457; 218821.8762145949}` | `{32618.203773538728; 47729.4226147469; 69841.30085621707; 102197.07337883314; 149542.48674004886; 218821.87621460267}` | yes | Second reviewer cannot judge: the last digits are too sensitive to rounding for a strict tolerance. |
-| info-01 | `=INFO("memavail")` | `#N/A` | `#N/A` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. Collector's note: no longer supported type\_text |
-| info-02 | `=INFO("memused")` | `#N/A` | `#N/A` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. Collector's note: no longer supported type\_text |
-| info-03 | `=INFO("totmem")` | `#N/A` | `#N/A` | yes | Second reviewer cannot judge: the function's availability and result depend on the platform. Collector's note: no longer supported type\_text |
 | linest-03 | `=LINEST(E1:E11,A1:D11,TRUE,TRUE)` | `{-234.23716447120432, 2553.2106603915495, 12529.768167086737, 27.64138736602, 52317.83050729225; 13.268011475500389, 530.6691519303776, 400.066838193953, 5.429…` | `{-234.23716447119642, 2553.210660391953, 12529.768167086835, 27.64138736601234, 52317.83050730929; 13.268011475500384, 530.6691519303799, 400.06683819395266, 5…` | yes | Second reviewer cannot judge: the last digits are too sensitive to rounding for a strict tolerance. Collector's note: Multiple regression; looser tolerance for conditioning. Unused cells are #N/A. |
 | match-03 | `=MATCH(40,B2:B5,-1)` | `#N/A` | `4` | no | Second reviewer agrees, but the data is not in the order this match type requires. |
 | mode.mult-03 | `=MODE.MULT(A1:A5)` | `6` | `6` | yes | Second reviewer disagrees on the type only: expects a 1x1 array holding the same value. Collector's note: single mode: a 1x1 result, same as a scalar |
@@ -776,12 +780,12 @@ We run them and show the result. They never count for or against a function.
 | randarray-03 | `=RANDARRAY(4,1,1,6,TRUE)` | `{1 to 6; 1 to 6; 1 to 6; 1 to 6}` | `within the range` | yes | Second reviewer agrees, but the case does not check that the results are whole numbers. Collector's note: volatile: range and shape only; whole numbers (integrality not checked) |
 | randarray-05 | `=SUM(RANDARRAY(2,2,3,3,TRUE))` | `12` | `12` | yes | Second reviewer cannot judge: the reference asks for a minimum below the maximum, and here they are equal. Collector's note: min=max forces every value to 3 |
 | regexmatch-04 | `=REGEXMATCH(123,"2")` | `#VALUE!` | `#VALUE!` | yes | Second reviewer none; the reference does not state this result, so the collector could not confirm it. Collector's note: page says numbers are not accepted; the error value is Sheets behaviour |
-| sheet-01 | `=SHEET()` | `1` | `1` | yes | Second reviewer agrees, but the result depends on the workbook having exactly one sheet. Collector's note: assumes the case runs in a workbook with exactly one sheet |
-| sheet-02 | `=SHEET(A1)` | `1` | `1` | yes | Second reviewer agrees, but the result depends on the workbook having exactly one sheet. Collector's note: assumes the case runs in a workbook with exactly one sheet |
-| sheet-03 | `=SHEET("no_such_sheet_xyz")` | `#N/A` | `#N/A` | yes | Second reviewer agrees, provided that no sheet has the name used in the formula. Collector's note: page writes it as #NA |
 | sheets-01 | `=SHEETS()` | `1` | `1` | yes | Second reviewer agrees, but the result depends on the workbook having exactly one sheet. Collector's note: assumes the case runs in a workbook with exactly one sheet |
 | sortby-01 | `=SORTBY(A1:A4,B1:B4)` | `{"Ann"; "Cat"; "Tom"; "Bob"}` | `{"Ann"; "Cat"; "Tom"; "Bob"}` | yes | Second reviewer agrees, but the reference does not promise that ties keep their input order. Collector's note: ties keep original order |
 | sortby-02 | `=SORTBY(A1:A4,B1:B4,-1)` | `{"Bob"; "Tom"; "Ann"; "Cat"}` | `{"Bob"; "Tom"; "Ann"; "Cat"}` | yes | Second reviewer agrees, but the reference does not promise that ties keep their input order. |
+| sparkline-01 | `=SPARKLINE(A1:A4)` | `""` | `""` | yes | No public reference says what the value of a drawing is. The drawing itself is tested in alephgrid-core. |
+| sparkline-02 | `=SPARKLINE(A1:A4,{"charttype","column"})` | `""` | `""` | yes | No public reference says what the value of a drawing is. The drawing itself is tested in alephgrid-core. |
+| sparkline-03 | `=SPARKLINE(A1:A4,{"charttype","bar"})` | `#VALUE!` | `#VALUE!` | yes | This kind is not drawn here, so the cell says so. |
 | split-06 | `=SPLIT("abc","")` | `#VALUE!` | `#VALUE!` | yes | Second reviewer none; the reference does not state this result, so the collector could not confirm it. Collector's note: empty delimiter; not stated on the page |
 | yield-03 | `=YIELD(DATE(2021,2,10),DATE(2025,7,20),5%,95,100,4,3)` | `0.0630409292243794` | `0.06298633342577224` | no | Triage cannot judge: the reference counts the actual days to the next coupon, while published ports of the function (ours too) take the length of the period less the accrued days. For this basis they differ. Collector's note: Iterative result. |
 

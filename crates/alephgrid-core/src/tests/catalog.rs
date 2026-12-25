@@ -45,7 +45,7 @@ fn catalog_registry_and_metadata_match_the_pinned_engine() {
     let lang = ironcalc::base::language::get_default_language();
     let mut names = BTreeSet::new();
     let entries = c["functions"].as_array().unwrap();
-    assert_eq!(entries.len(), 602, "review catalog changes explicitly");
+    assert_eq!(entries.len(), 612, "review catalog changes explicitly");
     for f in entries {
         let name = f["name"].as_str().unwrap();
         assert!(names.insert(name), "duplicate {name}");
@@ -107,9 +107,9 @@ fn certification_cases_match_independent_expectations() {
     let mut inputs: Vec<SheetInput> = serde_json::from_value(c["fixture"].clone()).unwrap();
     let cases: Vec<_> = c["functions"].as_array().unwrap().iter()
         .flat_map(|f| f["verification_cases"].as_array().unwrap()).collect();
-    assert_eq!(cases.len(), 351, "review certification case changes explicitly");
+    assert_eq!(cases.len(), 379, "review certification case changes explicitly");
     assert_eq!(cases.iter().filter(|c| c["group"] == "coercion").count(), 156);
-    assert_eq!(cases.iter().filter(|c| c["status"] == "verified").count(), 347);
+    assert_eq!(cases.iter().filter(|c| c["status"] == "verified").count(), 375);
     let gaps: BTreeSet<_> = cases.iter().filter(|c| c["status"] == "known_gap")
         .map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(gaps, BTreeSet::from(["day-c01", "day-c02", "month-c01", "year-c01"]),
@@ -233,7 +233,7 @@ fn catalog_examples_match_independent_expectations() {
     let examples: Vec<_> = c["functions"].as_array().unwrap().iter()
         .flat_map(|f| f["examples"].as_array().unwrap().iter().map(move |e| (f["name"].as_str().unwrap(), e)))
         .collect();
-    assert_eq!(examples.len(), 76, "44 P0 and 32 reviewed P1 (F.10) examples");
+    assert_eq!(examples.len(), 90, "44 P0 and 46 reviewed P1 examples");
     for (row, (_, e)) in examples.iter().enumerate() {
         inputs.push(sheet_input(row as u32, 3, e["formula"].as_str().unwrap()));
     }

@@ -1,4 +1,24 @@
-use crate::types::{BorderItem, Color};
+use crate::types::{BorderItem, BorderStyle, Color};
+
+/// Alephgrid patch: how heavy a line is, thin styles first. The order of the enum is that of
+/// storage; the added styles stand at its end.
+fn weight(style: &BorderStyle) -> u8 {
+    match style {
+        BorderStyle::Hair => 0,
+        BorderStyle::DashDotDot => 1,
+        BorderStyle::DashDot => 2,
+        BorderStyle::Dashed => 3,
+        BorderStyle::Thin => 4,
+        BorderStyle::Medium => 5,
+        BorderStyle::Thick => 6,
+        BorderStyle::Double => 7,
+        BorderStyle::Dotted => 8,
+        BorderStyle::SlantDashDot => 9,
+        BorderStyle::MediumDashed => 10,
+        BorderStyle::MediumDashDotDot => 11,
+        BorderStyle::MediumDashDot => 12,
+    }
+}
 
 fn parse_color(s: &str) -> Option<(u8, u8, u8)> {
     let s = s.trim_start_matches('#');
@@ -57,9 +77,10 @@ pub(crate) fn is_max_border(a: Option<&BorderItem>, b: Option<&BorderItem>) -> b
         (_, None) => false,
         (None, Some(_)) => true,
         (Some(item_a), Some(item_b)) => {
-            if item_a.style < item_b.style {
+            let (heavy_a, heavy_b) = (weight(&item_a.style), weight(&item_b.style));
+            if heavy_a < heavy_b {
                 return true;
-            } else if item_a.style > item_b.style {
+            } else if heavy_a > heavy_b {
                 return false;
             }
             match (&item_a.color, &item_b.color) {

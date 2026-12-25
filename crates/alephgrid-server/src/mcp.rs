@@ -164,7 +164,7 @@ fn agent_at(state: &Shared, headers: &HeaderMap, peer: Option<std::net::SocketAd
             let (conn, stored, secret, jkt, token_until) = if oauth {
                 let t = crate::auth::oauth::access_token(state, token)?;
                 let Some((conn, _)) = state.auth.store.agent(&t.connection)? else { bail!(crate::auth::Denied::Unauthenticated) };
-                (conn, String::new(), None, t.jkt, Some(t.expires_at))
+                (t.limit(conn), String::new(), None, t.jkt, Some(t.expires_at))
             } else {
                 let rest = token.strip_prefix(AGENT_PREFIX).ok_or(crate::auth::Denied::Unauthenticated)?;
                 let (id, secret) = rest.split_once('_').ok_or(crate::auth::Denied::Unauthenticated)?;
@@ -295,6 +295,10 @@ impl Agent {
             bail!(crate::auth::not_found(format!("workbook {id} not found")));
         }
         state.require_workbook(&self.principal, id, Cap::View)?;
+        // A saved copy has the masks of the day it was saved, not those of today.
+        if state.kept(id).is_some() {
+            bail!(crate::auth::not_found(format!("workbook {id} not found")));
+        }
         Ok(())
     }
 
@@ -329,8 +333,9 @@ fn masked_names(m: &alephgrid_core::Masking) -> Vec<String> {
 }
 
 /// Hide the values of masked columns in changeset samples shown to an agent (a changeset, or
-/// a list of them); returns the sample rows shown.
-fn mask_samples(v: &mut Value, m: &alephgrid_core::Masking) -> u64 {
+/// a list of them), and every sheet cell when `hide` (a column or a sheet range is masked for
+/// it); returns the sample rows shown.
+fn mask_samples(v: &mut Value, m: &alephgrid_core::Masking, hide: bool) -> u64 {
     let mut rows = 0;
     let mut one = |cs: &mut Value| {
         for t in cs.get_mut("samples").and_then(Value::as_array_mut).into_iter().flatten() {
@@ -352,8 +357,9 @@ fn mask_samples(v: &mut Value, m: &alephgrid_core::Masking) -> u64 {
                 t["masked_columns"] = json!(masked);
             }
         }
-        // Cells are not matched to columns: with anything masked, none are shown.
-        if !m.is_empty() {
+        // Cells are not matched to columns or labelled ranges (the change may have moved them):
+        // with anything masked, none are shown.
+        if hide {
             hide_cells(cs);
         }
     };
@@ -412,7 +418,7 @@ fn agent_measures(v: &mut Value, masked: bool) {
                 if let Some(o) = f.as_object_mut() {
                     o.remove("before");
                     o.remove("after");
-                    o.insert("hidden".into(), json!("figure values are hidden: this workbook has columns masked for this connection"));
+                    o.insert("hidden".into(), json!("figure values are hidden: this workbook has columns or sheet ranges masked for this connection"));
                 }
             }
             if let Some(o) = cs.as_object_mut() {
@@ -567,7 +573,7 @@ fn scheduled<T: Send + 'static>(
     let _slot = state.job_slot(&agent.conn.space_id)?;
     let job = crate::http::http_job(crate::sched::Class::Bulk, state);
     let handle = lease.handle();
-    tokio::runtime::Handle::current().block_on(handle.run(job, cancel, None, crate::state::Work::Read(Box::new(f))))
+    tokio::runtime::Handle::current().block_on(handle.run(job, cancel, None, crate::state::Work::Read(Box::new(|r: &alephgrid_core::Reader| r.hiding(true, f)))))
 }
 
 fn compute(state: &Shared, agent: &Agent, req: &Request, cancel: Option<tokio::sync::watch::Receiver<bool>>) -> Result<Computed> {
@@ -626,10 +632,16 @@ fn card_has_text(card: &Value) -> bool {
         || [&card["sheets"], &card["analyses"], &card["workbook"]["name"]].into_iter().any(runs::has_sentence)
 }
 
-/// Whether a changeset reply shows text that was in the workbook before the change.
+/// Whether a changeset reply shows text the agent did not write. The rows it leaves can hold
+/// some too: a change can copy text from other cells, so only what its own operation spells out
+/// does not count. What a check says is computed from cells, and people name checks (as in
+/// `list_controls`).
 fn changes_have_text(v: &Value) -> bool {
     let one = |cs: &Value| {
-        cs["samples"].as_array().into_iter().flatten().any(|t| ["sample_updated_before", "sample_deleted"].iter().any(|k| runs::has_text(&t[*k])))
+        let checks = cs["checks"].as_array().into_iter().flatten();
+        checks.into_iter().any(|c| runs::has_sentence(&c["name"]) || runs::has_text(&c["message"]) || runs::has_text(&c["error"])) ||
+        cs["samples"].as_array().into_iter().flatten().any(|t| ["sample_updated_before", "sample_deleted"].iter().any(|k| runs::has_text(&t[*k]))
+                || ["sample_inserted", "sample_updated_after"].iter().any(|k| runs::has_foreign_text(&t[*k], &cs["op"])))
             || cs["sheet_effect"]["samples"].as_array().into_iter().flatten().any(|c| runs::has_text(&c["before"]))
     };
     v.as_array().map_or_else(|| one(v), |list| list.iter().any(one))
@@ -722,6 +734,10 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             let info = s.list().into_iter().find(|i| i.name.eq_ignore_ascii_case(sheet)).ok_or_else(|| crate::auth::not_found(format!("sheet {sheet:?} not found")))?;
             let block = s.fetch(info.index, r0, r1 - r0 + 1, c1 + 1)?;
             drop(s);
+            // Cells a formula fills beside its own, and a data table's results, show no formula.
+            // A hidden formula reads as a value: it is kept back like the formula it is.
+            let veiled = |row: u32, column: u32| hide && r.is_veiled(info.index, row, column);
+            let filled = if hide { r.filled_cells(info.index, r0, c0, r1, c1)? } else { Default::default() };
             let mut rows = Vec::new();
             let mut formulas = Vec::new();
             for (i, row) in block.rows.iter().enumerate() {
@@ -729,7 +745,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
                 for c in c0..=c1 {
                     let cell = row.get(c as usize).and_then(|x| x.as_ref());
                     let formula = cell.and_then(|x| x.2.as_ref()).filter(|f| f.starts_with('='));
-                    out.push(if hide && formula.is_some() { Value::Null } else { cell.map(|x| Value::String(x.0.clone())).unwrap_or(Value::Null) });
+                    out.push(if hide && (formula.is_some() || filled.contains(&(r0 + i as u32, c)) || veiled(r0 + i as u32, c)) { Value::Null } else { cell.map(|x| Value::String(x.0.clone())).unwrap_or(Value::Null) });
                     if let Some(f) = formula {
                         formulas.push(json!({ "cell": format!("{}{}", alephgrid_core::sheets::column_name(c), r0 + i as u32 + 1), "formula": f }));
                     }
@@ -1347,7 +1363,7 @@ fn describe(state: &Shared, agent: &Agent, id: &str) -> Result<Value> {
                 }
                 if let Some(m) = masked {
                     col["masked"] = json!(m.mask);
-                    col["masked_because"] = json!(if m.inherited { format!("its formula reads a column above this connection's label ({})", label.as_str()) } else { format!("labelled {}, above this connection's label ({})", m.label.as_str(), label.as_str()) });
+                    col["masked_because"] = json!(if m.inherited { format!("its formula reads a column or sheet cell above this connection's label ({})", label.as_str()) } else { format!("labelled {}, above this connection's label ({})", m.label.as_str(), label.as_str()) });
                 }
                 columns.push(col);
             }
@@ -1372,11 +1388,22 @@ fn describe(state: &Shared, agent: &Agent, id: &str) -> Result<Value> {
                     let last = letter(t.column_start + (t.columns.len() as u32).max(1) - 1);
                     json!({ "table": t.name, "range": format!("{}1:{last}{}", letter(t.column_start), t.row_count + 1), "header_row": 1, "records_shown": t.row_count, "records": t.total_rows,
                         "columns": t.columns.iter().enumerate().map(|(i, c)| json!({ "column": letter(t.column_start + i as u32), "name": c.name })).collect::<Vec<_>>(),
-                        "sort": t.view.sort, "filters": t.view.filters, "read_only": t.source.read_only })
+                        // What a masked column is filtered by is one of its values.
+                        "sort": t.view.sort, "filters": t.view.filters.iter().map(|f| if masking.get(&t.name, &f.column).is_some() { json!({ "column": f.column, "masked": true }) } else { json!(f) }).collect::<Vec<_>>(), "read_only": t.source.read_only })
                 })
                 .collect();
             let charts: Vec<Value> = r.sheet_charts(s.index)?.into_iter().map(|c| json!({ "chart": c.chart, "kind": c.kind, "title": c.title })).collect();
             let mut card = json!({ "name": s.name, "used_rows": s.rows, "used_columns": s.columns, "tables": homes, "charts": charts });
+            // Fields by name only: the items a field keeps are values, which may be masked here.
+            let pivots: Vec<Value> = r.sheet_pivots(s.index)?.into_iter().map(|p| {
+                let names = |f: &[alephgrid_core::PivotField]| f.iter().map(|f| f.column.clone()).collect::<Vec<_>>();
+                json!({ "pivot": p.id, "range": format!("{}{}:{}{}", letter(p.area.column), p.area.row + 1, letter((p.area.column + p.area.columns).max(1) - 1), p.area.row + p.area.rows),
+                    "source": p.source_name, "rows": names(&p.spec.rows), "columns": names(&p.spec.columns), "filters": names(&p.spec.filters),
+                    "values": p.spec.values.iter().map(|v| json!({ "aggregate": v.aggregate, "column": v.column })).collect::<Vec<_>>(), "out_of_date": p.stale || p.problem.is_some(), "read_only": true })
+            }).collect();
+            if !pivots.is_empty() {
+                card["pivots"] = json!(pivots);
+            }
             if let Some(l) = locks.iter().find(|l| l.sheet == s.index) {
                 // What nobody can write until an owner unlocks it.
                 let cells = |a: &alephgrid_core::CellArea| format!("{}{}:{}{}", letter(a.column), a.row + 1, letter(a.column + a.columns - 1), a.row + a.rows);
@@ -1481,18 +1508,26 @@ async fn changesets_for_agent(state: &Shared, agent: &Agent, workbook: &str, too
     tokio::task::spawn_blocking(move || {
         let mut v = v;
         let label = a.label();
-        let masking = s.get(&w).and_then(|l| l.with_reader(|r| r.masking_for(label)));
-        let (Ok(m), Ok(())) = (masking, crate::governance::budgets::check(&s, &a.conn)) else {
+        // The masked columns, and whether anything is masked: a column or a sheet range.
+        let masking = s.get(&w).and_then(|l| l.with_reader(|r| {
+            let m = r.masking_for(label)?;
+            let hide = !m.is_empty() || r.sheet_ranges_masked(label)?;
+            Ok((m, hide))
+        }));
+        let (Ok((m, hide)), Ok(())) = (masking, crate::governance::budgets::check(&s, &a.conn)) else {
             // Fail closed: no samples or check messages when the masks cannot be worked out or
             // the budget is gone.
             drop_samples(&mut v);
             hide_changeset_checks(&mut v, true);
             agent_measures(&mut v, true);
+            if changes_have_text(&v) {
+                read_text(&s, &a, &w);
+            }
             return v;
         };
-        hide_changeset_checks(&mut v, !m.is_empty());
-        agent_measures(&mut v, !m.is_empty());
-        let rows = mask_samples(&mut v, &m);
+        hide_changeset_checks(&mut v, hide);
+        agent_measures(&mut v, hide);
+        let rows = mask_samples(&mut v, &m, hide);
         // Each changeset also as RFC 9396 authorization details: what a person's approval authorizes.
         crate::integrations::authz::annotate(&s, &mut v);
         let mut tables: Vec<String> = Vec::new();
@@ -1918,9 +1953,9 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
             // What a check says is computed from stored values: hidden when it reads a table
             // with columns masked for this connection (C1).
-            let masking = {
+            let (masking, ranges_masked) = {
                 let (s, w, label) = (state.clone(), wb.clone(), a.label());
-                tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| r.masking_for(label)))
+                tokio::task::spawn_blocking(move || s.get(&w)?.with_reader(|r| Ok((r.masking_for(label)?, r.sheet_ranges_masked(label)?))))
                     .await
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
@@ -1940,7 +1975,8 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                     .map_err(|e| tool_err(e.to_string(), "try again"))?
                     .map_err(|e| tool_err(format!("{e:#}"), "try again"))?
             };
-            let numbers = masking.is_empty();
+            // A key figure can be a masked cell, or a formula that reads one.
+            let numbers = masking.is_empty() && !ranges_masked;
             let budgets: Vec<Value> = budgets
                 .into_iter()
                 .map(|u| {
@@ -2003,7 +2039,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
             let filter = args.get("state").and_then(Value::as_str).map(str::to_string);
-            let v = crate::governance::changesets::list(state, &wb, Some(format!("agent:{}", a.conn.id)), filter).await.map_err(|e| tool_err(format!("{e:#}"), "try again"))?;
+            let v = crate::governance::changesets::list(state, &wb, Some(format!("agent:{}", a.conn.id)), filter, alephgrid_core::Hiding::Hidden).await.map_err(|e| tool_err(format!("{e:#}"), "try again"))?;
             Ok(changesets_for_agent(state, &a, &wb, "list_changesets", v).await)
         }
         "withdraw_changeset" => {
@@ -2154,8 +2190,13 @@ fn detail_of(name: &str, args: &Value, out: &std::result::Result<Value, ToolErro
 // ------------------------------------------------------------- resources (M.02)
 
 fn resources(state: &Shared, agent: &Agent) -> Result<Value> {
+    // The run, as for `list_workbooks`: people write the names of workbooks.
+    runs::touch(&state.auth.store, &agent.conn.id, None);
     let mut list = vec![json!({ "uri": "alephgrid://guide", "name": "How to use Alephgrid from an agent", "mimeType": "text/markdown" })];
     for m in readable(state, agent)? {
+        if runs::is_sentence(&m.name) {
+            read_text(state, agent, &m.id);
+        }
         list.push(json!({ "uri": format!("alephgrid://workbooks/{}", m.id), "name": format!("{} (schema cards)", m.name), "mimeType": "application/json" }));
     }
     Ok(json!({ "resources": list }))
@@ -2166,8 +2207,10 @@ fn read_resource(state: &Shared, agent: &Agent, uri: &str) -> Result<Value> {
         return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": instructions(state) }] }));
     }
     let id = uri.strip_prefix("alephgrid://workbooks/").ok_or_else(|| crate::auth::not_found("no such resource"))?;
+    // The run, as for a tool call: without one, what is read here would not be noted.
+    runs::touch(&state.auth.store, &agent.conn.id, None);
     crate::governance::budgets::check(state, &agent.conn)?;
-    let card = describe(state, agent, id)?;
+    let card = describe(state, agent, id).inspect_err(|e| read_error(state, agent, Some(id), &json!({ "uri": uri }), &format!("{e:#}")))?;
     let (tables, masked) = card_parts(&card);
     charge_reply(state, agent, "resources/read", Some(id), tables, masked, 0, &card);
     Ok(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": card.to_string() }] }))

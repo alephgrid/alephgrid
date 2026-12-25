@@ -1,9 +1,9 @@
-// Typing into a locked cell: the same quiet popover at the cell that a read-only Table has. It
-// says why, and offers Unlock only to someone who may.
+// Typing where nothing can be typed: the same quiet popover at the cell that a read-only Table
+// has. It says why, and offers only what this person may do next.
 import { icon } from "../icons";
 import { closeMenu, el } from "../ui";
 
-export interface LockReason { title: string; text: string; unlock: (() => void) | null }
+export interface LockReason { title: string; text: string; /** What can be done about it; the first is the usual one. */ actions: { label: string; run: () => void }[] }
 
 let shut: ((refocus: boolean) => void) | null = null;
 
@@ -24,7 +24,7 @@ export function lockPopover(why: LockReason, cell: { left: number; top: number; 
     el("button", { class: "icon-btn", type: "button", "aria-label": "Close", title: "Close", onclick: () => close(true) }, icon("x")),
     el("h3", {}, icon("lock"), why.title),
     el("p", {}, why.text),
-    why.unlock && el("div", { class: "source-actions" }, el("button", { class: "btn btn-small", type: "button", onclick: () => { close(false); why.unlock!(); } }, "Unlock…")));
+    why.actions.length ? el("div", { class: "source-actions" }, ...why.actions.map((a) => el("button", { class: "btn btn-small", type: "button", onclick: () => { close(false); a.run(); } }, a.label))) : null);
   document.body.append(box);
   const { width, height } = box.getBoundingClientRect();
   box.style.left = `${Math.max(8, Math.min(cell.left, innerWidth - width - 8))}px`;

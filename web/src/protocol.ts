@@ -194,6 +194,94 @@ export type Aggregate = "count" | "sum" | "average" | "min" | "max" | "count_dis
 
 export type Pivot = { column: string, values: Array<string | null>, };
 
+export type PivotSource = { "from": "table", table: string, } | { "from": "cells", sheet_id: number, area: CellArea, };
+
+export type PivotSort = { descending: boolean, 
+/**
+ * The value to go by, by its place in the list of values.
+ */
+value?: number, };
+
+export type PivotField = { column: string, 
+/**
+ * The items to keep (`null`: blank); without it, all of them.
+ */
+items?: Array<string | null>, sort?: PivotSort, };
+
+export type PivotShow = "plain" | "percent_of_total" | "percent_of_row" | "percent_of_column";
+
+export type PivotValue = { aggregate: Aggregate, 
+/**
+ * The column it sums up; none counts rows.
+ */
+column?: string, name?: string, 
+/**
+ * A number format, as for cells.
+ */
+format?: string, show?: PivotShow, };
+
+export type PivotSpec = { source: PivotSource, rows: Array<PivotField>, columns: Array<PivotField>, values: Array<PivotValue>, filters: Array<PivotField>, 
+/**
+ * A line under the rows of each outer row field.
+ */
+subtotals: boolean, 
+/**
+ * The last row: totals of the columns.
+ */
+total_row: boolean, 
+/**
+ * The last column: totals of the rows.
+ */
+total_column: boolean, 
+/**
+ * Read only the rows that the slicers of its Table keep.
+ */
+slicers: boolean, };
+
+export type PlacedPivot = { id: string, sheet: number, 
+/**
+ * Its first cell.
+ */
+row: number, column: number, 
+/**
+ * The cells it fills.
+ */
+area: CellArea, spec: PivotSpec, 
+/**
+ * Its source in words: a table's name, or `Sheet1!A1:D20`.
+ */
+source_name: string, 
+/**
+ * Its source changed since, and is too large to be read after every change.
+ */
+stale: boolean, 
+/**
+ * Why it still shows an earlier result.
+ */
+problem?: string, refreshed_at: number, };
+
+export type PivotColumn = { name: string, kind: Kind, };
+
+export type PivotItems = { items: Array<string | null>, 
+/**
+ * There are more.
+ */
+truncated: boolean, };
+
+export type PivotRows = { 
+/**
+ * What was asked for: `region: East, year: 2026`.
+ */
+title: string, 
+/**
+ * The rows of a Table, as a view to open.
+ */
+view?: ViewSpec, 
+/**
+ * The rows of a range, the first [`MAX_PIVOT_ROWS`] of them.
+ */
+columns: Array<string>, rows: Array<Array<string | null>>, total: number, };
+
 export type Measure = { aggregate: Aggregate, value?: string, name: string, };
 
 export type Calculated = { name: string, formula: string, };
@@ -248,7 +336,91 @@ export type Condition = "greater" | "less" | "equal" | "empty";
 
 export type ColorRule = { column: string, condition: Condition, value: number, color: string, };
 
-export type Presentation = { hidden: Array<string>, frozen: number, formats: { [key in string]: DisplayFormat }, rules: Array<ColorRule>, };
+export type Presentation = { hidden: Array<string>, frozen: number, formats: { [key in string]: DisplayFormat }, rules: Array<ColorRule>, 
+/**
+ * Text formats by column: bold, italic, underline, strikethrough, colours, alignment and
+ * wrapping (see `tablelook.rs`, as for the rest).
+ */
+styles?: { [key in string]: CellStyle }, 
+/**
+ * Colour rules of columns.
+ */
+colors?: Array<ColumnColorRule>, 
+/**
+ * The row of totals, by column. It is shown while it names one.
+ */
+totals?: { [key in string]: TotalKind }, style?: TableStyle, 
+/**
+ * The first column in bold.
+ */
+bold_first?: boolean, };
+
+export type ColumnColorRule = { column: string, condition: ColumnCondition, 
+/**
+ * A number, a date, words, how many (`10`, or `10%`), or a formula over the row
+ * (`=[@amount]>[@limit]`).
+ */
+value: string, 
+/**
+ * The other end of `between`.
+ */
+and?: string, color: string, scale?: ColorScale, bar?: DataBar, };
+
+export type ColumnCondition = "greater" | "less" | "between" | "equal" | "contains" | "empty" | "not_empty" | "duplicate" | "unique" | "top" | "bottom" | "above_average" | "below_average" | "formula" | "scale" | "bar";
+
+export type TableStyle = "banded" | "accent" | "accent_banded";
+
+export type TotalKind = "sum" | "average" | "count" | "min" | "max";
+
+export type ColumnRuleValue = { 
+/**
+ * Which rule, by position in the Table's `colors`.
+ */
+rule: number, 
+/**
+ * The average, or the last value that is still in the top or bottom: as the grid holds
+ * values.
+ */
+at?: string | number, 
+/**
+ * The points of a scale or the ends of a bar.
+ */
+low?: number, mid?: number, high?: number, };
+
+export type ColumnRuleMarks = { rule: number, records: number[], 
+/**
+ * Why the rule cannot be worked out any more, such as a column its formula reads.
+ */
+problem?: string, };
+
+export type ColumnTotal = { column: string, kind: TotalKind, 
+/**
+ * As the grid holds values; `null` when there is nothing to add up.
+ */
+value: string | number | null, };
+
+export type SheetSlicer = { 
+/**
+ * Unique within the sheet.
+ */
+slicer: string, table: string, 
+/**
+ * The column whose values it lists. A deleted column keeps a name no column can have,
+ * until its deletion is undone.
+ */
+column: string, place: SlicerPlace, };
+
+export type SlicerPlace = { row: number, column: number, width: number, height: number, };
+
+export type RangeTable = { table: TableInfo, 
+/**
+ * The Table stands where the cells were. Otherwise it is on a sheet of its own, and the
+ * cells are as they were: a Table owns whole columns from row 1, and there was something
+ * else in these, or the range began lower.
+ */
+in_place: boolean, };
+
+export type TableRange = { sheet: number, area: CellArea, };
 
 export type ResultType = "number" | "text" | "boolean";
 
@@ -534,11 +706,154 @@ num_fmt?: string,
 /**
  * Borders drawn on the cell: any of `t`, `r`, `b`, `l`.
  */
-borders?: string, };
+borders?: string, 
+/**
+ * The lines of those borders, when any is not a plain thin one.
+ */
+lines?: CellLines, 
+/**
+ * Two lines under the text (`u` is set too).
+ */
+uu?: boolean, 
+/**
+ * `super` or `sub`.
+ */
+script?: string, 
+/**
+ * The font's name, when not the workbook's own.
+ */
+font?: string, 
+/**
+ * Steps of indent, 1 to 15.
+ */
+indent?: number, 
+/**
+ * Degrees the text is turned to the left (down to -90, to the right); 255 writes it top
+ * to bottom.
+ */
+rotation?: number, 
+/**
+ * Drawn smaller when it does not fit.
+ */
+shrink?: boolean, };
 
 export type StyledCell = { row: number, column: number, style: CellStyle, };
 
-export type StylePatch = { b?: boolean, i?: boolean, u?: boolean, s?: boolean, color?: string, fill?: string, size?: number, h?: string, v?: string, wrap?: boolean, num_fmt?: string, };
+export type StylePatch = { b?: boolean, i?: boolean, u?: boolean, s?: boolean, color?: string, fill?: string, size?: number, h?: string, v?: string, wrap?: boolean, num_fmt?: string, 
+/**
+ * `none`, `single` or `double`.
+ */
+underline?: string, 
+/**
+ * `super`, `sub` or empty.
+ */
+script?: string, 
+/**
+ * The font's name; empty for the workbook's own.
+ */
+font?: string, indent?: number, 
+/**
+ * Degrees to the left, -90 to 90; 255 writes top to bottom.
+ */
+rotation?: number, shrink?: boolean, };
+
+export type CellLine = { 
+/**
+ * `thin`, `medium`, `thick`, `dashed`, `dotted`, `double` (and others files have).
+ */
+style: string, 
+/**
+ * None for the colour of the text.
+ */
+color?: string, };
+
+export type CellLines = { t?: CellLine, r?: CellLine, b?: CellLine, l?: CellLine, };
+
+export type LinePatch = { style: string, 
+/**
+ * `#RRGGBB`, or empty for the colour of the text.
+ */
+color?: string, };
+
+export type LinesPatch = { top?: LinePatch, right?: LinePatch, bottom?: LinePatch, left?: LinePatch, between_rows?: LinePatch, between_columns?: LinePatch, };
+
+export type CellFormat = { style?: StylePatch, lines?: LinesPatch, merge?: MergeMode, 
+/**
+ * Rows of the area that grow with it, so that turned, wrapped or larger text shows.
+ */
+heights?: Array<RowHeights>, };
+
+export type RowHeights = { start: number, count: number, size: number, };
+
+export type NamedCellStyle = { name: string, 
+/**
+ * What it looks like.
+ */
+style: CellStyle, 
+/**
+ * Made in this workbook, so it can be deleted.
+ */
+own: boolean, };
+
+export type FormatPreview = { text: string, 
+/**
+ * Whether the code can be read.
+ */
+valid: boolean, 
+/**
+ * The cell holds no number, so this is what another one looks like.
+ */
+sample: boolean, };
+
+export type SheetShows = { gridlines: boolean, 
+/**
+ * Row numbers and column letters.
+ */
+headings: boolean, };
+
+export type CalculationOptions = { 
+/**
+ * Formulas keep their results until someone calculates.
+ */
+manual: boolean, 
+/**
+ * Circular references are calculated round by round. Off, they are an error.
+ */
+iterate: boolean, 
+/**
+ * The most rounds, 1 to 32767.
+ */
+max_rounds: number, 
+/**
+ * The rounds end when no result changes by as much as this.
+ */
+max_change: number, };
+
+export type CalculationState = { options: CalculationOptions, 
+/**
+ * In manual mode: something was changed since everything was last calculated.
+ */
+pending: boolean, };
+
+export type BookLink = { sheet: number, row: number, column: number, 
+/**
+ * The names of the workbooks its formula read, without folders.
+ */
+books: Array<string>, 
+/**
+ * The formula it had, or `as C3` for one that was filled from that cell.
+ */
+formula: string, 
+/**
+ * The value it holds.
+ */
+value: string, };
+
+export type BookLinks = { links: Array<BookLink>, 
+/**
+ * All of them; `links` lists the first ones.
+ */
+count: number, };
 
 export type SheetSearch = { text: string, match_case?: boolean, 
 /**
@@ -548,15 +863,61 @@ whole?: boolean,
 /**
  * Look in formulas (the cell's input) instead of shown values.
  */
-formulas?: boolean, };
+formulas?: boolean, 
+/**
+ * `*` stands for any text, `?` for one character; `~` before one of them (or before
+ * another `~`) means the character itself.
+ */
+wildcards?: boolean, 
+/**
+ * The text is a regular expression, and `$1` in a replacement is its first group.
+ */
+regex?: boolean, };
 
 export type CellComment = { id: string, row: number, column: number, author: string, created_ms: number, edited_ms?: number, text: string, resolved: boolean, 
 /**
  * The thread's first comment, for a reply.
  */
-parent?: string, };
+parent?: string, 
+/**
+ * People the comment names (`user:<id>`). They were checked when it was written.
+ */
+mentions?: Array<string>, 
+/**
+ * Who the thread is assigned to, on its first comment.
+ */
+assignee?: string, };
 
-export type SortBy = { column: number, desc?: boolean, };
+export type SortBy = { column: number, 
+/**
+ * Largest first; for a colour, the cells that have it last.
+ */
+desc?: boolean, on?: SortOn, 
+/**
+ * With `fill` and `text`: the colour (`#RRGGBB`) whose cells come first. Left out: cells
+ * without a colour.
+ */
+color?: string, 
+/**
+ * The order of the values, such as Mon, Tue, …; others come after them.
+ */
+list?: Array<string>, 
+/**
+ * `a` before `A`, where they are otherwise the same.
+ */
+match_case?: boolean, };
+
+export type SortOn = "value" | "fill" | "text";
+
+export type SortList = { values: Array<string>, };
+
+export type RangeColors = { fill: Array<string | null>, text: Array<string | null>, };
+
+export type ColorOf = "fill" | "text";
+
+export type ColorFilter = { on: ColorOf, color: string | null, };
+
+export type CellShift = "right" | "down" | "left" | "up";
 
 export type SheetColorRule = { area: CellArea, condition: string, value: string, color: string, scale?: ColorScale, bar?: DataBar, };
 
@@ -590,7 +951,40 @@ warn?: boolean,
 /**
  * What to say when a value breaks the rule.
  */
-message?: string, };
+message?: string, 
+/**
+ * The heading of that message.
+ */
+title?: string, 
+/**
+ * How a person hears about it. `warning` asks whether to keep the value and `information`
+ * says so and keeps it: both go with `warn`.
+ */
+alert?: AlertStyle, 
+/**
+ * What to say beside the cell while it is selected.
+ */
+prompt?: string, prompt_title?: string, 
+/**
+ * For `custom`: a formula that is true for what is allowed, as `=B2>0`.
+ */
+formula?: string, 
+/**
+ * The cell the formula is written for; the first of the area when left out.
+ */
+formula_at?: RuleCell, 
+/**
+ * Draw the values of a list as chips.
+ */
+chips?: boolean, 
+/**
+ * The colours somebody chose for chips; the others get one in turn.
+ */
+chip_colors?: Array<ChipColor>, 
+/**
+ * A cell may hold several values of the list, as `red, green`.
+ */
+several?: boolean, };
 
 export type SheetChart = { 
 /**
@@ -612,7 +1006,16 @@ options?: ChartOptions,
 /**
  * A grouped Table the chart reads instead of `data`.
  */
-source?: ChartSource, };
+source?: ChartSource, 
+/**
+ * The sheet (its stable id) whose cells `data` names, when it is another one than the
+ * chart stands on: a chart that was moved still reads its own cells.
+ */
+data_sheet?: number, 
+/**
+ * The chart fills its sheet, in place of standing over the cells.
+ */
+fill?: boolean, };
 
 export type ChartOptions = { subtitle?: string, 
 /**
@@ -664,7 +1067,62 @@ right_unit?: string,
 /**
  * How many buckets a histogram has, or how wide each is (which wins). Left out, automatic.
  */
-bins?: number, bin_size?: number, };
+bins?: number, bin_size?: number, 
+/**
+ * Trendlines, each of one series.
+ */
+trends?: Array<Trend>, 
+/**
+ * Error bars, by series.
+ */
+errors?: Array<ErrorBars>, 
+/**
+ * What data labels say, in this order. Left out, the value (a pie: the percent).
+ */
+label_show?: Array<LabelPart>, label_place?: LabelPlace, 
+/**
+ * The number format of the labels, as cells have it: `#,##0.0`.
+ */
+label_format?: string, 
+/**
+ * The lines across the plot from the value axis (shown when left out), those from the
+ * category axis, and finer ones between the steps of the value axis (hidden when left out).
+ */
+grid_value?: boolean, grid_category?: boolean, grid_minor?: boolean, 
+/**
+ * Logarithmic horizontal axis (scatter and bubble), and right axis.
+ */
+log_x?: boolean, right_log?: boolean, 
+/**
+ * Colours of the series, or of the slices of a pie, by position: `theme:0` to `theme:19`, `#RRGGBB`, or empty for the
+ * usual one.
+ */
+colors?: Array<string>, 
+/**
+ * A pie with a hole, in percent of its width: a doughnut.
+ */
+hole?: number, 
+/**
+ * Lines curve through their points, and show a mark on each.
+ */
+smooth?: boolean, markers?: boolean, 
+/**
+ * Waterfall: categories that are totals and stand on zero, by position.
+ */
+totals?: Array<number>, 
+/**
+ * Treemap and sunburst: how many of the first columns are levels. Left out, those that hold
+ * words.
+ */
+levels?: number, 
+/**
+ * Gauge: the value to reach.
+ */
+target?: number, 
+/**
+ * Box: mark the mean, and show single far values. Both are shown when left out.
+ */
+mean?: boolean, outliers?: boolean, };
 
 export type Buckets = { 
 /**
@@ -683,6 +1141,85 @@ low: number, high: number,
  * Every number is a whole one.
  */
 whole: boolean, };
+
+export type PointSample = { 
+/**
+ * The numbers of the asked columns, one list for each record.
+ */
+points: Array<Array<number>>, 
+/**
+ * Records with a number in each of the columns.
+ */
+total: number, };
+
+export type BoxGroup = { 
+/**
+ * The group; empty for records without one, and when there are no groups.
+ */
+name: string, count: number, 
+/**
+ * The quarters (between two values, in proportion).
+ */
+q1: number, median: number, q3: number, mean: number, 
+/**
+ * The furthest values within one and a half times the box from its edges.
+ */
+low: number, high: number, 
+/**
+ * Values further out: how many, and the furthest of them.
+ */
+outside: number, far: Array<number>, };
+
+export type ChartCells = { 
+/**
+ * As the cells show them, and the numbers among them.
+ */
+text: Array<Array<string>>, numbers: Array<Array<number | null>>, };
+
+export type Trend = { 
+/**
+ * The series, by position.
+ */
+series: number, kind: TrendKind, 
+/**
+ * A polynomial's order, 2 to 6. Left out, 2.
+ */
+order?: number, 
+/**
+ * How many points a moving average takes. Left out, 2.
+ */
+period?: number, 
+/**
+ * How far the line goes on past the last point and before the first one: categories, or
+ * units of the horizontal axis when that holds numbers.
+ */
+forward?: number, backward?: number, 
+/**
+ * Write the equation and R² on the chart.
+ */
+equation?: boolean, r2?: boolean, };
+
+export type TrendKind = "linear" | "exponential" | "logarithmic" | "polynomial" | "power" | "moving_average";
+
+export type ErrorBars = { series: number, kind: ErrorKind, 
+/**
+ * The fixed amount, the percent, or how many deviations. Left out: 1, 5 and 1.
+ */
+amount?: number, side?: ErrorSide, 
+/**
+ * Custom: one row or column of cells for each way, on the sheet the chart reads.
+ */
+plus?: CellArea, minus?: CellArea, };
+
+export type ErrorKind = "fixed" | "percent" | "deviation" | "error" | "custom";
+
+export type ErrorSide = "both" | "plus" | "minus";
+
+export type LabelPart = "series" | "category" | "value" | "percent";
+
+export type LabelPlace = "auto" | "outside" | "inside" | "center" | "base" | "above" | "below" | "left" | "right";
+
+export type ChartTemplate = { name: string, kind: string, options: ChartOptions, };
 
 export type ColorScale = { low: ScalePoint, mid?: ScalePoint, high: ScalePoint, };
 
@@ -706,7 +1243,105 @@ export type RuleScale = {
  */
 rule: number, low: number, mid?: number, high: number, };
 
-export type RuleKind = "list" | "number" | "whole" | "date" | "text";
+export type RuleKind = "list" | "number" | "whole" | "date" | "time" | "text" | "custom" | "checkbox";
+
+export type AlertStyle = "stop" | "warning" | "information";
+
+export type RuleCell = { row: number, column: number, };
+
+export type ChipColor = { value: string, 
+/**
+ * One of the names in [`CHIP_COLORS`].
+ */
+color: string, };
+
+export type RuleAnswer = { alert: AlertStyle, why: string, title?: string, };
+
+export type Checkboxes = { 
+/**
+ * Empty cells that now hold FALSE.
+ */
+filled: number, 
+/**
+ * Cells left as they were, because they hold something else.
+ */
+others: number, };
+
+export type ShapeKind = "rectangle" | "rounded" | "ellipse" | "line" | "arrow" | "callout" | "text" | "icon";
+
+export type ShapeAlign = "left" | "center" | "right";
+
+export type SheetShape = { 
+/**
+ * Unique within the sheet; made by whoever adds the shape.
+ */
+shape: string, kind: ShapeKind, 
+/**
+ * The anchor cell, and how far right of and below its corner the shape starts.
+ */
+row: number, column: number, dx: number, dy: number, 
+/**
+ * The size in grid pixels, before it is turned.
+ */
+width: number, height: number, 
+/**
+ * Degrees clockwise about its middle.
+ */
+turn: number, 
+/**
+ * A line goes from the right to the left, or from the bottom to the top.
+ */
+flip_x: boolean, flip_y: boolean, 
+/**
+ * `#RRGGBB`; none for no fill or no outline.
+ */
+fill?: string, outline?: string, 
+/**
+ * The width of the outline in pixels.
+ */
+thick: number, text: string, 
+/**
+ * Left out: dark or light, whichever reads on the fill.
+ */
+text_color?: string, text_size: number, bold: boolean, italic: boolean, align: ShapeAlign, 
+/**
+ * The name of an icon.
+ */
+icon?: string, 
+/**
+ * Shapes with the same group are selected and moved together.
+ */
+group?: string, 
+/**
+ * What it shows, for people who cannot see it.
+ */
+alt: string, };
+
+export type ShapeEdit = { 
+/**
+ * Shapes to add (on top), or to put in the place of the one with the same id.
+ */
+put: Array<SheetShape>, remove: Array<string>, 
+/**
+ * The new drawing order, from the bottom. Shapes not named keep their order on top of them.
+ */
+order: Array<string>, };
+
+export type Person = { 
+/**
+ * As comments keep it.
+ */
+id: string, name: string, 
+/**
+ * The person who asks.
+ */
+me: boolean, };
+
+export type MentionNotice = { workbook: string, workbook_name: string, comment: string, 
+/**
+ * The sheet's place when it was written.
+ */
+sheet: number, row: number, column: number, author: string, assigned: boolean, at: number, seen: boolean, };
 
 export type ListCells = { sheet_id: number, area: CellArea, };
 
@@ -715,6 +1350,74 @@ export type RuleList = { values: Array<string>,
  * There are more than fit.
  */
 more: boolean, };
+
+export type SheetAllowed = { select_locked: boolean, select_open: boolean, format_cells: boolean, format_columns: boolean, format_rows: boolean, insert_columns: boolean, insert_rows: boolean, delete_columns: boolean, delete_rows: boolean, sort: boolean, filter: boolean, 
+/**
+ * Pictures, shapes, charts, notes and slicers.
+ */
+objects: boolean, };
+
+export type EditableCells = { area: CellArea, 
+/**
+ * Ids of people.
+ */
+people: Array<string>, 
+/**
+ * `editor`: everyone who may change the workbook.
+ */
+roles: Array<string>, };
+
+export type ShareLink = { id: string, 
+/**
+ * `viewer`, `commenter` or `editor`.
+ */
+role: SpaceRole, 
+/**
+ * Who made it, as the audit log names them.
+ */
+created_by: string, created_at: number, expires_at: number, opened_at?: number, opens: number, 
+/**
+ * Whether it works now.
+ */
+works: boolean, };
+
+export type Kept = { 
+/**
+ * The workbook it is a version of; absent for a template.
+ */
+version_of?: string, 
+/**
+ * The workbook a template was saved from.
+ */
+template_of?: string, note: string, 
+/**
+ * Who saved it, as the history names them.
+ */
+by: string, 
+/**
+ * The revision the workbook had.
+ */
+revision: number, };
+
+export type KeptCopy = { id: string, name: string, note: string, by: string, 
+/**
+ * The name of who saved it, when the asking person may see it.
+ */
+by_name?: string, at: number, revision: number, size_bytes: number, 
+/**
+ * The asking person may delete it.
+ */
+yours: boolean, };
+
+export type Versions = { versions: Array<KeptCopy>, 
+/**
+ * What saving one now would take, about.
+ */
+next_bytes: number, most: number, };
+
+export type Templates = { built_in: Array<BuiltInTemplate>, own: Array<KeptCopy>, most: number, };
+
+export type BuiltInTemplate = { id: string, name: string, about: string, };
 
 export type SheetLocks = { 
 /**
@@ -728,9 +1431,65 @@ open?: Array<CellArea>,
 /**
  * Locked cells of a sheet that is not.
  */
-ranges?: Array<LockedCells>, };
+ranges?: Array<LockedCells>, 
+/**
+ * What stays allowed on a locked sheet besides typing in its open cells.
+ */
+allow: SheetAllowed, 
+/**
+ * Cells of a locked sheet that some people may change.
+ */
+editable?: Array<EditableCells>, 
+/**
+ * Cells whose formulas people who only read, and agents, do not see while the sheet is locked.
+ */
+hidden?: Array<CellArea>, 
+/**
+ * Whether an editor may take the lock off with a password.
+ */
+has_password: boolean, };
 
 export type SheetOutline = { rows: Array<LineGroup>, columns: Array<LineGroup>, };
+
+export type Paper = "a4" | "a3" | "letter" | "legal";
+
+export type PageFit = "none" | "width" | "page";
+
+export type PageMargins = { top: number, right: number, bottom: number, left: number, header: number, footer: number, };
+
+export type PageText = { left: string, center: string, right: string, };
+
+export type LineRun = { 
+/**
+ * First row or column, from 0.
+ */
+start: number, count: number, };
+
+export type PageSetup = { 
+/**
+ * The cells to print; all that are used when there is none.
+ */
+area: CellArea | null, paper: Paper, landscape: boolean, margins: PageMargins, fit: PageFit, 
+/**
+ * The scale when nothing is fitted.
+ */
+percent: number, gridlines: boolean, 
+/**
+ * Column letters and row numbers.
+ */
+headings: boolean, 
+/**
+ * Rows and columns at the start of every page.
+ */
+repeat_rows: LineRun | null, repeat_columns: LineRun | null, center_across: boolean, center_down: boolean, 
+/**
+ * Pages go across before they go down.
+ */
+over_then_down: boolean, header: PageText, footer: PageText, 
+/**
+ * Rows and columns that start a new page, from 0, in order.
+ */
+row_breaks: Array<number>, column_breaks: Array<number>, };
 
 export type CellLink = { row: number, column: number, 
 /**
@@ -790,11 +1549,231 @@ found: boolean,
  */
 before?: number, };
 
+export type CellSpot = { row: number, column: number, };
+
+export type DataTable = { 
+/**
+ * The whole range: values, formulas and results.
+ */
+area: CellArea, 
+/**
+ * The cell that takes the values of the top row.
+ */
+row_input?: CellSpot, 
+/**
+ * The cell that takes the values of the left column.
+ */
+column_input?: CellSpot, 
+/**
+ * It takes too long to follow every change: the results are from an earlier state until
+ * somebody asks for them again.
+ */
+stale?: boolean, };
+
+export type ScenarioCell = { row: number, column: number, 
+/**
+ * The value as typed.
+ */
+value: string, };
+
+export type Scenario = { name: string, note?: string, cells: Array<ScenarioCell>, };
+
+export type SolveAim = "max" | "min" | "value";
+
+export type LimitKind = "le" | "eq" | "ge" | "whole" | "binary";
+
+export type SolveLimit = { cells: CellArea, kind: LimitKind, value?: number, area?: CellArea, };
+
+export type SolveMethod = "auto" | "linear" | "search";
+
+export type SolveModel = { 
+/**
+ * The cell whose formula is made largest, smallest or equal to `value`.
+ */
+cell: CellSpot, aim: SolveAim, value?: number, 
+/**
+ * The cells that change.
+ */
+by: Array<CellArea>, limits?: Array<SolveLimit>, 
+/**
+ * Changing cells without a lower limit of their own stay at 0 or above.
+ */
+positive?: boolean, method?: SolveMethod, 
+/**
+ * How long to look, 1 to 60; 30 when left out.
+ */
+seconds?: number, };
+
+export type SolveOutcome = "best" | "found" | "impossible" | "unmet" | "endless" | "stopped" | "late";
+
+export type SolvedCell = { row: number, column: number, value: number, before?: number, };
+
+export type Solved = { outcome: SolveOutcome, linear: boolean, 
+/**
+ * What the formula gives with the values in `cells`; none without an answer.
+ */
+result?: number, before?: number, cells: Array<SolvedCell>, 
+/**
+ * How many limits do not hold with these values, a cell at a time.
+ */
+unmet: number, 
+/**
+ * How many times the workbook was worked out.
+ */
+tried: number, };
+
+export type SolveProgress = { running: boolean, tried: number, 
+/**
+ * The best result so far that meets all limits.
+ */
+best?: number, };
+
+export type ForecastPlan = { 
+/**
+ * One column of dates (or numbers at equal steps) in rising order, and one of values.
+ */
+dates: CellArea, values: CellArea, 
+/**
+ * The first row names the columns.
+ */
+header?: boolean, 
+/**
+ * How many steps to look ahead.
+ */
+steps: number, 
+/**
+ * How sure the bounds are, between 0 and 1; 0.95 when left out.
+ */
+confidence?: number, 
+/**
+ * How many steps a season has; 1 for none. Found by itself when left out.
+ */
+season?: number, };
+
+export type Combine = "sum" | "count" | "numbers" | "average" | "max" | "min" | "product" | "deviation" | "variance";
+
+export type SubtotalPlan = { area: CellArea, 
+/**
+ * The first row names the columns.
+ */
+header?: boolean, 
+/**
+ * The column whose changes end a group, and the ones to total: from 0 within the area.
+ */
+by: number, columns: Array<number>, combine: Combine, 
+/**
+ * Sort the rows by `by` first.
+ */
+sort?: boolean, 
+/**
+ * Take the subtotals off that are there.
+ */
+replace?: boolean, };
+
+export type SubtotalsMade = { 
+/**
+ * The range with its new rows, or without the ones taken off.
+ */
+area: CellArea, 
+/**
+ * How many subtotal rows were added or taken off, the grand total among them.
+ */
+rows: number, };
+
+export type SheetRange = { sheet: number, area: CellArea, 
+/**
+ * Values copied earlier from a sheet that is no longer there: its stable id. The other
+ * fields say nothing then.
+ */
+gone?: number, };
+
+export type ConsolidatePlan = { sources: Array<SheetRange>, combine: Combine, 
+/**
+ * Match columns by the labels in the top row, rows by those in the left column.
+ */
+top?: boolean, left?: boolean, 
+/**
+ * Write formulas that follow the ranges, in place of numbers.
+ */
+linked?: boolean, 
+/**
+ * The top left cell of the result.
+ */
+to: CellPlace, 
+/**
+ * Write over what is there.
+ */
+replace?: boolean, };
+
+export type AdvancedFilter = { 
+/**
+ * The rows, with the names of the columns in the first one.
+ */
+area: CellArea, 
+/**
+ * Names of columns, and conditions under them. Left out, every row passes.
+ */
+criteria?: SheetRange, 
+/**
+ * Leave out rows that are the same as one before.
+ */
+unique?: boolean, 
+/**
+ * Copy the rows here; left out, the others are hidden in place. Names of columns written
+ * there choose what is copied and in which order.
+ */
+to?: CellPlace, 
+/**
+ * Write over what is there.
+ */
+replace?: boolean, };
+
+export type AdvancedFiltered = { 
+/**
+ * How many rows passed, of how many.
+ */
+passed: number, of: number, 
+/**
+ * Where the copy is.
+ */
+copied?: CellArea, };
+
+export type FlashFill = { 
+/**
+ * What to write where; nothing is written yet.
+ */
+cells: Array<SheetInput>, 
+/**
+ * The same as it will read on screen.
+ */
+shown: Array<string>, 
+/**
+ * The pattern in words.
+ */
+pattern: string, 
+/**
+ * How many typed cells showed it.
+ */
+examples: number, 
+/**
+ * Rows the pattern does not fit; they stay empty.
+ */
+left_out: number, 
+/**
+ * The cells the values come from. Send them along when writing: their labels go along.
+ */
+reads: Array<SheetRange>, };
+
 export type SparkKind = "line" | "bars" | "win_loss";
 
 export type Sparkline = { row: number, column: number, data: CellArea, kind: SparkKind, };
 
-export type DrawnSparkline = { values: Array<number | null>, row: number, column: number, data: CellArea, kind: SparkKind, };
+export type DrawnSparkline = { 
+/**
+ * Drawn by the cell's own `=SPARKLINE(…)`: `data` is what the formula names, which can be on
+ * another sheet, and the formula is the place to change it.
+ */
+formula: boolean, values: Array<number | null>, row: number, column: number, data: CellArea, kind: SparkKind, };
 
 export type SheetTrace = { reads: Array<TracePlace>, read_by: Array<TracePlace>, 
 /**
@@ -862,7 +1841,7 @@ export type RuleProblem = { row: number, column: number, why: string, };
 
 export type Stacking = "none" | "stacked" | "percent";
 
-export type LegendPlace = "auto" | "top" | "right" | "bottom" | "none";
+export type LegendPlace = "auto" | "top" | "right" | "bottom" | "none" | "left";
 
 export type ChartSource = { table: string, groups: Array<string>, measures: Array<Measure>, filters: Array<Filter>, };
 
@@ -1296,13 +2275,79 @@ export type PastedCell = { value: string, text?: boolean, style?: StylePatch,
  */
 formula?: string, };
 
+export type PastedBorder = { 
+/**
+ * The cell, counted from the first pasted one.
+ */
+row: number, column: number, top?: string, right?: string, bottom?: string, left?: string, };
+
+export type PasteShape = { 
+/**
+ * Merged areas, counted from the first pasted cell. Merges they meet are taken apart.
+ */
+merged?: Array<CellArea>, borders?: Array<PastedBorder>, 
+/**
+ * Widths of the pasted columns in pixels; `null` leaves a column as it is.
+ */
+widths?: Array<number | null>, };
+
+export type FormulaStep = { 
+/**
+ * Where it stands in the formula, in characters; `end` is after it.
+ */
+start: number, end: number, 
+/**
+ * Its value as a formula writes it: texts in quotes, several values in braces.
+ */
+value: string, error: boolean, };
+
+export type FormulaSteps = { 
+/**
+ * The formula as the cell shows it, with its `=`.
+ */
+formula: string, steps: Array<FormulaStep>, 
+/**
+ * Why there are fewer steps than parts, when that is so.
+ */
+note?: string, };
+
+export type CheckKind = "error" | "number_as_text" | "differs" | "leaves_out";
+
+export type SheetCheck = { row: number, column: number, kind: CheckKind, 
+/**
+ * What the cell holds.
+ */
+input: string, 
+/**
+ * What it would hold without the mistake.
+ */
+fix?: string, };
+
+export type SheetChecks = { checks: Array<SheetCheck>, 
+/**
+ * There are more than are listed.
+ */
+more: boolean, };
+
+export type SpecialKind = "blanks" | "formulas" | "constants" | "errors" | "rules" | "notes" | "visible" | "region" | "array";
+
+export type SpecialCells = { areas: Array<CellArea>, 
+/**
+ * Cells in all of them, those not listed too.
+ */
+cells: number, 
+/**
+ * There are more areas than are listed.
+ */
+more: boolean, };
+
 export type Imported = { "kind": "table", table: TableInfo, } | { "kind": "sheets", sheets: Array<SheetInfo>, warnings: Array<string>, };
 
-export type SpaceRole = "viewer" | "auditor" | "editor" | "owner";
+export type SpaceRole = "viewer" | "commenter" | "auditor" | "editor" | "owner";
 
 export type OrgRole = "member" | "admin";
 
-export type Cap = "view" | "query" | "export" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute" | "decide" | "audit";
+export type Cap = "view" | "query" | "export" | "comment" | "edit" | "publish" | "create_workbook" | "delete_workbook" | "purge" | "manage_members" | "manage_space" | "choose_compute" | "decide" | "audit";
 
 export type AuthMode = "local" | "accounts";
 
@@ -1355,7 +2400,11 @@ principal: string, role: SpaceRole,
  */
 user?: PublicUser, };
 
-export type Token = { id: string, name: string, space_id: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, };
+export type Token = { id: string, name: string, space_id: string, role: SpaceRole, created_by: string, created_at: number, expires_at: number, revoked_at?: number, last_used?: number, 
+/**
+ * The person who made it is disabled: the token is refused until they are enabled again.
+ */
+creator_disabled: boolean, };
 
 export type Label = "public" | "internal" | "confidential" | "restricted";
 
@@ -1842,7 +2891,11 @@ runtime_spec?: string,
 /**
  * The compute profile it runs with (7.15); `None` is `standard`.
  */
-profile?: string, };
+profile?: string, 
+/**
+ * Set for a kept copy (a named version, a template), which is in no list of workbooks.
+ */
+kept?: Kept, };
 
 export type WorkbookListing = { size_bytes: number, 
 /**
@@ -1868,7 +2921,11 @@ runtime_spec?: string,
 /**
  * The compute profile it runs with (7.15); `None` is `standard`.
  */
-profile?: string, };
+profile?: string, 
+/**
+ * Set for a kept copy (a named version, a template), which is in no list of workbooks.
+ */
+kept?: Kept, };
 
 export type WorkbookPatch = { name?: string, 
 /**
@@ -1910,11 +2967,24 @@ task?: string, sheet?: string, range?: string, } | { "event": "agents_changed", 
  */
 scheduled: boolean, rows?: number, changed?: [number, number, number], error?: string, } | { "event": "assistant", update: AssistantUpdate, } | { "event": "source_changed", link: string, table: string, };
 
-export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "xlsx_compatibility" } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "calculated_column", sheet: number, input: SheetInput, layout?: number, } | { "op": "convert_to_values", table: string, name: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count: number, } | { "op": "sheet_table_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "area_read", sheet: number, range: GridRange, } | { "op": "area_stats", sheet: number, range: GridRange, } | { "op": "area_edge", sheet: number, row: number, column: number, direction: EdgeDirection, } | { "op": "area_write", sheet: number, view_id: number, edits: Array<CellEdit>, cells: Array<SheetInput>, layout?: number, generation?: number, view_rev?: number, } | { "op": "table_view_set", table: string, sort: Array<SortKey>, filters: Array<Filter>, base_view_rev: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, } | { "op": "edit_comment", sheet: number, comment: string, text: string, } | { "op": "resolve_comment", sheet: number, comment: string, resolved: boolean, } | { "op": "delete_comment", sheet: number, comment: string, } | { "op": "sheet_border", sheet: number, area: CellArea, kind: string, weight: string, layout?: number, } | { "op": "sheet_sort", sheet: number, area: CellArea, by: Array<SortBy>, header?: boolean, layout?: number, } | { "op": "sheet_charts", sheet: number, } | { "op": "table_buckets", table: string, column: string, filters?: Array<Filter>, bins?: number, bin_size?: number, } | { "op": "set_sheet_charts", sheet: number, charts: Array<SheetChart>, } | { "op": "sheet_place_summary", sheet?: number, new_sheet?: string, row: number, column: number, cells: Array<Array<PastedCell>>, formulas?: Array<SheetInput>, widths?: Array<number>, 
+export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "xlsx_compatibility" } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "table_rule_values", table: string, } | { "op": "table_rule_marks", table: string, records: number[], } | { "op": "table_totals", table: string, } | { "op": "sheet_pivots", sheet: number, } | { "op": "pivot_columns", source: PivotSource, } | { "op": "pivot_items", source: PivotSource, column: string, } | { "op": "pivot_rows", sheet: number, pivot: string, row: number, column: number, } | { "op": "pivot_create", sheet?: number, row: number, column: number, spec: PivotSpec, layout?: number, } | { "op": "pivot_set", sheet: number, pivot: string, spec: PivotSpec, } | { "op": "pivot_move", sheet: number, pivot: string, to: number, row: number, column: number, layout?: number, } | { "op": "pivot_refresh", sheet: number, pivot?: string, } | { "op": "pivot_delete", sheet: number, pivot: string, } | { "op": "sheet_slicers", sheet: number, } | { "op": "sheet_slicer_add", sheet: number, table: string, column: string, place: SlicerPlace, } | { "op": "sheet_slicer_set", sheet: number, slicer: string, place?: SlicerPlace, } | { "op": "range_to_table", sheet: number, area: CellArea, name: string, header: boolean, layout?: number, } | { "op": "table_to_range", table: string, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, copied?: { [key in string]: SheetRange }, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "calculated_column", sheet: number, input: SheetInput, layout?: number, } | { "op": "convert_to_values", table: string, name: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count: number, } | { "op": "sheet_table_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "area_read", sheet: number, range: GridRange, } | { "op": "area_stats", sheet: number, range: GridRange, } | { "op": "area_edge", sheet: number, row: number, column: number, direction: EdgeDirection, } | { "op": "area_write", sheet: number, view_id: number, edits: Array<CellEdit>, cells: Array<SheetInput>, 
+/**
+ * As in `edit`, and `reads` as in `sheet_set`.
+ */
+copied?: { [key in string]: SheetRange }, reads?: Array<SheetRange>, layout?: number, generation?: number, view_rev?: number, } | { "op": "table_view_set", table: string, sort: Array<SortKey>, filters: Array<Filter>, base_view_rev: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, reads?: Array<SheetRange>, heights?: Array<RowHeights>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_shift_cells", sheet: number, area: CellArea, how: CellShift, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_format_cells", sheet: number, area: CellArea, format: CellFormat, layout?: number, } | { "op": "sheet_format_preview", sheet: number, row: number, column: number, code: string, } | { "op": "sheet_cell_styles" } | { "op": "sheet_cell_style", sheet: number, area: CellArea, name: string, layout?: number, } | { "op": "sheet_cell_style_save", name: string, sheet: number, row: number, column: number, } | { "op": "sheet_cell_style_delete", name: string, } | { "op": "sheet_shows", sheet: number, } | { "op": "sheet_shows_set", sheet: number, gridlines?: boolean, headings?: boolean, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, area?: CellArea, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, 
+/**
+ * People the text names, from `comment_people`.
+ */
+mentions?: Array<string>, } | { "op": "comment_people" } | { "op": "assign_comment", sheet: number, comment: string, to?: string, } | { "op": "edit_comment", sheet: number, comment: string, text: string, mentions?: Array<string>, } | { "op": "resolve_comment", sheet: number, comment: string, resolved: boolean, } | { "op": "delete_comment", sheet: number, comment: string, } | { "op": "sheet_border", sheet: number, area: CellArea, kind: string, weight: string, color?: string, layout?: number, } | { "op": "sheet_sort", sheet: number, area: CellArea, by: Array<SortBy>, header?: boolean, layout?: number, } | { "op": "sort_lists" } | { "op": "set_sort_lists", lists: Array<SortList>, } | { "op": "sheet_charts", sheet: number, } | { "op": "table_buckets", table: string, column: string, filters?: Array<Filter>, bins?: number, bin_size?: number, } | { "op": "table_points", table: string, columns: Array<string>, filters?: Array<Filter>, } | { "op": "table_boxes", table: string, column: string, by?: string, filters?: Array<Filter>, } | { "op": "chart_cells", sheet_id: number, area: CellArea, } | { "op": "move_chart", sheet: number, chart: string, to?: number, new_sheet?: string, } | { "op": "chart_templates" } | { "op": "save_chart_template", template: ChartTemplate, } | { "op": "delete_chart_template", name: string, } | { "op": "set_sheet_charts", sheet: number, charts: Array<SheetChart>, } | { "op": "sheet_place_summary", sheet?: number, new_sheet?: string, row: number, column: number, cells: Array<Array<PastedCell>>, formulas?: Array<SheetInput>, widths?: Array<number>, 
 /**
  * The last row adds up the ones above it: a line goes over it.
  */
-total?: boolean, layout?: number, } | { "op": "sheet_rules", sheet: number, } | { "op": "set_sheet_rules", sheet: number, rules: SheetRules, } | { "op": "sheet_locks" } | { "op": "set_sheet_locks", sheet: number, locks: SheetLocks, } | { "op": "sheet_rule_list", sheet: number, row: number, column: number, } | { "op": "sheet_rule_problems", sheet: number, area: CellArea, } | { "op": "sheet_rule_scales", sheet: number, } | { "op": "sheet_reorder", sheet: number, to: number, } | { "op": "sheet_hide", sheet: number, } | { "op": "hidden_sheets" } | { "op": "sheet_unhide", name: string, } | { "op": "sheet_duplicate", sheet: number, } | { "op": "sheet_color", sheet: number, color: string, } | { "op": "sheet_freeze", sheet: number, columns: number, rows?: number, } | { "op": "sheet_layout", sheet: number, } | { "op": "sheet_resize", sheet: number, axis: Axis, start: number, count: number, size: number, } | { "op": "sheet_links", sheet: number, } | { "op": "sheet_link_set", sheet: number, row: number, column: number, target: string, text?: string, } | { "op": "goal_seek", cell: CellPlace, goal: number, by: CellPlace, } | { "op": "sheet_images", sheet: number, } | { "op": "image_data", file: string, } | { "op": "sheet_image_add", sheet: number, data: string, place: ImagePlace, } | { "op": "sheet_image_set", sheet: number, image: string, place?: ImagePlace, } | { "op": "sheet_sparklines", sheet: number, } | { "op": "sheet_sparklines_set", sheet: number, into: CellArea, data?: CellArea, kind?: SparkKind, } | { "op": "sheet_notes", sheet: number, } | { "op": "sheet_note_set", sheet: number, row: number, column: number, text: string, } | { "op": "sheet_trace", sheet: number, row: number, column: number, } | { "op": "count_repeats", place: Repeats, } | { "op": "remove_repeats", place: Repeats, } | { "op": "preview_split", place: SplitPlace, by: SplitBy, } | { "op": "split_column", place: SplitPlace, by: SplitBy, replace?: boolean, names?: Array<string>, } | { "op": "sheet_outline", sheet: number, } | { "op": "sheet_group", sheet: number, axis: Axis, start: number, count: number, on: boolean, } | { "op": "sheet_fold", sheet: number, axis: Axis, start: number, count: number, collapsed: boolean, } | { "op": "sheet_fold_level", sheet: number, axis: Axis, level: number, } | { "op": "sheet_set_hidden", sheet: number, axis: Axis, start: number, count: number, hidden: boolean, } | { "op": "sheet_merge", sheet: number, area: CellArea, mode: MergeMode, } | { "op": "sheet_column_texts", sheet: number, column: number, } | { "op": "sheet_range_values", sheet: number, area: CellArea, header: boolean, column: number, } | { "op": "sheet_numbers", sheet: number, area: CellArea, } | { "op": "sheet_filter", sheet: number, area: CellArea, header: boolean, column: number, keep?: Array<string>, } | { "op": "sheet_clear_format", sheet: number, area: CellArea, layout?: number, } | { "op": "sheet_paste", from_sheet: number, source: CellArea, sheet: number, row: number, column: number, mode?: PasteMode, transpose?: boolean, 
+total?: boolean, layout?: number, } | { "op": "sheet_rules", sheet: number, } | { "op": "set_sheet_rules", sheet: number, rules: SheetRules, } | { "op": "sheet_locks" } | { "op": "set_sheet_locks", sheet: number, locks: SheetLocks, 
+/**
+ * A password an editor can take the lock off with, and other spreadsheets ask for. Empty
+ * takes the one there is away; absent, `locks.has_password` says whether it stays.
+ */
+password?: string, } | { "op": "unprotect_sheet", sheet: number, password?: string, } | { "op": "workbook_structure" } | { "op": "set_workbook_structure", on: boolean, } | { "op": "sheet_rule_list", sheet: number, row: number, column: number, } | { "op": "sheet_rule_check", sheet: number, row: number, column: number, value: string, } | { "op": "sheet_checkboxes", sheet: number, area: CellArea, on: boolean, } | { "op": "sheet_rule_problems", sheet: number, area: CellArea, } | { "op": "sheet_rule_scales", sheet: number, } | { "op": "sheet_reorder", sheet: number, to: number, } | { "op": "calculation" } | { "op": "set_calculation", options: CalculationOptions, } | { "op": "calculate", sheet?: number, } | { "op": "book_links" } | { "op": "book_links_break", book?: string, } | { "op": "sheet_hide", sheet: number, } | { "op": "hidden_sheets" } | { "op": "sheet_unhide", name: string, } | { "op": "sheet_duplicate", sheet: number, } | { "op": "sheet_color", sheet: number, color: string, } | { "op": "sheet_freeze", sheet: number, columns: number, rows?: number, } | { "op": "sheet_layout", sheet: number, } | { "op": "sheet_resize", sheet: number, axis: Axis, start: number, count: number, size: number, } | { "op": "sheet_links", sheet: number, } | { "op": "sheet_link_set", sheet: number, row: number, column: number, target: string, text?: string, } | { "op": "goal_seek", cell: CellPlace, goal: number, by: CellPlace, } | { "op": "sheet_data_tables", sheet: number, } | { "op": "sheet_data_table_set", sheet: number, table: DataTable, layout?: number, } | { "op": "sheet_data_table_delete", sheet: number, area: CellArea, clear?: boolean, } | { "op": "sheet_data_tables_recalculate", sheet: number, } | { "op": "sheet_scenarios", sheet: number, } | { "op": "sheet_scenario_set", sheet: number, was?: string, scenario: Scenario, } | { "op": "sheet_scenario_delete", sheet: number, name: string, } | { "op": "sheet_scenario_show", sheet: number, name: string, } | { "op": "sheet_scenario_report", sheet: number, results: Array<CellSpot>, } | { "op": "solve", sheet: number, model: SolveModel, run: string, } | { "op": "solve_progress", run: string, } | { "op": "solve_stop", run: string, } | { "op": "sheet_forecast", sheet: number, plan: ForecastPlan, } | { "op": "sheet_subtotals", sheet: number, plan: SubtotalPlan, layout?: number, } | { "op": "sheet_subtotals_remove", sheet: number, area: CellArea, layout?: number, } | { "op": "sheet_consolidate", plan: ConsolidatePlan, } | { "op": "sheet_advanced_filter", sheet: number, filter: AdvancedFilter, layout?: number, } | { "op": "sheet_flash_fill", sheet: number, row: number, column: number, } | { "op": "sheet_images", sheet: number, } | { "op": "sheet_shapes", sheet: number, } | { "op": "sheet_shapes_edit", sheet: number, edit: ShapeEdit, } | { "op": "image_data", file: string, } | { "op": "sheet_image_add", sheet: number, data: string, place: ImagePlace, } | { "op": "sheet_image_set", sheet: number, image: string, place?: ImagePlace, } | { "op": "sheet_sparklines", sheet: number, } | { "op": "sheet_sparklines_set", sheet: number, into: CellArea, data?: CellArea, kind?: SparkKind, } | { "op": "sheet_notes", sheet: number, } | { "op": "sheet_note_set", sheet: number, row: number, column: number, text: string, } | { "op": "sheet_trace", sheet: number, row: number, column: number, } | { "op": "sheet_formula_steps", sheet: number, row: number, column: number, } | { "op": "sheet_checks", sheet: number, area: CellArea, } | { "op": "sheet_special", sheet: number, kind: SpecialKind, row: number, column: number, area?: CellArea, } | { "op": "count_repeats", place: Repeats, } | { "op": "remove_repeats", place: Repeats, } | { "op": "preview_split", place: SplitPlace, by: SplitBy, } | { "op": "split_column", place: SplitPlace, by: SplitBy, replace?: boolean, names?: Array<string>, } | { "op": "sheet_outline", sheet: number, } | { "op": "sheet_page_setup", sheet: number, } | { "op": "set_sheet_page_setup", sheet: number, setup: PageSetup, } | { "op": "sheet_group", sheet: number, axis: Axis, start: number, count: number, on: boolean, } | { "op": "sheet_fold", sheet: number, axis: Axis, start: number, count: number, collapsed: boolean, } | { "op": "sheet_fold_level", sheet: number, axis: Axis, level: number, } | { "op": "sheet_set_hidden", sheet: number, axis: Axis, start: number, count: number, hidden: boolean, } | { "op": "sheet_merge", sheet: number, area: CellArea, mode: MergeMode, } | { "op": "sheet_column_texts", sheet: number, column: number, } | { "op": "sheet_range_values", sheet: number, area: CellArea, header: boolean, column: number, } | { "op": "sheet_numbers", sheet: number, area: CellArea, } | { "op": "sheet_filter", sheet: number, area: CellArea, header: boolean, column: number, keep?: Array<string>, color?: ColorFilter, } | { "op": "sheet_range_colors", sheet: number, area: CellArea, header: boolean, column: number, } | { "op": "sheet_clear_format", sheet: number, area: CellArea, layout?: number, } | { "op": "sheet_paste", from_sheet: number, source: CellArea, sheet: number, row: number, column: number, mode?: PasteMode, transpose?: boolean, 
 /**
  * Layouts (see `SheetInfo::layout`) of the target sheet and of `from_sheet`.
  */
@@ -1922,7 +2992,11 @@ layout?: number, source_layout?: number,
 /**
  * Repeat the copied cells over an area of this size (both, or neither).
  */
-rows?: number, columns?: number, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, 
+rows?: number, columns?: number, 
+/**
+ * The pasted columns take the widths of the copied ones (not with `transpose`).
+ */
+widths?: boolean, } | { "op": "sheet_paste_cells", sheet: number, row: number, column: number, cells: Array<Array<PastedCell>>, mode?: PasteMode, layout?: number, 
 /**
  * The highest label of the table columns the cells were copied from (the pasted area
  * is labelled with it, so agents read it masked; `sheetlabels.rs`).
@@ -1931,7 +3005,15 @@ label?: Label, mask?: Mask,
 /**
  * Where they came from (`orders.ssn`), for the label's note.
  */
-source?: string, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
+source?: string, 
+/**
+ * The cells of this workbook that the values were copied from; their labels go along.
+ */
+reads?: Array<SheetRange>, 
+/**
+ * Merged cells, borders and column widths that come with them.
+ */
+shape?: PasteShape, } | { "op": "sheet_move", sheet: number, source: CellArea, row: number, column: number, layout?: number, from_sheet?: number, 
 /**
  * The layout of `from_sheet` when it is another sheet.
  */
@@ -3583,6 +4665,23 @@ export interface Results {
   replace_undo: ReplaceOutcome;
   presentation: Presentation;
   save_presentation: Presentation;
+  table_rule_values: ColumnRuleValue[];
+  table_rule_marks: ColumnRuleMarks[];
+  table_totals: ColumnTotal[];
+  sheet_pivots: PlacedPivot[];
+  pivot_columns: PivotColumn[];
+  pivot_items: PivotItems;
+  pivot_rows: PivotRows;
+  pivot_create: PlacedPivot;
+  pivot_set: PlacedPivot;
+  pivot_move: PlacedPivot;
+  pivot_refresh: PlacedPivot[];
+  pivot_delete: null;
+  sheet_slicers: SheetSlicer[];
+  sheet_slicer_add: SheetSlicer;
+  sheet_slicer_set: null;
+  range_to_table: RangeTable;
+  table_to_range: TableRange;
   functions: WorkbookFunction[];
   function_usage: FunctionUsage;
   test_function: FunctionTestResult[];
@@ -3653,6 +4752,7 @@ export interface Results {
   sheet_delete_rows: null;
   sheet_insert_columns: null;
   sheet_delete_columns: null;
+  sheet_shift_cells: null;
   sheet_names: NamedRange[];
   sheet_define_name: NamedRange[];
   sheet_update_name: NamedRange[];
@@ -3663,29 +4763,58 @@ export interface Results {
   sheet_fill: SheetInfo;
   sheet_drag_fill: SheetInfo;
   sheet_style: SheetInfo;
+  sheet_format_cells: SheetInfo;
+  sheet_format_preview: FormatPreview;
+  sheet_cell_styles: NamedCellStyle[];
+  sheet_cell_style: SheetInfo;
+  sheet_cell_style_save: NamedCellStyle[];
+  sheet_cell_style_delete: NamedCellStyle[];
+  sheet_shows: SheetShows;
+  sheet_shows_set: SheetShows;
   sheet_find: FindResult;
   sheet_replace: number;
   sheet_find_all: SheetMatches[];
   sheet_replace_all: number;
   comments: CellComment[];
   add_comment: CellComment;
+  comment_people: Person[];
+  assign_comment: CellComment;
   edit_comment: null;
   resolve_comment: null;
   delete_comment: null;
   sheet_border: SheetInfo;
   sheet_sort: SheetInfo;
+  sort_lists: SortList[];
+  set_sort_lists: null;
   sheet_charts: SheetChart[];
   table_buckets: Buckets | null;
+  table_points: PointSample;
+  table_boxes: BoxGroup[];
+  chart_cells: ChartCells;
+  move_chart: SheetInfo;
+  chart_templates: ChartTemplate[];
+  save_chart_template: null;
+  delete_chart_template: null;
   set_sheet_charts: null;
   sheet_place_summary: SummaryPlaced;
   sheet_rules: SheetRules;
   set_sheet_rules: null;
   sheet_locks: LockedSheet[];
   set_sheet_locks: null;
+  unprotect_sheet: null;
+  workbook_structure: boolean;
+  set_workbook_structure: null;
   sheet_rule_list: RuleList;
+  sheet_rule_check: RuleAnswer | null;
+  sheet_checkboxes: Checkboxes;
   sheet_rule_problems: RuleProblem[];
   sheet_rule_scales: RuleScale[];
   sheet_reorder: null;
+  calculation: CalculationState;
+  set_calculation: CalculationState;
+  calculate: CalculationState;
+  book_links: BookLinks;
+  book_links_break: number;
   sheet_hide: null;
   hidden_sheets: string[];
   sheet_unhide: null;
@@ -3697,7 +4826,27 @@ export interface Results {
   sheet_links: CellLink[];
   sheet_link_set: null;
   goal_seek: GoalSought;
+  sheet_data_tables: DataTable[];
+  sheet_data_table_set: DataTable[];
+  sheet_data_table_delete: DataTable[];
+  sheet_data_tables_recalculate: DataTable[];
+  sheet_scenarios: Scenario[];
+  sheet_scenario_set: Scenario[];
+  sheet_scenario_delete: Scenario[];
+  sheet_scenario_show: null;
+  sheet_scenario_report: SheetInfo;
+  solve: Solved;
+  solve_progress: SolveProgress;
+  solve_stop: SolveProgress;
+  sheet_forecast: SheetInfo;
+  sheet_subtotals: SubtotalsMade;
+  sheet_subtotals_remove: SubtotalsMade;
+  sheet_consolidate: CellArea;
+  sheet_advanced_filter: AdvancedFiltered;
+  sheet_flash_fill: FlashFill;
   sheet_images: SheetImage[];
+  sheet_shapes: SheetShape[];
+  sheet_shapes_edit: SheetShape[];
   image_data: ImageFile;
   sheet_image_add: SheetImage;
   sheet_image_set: null;
@@ -3706,11 +4855,16 @@ export interface Results {
   sheet_notes: CellNote[];
   sheet_note_set: null;
   sheet_trace: SheetTrace;
+  sheet_formula_steps: FormulaSteps;
+  sheet_checks: SheetChecks;
+  sheet_special: SpecialCells;
   count_repeats: RepeatCount;
   remove_repeats: RepeatCount;
   preview_split: SplitPreview;
   split_column: SplitPreview;
   sheet_outline: SheetOutline;
+  sheet_page_setup: PageSetup;
+  set_sheet_page_setup: null;
   sheet_group: SheetOutline;
   sheet_fold: SheetOutline;
   sheet_fold_level: SheetOutline;
@@ -3720,6 +4874,7 @@ export interface Results {
   sheet_range_values: ValueCount[];
   sheet_numbers: (number | null)[][];
   sheet_filter: number;
+  sheet_range_colors: RangeColors;
   sheet_clear_format: SheetInfo;
   sheet_paste: CellArea;
   sheet_paste_cells: CellArea;

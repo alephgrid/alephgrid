@@ -6,8 +6,8 @@ queries and views, not functions ([TEAMS.md](TEAMS.md)).
 
 ## Where to find them
 
-Open **Custom functions** from **Tools**, the toolbar, command search (⌘K), the explorer or
-Formula help (**Open function**). It is a panel beside the grid. In narrow windows (900 px and
+Open **Custom functions** from **Formulas**, the toolbar, command search (⇧⌘K), the explorer or
+Function help (**Open function**). It is a panel beside the grid. In narrow windows (900 px and
 below) it covers the grid.
 
 The list shows each function's signature, language, description and where it is used. A workbook

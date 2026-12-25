@@ -2,12 +2,17 @@
 //!
 //! The budget is split between live allocations, recomputed whenever one starts or stops.
 //! An allocation with a fixed profile (7.13) gets exactly its memory and threads; the
-//! others (`standard`) get equal shares of what is left, never below the policy's minimum.
+//! others (`standard`) get equal shares of what is left, never below the policy's minimum of
+//! memory. Memory is what bounds how many are open; threads are not: a share is at least one
+//! thread, so with more workbooks open than threads the sum passes the thread budget, by one
+//! thread each. An engine with one thread runs its work on the thread of the job that asked,
+//! so an open workbook with nothing to do uses no processor, and what may run at once is
+//! bounded by the jobs of each workbook (`sched.rs`).
 //! Temporary disk is split equally between all of them. An allocation is in the ledger
 //! from the moment it is admitted, so concurrent starts plan against each other. Shares are applied
 //! as DuckDB settings (`memory_limit`, `threads`, `max_temp_directory_size`) of each
 //! workbook's database instance, shrinking existing ones before a new one opens, so the
-//! sum never exceeds the budget. Half of the temporary-disk budget is kept for staged
+//! sum of memory never exceeds the budget. Half of the temporary-disk budget is kept for staged
 //! uploads, which reserve their bytes as they arrive.
 //!
 //! What this enforces, precisely: DuckDB's buffer-manager limit and worker threads per
@@ -108,13 +113,8 @@ impl Ledger {
                 ),
             ));
         }
-        if budget.threads < n {
-            return Err(RuntimeFailure::new(
-                FailureKind::Capacity,
-                format!("the server is at capacity: {n} open workbooks need at least {n} threads, the budget is {}", budget.threads),
-            ));
-        }
-        Ok(Reservation { memory_bytes: memory, threads: budget.threads / n, temp_disk_bytes: budget.allocation_temp() / n })
+        // One thread each at the least, whatever the budget: see the module's documentation.
+        Ok(Reservation { memory_bytes: memory, threads: (budget.threads / n).max(1), temp_disk_bytes: budget.allocation_temp() / n })
     }
 
     /// The reservations every allocation in the ledger would have with `change` applied:
@@ -298,28 +298,42 @@ mod tests {
         let four = Ledger::shares(&b, 4, 256 << 20).unwrap();
         assert_eq!(four.memory_bytes * 4, 4 << 30);
         assert_eq!(four.threads, 2);
-        // 16 × 256 MiB = 4 GiB fits exactly; 17 does not; 9 exceed the 8 threads.
-        assert!(Ledger::shares(&HostBudget { threads: 64, ..b }, 16, 256 << 20).is_ok());
-        let err = Ledger::shares(&HostBudget { threads: 64, ..b }, 17, 256 << 20).unwrap_err();
+        // 16 × 256 MiB = 4 GiB fits exactly, on 8 threads too: one each. 17 do not fit.
+        assert_eq!(Ledger::shares(&b, 16, 256 << 20).unwrap().threads, 1);
+        let err = Ledger::shares(&b, 17, 256 << 20).unwrap_err();
         assert_eq!(err.kind, FailureKind::Capacity);
-        assert_eq!(Ledger::shares(&b, 9, 1).unwrap_err().kind, FailureKind::Capacity);
+        assert!(err.message.contains("MiB"), "memory is what is short: {err}");
     }
 
     #[test]
-    fn plans_never_exceed_the_budget() {
+    fn plans_never_exceed_the_budget_of_memory_and_disk() {
         let b = budget();
         let mut l = Ledger::default();
-        for i in 0..8 {
-            let plan = l.plan(&b, Some((&format!("w{i}"), None)), 64 << 20).unwrap();
+        for i in 0..16u64 {
+            let plan = l.plan(&b, Some((&format!("w{i}"), None)), 256 << 20).unwrap();
             for (k, r) in &plan {
                 l.set(k, *r);
             }
             let t = l.total();
-            assert!(t.memory_bytes <= b.memory_bytes && t.threads <= b.threads && t.temp_disk_bytes <= b.temp_disk_bytes - b.upload_bytes());
+            // Threads pass the budget only by the one that each workbook has at the least.
+            assert!(t.memory_bytes <= b.memory_bytes && t.threads <= b.threads.max(i + 1) && t.temp_disk_bytes <= b.temp_disk_bytes - b.upload_bytes());
         }
-        assert!(l.plan(&b, Some(("w8", None)), 64 << 20).is_err(), "the 9th exceeds 8 threads");
+        assert!(l.plan(&b, Some(("w16", None)), 256 << 20).is_err(), "the 17th exceeds 4 GiB");
         l.release("w0");
-        assert!(l.plan(&b, Some(("w8", None)), 64 << 20).is_ok());
+        assert!(l.plan(&b, Some(("w16", None)), 256 << 20).is_ok());
+    }
+
+    #[test]
+    fn a_fixed_profile_with_every_thread_leaves_the_others_one_each() {
+        let b = budget(); // 8 threads
+        let mut l = Ledger::default();
+        let all = Reservation { memory_bytes: 1 << 30, threads: 8, temp_disk_bytes: 0 };
+        l.set_fixed("big", Some(all));
+        l.set("big", all);
+        let plan = l.plan(&b, Some(("a", None)), 256 << 20).unwrap();
+        assert_eq!((plan["big"].threads, plan["a"].threads), (8, 1));
+        // Fixed profiles promise their threads: together they stay within the budget.
+        assert_eq!(l.plan(&b, Some(("big2", Some(all))), 256 << 20).unwrap_err().kind, FailureKind::Capacity);
     }
 
     #[test]

@@ -179,7 +179,10 @@ The file's change tag is read, then the range (values and formulas) is checked a
 write is one `PATCH` of one rectangle, from the first row the change touches to the last; rows
 below a deleted row move up inside it, and the vacated rows at the bottom are cleared. Formulas
 in the rectangle are written back as they are; a change that would overwrite or move a formula
-is refused, and so is text starting with `=`. The change tag is read again right before the
+is refused, and so is text that starts with `=`, `+`, `-` or `@`, which could be read as a
+formula. One kind of text with `+` in front is let through: a plain phone number, `+` and then 7 to
+15 digits with only single spaces, dots, hyphens and one pair of parentheses between them. It is
+sent with an apostrophe in front, the mark for text, so it is never worked out. The change tag is read again right before the
 `PATCH`; if it moved, nothing is written and the change stays pending. Microsoft Graph has no
 conditional write: an edit in that last moment is overwritten. A marker row in `_alephgrid`
 follows the write in its own request.

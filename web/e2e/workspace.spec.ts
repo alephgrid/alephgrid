@@ -2,7 +2,7 @@
 // grid (resizable, collapsible, maximizable, closable), with their state kept across reloads.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, moreTool } from "./server";
+import { Server, moreTool, menuItem } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -61,7 +61,7 @@ test("the explorer lists the workbook's objects, opens them, and stays open acro
 
   // Closed again from the View menu.
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("menuitemradio", { name: /Explorer/ }).click();
+  await page.getByRole("menuitemcheckbox", { name: /Explorer/ }).click();
   await expect(explorer(page)).toBeHidden();
 });
 
@@ -212,7 +212,7 @@ test("at phone width every menu stays reachable and the page does not scroll sid
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
   // The theme and history stay available from the menus when their top-bar buttons hide.
   await menu("View");
-  await expect(page.getByRole("menuitemradio", { name: /Dark theme/ })).toBeVisible();
+  await expect(await menuItem(page, /Dark theme/)).toBeVisible();
 });
 
 test("the hub shows each workbook's compute, with sleeping as a normal state", async ({ page }) => {
@@ -251,12 +251,12 @@ test("the toolbar appears once the first table opens, and its buttons do not mov
   });
   await page.goto(`${server.url}/w/${wb}`);
   await expect.poll(() => held.size).toBeGreaterThan(0);
-  const analyze = page.getByRole("button", { name: "Analyze", exact: true });
-  await expect(analyze).toBeHidden();
+  const pivot = page.getByRole("button", { name: "Pivot table", exact: true });
+  await expect(pivot).toBeHidden();
   release();
-  await expect(analyze).toBeVisible();
-  const at = await analyze.boundingBox();
+  await expect(pivot).toBeVisible();
+  const at = await pivot.boundingBox();
   // The Table's rows have arrived: the first cell under its header has its value.
   await expect(page.getByRole("grid", { name: "Sheet t" }).getByRole("gridcell", { selected: true })).toHaveText("1");
-  expect(await analyze.boundingBox()).toEqual(at);
+  expect(await pivot.boundingBox()).toEqual(at);
 });

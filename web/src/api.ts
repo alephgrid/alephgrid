@@ -318,11 +318,13 @@ export function stageUpload(
  *  Keep in step with the reads (`(false, _)`) of classify() in crates/alephgrid-server/src/ws.rs. */
 const READS = new Set<OpName>([
   "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch", "sheet_table_fetch",
+  "calculation", "book_links",
+  "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "pivot_columns", "pivot_items", "pivot_rows",
   "view_records", "area_read", "area_stats", "area_edge",
   "analyze", "analyses", "replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
-  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
-  "sheet_cell_detail", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
-  "xlsx_compatibility", "drill", "sheet_column_texts", "sheet_range_values", "sheet_numbers",
+  "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_cells", "chart_templates", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_format_preview", "sheet_cell_styles", "sheet_shows", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",
+  "sheet_cell_detail", "sheet_formula_steps", "sheet_checks", "sheet_special", "sheet_region", "sheet_check_formula", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula",
+  "xlsx_compatibility", "drill", "sheet_column_texts", "sheet_range_values", "sheet_range_colors", "sort_lists", "sheet_numbers",
   // The assistant: never kept, or a message would be answered twice.
   "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
   // Writes a file to download but changes no data: never kept and resent after a reconnect.
@@ -403,6 +405,8 @@ export class Rpc {
   /** Not reconnecting until `reconnectNow` (the workbook was paused while idle). */
   private paused = false;
   session = 0;
+  /** The revision of the latest change this page made: the number of its step to undo. */
+  made = 0;
   /** Revisions announced so far; a skip makes the client refresh (see `RevisionTracker`). */
   readonly revisions = new RevisionTracker();
   private greeted = false;
@@ -655,7 +659,7 @@ export class Rpc {
     if (!p) return;
     this.pending.delete(msg.id);
     if (msg.ok) {
-      if (p.mutation) this.lostChange = false;
+      if (p.mutation) { this.lostChange = false; if (typeof msg.revision === "number") this.made = Math.max(this.made, msg.revision); }
       p.resolve(msg.result);
       this.notifySave();
       return;

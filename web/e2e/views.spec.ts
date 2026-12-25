@@ -42,7 +42,7 @@ test("save a view, reload, re-apply it, and snapshot it", async ({ page }) => {
   await page.getByRole("menuitem", { name: "Hide column", exact: true }).click();
 
   // Save it.
-  await menuCommand(page, "Data", "Saved views…");
+  await menuCommand(page, "View", "Saved views");
   await page.getByRole("menuitem", { name: "Save view as…" }).click();
   await page.getByRole("dialog", { name: "Save view" }).getByLabel("View name").fill("Positive");
   await page.getByRole("dialog", { name: "Save view" }).getByRole("button", { name: "Save view" }).click();
@@ -60,10 +60,10 @@ test("save a view, reload, re-apply it, and snapshot it", async ({ page }) => {
   // Cleared, the saved view brings the filter back.
   await page.getByRole("button", { name: "Clear filter" }).click();
   await expect(page.locator(".footer")).toContainText(/(^|\D)3 rows/);
-  await menuCommand(page, "Data", "Saved views…");
+  await menuCommand(page, "View", "Saved views");
   await page.getByRole("menuitem", { name: "Positive" }).click();
   await expect(page.locator(".footer")).toContainText("2 of 3 rows");
-  await menuCommand(page, "Data", "Saved views…");
+  await menuCommand(page, "View", "Saved views");
   await expect(page.getByRole("menuitem", { name: "✓ Positive" })).toBeVisible();
 
   // Snapshot.

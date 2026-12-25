@@ -61,7 +61,7 @@ pub fn spec(op: &Op) -> OpSpec {
 
 /// Destructive operations: they drop structure. Everything else is graded by its capabilities.
 fn destructive(op: &Op) -> bool {
-    matches!(op, Op::DropTable { .. } | Op::DropColumn { .. } | Op::SheetDelete { .. })
+    matches!(op, Op::DropTable { .. } | Op::TableToRange { .. } | Op::DropColumn { .. } | Op::SheetDelete { .. } | Op::UnprotectSheet { .. } | Op::SetWorkbookStructure { .. })
 }
 
 /// Operations of the built-in assistant: they spend a person's own key and act for them, so
@@ -73,7 +73,7 @@ fn person_only(op: &Op) -> bool {
 fn risk_of(op: &Op, caps: &[Cap]) -> Risk {
     if destructive(op) {
         Risk::Destructive
-    } else if caps.iter().any(|c| matches!(c, Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook | Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide)) {
+    } else if caps.iter().any(|c| matches!(c, Cap::Comment | Cap::Edit | Cap::Publish | Cap::CreateWorkbook | Cap::DeleteWorkbook | Cap::Purge | Cap::ManageMembers | Cap::ManageSpace | Cap::ChooseCompute | Cap::Decide)) {
         Risk::Write
     } else {
         Risk::Read
@@ -98,6 +98,7 @@ pub fn authorize(ctx: &OpCtx, op: &Op) -> anyhow::Result<OpSpec> {
     if person_only(op) {
         crate::governance::assistant::person(ctx.principal)?;
     }
+    crate::auth::sharelinks::refuse_op(ctx.principal, op, s.caps)?;
     if let Some(cap) = s.caps.iter().find(|c| !ctx.space.allows(ctx.role, **c)) {
         // Not a matter of roles: this window was opened without the local session.
         if matches!(ctx.principal, Principal::LocalReader) {

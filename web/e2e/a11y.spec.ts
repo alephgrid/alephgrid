@@ -84,9 +84,11 @@ test("keyboard focus is visible and Tab can leave the grid", async ({ page }) =>
     for (let i = 0; i < d.length; i += 4) if (d[i] === r && d[i + 1] === gr && d[i + 2] === b) n++;
     return n;
   });
-  // The Table's source stands between them.
+  // The Table's source, and the button that opens the formula bar to more lines, stand between them.
   await page.keyboard.press("Tab");
   await expect(page.getByRole("group", { name: "Source of this table" }).getByRole("button")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Show more lines of the formula bar" })).toBeFocused();
   await page.waitForTimeout(100);
   const without = await painted();
   await page.keyboard.press("Tab");

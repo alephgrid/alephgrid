@@ -5,8 +5,8 @@
 // statistics use the cells' values, not their display; locale and time zone do not change
 // explicit formats.
 
-import { expect, test, type Page } from "@playwright/test";
-import { Server, menuCommand, type WsClient, moreTool } from "./server";
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { Server, menuCommand, menuItem, type WsClient, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -50,16 +50,22 @@ async function persisted(ws: WsClient): Promise<unknown> {
   };
 }
 
-type Outcome = "dialog" | "menu" | "find" | "analyze" | "functions" | "sql" | "summarize" | "download" | "file" | "toast" | "explorer" | "theme" | "rules" | "trace";
+type Outcome = "dialog" | "menu" | "find" | "analyze" | "functions" | "sql" | "summarize" | "download" | "file" | "toast" | "explorer" | "theme" | "rules" | "trace" | "audit" | "window" | "zoom";
+
+/** The panels that audit formulas. */
+const AUDIT = /^(Evaluate formula|Watch cells|Possible mistakes|Go to special)$/;
 
 /** Run `act` and report what it visibly did. */
 async function outcome(page: Page, act: () => Promise<void>): Promise<Outcome | "nothing"> {
   const download = page.waitForEvent("download", { timeout: 4_000 }).then(() => "download" as const).catch(() => null);
   const chooser = page.waitForEvent("filechooser", { timeout: 4_000 }).then(() => "file" as const).catch(() => null);
+  const popup = page.waitForEvent("popup", { timeout: 4_000 }).then(async (w) => { await w.close(); return "window" as const; }).catch(() => null);
   const explorerBefore = await page.getByRole("navigation", { name: "Workbook explorer" }).isVisible().catch(() => false);
   // The appearance button names the chosen theme (System may look the same as Light).
   const theme = () => page.getByRole("button", { name: /^Appearance:/ }).first().getAttribute("aria-label");
   const themeBefore = await theme();
+  const zoom = () => page.getByRole("button", { name: /^Zoom/ }).last().textContent();
+  const zoomBefore = await zoom();
   const toastsBefore = await page.locator(".toast").count();
   await act();
   const seen = async (): Promise<Outcome | null> => {
@@ -68,8 +74,9 @@ async function outcome(page: Page, act: () => Promise<void>): Promise<Outcome | 
     if (await page.getByRole("search").isVisible().catch(() => false)) return "find";
     if (await page.getByRole("complementary", { name: "Analyze" }).isVisible().catch(() => false)) return "analyze";
     if (await page.getByRole("complementary", { name: "Summarize" }).isVisible().catch(() => false)) return "summarize";
-    if (await page.getByRole("complementary", { name: "Cell rules" }).isVisible().catch(() => false)) return "rules";
-    if (await page.getByRole("complementary", { name: "Trace" }).isVisible().catch(() => false)) return "trace";
+    if (await page.getByRole("complementary", { name: /^(Conditional formatting|Data validation|Lock cells)$/ }).isVisible().catch(() => false)) return "rules";
+    if (await page.getByRole("complementary", { name: "Trace cells" }).isVisible().catch(() => false)) return "trace";
+    if (await page.getByRole("complementary", { name: AUDIT }).isVisible().catch(() => false)) return "audit";
     if (await page.getByRole("button", { name: "Close custom functions" }).isVisible().catch(() => false)) return "functions";
     if (await page.getByRole("combobox", { name: "SQL query" }).isVisible().catch(() => false)) return "sql";
     if (await page.getByRole("navigation", { name: "Workbook explorer" }).isVisible().catch(() => false) !== explorerBefore) return "explorer";
@@ -79,11 +86,13 @@ async function outcome(page: Page, act: () => Promise<void>): Promise<Outcome | 
   // A toast alone counts only when nothing else (a download, a surface) follows it.
   const started = Date.now();
   for (;;) {
-    const other = await Promise.race([download, chooser, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
+    const other = await Promise.race([download, chooser, popup, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
     if (other) return other;
     const s = await seen();
     if (s) return s;
     if (Date.now() - started > 1_500 && await page.locator(".toast").count() > toastsBefore) return "toast";
+    // The zoom itself, when no message says it.
+    if (Date.now() - started > 1_500 && await zoom() !== zoomBefore) return "zoom";
     if (Date.now() - started > 4_000) return "nothing";
   }
 }
@@ -96,76 +105,111 @@ async function closeAll(page: Page): Promise<void> {
     await page.keyboard.press("Escape");
     await page.waitForTimeout(50);
   }
-  for (const name of ["Close Analyze", "Close Summarize", "Close Cell rules", "Close Trace", "Close custom functions", "Close SQL panel"]) {
+  for (const name of ["Close Analyze", "Close Summarize", "Close Conditional formatting", "Close Data validation", "Close Lock cells", "Close Trace cells", "Close Evaluate formula", "Close Watch cells", "Close Possible mistakes", "Close Go to special", "Close custom functions", "Close SQL panel"]) {
     const b = page.getByRole("button", { name });
     if (await b.isVisible().catch(() => false)) await b.click();
   }
   await page.locator(".toast").evaluateAll((ts) => ts.forEach((t) => t.remove()));
 }
 
-/** The menu bar's items: label, disabled reason (or null). */
-async function menuItems(page: Page, menu: string): Promise<{ label: string; reason: string | null }[]> {
-  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: menu, exact: true }).click();
-  const items = page.getByRole("menu", { name: menu }).getByRole("menuitem").or(page.getByRole("menu", { name: menu }).getByRole("menuitemradio"));
+/** The items of one open menu: label, disabled reason (or null). */
+async function itemsOf(menu: Locator): Promise<{ label: string; reason: string | null; more: boolean }[]> {
   const out = [];
-  for (const item of await items.all()) {
+  for (const item of await menu.locator("[role=menuitem], [role=menuitemradio], [role=menuitemcheckbox]").all()) {
     const label = ((await item.getAttribute("aria-checked")) === "true" ? "✓ " : "") + (await item.locator("span").first().textContent())!.trim();
     const disabled = (await item.getAttribute("aria-disabled")) === "true" || await item.isDisabled();
-    out.push({ label, reason: disabled ? ((await item.getAttribute("title")) ?? "").trim() : null });
+    out.push({ label, reason: disabled ? ((await item.getAttribute("title")) ?? "").trim() : null, more: (await item.getAttribute("aria-haspopup")) === "menu" });
+  }
+  return out;
+}
+
+/** The menu bar's items, those of its submenus included. */
+async function menuItems(page: Page, menu: string): Promise<{ label: string; reason: string | null; under?: string }[]> {
+  await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: menu, exact: true }).click();
+  const top = page.getByRole("menu", { name: menu, exact: true }), side = page.locator(".menu-side"), out = [];
+  const items = await itemsOf(top);
+  // A menu that has to be read through is a menu too long.
+  expect(items.length, `${menu} has ${items.length} rows`).toBeLessThanOrEqual(20);
+  for (const item of items) {
+    if (!item.more || item.reason !== null) { out.push(item); continue; }
+    await top.locator('[aria-haspopup="menu"]').filter({ has: page.getByText(item.label, { exact: true }) }).focus();
+    await page.keyboard.press("ArrowRight");
+    out.push(...(await itemsOf(side)).map((i) => ({ ...i, under: item.label })));
+    await page.keyboard.press("ArrowLeft");
+    await expect(side).toHaveCount(0);
   }
   await page.keyboard.press("Escape");
   return out;
 }
 
-/** Run the item of `menu` whose label is exactly `label`. */
-async function runItem(page: Page, menu: string, label: string): Promise<void> {
+/** Run the item of `menu` whose label is exactly `label`; `under` is the submenu it stands in. */
+async function runItem(page: Page, menu: string, label: string, under?: string): Promise<void> {
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: menu, exact: true }).click();
-  await page.getByRole("menu", { name: menu }).locator("[role=menuitem], [role=menuitemradio]").filter({ has: page.getByText(label.replace(/^✓ /, ""), { exact: true }) }).click();
+  const named = (box: Locator, text: string) => box.locator("[role=menuitem], [role=menuitemradio], [role=menuitemcheckbox]").filter({ has: page.getByText(text.replace(/^✓ /, ""), { exact: true }) });
+  const top = page.getByRole("menu", { name: menu, exact: true });
+  if (under) await named(top, under).click();
+  await named(under ? page.locator(".menu-side") : top, label).click();
 }
 
-const MENUS = ["File", "Edit", "View", "Insert", "Format", "Sheet", "Data", "Tools", "Help"];
+const MENUS = ["File", "Edit", "View", "Insert", "Format", "Sheet", "Formulas", "Data", "Tools", "Help"];
 
 // What each command that opens a tool does (by hand, from DESIGN.md). Commands that change
 // the workbook on purpose are checked in the apply / undo / reload test below; "All workbooks"
 // leaves the workbook and is covered by e2e/savestate.spec.ts.
 const OPENS: Record<string, Outcome> = {
-  "Get data…": "dialog", "Rename workbook…": "dialog",
+  "Get data…": "dialog", "Rename workbook…": "dialog", "Print…": "dialog",
   "Export CSV": "download", "Export CSV for Excel or Sheets": "download", "Export Parquet": "download", "Export Arrow": "download",
   "Export JSON lines": "download",
   // A workbook with tables gets its compatibility notes first (tables are not sheets in .xlsx).
-  "Export Sheets as .xlsx": "dialog", "Export Excel workbook (.xlsx), all sheets": "dialog", "Export OpenDocument (.ods), all sheets": "dialog",
+  "Export Excel workbook (.xlsx), all sheets": "dialog", "Export OpenDocument (.ods), all sheets": "dialog",
   // Paste special opens its menu: it applies to cells copied here and to other apps' clipboard.
   "Paste special…": "menu", "Go to…": "dialog", "Find…": "find", "Find and replace…": "find",
-  "Zoom in": "toast", "Zoom out": "toast", "Actual size (100%)": "toast", "Explorer": "explorer", "Saved views…": "menu",
+  "Zoom in": "toast", "Zoom out": "toast", "Actual size (100%)": "toast", "Explorer": "explorer", "Saved views": "menu",
   "Light theme": "theme", "Dark theme": "theme", "System theme": "theme",
-  "Column…": "dialog", "Named range…": "dialog", "Table from SQL query…": "sql",
-  "Format table…": "dialog", "Color rules…": "rules", "Allowed values…": "rules", "Lock cells…": "rules", "Remove duplicates…": "dialog", "Split text to columns…": "dialog",
-  "Column in the table…": "dialog", "Add column…": "dialog", "Format columns of the table…": "dialog",
-  "Rename table…": "dialog", "Copy table as plain cells…": "dialog", "Delete table…": "dialog", "Connected tables…": "dialog",
-  "Trace cells": "trace", "Picture over the cells…": "file", "Picture in the cell…": "file", "Sparklines…": "dialog", "Link…": "dialog",
-  "Note on the cell…": "dialog", "Goal seek…": "dialog",
+  "Table…": "dialog", "Named ranges…": "dialog", "Table from SQL query…": "sql",
+  "Conditional formatting…": "rules", "Data validation…": "rules", "Lock cells…": "rules", "Protect sheet…": "dialog", "Protect workbook…": "dialog", "Save a version…": "dialog", "Versions": "dialog", "New from template…": "dialog", "Save as template…": "dialog", "Remove duplicates…": "dialog", "Split text to columns…": "dialog",
+  "Column in the table…": "dialog", "Add column…": "dialog", "Column formats…": "dialog",
+  "Slicer…": "dialog", "Format as table…": "dialog", "Convert to range…": "dialog",
+  "Rename table…": "dialog", "Copy table as ordinary cells…": "dialog", "Delete table…": "dialog", "Connected tables": "dialog",
+  "Trace cells": "trace", "Evaluate formula": "audit", "Watch cells": "audit", "Possible mistakes": "audit", "Go to special…": "audit", "Picture over the cells…": "file", "Picture in the cell…": "file", "Sparklines…": "dialog", "Link…": "dialog",
+  "Note…": "dialog", "Comment…": "dialog", "Goal seek…": "dialog", "Subtotals…": "dialog", "Consolidate…": "dialog", "Advanced filter…": "dialog",
+  "Insert cells…": "dialog", "Delete cells…": "dialog", "Pivot table…": "dialog", "Icon…": "dialog", "Symbol…": "dialog",
+  "Format cells…": "dialog", "Cell styles…": "dialog", "Sort…": "dialog", "Calculation options…": "dialog", "Links to other workbooks…": "dialog",
+  "Zoom to selection": "zoom", "New window": "window", "View side by side": "window",
+  // Nothing here to refresh, to circle or to recalculate: each says so.
+  "Refresh all": "toast", "Circle values that are not allowed": "toast", "Calculate now": "toast", "Calculate sheet": "toast",
+  // With nothing typed beside data, flash fill says what it needs.
+  "Flash fill": "toast", "Solver…": "dialog", "Data table…": "dialog", "Scenarios…": "dialog", "Forecast sheet…": "dialog",
   "Summarize…": "summarize",
-  "Filter…": "dialog", "Analyze…": "analyze", "Dashboards…": "dialog", "Data tools…": "dialog",
-  "SQL workspace": "sql", "Custom functions…": "functions", "Change history…": "dialog", "Compute and size…": "dialog",
+  "Filter…": "dialog", "Analyze…": "analyze", "Dashboards": "dialog", "Data tools…": "dialog",
+  "SQL workspace": "sql", "Custom functions": "functions", "Change history": "dialog", "Compute and size…": "dialog",
   "Evidence pack…": "dialog",
-  "Rename sheet…": "dialog", "Unhide sheet…": "toast", "Tab color…": "dialog", "Download all sheets (.xlsx)": "dialog", "Download all sheets (.ods)": "dialog", "Delete sheet…": "dialog",
+  "Rename sheet…": "dialog", "Unhide sheet…": "toast", "Tab color…": "dialog", "Delete sheet…": "dialog",
   "Row height…": "dialog", "Column width…": "dialog",
   // Linked tables: the test server has no connection, so "Link a table…" says so in a toast.
   "Link a table…": "toast", "Linked tables…": "dialog",
-  "Command palette": "dialog", "Formula help": "dialog", "Keyboard shortcuts": "dialog", "Tips for this workbook": "dialog",
+  "Command palette": "dialog", "Function help": "dialog", "Keyboard shortcuts": "dialog", "Tips for this workbook": "dialog",
   // The guided tour's card is a non-modal dialog; Escape (closeAll) ends the tour.
   "Take the tour": "dialog",
 };
-const CHANGES = new Set(["New sheet", "Sheet", "Sample: US flights", "Bold", "Italic", "Underline", "Number: 1,234.56", "Percent: 12.35%",
+const CHANGES = new Set(["Total row on or off", "Banded rows on or off", "New sheet", "Sheet", "Sample: US flights", "Bold", "Italic", "Underline", "Number: 1,234.56", "Percent: 12.35%",
   "Currency: $1,234.56", "Date: 2026-11-01", "General number format", "Merge cells", "Merge and center", "Merge each row", "Unmerge cells",
   "Format painter", "Clear formatting", "Unfreeze columns", "Unfreeze rows", "All workbooks", "Chart",
-  "Duplicate sheet", "Move sheet left", "Move sheet right", "Hide sheet", "Convert to table", "Fit column width",
+  "Duplicate sheet", "Move sheet left", "Move sheet right", "Hide sheet", "Turn sheet into a table", "Fit column width",
   // How the sheet is shown, not what is in it.
-  "Show formulas",
+  "Show formulas", "Page-break preview", "Mark possible mistakes",
+  // The same, each with its own test: e2e/viewoptions.spec.ts and e2e/formatcells.spec.ts.
+  "Full screen", "Split into four panes", "Split left and right", "Split top and bottom", "R1C1 references", "Gridlines", "Row and column headings", "Calculate automatically",
+  // They write in the selected cells or put something on the sheet: e2e/clipboard.spec.ts and e2e/insert.spec.ts.
+  "Paste values", "Checkbox", "Text box",
+  // Page setup, kept with the sheet: e2e/print.spec.ts.
+  "Set print area", "Cut", "Copy", "Paste", "Clear contents", "Select all", "Show comments", "Strikethrough", "Auto-fit row height",
+  "Rectangle", "Rounded rectangle", "Ellipse", "Line", "Arrow", "Callout", "Insert table rows above", "Delete table rows", "Insert row above", "Insert row below", "Insert column left", "Insert column right",
+  "Sum", "Average", "Count numbers", "Count all", "Min", "Max", "Clear print area", "Page break above row", "Page break left of column", "Remove page break above row", "Remove page break left of column",
   "Hide row", "Unhide rows", "Hide column", "Unhide columns", "Group rows", "Group columns"]);
 /** Cell formats behind "More tools". */
-const FORMATS = new Set(["Clear formatting", "Strikethrough", "Vertical alignment", "Wrap text"]);
-const label = (l: string) => l.replace(/^✓ /, "").replace(/^Freeze (columns|rows) .*/, "Freeze $1");
+const FORMATS = new Set(["Clear formatting", "Strikethrough", "Vertical alignment", "Wrap text", "Text color", "Fill color", "Alignment"]);
+const label = (l: string) => l.replace(/^✓ /, "").replace(/^Freeze (columns|rows) .*/, "Freeze $1").replace(/^(Set print area) to .*|^((?:Remove p|P)age break (?:above row|left of column)) .*/, "$1$2");
 CHANGES.add("Freeze columns").add("Freeze rows");
 
 test("U.T05: every visible menu and toolbar command works or says why; tools leave the workbook unchanged", async ({ page }) => {
@@ -197,7 +241,7 @@ test("U.T05: every visible menu and toolbar command works or says why; tools lea
     if (tab.source === "^t") await expect(tools.getByRole("button", { name: "Filter", exact: true })).toBeEnabled();
     for (const menu of MENUS) {
       for (const item of await menuItems(page, menu)) {
-        const key = label(item.label);
+        const key = item.under === "Export" ? `Export ${item.label}` : label(item.label);
         if (item.reason !== null) {
           if (!item.reason) problems.push(`${tab.source} ${menu} › ${item.label}: disabled without a reason`);
           continue;
@@ -208,13 +252,13 @@ test("U.T05: every visible menu and toolbar command works or says why; tools lea
         if (/^Undo\b/.test(key)) {
           // Undo is the workbook's own, in a Table and in cells alike. It takes back the last
           // change (the two values set above), and Redo, now offered, puts it back.
-          await undoAndRedo(() => runItem(page, menu, item.label), () => menuCommand(page, menu, /^Redo/));
+          await undoAndRedo(() => runItem(page, menu, item.label, item.under), () => menuCommand(page, menu, /^Redo/));
           continue;
         }
         if (/^Redo\b/.test(key)) { problems.push(`${tab.source} ${menu} › ${item.label}: there is nothing to redo`); continue; }
         const want = OPENS[key];
         if (!want) { problems.push(`${tab.source} ${menu} › ${item.label}: not in the inventory`); continue; }
-        const got = await outcome(page, () => runItem(page, menu, item.label));
+        const got = await outcome(page, () => runItem(page, menu, item.label, item.under));
         if (got !== want) problems.push(`${tab.source} ${menu} › ${item.label}: expected ${want}, got ${got}`);
         await closeAll(page);
       }
@@ -224,7 +268,7 @@ test("U.T05: every visible menu and toolbar command works or says why; tools lea
       "Explorer": "explorer", "Get data": "dialog", "Filter": "dialog", "Sort": "menu", "Find": "find", "Names": "dialog",
       // The Table group, while the active cell is in a Table: its name (a menu), and its two tools.
       "Table t": "menu", "Add column": "dialog", "Summarize": "summarize",
-      "Analyze": "analyze", "SQL": "sql", "Custom functions": "functions", "Export": "menu",
+      "AutoSum": "menu", "Pivot table": "dialog", "SQL": "sql", "Custom functions": "functions", "Export": "menu",
     };
     for (const button of await tools.getByRole("button").all()) {
       if (!(await button.isVisible())) continue;
@@ -345,7 +389,7 @@ test.describe("in another locale and time zone", () => {
     // Merge B1:C1 and freeze the first column, then reload: all of it is kept.
     await select(page, 0, 1);
     await page.keyboard.press("Shift+ArrowRight");
-    await runItem(page, "Format", "Merge cells");
+    await runItem(page, "Format", "Merge cells", "Merge");
     await select(page, 0, 0);
     await menuCommand(page, "View", /^Freeze columns A–A/);
     await expect.poll(async () => (await ws.call<{ frozen_columns?: number }[]>("sheets"))[0].frozen_columns ?? 0).toBe(1);
@@ -421,7 +465,7 @@ test("U.T05: context menus give a reason for every disabled command; sheet const
   await page.getByRole("tab", { name: /^one/ }).click();
   await expect(page.getByRole("grid", { name: "Sheet one" })).toBeVisible();
   await page.locator(".grid-scroller").click({ button: "right", position: { x: 70, y: 12 } });
-  expect(await disabled()).toEqual([["Then sort by this", "Sort by another column first"], ["Hide column", "The last visible column stays"]]);
+  expect(await disabled()).toEqual([["Add to sort", "First sort by another column"], ["Hide column", "The last visible column stays"]]);
 
   // A sheet name already in use is refused with the reason; nothing changes.
   await ws.call("sheet_create", { name: "Second" });
@@ -485,16 +529,15 @@ test("U.T05: a viewer sees which commands their role does not allow, and why", a
     await expect(file.getByRole("menuitem", { name })).toHaveAttribute("aria-disabled", "true");
     await expect(file.getByRole("menuitem", { name })).toHaveAccessibleDescription("View only");
   }
-  await expect(file.getByRole("menuitem", { name: /^Export Excel workbook/ })).not.toHaveAttribute("aria-disabled", "true");
+  await expect(await menuItem(vic, /^Excel workbook/)).not.toHaveAttribute("aria-disabled", "true");
   await vic.keyboard.press("Escape");
   await vic.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Format", exact: true }).click();
   await expect(vic.getByRole("menu", { name: "Format" }).getByRole("menuitem", { name: /^Bold/ })).toHaveAccessibleDescription("View only");
   await vic.keyboard.press("Escape");
   const tools = vic.getByRole("toolbar", { name: "Workbook tools" });
-  await expect(tools.getByRole("button", { name: "Get data" })).toBeDisabled();
-  await expect(tools.getByRole("button", { name: "Get data" })).toHaveAccessibleDescription("View only");
-  await tools.getByRole("button", { name: "More tools" }).click();
-  await expect(vic.getByRole("group", { name: "More tools" }).getByRole("button", { name: "Find", exact: true })).toBeEnabled();
+  // What changes the workbook is not in the row (the menus say why); what a viewer can use is.
+  await expect(tools.getByRole("button", { name: "Get data" })).toBeHidden();
+  await expect(tools.getByRole("button", { name: "Find", exact: true })).toBeEnabled();
   await vic.context().close();
 });
 
@@ -504,9 +547,9 @@ test("U.T05: Analyze in a workbook without tables says what it needs", async ({ 
   ws.close();
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /^S/ }).click();
-  await page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", { name: "Analyze" }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const pane = page.getByRole("complementary", { name: "Analyze" });
-  await expect(pane.getByRole("status")).toHaveText("Analyze summarizes tables, and this workbook has none yet. Import a file, or turn a sheet into a table from its tab menu (Convert to table).");
+  await expect(pane.getByRole("status")).toHaveText("Analyze summarizes tables, and this workbook has none yet. Import a file, or turn a sheet into a table from its tab menu (Turn sheet into a table).");
   // Nothing to run against: Run is not offered.
   await expect(pane.getByRole("button", { name: "Run", exact: true })).toHaveCount(0);
 });

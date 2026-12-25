@@ -1,5 +1,6 @@
 #![deny(missing_docs)]
 
+mod area_format;
 mod autofill;
 mod border;
 mod border_utils;
@@ -15,6 +16,7 @@ mod steps;
 mod ui;
 mod undo_redo;
 
+pub use area_format::{AreaLines, FontMore, Script, STACKED};
 pub use common::UserModel;
 
 #[cfg(test)]

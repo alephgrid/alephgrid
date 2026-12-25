@@ -25,6 +25,7 @@ mod text;
 pub(crate) mod util;
 mod xlookup;
 
+pub use extra::pivot::{PivotHook, PivotItem, PivotLookup};
 pub use extra::ExtraFunction;
 
 /// List of all implemented functions
@@ -2323,6 +2324,10 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        // The same cells of several sheets (Alephgrid patch, see `spans`)
+        if args.iter().any(|arg| crate::spans::span_of(arg).is_some()) {
+            return self.evaluate_over_sheets(kind, args, cell);
+        }
         // A union of references in a list of arguments is as good as its parts
         if args.iter().any(extra::is_union) && kind.takes_a_list() {
             return self.evaluate_function(kind, &extra::without_unions(args), cell);

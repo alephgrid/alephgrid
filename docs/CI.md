@@ -117,7 +117,11 @@ and a few must be set by the owner once.
 In the repository:
 
 * `tools/ci.sh release vX.Y.Z` releases only if the tag on GitHub names the same commit as
-  the tag in your checkout, and that commit is on `main`.
+  the tag in your checkout, and that commit is on `main`. The `release-check` job checks the
+  second part again, for a release started another way.
+* A release restores no cache that a branch's job can have written: npm packages and crates come
+  from the registries, checked against the lock files. Its test jobs share a cargo cache under the
+  pipeline's own id, and the jobs that make the published files use no cache.
 * Third-party images in the release jobs run by digest, before the registry token is given to
   docker: `tonistiigi/binfmt` (arm64 emulation) and `moby/buildkit` (the image builder). To
   update one, look up the new digest (`docker buildx imagetools inspect tonistiigi/binfmt:latest`)
@@ -127,14 +131,16 @@ In the repository:
 * npm: a version already on npm is skipped only when its `dist.integrity` equals this build's
   package (a re-run). Anything else under that name and version stops the job before the main
   `alephgrid` package is published, so it can never depend on a package someone else uploaded.
-  Reserve the platform package names before the first release.
-* PyPI: `release-pypi` installs `twine` at a pinned version (its own dependencies are not
-  pinned) and runs `twine check --strict` before uploading. A wheel already on PyPI is skipped
+  Reserve the platform package names before the first release. The main package is published only
+  once npm serves every platform package (`tools/release/npm_wait.mjs`).
+* PyPI: `release-pypi` installs `twine` and everything it depends on from
+  `tools/release/pypi-requirements.txt`, by version and hash (`--require-hashes`), and runs `twine check --strict` before uploading. A wheel already on PyPI is skipped
   only when its sha256 equals this build's (a re-run; `SOURCE_DATE_EPOCH` from the tagged commit
   makes the wheels byte-identical); any other file under that name stops the job. Update the
-  twine version in its own pull request.
+  requirements file in its own pull request.
 
-Once, by the owner (not visible in the repository):
+Once, by the owner (not visible in the repository; step by step in
+[RELEASING.md](RELEASING.md#once-who-can-release)):
 
 * CircleCI → Organization settings → Contexts → `release` → restrict it to a security group
   holding only the maintainers.

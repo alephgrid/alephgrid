@@ -21,10 +21,13 @@ use crate::{
 };
 
 mod aggregate;
+mod calendar;
 mod ets;
 mod group;
 mod operators;
+pub(crate) mod pivot;
 mod query;
+mod reference;
 mod text;
 mod xml;
 
@@ -35,16 +38,19 @@ macro_rules! extra_functions {
         pub enum ExtraFunction {
             /// `(A1,C3)`: several references in one argument. It has no name.
             Union,
+            /// `A1:B3 B2:C9`: the cells that two references have in common. It has no name.
+            Intersect,
             $($variant),+
         }
 
         impl ExtraFunction {
-            /// Every function here, without `Union`, which is not a function to its user.
+            /// Every function here, without `Union` and `Intersect`, which are operators to
+            /// their user.
             pub const ALL: &'static [ExtraFunction] = &[$(ExtraFunction::$variant),+];
 
             pub fn name(self) -> &'static str {
                 match self {
-                    ExtraFunction::Union => "",
+                    ExtraFunction::Union | ExtraFunction::Intersect => "",
                     $(ExtraFunction::$variant => $name),+
                 }
             }
@@ -52,7 +58,7 @@ macro_rules! extra_functions {
             /// The heading it is listed under.
             pub fn group(self) -> &'static str {
                 match self {
-                    ExtraFunction::Union => "",
+                    ExtraFunction::Union | ExtraFunction::Intersect => "",
                     $(ExtraFunction::$variant => $group),+
                 }
             }
@@ -63,6 +69,9 @@ macro_rules! extra_functions {
 extra_functions! {
     Aggregate, "AGGREGATE", "Mathematical and trigonometry";
     Euroconvert, "EUROCONVERT", "Engineering";
+    Imcoth, "IMCOTH", "Engineering";
+    Imlog, "IMLOG", "Engineering";
+    Imtanh, "IMTANH", "Engineering";
     Groupby, "GROUPBY", "Lookup and reference";
     Pivotby, "PIVOTBY", "Lookup and reference";
     Has, "HAS", "Lookup and reference";
@@ -112,6 +121,19 @@ extra_functions! {
     ToPercent, "TO_PERCENT", "Other spreadsheets";
     ToPureNumber, "TO_PURE_NUMBER", "Other spreadsheets";
     ToText, "TO_TEXT", "Other spreadsheets";
+    Percentif, "PERCENTIF", "Other spreadsheets";
+    Sparkline, "SPARKLINE", "Other spreadsheets";
+    Daysinmonth, "DAYSINMONTH", "Other spreadsheets";
+    Daysinyear, "DAYSINYEAR", "Other spreadsheets";
+    Weeksinyear, "WEEKSINYEAR", "Other spreadsheets";
+    Isleapyear, "ISLEAPYEAR", "Other spreadsheets";
+    Eastersunday, "EASTERSUNDAY", "Other spreadsheets";
+    Weeks, "WEEKS", "Other spreadsheets";
+    Months, "MONTHS", "Other spreadsheets";
+    Years, "YEARS", "Other spreadsheets";
+    Rot13, "ROT13", "Other spreadsheets";
+
+    Getpivotdata, "GETPIVOTDATA", "Lookup and reference";
 
     Webservice, "WEBSERVICE", "Not available";
     Rtd, "RTD", "Not available";
@@ -122,7 +144,6 @@ extra_functions! {
     Cubeset, "CUBESET", "Not available";
     Cubesetcount, "CUBESETCOUNT", "Not available";
     Cubevalue, "CUBEVALUE", "Not available";
-    Getpivotdata, "GETPIVOTDATA", "Not available";
     Image, "IMAGE", "Not available";
     Stockhistory, "STOCKHISTORY", "Not available";
     Translate, "TRANSLATE", "Not available";
@@ -140,7 +161,6 @@ extra_functions! {
     Importhtml, "IMPORTHTML", "Not available";
     Importrange, "IMPORTRANGE", "Not available";
     Importxml, "IMPORTXML", "Not available";
-    Sparkline, "SPARKLINE", "Not available";
 }
 
 /// How many cells the result of a function has, as far as its text tells.
@@ -177,9 +197,10 @@ impl ExtraFunction {
         Some(match self {
             Webservice => (Error::VALUE, "WEBSERVICE is not available: formulas never reach the network"),
             Importdata | Importfeed | Importhtml | Importxml | Googlefinance | Googletranslate
-            | Stockhistory | Translate | Detectlanguage | Image => {
+            | Stockhistory | Translate | Detectlanguage => {
                 (Error::NA, "Not available: formulas never reach the network")
             }
+            Image => (Error::NA, "IMAGE is not available: formulas never reach the network. Use Insert, Picture in the cell"),
             Importrange => (Error::REF, "IMPORTRANGE is not available: a formula reads only its own workbook"),
             Importtext | Importcsv => {
                 (Error::NA, "Not available: formulas never read files. Import the file as a table instead")
@@ -189,10 +210,8 @@ impl ExtraFunction {
             | Cubesetcount | Cubevalue => {
                 (Error::NAME, "Not available: there is no connection to a data cube")
             }
-            Getpivotdata => (Error::REF, "GETPIVOTDATA is not available: use PIVOTBY, GROUPBY or SUMIFS"),
             Call | RegisterId => (Error::NA, "Not available: formulas never run code of other programs"),
             Fieldvalue | Entity => (Error::VALUE, "Not available: cells hold plain values, not records"),
-            Sparkline => (Error::NA, "SPARKLINE is not available: add a chart instead"),
             _ => return None,
         })
     }
@@ -205,7 +224,11 @@ impl ExtraFunction {
             Aggregate => index < 2,
             Bahttext | Dbcs | Jis | Euroconvert | Epochtodate => true,
             Filterxml | Split | Isemail | Isurl | Isdate => true,
+            Imcoth | Imlog | Imtanh | Rot13 | Daysinmonth | Daysinyear | Weeksinyear
+            | Isleapyear | Eastersunday | Weeks | Months | Years => true,
+            Percentif => index == 1,
             Marginoferror => index == 1,
+            Getpivotdata => index != 1,
             Join => index == 0,
             _ => false,
         }
@@ -223,7 +246,9 @@ impl ExtraFunction {
             Dbcs | Jis | Bahttext | Formatnumber | Add | Minus | Multiply | Divide | Pow
             | Uminus | Uplus | UnaryPercent | Eq | Ne | Gt | Gte | Lt | Lte | Isbetween
             | Isdate | Isemail | Isurl | Regexmatch | Epochtodate | ToDate | ToDollars
-            | ToPercent | ToPureNumber | ToText | Euroconvert => Shape::Arguments(0),
+            | ToPercent | ToPureNumber | ToText | Euroconvert | Imcoth | Imlog | Imtanh | Rot13
+            | Daysinmonth | Daysinyear | Weeksinyear | Isleapyear | Eastersunday | Weeks
+            | Months | Years => Shape::Arguments(0),
             _ => Shape::One,
         }
     }
@@ -271,7 +296,7 @@ impl Function {
         ) || matches!(self.english_name().as_str(), "STDEV" | "STDEV.S" | "STDEV.P" | "STDEVP")
     }
 
-    fn english_name(&self) -> String {
+    pub(crate) fn english_name(&self) -> String {
         self.to_localized_name(crate::language::get_default_language())
     }
 }
@@ -280,7 +305,12 @@ pub(crate) fn is_union(node: &Node) -> bool {
     matches!(node, Node::FunctionKind { kind: Function::Extra(ExtraFunction::Union), .. })
 }
 
-/// Whether a node can be one of the references of a union.
+/// Whether a node is the cells that two references have in common.
+pub(crate) fn is_intersection(node: &Node) -> bool {
+    matches!(node, Node::FunctionKind { kind: Function::Extra(ExtraFunction::Intersect), .. })
+}
+
+/// Whether a node can be one of the references of a union or an intersection.
 pub(crate) fn can_be_a_reference(node: &Node) -> bool {
     match node {
         Node::ReferenceKind { .. }
@@ -295,6 +325,7 @@ pub(crate) fn can_be_a_reference(node: &Node) -> bool {
                 kind,
                 Function::Offset | Function::Indirect | Function::Index | Function::Choose
             ) || is_union(node)
+                || is_intersection(node)
         }
         _ => false,
     }
@@ -356,7 +387,10 @@ impl<'a> Model<'a> {
         }
         use ExtraFunction::*;
         match kind {
+            // Brackets around the cells in common
+            Union if args.len() == 1 => self.evaluate_node_with_reference(&args[0], cell),
             Union => fail(Error::VALUE, cell, "Several references cannot be used as one value"),
+            Intersect => self.cells_in_common(args, cell),
             Aggregate => self.fn_aggregate(args, cell),
             Groupby => self.fn_groupby(args, cell),
             Pivotby => self.fn_pivotby(args, cell),
@@ -399,6 +433,18 @@ impl<'a> Model<'a> {
                 _ => CalcResult::new_args_number_error(cell),
             },
             ToText => self.fn_to_text(args, cell),
+            Percentif => self.fn_percentif(args, cell),
+            Sparkline => self.fn_sparkline(args, cell),
+            Imcoth => self.fn_imcoth(args, cell),
+            Imlog => self.fn_imlog(args, cell),
+            Imtanh => self.fn_imtanh(args, cell),
+            Daysinmonth | Daysinyear | Weeksinyear | Isleapyear => {
+                self.fn_about_a_date(kind, args, cell)
+            }
+            Eastersunday => self.fn_eastersunday(args, cell),
+            Weeks | Months | Years => self.fn_between_dates(kind, args, cell),
+            Rot13 => self.fn_rot13(args, cell),
+            Getpivotdata => self.fn_getpivotdata(args, cell),
             // The functions that `refusal` answers for
             _ => fail(Error::NA, cell, "Not available"),
         }

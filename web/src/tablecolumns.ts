@@ -4,13 +4,14 @@
 
 import { isMac } from "./commands";
 import type { Rpc } from "./api";
+import type { ColorChoice } from "./filtercolors";
 import { filterPopup, sortPhrase } from "./filterpopup";
 import { formatCount, formatStat, formatValue, isNumericKind, rawText } from "./format";
 import { features } from "./features";
 import { columnLabelDialog, labelName, labelOf, tableLabelsDialog } from "./labels";
 import type { CellValue, Column, ColumnLabel, Filter, FilterOp, ViewSpec } from "./protocol";
 import type { TableArea } from "./sheetmodel";
-import { confirmDialog, el, formDialog, openModal, refusal, toast, toastError, type MenuItem } from "./ui";
+import { confirmDialog, el, formDialog, openModal, refusal, toast, toastError, type MenuItem, type ToastAction, wrong } from "./ui";
 
 const FILTER_OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
   { value: "eq", label: "is equal to", needsValue: true },
@@ -60,9 +61,12 @@ export interface TableColumnsHost {
   labels: { get(): ColumnLabel[]; set(all: ColumnLabel[]): void };
   setView(area: TableArea, view: Pick<ViewSpec, "sort" | "filters">): Promise<void>;
   hide(column: number): Promise<void>;
+  /** The colours the Table's rules give a column. */
+  colors?(area: TableArea, column: string): Promise<ColorChoice[]>;
   /** A column was added: show the Table as it is now and select it. */
   added(table: string, column: string): Promise<void>;
-  undo(): void;
+  /** The Undo of a message about the change just made. */
+  back(): ToastAction;
   busy(message: string | null): void;
   focus(): void;
 }
@@ -86,7 +90,7 @@ export class TableColumns {
     const items: MenuItem[] = [
       { label: up, icon: "arrowUp", disabled: viewer, action: () => set({ sort: [{ column: col.name, desc: false }] }) },
       { label: down, icon: "arrowDown", disabled: viewer, action: () => set({ sort: [{ column: col.name, desc: true }] }) },
-      { label: "Then sort by this", disabled: viewer || (!sort.length ? "Sort by another column first" : sort.some((s) => s.column === col.name) && "Already in the sort"),
+      { label: "Add to sort", disabled: viewer || (!sort.length ? "First sort by another column" : sort.some((s) => s.column === col.name) && "Already in the sort"),
         action: () => set({ sort: [...sort, { column: col.name, desc: false }] }) },
       ...(sort.length ? [{ label: "Clear sort", disabled: viewer, action: () => set({ sort: [] }) }] : []),
       "sep",
@@ -110,7 +114,7 @@ export class TableColumns {
           const all = await columnLabelDialog(this.host.workbook, area.name, col.name, current);
           if (all) labels.set(all);
         } },
-      { label: "Labels of this Table…", action: () => tableLabelsDialog(this.host.workbook, area.name, area.info.columns.map((x) => x.name), labels.get(), editor, (all) => labels.set(all)) }] : []),
+      { label: "Labels of this table…", action: () => tableLabelsDialog(this.host.workbook, area.name, area.info.columns.map((x) => x.name), labels.get(), editor, (all) => labels.set(all)) }] : []),
       "sep",
       { label: "Hide column", disabled: viewer || (area.info.columns.length <= 1 && "The last visible column stays"), action: () => void this.host.hide(c) },
       { label: "Add column…", icon: "columnPlus", disabled: locked, action: () => void this.addDialog(area) },
@@ -130,6 +134,7 @@ export class TableColumns {
       values: (spec, column, search) => this.host.rpc.call("column_values", { spec, column, search, limit: 500 }),
       apply: (spec) => this.host.setView(area, spec),
       conditions: FILTER_OPS,
+      colors: this.host.colors && (() => this.host.colors!(area, col.name)),
       show: (v) => area.shown(v, col),
       help: `Cell references like B2 point to the rows you see. ${area.name}[${col.name}] always includes every row.`,
     }, { focus: () => this.host.focus() });
@@ -149,17 +154,17 @@ export class TableColumns {
 
   async addDialog(area: TableArea, preset: { name?: string; type?: string; formula?: string } = {}): Promise<void> {
     const cols = area.info.columns;
-    const example = cols.find((c) => isNumericKind(c.kind))?.name ?? cols[0]?.name ?? "column";
+    const numbers = cols.filter((c) => isNumericKind(c.kind) && !/(^|_)id$/i.test(c.name)), example = (numbers[0] ?? cols[0])?.name ?? "column";
     const v = await formDialog(`Add column to ${area.name}`, [
       { name: "name", label: "Name", placeholder: "new_column", value: preset.name },
       { name: "type", label: "Type", type: "select", value: preset.type ?? "sheet", options: COLUMN_TYPES },
-      { name: "formula", label: "Formula (for formula columns)", mono: true, value: preset.formula, placeholder: `=IF([@${example}] > 100, "large", "small")`,
-        hint: "[@Column] is this row's value, for example =ROUND([@price]*1.2, 2) or =IFERROR([@revenue]/[@units], \"\"). An SQL expression looks like =upper([origin]) || '-' || [dest]." },
+      { name: "formula", label: "Formula", mono: true, value: preset.formula, placeholder: `=IF([@${example}] > 100, "large", "small")`,
+        hint: `[@${example}] is the value in the same row, for example =${numbers.length > 1 ? `[@${numbers[0].name}]*[@${numbers[1].name}]` : `ROUND([@${example}]*1.2, 2)`}.` },
     ], "Add column", async (vals) => {
       const name = vals.name.trim();
-      if (!name) return "Give the column a name";
+      if (!name) return wrong("name", "Give the column a name.");
       const computed = vals.type === "formula" || vals.type === "sheet";
-      if (computed && !vals.formula.trim()) return "Write a formula";
+      if (computed && !vals.formula.trim()) return wrong("formula", "Write a formula.");
       return refusal(async () => {
         await this.host.room(area);
         return computed
@@ -168,7 +173,7 @@ export class TableColumns {
       });
     });
     if (!v) return;
-    toast(`Added column ${v.name.trim()}`, "success", 5000, { label: "Undo", run: this.host.undo });
+    toast(`Column “${v.name.trim()}” added.`, "success", 5000, this.host.back());
     await this.host.added(area.name, v.name.trim());
   }
 
@@ -184,7 +189,7 @@ export class TableColumns {
     try {
       await this.host.rpc.call("convert_to_values", { table: area.name, name: col.name });
       await this.host.added(area.name, col.name);
-      toast(`${col.name} holds values now and no longer follows other columns`, "success", 4000, { label: "Undo", run: this.host.undo });
+      toast(`${col.name} holds values now and no longer follows other columns`, "success", 4000, this.host.back());
     } catch (e) {
       toastError(e);
     } finally {

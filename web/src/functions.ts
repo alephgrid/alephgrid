@@ -43,64 +43,92 @@ export function exampleCall(f: WorkbookFunction, equals: boolean): string | unde
   return `${equals ? "=" : ""}${f.name}(${t.arguments.map(arg).join(", ")}) → ${describeValue(t.expected)}`;
 }
 
-/** Suggest active workbook functions without changing the expression evaluator. */
-export function functionCompletion(input: HTMLInputElement, rpc: Rpc, engine: () => FunctionKind): () => void {
+/** What a formula can name besides functions: the tables, and the one whose rows it is written for. */
+export interface FormulaTables { all(): { name: string; columns: { name: string }[] }[]; own(): { name: string; columns: { name: string }[] } | null }
+/** Offered before the others that begin the same. */
+const COMMON = ["SUM", "AVERAGE", "COUNT", "COUNTA", "IF", "MAX", "MIN", "ROUND", "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF", "IFERROR", "IFS", "XLOOKUP", "VLOOKUP", "INDEX", "MATCH", "AND", "OR", "NOT", "TODAY", "NOW", "DATE", "YEAR", "MONTH", "TEXT", "TRIM", "LEFT", "RIGHT", "MID", "LEN", "CONCAT", "TEXTJOIN", "FILTER", "SORT", "UNIQUE", "SUMPRODUCT", "SUBTOTAL"];
+const rank = (name: string) => { const i = COMMON.indexOf(name); return i < 0 ? COMMON.length : i; };
+interface Suggestion { insert: string; name: string; rest: string; says: string; example?: string }
+
+/** Suggest functions, tables and columns without changing the expression evaluator. */
+export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine: () => FunctionKind, tables: FormulaTables): () => void {
   let functions: WorkbookFunction[] = [];
   let disposed = false;
-  let matches: { name: string; help: string; example?: string }[] = [];
+  let matches: Suggestion[] = [];
+  let typed = 0, chosen = 0, moved = false;
   const help = el("div", { class: "function-completion", role: "region", "aria-label": "Function suggestions", hidden: true });
 
-  const signature = (f: WorkbookFunction) => {
-    const d = inUse(f);
-    return `${f.name}(${argumentsOf(d).join(", ")})${d.documentation ? ` — ${d.documentation}` : ""}`;
+  const line = (s: Suggestion) => [el("span", { class: "function-signature" }, el("strong", {}, s.name), s.rest), s.says ? el("span", { class: "function-says" }, s.says) : null];
+  const choose = (i: number) => {
+    chosen = i;
+    [...help.querySelectorAll<HTMLElement>("button")].forEach((b, j) => { b.toggleAttribute("data-chosen", i === j); if (i === j && moved) b.scrollIntoView({ block: "nearest" }); });
   };
-  const exampleOf = (f: WorkbookFunction): string | undefined => {
-    const call = exampleCall(f, engine() === "formula");
-    return call && `Example: ${call}`;
+  const insert = (s: Suggestion) => {
+    const end = input.selectionStart ?? input.value.length;
+    // A bracket that is there already is not written twice.
+    const more = s.insert.endsWith("]") && input.value[end] === "]" ? 1 : 0;
+    input.setRangeText(s.insert, end - typed, end + more, "end");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
   };
-  /** "NAME(arguments) — what it does", the second part quieter. */
-  const line = (s: string) => {
-    const at = s.indexOf(" — ");
-    return at < 0 ? [s] : [el("span", { class: "function-signature" }, s.slice(0, at)), el("span", { class: "muted" }, s.slice(at))];
+  /** Columns after `sales[`, or after `[` and `[@` where a formula is written for a table's rows. */
+  const columns = (text: string): Suggestion[] | null => {
+    const m = /(?:(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))?\[(@?)((?:'.|[^'[\]])*)$/u.exec(text);
+    if (!m) return null;
+    const table = m[1] ? tables.all().find((t) => t.name.toLowerCase() === m[1].toLowerCase()) : tables.own();
+    if (!table) return null;
+    const part = m[3].toLowerCase();
+    typed = m[3].length;
+    return table.columns.filter((c) => c.name.toLowerCase().includes(part)).sort((a, b) => Number(b.name.toLowerCase().startsWith(part)) - Number(a.name.toLowerCase().startsWith(part)))
+      .slice(0, 100).map((c) => ({ insert: `${c.name.replace(/['[\]#@]/g, "'$&")}]`, name: c.name, rest: "", says: "" }));
   };
-  const update = () => {
+  const update = (e?: Event) => {
+    // Why the formula was refused is read first; the help comes back with the next change.
+    if (e?.type !== "input" && input.getAttribute("aria-invalid") === "true") { matches = []; help.hidden = true; return; }
     const text = input.value.slice(0, input.selectionStart ?? input.value.length);
-    // Do not offer functions while entering ordinary text or quoted formula literals.
-    let quote = "";
-    for (let i = 0; i < text.length; i++) {
-      const c = text[i];
-      if (quote && c === quote && text[i + 1] === quote) { i++; continue; }
-      if (quote && c === quote) quote = "";
-      else if (!quote && (c === '"' || c === "'")) quote = c;
+    moved = false;
+    const cell = engine() === "formula";
+    const named = text.startsWith("=") ? columns(text) : null;
+    let current: Suggestion | undefined;
+    if (named) matches = named;
+    else {
+      // Do not offer functions while entering ordinary text or quoted formula literals.
+      let quote = "";
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote && c === quote && text[i + 1] === quote) { i++; continue; }
+        if (quote && c === quote) quote = "";
+        else if (!quote && (c === '"' || c === "'")) quote = c;
+      }
+      if ((cell && !text.startsWith("=")) || quote) { matches = []; help.hidden = true; return; }
+      const word = text.match(/([\p{L}_][\p{L}\p{N}_.]*)$/u)?.[1] ?? "", prefix = word.toUpperCase();
+      typed = word.length;
+      // Cells call functions of every language; a SQL expression calls SQL and Python ones.
+      const active = functions.filter((f) => cell || inUse(f).kind !== "formula").map((f): Suggestion => {
+        const d = inUse(f), call = exampleCall(f, cell);
+        return { insert: `${f.name}(`, name: f.name, rest: `(${argumentsOf(d).join(", ")})`, says: d.documentation ?? "", ...(call ? { example: `Example: ${call}` } : {}) };
+      });
+      if (cell) {
+        const custom = new Set(active.map((f) => f.name));
+        active.push(...builtinFunctions.filter((f) => !custom.has(f.name)).map((f) => ({ insert: `${f.name}(`, name: f.name, rest: f.signature!.slice(f.signature!.indexOf("(")), says: `${f.summary.replace(/\.$/, "")}.` }))
+          .sort((a, b) => rank(a.name) - rank(b.name)));
+      }
+      const own = cell && prefix ? tables.all().filter((t) => /^[\p{L}_][\p{L}\p{N}_.]*$/u.test(t.name) && t.name.toUpperCase().startsWith(prefix)).map((t): Suggestion => ({ insert: `${t.name}[`, name: t.name, rest: "", says: "Table. Choose a column next." })) : [];
+      matches = prefix ? [...active.filter((f) => f.name.startsWith(prefix)).slice(0, 8), ...own.slice(0, 4)] : [];
+      const call = text.match(/([A-Za-z_][A-Za-z_0-9.]*)\([^()]*$/)?.[1]?.toUpperCase();
+      current = active.find((f) => f.name === call);
     }
-    if ((engine() === "formula" && !text.startsWith("=")) || quote) { matches = []; help.hidden = true; return; }
-    const prefix = text.match(/([A-Za-z_][A-Za-z_0-9.]*)$/)?.[1]?.toUpperCase();
-    // Cells call functions of every language; a SQL expression calls SQL and Python ones.
-    const active = functions.filter(f => engine() === "formula" || inUse(f).kind !== "formula")
-      .map((f): { name: string; help: string; example?: string } => ({ name: f.name, help: signature(f), example: exampleOf(f) }));
-    if (engine() === "formula") {
-      const custom = new Set(active.map(f => f.name));
-      active.push(...builtinFunctions.filter(f => !custom.has(f.name)).map(f => ({ name: f.name, help: `${f.signature} — ${f.summary}` })));
-    }
-    matches = prefix ? active.filter(f => f.name.startsWith(prefix)).slice(0, 8) : [];
-    const call = text.match(/([A-Za-z_][A-Za-z_0-9]*)\([^()]*$/)?.[1]?.toUpperCase();
-    const current = active.find(f => f.name === call);
-    const insert = (f: { name: string }) => {
-      const end = input.selectionStart ?? input.value.length;
-      input.setRangeText(`${f.name}(`, end - (prefix?.length ?? 0), end, "end");
-      update(); input.focus();
-    };
-    help.replaceChildren(...matches.map(f => el("button", { type: "button", class: "btn", onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: () => insert(f) }, ...line(f.help))));
-    if (current) help.append(el("p", {}, ...line(current.help)), ...(current.example ? [el("p", { class: "function-example" }, current.example)] : []));
+    help.replaceChildren(...matches.map((s) => el("button", { type: "button", tabindex: "-1", class: "btn", onmousedown: (x: MouseEvent) => x.preventDefault(), onclick: () => insert(s) }, ...line(s))));
+    if (current) help.append(el("p", {}, ...line(current)), ...(current.example ? [el("p", { class: "function-example" }, current.example)] : []));
+    if (matches.length) choose(0);
     help.hidden = !matches.length && !current;
     // Argument help alone is not interactive: let clicks reach the grid for reference picking.
     help.classList.toggle("help-only", !matches.length);
     // In a cell the suggestions hang under it, inside the grid.
     if (input.classList.contains("grid-editor") && !help.hidden) {
       const room = input.parentElement!, below = input.offsetTop + input.offsetHeight + 4;
-      // On the cell's left edge, or on its right one when there is no room.
-      const left = input.offsetLeft + help.offsetWidth + 8 <= room.clientWidth ? input.offsetLeft : input.offsetLeft + input.offsetWidth - help.offsetWidth;
-      help.style.left = `${Math.max(8, left)}px`;
+      // On the cell's left edge, moved left only as far as the window needs.
+      help.style.left = `${Math.max(8, Math.min(input.offsetLeft, room.clientWidth - help.offsetWidth - 8))}px`;
       help.style.top = `${below + help.offsetHeight > room.clientHeight ? Math.max(8, input.offsetTop - help.offsetHeight - 4) : below}px`;
     }
   };
@@ -110,11 +138,14 @@ export function functionCompletion(input: HTMLInputElement, rpc: Rpc, engine: ()
     catch { /* The workbook already displays connection errors. */ }
   };
   const key = (e: KeyboardEvent) => {
-    if (e.key === "Tab" && matches.length && !e.shiftKey && !help.hidden) {
-      e.preventDefault(); e.stopImmediatePropagation(); help.querySelector<HTMLButtonElement>("button")!.click();
-    } else if (e.key === "Escape" && !help.hidden) {
-      e.preventDefault(); e.stopImmediatePropagation(); help.hidden = true;
+    if (help.hidden || e.isComposing) return;
+    const take = () => { e.preventDefault(); e.stopImmediatePropagation(); };
+    if (matches.length && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") { take(); moved = true; choose((chosen + (e.key === "ArrowDown" ? 1 : matches.length - 1)) % matches.length); return; }
+      // Enter saves the cell, unless a suggestion was gone to.
+      if (e.key === "Tab" || (e.key === "Enter" && moved)) { take(); insert(matches[chosen]); return; }
     }
+    if (e.key === "Escape") { take(); help.hidden = true; }
   };
   const blur = () => { help.hidden = true; };
   input.addEventListener("focus", focus); input.addEventListener("input", update);

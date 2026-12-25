@@ -1,8 +1,14 @@
 //! S.04: find and replace in sheets. Matches are cells whose shown value (or formula, when
-//! asked) contains the text, or equals it with `whole`; found in row then column order.
+//! asked) contains the text, or equals it with `whole`; found in row then column order. The
+//! text may be a pattern: with wildcards, or a regular expression.
 //! Replacing writes every changed cell in one edit, so it is one undo step.
 
+use std::cmp::Ordering;
+
 use anyhow::{anyhow, bail, Result};
+use ironcalc::base::cell::CellValue;
+use ironcalc::base::types::CellType;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -24,15 +30,87 @@ pub struct SheetSearch {
     #[serde(default)]
     #[ts(optional, as = "Option<bool>")]
     pub formulas: bool,
+    /// `*` stands for any text, `?` for one character; `~` before one of them (or before
+    /// another `~`) means the character itself.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub wildcards: bool,
+    /// The text is a regular expression, and `$1` in a replacement is its first group.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub regex: bool,
+}
+
+/// Longest pattern, and the most memory a compiled one takes. The matching itself takes time
+/// in proportion to the text, whatever the pattern.
+const MAX_PATTERN: usize = 1_000;
+const MAX_COMPILED: usize = 1 << 20;
+
+/// A search made ready to look at many cells.
+struct Finder<'a> {
+    search: &'a SheetSearch,
+    pattern: Option<Regex>,
+}
+
+impl Finder<'_> {
+    fn hits(&self, cell: &str) -> bool {
+        let s = self.search;
+        if s.text.is_empty() {
+            return false;
+        }
+        if let Some(p) = &self.pattern {
+            return p.find_iter(cell).any(|m| !m.is_empty());
+        }
+        let (c, t) = if s.match_case { (cell.to_string(), s.text.clone()) } else { (cell.to_lowercase(), s.text.to_lowercase()) };
+        if s.whole { c == t } else { c.contains(&t) }
+    }
+
+    /// The cell's text with what was found replaced.
+    fn replace(&self, input: &str, with: &str) -> String {
+        let s = self.search;
+        match &self.pattern {
+            Some(p) if s.regex => p.replace_all(input, with).into_owned(),
+            _ if s.whole => with.to_string(),
+            // One match runs to the last place it can; the empty text after it is none.
+            Some(p) => p.replace_all(input, |c: &regex::Captures| if c[0].is_empty() { String::new() } else { with.to_string() }).into_owned(),
+            None if s.match_case => input.replace(&s.text, with),
+            None => replace_any_case(input, &s.text, with),
+        }
+    }
+}
+
+/// A text with `*`, `?` and `~` as a regular expression.
+fn wildcard_pattern(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => out.push_str(".*"),
+            '?' => out.push('.'),
+            '~' if matches!(chars.peek(), Some('*' | '?' | '~')) => out.push_str(&regex::escape(&chars.next().unwrap_or('~').to_string())),
+            c => out.push_str(&regex::escape(&c.to_string())),
+        }
+    }
+    out
 }
 
 impl SheetSearch {
-    fn hits(&self, cell: &str) -> bool {
-        if self.text.is_empty() {
-            return false;
+    fn finder(&self) -> Result<Finder<'_>> {
+        let special = self.regex || self.wildcards && self.text.contains(['*', '?', '~']);
+        if !special || self.text.is_empty() {
+            return Ok(Finder { search: self, pattern: None });
         }
-        let (c, t) = if self.match_case { (cell.to_string(), self.text.clone()) } else { (cell.to_lowercase(), self.text.to_lowercase()) };
-        if self.whole { c == t } else { c.contains(&t) }
+        if self.text.chars().count() > MAX_PATTERN {
+            bail!("a pattern to look for takes at most {MAX_PATTERN} characters");
+        }
+        let body = if self.regex { self.text.clone() } else { wildcard_pattern(&self.text) };
+        let body = if self.whole { format!("^(?:{body})$") } else { body };
+        let pattern = RegexBuilder::new(&body).case_insensitive(!self.match_case).dot_matches_new_line(!self.regex).size_limit(MAX_COMPILED).build().map_err(|e| match e {
+            regex::Error::CompiledTooBig(_) => anyhow!("this regular expression is too large"),
+            // The last line of the message says what is wrong; the others draw the place.
+            e => anyhow!("this is not a regular expression: {}", e.to_string().lines().last().unwrap_or_default().trim_start_matches("error: ")),
+        })?;
+        Ok(Finder { search: self, pattern: Some(pattern) })
     }
 }
 
@@ -83,13 +161,14 @@ impl Sheets {
     /// Every matching cell of a sheet, in row then column order (0-based).
     fn matches(&self, index: u32, search: &SheetSearch) -> Result<Vec<(u32, u32, String)>> {
         self.check_index(index)?;
+        let finder = search.finder()?;
         let m = self.model()?;
         let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         let mut out = Vec::new();
         for (row, col, _) in ws.sheet_data.cells() {
-            let input = m.get_cell_content(index, row, col).unwrap_or_default();
+            let input = self.seen_content(index, row, col);
             let probe = if search.formulas { input.clone() } else { m.get_formatted_cell_value(index, row, col).unwrap_or_default() };
-            if search.hits(&probe) {
+            if finder.hits(&probe) {
                 out.push(((row - 1) as u32, (col - 1) as u32, input));
             }
         }
@@ -126,26 +205,29 @@ impl Sheets {
     /// Replace `search.text` with `replacement` in every matching cell's input (formulas
     /// included when `search.formulas`), as one undo step. Returns how many cells changed.
     pub fn replace_all(&mut self, index: u32, search: &SheetSearch, replacement: &str) -> Result<usize> {
+        self.replace_within(index, search, replacement, None)
+    }
+
+    /// [`Sheets::replace_all`] in the cells of `area` only.
+    pub fn replace_within(&mut self, index: u32, search: &SheetSearch, replacement: &str, area: Option<super::CellArea>) -> Result<usize> {
         if search.text.is_empty() {
             bail!("say what to replace");
         }
-        let all = self.matches(index, search)?;
+        let mut all = self.matches(index, search)?;
+        if let Some(a) = area {
+            all.retain(|(r, c, _)| (a.row..a.row.saturating_add(a.rows)).contains(r) && (a.column..a.column.saturating_add(a.columns)).contains(c));
+        }
         if all.len() > MAX_BULK_CELLS {
             bail!(crate::limits::TooLarge(format!("{} cells match; at most {MAX_BULK_CELLS} can be replaced at once", all.len())));
         }
+        let finder = search.finder()?;
         let mut inputs = Vec::new();
         for (r, c, input) in all {
             // A formula is changed only when formulas were searched; otherwise its value is.
             if input.starts_with('=') && !search.formulas {
                 continue;
             }
-            let next = if search.whole {
-                replacement.to_string()
-            } else if search.match_case {
-                input.replace(&search.text, replacement)
-            } else {
-                replace_any_case(&input, &search.text, replacement)
-            };
+            let next = finder.replace(&input, replacement);
             if next != input {
                 inputs.push(SheetInput { row: r, column: c, value: next, base: None });
             }
@@ -196,69 +278,286 @@ fn replace_any_case(text: &str, find: &str, with: &str) -> String {
     out
 }
 
+/// What the rows of a range are sorted by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOn {
+    #[default]
+    Value,
+    /// The colour of the cell.
+    Fill,
+    /// The colour of its text.
+    Text,
+}
+
 /// One key of a range sort: a column of the range (0-based within it) and its direction.
-#[derive(Debug, Clone, Deserialize, Serialize, TS)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, TS)]
 pub struct SortBy {
     pub column: u32,
+    /// Largest first; for a colour, the cells that have it last.
     #[serde(default)]
     #[ts(optional, as = "Option<bool>")]
     pub desc: bool,
+    #[serde(default)]
+    #[ts(optional, as = "Option<SortOn>")]
+    pub on: SortOn,
+    /// With `fill` and `text`: the colour (`#RRGGBB`) whose cells come first. Left out: cells
+    /// without a colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub color: Option<String>,
+    /// The order of the values, such as Mon, Tue, …; others come after them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub list: Option<Vec<String>>,
+    /// `a` before `A`, where they are otherwise the same.
+    #[serde(default)]
+    #[ts(optional, as = "Option<bool>")]
+    pub match_case: bool,
+}
+
+/// Most levels of a sort, and most values of a list it goes by.
+const MAX_LEVELS: usize = 64;
+pub(crate) const MAX_LIST: usize = 1_000;
+
+/// What a cell is compared by.
+enum SortValue {
+    Num(f64),
+    Text(String),
+    Bool(bool),
+    Error,
+    Empty,
+}
+
+impl SortValue {
+    fn rank(&self) -> u8 {
+        match self {
+            SortValue::Num(_) => 0,
+            SortValue::Text(_) => 1,
+            SortValue::Bool(_) => 2,
+            SortValue::Error => 3,
+            SortValue::Empty => 4,
+        }
+    }
+
+    fn compare(&self, other: &SortValue, match_case: bool) -> Ordering {
+        match (self, other) {
+            (SortValue::Num(a), SortValue::Num(b)) => a.total_cmp(b),
+            (SortValue::Text(a), SortValue::Text(b)) => {
+                a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| if match_case { b.cmp(a) } else { Ordering::Equal })
+            }
+            (SortValue::Bool(a), SortValue::Bool(b)) => a.cmp(b),
+            _ => self.rank().cmp(&other.rank()),
+        }
+    }
+}
+
+impl SortBy {
+    /// The place of a cell in the list.
+    fn listed(&self, value: &SortValue, shown: &str) -> Option<usize> {
+        let list = self.list.as_ref()?;
+        if matches!(value, SortValue::Empty) {
+            return None;
+        }
+        let exact = list.iter().position(|v| v == shown);
+        if self.match_case { exact } else { exact.or_else(|| list.iter().position(|v| v.to_lowercase() == shown.to_lowercase())) }
+    }
+}
+
+/// What one level sees of a row.
+struct Seen {
+    value: SortValue,
+    listed: Option<usize>,
+    /// Whether it has the colour asked for.
+    colored: bool,
 }
 
 impl Sheets {
+    fn sort_value(&self, index: u32, row: i32, column: i32) -> SortValue {
+        let Ok(m) = self.model() else { return SortValue::Empty };
+        if matches!(m.get_cell_type(index, row, column), Ok(CellType::ErrorValue)) {
+            return SortValue::Error;
+        }
+        match m.get_model().get_cell_value_by_index(index, row, column) {
+            Ok(CellValue::Number(n)) => SortValue::Num(n),
+            Ok(CellValue::Boolean(b)) => SortValue::Bool(b),
+            Ok(CellValue::String(s)) if !s.is_empty() => SortValue::Text(s),
+            _ => SortValue::Empty,
+        }
+    }
+
     /// Sort the rows of `area` by `keys` (S.06), keeping a first header row when `header`,
-    /// as one undo step. Numbers sort before text, empty cells last. Ranges holding formulas
-    /// are refused: their references would point at other cells once rows move.
+    /// as one undo step. Numbers sort before text, empty cells last, and equal rows keep their
+    /// order. Formulas and formats move with their row.
     pub fn sort_range(&mut self, index: u32, area: super::CellArea, keys: &[SortBy], header: bool) -> Result<()> {
         self.check_index(index)?;
         area.check("sort")?;
         if keys.is_empty() || keys.iter().any(|k| k.column >= area.columns) {
             bail!("sort by one or more columns of the range");
         }
-        let m = self.model()?;
-        let start = area.row + u32::from(header);
-        // Each row keeps where it came from: formulas move with their row and their
-        // relative references are rewritten as a copy to the new row would (S.06). Keys
-        // are values: a formula sorts by what it shows.
-        let mut rows: Vec<(u32, Vec<String>, Vec<String>)> = Vec::new();
-        for r in start..area.row + area.rows {
-            let (mut inputs, mut keys) = (Vec::new(), Vec::new());
-            for c in area.column..area.column + area.columns {
-                let (row, col) = (r as i32 + 1, c as i32 + 1);
-                let input = m.get_cell_content(index, row, col).unwrap_or_default();
-                keys.push(if input.starts_with('=') { m.get_formatted_cell_value(index, row, col).unwrap_or_default().replace(',', "") } else { input.clone() });
-                inputs.push(input);
-            }
-            rows.push((r, inputs, keys));
+        if keys.len() > MAX_LEVELS || keys.iter().any(|k| k.list.as_ref().is_some_and(|l| l.len() > MAX_LIST)) {
+            bail!("a sort takes at most {MAX_LEVELS} levels, and a list {MAX_LIST} values");
         }
-        #[derive(PartialEq, PartialOrd)]
-        enum Key { Num(f64), Text(String), Empty }
-        let key = |s: &str| if s.is_empty() { Key::Empty } else if let Ok(n) = s.parse::<f64>() { Key::Num(n) } else { Key::Text(s.to_lowercase()) };
+        let start = area.row + u32::from(header);
+        if start + 1 >= area.row + area.rows {
+            return Ok(()); // One row, or none, is in order.
+        }
+        let body = super::CellArea { row: start, rows: area.row + area.rows - start, ..area };
+        self.carry_values(index, body, body, crate::sheetlabels::Along::Rows)?;
+        let styles = self.style_grid(index, &body)?;
+        #[allow(clippy::type_complexity)]
+        let mut rows: Vec<(u32, Vec<(String, bool)>, Vec<Seen>)> = Vec::new();
+        {
+            let m = self.model()?;
+            for dr in 0..body.rows {
+                let row = (body.row + dr) as i32 + 1;
+                let inputs = (0..body.columns)
+                    .map(|dc| {
+                        let column = (body.column + dc) as i32 + 1;
+                        let text = matches!(m.get_cell_type(index, row, column), Ok(CellType::Text));
+                        let input = m.get_cell_content(index, row, column).unwrap_or_default();
+                        let text = text && !input.is_empty() && !input.starts_with('=');
+                        (input, text)
+                    })
+                    .collect();
+                let seen = keys
+                    .iter()
+                    .map(|k| {
+                        let column = (body.column + k.column) as i32 + 1;
+                        let value = self.sort_value(index, row, column);
+                        let listed = k.list.is_some().then(|| m.get_formatted_cell_value(index, row, column).unwrap_or_default()).and_then(|t| k.listed(&value, &t));
+                        let look = &styles[dr as usize][k.column as usize];
+                        let color = match k.on {
+                            SortOn::Fill => super::format::rgb(&look.fill.color),
+                            _ => super::format::rgb(&look.font.color).filter(|c| c != "#000000"),
+                        };
+                        Seen { value, listed, colored: color == k.color.as_ref().map(|c| c.to_uppercase()) }
+                    })
+                    .collect();
+                rows.push((body.row + dr, inputs, seen));
+            }
+        }
         rows.sort_by(|(_, _, a), (_, _, b)| {
-            for k in keys {
-                let (x, y) = (key(&a[k.column as usize]), key(&b[k.column as usize]));
-                let ord = match (&x, &y) {
-                    (Key::Empty, Key::Empty) => std::cmp::Ordering::Equal,
-                    (Key::Empty, _) => return std::cmp::Ordering::Greater,
-                    (_, Key::Empty) => return std::cmp::Ordering::Less,
-                    _ => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+            for ((k, x), y) in keys.iter().zip(a).zip(b) {
+                let ord = if k.on != SortOn::Value {
+                    y.colored.cmp(&x.colored)
+                } else {
+                    // Empty cells are last either way.
+                    match (matches!(x.value, SortValue::Empty), matches!(y.value, SortValue::Empty)) {
+                        (true, true) => continue,
+                        (true, false) => return Ordering::Greater,
+                        (false, true) => return Ordering::Less,
+                        _ => {}
+                    }
+                    match (x.listed, y.listed) {
+                        (Some(i), Some(j)) => i.cmp(&j),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        _ => x.value.compare(&y.value, k.match_case),
+                    }
                 };
                 let ord = if k.desc { ord.reverse() } else { ord };
-                if ord != std::cmp::Ordering::Equal {
+                if ord != Ordering::Equal {
                     return ord;
                 }
             }
-            std::cmp::Ordering::Equal
+            Ordering::Equal
         });
+        // Formulas move with their row, and their relative references are rewritten as a copy
+        // to the new row would.
         let mut inputs = Vec::new();
+        let mut looks = Vec::with_capacity(rows.len());
         for (i, (from, row, _)) in rows.into_iter().enumerate() {
             let to = start + i as u32;
-            for (j, v) in row.into_iter().enumerate() {
+            looks.push(styles[(from - start) as usize].clone());
+            for (j, (v, text)) in row.into_iter().enumerate() {
                 let column = area.column + j as u32;
                 let value = if v.starts_with('=') && from != to { self.translate(&v, (from, column), (index, to, column))? } else { v };
-                inputs.push(SheetInput { row: to, column, value, base: None });
+                inputs.push((SheetInput { row: to, column, value, base: None }, text));
             }
         }
-        self.set(index, &inputs)
+        // Formats are written only when they differ from row to row.
+        let plain = looks.windows(2).all(|w| w[0] == w[1]);
+        self.write(index, inputs, (!plain).then_some((body, looks)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sheets::{CellArea, StylePatch};
+
+    fn search(text: &str) -> SheetSearch {
+        SheetSearch { text: text.into(), wildcards: true, ..Default::default() }
+    }
+
+    #[test]
+    fn wildcards_stand_for_text_and_a_tilde_for_themselves() {
+        let hits = |s: &SheetSearch, cell: &str| s.finder().unwrap().hits(cell);
+        assert!(hits(&search("b*k"), "a Black cat") && !hits(&search("b*k"), "blue"));
+        assert!(hits(&search("gr?y"), "grey") && !hits(&search("gr?y"), "gry"));
+        assert!(hits(&search("what~?"), "What?") && !hits(&search("what~?"), "whats"));
+        assert!(hits(&search("~~*"), "a ~ b") && !hits(&search("~~*"), "a b"));
+        assert!(hits(&search("1.5"), "1.5") && !hits(&search("1.5"), "125"), "a point is a point");
+        let whole = SheetSearch { whole: true, ..search("a*") };
+        assert!(hits(&whole, "Abc") && !hits(&whole, "bac"));
+        // Without wildcards the characters are themselves.
+        let plain = SheetSearch { text: "a*".into(), ..Default::default() };
+        assert!(hits(&plain, "ba*") && !hits(&plain, "abc"));
+        assert_eq!(search("b*k").finder().unwrap().replace("a black cat", "red"), "a red cat");
+        assert_eq!(search("*").finder().unwrap().replace("all", "$1"), "$1", "a replacement is taken as it is");
+    }
+
+    #[test]
+    fn regular_expressions_find_and_replace_with_groups() {
+        let s = SheetSearch { text: r"(\d+)-(\d+)".into(), regex: true, ..Default::default() };
+        let f = s.finder().unwrap();
+        assert!(f.hits("tel 12-34") && !f.hits("tel 1234"));
+        assert_eq!(f.replace("tel 12-34", "$2/$1"), "tel 34/12");
+        let bad = SheetSearch { text: "(".into(), regex: true, ..Default::default() }.finder().err().unwrap().to_string();
+        assert!(bad.starts_with("this is not a regular expression: ") && !bad.contains('\n'), "{bad}");
+        assert!(SheetSearch { text: "x{1000}{1000}{1000}".into(), regex: true, ..Default::default() }.finder().is_err(), "too large");
+        assert!(!SheetSearch { text: "z*".into(), regex: true, ..Default::default() }.finder().unwrap().hits("abc"), "an empty match is none");
+    }
+
+    fn column(values: &[&str]) -> Sheets {
+        let mut s = Sheets::from_bytes(None).unwrap();
+        s.create("S").unwrap();
+        s.set(0, &values.iter().enumerate().map(|(r, v)| SheetInput { row: r as u32, column: 0, value: v.to_string(), base: None }).collect::<Vec<_>>()).unwrap();
+        s
+    }
+    fn shown(s: &Sheets, n: u32) -> Vec<String> {
+        (1..=n as i32).map(|r| s.model().unwrap().get_formatted_cell_value(0, r, 1).unwrap()).collect()
+    }
+    fn all(n: u32) -> CellArea {
+        CellArea { row: 0, column: 0, rows: n, columns: 1 }
+    }
+
+    #[test]
+    fn a_sort_goes_by_a_list_by_case_and_by_colour() {
+        let mut s = column(&["Wed", "other", "mon", "", "Tue"]);
+        let list = Some(["Mon", "Tue", "Wed"].map(String::from).to_vec());
+        s.sort_range(0, all(5), &[SortBy { list: list.clone(), ..Default::default() }], false).unwrap();
+        assert_eq!(shown(&s, 5), ["mon", "Tue", "Wed", "other", ""]);
+        s.sort_range(0, all(5), &[SortBy { list, desc: true, ..Default::default() }], false).unwrap();
+        assert_eq!(shown(&s, 5), ["other", "Wed", "Tue", "mon", ""]);
+
+        let mut s = column(&["B", "a", "A", "b", "TRUE", "3"]);
+        s.sort_range(0, all(6), &[SortBy { match_case: true, ..Default::default() }], false).unwrap();
+        assert_eq!(shown(&s, 6), ["3", "a", "A", "b", "B", "TRUE"]);
+
+        let mut s = column(&["1", "2", "3", "4"]);
+        let paint = |s: &mut Sheets, row: u32, fill: &str| s.set_style(0, CellArea { row, column: 0, rows: 1, columns: 1 }, &StylePatch { fill: Some(fill.into()), ..Default::default() }).unwrap();
+        paint(&mut s, 1, "#FFCC00");
+        paint(&mut s, 3, "#FFCC00");
+        let by = |desc| [SortBy { on: SortOn::Fill, color: Some("#ffcc00".into()), desc, ..Default::default() }];
+        s.sort_range(0, all(4), &by(false), false).unwrap();
+        assert_eq!(shown(&s, 4), ["2", "4", "1", "3"]);
+        let fill = |s: &Sheets, r: i32| super::super::format::rgb(&s.model().unwrap().get_cell_style(0, r, 1).unwrap().fill.color);
+        assert_eq!([1, 2, 3, 4].map(|r| fill(&s, r).is_some()), [true, true, false, false], "the colour moves with the row");
+        s.sort_range(0, all(4), &by(true), false).unwrap();
+        assert_eq!(shown(&s, 4), ["1", "3", "2", "4"]);
+        assert!(s.undo().unwrap());
+        assert_eq!((shown(&s, 4), fill(&s, 1).is_some()), (["2", "4", "1", "3"].map(String::from).to_vec(), true));
     }
 }

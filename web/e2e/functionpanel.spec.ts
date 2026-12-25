@@ -4,7 +4,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test } from "@playwright/test";
-import { openFunctions, pick, Server } from "./server";
+import { openFunctions, pick, Server, menuCommand } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -50,7 +50,7 @@ test("the panel docks beside the grid, resizes, keeps its draft and runs only on
   await expect(panel.locator(".fn-tests-out")).toHaveText("Changed since the last run.");
 
   // Opening Analyze closes the panel; reopening it brings the draft back.
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   await expect(panel).toHaveCount(0);
   await openFunctions(page);
   await expect(page.getByRole("complementary", { name: "Analyze" })).toHaveCount(0);

@@ -34,7 +34,8 @@
   --dur-enter: 200ms;
 }
 
-:root {
+/* Paper is light in both themes (print/). */
+:root, .print-paper {
   /* Surfaces */
   --surface: #FFFFFF;
   --head: #F7F8F9;
@@ -91,16 +92,22 @@
   --grid-formula-bg: #FAFBFB;
   --grid-comment: #5C6268;
   --table-head: #EDF6F3;
+  /* A Table's stronger header, and every other record of a banded one. */
+  --table-head-strong: #CDE6DC;
+  --table-band: #F5F7F8;
   --sel-fill: rgba(4, 120, 87, 0.08);
-  /* References in formulas, and chart series. The series go emerald, blue, amber, rose,
-     teal, olive, brown, slate. 8 to 15 are a second tone, 16 to 19 a third. Bars and areas also
-     carry a texture and lines a dash (charts.ts), so no series is told by its colour alone. */
-  --reference-0: #0E7490; --reference-1: #7C3AED; --reference-2: #BE185D; --reference-3: #4D7C0F;
-  --chart-0: #008567; --chart-1: #2878C8; --chart-2: #C47919; --chart-3: #CB5265;
+  /* References in formulas (teal, slate, red, green; not blue, which is the agent's), and chart
+     series. The first eight series go emerald, blue, slate,
+     teal, deep green, grey, navy and leaf; the rest are more of them. Neighbours in the list are
+     told apart with full colour vision and with red-green colour blindness (docs/DESIGN.md). There is no purple and no
+     orange. Bars and areas also carry a texture, lines a dash and points a shape (charts.ts), so
+     no series is told by its colour alone. */
+  --reference-0: #0E7490; --reference-1: #475569; --reference-2: #8B1A1A; --reference-3: #4D7C0F;
+  --chart-0: #008567; --chart-1: #2878C8; --chart-2: #C47919; --chart-3: #C2362B;
   --chart-4: #168B98; --chart-5: #718832; --chart-6: #A05C38; --chart-7: #526A7A;
-  --chart-8: #003D2F; --chart-9: #134E94; --chart-10: #795934; --chart-11: #9A3F50;
-  --chart-12: #056D7F; --chart-13: #384400; --chart-14: #5C1D00; --chart-15: #3B2D6D;
-  --chart-16: #619676; --chart-17: #0091EF; --chart-18: #920158; --chart-19: #8776B1;
+  --chart-8: #003D2F; --chart-9: #134E94; --chart-10: #795934; --chart-11: #8E2F2A;
+  --chart-12: #056D7F; --chart-13: #384400; --chart-14: #5C1D00; --chart-15: #33475B;
+  --chart-16: #619676; --chart-17: #0091EF; --chart-18: #5A5A5A; --chart-19: #7A6A00;
   --shadow-sm: 0 1px 2px rgba(16, 24, 32, 0.06);
   --shadow: 0 12px 32px -8px rgba(16, 24, 32, 0.18), 0 2px 6px -1px rgba(16, 24, 32, 0.06);
   /* Names the older screens use */
@@ -159,13 +166,15 @@
   --grid-formula-bg: #121314;
   --grid-comment: #A8AEB5;
   --table-head: #14231E;
+  --table-head-strong: #1F3D32;
+  --table-band: #17191B;
   --sel-fill: rgba(52, 195, 143, 0.12);
-  --reference-0: #4FC3D9; --reference-1: #B79CF5; --reference-2: #F07AA6; --reference-3: #9BC75A;
-  --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #F18A9A;
+  --reference-0: #4FC3D9; --reference-1: #B4C2CF; --reference-2: #E5564A; --reference-3: #9BC75A;
+  --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #EF6B5E;
   --chart-4: #58C8D0; --chart-5: #B7CF70; --chart-6: #DBA080; --chart-7: #A3BBCB;
-  --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #E0687F;
-  --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #725CA4;
-  --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #B5407C; --chart-19: #AD91D2;
+  --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #D9574C;
+  --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #CEDDE6;
+  --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #BDBDBD; --chart-19: #C9B458;
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
   --shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.35);
   --canvas: #0D0E0F;
@@ -225,13 +234,15 @@
     --grid-formula-bg: #121314;
     --grid-comment: #A8AEB5;
     --table-head: #14231E;
+    --table-head-strong: #1F3D32;
+    --table-band: #17191B;
     --sel-fill: rgba(52, 195, 143, 0.12);
-    --reference-0: #4FC3D9; --reference-1: #B79CF5; --reference-2: #F07AA6; --reference-3: #9BC75A;
-    --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #F18A9A;
+    --reference-0: #4FC3D9; --reference-1: #B4C2CF; --reference-2: #E5564A; --reference-3: #9BC75A;
+    --chart-0: #32C99A; --chart-1: #75ADFF; --chart-2: #F1BA58; --chart-3: #EF6B5E;
     --chart-4: #58C8D0; --chart-5: #B7CF70; --chart-6: #DBA080; --chart-7: #A3BBCB;
-    --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #E0687F;
-    --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #725CA4;
-    --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #B5407C; --chart-19: #AD91D2;
+    --chart-8: #B9FBDF; --chart-9: #477FD9; --chart-10: #8C6600; --chart-11: #D9574C;
+    --chart-12: #407178; --chart-13: #D3F284; --chart-14: #F9CAB4; --chart-15: #CEDDE6;
+    --chart-16: #6FA88C; --chart-17: #005EE5; --chart-18: #BDBDBD; --chart-19: #C9B458;
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
     --shadow: 0 16px 40px -8px rgba(0, 0, 0, 0.6), 0 2px 6px rgba(0, 0, 0, 0.35);
     --canvas: #0D0E0F;
@@ -241,7 +252,7 @@
 }
 
 /* Older names, kept as aliases of the tokens above so every screen follows one palette. */
-:root {
+:root, .print-paper {
   --bg: var(--surface);
   --panel: var(--head);
   --border: var(--line);

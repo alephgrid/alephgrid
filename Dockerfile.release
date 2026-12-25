@@ -5,6 +5,8 @@
 # (Dockerfile builds from source instead, for docker compose.)
 FROM debian:bookworm-slim
 ARG TARGETARCH
+# The MCP registry checks this name before it lists the image as a way to run the server.
+LABEL io.modelcontextprotocol.server.name="dev.alephgrid/alephgrid"
 # The server runs as alephgrid (uid and gid 10001), never root. /data and /backups are created
 # and owned by it, so new named volumes mounted there are writable; a bind-mounted host
 # directory must be owned by 10001 (chown -R 10001:10001 DIR), see docs/OPERATIONS.md (9.02).

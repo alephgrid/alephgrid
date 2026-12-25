@@ -156,6 +156,24 @@ pub fn verify_rotation(body: &Value, root_public_hex: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the root signature of the `key` receipt `seq` (every `key` receipt records a rotation).
+/// `roots` holds the root keys trusted so far; a rotation of the root adds the new one.
+pub fn check_rotation_receipt(seq: u64, body: &str, roots: &mut Vec<Value>) -> Result<()> {
+    let b: Value = serde_json::from_str(body).with_context(|| format!("entry {seq}"))?;
+    let kid = b["root"]["kid"].as_str().unwrap_or("");
+    let root = roots.iter().find(|r| r["kid"] == kid).and_then(|r| r["public_key"].as_str()).ok_or_else(|| anyhow!("entry {seq}: the key rotation is signed by root key {kid:?}, which is not among the root keys known"))?;
+    verify_rotation(&b, root).with_context(|| format!("entry {seq}"))?;
+    if b["role"] == "root" {
+        roots.push(b["new"].clone());
+    }
+    Ok(())
+}
+
+/// The root keys a signed key list names: the present one and those before it.
+pub fn roots_of(list: &Value) -> Vec<Value> {
+    std::iter::once(&list["root"]).chain(list["previous"]["root"].as_array().into_iter().flatten()).filter(|r| r["public_key"].is_string()).cloned().collect()
+}
+
 fn rotation_statement(role: &str, old: &Value, new: &Value, at_ms: u64) -> String {
     format!("{ROTATION_STATEMENT}{}", sha_hex(&canonical(&json!({ "role": role, "old": old, "new": new, "at_ms": at_ms }))))
 }
@@ -319,12 +337,19 @@ mod tests {
         let before = Ledger::open(&control).unwrap();
         before.append(&store, "read", None, None, "agent:a", &json!({ "i": 1 })).unwrap();
         let old_doc = before.public();
+        let before_root = before.root_public();
         let root = before.root_public()["public_key"].as_str().unwrap().to_string();
         drop(before);
         let r = rotate(&control, &store, "receipts").unwrap();
         assert_eq!(r.kind, "key");
         let body: Value = serde_json::from_str(&r.body).unwrap();
         verify_rotation(&body, &root).unwrap();
+        let mut roots = vec![before_root.clone()];
+        check_rotation_receipt(r.seq, &r.body, &mut roots).unwrap();
+        let mut forged = body.clone();
+        forged["new"]["kid"] = json!("rcpt-forged");
+        assert!(check_rotation_receipt(r.seq, &forged.to_string(), &mut roots).is_err(), "the root did not sign this key");
+        assert!(check_rotation_receipt(r.seq, &r.body, &mut Vec::new()).is_err(), "an unknown root");
         let mut after = Ledger::open(&control).unwrap();
         assert_ne!(after.kid(), old_doc["kid"].as_str().unwrap());
         after.set_previous(previous(&store).unwrap());
@@ -343,5 +368,12 @@ mod tests {
         let mut changed = m.clone();
         changed["keys"]["evidence"]["kid"] = json!("evid-forged");
         assert!(verify_manifest(&changed, Some(&root)).is_err());
+        // After the root itself is rotated, the old root vouches for the new one.
+        drop(after);
+        let r2 = rotate(&control, &store, "root").unwrap();
+        let r3 = rotate(&control, &store, "evidence").unwrap();
+        assert!(check_rotation_receipt(r3.seq, &r3.body, &mut roots.clone()).is_err(), "the new root is not known yet");
+        check_rotation_receipt(r2.seq, &r2.body, &mut roots).unwrap();
+        check_rotation_receipt(r3.seq, &r3.body, &mut roots).unwrap();
     }
 }

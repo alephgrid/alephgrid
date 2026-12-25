@@ -1117,6 +1117,7 @@ impl<'a> Model<'a> {
     // Returns a formula as a string. Two differences with Excel:
     // - It returns the formula in English
     // - It formats the formula without spaces between elements
+    // A formula the host hides is no formula here (Alephgrid patch, see `hidden_formulas.rs`)
     pub(crate) fn fn_formulatext(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
@@ -1136,6 +1137,13 @@ impl<'a> Model<'a> {
                     error: Error::NIMPL,
                     origin: cell,
                     message: "argument must be a reference to a single cell".to_string(),
+                };
+            }
+            if self.is_formula_hidden(left.sheet, left.row, left.column) {
+                return CalcResult::Error {
+                    error: Error::NA,
+                    origin: cell,
+                    message: "The formula of this cell is hidden".to_string(),
                 };
             }
             if let Ok(Some(f)) = self.get_english_cell_formula(left.sheet, left.row, left.column) {

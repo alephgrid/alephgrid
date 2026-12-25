@@ -375,9 +375,18 @@ pub fn start(state: &Shared) -> Option<tokio::task::JoinHandle<()>> {
                 Ok(Err(e)) => tracing::warn!("making a checkpoint of the receipt log: {e:#}"),
                 Err(e) => tracing::warn!("making a checkpoint of the receipt log stopped: {e}"),
             }
-            after_checkpoint(&s).await;
+            keep_going("sending a checkpoint to witnesses and anchors", after_checkpoint(&s)).await;
         }
     }))
+}
+
+/// Run one round of a scheduled task. A panic in it (these rounds read other servers' answers)
+/// is logged and ends the round, not the task.
+async fn keep_going(what: &str, round: impl std::future::Future<Output = ()>) {
+    use futures_util::FutureExt;
+    if std::panic::AssertUnwindSafe(round).catch_unwind().await.is_err() {
+        tracing::error!("{what} stopped at an error in the program; it is tried again at the next checkpoint");
+    }
 }
 
 /// What runs after each checkpoint tick: witnesses and public anchors.
@@ -911,6 +920,22 @@ fn extend_status(state: &Shared, v: &mut Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whatever one round meets, the loop goes on to the next.
+    #[tokio::test]
+    async fn a_panic_ends_one_round_and_not_the_task() {
+        let mut rounds = 0;
+        for bad in [true, false] {
+            keep_going("a round", async {
+                rounds += 1;
+                if bad {
+                    panic!("a bad answer");
+                }
+            })
+            .await;
+        }
+        assert_eq!(rounds, 2);
+    }
 
     #[test]
     fn v2_leaves_hide_the_ids_and_v1_leaves_stay_as_written() {

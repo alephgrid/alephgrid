@@ -183,9 +183,10 @@ impl crate::state::AppState {
 
     /// Bytes of the space's workbooks (live and trashed), and of the trashed ones alone.
     fn measure(&self, space: &str) -> anyhow::Result<(u64, u64, u64)> {
-        let live: Vec<_> = self.list()?.into_iter().filter(|w| w.meta.space == space).collect();
+        // Kept copies (versions, templates) take room too, but are no workbooks to count.
+        let live: Vec<_> = self.list_all()?.into_iter().filter(|w| w.meta.space == space).collect();
         let trash: u64 = self.trash()?.into_iter().filter(|w| w.meta.space == space).map(|w| w.size_bytes).sum();
-        Ok((live.iter().map(|w| w.size_bytes).sum::<u64>() + trash, trash, live.len() as u64))
+        Ok((live.iter().map(|w| w.size_bytes).sum::<u64>() + trash, trash, live.iter().filter(|w| w.meta.kept.is_none()).count() as u64))
     }
 
     pub fn storage_used(&self, space: &str) -> anyhow::Result<u64> {

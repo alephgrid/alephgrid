@@ -816,6 +816,11 @@ pub enum BorderStyle {
     MediumDashed,
     MediumDashDotDot,
     MediumDashDot,
+    // Alephgrid patch. New ones go at the end: stored workbooks hold the position.
+    Dashed,
+    Hair,
+    DashDot,
+    DashDotDot,
 }
 
 impl Display for BorderStyle {
@@ -830,6 +835,10 @@ impl Display for BorderStyle {
             BorderStyle::Medium => write!(formatter, "medium"),
             BorderStyle::Double => write!(formatter, "double"),
             BorderStyle::Dotted => write!(formatter, "dotted"),
+            BorderStyle::Dashed => write!(formatter, "dashed"),
+            BorderStyle::Hair => write!(formatter, "hair"),
+            BorderStyle::DashDot => write!(formatter, "dashdot"),
+            BorderStyle::DashDotDot => write!(formatter, "dashdotdot"),
         }
     }
 }

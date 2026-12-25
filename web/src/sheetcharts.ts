@@ -6,6 +6,8 @@
 // the rest. Every change is saved with the workbook at once; deleting offers Undo.
 
 import { bucketNames, histogramOf, paintChart, stepChart, suggestType, type ChartData, type ChartOptions, type ChartType } from "./charts";
+import { boxData, bubbleData, levelData, readKey, readsRecords, turnColumns, type ChartValues, type PlacedChart } from "./chartdata";
+import { withLook } from "./chartmenu";
 import type { Buckets, ChartSource, SheetChart } from "./protocol";
 import { columnLetter } from "./format";
 import { icon } from "./icons";
@@ -13,13 +15,7 @@ import { el, toast, toastError } from "./ui";
 import { selectBox, type Select } from "./shell/dropdown";
 
 type Area = SheetChart["data"];
-export interface ChartValues { text: string[][]; numbers: (number | null)[][];
-  /** A histogram of a Table's column: the server counted it (null: it holds no numbers). */
-  buckets?: Buckets | null }
-
-/** A chart as this page draws it. Its options may hold what an older server does not keep: the
- *  controls for those are shown only once the server took them (`keeps`). */
-export type PlacedChart = Omit<SheetChart, "options"> & { options?: ChartOptions };
+export type { ChartValues, PlacedChart } from "./chartdata";
 
 /** What the server keeps with a chart, beyond the first set of types and options. */
 export interface ChartKeeps {
@@ -27,6 +23,8 @@ export interface ChartKeeps {
   more: boolean;
   /** A histogram of one column alone. */
   single: boolean;
+  /** The kinds from waterfall on, trendlines and the other options of `chartstyle.rs`. */
+  kinds: boolean;
 }
 
 interface ChartsHost {
@@ -39,7 +37,13 @@ interface ChartsHost {
   cellAt(clientX: number, clientY: number): { r: number; c: number } | null;
   /** What a chart reads (row-major), from the server: the shown text for labels and the
    *  computed numbers (null where a cell holds no number) for values. */
-  values(chart: Pick<PlacedChart, "data" | "source" | "kind" | "options">): Promise<ChartValues>;
+  values(chart: Pick<PlacedChart, "data" | "source" | "kind" | "options" | "data_sheet">): Promise<ChartValues>;
+  /** The columns of a Table, for charts that read its records. */
+  columns(table: string): Promise<{ name: string; numeric: boolean }[]>;
+  /** One chart takes the whole sheet, or none does any more. */
+  fills(on: boolean): void;
+  /** Open the menu of the selected chart at a viewport point. */
+  menu(x: number, y: number): void;
   save(sheet: number, charts: PlacedChart[]): Promise<void>;
   /** Ask the server once what it keeps with a chart. */
   keeps(): Promise<ChartKeeps>;
@@ -55,13 +59,22 @@ interface ChartsHost {
   edit(): void;
   /** Put the focus back on the cells. */
   leave(): void;
+  /** Undo or redo a step, with a chart in focus. */
+  undo(redo: boolean): void;
 }
 
 export const KINDS: { kind: ChartType; label: string }[] = [
   { kind: "column", label: "Column" }, { kind: "bar", label: "Bar" }, { kind: "line", label: "Line" },
-  { kind: "area", label: "Area" }, { kind: "scatter", label: "Scatter" }, { kind: "pie", label: "Pie" }, { kind: "combo", label: "Mixed" },
+  { kind: "area", label: "Area" }, { kind: "scatter", label: "Scatter" }, { kind: "pie", label: "Pie" }, { kind: "combo", label: "Combo" },
   { kind: "histogram", label: "Histogram" },
+  { kind: "bubble", label: "Bubble" }, { kind: "waterfall", label: "Waterfall" }, { kind: "funnel", label: "Funnel" }, { kind: "pareto", label: "Pareto" },
+  { kind: "box", label: "Box and whisker" }, { kind: "stock", label: "Stock" }, { kind: "radar", label: "Radar" }, { kind: "treemap", label: "Treemap" },
+  { kind: "sunburst", label: "Sunburst" }, { kind: "gauge", label: "Gauge" },
 ];
+/** Kinds an older server does not know. */
+const NEW_KINDS = new Set<string>(KINDS.slice(8).map((k) => k.kind));
+/** A chart that fills its sheet leaves this much for the bar over it. */
+const FILL_TOP = 44;
 
 /** The server's limits (sheetcharts.rs). */
 const MIN_W = 160, MIN_H = 120, MAX_SIDE = 2000, MAX_CHARTS = 50;
@@ -75,17 +88,37 @@ export function rangeText(a: Area): string {
 export const chartName = (c: PlacedChart): string => c.title || "Chart";
 
 /** What a chart reads, in words. */
-export const readsText = (c: PlacedChart): string => c.source && c.kind === "histogram" ? `the column ${c.source.groups[0]} of ${c.source.table}` : c.source ? `${c.source.table} by ${c.source.groups.join(" and ")}` : rangeText(c.data);
+export const readsText = (c: PlacedChart): string => c.source && readsRecords(c) ? `the ${c.source.groups.length > 1 ? "columns" : "column"} ${c.source.groups.join(", ").replace(/, ([^,]*)$/, " and $1")} of ${c.source.table}` : c.source ? `${c.source.table} by ${c.source.groups.join(" and ")}` : rangeText(c.data);
 
 /** The columns a chart has to draw: its categories, then its series. */
-export const chartColumns = (c: PlacedChart): number => c.source ? 1 + c.source.measures.length : c.data.columns;
-
-/** Two charts with the same key read the same values. */
-const readKey = (c: PlacedChart): string => c.source ? JSON.stringify(c.kind === "histogram" ? [c.source, c.options?.bins, c.options?.bin_size] : c.source) : rangeText(c.data);
+export const chartColumns = (c: PlacedChart): number => readsRecords(c) ? c.source!.groups.length : c.source ? 1 + c.source.measures.length : c.data.columns;
 
 /** The read values of a chart as its data. A grouped Table has no cells: its values count from A1. */
-const drawn = (c: PlacedChart, v: ChartValues): ChartData => c.kind === "histogram" ? c.source ? countedBuckets(v.buckets, c) : bucketsOf(v, c) :
-  dataOf(v, c.source ? { row: 0, column: 0, rows: v.text.length, columns: chartColumns(c) } : c.data, c.title, c.source ? 0 : c.options?.category, c.options?.names);
+export function drawn(c: PlacedChart, v: ChartValues): ChartData {
+  if (c.kind === "histogram") return c.source ? countedBuckets(v.buckets, c) : bucketsOf(v, c);
+  const o = c.options ?? {}, extra = { ...(v.note ? { note: v.note } : {}), ...(v.errorCells ? { errorCells: v.errorCells } : {}) };
+  const named = (d: ChartData): ChartData => ({ ...d, ...extra, title: c.title || d.title });
+  if (c.kind === "box" && readsRecords(c)) return named(countedBoxes(v, c));
+  const area = c.source ? { row: 0, column: 0, rows: v.text.length, columns: chartColumns(c) } : c.data;
+  // One column alone has no categories: every cell is a value.
+  if (c.kind === "box" && area.columns === 1) return named(boxData(oneColumn(v, area, o.names)));
+  const levels = c.kind === "treemap" || c.kind === "sunburst";
+  const base = dataOf(v, area, "", c.source || levels ? 0 : o.category, levels && !c.source ? undefined : o.names);
+  return named(levels ? levelData(v, area.columns, o, base) : c.kind === "box" ? boxData(base) : c.kind === "bubble" ? bubbleData(base) : base);
+}
+
+/** The boxes the server worked out for a Table's column. */
+function countedBoxes(v: ChartValues, c: PlacedChart): ChartData {
+  const { groups } = c.source!, value = groups[groups.length - 1], all = v.boxes ?? [];
+  return { labels: all.map((b) => b.name || (groups.length > 1 ? "(empty)" : "")), series: [{ name: c.options?.names?.[0] || value, values: all.map((b) => b.median) }], boxes: [all],
+    title: `${value}${groups.length > 1 ? ` by ${midSentence(groups[0])}` : ""}` };
+}
+
+function oneColumn(v: ChartValues, a: Area, given: string[] = []): ChartData {
+  // A first cell that holds a number is a value, not a name.
+  const from = v.numbers[0]?.[0] == null ? 1 : 0, name = given[0] || (from && v.text[0]?.[0]) || `Column ${columnLetter(a.column)}`, values = v.numbers.slice(from).map((r) => r[0] ?? null);
+  return { labels: values.map(() => ""), series: [{ name, values, format: styleOfTexts(v.text.slice(from).filter((_, i) => values[i] !== null).map((r) => r[0])) }], title: name };
+}
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
@@ -142,7 +175,7 @@ function countedBuckets(b: Buckets | null | undefined, c: PlacedChart): ChartDat
 /** A heading in the middle of a sentence: "Carrier" is "carrier", "ID" and "iPhone" stay. */
 const midSentence = (s: string) => s.replace(/(^|\s)([A-Z])(?=[a-z]+(\s|$))/g, (m) => m.toLowerCase());
 
-interface Placed { box: HTMLElement; body: HTMLElement; values: ChartValues | null; error: string | null; read: string; drawn: string; width: number }
+interface Placed { box: HTMLElement; body: HTMLElement; values: ChartValues | null; error: string | null; read: string; drawn: string; width: number; height: number }
 
 export class SheetChartsLayer {
   readonly el = el("div", { class: "sheet-charts" });
@@ -160,19 +193,24 @@ export class SheetChartsLayer {
   private dragging = false;
   private frame = 0;
   /** What the server keeps with a chart, once it said so. */
-  private kept: ChartKeeps = { more: false, single: false };
+  private kept: ChartKeeps = { more: false, single: false, kinds: false };
+  /** The columns of the Tables whose records are charted, once they were read. */
+  private columns = new Map<string, { name: string; numeric: boolean }[]>();
+  private copyButton: HTMLElement;
   private asked: Promise<ChartKeeps> | null = null;
 
   constructor(private host: ChartsHost) {
     this.kind = selectBox({ "aria-label": "Chart type" });
     this.kind.addEventListener("change", () => this.become(this.kind.value));
     const action = (name: string, title: string, face: Element, run: () => void) => el("button", { class: "icon-btn", type: "button", title, "aria-label": name, onclick: run }, face);
+    this.copyButton = el("button", { class: "sheet-chart-edit", type: "button", title: "Duplicate (⌘D)", "aria-label": "Duplicate chart", onclick: () => this.duplicate() }, icon("copy"), "Duplicate");
+    const more = el("button", { class: "icon-btn", type: "button", title: "Copy as image, download, move, templates", "aria-label": "More chart actions", "aria-haspopup": "menu", onclick: () => { const r = more.getBoundingClientRect(); this.host.menu(r.left, r.bottom + 4); } }, icon("more"));
     this.bar = el("div", { class: "sheet-chart-bar", role: "toolbar", "aria-label": "Chart tools", hidden: true }, this.kind,
       el("span", { class: "sheet-chart-sep", "aria-hidden": "true" }),
       el("button", { class: "sheet-chart-edit", type: "button", title: "Edit this chart (Enter)", onclick: () => this.host.edit() }, icon("pencil"), "Edit"),
-      el("button", { class: "sheet-chart-edit", type: "button", title: "Duplicate (⌘D)", "aria-label": "Duplicate chart", onclick: () => this.duplicate() }, icon("copy"), "Duplicate"),
-      action("Delete chart", "Delete chart (Delete)", icon("trash"), () => this.remove()));
-    this.bar.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); this.focus(); } });
+      this.copyButton,
+      action("Delete chart", "Delete chart (Delete)", icon("trash"), () => this.remove()), more);
+    this.bar.addEventListener("keydown", (e) => { if (this.undoKey(e)) { e.preventDefault(); return; } if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); this.focus(); } });
     this.el.append(this.bar);
     this.el.addEventListener("wheel", (e) => { e.preventDefault(); this.host.wheel(e); }, { passive: false });
   }
@@ -206,18 +244,48 @@ export class SheetChartsLayer {
   refuses(kind: string): string | null {
     const c = this.selected;
     if (!c || c.kind === kind) return null;
-    if (kind === "histogram") return !this.kept.more ? "" : c.source ? "A histogram counts one column. Select a column of the table and insert a chart" : null;
-    if (c.source && c.kind === "histogram") return "This chart counts one column of a table. Summarize the table for a chart of another type";
+    if (kind === "histogram" && !this.kept.more) return "";
+    if (NEW_KINDS.has(kind) && !this.kept.kinds) return "";
+    if (readsRecords(c)) {
+      if (!readsRecords({ ...c, kind })) return "This chart reads the records of a table one by one. Summarize the table for a chart of another type";
+      const turned = turnColumns(c.source!.groups, c.kind, kind, this.numeric);
+      return typeof turned === "string" ? turned : null;
+    }
+    if (kind === "histogram") return c.source ? "A histogram counts one column. Select a column of the table and insert a chart" : null;
+    if (kind === "box" && !c.source) return null;
+    if (kind === "stock" && chartColumns(c) < 4) return "A stock chart needs 3 or 4 number columns: high, low, close, or open, high, low, close";
     return !c.source && c.data.columns < 2 ? "This type needs a column of names beside the numbers" : null;
   }
 
-  /** Change the selected chart's type. A histogram has its own meaning for the chosen column. */
-  become(kind: string, options: ChartOptions = {}): void {
+  /** The columns of numbers in the Table whose records the selected chart reads. */
+  get numeric(): string[] { return this.tableColumns.filter((t) => t.numeric).map((t) => t.name); }
+  get tableColumns(): { name: string; numeric: boolean }[] { return this.columns.get(this.selected?.source?.table ?? "") ?? []; }
+
+  private async readColumns(table: string): Promise<void> {
+    try { this.columns.set(table, await this.host.columns(table)); } catch { return; }
+    if (this.selected?.source?.table === table) { this.offerKinds(); this.host.selected(this.selected); }
+  }
+
+  /** The size the selected chart is drawn at. */
+  get size(): { width: number; height: number } { const c = this.selected!; return { width: this.shownWidth(c), height: this.shownHeight(c) }; }
+
+  kindName(kind: string): string { return KINDS.find((k) => k.kind === kind)?.label ?? kind; }
+
+  /** Resolves once every change is saved. */
+  async settled(): Promise<void> { if (this.timer) this.flush(); await this.queue; }
+
+  /** Change the selected chart's type. A histogram has its own meaning for the chosen column.
+   *  With `look`, the options of a template take the place of the chart's own ones. */
+  become(kind: string, options: ChartOptions = {}, look?: ChartOptions): void {
     const c = this.selected;
     if (!c) return;
     if (this.refuses(kind) !== null) { this.kind.value = c.kind; return; }
     const turns = (kind === "histogram") !== (c.kind === "histogram");
-    this.update({ kind, ...(c.options || Object.keys(options).length ? { options: { ...c.options, ...options, ...(turns ? { category: undefined, min: undefined, max: undefined } : {}) } } : {}) });
+    // The colours of a pie are those of its slices, not of series.
+    const repaint = (kind === "pie") !== (c.kind === "pie") && !look;
+    const groups = kind !== c.kind && readsRecords(c) ? turnColumns(c.source!.groups, c.kind, kind, this.numeric) : null;
+    this.update({ kind, ...(Array.isArray(groups) ? { source: { ...c.source!, groups } } : {}),
+      ...(c.options || look || Object.keys(options).length ? { options: { ...(look ? withLook(c.options, look) : c.options), ...options, ...(turns ? { category: undefined, min: undefined, max: undefined } : {}), ...(repaint ? { colors: undefined } : {}) } } : {}) });
   }
 
   private offerKinds(): void {
@@ -279,12 +347,21 @@ export class SheetChartsLayer {
 
   private show(charts: PlacedChart[]): void {
     this.charts = charts.map((c) => ({ ...c, data: { ...c.data } }));
+    const fills = this.charts.some((c) => c.fill);
+    if (fills !== this.el.classList.contains("filled")) { this.el.classList.toggle("filled", fills); this.host.fills(fills); }
     for (const [id, n] of this.nodes) if (!this.charts.some((c) => c.chart === id)) { n.box.remove(); this.nodes.delete(id); }
     for (const c of this.charts) if (!this.nodes.has(c.chart)) this.build(c);
     if (this.picked && !this.selected) this.select(null);
     this.position();
     for (const c of this.charts) this.draw(c);
-    if (this.selected) this.host.selected(this.selected);
+    // A chart with a sheet of its own is what the sheet is about.
+    const own = this.charts.find((c) => c.fill);
+    if (own && !this.picked) {
+      this.select(own.chart);
+      // The cells behind it take no keys: the chart does, unless the person is somewhere else.
+      window.setTimeout(() => { const at = document.activeElement; if ((!at || at === document.body) && this.selected?.chart === own.chart) this.focus(); }, 0);
+    }
+    else if (this.selected) this.host.selected(this.selected);
   }
 
   /** Read every chart's values again (after the sheet changed). */
@@ -295,20 +372,25 @@ export class SheetChartsLayer {
   /** The width a chart is shown at: on a narrow screen never wider than the cells in view, so a
    *  chart can be read without scrolling sideways. The saved width stays. */
   private shownWidth(c: PlacedChart): number {
+    if (c.fill) return Math.max(MIN_W, this.el.clientWidth);
     const room = this.el.clientWidth / this.host.zoom() - 8;
     return innerWidth <= 760 && room > 160 ? Math.min(c.width, Math.floor(room)) : c.width;
   }
 
+  private shownHeight(c: PlacedChart): number { return c.fill ? Math.max(MIN_H, this.el.clientHeight - FILL_TOP) : c.height; }
+
   /** Follow the grid's scroll and zoom. */
   position(): void {
     const o = this.host.bodyOrigin(), z = this.host.zoom();
-    Object.assign(this.el.style, { left: `${o.x}px`, top: `${o.y}px` });
+    const own = this.charts.some((c) => c.fill);
+    Object.assign(this.el.style, own ? { left: "0px", top: "0px" } : { left: `${o.x}px`, top: `${o.y}px` });
     for (const c of this.charts) {
       const n = this.nodes.get(c.chart);
       if (!n) continue;
       const p = this.host.cellBox(c.row, c.column);
-      Object.assign(n.box.style, { left: `${p.x - o.x}px`, top: `${p.y - o.y}px`, width: `${this.shownWidth(c) * z}px`, height: `${c.height * z}px` });
-      if (n.drawn && n.width !== this.shownWidth(c)) this.draw(c);
+      if (c.fill) Object.assign(n.box.style, { left: "0px", top: "0px", width: "100%", height: "100%" });
+      else Object.assign(n.box.style, { left: `${p.x - o.x}px`, top: `${p.y - o.y}px`, width: `${this.shownWidth(c) * z}px`, height: `${c.height * z}px` });
+      if (n.drawn && (n.width !== this.shownWidth(c) || n.height !== this.shownHeight(c))) this.draw(c);
     }
     this.placeBar();
   }
@@ -318,6 +400,7 @@ export class SheetChartsLayer {
   private placeBar(): void {
     const c = this.selected, n = c && this.nodes.get(c.chart);
     if (!n) return;
+    if (c?.fill) { Object.assign(this.bar.style, { visibility: "", left: "8px", top: "6px" }); return; }
     const W = this.el.clientWidth, H = this.el.clientHeight, w = this.bar.offsetWidth, h = this.bar.offsetHeight;
     const { offsetLeft: x, offsetTop: y, offsetWidth: cw, offsetHeight: ch } = n.box;
     // The chart is scrolled out of view: so is its bar.
@@ -334,6 +417,8 @@ export class SheetChartsLayer {
   // ---------------------------------------------------------------- selection
 
   select(id: string | null): void {
+    // Nothing else can be selected on a sheet that a chart fills.
+    if (id === null && this.selected?.fill) return;
     if (id === this.picked) return;
     if (this.picked) this.nodes.get(this.picked)?.box.classList.remove("selected");
     this.picked = id;
@@ -345,6 +430,8 @@ export class SheetChartsLayer {
       // The selected chart lies over the others, and its bar follows it in the tab order.
       if (box.nextSibling !== this.bar) this.bar.before(box);
       if (!this.host.locked()) void this.ask();
+      if (c.source && readsRecords(c) && !this.columns.has(c.source.table)) void this.readColumns(c.source.table);
+      this.copyButton.hidden = !!c.fill;
       this.offerKinds();
       this.placeBar();
     }
@@ -363,11 +450,11 @@ export class SheetChartsLayer {
   // ---------------------------------------------------------------- changes
 
   /** Place a new chart of `data`, select it, and save it. */
-  insert(at: { data: Area; source?: ChartSource; row: number; column: number; width: number; height: number; title?: string; kind?: ChartType; options?: ChartOptions }, values: ChartValues): boolean {
+  insert(at: { data: Area; source?: ChartSource; data_sheet?: number; row: number; column: number; width: number; height: number; title?: string; kind?: ChartType; options?: ChartOptions }, values: ChartValues): boolean {
     if (this.charts.length >= MAX_CHARTS) { toast(`A sheet holds at most ${MAX_CHARTS} charts`, "error"); return false; }
     const chart: PlacedChart = {
       chart: `c${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-      kind: "column", title: at.title ?? "", data: at.data, ...(at.source ? { source: at.source } : {}), ...(at.options ? { options: at.options } : {}),
+      kind: "column", title: at.title ?? "", data: at.data, ...(at.source ? { source: at.source } : {}), ...(at.options ? { options: at.options } : {}), ...(at.data_sheet === undefined ? {} : { data_sheet: at.data_sheet }),
       row: at.row, column: at.column, width: at.width, height: at.height,
     };
     chart.kind = at.kind ?? suggestType(drawn({ ...chart, title: "" }, values));
@@ -387,10 +474,11 @@ export class SheetChartsLayer {
   update(patch: Partial<PlacedChart>, typed = false): void {
     const c = this.selected;
     if (!c || this.host.locked()) return;
+    const before = readKey(c);
     Object.assign(c, patch);
     this.position();
     this.draw(c);
-    if (patch.data) void this.read(c);
+    if (readKey(c) !== before) void this.read(c);
     this.offerKinds();
     this.host.selected(c);
     this.save(typed ? 400 : 0);
@@ -399,7 +487,7 @@ export class SheetChartsLayer {
   duplicate(): void {
     const c = this.selected, values = c && this.nodes.get(c.chart)?.values;
     if (!c || !values || this.host.locked()) return;
-    this.insert({ data: { ...c.data }, ...(c.source ? { source: structuredClone(c.source) } : {}), row: c.row + 2, column: c.column + 1, width: c.width, height: c.height, title: c.title, kind: c.kind as ChartType, ...(c.options ? { options: structuredClone(c.options) } : {}) }, values);
+    this.insert({ data: { ...c.data }, ...(c.source ? { source: structuredClone(c.source) } : {}), ...(c.data_sheet === undefined ? {} : { data_sheet: c.data_sheet }), row: c.row + 2, column: c.column + 1, width: c.width, height: c.height, title: c.title, kind: c.kind as ChartType, ...(c.options ? { options: structuredClone(c.options) } : {}) }, values);
   }
 
   remove(): void {
@@ -450,19 +538,29 @@ export class SheetChartsLayer {
     const id = c.chart;
     const body = el("div", { class: "sheet-chart-body" }, loading());
     const box = el("section", { class: "sheet-chart", role: "region", tabindex: "0", "aria-label": chartName(c), "aria-roledescription": "chart" }, body,
-      ...(this.host.locked() ? [] : EDGES.map((e) => el("span", { class: `sheet-chart-handle at-${e}`, "data-edge": e, "aria-hidden": "true" }))));
+      ...(this.host.locked() || c.fill ? [] : EDGES.map((e) => el("span", { class: `sheet-chart-handle at-${e}`, "data-edge": e, "aria-hidden": "true" }))));
     this.bar.before(box);
-    this.nodes.set(id, { box, body, values: null, error: null, read: "", drawn: "", width: 0 });
+    this.nodes.set(id, { box, body, values: null, error: null, read: "", drawn: "", width: 0, height: 0 });
+    box.classList.toggle("fill", !!c.fill);
     box.addEventListener("focus", () => this.select(id));
     box.addEventListener("blur", () => stepChart(body, 0));
     box.addEventListener("dblclick", (e) => { if (!(e.target as Element).closest("button") && !this.host.locked()) this.host.edit(); });
     box.addEventListener("keydown", (e) => this.key(e));
+    box.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); box.focus({ preventScroll: true }); this.select(id); this.host.menu(e.clientX, e.clientY); });
     box.addEventListener("pointerdown", (e) => {
       if (e.button !== 0 || (e.target as Element).closest("button")) return;
       box.focus({ preventScroll: true });
       this.select(id);
-      if (!this.host.locked()) this.drag(box, e, (e.target as HTMLElement).dataset.edge ?? "");
+      if (!this.host.locked() && !c.fill) this.drag(box, e, (e.target as HTMLElement).dataset.edge ?? "");
     });
+  }
+
+  /** ⌘Z and ⇧⌘Z work with a chart or its bar in focus as they do in the cells. */
+  private undoKey(e: KeyboardEvent): boolean {
+    if (!(e.metaKey || e.ctrlKey) || !/^[zy]$/i.test(e.key)) return false;
+    const redo = e.shiftKey || e.key.toLowerCase() === "y";
+    void this.settled().then(() => this.host.undo(redo));
+    return true;
   }
 
   private key(e: KeyboardEvent): void {
@@ -472,14 +570,15 @@ export class SheetChartsLayer {
     const locked = this.host.locked();
     // Alt with the arrows reads the values, one category at a time.
     if (step && e.altKey) stepChart(this.nodes.get(c.chart)!.body, step[0] + step[1]);
-    else if (e.key === "Escape") this.host.leave();
-    else if (locked) return;
+    else if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) { const r = this.nodes.get(c.chart)!.box.getBoundingClientRect(); this.host.menu(Math.max(8, r.left + 16), Math.max(8, r.top + 16)); }
+    else if (e.key === "Escape" && !c.fill) this.host.leave();
+    else if (locked || (c.fill && step)) return;
     else if (step && e.shiftKey) this.update({ width: clamp(c.width + step[1] * 20, MIN_W, MAX_SIDE), height: clamp(c.height + step[0] * 20, MIN_H, MAX_SIDE) }, true);
     else if (step && !e.metaKey && !e.ctrlKey && !e.altKey) this.update({ row: Math.max(0, c.row + step[0]), column: Math.max(0, c.column + step[1]) }, true);
     else if (e.key === "Enter") this.host.edit();
     else if (e.key === "Delete" || e.key === "Backspace") this.remove();
-    else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") this.duplicate();
-    else return;
+    else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d" && !c.fill) this.duplicate();
+    else if (!this.undoKey(e)) return;
     e.preventDefault();
     e.stopPropagation();
   }
@@ -564,21 +663,33 @@ export class SheetChartsLayer {
     n.box.removeAttribute("aria-busy");
     // Drawn as it is already: the tooltip stays.
     n.width = this.shownWidth(c);
-    const key = JSON.stringify([c.kind, c.title, n.width, c.height, c.options, n.values]);
+    n.height = this.shownHeight(c);
+    const key = JSON.stringify([c.kind, c.title, n.width, n.height, c.options, n.values]);
     if (key === n.drawn) return;
     n.drawn = key;
     let data: ChartData;
     try { data = drawn(c, n.values); } catch (e) { n.body.replaceChildren(this.note(c.kind === "histogram" ? "Too many buckets" : (e as Error).message)); return; }
-    const ok = paintChart(n.body, data, c.kind as ChartType, { width: n.width, height: c.height, pad: 16, heading: true, options: c.options });
-    if (!ok) n.body.replaceChildren(this.note(`${readsText(c)} has no numbers to plot.`));
+    const ok = paintChart(n.body, data, c.kind as ChartType, { width: n.width, height: n.height, pad: 16, heading: true, options: c.options });
+    if (!ok) { n.body.replaceChildren(this.note(`${readsText(c)} has no numbers to plot.`, true)); return; }
+    // Cells that a chart of this type cannot show: what it needs, what is there, and two ways on.
+    const needs = n.body.querySelector("svg[data-needs]")?.getAttribute("data-needs");
+    if (!needs) return;
+    const count = data.series.filter((s) => s.values.some((v) => v !== null)).length;
+    n.body.replaceChildren(this.note(c.kind === "stock" ? `${needs} Now: ${count === 1 ? "one column" : `${count} columns`} of numbers.` : needs, true));
   }
 
-  private note(text: string): HTMLElement {
+  /** Why there is no chart, and where to change that: in the whole panel, or in its two first parts. */
+  private note(text: string, choose = false): HTMLElement {
+    const way = (label: string, field?: string) => el("button", { class: "btn btn-small", type: "button", onclick: (e: Event) => {
+      const id = [...this.nodes].find(([, n]) => n.box.contains(e.target as Node))?.[0];
+      if (!id) return;
+      this.select(id);
+      this.host.edit();
+      if (field) document.querySelector<HTMLElement>(`.right-panel ${field}`)?.focus();
+    } }, label);
+    const grouped = !!this.charts.find((c) => c.chart === this.picked)?.source;
     return el("div", { class: "sheet-chart-note" }, el("p", {}, text),
-      this.host.locked() ? null : el("button", { class: "btn btn-small", type: "button", onclick: (e: Event) => {
-        const id = [...this.nodes].find(([, n]) => n.box.contains(e.target as Node))?.[0];
-        if (id) { this.select(id); this.host.edit(); }
-      } }, "Edit the chart"));
+      this.host.locked() ? null : choose ? el("div", { class: "sheet-chart-ways" }, way("Change type", '.chart-type[aria-checked="true"]'), grouped ? null : way("Choose data", '[aria-describedby="chart-range-error"]')) : way("Edit the chart"));
   }
 }
 

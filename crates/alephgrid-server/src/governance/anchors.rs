@@ -172,16 +172,28 @@ fn int_bytes(t: &der::Tlv) -> Result<Vec<u8>> {
     Ok(t.body.iter().copied().skip_while(|b| *b == 0).collect())
 }
 
-/// `YYYYMMDDhhmmss[.f…]Z` as ms since the epoch.
+/// `YYYYMMDDhhmmss[.f…]Z` as ms since the epoch. The bytes are an authority's answer: anything
+/// that is not a real time from 1970 on is refused.
 fn generalized_time(s: &[u8]) -> Result<u64> {
     let s = std::str::from_utf8(s).context("GeneralizedTime")?;
     let s = s.strip_suffix('Z').ok_or_else(|| anyhow!("GeneralizedTime must be UTC"))?;
-    let (main, frac) = s.split_once('.').unwrap_or((s, ""));
-    if main.len() != 14 || !main.bytes().all(|b| b.is_ascii_digit()) {
+    let (main, frac) = s.split_once('.').unwrap_or((s, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if main.len() != 14 || !digits(main) || !digits(frac) {
         bail!("bad GeneralizedTime");
     }
-    let n = |a: usize, b: usize| main[a..b].parse::<i64>().unwrap();
+    let n = |a: usize, b: usize| main.as_bytes()[a..b].iter().fold(0i64, |v, c| v * 10 + (c - b'0') as i64);
     let (y, mo, d, h, mi, se) = (n(0, 4), n(4, 6), n(6, 8), n(8, 10), n(10, 12), n(12, 14));
+    let month_days = match mo {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // 60 is a leap second.
+    if y < 1970 || !(1..=12).contains(&mo) || !(1..=month_days).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        bail!("bad GeneralizedTime");
+    }
     // Days from civil (Howard Hinnant's algorithm).
     let y2 = if mo <= 2 { y - 1 } else { y };
     let era = y2.div_euclid(400);
@@ -870,6 +882,31 @@ mod tests {
         assert_eq!(der::children(t.body).unwrap().len(), 4);
         assert_eq!(generalized_time(b"20231114221320.123Z").unwrap(), 1_700_000_000_123);
         assert_eq!(generalized_time(b"19700101000000Z").unwrap(), 0);
+    }
+
+    /// A time-stamp response for `digest` whose time is `time`, up to where the time is read.
+    fn response_with_time(digest: &[u8; 32], time: &[u8]) -> Vec<u8> {
+        use der::*;
+        let imprint = seq(&[seq(&[encode(OID, oid::SHA256)]), encode(OCTET_STRING, digest)]);
+        let tst = seq(&[uint(&[1]), encode(OID, &[0x2a]), imprint, uint(&[7]), encode(GENERALIZED_TIME, time)]);
+        let encap = seq(&[encode(OID, oid::TST_INFO), encode(0xa0, &encode(OCTET_STRING, &tst))]);
+        let signed = seq(&[uint(&[3]), encode(SET, &[]), encap, encode(SET, &[])]);
+        let token = seq(&[encode(OID, oid::SIGNED_DATA), encode(0xa0, &signed)]);
+        seq(&[seq(&[uint(&[0])]), token])
+    }
+
+    #[test]
+    fn a_malformed_time_in_a_stamp_is_refused_without_a_panic() {
+        let digest = [7u8; 32];
+        for time in ["20231114221320.é9Z", "20231114221320.12éZ", "20231114221320.Z", "20231114221320.-1Z", "00000101000000Z", "20231314221320Z", "20230229000000Z", "20231114241320Z", "2023111422132Z", "é231114221320Z", "Z", ""] {
+            assert!(generalized_time(time.as_bytes()).is_err(), "{time:?}");
+            let e = check_token(&response_with_time(&digest, time.as_bytes()), &digest, None).unwrap_err();
+            assert!(format!("{e:#}").contains("GeneralizedTime"), "{time:?}: {e:#}");
+        }
+        assert_eq!(generalized_time(b"20240229000000.5Z").unwrap(), 1_709_164_800_500);
+        // A real time gets as far as the signature.
+        let e = check_token(&response_with_time(&digest, b"20231114221320Z"), &digest, None).unwrap_err();
+        assert!(format!("{e:#}").contains("no signer"), "{e:#}");
     }
 
     const OPENSSL_QUERY: &str = "30390201013031300d0609608648016503040201050004205dc9da79a70659a9ad559cb701ded9a2ab9d823aad2f4960cfe370eff46043280101ff";

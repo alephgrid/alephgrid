@@ -83,6 +83,41 @@ fn to_grid(axis: Axis, engine: f64) -> u32 {
     px.round().max(0.0) as u32
 }
 
+/// Most colours listed for a column.
+const MAX_COLORS: usize = 64;
+
+/// Which colour of a cell is meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorOf {
+    Fill,
+    Text,
+}
+
+impl ColorOf {
+    fn of(self, style: &ironcalc::base::types::Style) -> Option<String> {
+        match self {
+            ColorOf::Fill => super::format::rgb(&style.fill.color),
+            ColorOf::Text => super::format::rgb(&style.font.color).filter(|c| c != "#000000"),
+        }
+    }
+}
+
+/// The colours people gave the cells of a column of a range; `null` when some have none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct RangeColors {
+    pub fill: Vec<Option<String>>,
+    pub text: Vec<Option<String>>,
+}
+
+/// Rows whose cell has this colour (`#RRGGBB`), or none.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, TS)]
+pub struct ColorFilter {
+    pub on: ColorOf,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
 impl Sheets {
     fn check_lines(&self, index: u32, axis: Axis, start: u32, count: u32) -> Result<(i32, i32)> {
         self.check_index(index)?;
@@ -274,6 +309,11 @@ impl Sheets {
     /// as `$1,234.50` or `12%` do not hide a value.
     pub fn range_numbers(&self, index: u32, area: &CellArea) -> Result<Vec<Vec<Option<f64>>>> {
         self.check_index(index)?;
+        self.numbers_any(index, area)
+    }
+
+    /// [`Self::range_numbers`] of a sheet that may be hidden.
+    pub(crate) fn numbers_any(&self, index: u32, area: &CellArea) -> Result<Vec<Vec<Option<f64>>>> {
         area.check("chart")?;
         let m = self.model()?;
         let base = m.get_model();
@@ -311,6 +351,35 @@ impl Sheets {
         Ok(out.into_iter().map(|(v, n)| crate::ValueCount { value: (!v.is_empty()).then_some(v), count: n as u64 }).collect())
     }
 
+    /// The colours of the cells of `column` within a range's data rows, and of their text, in the
+    /// order they are met; `None` among them when some cells have none.
+    pub fn range_colors(&self, index: u32, area: &CellArea, header: bool, column: u32) -> Result<RangeColors> {
+        let (first, end) = self.filter_rows(index, area, header, column)?;
+        let m = self.model()?;
+        let mut out = RangeColors::default();
+        for r in first..end {
+            let style = m.get_cell_style(index, r as i32 + 1, column as i32 + 1).map_err(|e| anyhow!(e))?;
+            for (on, list) in [(ColorOf::Fill, &mut out.fill), (ColorOf::Text, &mut out.text)] {
+                let color = on.of(&style);
+                if list.len() < MAX_COLORS && !list.contains(&color) {
+                    list.push(color);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Filter a range by colour: show its data rows whose cell in `column` has `color`.
+    pub fn filter_range_by_color(&mut self, index: u32, area: &CellArea, header: bool, column: u32, by: &ColorFilter) -> Result<u32> {
+        let (first, end) = self.filter_rows(index, area, header, column)?;
+        let wanted = by.color.as_ref().map(|c| c.to_uppercase());
+        let m = self.model()?;
+        let hide = (first..end)
+            .map(|r| Ok(by.on.of(&m.get_cell_style(index, r as i32 + 1, column as i32 + 1).map_err(|e| anyhow!(e))?) != wanted))
+            .collect::<Result<Vec<bool>>>()?;
+        self.hide_rows(index, first, end, &hide)
+    }
+
     /// S.06: filter a range: show its data rows whose shown value in `column` is one of
     /// `keep` and hide the others, as one undo step. Nothing is deleted; `keep` = None
     /// shows every data row again (clears the filter). Returns the number of rows hidden.
@@ -324,6 +393,11 @@ impl Sheets {
                 (first..end).map(|r| !keep.contains(m.get_formatted_cell_value(index, r as i32 + 1, column as i32 + 1).unwrap_or_default().as_str())).collect()
             }
         };
+        self.hide_rows(index, first, end, &hide)
+    }
+
+    /// Hide the rows from `first` to `end` that `hide` names, and show the others.
+    fn hide_rows(&mut self, index: u32, first: u32, end: u32, hide: &[bool]) -> Result<u32> {
         let m = self.model_mut()?;
         m.set_rows_hidden(index, first as i32 + 1, end as i32, false).map_err(|e| anyhow!(e))?;
         let mut entries = 1;

@@ -134,6 +134,17 @@ async fn every_http_route_follows_the_role_table() {
         (Method::GET, format!("/api/spaces/{alpha}/library/none"), None, None, Viewer),
         (Method::PATCH, format!("/api/spaces/{alpha}/library/none"), Some(json!({})), None, Viewer),
         (Method::POST, format!("/api/spaces/{alpha}/library"), Some(json!({ "workbook": wa, "kind": "query", "object": "none" })), None, Editor),
+        (Method::GET, "/api/templates".into(), None, None, Anyone),
+        (Method::POST, "/api/templates/none".into(), Some(json!({})), None, Anyone),
+        (Method::DELETE, "/api/templates/none".into(), None, None, Anyone),
+        (Method::POST, format!("/api/workbooks/{wa}/template"), Some(json!({ "name": "" })), None, Editor),
+        (Method::GET, format!("/api/workbooks/{wa}/versions"), None, None, Viewer),
+        (Method::POST, format!("/api/workbooks/{wa}/versions"), Some(json!({ "name": "" })), None, Editor),
+        (Method::DELETE, format!("/api/workbooks/{wa}/versions/none"), None, None, Editor),
+        (Method::POST, format!("/api/workbooks/{wa}/versions/none/restore"), None, None, Editor),
+        (Method::GET, format!("/api/workbooks/{wa}/links"), None, None, Owner),
+        (Method::POST, format!("/api/workbooks/{wa}/links"), Some(json!({ "role": "viewer", "days": 0 })), None, Owner),
+        (Method::DELETE, format!("/api/workbooks/{wa}/links/none"), None, None, Owner),
         (Method::GET, format!("/api/workbooks/{wa}/shareable"), None, None, Viewer),
         (Method::POST, format!("/api/workbooks/{wa}/library"), Some(json!({ "entry": "none" })), None, Editor),
         (Method::GET, format!("/api/workbooks/{wa}"), None, None, Viewer),
@@ -166,7 +177,7 @@ async fn every_http_route_follows_the_role_table() {
         (Method::POST, "/api/orgs".into(), Some(json!({ "name": "Second" })), None, InstanceAdmin),
     ];
     let principals: Vec<(&str, &Session, u8)> = vec![("viewer", &t.viewer, 1), ("editor", &t.editor, 2), ("owner", &t.owner, 3), ("outsider", &t.outsider, 0), ("admin", &t.admin, 9)];
-    // Every route of the router is here, except `/ws/{id}` and deleting a workbook (their own
+    // Every route of the router is here, except opening a link (teams/sharing.rs), `/ws/{id}` and deleting a workbook (their own
     // tests below) and `/api/me/password` (only for oneself).
     let shape = |p: &str| {
         p.split('?').next().unwrap().split('/').map(|seg| if [&wa, &alpha, &org, &admin_id, &other].contains(&&seg.to_string()) || seg == "none" || seg == "nothing" || seg == "nobody" { "{}" } else { seg }).collect::<Vec<_>>().join("/")
@@ -184,7 +195,9 @@ async fn every_http_route_follows_the_role_table() {
         "GET /api/workbooks/{}/jobs/{}", "DELETE /api/workbooks/{}/jobs/{}", "GET /api/workbooks/{}/runtime", "POST /api/workbooks/{}/runtime",
         "GET /api/admin/resources", "GET /api/admin/sessions", "POST /api/admin/backups", "GET /api/admin/audit",
         "GET /api/orgs/{}/usage", "GET /api/admin/usage", "PUT /api/spaces/{}/quota", "GET /api/spaces/{}/library", "POST /api/spaces/{}/library",
-        "GET /api/spaces/{}/library/{}", "PATCH /api/spaces/{}/library/{}", "GET /api/workbooks/{}/shareable", "POST /api/workbooks/{}/library",
+        "GET /api/spaces/{}/library/{}", "PATCH /api/spaces/{}/library/{}", "GET /api/templates", "POST /api/templates/{}", "DELETE /api/templates/{}", "POST /api/workbooks/{}/template", "GET /api/workbooks/{}/versions",
+        "POST /api/workbooks/{}/versions", "DELETE /api/workbooks/{}/versions/{}", "POST /api/workbooks/{}/versions/{}/restore",
+        "GET /api/workbooks/{}/links", "POST /api/workbooks/{}/links", "DELETE /api/workbooks/{}/links/{}", "GET /api/workbooks/{}/shareable", "POST /api/workbooks/{}/library",
     ];
     for r in api_routes {
         assert!(covered.contains(r), "route {r} is not in the matrix ({covered:?})");
@@ -289,15 +302,41 @@ async fn ids_from_another_space_are_not_found() {
 /// Operations a viewer may send (independent of `ws::required_caps`): reading, querying and
 /// exporting. Everything else needs an editor.
 const VIEWER_OPS: &[&str] = &[
-    "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "comments", "hidden_sheets", "sheet_rules", "sheet_rule_list", "sheet_rule_problems", "sheet_rule_scales", "sheet_locks", "sheet_outline", "sheet_links", "goal_seek", "sheet_images", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_charts", "table_buckets", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_table_fetch", "view_records", "area_read", "area_stats", "area_edge", "sheet_names", "sheet_cell_detail",
+    "calculation", "book_links",
+    "sheet_format_preview", "sheet_cell_styles", "sheet_shows",
+    "sort_lists", "sheet_range_colors", "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "comments", "hidden_sheets", "sheet_rules", "sheet_rule_list", "sheet_rule_problems", "sheet_rule_scales", "sheet_locks", "sheet_outline", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "sheet_formula_steps", "sheet_checks", "sheet_special", "count_repeats", "preview_split", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_templates", "chart_cells", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_table_fetch", "view_records", "area_read", "area_stats", "area_edge", "sheet_names", "sheet_cell_detail",
     "sheet_check_formula", "sheet_region", "close_view", "history", "schema", "saved_views", "query_versions", "saved_queries", "export_query", "materialized",
     "analyze", "analyses", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula", "xlsx_compatibility", "drill",
-    "presentation", "replace_preview", "functions", "function_usage", "test_function", "cancel",
+    "presentation", "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "pivot_columns", "pivot_items", "pivot_rows", "replace_preview", "functions", "function_usage", "test_function", "cancel",
+    "workbook_structure",
     "steps", "agent_feed", "record_places", "source_drafts", "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
 ];
 
 /// Operations that need an owner.
-const OWNER_OPS: &[&str] = &["agent_writing_set", "assistant_set", "set_sheet_locks"];
+const OWNER_OPS: &[&str] = &["agent_writing_set", "assistant_set", "set_sheet_locks", "set_workbook_structure"];
+
+/// A viewer sees how the workbook calculates and which cells read other workbooks; only an
+/// editor changes either, or calculates.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_viewer_reads_calculation_and_links_but_changes_neither() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let by_hand = json!({ "options": { "manual": true, "iterate": false, "max_rounds": 100, "max_change": 0.001 } });
+    let mut viewer = t.viewer.ws(&t.wa).await.unwrap();
+    let mut editor = t.editor.ws(&t.wa).await.unwrap();
+    for (op, params) in [("set_calculation", by_hand.clone()), ("calculate", json!({})), ("book_links_break", json!({}))] {
+        assert_eq!(viewer.code(op, params).await.as_deref(), Some("forbidden"), "a viewer may not {op}");
+    }
+    assert_eq!(viewer.ok("calculation", json!({})).await["options"]["manual"], false);
+    assert_eq!(viewer.ok("book_links", json!({})).await["count"], 0);
+    editor.ok("set_calculation", by_hand).await;
+    editor.ok("calculate", json!({})).await;
+    editor.ok("book_links_break", json!({})).await;
+    assert_eq!(viewer.ok("calculation", json!({})).await["options"]["manual"], true);
+    viewer.close().await;
+    editor.close().await;
+    t.server.stop().await;
+}
 
 /// Every WebSocket operation answers a viewer and an editor as the role table says (7.T01).
 #[tokio::test(flavor = "multi_thread")]
@@ -1470,6 +1509,10 @@ async fn local_mode_changes_need_the_local_session() {
     assert_eq!(reader.post("/api/workbooks", json!({ "name": "x" })).await.0, 403);
     assert_eq!(reader.send(Method::DELETE, &format!("/api/workbooks/{wb}"), None).await.0, 403);
     assert_eq!(reader.post("/api/agents", json!({ "name": "a", "days": 1 })).await.0, 403, "no agent connections without the session");
+    let spaces = reader.get("/api/spaces").await.1;
+    assert_eq!(reader.post("/api/spaces", json!({ "name": "probe" })).await.0, 403, "no spaces without the session");
+    assert_eq!(reader.get("/api/spaces").await.1, spaces);
+    assert_eq!(server.send(Method::POST, "/api/spaces", Some(json!({ "name": "Mine" }))).await.0, 200, "the session holder may");
     let (s, _) = reader.post("/api/agents/none/proposals/none", json!({ "approve": true })).await;
     assert_eq!(s, 403, "no decisions without the session");
     let mut ws = reader.ws(&wb).await.unwrap();
@@ -1825,3 +1868,613 @@ async fn the_server_says_which_groups_of_screens_to_show() {
     assert_eq!(alephgrid_server::state::parse_features(&["all".into()]).unwrap(), ["review", "governance", "warehouses", "teams"]);
     assert!(alephgrid_server::state::parse_features(&["reviews".into()]).unwrap_err().to_string().contains("reviews"));
 }
+
+/// A lock is the owner's to take off. An editor cannot carry the workbook into a space of
+/// their own to do it there: taking a workbook out of a space is for its owners.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_owner_moves_a_workbook_out_of_a_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (wa, alpha) = (t.wa.clone(), t.alpha.clone());
+    let path = format!("/api/workbooks/{wa}");
+    let mut ws = t.owner.ws(&wa).await.unwrap();
+    ws.ok("create_table_from_query", json!({ "name": "days", "sql": "SELECT DATE '2024-01-01' + i::INTEGER AS d, i AS n FROM range(40) r(i)" })).await;
+    let lock = t.owner.ok(Method::POST, &format!("{path}/locks"), Some(json!({ "table": "days", "date_column": "d", "through": "2024-01-31" }))).await;
+    let lock_path = format!("{path}/locks/{}", lock["id"].as_str().unwrap());
+    assert_eq!(t.editor.send(Method::DELETE, &lock_path, None).await.0, 403);
+
+    // The editor owns a space, which any member of the organization can make.
+    let own = t.editor.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Mine" }))).await["id"].as_str().unwrap().to_string();
+    let (s, v) = t.editor.send(Method::PATCH, &path, Some(json!({ "name": "taken", "space": own }))).await;
+    assert_eq!(s, 403, "{v}");
+    let meta = t.owner.ok(Method::GET, &path, None).await;
+    assert_eq!((&meta["workbook"]["space"], &meta["workbook"]["name"]), (&json!(alpha), &json!("wa")), "nothing of a refused change is kept");
+    assert_eq!(t.editor.send(Method::DELETE, &lock_path, None).await.0, 403);
+
+    // What an editor may do stays: rename in place, and move out of a space they own.
+    t.editor.ok(Method::PATCH, &path, Some(json!({ "name": "renamed", "space": alpha }))).await;
+    let mine = t.editor.ok(Method::POST, "/api/workbooks", Some(json!({ "name": "mine", "space": own }))).await["id"].as_str().unwrap().to_string();
+    t.editor.ok(Method::PATCH, &format!("/api/workbooks/{mine}"), Some(json!({ "space": alpha }))).await;
+
+    // An owner moves it, with its lock, to where they may add workbooks.
+    let other = t.owner.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Archive" }))).await["id"].as_str().unwrap().to_string();
+    t.owner.ok(Method::PATCH, &path, Some(json!({ "space": other }))).await;
+    assert_eq!(t.owner.ok(Method::GET, &format!("{path}/locks"), None).await[0]["id"], lock["id"]);
+    t.server.stop().await;
+}
+
+/// A publish proposal uses the lake connection of the space it was made in. Once the workbook
+/// is in another space, nobody there can spend that space's credential by deciding on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publish_proposal_does_not_follow_a_workbook_to_another_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let config = json!({ "kind": "iceberg_rest", "uri": "https://9.9.9.9", "warehouse": "main", "auth": "token" });
+    let lake = t.owner.ok(Method::POST, &format!("/api/spaces/{}/lake", t.alpha), Some(json!({ "name": "lake", "config": config, "secret": { "token": "dummy" } }))).await;
+    t.owner.ok(Method::POST, "/api/agents", Some(json!({ "name": "agent", "days": 1, "space": t.alpha }))).await;
+    let agent = t.owner.ok(Method::GET, "/api/agents", None).await[0]["id"].as_str().unwrap().to_string();
+    let conn = t.server.state.auth.store.agent(&agent).unwrap().unwrap().0;
+    let made = alephgrid_server::governance::publish::propose(&t.server.state, &conn, &t.wa, "t", lake["id"].as_str().unwrap(), "staging.t", "main.t", "Publish t").await.unwrap();
+    let path = format!("/api/publish/{}", made["proposal"].as_str().unwrap());
+    // Promoting before staging is a conflict: it got past every check of who may decide, and
+    // no job runs.
+    let promote = json!({ "action": "promote" });
+    assert_eq!(t.owner.post(&path, promote.clone()).await.0, 409);
+
+    // The person who moves it owns both spaces, and still cannot decide on it there.
+    let other = t.owner.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Other" }))).await["id"].as_str().unwrap().to_string();
+    let workbook = format!("/api/workbooks/{}", t.wa);
+    t.owner.ok(Method::PATCH, &workbook, Some(json!({ "space": other }))).await;
+    for action in ["promote", "approve", "reject"] {
+        let (s, v) = t.owner.post(&path, json!({ "action": action })).await;
+        assert_eq!(s, 404, "{action}: {v}");
+    }
+    // Back where the connection is, it can be decided again.
+    t.owner.ok(Method::PATCH, &workbook, Some(json!({ "space": t.alpha }))).await;
+    assert_eq!(t.owner.post(&path, promote).await.0, 409);
+    assert_eq!(t.owner.ok(Method::POST, &path, Some(json!({ "action": "reject" }))).await["state"], "rejected");
+    t.server.stop().await;
+}
+
+/// A person's exposure budgets belong to the space whose owner set them: the owner of another
+/// space neither sees nor removes them. Budgets kept before spaces were part of the key stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_persons_budgets_belong_to_the_space_that_set_them() {
+    use alephgrid_server::governance::exposure;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let person = t.owner.user_id();
+    let at = |space: &str| format!("/api/spaces/{space}/people/{person}/exposure");
+    let budget = |id: &str, workbook: &str| json!({ "budgets": [{ "id": id, "name": "Added", "workbook": workbook, "kind": "total", "table": "t",
+        "expr": "sum(coalesce(new.n, 0) - coalesce(old.n, 0))", "direction": "increase", "limit": 10, "window_days": 7, "action": "refuse" }] });
+    t.owner.ok(Method::PUT, &at(&t.alpha), Some(budget("b1", &t.wa))).await;
+    t.owner.ok(Method::POST, "/api/agents", Some(json!({ "name": "agent", "days": 1, "space": t.alpha }))).await;
+    let agent = t.owner.ok(Method::GET, "/api/agents", None).await[0]["id"].as_str().unwrap().to_string();
+    let held = |server: &TestServer| {
+        let store = &server.state.auth.store;
+        let conn = store.agent(&agent).unwrap().unwrap().0;
+        assert_eq!(conn.on_behalf_of.as_deref(), Some(person.as_str()));
+        exposure::budgets_of(store, &exposure::owners(&conn)).unwrap().into_iter().map(|b| b.id).collect::<Vec<_>>()
+    };
+    assert_eq!(held(&t.server), ["b1"]);
+    // Something the person's agents used of it, as a proposal records it.
+    let used = |owner: &str| format!("INSERT INTO exposure_usage (budget_id, connection_id, workbook, changeset, amount, at_ms, state) VALUES ('b1', '{owner}', '{}', 'cs1', 4, {}, 'applied')", t.wa, alephgrid_server::auth::now_ms());
+
+    // An editor of Alpha who owns another space.
+    let own = t.editor.ok(Method::POST, "/api/spaces", Some(json!({ "name": "Mine" }))).await["id"].as_str().unwrap().to_string();
+    let mine = t.editor.ok(Method::POST, "/api/workbooks", Some(json!({ "name": "mine", "space": own }))).await["id"].as_str().unwrap().to_string();
+    t.editor.send_bytes(Method::POST, &format!("/api/workbooks/{mine}/import?filename=t.csv"), csv()).await;
+    assert_eq!(t.editor.get(&at(&t.alpha)).await.0, 403);
+    assert_eq!(t.editor.ok(Method::GET, &at(&own), None).await["budgets"], json!([]), "another space's budgets are not shown");
+    t.editor.ok(Method::PUT, &at(&own), Some(json!({ "budgets": [] }))).await;
+    assert_eq!(held(&t.server), ["b1"], "nor removed");
+    // The same id in both spaces is two budgets.
+    t.editor.ok(Method::PUT, &at(&own), Some(budget("b1", &mine))).await;
+    assert_eq!(t.owner.ok(Method::GET, &at(&t.alpha), None).await["budgets"][0]["budget"]["workbook"], json!(t.wa));
+    t.editor.ok(Method::PUT, &at(&own), Some(json!({ "budgets": [] }))).await;
+
+    // A control database written before: the key named the person only.
+    t.server.stop().await;
+    {
+        let c = duckdb::Connection::open(dir.path().join(".control").join("control.duckdb")).unwrap();
+        let old = format!("person:{person}");
+        assert_eq!(c.execute("UPDATE exposure_budgets SET connection_id = ?", duckdb::params![old]).unwrap(), 1);
+        c.execute_batch(&used(&old)).unwrap();
+    }
+    for _ in 0..2 {
+        let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+        assert_eq!(held(&server), ["b1"]);
+        let owner = server.login("owner@example.com", PASSWORD).await.unwrap();
+        let now = owner.ok(Method::GET, &at(&t.alpha), None).await;
+        assert_eq!((now["budgets"].as_array().unwrap().len(), &now["budgets"][0]["used"]), (1, &json!(4.0)), "{now}");
+        server.stop().await;
+    }
+}
+
+/// The current password asked for by a password change counts as a sign-in attempt: a held
+/// session cannot be used to guess it.
+#[tokio::test(flavor = "multi_thread")]
+async fn password_change_is_under_the_sign_in_lockout() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let here = server.admin().await;
+    // A right answer clears the count, also when the new password is refused.
+    assert_eq!(here.post("/api/me/password", json!({ "current": "wrong", "new": "short" })).await.0, 403);
+    assert_eq!(here.post("/api/me/password", json!({ "current": ADMIN_PASSWORD, "new": "short" })).await.0, 400);
+    for _ in 0..alephgrid_server::auth::MAX_FAILURES {
+        let (s, v) = here.post("/api/me/password", json!({ "current": "wrong", "new": "short" })).await;
+        assert_eq!((s, v["error"].as_str().unwrap().to_lowercase().contains("current password is wrong")), (403, true), "{v}");
+    }
+    let (s, v) = here.post("/api/me/password", json!({ "current": ADMIN_PASSWORD, "new": "another long password" })).await;
+    assert_eq!(s, 403, "{v}");
+    assert!(v["error"].as_str().unwrap().to_lowercase().contains("too many failed sign-ins"), "{v}");
+    assert!(server.login(ADMIN_EMAIL, ADMIN_PASSWORD).await.is_err(), "one count for sign-in and password change");
+    let audit = server.state.auth.store.audit_events(None, None, None, 100).unwrap();
+    assert_eq!(audit.iter().filter(|e| e.action == "password_change_failed").count(), alephgrid_server::auth::MAX_FAILURES as usize + 2);
+    server.stop().await;
+}
+
+/// A single sign-on for which the provider asked the person nothing is no fresh proof of who
+/// they are: the session counts as authenticated when the provider says they last were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_single_sign_on_is_no_step_up() {
+    let idp = Idp::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let issuer = idp.issuer.clone();
+    let s = TestServer::start_accounts(dir.path(), move |c| {
+        c.auth.oidc = Some(alephgrid_server::auth::oidc::OidcConfig {
+            issuer,
+            client_id: CLIENT_ID.into(),
+            client_secret: Some(CLIENT_SECRET.into()),
+            scopes: "openid email profile".into(),
+            groups_claim: "groups".into(),
+            label: "SSO".into(),
+            join: alephgrid_server::auth::oidc::OidcJoin::Any,
+            redirect_uri: "http://127.0.0.1/api/auth/oidc/callback".into(),
+        });
+    })
+    .await;
+    let now = alephgrid_server::auth::now_ms() / 1000;
+    let passkey = json!({ "challenge": "x", "credential_id": "x", "public_key": "x", "alg": -7, "authenticator_data": "x", "client_data_json": "x" });
+    for (what, auth_time, fresh) in [
+        ("signed in just now", Some(now), true),
+        ("two hours ago", Some(now - 7200), false),
+        ("the provider does not say", None, false),
+    ] {
+        let mut c = claims(&idp, "sub-1", "sam@example.com", &[]);
+        if let Some(t) = auth_time {
+            c["auth_time"] = json!(t);
+        }
+        let (_, to, cookie) = sso(&s, &idp, c, "idp").await;
+        assert!(cookie.is_some(), "{what}: {to}");
+        let sam = Session { cookie, ..s.anonymous() };
+        assert_eq!(sam.get("/api/me").await.0, 200, "{what}: signed in either way");
+        let (_, v) = sam.post("/api/passkeys/register/finish", passkey.clone()).await;
+        // Past the check, the dummy passkey is refused for its unknown challenge.
+        assert!(v["error"].as_str().unwrap().contains(if fresh { "request expired" } else { "Confirm it is you" }), "{what}: {v}");
+        // A step-up at the provider makes the session fresh.
+        if !fresh {
+            let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+            let r = http.get(s.url("/api/auth/oidc/start?reauth=1&next=/")).send().await.unwrap();
+            let flow = r.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+            let q: HashMap<String, String> = reqwest::Url::parse(r.headers()["location"].to_str().unwrap()).unwrap().query_pairs().into_owned().collect();
+            assert_eq!((q["prompt"].as_str(), q["max_age"].as_str()), ("login", "0"));
+            let mut c = claims(&idp, "sub-1", "sam@example.com", &[]);
+            c["auth_time"] = json!(alephgrid_server::auth::now_ms() / 1000);
+            let code = grant(&idp, &q, c, "idp");
+            let (_, to, _) = callback(&s, &code, &q["state"], Some(&format!("{flow}; alephgrid_session={}", sam.cookie.as_ref().unwrap()))).await;
+            assert_eq!(to, "/", "{what}");
+            let (_, v) = sam.post("/api/passkeys/register/finish", passkey.clone()).await;
+            assert!(v["error"].as_str().unwrap().contains("request expired"), "{what}: {v}");
+        }
+    }
+    idp.task.abort();
+    s.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comments_name_only_people_who_can_open_the_workbook() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let id = |s: &Session| format!("user:{}", s.user_id());
+    let mut ws = t.editor.ws(&t.wa).await.unwrap();
+    ws.ok("sheet_create", json!({ "name": "S" })).await;
+    let people = ws.ok("comment_people", json!({})).await;
+    let ids: Vec<&str> = people.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&id(&t.viewer).as_str()) && ids.contains(&id(&t.editor).as_str()), "{people}");
+    assert!(!ids.contains(&id(&t.outsider).as_str()), "a person without the space is not listed: {people}");
+
+    // Naming somebody who cannot open it answers as if there were no such person.
+    let comment = |to: &str| json!({ "sheet": 0, "row": 0, "column": 0, "text": "@somebody look", "mentions": [to] });
+    for who in [id(&t.outsider), "user:nobody".to_string()] {
+        let e = ws.call("add_comment", comment(&who)).await.unwrap_err();
+        assert!(e.contains("not found"), "{e}");
+    }
+    let made = ws.ok("add_comment", comment(&id(&t.viewer))).await;
+    let mut got = json!([]);
+    for _ in 0..100 {
+        got = t.viewer.get("/api/mentions").await.1;
+        if got.as_array().is_some_and(|l| !l.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((&got[0]["comment"], &got[0]["seen"]), (&made["id"], &json!(false)), "{got}");
+    assert_eq!(got[0]["author"], json!("editor"));
+    // The administrator made the space and is an owner in it, so the others see that name. Taken
+    // out of the space they can still open it, as administrators do, but nobody there is told who
+    // they are: not by the list, not by a refusal, not by a notice.
+    let seen = |people: &Value, who: &str| people.as_array().unwrap().iter().any(|p| p["id"] == who);
+    let boss = id(&t.admin);
+    let mut looks = t.viewer.ws(&t.wa).await.unwrap();
+    assert!(seen(&looks.ok("comment_people", json!({})).await, &boss));
+    t.owner.ok(Method::DELETE, &format!("/api/spaces/{}/members/user/{}", t.alpha, t.admin.user_id()), None).await;
+    for who in [&mut looks, &mut ws] {
+        assert!(!seen(&who.ok("comment_people", json!({})).await, &boss));
+    }
+    assert!(ws.call("add_comment", comment(&boss)).await.unwrap_err().contains("not found"));
+    let mut admin = t.admin.ws(&t.wa).await.unwrap();
+    admin.ok("add_comment", comment(&id(&t.viewer))).await;
+    for _ in 0..100 {
+        got = t.viewer.get("/api/mentions").await.1;
+        if got.as_array().is_some_and(|l| l.len() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let from: Vec<&str> = got.as_array().unwrap().iter().map(|n| n["author"].as_str().unwrap()).collect();
+    assert!(from.contains(&"Someone") && from.contains(&"editor"), "{got}");
+    assert!(!got.to_string().contains(&t.admin.user_id()) && !got.to_string().contains("Administrator"), "{got}");
+    assert_eq!(t.outsider.get("/api/mentions").await.1, json!([]));
+    t.viewer.post("/api/mentions/seen", json!({})).await;
+    assert_eq!(t.viewer.get("/api/mentions").await.1[0]["seen"], json!(true));
+
+    // Assigning follows the same rule, and a viewer cannot assign.
+    let assign = |to: &str| json!({ "sheet": 0, "comment": made["id"], "to": to });
+    assert!(ws.call("assign_comment", assign(&id(&t.outsider))).await.is_err());
+    assert_eq!(ws.ok("assign_comment", assign(&id(&t.owner))).await["assignee"], json!(id(&t.owner)));
+    assert!(looks.call("assign_comment", assign(&id(&t.viewer))).await.is_err());
+    t.server.stop().await;
+}
+
+/// Make the sessions of `who` as old as a sign-in past the step-up limit.
+fn age_sessions(t: &Team, who: &Session) {
+    let id = who.user_id();
+    t.server
+        .state
+        .auth
+        .store
+        .txn(|c| {
+            c.execute("UPDATE sessions SET auth_time = 0 WHERE user_id = ?", duckdb::params![id])?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A session past the step-up limit cannot make, promote or bring back someone who could then
+/// decide with a fresh sign-in; confirming the password lets it. Ordinary invitations still work.
+#[tokio::test(flavor = "multi_thread")]
+async fn granting_roles_needs_a_recent_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let (org, alpha) = (t.org.clone(), t.alpha.clone());
+    let (editor, outsider) = (t.editor.user_id(), t.outsider.user_id());
+    let invite = |email: &str, org_role: &str, role: Option<&str>| json!({ "email": email, "org_role": org_role, "space": role.map(|_| alpha.clone()), "space_role": role });
+    age_sessions(&t, &t.admin);
+    let invites = format!("/api/orgs/{org}/invites");
+    let members = format!("/api/spaces/{alpha}/members");
+    let guarded = [
+        (Method::POST, invites.clone(), Some(invite("a@example.com", "admin", None))),
+        (Method::POST, invites.clone(), Some(invite("b@example.com", "member", Some("owner")))),
+        (Method::PATCH, format!("/api/orgs/{org}/members/{outsider}"), Some(json!({ "role": "admin" }))),
+        (Method::PUT, members.clone(), Some(json!({ "kind": "user", "principal": outsider, "role": "owner" }))),
+        (Method::PUT, members.clone(), Some(json!({ "kind": "group", "principal": "staff", "role": "owner" }))),
+        (Method::PATCH, format!("/api/spaces/{alpha}"), Some(json!({ "decide_role": "editor" }))),
+        (Method::PATCH, format!("/api/users/{outsider}"), Some(json!({ "disabled": true }))),
+        (Method::PATCH, format!("/api/users/{outsider}"), Some(json!({ "disabled": false }))),
+        (Method::DELETE, format!("{members}/user/{editor}"), None),
+        (Method::DELETE, format!("/api/orgs/{org}/members/{outsider}"), None),
+    ];
+    for (method, path, body) in &guarded {
+        let (s, v) = t.admin.send(method.clone(), path, body.clone()).await;
+        assert_eq!(s, 403, "{method} {path}: {v}");
+        assert!(v["error"].as_str().unwrap().to_lowercase().contains("confirm it is you"), "{method} {path}: {v}");
+    }
+    // An invitation that lets nobody decide needs no confirmation, until editors decide here.
+    t.admin.ok(Method::POST, &invites, Some(invite("c@example.com", "member", Some("editor")))).await;
+    t.server.state.auth.store.set_space_decisions(&alpha, Some(alephgrid_server::auth::SpaceRole::Editor), None).unwrap();
+    assert_eq!(t.admin.post(&invites, invite("d@example.com", "member", Some("editor"))).await.0, 403);
+    // Someone without the right hears that, not a question about their sign-in.
+    age_sessions(&t, &t.editor);
+    let (s, v) = t.editor.post(&invites, invite("e@example.com", "admin", None)).await;
+    assert!(s == 403 && !v["error"].as_str().unwrap().contains("onfirm it is you"), "{s} {v}");
+    // With the password confirmed, each goes through.
+    assert_eq!(t.admin.post("/api/auth/reauth", json!({ "password": ADMIN_PASSWORD })).await.0, 204);
+    for (method, path, body) in guarded {
+        t.admin.ok(method, &path, body).await;
+    }
+    t.server.stop().await;
+}
+
+/// The service tokens a person made are refused while the person is disabled, on open
+/// connections too, and are marked in the space's list; they work again when the person does.
+#[tokio::test(flavor = "multi_thread")]
+async fn service_tokens_stop_while_their_maker_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let tokens = format!("/api/spaces/{}/tokens", t.alpha);
+    let make = json!({ "name": "nightly", "role": "viewer", "days": 30 });
+    let of_owner = t.server.bearer(t.owner.ok(Method::POST, &tokens, Some(make.clone())).await["secret"].as_str().unwrap());
+    let of_admin = t.server.bearer(t.admin.ok(Method::POST, &tokens, Some(make)).await["secret"].as_str().unwrap());
+    let wa = format!("/api/workbooks/{}", t.wa);
+    assert_eq!((of_owner.get(&wa).await.0, of_admin.get(&wa).await.0), (200, 200));
+    let mut ws = of_owner.ws(&t.wa).await.unwrap();
+    let user = format!("/api/users/{}", t.owner.user_id());
+    t.admin.ok(Method::PATCH, &user, Some(json!({ "disabled": true }))).await;
+    assert_eq!(ws.event("access_revoked").await.unwrap()["reason"], "signed_out");
+    assert_eq!((of_owner.get(&wa).await.0, of_admin.get(&wa).await.0), (401, 200));
+    let marks = |list: Value| -> Vec<bool> { list.as_array().unwrap().iter().map(|x| x["creator_disabled"].as_bool().unwrap()).collect() };
+    let mut listed = marks(t.admin.get(&tokens).await.1);
+    listed.sort();
+    assert_eq!(listed, [false, true]);
+    t.admin.ok(Method::PATCH, &user, Some(json!({ "disabled": false }))).await;
+    assert_eq!(of_owner.get(&wa).await.0, 200);
+    assert_eq!(marks(t.admin.get(&tokens).await.1), [false, false]);
+    t.server.stop().await;
+}
+
+/// Deactivation through SCIM takes effect in every form providers send; a form that is not
+/// understood is an error, never a 200 that changes nothing; leaving `active` out enables nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn scim_deactivation_takes_effect_or_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let token = t.admin.ok(Method::POST, "/api/admin/scim/token", None).await["token"].as_str().unwrap().to_string();
+    let scim = t.server.bearer(&token);
+    let id = t.viewer.user_id();
+    let user = format!("/scim/v2/Users/{id}");
+    let store = &t.server.state.auth.store;
+    let patch = |ops: Value| (Method::PATCH, json!({ "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"], "Operations": ops }));
+    let put = |active: Option<Value>| {
+        let mut v = json!({ "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"], "userName": "viewer@example.com" });
+        if let Some(a) = active {
+            v["active"] = a;
+        }
+        (Method::PUT, v)
+    };
+    for (method, body) in [
+        patch(json!([{ "op": "replace", "path": "active", "value": false }])),
+        patch(json!([{ "op": "Replace", "path": "active", "value": "False" }])),
+        patch(json!([{ "op": "replace", "path": "urn:ietf:params:scim:schemas:core:2.0:User:active", "value": "false" }])),
+        patch(json!([{ "op": "replace", "value": { "active": false } }])),
+        patch(json!([{ "op": "replace", "value": { "active": "False" } }])),
+        put(Some(json!(false))),
+        put(Some(json!("FALSE"))),
+    ] {
+        store.set_disabled(&id, false).unwrap();
+        let (s, v) = scim.send(method, &user, Some(body.clone())).await;
+        assert_eq!((s, &v["active"]), (200, &json!(false)), "{body}: {v}");
+        assert!(store.user(&id).unwrap().unwrap().disabled, "{body}");
+    }
+    // Not understood: refused, and nothing of the request is applied.
+    store.set_disabled(&id, false).unwrap();
+    for (method, body) in [
+        patch(json!([{ "op": "replace", "path": "active", "value": 0 }])),
+        patch(json!([{ "op": "replace", "path": "active", "value": "disabled" }])),
+        patch(json!([{ "op": "replace", "path": "active" }])),
+        patch(json!([{ "op": "remove", "path": "active" }])),
+        patch(json!([{ "op": "replace", "path": "active.value", "value": false }])),
+        patch(json!([{ "op": "deactivate" }])),
+        patch(json!([{ "op": "replace", "path": "displayName", "value": "Changed" }, { "op": "replace", "value": { "active": 0 } }])),
+        patch(json!([{ "op": "replace", "value": "active=false" }])),
+        patch(json!([])),
+        put(Some(json!(0))),
+        put(Some(Value::Null)),
+    ] {
+        let (s, v) = scim.send(method, &user, Some(body.clone())).await;
+        assert_eq!(s, 400, "{body}: {v}");
+        let u = store.user(&id).unwrap().unwrap();
+        assert!(!u.disabled && u.name != "Changed", "{body}");
+    }
+    // A disabled person stays so until the provider says otherwise.
+    store.set_disabled(&id, true).unwrap();
+    for (method, body) in [put(None), patch(json!([{ "op": "replace", "path": "displayName", "value": "Vera" }]))] {
+        assert_eq!(scim.send(method, &user, Some(body.clone())).await.0, 200);
+        assert!(store.user(&id).unwrap().unwrap().disabled, "{body}");
+    }
+    let (method, body) = put(Some(json!("True")));
+    assert_eq!(scim.send(method, &user, Some(body)).await.0, 200);
+    assert!(!store.user(&id).unwrap().unwrap().disabled);
+    // Made inactive from the start.
+    let (s, v) = scim.post("/scim/v2/Users", json!({ "userName": "new@example.com", "active": "False" })).await;
+    assert_eq!((s, &v["active"]), (201, &json!(false)), "{v}");
+    assert_eq!(scim.post("/scim/v2/Users", json!({ "userName": "odd@example.com", "active": 1 })).await.0, 400);
+    assert!(store.user_by_email("odd@example.com").unwrap().is_none());
+    t.server.stop().await;
+}
+
+/// Sign-in attempts by anyone leave little behind: nothing for what is not an email address,
+/// one audit event for the refusals of a lockout, and no row once its window has passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn anonymous_sign_ins_leave_bounded_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let store = &server.state.auth.store;
+    let count = |sql: &str| store.txn(|c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let rows = || (count("SELECT count(*) FROM signin_throttle"), count("SELECT count(*) FROM audit WHERE action = 'sign_in_failed'"));
+    let long = "x".repeat(1_000_000);
+    for email in [long.clone(), format!("{long}@example.com"), "no address".into(), String::new()] {
+        let (s, v) = server.login(&email, "not the password").await.err().unwrap();
+        assert_eq!((s, v["error"].as_str().unwrap().to_lowercase()), (403, "the email or password is wrong".to_string()));
+    }
+    assert_eq!(rows(), (0, 0));
+    let max = alephgrid_server::auth::MAX_FAILURES as i64;
+    for _ in 0..max + 4 {
+        assert!(server.login("someone@example.com", "not the password").await.is_err());
+    }
+    assert_eq!(rows(), (1, max + 1), "the failures and the first refusal");
+    // Past its window, a row goes when another is made.
+    store.txn(|c| Ok(c.execute("UPDATE signin_throttle SET window_start = 0", [])?)).unwrap();
+    assert!(server.login("another@example.com", "not the password").await.is_err());
+    assert_eq!(rows().0, 1);
+    // A long key from any other caller is kept as its hash.
+    store.throttle_attempt(&long, 1, 60_000).unwrap().unwrap();
+    assert!(store.throttle_attempt(&long, 1, 60_000).unwrap().unwrap_err().first);
+    assert!(!store.throttle_attempt(&long, 1, 60_000).unwrap().unwrap_err().first);
+    assert!(count("SELECT max(length(key)) FROM signin_throttle") < 100);
+    store.throttle_clear(&long).unwrap();
+    assert!(store.throttle_attempt(&long, 1, 60_000).unwrap().is_ok());
+    server.stop().await;
+}
+
+/// A space's evidence pack, unzipped into `to`.
+async fn unzip_pack(who: &Session, space: &str, to: &std::path::Path) {
+    let res = who
+        .http
+        .get(who.url(&format!("/api/spaces/{space}/evidence")))
+        .header("Cookie", format!("alephgrid_session={}", who.cookie.clone().unwrap()))
+        .header("Origin", format!("http://{}", who.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let bytes = std::io::Cursor::new(res.bytes().await.unwrap());
+    zip::ZipArchive::new(bytes).unwrap().extract(to).unwrap();
+}
+
+fn read_json(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Sign the pack in `dir` again after changing its files, as a forger with their own evidence
+/// key would.
+fn sign_again(dir: &std::path::Path, key: &ed25519_dalek::SigningKey) {
+    use alephgrid_auth::{hex, merkle};
+    use ed25519_dalek::Signer;
+    let public = hex(key.verifying_key().as_bytes());
+    std::fs::write(dir.join("keys/evidence.pub.json"), json!({ "alg": "Ed25519", "kid": "evid-forged", "public_key": public }).to_string()).unwrap();
+    let mut manifest = read_json(&dir.join("manifest.json"));
+    let mut entries = Vec::new();
+    for f in manifest["files"].as_array_mut().unwrap() {
+        let name = f["path"].as_str().unwrap().to_string();
+        let (root, sha, n) = merkle::file_root(&std::fs::read(dir.join(&name)).unwrap()[..]).unwrap();
+        (f["sha256"], f["root"]) = (json!(hex(&sha)), json!(hex(&root)));
+        entries.push(merkle::file_entry(&name, n, &root));
+    }
+    manifest["content_id"] = json!(hex(&merkle::content_id(&entries).0));
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let statement = format!("alephgrid-evidence\n{}", hex(&Sha256::digest(&bytes)));
+    // The genuine receipt key's signature is kept: it is over the genuine manifest.
+    let mut sig = read_json(&dir.join("manifest.sig.json"));
+    sig["statement"] = json!(statement);
+    sig["sig"] = json!(hex(&key.sign(statement.as_bytes()).to_bytes()));
+    sig.as_object_mut().unwrap().remove("pq_sig");
+    std::fs::write(dir.join("manifest.json"), bytes).unwrap();
+    std::fs::write(dir.join("manifest.sig.json"), sig.to_string()).unwrap();
+    for f in ["manifest.cose", "manifest.mldsa.cose"] {
+        std::fs::remove_file(dir.join(f)).unwrap();
+    }
+}
+
+/// `evidence verify --public-key`: the key given is what the pack's other keys rest on. A pack
+/// signed again with an evidence key the forger put in it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_given_key_vouches_for_the_other_keys_of_an_evidence_pack() {
+    use alephgrid_server::governance::evidence::verify_pack;
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    t.server.state.auth.receipt("change", Some(&t.alpha), Some(&t.wa), "user:u1", json!({ "changeset": "cs", "state": "applied" })).unwrap();
+    let pack = dir.path().join("pack");
+    unzip_pack(&t.owner, &t.alpha, &pack).await;
+    let ledger = t.server.state.auth.ledger.as_ref().unwrap();
+    let (receipts, evidence) = (ledger.public(), ledger.evidence_public());
+    let hex_of = |d: &Value| d["public_key"].as_str().unwrap().to_string();
+    let file = dir.path().join("receipts.pub");
+    std::fs::write(&file, receipts.to_string()).unwrap();
+    let keys = [hex_of(&receipts), file.to_str().unwrap().to_string(), hex_of(&evidence)];
+    for key in &keys {
+        let r = verify_pack(&pack, Some(key)).unwrap();
+        assert!(r.problems.is_empty(), "{key}: {:?}", r.problems);
+    }
+    // Another key of the server proves nothing here.
+    let log = ledger.log_public();
+    let log_hex = log["ed25519"]["public_key"].as_str().or(log["public_key"].as_str()).unwrap();
+    assert!(!verify_pack(&pack, Some(log_hex)).unwrap().problems.is_empty());
+
+    std::fs::write(pack.join("decisions.json"), b"{}").unwrap();
+    sign_again(&pack, &ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]));
+    let own = verify_pack(&pack, None).unwrap();
+    assert!(own.problems.is_empty(), "with its own keys the forgery is whole: {:?}", own.problems);
+    for key in &keys {
+        let r = verify_pack(&pack, Some(key)).unwrap();
+        assert!(r.problems.iter().any(|p| p.contains("the key you gave did not sign this pack")), "{key}: {:?}", r.problems);
+    }
+    t.server.stop().await;
+}
+
+/// The root key's signature on a key rotation is checked by the server's self-verification and
+/// when an evidence pack is verified.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_rotations_are_checked_against_the_root_key() {
+    use alephgrid_server::governance::{evidence::verify_pack_with, signing};
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let alpha = t.alpha.clone();
+    t.server.stop().await;
+    let control = dir.path().join(".control");
+    {
+        let store = alephgrid_server::auth::Store::open(&control.join("control.duckdb")).unwrap();
+        signing::rotate(&control, &store, "receipts").unwrap();
+    }
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let admin = server.admin().await;
+    let checked = admin.ok(Method::POST, "/api/admin/log/verify", None).await;
+    assert_eq!(checked["ok"], true, "{checked}");
+    let pack = dir.path().join("pack");
+    unzip_pack(&admin, &alpha, &pack).await;
+    let list = read_json(&pack.join("keys/signing-keys.json"));
+    let r = verify_pack_with(&pack, None, Some(&list), None).unwrap();
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+    // A list with another root: the rotation in the pack was not signed by it.
+    let mut other = list.clone();
+    other["root"]["kid"] = json!("root-slh-other");
+    let r = verify_pack_with(&pack, None, Some(&other), None).unwrap();
+    assert!(r.problems.iter().any(|p| p.contains("not among the root keys known")), "{:?}", r.problems);
+    // Whoever holds the receipt key alone cannot record a rotation.
+    let auth = &server.state.auth;
+    let rotation = auth.ledger.as_ref().unwrap();
+    let receipts = alephgrid_server::governance::ledger::entries(&auth.store, 0, 10_000).unwrap();
+    let mut body: Value = serde_json::from_str(&receipts.iter().find(|r| r.kind == "key").unwrap().body).unwrap();
+    body["new"]["kid"] = json!("rcpt-forged");
+    rotation.append(&auth.store, "key", None, None, "server", &body).unwrap();
+    let checked = admin.ok(Method::POST, "/api/admin/log/verify", None).await;
+    assert_eq!(checked["ok"], false);
+    assert!(checked["problems"].to_string().contains("the root signature over the rotation does not verify"), "{checked}");
+    server.stop().await;
+}
+
+/// An integration's address is looked up only for who may set it: others get the refusal of
+/// their role, and nobody is told which private address a name has.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_integration_address_is_checked_after_the_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = team(dir.path()).await;
+    let feed = json!({ "name": "tool", "space": t.alpha, "url": "https://localhost/hook" });
+    let approvals = format!("/api/spaces/{}/approvals", t.alpha);
+    let slack = json!({ "slack_url": "https://localhost/hook", "email": false, "push": false });
+    for (who, status) in [(&t.viewer, 403), (&t.editor, 403), (&t.outsider, 404)] {
+        for (method, path, body) in [(Method::POST, "/api/receipt-feeds", &feed), (Method::PUT, approvals.as_str(), &slack)] {
+            let (s, v) = who.send(method, path, Some(body.clone())).await;
+            assert_eq!(s, status, "{path}: {v}");
+            assert!(!v.to_string().contains("private"), "{path}: {v}");
+        }
+    }
+    for (method, path, body) in [(Method::POST, "/api/receipt-feeds", &feed), (Method::PUT, approvals.as_str(), &slack)] {
+        let (s, v) = t.owner.send(method, path, Some(body.clone())).await;
+        assert_eq!(s, 400, "{path}: {v}");
+        assert!(!v.to_string().contains("127.0.0.1") && !v.to_string().contains("::1"), "{path}: {v}");
+    }
+}
+
+#[path = "teams/sharing.rs"]
+mod sharing;

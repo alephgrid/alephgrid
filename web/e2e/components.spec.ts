@@ -2,7 +2,7 @@
 // by keyboard), refused form values are linked error text, and buttons are busy while waiting.
 
 import { expect, test } from "@playwright/test";
-import { Server, menuCommand, openFunctions, getFile, choose, moreTool } from "./server";
+import { Server, menuCommand, menuItem, openFunctions, getFile, choose, moreTool } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -196,7 +196,7 @@ test("U.11a: Analyze links a refused calculated value to its field and is busy w
   });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.getByRole("grid", { name: "Sheet sales" })).toBeVisible();
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const pane = page.getByRole("complementary", { name: "Analyze" });
   await pane.getByRole("button", { name: "Add calculated value" }).click();
   const formula = pane.getByRole("textbox", { name: "Formula of calculated value 1" });
@@ -331,7 +331,7 @@ test("U.11a: a refused confirmation stays open and says why; a refused pane acti
   await expect(del).toHaveAttribute("aria-busy", "true");
   await expect.poll(() => !!held).toBe(true);
   held!();
-  await expect(confirm.getByRole("alert")).toHaveText("the table is in use by a running import");
+  await expect(confirm.getByRole("alert")).toHaveText("The table is in use by a running import.");
   await expect(del).toBeEnabled();
   await expect(del).toBeFocused();
   await confirm.getByRole("button", { name: "Cancel" }).click();
@@ -341,9 +341,9 @@ test("U.11a: a refused confirmation stays open and says why; a refused pane acti
   await page.getByRole("tab", { name: /^Notes/ }).click();
   await expect(page.getByRole("grid", { name: /^Sheet Notes/ })).toBeVisible();
   await page.locator(".grid-host").click({ button: "right", position: { x: 120, y: 60 } });
-  await page.getByRole("menuitem", { name: "Show comments" }).click();
+  await (await menuItem(page, "Show comments")).click();
   const pane = page.getByRole("complementary", { name: "Comments" });
   await pane.getByRole("button", { name: "Resolve" }).click();
-  await expect(pane.getByRole("alert")).toHaveText("the comment was deleted by someone else");
+  await expect(pane.getByRole("alert")).toHaveText("The comment was deleted by someone else.");
   ws.close();
 });

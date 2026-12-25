@@ -128,6 +128,15 @@ pub struct PutBody {
 
 /// `PUT /api/spaces/{id}/approvals` (space owners, recent sign-in).
 pub async fn put(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(space): Path<String>, Json(b): Json<PutBody>) -> ApiResult<Json<ApprovalChannels>> {
+    let (state, p, space, sp) = blocking(move || {
+        if !p.is_person() {
+            bail!(crate::auth::forbidden("change approval channels with a token"));
+        }
+        let (sp, _) = state.auth.require_space(&p, &space, Cap::ManageMembers)?;
+        state.auth.require_recent_auth(&p, "change approval channels")?;
+        Ok((state, p, space, sp))
+    })
+    .await?;
     // The URLs are checked like lake endpoints before anything is stored.
     for (what, u) in [("the Slack webhook URL", &b.slack_url), ("the Teams webhook URL", &b.teams_url)] {
         if let Some(u) = u.as_deref().filter(|u| !u.is_empty()) {
@@ -136,11 +145,6 @@ pub async fn put(State(state): State<Shared>, Extension(p): Extension<Principal>
     }
     Ok(Json(
         blocking(move || {
-            if !p.is_person() {
-                bail!(crate::auth::forbidden("change approval channels with a token"));
-            }
-            let (sp, _) = state.auth.require_space(&p, &space, Cap::ManageMembers)?;
-            state.auth.require_recent_auth(&p, "change approval channels")?;
             if b.email && super::settings().smtp.is_none() {
                 bail!(crate::auth::bad_request("email notices need the server's mail relay: the operator starts the server with --smtp-host and --smtp-from"));
             }
@@ -290,6 +294,28 @@ fn send(state: &Shared, space: &str, n: Notice, recipients: Vec<String>) {
 
 fn workbook_name(state: &Shared, id: &str) -> String {
     crate::state::read_meta(&state.workbook_dir(id)).map(|m| m.name).unwrap_or_else(|_| id.to_string())
+}
+
+/// Email the people a comment names, when the space sends its notices by email. The words of the
+/// comment stay in the workbook.
+pub fn comment_email(state: &Shared, space: &str, workbook: &str, from: &str, assigned: bool, recipients: Vec<String>) -> Result<()> {
+    let Some(cfg) = super::settings().smtp.filter(|_| !recipients.is_empty()) else { return Ok(()) };
+    if !channels(state, space)?.view.email {
+        return Ok(());
+    }
+    let (from, name) = (super::one_line(from, 100), super::one_line(&workbook_name(state, workbook), 200));
+    let subject = if assigned { format!("{from} assigned you a comment in “{name}”") } else { format!("{from} mentioned you in a comment in “{name}”") };
+    let link = format!("{}/review?show=mentions", state.auth.config.public_url.clone().unwrap_or_default().trim_end_matches('/'));
+    let body = format!("{subject}.\n\nRead it: {link}\n\nThe link opens Alephgrid, where you sign in.\n");
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return Ok(()) };
+    rt.spawn(async move {
+        for to in recipients.iter().take(MAX_RECIPIENTS) {
+            if let Err(e) = super::smtp::send(&cfg, to, &subject, &body).await {
+                tracing::warn!("emailing about a comment: {e:#}");
+            }
+        }
+    });
+    Ok(())
 }
 
 /// People who may decide on changesets of `space` (enabled users with an email).

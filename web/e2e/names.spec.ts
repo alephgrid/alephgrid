@@ -106,7 +106,7 @@ test("a formula that does not parse is kept as a draft with its error location",
   await input.fill("=1+)"); await input.press("Enter");
   const problem = page.locator(".formula-problem");
   await expect(problem).toContainText("Formula not saved");
-  await expect(problem).toContainText("at character 4");
+  await expect(problem).toContainText("a value is missing between + and )");
   await expect(input).toBeFocused();
   await expect(input).toHaveValue("=1+)");
   expect(await input.evaluate((e: HTMLInputElement) => e.selectionStart)).toBe(3);
@@ -116,14 +116,19 @@ test("a formula that does not parse is kept as a draft with its error location",
   // A missing final parenthesis is still completed; text with an apostrophe is text.
   await input.fill("=SUM(1,2"); await input.press("Enter");
   await expect.poll(async () => (await cell(0))?.[0]).toBe("3");
-  // The inline editor hands an unparsable formula to the formula bar instead of saving it.
+  // A formula refused in its cell stays in that cell, with the reason beside it.
   await page.locator(".grid-host").focus(); await page.keyboard.press("ArrowDown"); await page.keyboard.press("F2");
   const inline = page.getByRole("textbox", { name: "Edit cell", exact: true });
   await inline.fill("=1 2"); await inline.press("Enter");
-  await expect(problem).toContainText("Unexpected input after the end of the formula");
-  await expect(input).toHaveValue("=1 2");
+  await expect(problem).toContainText("Formula not saved");
+  await expect(inline).toBeFocused();
+  await expect(inline).toHaveValue("=1 2");
+  await expect(page.locator(".cell-ref")).toHaveText("A2");
+  const [message, editor] = [(await problem.boundingBox())!, (await inline.boundingBox())!];
+  expect(message.y).toBeGreaterThanOrEqual(editor.y + editor.height - 1);
+  expect(message.y - editor.y - editor.height).toBeLessThan(30);
   expect(await cell(1)).toBeFalsy();
-  await input.fill("'=1 2"); await input.press("Enter");
+  await inline.fill("'=1 2"); await inline.press("Enter");
   await expect.poll(async () => (await cell(1))?.[0]).toBe("=1 2");
   ws.close();
 });
@@ -152,6 +157,8 @@ test("errors show where they come from, and references can be picked on another 
   await expect(page.getByRole("tab", { name: /Q1 data/ })).toHaveAttribute("aria-selected", "true");
   await expect(input).toBeFocused();
   await expect(input).toHaveValue("=SUM(");
+  await expect(page.locator(".formula-elsewhere")).toContainText("Editing Calc!C1");
+  await expect(page.getByRole("button", { name: "Go back to Calc" })).toBeVisible();
   const box = (await page.locator(".grid-scroller").boundingBox())!;
   await page.mouse.move(box.x + 190, box.y + 44); await page.mouse.down();
   await page.mouse.move(box.x + 190, box.y + 92); await page.mouse.up();

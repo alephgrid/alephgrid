@@ -160,7 +160,7 @@ test("a person decides what waits, in words that name the act", async ({ page })
     await expect(rows).toContainText("Rows 2 to 4.");
     await goTo(page, "A3");
     await page.keyboard.press("Alt+ArrowDown");
-    await page.getByRole("button", { name: /Largest first/ }).click();
+    await page.getByRole("button", { name: /Largest to smallest/ }).click();
     await expect(rows).toContainText("orders is sorted or filtered");
     await expect(rows).not.toContainText("Rows 2 to 4");
   });

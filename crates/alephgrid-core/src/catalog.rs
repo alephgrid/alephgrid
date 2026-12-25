@@ -46,6 +46,8 @@ pub struct Shared {
     pub(crate) sheets: Mutex<Sheets>,
     /// Held by the goal seek that runs: one at a time, so that readers stay free for others.
     pub(crate) seeking: Mutex<()>,
+    /// How far the solver that runs is, and whether somebody asked it to stop.
+    pub(crate) solving: Mutex<Option<crate::solver::Solving>>,
     /// Scratch tables whose last user is gone; dropped by the next operation.
     graveyard: Arc<Mutex<Vec<String>>>,
     scratch_seq: AtomicU64,
@@ -220,6 +222,7 @@ impl Shared {
             catalog: Mutex::new(Catalog { next_view: 1, ..Default::default() }),
             sheets: Mutex::new(sheets),
             seeking: Mutex::new(()),
+            solving: Mutex::new(None),
             graveyard: Arc::new(Mutex::new(Vec::new())),
             scratch_seq: AtomicU64::new(0),
             lookups: Mutex::new(LookupCache::default()),
@@ -242,12 +245,15 @@ impl Shared {
     /// has changed it, wait until that transaction commits or is taken back.
     pub(crate) fn committed_sheets(&self) -> MutexGuard<'_, Sheets> {
         let sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
-        self.sheets_settled
+        let mut sheets = self
+            .sheets_settled
             .wait_while(sheets, |s| {
                 let base = self.sheets_base.load(Ordering::SeqCst);
                 base != NO_TRANSACTION && s.changes() != base
             })
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|e| e.into_inner());
+        sheets.veil = Default::default();
+        sheets
     }
 
     fn catalog(&self) -> std::sync::MutexGuard<'_, Catalog> {

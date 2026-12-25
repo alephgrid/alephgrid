@@ -35,6 +35,23 @@ pub struct CellComment {
     #[ts(optional)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// People the comment names (`user:<id>`). They were checked when it was written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, as = "Option<Vec<String>>")]
+    pub mentions: Vec<String>,
+    /// Who the thread is assigned to, on its first comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub assignee: Option<String>,
+}
+
+/// A thread as a file holds it: the author and the text of each comment, the first one first.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FiledThread {
+    pub row: u32,
+    pub column: u32,
+    pub resolved: bool,
+    pub comments: Vec<(String, String)>,
 }
 
 /// Which way rows or columns moved.
@@ -44,13 +61,52 @@ pub enum Axis {
     Columns,
 }
 
+/// People comments name, beside them.
+const PEOPLE: &str = "CREATE TABLE IF NOT EXISTS _rf_comment_people (comment VARCHAR NOT NULL, person VARCHAR NOT NULL, assigned BOOLEAN NOT NULL);";
+
+/// Most people one comment names.
+const MAX_MENTIONS: usize = 20;
+
+fn has_table(conn: &Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row("SELECT count(*) FROM duckdb_tables() WHERE table_name = ? AND database_name = current_database()", [name], |r| r.get(0))?;
+    Ok(n > 0)
+}
+
+/// Put the people of comments on them.
+fn with_people(conn: &Connection, mut list: Vec<CellComment>) -> Result<Vec<CellComment>> {
+    if list.is_empty() || !has_table(conn, "_rf_comment_people")? {
+        return Ok(list);
+    }
+    let mut stmt = conn.prepare("SELECT comment, person, assigned FROM _rf_comment_people ORDER BY person")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?)))?.collect::<duckdb::Result<Vec<_>>>()?;
+    for (comment, person, assigned) in rows {
+        let Some(c) = list.iter_mut().find(|c| c.id == comment) else { continue };
+        if assigned { c.assignee = Some(person) } else { c.mentions.push(person) }
+    }
+    Ok(list)
+}
+
+/// Replace who a comment names, or who it is assigned to.
+fn put_people(conn: &Connection, comment: &str, people: &[String], assigned: bool) -> Result<()> {
+    if people.len() > MAX_MENTIONS || people.iter().any(|p| p.is_empty() || p.len() > 200) {
+        bail!("a comment names at most {MAX_MENTIONS} people");
+    }
+    conn.execute_batch(PEOPLE)?;
+    conn.execute("DELETE FROM _rf_comment_people WHERE comment = ? AND assigned = ?", duckdb::params![comment, assigned])?;
+    let each: std::collections::BTreeSet<&String> = people.iter().collect();
+    for p in each {
+        conn.execute("INSERT INTO _rf_comment_people VALUES (?, ?, ?)", duckdb::params![comment, p, assigned])?;
+    }
+    Ok(())
+}
+
 fn ensure(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)?;
     Ok(())
 }
 
 /// A random id (the engine's UUID generator).
-fn new_id(conn: &Connection) -> Result<String> {
+pub(crate) fn new_id(conn: &Connection) -> Result<String> {
     let id: String = conn.query_row("SELECT replace(gen_random_uuid()::VARCHAR, '-', '')", [], |r| r.get(0))?;
     Ok(id[..16].to_string())
 }
@@ -74,9 +130,11 @@ fn list(conn: &Connection, key: i64) -> Result<Vec<CellComment>> {
             text: r.get(6)?,
             resolved: r.get(7)?,
             parent: r.get(8)?,
+            mentions: vec![],
+            assignee: None,
         })
     })?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    with_people(conn, rows.collect::<Result<_, _>>()?)
 }
 
 impl crate::workbook::Reader {
@@ -132,6 +190,8 @@ impl Workbook {
                 text: text.to_string(),
                 resolved: false,
                 parent: parent.map(str::to_string),
+                mentions: vec![],
+                assignee: None,
             };
             wb.conn.execute(
                 "INSERT INTO _rf_comments VALUES (?, ?, ?, ?, ?, ?, NULL, ?, false, ?)",
@@ -139,6 +199,69 @@ impl Workbook {
             )?;
             Ok(c)
         })
+    }
+
+    /// Add the threads of an imported file as one undo step. The importing person adds them; a
+    /// comment by someone else keeps that name in front of its text.
+    pub(crate) fn add_filed_threads(&mut self, sheet: u32, threads: &[FiledThread]) -> Result<()> {
+        let key = self.sheet_key(sheet)?;
+        self.mutating("import_comments", None, |wb| {
+            ensure(&wb.conn)?;
+            let before = wb.comments(sheet)?;
+            let me = wb.txn_actor.clone().or_else(|| wb.actor.clone()).unwrap_or_else(|| "Someone".into());
+            // Comments are listed by time: one millisecond apart, they keep their order.
+            let mut at = crate::storage::now_ms().saturating_sub(threads.iter().map(|t| t.comments.len() as u64).sum());
+            for t in threads {
+                let mut root: Option<String> = None;
+                for (author, text) in &t.comments {
+                    let author = author.trim();
+                    let mut text = if author.is_empty() || author == me { text.trim().to_string() } else { format!("{author}: {}", text.trim()) };
+                    let mut end = MAX_COMMENT_BYTES.min(text.len());
+                    while !text.is_char_boundary(end) { end -= 1; }
+                    text.truncate(end);
+                    let id = new_id(&wb.conn)?;
+                    wb.conn.execute(
+                        "INSERT INTO _rf_comments VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
+                        duckdb::params![id, key, t.row as i64, t.column as i64, me, at as i64, text, t.resolved, root],
+                    )?;
+                    at += 1;
+                    root.get_or_insert(id);
+                }
+            }
+            wb.note_comment_step(vec![(sheet, before)])
+        })
+    }
+
+    /// Say who a comment names. Returns the comment with only the people it did not name before.
+    /// The caller has checked that each of them can open the workbook.
+    pub fn set_comment_mentions(&mut self, sheet: u32, id: &str, people: &[String]) -> Result<CellComment> {
+        self.mutating("edit_comment", None, |wb| {
+            let mut c = wb.comment(sheet, id)?;
+            if !people.is_empty() || !c.mentions.is_empty() {
+                put_people(&wb.conn, id, people, false)?;
+            }
+            let before = std::mem::take(&mut c.mentions);
+            c.mentions = people.iter().filter(|p| !before.contains(p)).cloned().collect();
+            Ok(c)
+        })
+    }
+
+    /// Assign a thread to one person, or to nobody. Checked by the caller, as mentions are.
+    pub fn assign_comment(&mut self, sheet: u32, id: &str, person: Option<&str>) -> Result<CellComment> {
+        self.mutating("assign_comment", None, |wb| {
+            let mut c = wb.comment(sheet, id)?;
+            if c.parent.is_some() {
+                bail!("a thread is assigned by its first comment");
+            }
+            let people: Vec<String> = person.map(str::to_string).into_iter().collect();
+            put_people(&wb.conn, id, &people, true)?;
+            c.assignee = people.into_iter().next();
+            Ok(c)
+        })
+    }
+
+    fn comment(&self, sheet: u32, id: &str) -> Result<CellComment> {
+        self.comments(sheet)?.into_iter().find(|c| c.id == id).ok_or_else(|| anyhow!("no such comment"))
     }
 
     /// Change a comment's text. Only its author may: the text is shown under their name.
@@ -205,6 +328,23 @@ impl Workbook {
             Ok(())
         })
         .map_err(|e| anyhow!(e))
+    }
+
+    /// Comments follow a block of cells that made room or closed a gap; those on deleted cells
+    /// go with them.
+    pub(crate) fn shift_block_comments(&mut self, sheet: u32, block: &crate::cellshift::Block) -> Result<()> {
+        let key = self.sheet_key(sheet)?;
+        let (along, across) = if block.rows() { ("row_ix", "col_ix") } else { ("col_ix", "row_ix") };
+        let (at, n, band) = (block.at() as i64, block.count() as i64, block.band());
+        let place = format!("sheet = {key} AND {across} >= {} AND {across} < {}", band.0, band.1);
+        ensure(&self.conn)?;
+        if block.inserts() {
+            self.conn.execute(&format!("UPDATE _rf_comments SET {along} = {along} + {n} WHERE {place} AND {along} >= {at}"), [])?;
+        } else {
+            self.conn.execute(&format!("DELETE FROM _rf_comments WHERE {place} AND {along} >= {at} AND {along} < {}", at + n), [])?;
+            self.conn.execute(&format!("UPDATE _rf_comments SET {along} = {along} - {n} WHERE {place} AND {along} >= {}", at + n), [])?;
+        }
+        Ok(())
     }
 
     /// Cells of `source` on sheet `from` moved to `to` on sheet `sheet` (cut and paste, on

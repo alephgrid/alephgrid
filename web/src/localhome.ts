@@ -14,6 +14,7 @@ import { thumbnail } from "./shell/thumbnail";
 import { unusedWorkbook } from "./newworkbook";
 import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
 import { store, stored } from "./storage";
+import { templatesDialog } from "./templates";
 import { themeButton } from "./theme";
 import { assistantSettings } from "./shell/assistantsettings";
 import type { WorkbookListing } from "./types";
@@ -142,7 +143,7 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
         if (await formDialog("Rename workbook", [{ name: "name", label: "Name", value: w.name }], "Rename", (v) => refusal(() => api.update(w.id, { name: v.name })))) await reload(w.id);
       } },
       { label: "Duplicate", disabled: no, action: act(async () => { toast(`Created “${(await api.duplicate(w.id)).name}”`, "success"); }, w.id) },
-      { label: "Download as Excel", disabled: !w.summary?.sheets ? "Empty" : rows > EXCEL_ROWS && "Too many rows", action: async () => {
+      { label: "Export Excel workbook (.xlsx)", disabled: !w.summary?.sheets ? "Empty" : rows > EXCEL_ROWS && "Too many rows", action: async () => {
         toast(`Preparing “${w.name}.xlsx”…`);
         try { await downloadFile(api.xlsxUrl(w.id, true), `${w.name}.xlsx`); } catch (e) { toastError(e); }
       } },
@@ -268,6 +269,7 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
     fill();
     return el("section", { class: "hm-books", "aria-labelledby": "hm-books" },
       el("div", { class: "hm-head" }, el("h2", { id: "hm-books" }, "Workbooks", books.length ? count : null),
+        canEdit ? el("button", { class: "btn", type: "button", onclick: () => templatesDialog((id) => host.navigate(`/w/${seg(id)}`), space ?? null) }, "From template…") : null,
         ...(books.length ? [el("div", { class: "hm-find" }, icon("search"), search, el("kbd", { "aria-hidden": "true" }, "/")), sort, toggle] : [])),
       said, area);
   };

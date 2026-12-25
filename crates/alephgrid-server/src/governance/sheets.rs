@@ -482,6 +482,12 @@ pub fn google_cell(v: Option<&str>, kind: ValueKind) -> Value {
     }
 }
 
+/// Whether Excel may read `s` as a formula when it is written: Microsoft documents `=`, `+` and
+/// `-` in front for a range's values and formulas; `@` starts one when it is typed.
+fn reads_as_formula(s: &str) -> bool {
+    s.starts_with(['=', '+', '-', '@'])
+}
+
 /// A text value as an Excel cell value; text that Excel would read as a formula is refused.
 pub fn excel_cell(v: Option<&str>, kind: ValueKind) -> Result<Value> {
     Ok(match v {
@@ -489,13 +495,44 @@ pub fn excel_cell(v: Option<&str>, kind: ValueKind) -> Result<Value> {
         Some(s) => match kind {
             ValueKind::Number => match s.trim().parse::<f64>() {
                 Ok(f) if f.is_finite() => json!(f),
-                _ => json!(s),
+                _ => excel_text(s)?,
             },
             ValueKind::Bool if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") => json!(s.eq_ignore_ascii_case("true")),
-            _ if s.starts_with('=') => bail!(crate::auth::bad_request(format!("{s:?} starts with =, which Excel online would read as a formula; write-back never writes formulas"))),
-            _ => json!(s),
+            _ => excel_text(s)?,
         },
     })
+}
+
+/// Whether `s` is a phone number as people write it with a country code: `+`, then 7 to 15 digits
+/// that do not start with 0, with nothing between them but single spaces, dots, hyphens and one
+/// pair of parentheses. No letter, no other sign and no second `+`.
+fn is_phone(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('+') else { return false };
+    let digits = rest.chars().filter(char::is_ascii_digit).count();
+    let mark = |c: char| matches!(c, ' ' | '.' | '-');
+    let chars: Vec<char> = rest.chars().collect();
+    (7..=15).contains(&digits)
+        && matches!(chars[0], '1'..='9')
+        && chars.last().is_some_and(char::is_ascii_digit)
+        && chars.iter().all(|&c| c.is_ascii_digit() || mark(c) || matches!(c, '(' | ')'))
+        && !chars.windows(2).any(|w| mark(w[0]) && mark(w[1]))
+        && match (rest.find('('), rest.find(')')) {
+            (None, None) => true,
+            (Some(open), Some(close)) => open < close && rest.matches(['(', ')']).count() == 2,
+            _ => false,
+        }
+}
+
+fn excel_text(s: &str) -> Result<Value> {
+    if is_phone(s) {
+        // The apostrophe in front says "this is text" to Excel and is not part of the text: it
+        // keeps the plus, and nothing after it is ever worked out.
+        return Ok(json!(format!("'{s}")));
+    }
+    if reads_as_formula(s) {
+        bail!(crate::auth::bad_request(format!("{s:?} starts with {}, which Excel online would read as a formula; write-back never writes formulas", &s[..1])));
+    }
+    Ok(json!(s))
 }
 
 /// What one checked write does to the range.
@@ -636,6 +673,13 @@ pub fn excel_rectangle(g: &Grid, p: &Plan, kinds: &[ValueKind], formulas_now: &s
                     }
                     match f {
                         Value::Null => cur.map(|c| excel_cell(c.values[i].as_deref(), kind)).transpose()?.unwrap_or(json!("")),
+                        // Text that is there already and looks like a formula: written again, it
+                        // could become one. Null leaves a cell as it is.
+                        Value::String(t) if cur.is_some_and(|c| !c.formula[i]) && reads_as_formula(&t) => {
+                            // A row that moves up takes its own text along: Null there would
+                            // keep the text of the row that stood in that place before.
+                            if moved_any { excel_text(&t)? } else { Value::Null }
+                        }
                         other => other,
                     }
                 }
@@ -966,7 +1010,54 @@ mod tests {
         let i = Plan { cells: vec![], inserts: vec![vec![s("4"), s("Dee"), s("1.5")]], deletes: vec![] };
         let (first, cells) = excel_rectangle(&g, &i, &kinds, &formulas).unwrap();
         assert_eq!((first, cells), (6, vec![vec![json!(4.0), json!("Dee"), json!(1.5)]]));
-        assert!(excel_cell(s("=1+1").as_deref(), ValueKind::Text).is_err(), "text Excel would read as a formula");
+        for text in ["=1+1", "+1+1", "-1+1", "@SUM(A1)"] {
+            for kind in [ValueKind::Text, ValueKind::Number, ValueKind::Bool] {
+                assert!(excel_cell(Some(text), kind).is_err(), "text Excel would read as a formula: {text}");
+            }
+        }
+        // A plain phone number goes in as text: the apostrophe keeps it from being read.
+        for phone in ["+14155550123", "+1 415 555 0123", "+44 20 7946 0958", "+1 (415) 555-0123", "+49.30.1234567"] {
+            assert_eq!(excel_cell(Some(phone), ValueKind::Text).unwrap(), json!(format!("'{phone}")));
+        }
+        // What only looks like one is refused as before.
+        for text in ["+1+4155550123", "+1 415 555 0123*2", "+A1234567", "+1 555", "+1234567890123456", "+(1415)5550123", "+1--4155550123", "+1 415 555 0123 ", "+1(415)(555)0123", "+1)415(5550123", "+1415555012E3", "+1415555,0123", "+1415555\n0123", "-14155550123", "=14155550123", "+", "++14155550123", "+1415555!0123", "+٤٤٢٠٧٩٤٦٠٩٥٨"] {
+            assert!(excel_cell(Some(text), ValueKind::Text).is_err(), "not a plain phone number: {text}");
+        }
+        assert_eq!(excel_cell(Some("-1.5"), ValueKind::Number).unwrap(), json!(-1.5), "a negative number is a number");
+        assert_eq!(excel_cell(Some("a-b"), ValueKind::Text).unwrap(), json!("a-b"));
+    }
+
+    #[test]
+    fn text_in_an_excel_row_that_looks_like_a_formula_is_not_written_again() {
+        let values = vec![vec![json!("id"), json!("name")], vec![json!(1), json!("+1 555")], vec![json!(2), json!("-x")]];
+        let g = grid_of(parse_range("A1:B").unwrap(), &values, Some(&values)).unwrap();
+        // How the grid tells a formula: by the = in front.
+        assert!(g.rows.iter().all(|r| r.formula.iter().all(|f| !f)));
+        let kinds = [ValueKind::Number, ValueKind::Text];
+        let now: std::collections::HashMap<u32, Vec<Value>> = [(2u32, values[1].clone()), (3, values[2].clone())].into_iter().collect();
+        let p = Plan { cells: vec![(2, 0, s("9"))], inserts: vec![], deletes: vec![] };
+        assert_eq!(excel_rectangle(&g, &p, &kinds, &now).unwrap(), (2, vec![vec![json!(9.0), Value::Null]]), "null leaves the cell alone");
+        let d = Plan { cells: vec![], inserts: vec![], deletes: vec![2] };
+        assert!(excel_rectangle(&g, &d, &kinds, &now).is_err(), "it would have to move up");
+    }
+
+    /// A phone number is text that may be written again: when the row above goes, it moves up with
+    /// its own row. Null there would leave the number of the row that went.
+    #[test]
+    fn a_row_that_moves_up_takes_its_own_phone_number_along() {
+        let values = vec![vec![json!("id"), json!("phone")], vec![json!(1), json!("+1 415 555 0123")], vec![json!(2), json!("+44 20 7946 0958")]];
+        let g = grid_of(parse_range("A1:B").unwrap(), &values, Some(&values)).unwrap();
+        let kinds = [ValueKind::Number, ValueKind::Text];
+        let mut now: std::collections::HashMap<u32, Vec<Value>> = [(2u32, values[1].clone()), (3, values[2].clone())].into_iter().collect();
+        let d = Plan { cells: vec![], inserts: vec![], deletes: vec![2] };
+        assert_eq!(excel_rectangle(&g, &d, &kinds, &now).unwrap(), (2, vec![vec![json!(2), json!("'+44 20 7946 0958")], vec![json!(""), json!("")]]));
+        // The row that stays where it is keeps its cell untouched.
+        let d = Plan { cells: vec![], inserts: vec![], deletes: vec![3] };
+        assert_eq!(excel_rectangle(&g, &d, &kinds, &now).unwrap(), (3, vec![vec![json!(""), json!("")]]));
+        // Text that would be read as a formula still stops the write.
+        now.insert(3, vec![json!(2), json!("+1+1")]);
+        let d = Plan { cells: vec![], inserts: vec![], deletes: vec![2] };
+        assert!(excel_rectangle(&g, &d, &kinds, &now).unwrap_err().to_string().contains("would read as a formula"));
     }
 
     /// End to end against a Google spreadsheet, when `ALEPHGRID_TEST_GOOGLE_SHEETS` is set to a

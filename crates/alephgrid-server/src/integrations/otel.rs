@@ -331,8 +331,33 @@ pub fn tool_span(headers: &axum::http::HeaderMap, tool: &str, call_id: &Value, c
     Some(s)
 }
 
+/// What kind of error a tool call ended with. The message itself stays here: an engine error can
+/// quote a cell, a parameter or the SQL, and spans carry none of these.
+fn error_class(message: &str) -> &'static str {
+    const ENGINE: [(&str, &str); 11] = [
+        ("Conversion Error", "conversion_error"),
+        ("Invalid Input Error", "invalid_input"),
+        ("Out of Range Error", "out_of_range"),
+        ("Parser Error", "parser_error"),
+        ("Binder Error", "binder_error"),
+        ("Catalog Error", "catalog_error"),
+        ("Constraint Error", "constraint_error"),
+        ("Out of Memory Error", "out_of_memory"),
+        ("INTERRUPT Error", "interrupted"),
+        ("IO Error", "io_error"),
+        ("INTERNAL Error", "internal_error"),
+    ];
+    // The class stands before what it quotes, so the first one named is the engine's.
+    ENGINE.iter().filter_map(|(text, class)| Some((message.find(text)?, *class))).min().map_or("tool_error", |(_, class)| class)
+}
+
+fn fail_with_class(s: &mut Span, message: &str) {
+    let class = error_class(message);
+    s.str("error.type", class).fail(class);
+}
+
 /// End a tool call's span with what came of it: a result (its handle, rows, result hash and
-/// receipt), a changeset (id, state, digest, receipt), or the error.
+/// receipt), a changeset (id, state, digest, receipt), or the class of the error.
 pub fn finish_tool_span(mut s: Span, workbook: Option<&str>, out: Result<&Value, &str>) {
     if let Some(w) = workbook {
         s.str("alephgrid.workbook.id", w);
@@ -345,7 +370,7 @@ pub fn finish_tool_span(mut s: Span, workbook: Option<&str>, out: Result<&Value,
             }
         }
         Err(e) => {
-            s.str("error.type", "tool_error").fail(super::one_line(e, 300));
+            fail_with_class(&mut s, e)
         }
     }
     s.end();
@@ -445,6 +470,18 @@ mod tests {
         assert_eq!(span["kind"], 2);
         assert_eq!(span["attributes"][1]["value"]["intValue"], "3");
         assert_eq!(span["status"]["code"], 1);
+    }
+
+    #[test]
+    fn a_failed_call_sends_the_class_of_its_error_only() {
+        let e = "Conversion Error: Could not convert string 'Ann Smith, 12 High St' to INT32\nLINE 1: SELECT secret::INT FROM people";
+        assert_eq!(error_class(e), "conversion_error");
+        assert_eq!(error_class("unknown table \"people\""), "tool_error");
+        assert_eq!(error_class("Conversion Error: Could not convert string 'Parser Error'"), "conversion_error");
+        let mut s = Span::start("tools/call run_query".to_string(), Kind::Server, None);
+        fail_with_class(&mut s, e);
+        let sent = request("alephgrid", &[s]).to_string();
+        assert!(sent.contains("conversion_error") && !sent.contains("Ann Smith") && !sent.contains("SELECT"), "{sent}");
     }
 
     #[test]

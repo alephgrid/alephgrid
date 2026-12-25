@@ -57,7 +57,7 @@ fn values() -> Value {
 pub fn tools() -> Vec<Value> {
     let sheet = json!({ "type": "string", "description": "Sheet name" });
     let table = json!({ "type": "string", "description": "Table name" });
-    let kinds = json!({ "type": "string", "enum": ["column", "bar", "line", "area", "scatter", "pie", "combo", "histogram"] });
+    let kinds = json!({ "type": "string", "enum": alephgrid_core::sheetcharts::CHART_KINDS });
     let place = json!({ "type": "string", "description": "Top-left cell, e.g. H2" });
     vec![
         change("write_cells", "Write cells", "Type values and formulas into cells of a sheet, as a person would: “=SUM(B2:B9)” is a formula. Send `values` (rows from the cell `start`) or `cells`, at most 100,000 cells. \
@@ -75,7 +75,7 @@ In a Table, row 1 is its column names, cells take values only, and rows after it
             json!({ "table": table, "name": { "type": "string" }, "formula": { "type": "string", "description": "e.g. =[@price]*[@quantity]" }, "type": { "type": "string", "description": "VARCHAR (text), BIGINT, DOUBLE, DECIMAL(18,2), BOOLEAN, DATE or TIMESTAMP; not with a formula" } }), &["table", "name"]),
         change("set_view", "Sort and filter a Table", "Set the sort and the filters everyone sees a Table with. What you leave out is cleared; the data does not change.", false,
             json!({ "table": table, "sort": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "desc": { "type": "boolean" } }, "required": ["column"] } }, "filters": filters() }), &["table"]),
-        change("create_chart", "Create a chart", "Place a chart on a sheet. It draws a range (first column categories, first row series names) or a Table grouped by a column. A histogram counts the numbers of one column: a range of one column, or a table with that column as group_by and no values.", false,
+        change("create_chart", "Create a chart", "Place a chart on a sheet. It draws a range (first column categories, first row series names) or a Table grouped by a column. A histogram counts the numbers of one column: a range of one column, or a table with that column as group_by and no values. Without values, box, scatter and bubble charts read single records of a Table: group_by names the columns (box: a group if any, then the numbers; scatter: across, up; bubble: across, up, size).", false,
             json!({ "sheet": sheet, "kind": kinds, "title": { "type": "string" }, "range": { "type": "string", "description": "The cells it draws, e.g. A1:C13" }, "table": table, "group_by": { "type": "array", "items": { "type": "string" } }, "values": values(), "filters": filters(),
                 "at": place, "width": { "type": "integer", "minimum": 160, "maximum": 2000 }, "height": { "type": "integer", "minimum": 120, "maximum": 2000 } }), &["sheet", "kind", "at"]),
         change("update_chart", "Change a chart", "Change a chart that describe_workbook lists. Give only what should change.", false,
@@ -166,7 +166,7 @@ fn source(args: &Value) -> Asked<ChartSource> {
     }
     let hint = "values is a list of {aggregate, column}, e.g. [{\"aggregate\": \"sum\", \"column\": \"amount\"}]";
     let of: Vec<Of> = read(args, "values", hint)?;
-    if of.is_empty() && args.get("kind").and_then(Value::as_str) != Some("histogram") {
+    if of.is_empty() && !args.get("kind").and_then(Value::as_str).is_some_and(|k| alephgrid_core::chartdata::RECORD_KINDS.contains(&k)) {
         return Err(tool_err("values is required with a table", hint));
     }
     let word = |a: &alephgrid_core::Aggregate| json!(a).as_str().unwrap_or("").replace('_', " ");
@@ -201,6 +201,7 @@ fn op_of(name: &str, args: &Value) -> Asked<SheetOp> {
                 v: text(args, "vertical_align"),
                 wrap: flag("wrap"),
                 num_fmt: text(args, "number_format"),
+                ..Default::default()
             };
             SheetOp::Format { sheet: sheet()?, area: area(arg(args, "range")?)?, style }
         }
@@ -227,6 +228,8 @@ fn op_of(name: &str, args: &Value) -> Asked<SheetOp> {
                 height: size("height").unwrap_or(320),
                 options: None,
                 source,
+                data_sheet: None,
+                fill: None,
             };
             SheetOp::CreateChart { sheet: sheet()?, chart }
         }

@@ -1,13 +1,14 @@
 // The format painter: takes the look of the selected cells and gives it to the next cells that
-// are selected, once, or again and again until Escape. Ordinary cells take all of it; a Table's
-// column has a number format only. Every paint is one change on the server, so one undo step.
+// are selected, once, or again and again until Escape. A Table's column takes
+// what a column can hold, for every row: number format, text format, colours and colour rules. Every paint is one change on the server, so one undo step.
 
 import { columnLetter, isNumericKind } from "./format";
 import type { Grid, Range } from "./grid";
 import { codeOfFormat, formatFromCode } from "./presentation";
-import type { CellArea, CellStyle, Column, DisplayFormat, PastedCell } from "./protocol";
+import type { CellArea, CellStyle, Column, ColumnColorRule, DisplayFormat, PastedCell, Presentation } from "./protocol";
 import type { TableArea } from "./sheetmodel";
 import type { Rpc } from "./api";
+import { conditionsFor } from "./shell/columnrules";
 import { el } from "./ui";
 
 interface PainterHost {
@@ -23,7 +24,7 @@ interface PainterHost {
   tooLarge(cells: number, frame: unknown): string | null;
   /** Run a change of the sheet after the ones before it. */
   inOrder<T>(work: () => Promise<T>): Promise<T>;
-  saveFormats(area: TableArea, formats: Record<string, DisplayFormat>): Promise<void>;
+  saveLook(area: TableArea, patch: Partial<Presentation>): Promise<void>;
   /** The cells were painted: read the sheet again. */
   painted(area: CellArea): Promise<void>;
   failed(e: unknown): Promise<void>;
@@ -31,13 +32,15 @@ interface PainterHost {
   changed(): void;
 }
 
+interface ColumnLook { code: string; format?: DisplayFormat; style?: CellStyle; rules?: ColumnColorRule[]; table?: string }
+
 interface Source {
   sheet: number;
   range: Range;
   area: CellArea;
   layout: number | null;
-  /** A Table's columns: the number format of each. */
-  columns: { code: string; format?: DisplayFormat }[] | null;
+  /** A Table's columns: the number format, text format and colour rules of each. */
+  columns: ColumnLook[] | null;
 }
 
 const areaOf = (r: Range): CellArea => ({ row: r.r0, column: r.c0, rows: r.r1 - r.r0 + 1, columns: r.c1 - r.c0 + 1 });
@@ -45,6 +48,12 @@ const address = (r: Range) => `${columnLetter(r.c0)}${r.r0 + 1}${r.r0 === r.r1 &
 
 /** Whether a column of this kind can be shown so: no dates on amounts, nor decimals on words. */
 const suits = (f: DisplayFormat, c: Column) => (f.kind === "date" || f.kind === "datetime" ? c.kind === "date" || c.kind === "datetime" : isNumericKind(c.kind));
+
+/** What a column can hold of a cell's format. */
+export function columnStyle(s: CellStyle | undefined): CellStyle | undefined {
+  const out: CellStyle = { ...(s?.b ? { b: true } : {}), ...(s?.i ? { i: true } : {}), ...(s?.u ? { u: true } : {}), ...(s?.s ? { s: true } : {}), ...(s?.color ? { color: s.color } : {}), ...(s?.fill ? { fill: s.fill } : {}), ...(s?.h && ["left", "center", "right"].includes(s.h) ? { h: s.h } : {}), ...(s?.wrap ? { wrap: true } : {}) };
+  return Object.keys(out).length ? out : undefined;
+}
 
 export class FormatPainter {
   readonly hint = el("div", { class: "paint-hint", role: "status", hidden: true });
@@ -80,7 +89,8 @@ export class FormatPainter {
       range.c1 = Math.min(range.c1, table.c1);
       columns = Array.from({ length: range.c1 - range.c0 + 1 }, (_, i) => {
         const col = table.column(range.c0 + i)!, format = table.presentation.formats[col.name];
-        return { format, code: codeOfFormat(format) || (col.kind === "date" ? "yyyy-mm-dd" : col.kind === "datetime" ? "yyyy-mm-dd hh:mm" : "") };
+        const { styles, colors } = table.presentation;
+        return { format, style: styles?.[col.name], rules: (colors ?? []).filter((x) => x.column === col.name), table: table.name, code: codeOfFormat(format) || (col.kind === "date" ? "yyyy-mm-dd" : col.kind === "datetime" ? "yyyy-mm-dd hh:mm" : "") };
       });
       range.r1 = range.r0;
     }
@@ -145,7 +155,7 @@ export class FormatPainter {
       await this.host.inOrder(() => this.host.rpc().call("sheet_paste", { from_sheet: from, source: cut, sheet, row: size.row, column: size.column, rows: size.rows, columns: size.columns, mode: "formats", layout, ...(source.layout !== null ? { source_layout: source.layout } : {}) }));
     } else {
       // The copied cells are repeated over the larger selection, in one change.
-      const pattern = [source.columns.map((c): PastedCell => ({ value: "", ...(c.code ? { style: { num_fmt: c.code } } : {}) }))];
+      const pattern = [source.columns.map((c): PastedCell => ({ value: "", ...(c.code || c.style ? { style: { ...c.style, ...(c.code ? { num_fmt: c.code } : {}) } } : {}) }))];
       const params = { sheet, row: size.row, column: size.column, mode: "formats" as const, layout };
       const row = JSON.stringify(pattern[0]).length * size.columns / pattern[0].length;
       const early = this.host.tooLarge(cells, null) ?? (row * size.rows > 64_000_000 ? this.host.tooLarge(Infinity, null) : null);
@@ -167,22 +177,27 @@ export class FormatPainter {
     return out;
   }
 
-  /** A Table's columns take the number formats, each for every row. */
+  /** A Table's columns take the formats, each for every row. */
   private async paintTable(source: Source, from: number, table: TableArea, to: Range): Promise<string | null> {
-    const columns = source.columns ?? (await this.styles(from, { ...source.area, rows: 1 }))[0].map((s) => ({ code: s?.num_fmt ?? "", format: undefined }));
-    const formats = { ...table.presentation.formats };
+    const columns = source.columns ?? (await this.styles(from, { ...source.area, rows: 1 }))[0].map((s): ColumnLook => ({ code: s?.num_fmt ?? "", style: columnStyle(s) }));
+    const formats = { ...table.presentation.formats }, styles = { ...table.presentation.styles };
+    let colors = [...(table.presentation.colors ?? [])];
     const c0 = Math.max(to.c0, table.c0), c1 = Math.min(to.c1, table.c1);
     let painted = 0;
     for (let c = c0; c <= c1; c++) {
-      const col = table.column(c)!, { code, format } = columns[(c - to.c0) % columns.length];
+      const col = table.column(c)!, { code, format, style, rules, table: from } = columns[(c - to.c0) % columns.length];
       const next = format ?? formatFromCode(code, formats[col.name]);
-      if (next === undefined) { this.host.refuse(`Nothing was painted: a table's column has no number format such as ${code}.`); return null; }
-      if (next && !suits(next, col)) continue;
-      if (next) formats[col.name] = { ...next }; else delete formats[col.name];
+      // A number format that a column cannot have, or that does not suit it, stays behind.
+      if (next && suits(next, col)) formats[col.name] = { ...next }; else if (next === null) delete formats[col.name];
+      if (style) styles[col.name] = { ...style }; else delete styles[col.name];
+      if (rules) {
+        const fits = conditionsFor(col), number = isNumericKind(col.kind);
+        colors = [...colors.filter((x) => x.column !== col.name), ...rules.filter((x) => (x.condition === "scale" || x.condition === "bar" ? number : fits.includes(x.condition)) && (x.condition !== "formula" || from === table.name)).map((x) => ({ ...x, column: col.name }))];
+      }
       painted++;
     }
-    if (!painted) { this.host.refuse(`Nothing was painted: this number format does not suit ${c0 === c1 ? table.column(c0)!.name : "these columns"}.`); return null; }
-    await this.host.saveFormats(table, formats);
+    if (!painted) return null;
+    await this.host.saveLook(table, { formats, styles, colors });
     return c0 === c1 ? table.column(c0)!.name : `${columnLetter(c0)}:${columnLetter(c1)}`;
   }
 }

@@ -150,10 +150,29 @@ export type WsClient = {
   close(): void;
 };
 
-/** Run a command from the workbook's menu bar (File, Edit, View, Insert, Format, Data, Tools, Help). */
+/** Run a command from the workbook's menu bar (File, Edit, View, Insert, Format, Sheet, Formulas, Data, Tools, Help). */
 export async function menuCommand(page: import("@playwright/test").Page, menu: string, item: string | RegExp): Promise<void> {
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: menu, exact: true }).click();
-  await page.getByRole("menuitem", { name: item }).click();
+  await (await menuItem(page, item)).click();
+}
+
+/** An item of the menu that is open now, which may stand in one of its submenus: that one is opened. */
+export async function menuItem(page: import("@playwright/test").Page, item: string | RegExp): Promise<import("@playwright/test").Locator> {
+  const top = page.locator(".menu:not(.menu-side)"), side = page.locator(".menu-side");
+  // A command that can be on or off (Page-break preview) is a menuitemcheckbox, one of a set a menuitemradio.
+  const named = (menu: import("@playwright/test").Locator) => menu.getByRole("menuitem", { name: item }).or(menu.getByRole("menuitemradio", { name: item })).or(menu.getByRole("menuitemcheckbox", { name: item }));
+  await top.waitFor();
+  if (await named(top).count()) return named(top);
+  for (const more of await top.locator('[aria-haspopup="menu"]:not([aria-disabled="true"])').all()) {
+    await more.focus();
+    await page.keyboard.press("ArrowRight");
+    await side.waitFor();
+    if (await named(side).count()) return named(side);
+    await page.keyboard.press("ArrowLeft");
+    await side.waitFor({ state: "detached" });
+  }
+  // Not there: the caller's wait says so.
+  return named(top);
 }
 
 /** Press a tool that stands in the panel behind "More tools" (Explorer, Find, Names, SQL, Export). */
@@ -164,6 +183,10 @@ export async function moreTool(page: import("@playwright/test").Page, name: stri
 
 /** Select a cell, range or name through Edit > Go to…. */
 export async function goToCell(page: import("@playwright/test").Page, target: string): Promise<void> {
+  // A menu says what can be done when it opens: the sheet is there first.
+  await page.getByRole("grid", { name: /^Sheet / }).waitFor();
+  // Before a sheet is open the command is off, and an open menu does not change.
+  await page.locator(".cell-ref").filter({ hasText: /\S/ }).first().waitFor();
   await menuCommand(page, "Edit", /^Go to…/);
   const box = page.getByRole("dialog", { name: "Go to" }).getByLabel("Cell, range or name");
   await box.fill(target);

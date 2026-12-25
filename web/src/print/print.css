@@ -1,0 +1,101 @@
+/* The print view, the pages in it and on paper, and the page-break preview. The pages have the
+   light tokens in both themes (tokens.css, .print-paper). */
+.backdrop:has(> .print-view) { padding: 0; }
+.print-view { display: flex; flex-direction: column; width: 100%; height: 100%; background: var(--surface); outline: none; }
+.print-bar { display: flex; align-items: center; gap: 12px; flex: none; height: 52px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.print-bar h2 { position: relative; top: 1px; margin: 0; font-size: var(--text-lg); font-weight: 600; }
+.print-count { position: relative; top: 1px; color: var(--text-2); font-size: var(--text-md); }
+.print-actions { display: flex; gap: 8px; margin-left: auto; }
+.print-main { display: flex; flex: 1; min-height: 0; }
+.print-pages { flex: 1; min-width: 0; overflow: auto; padding: 24px 32px 32px; background: var(--canvas); }
+.print-pages:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.print-panel { flex: 0 0 var(--panel-w); overflow: auto; padding: 16px; border-left: 1px solid var(--line); }
+.print-leaf { display: flex; flex-direction: column; align-items: center; gap: 8px; margin: 0 0 24px; }
+.print-leaf figcaption { color: var(--text-2); font-size: var(--text-sm); }
+.print-stage { position: relative; flex: none; overflow: hidden; background: #fff; box-shadow: 0 0 0 1px var(--line-strong); }
+.print-stage > .print-paper { transform: scale(var(--print-zoom, 1)); transform-origin: 0 0; }
+.print-message { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 420px; margin: 18vh auto 0; text-align: center; }
+.print-message p { margin: 0; }
+.print-margins { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.print-three { display: flex; flex-direction: column; gap: 8px; }
+.print-part { display: grid; grid-template-columns: 48px minmax(0, 1fr); align-items: center; font-size: var(--text-sm); color: var(--text-2); }
+.print-part-field { position: relative; }
+.print-part-field .side-input { padding-right: 30px; }
+.print-part-field .icon-btn { position: absolute; top: 2px; right: 2px; width: 24px; height: 24px; }
+.print-repeat .field-error { margin: 6px 0 0; font-size: var(--text-sm); color: var(--danger); }
+.print-repeat .field-error[hidden] { display: none; }
+.print-quiet { align-self: flex-start; }
+.print-panel .seg-pair { display: flex; align-self: stretch; }
+.print-panel .seg-pair button { flex: 1 1 0; justify-content: center; }
+.print-panel .side-section > .dd { align-self: flex-start; }
+.side-pair > div { min-width: 0; }
+@media (max-width: 760px) {
+  .print-main { flex-direction: column; }
+  .print-pages { padding: 16px; }
+  .print-panel { flex: 0 0 45%; border-left: 0; border-top: 1px solid var(--line); }
+}
+
+/* A page. Its parts are placed in grid pixels, as on the screen. */
+.print-paper { position: relative; box-sizing: border-box; overflow: hidden; background: #fff; color: var(--text); font: 13px/24px var(--font-grid); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.print-body { position: absolute; overflow: hidden; }
+.print-cells { position: relative; transform-origin: 0 0; }
+.print-pane { position: absolute; overflow: hidden; }
+.print-pane > * { position: absolute; }
+.print-ruled .print-pane { box-shadow: inset 1px 1px 0 var(--line-strong); }
+.print-line { background: var(--line-strong); }
+.print-gap { background: #fff; }
+.print-merged { box-shadow: inset -1px -1px 0 var(--line-strong); }
+.print-border { background: var(--text-3); }
+.print-rule { background: var(--accent); }
+.print-text { display: flex; align-items: center; padding: 0 8px; overflow: hidden; white-space: pre; }
+.print-text.at-right { justify-content: flex-end; text-align: right; }
+.print-text.at-center { justify-content: center; text-align: center; }
+.print-shape { overflow: visible; }
+.print-shape .sheet-shape-text { position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: center; overflow: hidden; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.print-chip { flex: none; margin-right: 4px; padding: 0 6px; border-radius: 5px; font-size: 12px; font-weight: 500; line-height: 18px; }
+.print-drawn { overflow: hidden; }
+.print-drawn > svg { display: block; }
+/* Turned text may reach into the rows above and below, as on the grid. */
+.print-turned { overflow-x: clip; overflow-y: visible; }
+.print-turned > svg { overflow: visible; }
+.print-chips { gap: 4px; padding: 0 4px; }
+.print-chip { flex: none; max-width: 100%; box-sizing: border-box; height: 18px; padding: 0 6px; border-radius: 5px; font-weight: 500; font-size: 12px; line-height: 18px; overflow: hidden; }
+.print-image img { display: block; width: 100%; height: 100%; }
+.print-chart { background: #fff; box-shadow: inset 0 0 0 1px var(--line-strong); border-radius: 8px; overflow: hidden; font-family: var(--font-ui); line-height: 1.45; }
+.print-chart-note { margin: 16px; color: var(--text-2); }
+.print-heading { position: absolute; display: flex; align-items: center; justify-content: center; overflow: hidden; background: var(--grid-header-bg); box-shadow: inset -1px -1px 0 var(--line-strong); color: var(--grid-gutter); font-size: 12px; }
+.print-margin { position: absolute; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; color: var(--text-2); font: 12px/16px var(--font-ui); white-space: pre; }
+.print-margin > * { overflow: hidden; text-overflow: ellipsis; }
+.print-margin > :nth-child(2) { text-align: center; }
+.print-margin > :nth-child(3) { text-align: right; }
+
+/* On paper: the pages and nothing else. */
+#print-root { display: none; }
+@media print {
+  html.printing, html.printing body { height: auto; overflow: visible; background: #fff; }
+  html.printing body > *:not(#print-root) { display: none !important; }
+  html.printing #print-root { display: block; }
+  .print-sheet { overflow: hidden; break-after: page; break-inside: avoid; }
+  .print-sheet:last-child { break-after: auto; }
+}
+
+/* Where pages fall, over the grid. */
+.page-breaks { position: absolute; z-index: 4; inset: var(--outline-h, 0) 0 0 var(--outline-w, 0); overflow: hidden; pointer-events: none; }
+.page-break { position: absolute; border: 0 dashed var(--text-2); }
+.page-break[hidden], .page-breaks-name[hidden] { display: none; }
+.page-break.rows { height: 0; border-top-width: 2px; }
+.page-break.columns { width: 0; border-left-width: 2px; }
+.page-break.set { border-style: solid; border-color: var(--accent); }
+.page-break.edge { border-style: solid; }
+/* The page's name stands large and pale in its middle, where it hides nothing that is read. */
+.page-breaks-name { position: absolute; transform: translate(-50%, -50%); color: var(--text); font-size: 40px; font-weight: 600; line-height: 1; white-space: nowrap; opacity: .16; }
+/* What no page holds. */
+.page-breaks-shade { position: absolute; inset: 0; overflow: hidden; }
+.page-breaks-shade i { position: absolute; box-shadow: 0 0 0 9999px color-mix(in srgb, var(--text) 8%, transparent); }
+.page-breaks-shade[hidden] { display: none; }
+.page-breaks-legend { position: absolute; z-index: 1; right: 24px; bottom: 24px; display: flex; align-items: center; gap: 12px; padding: 6px 8px 6px 12px; border: 1px solid var(--float-line); border-radius: var(--radius-lg); background: var(--float); box-shadow: var(--shadow); font-size: var(--text-md); white-space: nowrap; pointer-events: auto; }
+/* Messages stand over the bar of the preview, not on it. */
+body:has(.page-breaks:not([hidden])) .toasts { bottom: 104px; }
+.page-breaks-key { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: var(--text-sm); }
+.page-breaks-key i { width: 18px; border-top: 2px dashed var(--text-2); }
+.page-breaks-key i.set { margin-left: 8px; border-top: 2px solid var(--accent); }

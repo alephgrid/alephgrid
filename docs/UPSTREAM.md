@@ -21,10 +21,10 @@ The vendored engine now adds 77 names in `functions/extra/` and calculates the f
   upstream, not submitted.
 - **Functions of other spreadsheet programs** (SPLIT, JOIN, FLATTEN, QUERY, TO_DATE and others).
   IronCalc aims at Excel, so ask first.
-- **28 names that always refuse**, because they need the network or another program. This is a
+- **26 names that always refuse**, because they need the network or another program. This is a
   decision of Alephgrid and is not proposed.
 
-28 of the 602 names in the catalog are still not registered. They are functions of other programs.
+25 of the 612 names in the catalog are still not registered. They are functions of other programs.
 The [scoreboard](FORMULA_SCOREBOARD.md) lists what the engine knows.
 
 ## Defects (proposals)
@@ -74,6 +74,7 @@ the F.09 tests:
 | Parser rejects trailing input; token positions | not submitted | F.03 error-location tests pass unpatched |
 | Array result in scalar context (debug panic) | not submitted | names tests pass in debug builds unpatched |
 | `ensure_unrecorded_sheet`, `set_unrecorded_input` (F.09/F.10 link, slot and spill sheets) | addition, not submitted | upstream offers writes outside the undo history, or Alephgrid moves links out of the model |
+| `set_pivots` and `GETPIVOTDATA`, `set_unrecorded_style` | addition, not submitted | upstream has pivots, or a hook for the host's |
 | Added functions, unions, FORECAST.ETS | not submitted | upstream has them and `tests::scoreboard` passes unpatched |
 | Corrected results (list below) | not submitted | `tests::scoreboard` passes unpatched |
 

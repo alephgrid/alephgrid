@@ -4,7 +4,7 @@
 //! every `--verify-every` (default an hour):
 //!
 //! * the **chain**: numbers, links, hashes and every signature (Ed25519 and ML-DSA-65, with
-//!   retired keys where rotation receipts say);
+//!   retired keys where rotation receipts say), and the root key's signature on each rotation;
 //! * the **log**: the leaves rebuilt from the receipts give the root of every checkpoint, the
 //!   stored tree gives the same root and a valid consistency proof to the newest one;
 //! * **signatures**: of new checkpoints (all three on sealed ones) and of witness cosignatures;
@@ -145,6 +145,7 @@ pub fn run(state: &Shared, full: bool) -> Result<Outcome> {
     let mut out = Outcome { full, at_ms: now, last_ok_ms: last(state).and_then(|o| o.last_ok_ms), ..Default::default() };
     let ring = Keyring::from_doc(&l.public())?;
     let log_doc = l.log_public();
+    let mut roots: Vec<Value> = std::iter::once(l.root_public()).chain(l.previous("root").iter().cloned()).collect();
     let (mut checker, mut builder) = match (&cursor, full) {
         (Some(c), false) => {
             let left = store.txn(|conn| merkle::cover(0, c.seq).into_iter().map(|(lv, i)| merkle::Nodes::node(&mut tlog::DbNodes(conn), lv, i)).collect::<Result<Vec<_>>>())?;
@@ -173,6 +174,11 @@ pub fn run(state: &Shared, full: bool) -> Result<Outcome> {
                 if let Err(err) = checker.check(e) {
                     out.problems.push(format!("chain: {err:#}"));
                     chain_ok = false;
+                }
+            }
+            if e.kind == "key" {
+                if let Err(err) = crate::governance::signing::check_rotation_receipt(e.seq, &e.body, &mut roots) {
+                    out.problems.push(format!("chain: {err:#}"));
                 }
             }
             pq_seen |= e.pq_sig.is_some();

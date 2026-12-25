@@ -7,7 +7,7 @@ import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
 import type { PolicyRule, SpacePolicy } from "./protocol";
 import { icon } from "./icons";
-import { el, formDialog, panelDialog, refusal, toast, toastError } from "./ui";
+import { el, formDialog, panelDialog, refusal, toast, toastError, wrong } from "./ui";
 
 export const policyApi = {
   get: (space: string) => http<SpacePolicy>("GET", `/api/spaces/${seg(space)}/policy`),
@@ -117,27 +117,27 @@ async function editRule(existing: PolicyRule | null): Promise<PolicyRule | null>
     { name: "unread_rows", label: "Rows the agent read", group: MORE, type: "select", value: r?.match.unread_rows === undefined ? "" : String(r.match.unread_rows), options: [
       { value: "", label: "any" }, { value: "true", label: "only changes to rows it never read" }, { value: "false", label: "only changes to rows it read" }] },
   ], r ? "Keep" : "Add", (vals) => {
-    if (!vals.name.trim()) return "Give the rule a name";
+    if (!vals.name.trim()) return wrong("name", "Give the rule a name");
     const action = vals.action as PolicyRule["action"];
     const sampled = action === "require" && vals.sample_rows.trim() !== "";
     const rate = fraction(vals.sample_rate), confidence = fraction(vals.sample_confidence);
-    if (sampled && (rate === undefined || !(rate >= 0.001 && rate <= 0.2))) return "A tolerable share of wrong rows is between 0.1% and 20%";
-    if (sampled && (confidence === undefined || !(confidence >= 0.8 && confidence <= 0.999))) return "A confidence is between 80% and 99.9%";
+    if (sampled && (rate === undefined || !(rate >= 0.001 && rate <= 0.2))) return wrong("sample_rate", "A tolerable share of wrong rows is between 0.1% and 20%");
+    if (sampled && (confidence === undefined || !(confidence >= 0.8 && confidence <= 0.999))) return wrong("sample_confidence", "A confidence is between 80% and 99.9%");
     const minRate = fraction(vals.trust_rate), minOutcomes = num(vals.trust_outcomes);
-    if (action === "auto_approve" && (minRate === undefined || !(minRate >= 0.5 && minRate <= 1))) return "An automatic approval names a kept rate between 50% and 100%";
-    if (action === "auto_approve" && (minOutcomes === undefined || minOutcomes < 1 || minOutcomes > 1000)) return "An automatic approval names 1 to 1,000 decided changes";
+    if (action === "auto_approve" && (minRate === undefined || !(minRate >= 0.5 && minRate <= 1))) return wrong("trust_rate", "An automatic approval names a kept rate between 50% and 100%");
+    if (action === "auto_approve" && (minOutcomes === undefined || minOutcomes < 1 || minOutcomes > 1000)) return wrong("trust_outcomes", "An automatic approval names 1 to 1,000 decided changes");
     const stages = num(vals.sample_stages);
-    if (sampled && stages !== undefined && (stages < 1 || stages > 4)) return "A sample grows in 1 to 4 stages";
+    if (sampled && stages !== undefined && (stages < 1 || stages > 4)) return wrong("sample_stages", "A sample grows in 1 to 4 stages");
     const tri = (v: string) => (v === "" ? undefined : v === "true");
     let amountMatch: AmountMatch | undefined;
     const col = vals.amount_column.trim();
     const least = amount(vals.amount_least), most = amount(vals.amount_most);
     if (col || least !== undefined || most !== undefined) {
       const dot = col.lastIndexOf(".");
-      if (dot <= 0 || dot === col.length - 1) return "Name the amount as table.column, e.g. payments.amount";
-      if (least === undefined && most === undefined) return "Give a least or a most amount";
-      if ([least, most].some((x) => x !== undefined && !(Number.isFinite(x) && x >= 0))) return "Amounts are sizes: zero or more";
-      if (least !== undefined && most !== undefined && least > most) return "The least amount is more than the most";
+      if (dot <= 0 || dot === col.length - 1) return wrong("amount_column", "Name the amount as table.column, e.g. payments.amount");
+      if (least === undefined && most === undefined) return wrong("amount_least", "Give a least or a most amount");
+      if ([least, most].some((x) => x !== undefined && !(Number.isFinite(x) && x >= 0))) return wrong("amount_least", "Amounts are sizes: zero or more");
+      if (least !== undefined && most !== undefined && least > most) return wrong("amount_most", "The least amount is more than the most");
       amountMatch = { table: col.slice(0, dot).trim(), column: col.slice(dot + 1).trim(), at_least: least, at_most: most };
     }
     out = {

@@ -44,6 +44,13 @@ const REFRESH_IDLE_MS: u64 = 30 * 86_400_000;
 const CODE_MS: u64 = 60 * 1000;
 const REQUEST_MS: u64 = 10 * 60 * 1000;
 const GRANT_DAYS: u64 = 90;
+/// Authorization requests waiting for a person at most, and codes waiting to be redeemed.
+/// Anyone may start a request, so the oldest
+/// makes room for a new one when this is reached.
+const MAX_REQUESTS: usize = 1000;
+/// Longest client id, redirect URI and `state` of an authorization request, in bytes.
+const MAX_URI: usize = 2048;
+const MAX_STATE: usize = 4096;
 
 pub const DDL: &str = "
 CREATE TABLE IF NOT EXISTS oauth_tokens(
@@ -174,13 +181,39 @@ async fn client(client_id: &str) -> Result<Client> {
     }
     let redirect_uris: Vec<String> = doc.get("redirect_uris").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
     for r in &redirect_uris {
-        let ok = r.starts_with("https://") || r.starts_with("http://127.0.0.1:") || r.starts_with("http://localhost:") || r.starts_with("http://[::1]:");
-        if !ok {
-            bail!("redirect URIs are https or loopback");
+        if !acceptable_redirect(r) {
+            bail!("redirect URIs are https or loopback, without a user name");
         }
     }
     let name = doc.get("client_name").and_then(Value::as_str).unwrap_or(client_id).chars().take(100).collect();
     Ok(Client { id: client_id.into(), name, redirect_uris })
+}
+
+/// Whether a parsed address is this computer, by its exact host.
+fn is_loopback(u: &reqwest::Url) -> bool {
+    matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// Whether a client may name this redirect URI: https, or http to a loopback address with a
+/// port. User information is refused: it makes one host look like another.
+fn acceptable_redirect(uri: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(uri) else { return false };
+    let plain = u.username().is_empty() && u.password().is_none() && u.host_str().is_some();
+    let http = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"].iter().any(|p| uri.starts_with(p)) && is_loopback(&u);
+    plain && (uri.starts_with("https://") || http)
+}
+
+/// Where the browser goes after consent, in words for the person: the host as a browser reads it.
+fn redirect_label(uri: &str) -> String {
+    match reqwest::Url::parse(uri) {
+        Ok(u) if is_loopback(&u) => "an app on your computer".into(),
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(h), Some(p)) => format!("{h}:{p}"),
+            (Some(h), None) => h.to_string(),
+            _ => "an unknown address".into(),
+        },
+        Err(_) => "an unknown address".into(),
+    }
 }
 
 // ------------------------------------------------------- requests and codes
@@ -217,6 +250,34 @@ fn codes() -> &'static Mutex<HashMap<String, Code>> {
     C.get_or_init(Default::default)
 }
 
+/// Something kept in memory until a time.
+trait Expires {
+    fn expires(&self) -> u64;
+}
+
+impl Expires for Pending {
+    fn expires(&self) -> u64 {
+        self.expires
+    }
+}
+
+impl Expires for Code {
+    fn expires(&self) -> u64 {
+        self.expires
+    }
+}
+
+/// Keep a request until the person answers, or a code until the app redeems it. Expired ones
+/// go; at [`MAX_REQUESTS`] the oldest goes.
+fn remember<T: Expires>(map: &mut HashMap<String, T>, id: String, item: T, now: u64) {
+    map.retain(|_, x| x.expires() > now);
+    while map.len() >= MAX_REQUESTS {
+        let Some(oldest) = map.iter().min_by_key(|(_, x)| x.expires()).map(|(k, _)| k.clone()) else { break };
+        map.remove(&oldest);
+    }
+    map.insert(id, item);
+}
+
 fn b64url(bytes: &[u8]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -241,6 +302,9 @@ fn error_page(msg: &str) -> Response {
 /// `GET /oauth/authorize`: check the request; send the person to the consent page.
 pub async fn authorize(State(state): State<Shared>, Query(q): Query<AuthorizeQuery>) -> Response {
     let (Some(client_id), Some(redirect_uri)) = (q.client_id.clone(), q.redirect_uri.clone()) else { return error_page("client_id and redirect_uri are required") };
+    if client_id.len() > MAX_URI || redirect_uri.len() > MAX_URI || q.state.as_ref().is_some_and(|s| s.len() > MAX_STATE) {
+        return error_page("client_id, redirect_uri or state is too long");
+    }
     // Until the redirect URI is known to belong to the client, errors are shown here, never redirected.
     let c = match client(&client_id).await {
         Ok(c) => c,
@@ -260,21 +324,24 @@ pub async fn authorize(State(state): State<Shared>, Query(q): Query<AuthorizeQue
     if q.response_type.as_deref() != Some("code") {
         return back("unsupported_response_type");
     }
-    if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.as_ref().is_none_or(|c| c.len() < 43) {
+    if q.code_challenge_method.as_deref() != Some("S256") || q.code_challenge.as_ref().is_none_or(|c| !(43..=128).contains(&c.len())) {
         return back("invalid_request");
     }
     if q.resource.as_deref().is_some_and(|r| r != our_resource) {
         return back("invalid_target");
     }
-    let scopes: Vec<String> = q.scope.as_deref().unwrap_or("read").split_whitespace().map(str::to_string).collect();
-    if scopes.iter().any(|s| s != "read" && s != "propose") {
-        return back("invalid_scope");
+    let mut scopes: Vec<String> = Vec::new();
+    for s in q.scope.as_deref().unwrap_or("read").split_whitespace() {
+        if s != "read" && s != "propose" {
+            return back("invalid_scope");
+        }
+        if !scopes.iter().any(|x| x == s) {
+            scopes.push(s.to_string());
+        }
     }
     let id = super::random_id();
     let now = super::now_ms();
-    let mut r = requests().lock().unwrap();
-    r.retain(|_, p| p.expires > now);
-    r.insert(id.clone(), Pending { client_id, client_name: c.name, redirect_uri, state: q.state.clone(), challenge: q.code_challenge.clone().unwrap_or_default(), resource: our_resource, scopes, expires: now + REQUEST_MS });
+    remember(&mut requests().lock().unwrap(), id.clone(), Pending { client_id, client_name: c.name, redirect_uri, state: q.state.clone(), challenge: q.code_challenge.clone().unwrap_or_default(), resource: our_resource, scopes, expires: now + REQUEST_MS }, now);
     Redirect::to(&format!("/oauth/consent?request={id}")).into_response()
 }
 
@@ -284,9 +351,7 @@ pub async fn request_info(Extension(p): Extension<Principal>, axum::extract::Pat
         return Err(super::forbidden("consent with a token").into());
     }
     let r = requests().lock().unwrap().get(&id).cloned().filter(|r| r.expires > super::now_ms()).ok_or_else(|| super::not_found("this request has expired; start again from the app"))?;
-    let host = r.redirect_uri.split("://").nth(1).and_then(|x| x.split('/').next()).unwrap_or("").to_string();
-    let loopback = host.starts_with("127.0.0.1") || host.starts_with("localhost") || host.starts_with("[::1]");
-    Ok(Json(json!({ "client": r.client_name, "client_id": r.client_id, "redirect_host": if loopback { "an app on your computer".to_string() } else { host }, "scopes": r.scopes, "verified": false })))
+    Ok(Json(json!({ "client": r.client_name, "client_id": r.client_id, "redirect_host": redirect_label(&r.redirect_uri), "scopes": r.scopes, "verified": false })))
 }
 
 #[derive(Deserialize)]
@@ -326,7 +391,9 @@ pub async fn consent(State(state): State<Shared>, Extension(p): Extension<Princi
     })
     .await?;
     let code = super::secret();
-    codes().lock().unwrap().insert(super::hash_plain(&code), Code { pending: pending.clone(), user, space, workbooks: b.workbooks.clone(), scopes, expires: super::now_ms() + CODE_MS });
+    let now = super::now_ms();
+    let granted = Code { pending: pending.clone(), user, space, workbooks: b.workbooks.clone(), scopes, expires: now + CODE_MS };
+    remember(&mut codes().lock().unwrap(), super::hash_plain(&code), granted, now);
     state.auth.audit(&p, "oauth_consent_given", None, Some(&b.space.unwrap_or_default()), None, json!({ "client": pending.client_id }));
     Ok(Json(json!({ "redirect": format!("{}{sep}code={code}{st}&iss={iss}", pending.redirect_uri) })))
 }
@@ -365,16 +432,18 @@ fn token_error(err: &str, desc: &str) -> Response {
 /// `jkt`: the DPoP key thumbprint the token is bound to (RFC 9449), if any.
 #[allow(clippy::too_many_arguments)]
 fn issue(state: &Shared, kind: &str, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, ttl: u64, jkt: Option<&str>) -> Result<String> {
+    state.auth.store.txn(|c| issue_in(c, state, kind, family, connection, client, scopes, resource, ttl, jkt))
+}
+
+/// [`issue`], inside a transaction of the caller.
+#[allow(clippy::too_many_arguments)]
+fn issue_in(c: &duckdb::Connection, state: &Shared, kind: &str, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, ttl: u64, jkt: Option<&str>) -> Result<String> {
     let (id, secret) = (super::random_id(), super::secret());
     let prefix = if kind == "access" { ACCESS_PREFIX } else { REFRESH_PREFIX };
-    let h = state.auth.store.hash(&secret);
-    state.auth.store.txn(|c| {
-        c.execute(
-            "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at, jkt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![h, id, kind, family, connection, client, serde_json::to_string(scopes)?, resource, (super::now_ms() + ttl) as i64, jkt],
-        )?;
-        Ok(())
-    })?;
+    c.execute(
+        "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at, jkt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![state.auth.store.hash(&secret), id, kind, family, connection, client, serde_json::to_string(scopes)?, resource, (super::now_ms() + ttl) as i64, jkt],
+    )?;
     Ok(format!("{prefix}{id}_{secret}"))
 }
 
@@ -384,9 +453,9 @@ pub fn issue_access(state: &Shared, connection: &str, client: &str, scopes: &[St
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pair(state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, jkt: Option<&str>) -> Result<Value> {
-    let access = issue(state, "access", family, connection, client, scopes, resource, ACCESS_MS, jkt)?;
-    let refresh = issue(state, "refresh", family, connection, client, scopes, resource, REFRESH_IDLE_MS, jkt)?;
+fn pair_in(c: &duckdb::Connection, state: &Shared, family: &str, connection: &str, client: &str, scopes: &[String], resource: &str, jkt: Option<&str>) -> Result<Value> {
+    let access = issue_in(c, state, "access", family, connection, client, scopes, resource, ACCESS_MS, jkt)?;
+    let refresh = issue_in(c, state, "refresh", family, connection, client, scopes, resource, REFRESH_IDLE_MS, jkt)?;
     Ok(json!({ "access_token": access, "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" }, "expires_in": ACCESS_MS / 1000, "refresh_token": refresh, "scope": scopes.join(" ") }))
 }
 
@@ -438,7 +507,7 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
                     Ok(())
                 })?;
                 let family = super::random_id();
-                Ok(Ok(pair(&s, &family, &id, &c.pending.client_id, &c.scopes, &c.pending.resource, jkt.as_deref())?))
+                Ok(Ok(s.auth.store.txn(|cn| pair_in(cn, &s, &family, &id, &c.pending.client_id, &c.scopes, &c.pending.resource, jkt.as_deref()))?))
             }
             "refresh_token" => {
                 let tok = f.refresh_token.unwrap_or_default();
@@ -462,14 +531,17 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
                         return Ok(Err(("invalid_dpop_proof", "this refresh token is bound to a DPoP key; send a proof signed by it".into())));
                     }
                 }
-                if rotated.is_some() {
+                let reused = || -> Result<std::result::Result<Value, (&'static str, String)>> {
                     // Reuse of a rotated token: someone else has a copy. End the whole family.
-                    s.auth.store.txn(|c| {
+                    s.auth.store.txn_retry(|c| {
                         c.execute("UPDATE oauth_tokens SET revoked_at = ? WHERE family_id = ?", params![super::now_ms() as i64, family])?;
                         Ok(())
                     })?;
                     s.auth.bump();
-                    return Ok(Err(("invalid_grant", "this refresh token was already used; sign in again".into())));
+                    Ok(Err(("invalid_grant", "this refresh token was already used; sign in again".into())))
+                };
+                if rotated.is_some() {
+                    return reused();
                 }
                 let scopes: Vec<String> = serde_json::from_str(&scopes)?;
                 if let Some(asked) = &f.scope {
@@ -480,12 +552,19 @@ pub async fn token(State(state): State<Shared>, headers: HeaderMap, Form(f): For
                 if f.resource.as_deref().is_some_and(|r| r != res) {
                     return Ok(Err(("invalid_target", "a refresh never changes the resource".into())));
                 }
-                let out = pair(&s, &family, &conn, &client, &scopes, &res, bound.as_deref().or(jkt.as_deref()))?;
-                s.auth.store.txn(|c| {
-                    c.execute("UPDATE oauth_tokens SET rotated_to = 'rotated', used_at = ? WHERE id = ?", params![super::now_ms() as i64, id])?;
-                    Ok(())
+                // Using the token and making its successors is one transaction, and the use counts
+                // once: of two requests at the same time, the second is a reuse.
+                let out = s.auth.store.txn_retry(|c| {
+                    let used = c.execute("UPDATE oauth_tokens SET rotated_to = 'rotated', used_at = ? WHERE id = ? AND rotated_to IS NULL AND revoked_at IS NULL", params![super::now_ms() as i64, id])?;
+                    if used != 1 {
+                        return Ok(None);
+                    }
+                    pair_in(c, &s, &family, &conn, &client, &scopes, &res, bound.as_deref().or(jkt.as_deref())).map(Some)
                 })?;
-                Ok(Ok(out))
+                match out {
+                    Some(v) => Ok(Ok(v)),
+                    None => reused(),
+                }
             }
             "client_credentials" => {
                 let issuer = base(&s)?;
@@ -621,6 +700,16 @@ pub struct AccessToken {
     pub connection: String,
     pub jkt: Option<String>,
     pub expires_at: u64,
+    /// The scopes it was issued with (never more than its connection's).
+    pub scopes: Vec<String>,
+}
+
+impl AccessToken {
+    /// The connection as this token may use it: only the scopes that both have.
+    pub fn limit(&self, mut conn: super::store::AgentConnection) -> super::store::AgentConnection {
+        conn.scopes.retain(|s| self.scopes.contains(s));
+        conn
+    }
 }
 
 /// The `ago_` access token `token`, if it is valid for `resource`: its id, connection, expiry and
@@ -628,14 +717,14 @@ pub struct AccessToken {
 pub fn access_token(state: &Shared, token: &str) -> Result<AccessToken> {
     let (id, secret) = token.strip_prefix(ACCESS_PREFIX).and_then(|r| r.split_once('_')).ok_or(super::Denied::Unauthenticated)?;
     #[allow(clippy::type_complexity)]
-    let row: Option<(String, String, String, i64, Option<i64>, Option<String>)> = state.auth.store.txn(|c| {
-        Ok(c.query_row("SELECT hash, connection_id, resource, expires_at, revoked_at, jkt FROM oauth_tokens WHERE id = ? AND kind = 'access'", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional()?)
+    let row: Option<(String, String, String, i64, Option<i64>, Option<String>, String)> = state.auth.store.txn(|c| {
+        Ok(c.query_row("SELECT hash, connection_id, resource, expires_at, revoked_at, jkt, scopes FROM oauth_tokens WHERE id = ? AND kind = 'access'", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))).optional()?)
     })?;
-    let Some((hash, conn, res, expires, revoked, jkt)) = row else { bail!(super::Denied::Unauthenticated) };
+    let Some((hash, conn, res, expires, revoked, jkt, scopes)) = row else { bail!(super::Denied::Unauthenticated) };
     if !state.auth.store.verify(secret, &hash) || revoked.is_some() || expires as u64 <= super::now_ms() || resource(state).ok().as_deref() != Some(res.as_str()) {
         bail!(super::Denied::Unauthenticated);
     }
-    Ok(AccessToken { id: id.to_string(), connection: conn, jkt, expires_at: expires as u64 })
+    Ok(AccessToken { id: id.to_string(), connection: conn, jkt, expires_at: expires as u64, scopes: serde_json::from_str(&scopes)? })
 }
 
 /// Clear the error/headers helper used by `/mcp` when it answers 401.
@@ -650,4 +739,56 @@ pub fn unauthorized(state: &Shared) -> Response {
 /// Percent-encode a query value.
 fn enc(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(expires: u64) -> Pending {
+        Pending { client_id: "c".into(), client_name: "c".into(), redirect_uri: "https://a.example/cb".into(), state: None, challenge: String::new(), resource: String::new(), scopes: vec![], expires }
+    }
+
+    #[test]
+    fn waiting_requests_are_bounded_and_the_oldest_goes_first() {
+        let mut map = HashMap::new();
+        for i in 0..MAX_REQUESTS as u64 + 5 {
+            remember(&mut map, format!("r{i}"), pending(1000 + i), 1);
+        }
+        assert_eq!(map.len(), MAX_REQUESTS);
+        assert!(!map.contains_key("r4") && map.contains_key("r5"));
+        assert!(map.contains_key(&format!("r{}", MAX_REQUESTS + 4)), "the new one is kept");
+        // Expired ones go first.
+        remember(&mut map, "late".into(), pending(1_000_000), 100_000);
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn codes_nobody_redeems_are_dropped_and_bounded() {
+        let code = |expires| Code { pending: pending(0), user: "u".into(), space: "s".into(), workbooks: None, scopes: vec![], expires };
+        let mut map = HashMap::new();
+        for i in 0..MAX_REQUESTS as u64 + 5 {
+            remember(&mut map, format!("c{i}"), code(CODE_MS + i), 1);
+        }
+        assert_eq!(map.len(), MAX_REQUESTS);
+        assert!(!map.contains_key("c4") && map.contains_key("c5"));
+        remember(&mut map, "next".into(), code(10 * CODE_MS), 5 * CODE_MS);
+        assert_eq!(map.len(), 1, "expired codes go when another is made");
+    }
+
+    #[test]
+    fn only_an_exact_loopback_host_is_an_app_on_this_computer() {
+        for uri in ["http://127.0.0.1:8123/cb", "http://localhost:1/cb", "http://[::1]:9/cb", "https://localhost/cb"] {
+            assert_eq!(redirect_label(uri), "an app on your computer", "{uri}");
+            assert!(acceptable_redirect(uri), "{uri}");
+        }
+        assert_eq!(redirect_label("https://localhost.attacker.example/cb"), "localhost.attacker.example");
+        assert_eq!(redirect_label("https://127.0.0.1.attacker.example:8443/cb"), "127.0.0.1.attacker.example:8443");
+        assert_eq!(redirect_label("http://127.0.0.1:1@attacker.example/cb"), "attacker.example");
+        assert_eq!(redirect_label("https://good.example@attacker.example/cb"), "attacker.example");
+        for uri in ["http://127.0.0.1:1@attacker.example/cb", "http://localhost:1@attacker.example/cb", "https://good.example@attacker.example/cb", "http://attacker.example/cb", "http://localhost.attacker.example:80/cb", "javascript:alert(1)"] {
+            assert!(!acceptable_redirect(uri), "{uri}");
+        }
+        assert!(acceptable_redirect("https://app.example/cb"));
+    }
 }

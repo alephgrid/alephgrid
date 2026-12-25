@@ -47,7 +47,12 @@ invitation lookup/accept routes:
   is https, lasting `--session-hours` (default 12). Signing out deletes the session.
 * **Service token** `Authorization: Bearer agt_<id>_<secret>`, header only. A token in a URL
   is never accepted. The scheme is matched in any case; a request whose `Authorization` header
-  uses another scheme is refused, not answered from its session cookie.
+  uses another scheme is refused, not answered from its session cookie. A token works only while
+  the person who made it is enabled: disabling them (an administrator or SCIM) refuses their
+  tokens at once and ends connections that use them, and enabling them again lets the tokens
+  work again, unless they expired or were revoked. The space's token list marks such tokens; to
+  end one for good, revoke it. Before someone leaves, have another owner make the tokens that
+  must go on.
 * **Only people change data and decide.** A service token reads: whatever role it was made
   with, it acts as a viewer, and deciding on what an agent proposes needs a signed-in person.
   Tokens made as `editor` before 0.5.0 keep writing only while the server runs with
@@ -61,7 +66,14 @@ instead set `ALEPHGRID_BOOTSTRAP_EMAIL` and `ALEPHGRID_BOOTSTRAP_PASSWORD`.
 
 Password sign-in gives the same answer for a wrong email and a wrong password, takes as long for
 both, and refuses an email for 15 minutes after 5 failures. Passwords have at least 10
-characters.
+characters. The audit log records those failures and the first refusal after them, not each
+later refusal, and nothing for text that is not an email address.
+
+Changing who may do what needs a recent sign-in (`--step-up-minutes`, 60 by default), as deciding
+does: organization roles and removals, space roles and removals, who decides in a space,
+disabling or enabling a person, and an invitation as an organization admin or with a space role
+that may decide. An older session is asked to confirm the password, or to sign in again at the
+identity provider.
 
 ## Roles
 
@@ -86,9 +98,14 @@ its own space and has nothing elsewhere (see Sign-in for `--legacy-writing-token
 | create workbooks here, duplicate, rename, star, move in | | | ✓ | ✓ |
 | delete workbooks (to the trash) and restore them | | | ✓ | ✓ |
 | purge trashed workbooks | | | | ✓ |
+| move workbooks to another space | | | | ✓ |
 | decide on what agents propose (the space's deciding role, owner by default) | | | (✓) | ✓ |
 | manage members, service tokens and agent connections | | | | ✓ |
 | rename or delete the space | | | | ✓ |
+| protect sheets and the workbook's structure, share by link | | | | ✓ |
+
+There is one more role, commenter: it reads like a viewer and adds comments. A member or a group can
+have it, and it is what a link that comments gives.
 
 **Auditor.** A read-only role for someone who checks the work rather than does it: an internal
 or external auditor, or a reviewer for a compliance team. An auditor opens workbooks, their
@@ -99,7 +116,8 @@ checks it. Workbooks of spaces where they have no role stay "not found". Roles r
 auditor, editor, owner, and a person's highest grant wins, so someone who is both an auditor
 (directly) and an editor (through a group) is an editor and does not export evidence; keep
 auditors out of the groups that edit. The deciding and publishing roles, and the role an
-approval rule requires, cannot be auditor or viewer, and a service token cannot be an auditor.
+approval rule requires, cannot be auditor or viewer, and a service token cannot be an auditor or a
+commenter.
 An auditor sees checks, period locks and approval rules, may run the checks and verify a lock,
 and finds all of them in an evidence pack; changing them needs editor or owner.
 
@@ -107,7 +125,11 @@ Rules:
 
 * A workbook inherits its space's roles; there are no per-workbook grants. Share a workbook by
   putting it in a space.
-* Moving a workbook needs *delete* where it is and *create* where it goes, within one organization.
+* Moving a workbook to another space needs *owner* where it is and *create* where it goes, within
+  one organization. The space's owners set its locks and limits, so an editor cannot carry it to
+  a space of their own to take them off.
+* A proposal to publish to the lake can be decided only while the workbook is in the space that
+  owns the lake connection.
 * A space can be deleted only when it holds no workbooks, the trash included.
 * Organization admins invite people (organization role and optionally a space role) and manage
   organization membership. Space owners grant roles to existing organization members and groups.
@@ -255,7 +277,11 @@ base URL and token to the identity provider.
 - `userName` (or the primary email) is the email; `displayName` the name; `externalId` is
   kept. New people join the default organization as members with no space roles.
 - `active: false` and `DELETE` disable the person: their sessions end and their agents are
-  suspended. Nothing is erased; history and receipts keep naming them.
+  suspended, and service tokens they made are refused. Nothing is erased; history and receipts
+  keep naming them.
+- `active` may be a boolean or the text `true` or `false` in any case, in a `PUT`, or in a
+  `PATCH` with or without a path. Any other form is answered with an error (400) and changes
+  nothing. A `PUT` or `PATCH` that leaves `active` out neither disables nor enables the person.
 - A SCIM group's `displayName` is a group name, the same names group grants use. A person SCIM
   manages keeps the groups SCIM gives them; single sign-on does not overwrite them.
 - Filters: `attribute eq "value"` on `userName`, `externalId`, `id` and group `displayName`.
@@ -279,6 +305,44 @@ publication stays separate from editing; owners set it with `PATCH /api/spaces/{
 (`publish_role`). Executing a function needs only the right to read the workbook its formulas are
 in. Libraries do not cross spaces: publishing from, or using in, a workbook of another space is
 refused. Publishing, using, changing entries and the publish role are audited.
+
+## Share by link
+
+An owner can make a link that opens one workbook for whoever has it, without an account.
+
+- **Where:** *Share*, then *Share by link*. A link lets people view, view and comment, or edit, for 1 to
+  90 days. Making one needs a recent sign-in.
+- The link is shown once. The server keeps only a keyed hash of its secret. The secret stands after
+  `#` in the address, so browsers do not send it in a request line or a referrer. Opening the link
+  trades it for a cookie that scripts cannot read.
+- **What it opens:** the workbook, its live connection, and its XLSX and ODS export. No other route
+  takes it. Its holder runs no SQL, publishes and decides nothing, manages nothing, and does not see
+  the history, the agents or the people of the workbook. It can undo its own changes and sees no
+  others. Comments show what was said, and "Someone else" in place of a name. Hidden formulas stay
+  hidden from a link that views or comments.
+- **When it stops:** at its end, with *Turn off link*, when the workbook goes to the trash or to another
+  space, and when the person who made it is disabled or no longer owns the space. Whoever has the
+  workbook open by it is out at once. After that the link is "not found", like one that never was.
+  Someone who is signed in and opens a link is out when their account is disabled, too.
+- Owners see the list of links. The audit log has `share_link_created`, `share_link_opened` and
+  `share_link_stopped`. Changes made by link are recorded as `link:<id>`, or as the person when they
+  are signed in.
+- Without accounts there is nobody to share with. The command says so.
+
+## Versions and templates
+
+A version or a template is a full copy of a workbook, with its labels, locks and hidden formulas.
+
+- **Who opens a version:** the people who can open its workbook, to read it. Agents do not: a version
+  has the masks of the day it was saved. For them it is "not found".
+- **Hidden formulas:** when the workbook hides any formula today, its versions show no formula to those
+  who only view or comment. A version whose cells show the text of a formula (`FORMULATEXT`) is then
+  "not found" for them. Editors see formulas, as in the workbook.
+- **Who uses a template:** the person who saved it, as long as they can create workbooks in the space it
+  came from. The new workbook goes to a space of the same organization. The audit log of the space it
+  came from has `template_used`, with the new workbook and its space.
+- **Protection added later:** when the workbook got a label or hid a formula after the copy was saved,
+  no workbook is made from the template or the version. Save it again.
 
 ## Quotas
 
@@ -317,7 +381,7 @@ The control database's `audit` table, newest first through `GET /api/orgs/{id}/a
 
 | Recorded | Actions | Written |
 |---|---|---|
-| Access changes | `signed_in`, `sign_in_failed`, `signed_out`, `password_changed`, `instance_admin_created`, `organization_*`, `space_*`, `space_role_granted/removed`, `invitation_created/accepted/revoked`, `token_created/revoked`, `user_disabled/enabled`, `workbook_created/duplicated/moved/deleted/restored/purged`, `backup_created` | before the reply |
+| Access changes | `signed_in`, `sign_in_failed`, `signed_out`, `password_changed`, `password_change_failed`, `instance_admin_created`, `organization_*`, `space_*`, `space_role_granted/removed`, `invitation_created/accepted/revoked`, `token_created/revoked`, `user_disabled/enabled`, `workbook_created/duplicated/moved/deleted/restored/purged`, `backup_created` | before the reply |
 | Workbook changes | `workbook_changed` (operation, revision, summary) for every committed change of every connection | batched within 250 ms |
 | Data in and out | `data_imported` (file, bytes, revision), `data_exported` (table/query/xlsx, bytes, rows), `export_downloaded` | batched |
 | Functions | `function_published` (name, version), `functions_pinned` | batched |

@@ -40,7 +40,7 @@ export class TracePanel {
     this.shown = { sheetId: at.sheet.id, row: at.row, column: at.column };
     const { right } = this.host;
     if (right.openId !== ID) {
-      right.open(ID, { title: "Trace", onClose: () => { this.body = null; this.shown = null; this.seq++; this.host.mark(null); this.host.focus(); } }, (body) => {
+      right.open(ID, { title: "Trace cells", onClose: () => { this.body = null; this.shown = null; this.seq++; this.host.mark(null); this.host.focus(); } }, (body) => {
         this.body = el("div", { class: "side-form" });
         body.append(this.body);
       });
@@ -67,7 +67,7 @@ export class TracePanel {
       const name = `${columnLetter(at.column)}${at.row + 1}`;
       const list = (places: TracePlace[], tables: string[], none: string) => places.length || tables.length ? el("ul", { class: "side-rules" },
         ...places.map((p) => el("li", {}, el("button", { class: "side-rule", type: "button", title: "Go to these cells", onclick: () => void this.host.go(p.sheet, p.area) },
-          el("strong", {}, `${p.sheet === sheet.index ? "" : `${this.host.sheets().find((s) => s.index === p.sheet)?.name ?? "Sheet"} · `}${areaText(p.area)}`), el("span", {}, p.text || "empty")))),
+          el("strong", {}, `${p.sheet === sheet.index ? "" : `${this.host.sheets().find((s) => s.index === p.sheet)?.name ?? "Sheet"} · `}${areaText(p.area)}`), el("span", { class: p.text.startsWith("=") ? "mono-line" : "" }, p.text || "empty")))),
         ...tables.map((t) => el("li", {}, el("span", { class: "side-rule" }, el("strong", {}, t), el("span", {}, "Table"))))) : el("p", { class: "side-note" }, none);
       // The way back, once the person has left the traced cell.
       const back = this.back = el("button", { class: "btn", type: "button", onclick: () => void this.host.go(sheet.index, { row: at.row, column: at.column, rows: 1, columns: 1 }) }, icon("arrowLeft"), `Back to ${name}`);
@@ -77,7 +77,7 @@ export class TracePanel {
       body.replaceChildren(
         el("div", { class: "side-actions side-actions-start trace-head" }, back,
           el("button", { class: "btn", type: "button", onclick: () => this.open() }, "Trace the active cell")),
-        part(`${name} uses`, false, list(trace.reads, trace.reads_tables, "Nothing. It holds no formula, or one without cells.")),
+        part("Uses", false, list(trace.reads, trace.reads_tables, `Nothing. ${name} has no formula, or one that uses no cells.`)),
         part("Used by", true, list(trace.read_by, trace.read_by_tables, "No formula uses it."),
           trace.more ? el("p", { class: "side-note" }, `More formulas use it than the ${formatCount(trace.read_by.length)} entries here, or the workbook has too many to look through.`) : null),
         el("p", { class: "side-note" }, "Cells found while a formula runs, as with INDIRECT and OFFSET, are not listed."));

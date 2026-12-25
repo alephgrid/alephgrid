@@ -18,7 +18,7 @@ async function addColumn(page: Page, name: string, formula: string) {
   await page.getByRole("button", { name: "Add column" }).click();
   const d = page.getByRole("dialog", { name: "Add column" });
   await d.getByLabel("Name").fill(name);
-  await d.getByLabel("Formula (for formula columns)").fill(formula);
+  await d.getByRole("textbox", { name: /^Formula/ }).fill(formula);
   await d.getByRole("button", { name: "Add column" }).click();
   await expect(d).toBeHidden();
 }
@@ -46,7 +46,7 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await addColumn(page, "total", "=SUMIFS(orders[amount],orders[customer],[@id])");
   await expect.poll(() => shown(page, 1, 3)).toContain("125");
   // A report by region with totals and a line chart: East 50, West 135, total 185.
-  await page.getByRole("button", { name: "Analyze", exact: true }).click();
+  await menuCommand(page, "Data", /^Analyze…/);
   const d = page.getByRole("complementary", { name: "Analyze" });
   await choose(d.getByRole("combobox", { name: "Source table", exact: true }), "orders");
   const rowChips = d.getByRole("region", { name: "Rows" }).getByRole("button", { name: /^Remove / });
@@ -72,7 +72,7 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await expect(d.getByRole("status")).toContainText("Saved");
   await d.getByRole("button", { name: "Close Analyze" }).click();
   // Filtered: a dashboard sliced to East.
-  await menuCommand(page, "Data", "Dashboards…");
+  await menuCommand(page, "Tools", "Dashboards");
   const b = page.getByRole("dialog", { name: "Dashboards" });
   await b.getByRole("group", { name: "Analyses on the dashboard" }).getByRole("checkbox", { name: "Revenue by region" }).check();
   await choose(b.getByRole("combobox", { name: "Slicer table" }), "orders");
@@ -104,13 +104,13 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   // Export: the download first says what is left out of the file; tables come along as sheets.
   await moreTool(page, "Export");
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
-  const dialog = page.getByRole("dialog", { name: "Download as Excel" });
+  const dialog = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
   await expect(dialog.getByLabel("Include")).toHaveText("Sheets and tables (each table as a sheet)");
   const notes = dialog.getByRole("list", { name: "Left out of this file" });
   await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
   await expect(notes).toContainText("2 table(s) are in the file only when you include tables");
   const download = page.waitForEvent("download");
-  await dialog.getByRole("button", { name: "Download", exact: true }).click();
+  await dialog.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);
   ws.close();
 });

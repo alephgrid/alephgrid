@@ -30,7 +30,10 @@ test.afterAll(async () => {
 /** Start as the client does; returns the answers the page posts. */
 async function authorize(page: Page): Promise<Record<string, unknown>[]> {
   const answers: Record<string, unknown>[] = [];
-  await page.route("**/oauth/authorize?*", (r) => r.fulfill({ status: 303, headers: { location: "/oauth/consent?request=req1" } }));
+  // The server answers authorize with a redirect. A test cannot fulfill a route with a redirect
+  // in every browser (WebKit refuses), so the stand-in is a page that goes there at once.
+  await page.route("**/oauth/authorize?*", (r) => r.fulfill({ contentType: "text/html",
+    body: `<script>location.replace("/oauth/consent?request=req1")</script>` }));
   await page.route("**/api/oauth/requests/req1", (r) => r.fulfill({ json: {
     client: "Desk agent", client_id: "https://agent.example/client.json", redirect_host: "an app on your computer", scopes: ["read", "propose"], verified: false } }));
   await page.route("**/api/oauth/consent", (r) => {
@@ -72,4 +75,26 @@ test("a request that has expired says so on the page", async ({ page }) => {
   expect(res?.status()).toBe(200);
   await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
   await expect(page.getByText("this request has expired; start again from the app")).toBeVisible();
+});
+
+test("a signed-out person signs in first and comes back to the consent page", async ({ page }) => {
+  const team = new Server(["--auth", "accounts"]);
+  try {
+    await team.start();
+    const who = { email: "admin@example.com", password: "correct horse battery" };
+    const code = /setup code (\S+)/.exec(team.output)?.[1];
+    await team.api("/api/auth/setup", {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: team.url }, body: JSON.stringify({ code, name: "Ada", ...who }),
+    });
+    await page.goto(`${team.url}/oauth/consent?request=gone`);
+    await expect(page).toHaveURL(`${team.url}/login?next=${encodeURIComponent("/oauth/consent?request=gone")}`);
+    await page.getByLabel("Email").fill(who.email);
+    await page.getByLabel("Password").fill(who.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    // The answer for a signed-in person comes from the server: this request does not exist.
+    await expect(page).toHaveURL(`${team.url}/oauth/consent?request=gone`);
+    await expect(page.getByText("this request has expired; start again from the app")).toBeVisible();
+  } finally {
+    await team.dispose();
+  }
 });

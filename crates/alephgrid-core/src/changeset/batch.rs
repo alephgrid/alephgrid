@@ -578,7 +578,7 @@ impl Workbook {
     }
 
     fn sheet_name(&self, index: u32) -> Result<String> {
-        Ok(self.sheets().info(index)?.name)
+        self.sheets().name_of(index)
     }
 
     /// The effect on a Table whose rows stay: a column came or went, or its view changed. Rules

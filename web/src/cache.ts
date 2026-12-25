@@ -203,6 +203,9 @@ abstract class BlockCache<B extends CachedBlock> {
     this.inFlight.clear();
   }
 
+  /** Nothing is being read or waits to be. */
+  get idle(): boolean { return !this.queue.length && !this.inFlight.size; }
+
   private isVisible(k: number): boolean { return inside(this.visible, k); }
   protected isWanted(k: number): boolean { return inside(this.wanted, k); }
 
