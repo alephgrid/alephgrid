@@ -305,8 +305,9 @@ async fn expired_uploads_give_their_room_back() {
     // And with no other upload at all.
     age(&server, body["upload_id"].as_str().unwrap());
     eventually("the timer to remove the upload", || server.state.uploads.lock().unwrap().is_empty()).await;
-    assert_eq!(server.state.controller.budget_use().2, 0, "nothing stays reserved");
-    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    // The files and their room go right after the list, outside its lock.
+    eventually("nothing to stay reserved", || server.state.controller.budget_use().2 == 0).await;
+    eventually("the files to go", || files_under(&dir.path().join(".uploads")).is_empty()).await;
     server.stop().await;
 }
 
