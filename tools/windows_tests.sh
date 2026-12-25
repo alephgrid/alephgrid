@@ -18,7 +18,8 @@ suite() {
   if [ "$left" -lt 5 ]; then
     rows+=("| $name | not run | | | | |"); failed+=("$name"); return
   fi
-  timeout $((left < 600 ? left : 600)) cargo test --locked --no-fail-fast "$@" >"$log" 2>&1
+  local limit=${LIMIT:-600}
+  timeout $((left < limit ? left : limit)) cargo test --locked --no-fail-fast "$@" >"$log" 2>&1
   local code=$?
   [ $code -eq 124 ] && state="timed out"
   [ $code -ne 0 ] && [ $code -ne 124 ] && state=FAILED
@@ -27,13 +28,13 @@ suite() {
   echo "${rows[-1]}"
 }
 
-suite auth -p alephgrid-auth
-suite server-lib -p alephgrid-server --lib --bins
+# Built as one workspace, as the tests were compiled: a crate alone gets other features, and
+# DuckDB would be compiled again.
+LIMIT=1500 suite libraries --workspace --lib --bins
 for t in crates/alephgrid-server/tests/*.rs; do
   n=$(basename "$t" .rs)
   suite "$n" -p alephgrid-server --test "$n"
 done
-suite core -p alephgrid-core
 
 for n in ${failed[@]+"${failed[@]}"}; do
   [ -f "$logs/$n.log" ] || continue

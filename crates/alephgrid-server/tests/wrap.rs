@@ -11,7 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 fn python() -> Option<&'static str> {
-    std::process::Command::new("python3").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "python3")
+    let name = if cfg!(windows) { "python" } else { "python3" };
+    std::process::Command::new(name).arg("--version").output().ok().filter(|o| o.status.success()).map(|_| name)
 }
 
 struct Wrap {

@@ -456,7 +456,7 @@ async fn a_failed_start_is_reported_with_its_reason_and_holds_nothing() {
     let s = status(&server, &wb).await;
     let message = s["allocation"]["failure"]["message"].as_str().unwrap();
     let data = dir.path().to_string_lossy().to_string();
-    assert!(message.contains("<data>/") && !message.contains(&data), "{message}");
+    assert!(message.contains(&format!("<data>{}", std::path::MAIN_SEPARATOR)) && !message.contains(&data), "{message}");
     assert!(!body["error"].as_str().unwrap().to_lowercase().contains(&data), "{body}");
     std::fs::write(&file, saved).unwrap();
     server.stop().await;
