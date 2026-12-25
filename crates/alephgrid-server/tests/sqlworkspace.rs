@@ -141,11 +141,18 @@ async fn cancel_hits_one_query_and_interactive_reads_are_not_starved() {
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
-    // It once hung on CI until the job was killed, 40 minutes later, without saying where.
-    // It takes seconds.
+/// It hung on CI until the job was killed, 40 minutes later, without saying where. It takes
+/// seconds. The limit is outside the runtime, which waits for its threads when it is dropped.
+#[test]
+fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
     let limit = Limit::new(Duration::from_secs(420), "downloads");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(exports(&limit));
+    limit.at("ending the runtime");
+    drop(runtime);
+}
+
+async fn exports(limit: &Limit) {
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start(dir.path()).await;
     let wb = server.create_workbook("export").await;

@@ -43,7 +43,7 @@ impl Drop for TestServer {
 
 thread_local! {
     /// What the last panic of this thread said. A test that hangs after it never prints it.
-    static PANIC: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static PANIC: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
 }
 
 fn keep_panics() {
@@ -51,7 +51,7 @@ fn keep_panics() {
     ONCE.call_once(|| {
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let _ = PANIC.try_with(|p| *p.borrow_mut() = info.to_string());
+            let _ = PANIC.try_with(|p| *p.lock().unwrap() = info.to_string());
             before(info);
         }));
     });
@@ -68,9 +68,10 @@ pub struct Limit {
 
 impl Limit {
     pub fn new(within: Duration, doing: &str) -> Limit {
+        keep_panics();
         let doing = std::sync::Arc::new(std::sync::Mutex::new(doing.to_string()));
         let (tx, rx) = std::sync::mpsc::channel::<()>();
-        let (now, panic) = (doing.clone(), PANIC.with(|p| p.borrow().clone()));
+        let (now, panic) = (doing.clone(), PANIC.with(|p| p.clone()));
         std::thread::spawn(move || {
             if rx.recv_timeout(within) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
                 return;
@@ -78,7 +79,8 @@ impl Limit {
             // Straight to stderr: the test harness keeps what `eprintln!` writes, and shows it
             // only when the test ends.
             use std::io::Write;
-            let _ = writeln!(std::io::stderr(), "\nHANG: not finished within {within:?}: {}\nthe test's last panic: {panic:?}\n{}", now.lock().unwrap(), stacks());
+            let _ = writeln!(std::io::stderr(), "\nHANG: not finished within {within:?}: {}\nthe test's last panic: {:?}", now.lock().unwrap(), panic.lock().unwrap());
+            let _ = writeln!(std::io::stderr(), "{}", stacks());
             std::process::abort();
         });
         Limit { doing, _done: tx }
@@ -100,7 +102,7 @@ fn stacks() -> String {
         c
     } else {
         let mut c = std::process::Command::new("sudo");
-        c.args(["-n", "timeout", "300", "gdb", "-p", &pid, "-batch", "-ex", "thread apply all bt 40"]);
+        c.args(["-n", "timeout", "-k", "10", "300", "gdb", "-p", &pid, "-batch", "-ex", "thread apply all bt 40"]);
         c
     };
     match cmd.output() {
