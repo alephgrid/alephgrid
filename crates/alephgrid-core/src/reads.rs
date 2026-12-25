@@ -1217,6 +1217,7 @@ impl Db<'_> {
     /// (inclusive) forwards or, `backwards`, down to it. Returns up to two rows with
     /// matches and, when `count` is set, how many cells match. `within` keeps it to some
     /// columns and rows of the view.
+    #[allow(clippy::too_many_arguments)]
     pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &FindWithin) -> Result<FindResult> {
         if text.is_empty() {
             return Ok(FindResult { matches: count.then_some(0), ..Default::default() });

@@ -1356,6 +1356,7 @@ impl Workbook {
     }
 
     /// Find text in a view (see [`Db::find_in_view`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
         self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }
@@ -2433,6 +2434,7 @@ impl Reader {
         self.db().view_sql(spec)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
         self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }

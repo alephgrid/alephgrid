@@ -116,7 +116,7 @@ fn sheet_find_and_replace() {
     assert_eq!(s.find(0, &q("north", false, false, false), 1, true, false, None).unwrap().hits[0].row, 0);
     // Kept to an area, and what a replacement there would do.
     let area = crate::CellArea { row: 0, column: 1, rows: 3, columns: 2 };
-    let r = s.find(0, &q("north", false, false, false), 0, false, true, Some(area.clone())).unwrap();
+    let r = s.find(0, &q("north", false, false, false), 0, false, true, Some(area)).unwrap();
     assert_eq!((r.matches, r.hits), (Some(2), vec![crate::FindHit { row: 0, columns: vec![2] }, crate::FindHit { row: 2, columns: vec![1] }]));
     let p = s.replace_preview(Some(0), &q("north", false, false, false), "east", Some(area)).unwrap();
     assert_eq!((p.matches, p.cells, p.formulas), (2, 1, 1));
