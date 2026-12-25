@@ -1421,6 +1421,7 @@ export class WorkbookScreen {
     this.looks.dispose();
     this.totals?.dispose();
     this.widthObserver?.disconnect();
+    this.tabsObserver?.disconnect();
     unwatch(this.tabsEl);
     this.forgetSession();
     document.removeEventListener("keydown", this.searchKey);
@@ -1877,6 +1878,9 @@ export class WorkbookScreen {
     // Another width: the numbers that fit again, and the open sheet's tab in view.
     this.widthObserver = new ResizeObserver(() => { this.roomForTab(); this.fitStats(); this.showTab(); });
     this.widthObserver.observe(this.gridWrap);
+    // The totals beside the tabs take room from them when they arrive.
+    this.tabsObserver = new ResizeObserver(() => this.showTab());
+    this.tabsObserver.observe(this.tabsEl);
     root.addEventListener("dragover", (e) => { e.preventDefault(); root.classList.add("dropping"); });
     root.addEventListener("dragleave", (e) => { if (e.target === root) root.classList.remove("dropping"); });
     root.addEventListener("drop", (e) => {
@@ -2221,6 +2225,7 @@ export class WorkbookScreen {
   /** Moves the toolbar's controls that do not fit into its "More" menu. */
   private toolbarFit: ToolbarOverflow | null = null;
   private widthObserver: ResizeObserver | null = null;
+  private tabsObserver: ResizeObserver | null = null;
 
   private needsSql<T extends HTMLElement>(e: T): T {
     this.sqlOnly.push(e);
