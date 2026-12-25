@@ -14,6 +14,7 @@
 <a href="https://pypi.org/project/alephgrid/"><img src="https://img.shields.io/pypi/v/alephgrid?style=flat-square&labelColor=18181b&color=3f3f46&label=pypi" alt="PyPI version"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/licence-Apache--2.0-3f3f46?style=flat-square&labelColor=18181b" alt="Licence: Apache-2.0"></a>
 <a href="https://registry.modelcontextprotocol.io/?q=alephgrid"><img src="https://img.shields.io/badge/MCP_registry-listed-3f3f46?style=flat-square&labelColor=18181b&logo=modelcontextprotocol&logoColor=fafafa" alt="Listed in the MCP registry"></a>
+<a href="https://glama.ai/mcp/servers/alephgrid/alephgrid"><img src="https://img.shields.io/badge/Glama-listed-3f3f46?style=flat-square&labelColor=18181b" alt="Listed on Glama"></a>
 <img src="https://img.shields.io/badge/built_with-Rust_+_TypeScript-3f3f46?style=flat-square&labelColor=18181b&logo=rust&logoColor=fafafa" alt="Built with Rust and TypeScript">
 </p>
 
