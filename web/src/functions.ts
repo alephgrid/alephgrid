@@ -45,6 +45,8 @@ export function exampleCall(f: WorkbookFunction, equals: boolean): string | unde
 
 /** What a formula can name besides functions: the tables, and the one whose rows it is written for. */
 export interface FormulaTables { all(): { name: string; columns: { name: string }[] }[]; own(): { name: string; columns: { name: string }[] } | null }
+/** The text ends inside a `[` that is not closed. */
+const inBracket = (text: string) => { let deep = 0; for (const c of text.replace(/"[^"]*"|'[[\]#@']/g, "")) deep = c === "[" ? deep + 1 : c === "]" ? Math.max(0, deep - 1) : deep; return deep > 0; };
 /** Offered before the others that begin the same. */
 const COMMON = ["SUM", "AVERAGE", "COUNT", "COUNTA", "IF", "MAX", "MIN", "ROUND", "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF", "IFERROR", "IFS", "XLOOKUP", "VLOOKUP", "INDEX", "MATCH", "AND", "OR", "NOT", "TODAY", "NOW", "DATE", "YEAR", "MONTH", "TEXT", "TRIM", "LEFT", "RIGHT", "MID", "LEN", "CONCAT", "TEXTJOIN", "FILTER", "SORT", "UNIQUE", "SUMPRODUCT", "SUBTOTAL"];
 const rank = (name: string) => { const i = COMMON.indexOf(name); return i < 0 ? COMMON.length : i; };
@@ -73,7 +75,8 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
   };
   /** Columns after `sales[`, or after `[` and `[@` where a formula is written for a table's rows. */
   const columns = (text: string): Suggestion[] | null => {
-    const m = /(?:(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))?\[(@?)((?:'.|[^'[\]])*)$/u.exec(text);
+    // After `sales[[#This Row],[` too: what stands in the outer brackets before the column goes.
+    const m = /(?:(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))?\[(@?)((?:'.|[^'[\]])*)$/u.exec(text.replace(/\[@?(?:\[(?:'.|[^'[\]])*\]\s*[,:]\s*)*\[((?:'.|[^'[\]])*)$/u, "[$1"));
     if (!m) return null;
     const table = m[1] ? tables.all().find((t) => t.name.toLowerCase() === m[1].toLowerCase()) : tables.own();
     if (!table) return null;
@@ -100,7 +103,8 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
         if (quote && c === quote) quote = "";
         else if (!quote && (c === '"' || c === "'")) quote = c;
       }
-      if ((cell && !text.startsWith("=")) || quote) { matches = []; help.hidden = true; return; }
+      // Inside `[`, where no table is known, a name is a column's (or a file's) and never a function's.
+      if ((cell && !text.startsWith("=")) || quote || (cell && inBracket(text))) { matches = []; help.hidden = true; return; }
       const word = text.match(/([\p{L}_][\p{L}\p{N}_.]*)$/u)?.[1] ?? "", prefix = word.toUpperCase();
       typed = word.length;
       // Cells call functions of every language; a SQL expression calls SQL and Python ones.

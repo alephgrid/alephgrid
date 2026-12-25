@@ -222,6 +222,9 @@ const THIS_COMPUTER = /^(localhost|127(\.\d+){3}|::1)$/i;
 export function getData(o: GetDataOptions): () => void {
   const queue = [...(o.files ?? [])];
   let pane: Pane | null = null;
+  /** The chosen file, with its preview and its settings. It stays while another source is looked
+   *  at, and goes when the dialog closes or another file is chosen. */
+  let held: { pane: Pane; view: HTMLElement; note: string; run: (() => void) | null; label: string } | null = null;
   let run: (() => void) | null = null;
   let busy = false;
   let closed = false;
@@ -283,6 +286,8 @@ export function getData(o: GetDataOptions): () => void {
       "aria-label": off ? `${s.label}, needs setup` : false, "aria-selected": s.id === chosen ? "true" : "false", tabindex: s.id === chosen ? "0" : "-1", disabled: busy, onclick: () => show(s.id) }, icon(s.icon), el("span", {}, s.label));
     const off = [...waiting()].map(([id, s]) => tab({ id, label: s.label, icon: s.icon }, true));
     list.replaceChildren(...sources().map((s) => tab(s)), ...(off.length ? [el("div", { class: "gd-group", "aria-hidden": "true" }, "Needs setup"), ...off] : []));
+    // The sides are looked at again: these are other tabs.
+    edges(list);
     body.setAttribute("aria-labelledby", `gd-tab-${chosen}`);
     const on = list.querySelector<HTMLElement>('[aria-selected="true"]');
     if (at) on?.focus();
@@ -312,7 +317,7 @@ export function getData(o: GetDataOptions): () => void {
   }
 
   function show(id: string): void {
-    pane?.leave();
+    if (pane !== held?.pane) pane?.leave();
     pane = null;
     chosen = id;
     drawSources();
@@ -321,6 +326,7 @@ export function getData(o: GetDataOptions): () => void {
     const setup = waiting().get(id);
     primary.hidden = !!setup;
     if (setup) setupPane(setup);
+    else if (id === "file" && held) showHeld();
     else if (id === "file") choosePane();
     else if (id === "paste") pastePane();
     else if (id === "sql") sqlPane();
@@ -337,20 +343,51 @@ export function getData(o: GetDataOptions): () => void {
     next();
   }
 
+  /** Leave the file that is held, if one is. */
+  function dropHeld(): void {
+    const h = held;
+    held = null;
+    if (!h) return;
+    h.pane.leave();
+    if (pane === h.pane) pane = null;
+  }
+
+  /** Show the file that was chosen before, as it was left. */
+  function showHeld(): void {
+    pane = held!.pane;
+    body.replaceChildren(held!.view);
+    frame.note(held!.note);
+    frame.primary(held!.run, held!.label);
+  }
+
   /** Show the next waiting file, or close when there is none. */
   function next(): void {
     const file = queue.shift();
     if (!file) { shut(); return; }
+    dropHeld();
     pane?.leave();
     chosen = "file";
     primary.hidden = false;
     drawSources();
     body.scrollTop = 0;
-    pane = filePane(o.workbook, file, frame, (imported) => {
-      pane = null;
+    // The file draws in a box of its own, so that it can go on reading while another source shows.
+    const view = el("div", { class: "gd-held" });
+    const mine: Omit<NonNullable<typeof held>, "pane"> = { view, note: "", run: null, label: "" };
+    const now = () => (held?.view === view ? held : mine);
+    const shown = () => view.isConnected;
+    body.replaceChildren(view);
+    const own = filePane(o.workbook, file, {
+      body: view,
+      note: (text) => { now().note = text; if (shown()) frame.note(text); },
+      primary: (f, label = "Add to workbook") => { now().run = f; now().label = label; if (shown()) frame.primary(f, label); },
+      working: frame.working,
+    }, (imported) => {
+      held = pane = null;
       void o.added({ from: file.name, imported });
       next();
-    }, () => show("file"));
+    }, () => { dropHeld(); show("file"); });
+    pane = own;
+    held = { ...mine, pane: own };
   }
 
   function choosePane(): void {
@@ -746,6 +783,7 @@ export function getData(o: GetDataOptions): () => void {
   function shut(): void {
     if (closed) return;
     closed = true;
+    dropHeld();
     pane?.leave();
     modal.close();
     o.closed?.();

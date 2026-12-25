@@ -37,6 +37,7 @@
 .dialog .gd-drop .gd-hint { color: var(--text-2); font-size: var(--text-sm); }
 .gd-upload, .gd-form, .gd-found { display: flex; flex-direction: column; gap: 14px; }
 .gd-pane > :empty { display: none; }
+.gd-held { display: contents; }
 .gd-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .gd-line .gd-file { flex: 1; }
 .gd-file strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -113,6 +114,8 @@
 
 @media (max-width: 720px) {
   .gd-main { flex-direction: column; }
+  /* The sources take as many lines as they need; on a phone they are one line that scrolls. */
+  .gd-sources { flex-wrap: wrap; }
   .gd-group { margin: 0 0 0 8px; align-self: center; }
   .gd-source { white-space: nowrap; }
   .gd-sources { flex: none; flex-direction: row; padding: 8px; border-right: 0; border-bottom: 1px solid var(--line); }
@@ -122,6 +125,7 @@
   .gd-grid > .field { grid-column: 1 / -1 !important; }
 }
 @media (max-width: 520px) {
+  .gd-sources { flex-wrap: nowrap; }
   .gd-foot:has(> .gd-note) { flex-wrap: wrap; justify-content: flex-end; }
   .gd-foot > .gd-note { flex: 1 0 100%; }
   .gd-foot > .gd-note:empty { display: none; }

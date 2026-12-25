@@ -57,11 +57,17 @@ result rows. Delete removes the saved plan, not its sources or previously create
 ## Find and replace
 
 From a table, open the find bar (Mod+F) and its replace row (Mod+H, or Mod+Shift+H on macOS).
-Replace works on literal, case-sensitive substrings in text (VARCHAR) columns: one column, some, or
+Find looks in every column of the rows that show. With several cells selected it keeps to them;
+**Search in** changes to the whole table.
+
+**Replace** changes the match that is selected, in a text column, and goes to the next one. A match in
+another column is left as it is, and the bar says why.
+
+**Replace all** works on literal, case-sensitive substrings in text (VARCHAR) columns: one column, or
 all. Columns that hold numbers, dates or TRUE/FALSE and calculated columns are left alone, and the
 reply names each with the reason. It affects the whole table, including rows hidden by filters,
-unless the request names rows of an open view (`rows`). NULL cells remain NULL. Find text must be
-nonempty; regex is not supported.
+unless Find keeps to a selection (protocol clients name rows of an open view with `rows`). NULL cells
+remain NULL. Find text must be nonempty; regex is not supported.
 
 In the find bar's replace row, **Preview** gives the total affected-cell count and up to 50
 before/after examples. **Replace all** is tied to that workbook revision: any intervening

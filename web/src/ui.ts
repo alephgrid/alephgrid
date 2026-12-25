@@ -402,8 +402,10 @@ function menuBox(items: MenuItem[], opts: MenuOptions, act: (item: Exclude<MenuI
   if (opts.minWidth) menu.style.minWidth = `${Math.round(opts.minWidth)}px`;
   let typed = "", typedAt = 0;
   menu.addEventListener("keydown", (e) => {
+    // A menu opened inside this one (a narrow window) has its own keys.
+    if ((e.target as Element).closest(".menu") !== menu) return;
     // Disabled items stay reachable (U.11a): keyboard and screen-reader users hear the reason.
-    const buttons = [...menu.querySelectorAll<HTMLButtonElement>(".menu-item")];
+    const buttons = [...menu.querySelectorAll<HTMLButtonElement>(":scope > .menu-item")];
     const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -482,12 +484,14 @@ function menuBox(items: MenuItem[], opts: MenuOptions, act: (item: Exclude<MenuI
 /** How long the pointer rests on an item before its menu opens, or before another one's closes:
  *  long enough to move across to the open menu. */
 const REST = 150, CROSS = 300;
+/** The least room a menu beside an item needs (`.menu`, 220 px, and the edge of the window). */
+const SIDE_MIN = 228;
 
 export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): void {
   closeMenu();
   menuOpener = currentOpener();
   const act = (item: Exclude<MenuItem, "sep">) => { closeMenu(); intoPanel(item.action); };
-  let open: { box: HTMLElement; button: HTMLButtonElement; top: number } | null = null, resting = 0;
+  let open: { box: HTMLElement; button: HTMLButtonElement; top: number; under: boolean } | null = null, resting = 0;
   const closeSub = (refocus: boolean) => {
     clearTimeout(resting);
     if (!open) return;
@@ -504,32 +508,51 @@ export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
       const box = menuBox(item.items!, { label: item.label, onArrow: (d) => (d < 0 ? closeSub(true) : opts.onArrow?.(1)) }, act, () => {});
       box.classList.add("menu-side");
       box.addEventListener("pointerenter", () => clearTimeout(resting));
-      open = { box, button, top: button.getBoundingClientRect().top };
+      open = { box, button, top: button.getBoundingClientRect().top, under: false };
       button.setAttribute("aria-expanded", "true");
       menu.after(box);
       // At the right of its item, or at the left when there is no room.
       const at = button.getBoundingClientRect(), size = box.getBoundingClientRect(), edge = menu.getBoundingClientRect();
       const left = edge.right - 3 + size.width <= innerWidth - 8 ? edge.right - 3 : edge.left + 3 - size.width;
-      box.style.left = `${Math.max(8, Math.min(left, innerWidth - size.width - 8))}px`;
-      box.style.top = `${Math.max(8, Math.min(at.top - 5, innerHeight - size.height - 8))}px`;
+      if (left < 8) {
+        // No room at either side: it opens under its item, inside the menu, so that neither covers the other.
+        open.under = true;
+        box.classList.add("menu-under");
+        button.after(box);
+        const all = menu.getBoundingClientRect();
+        menu.style.left = `${Math.max(8, Math.min(all.left, innerWidth - all.width - 8))}px`;
+        menu.style.top = `${Math.max(8, Math.min(all.top, innerHeight - all.height - 8))}px`;
+        box.scrollIntoView({ block: "nearest" });
+        button.scrollIntoView({ block: "nearest" });
+      } else {
+        box.style.left = `${left}px`;
+        box.style.top = `${Math.max(8, Math.min(at.top - 5, innerHeight - size.height - 8))}px`;
+      }
     }
     if (focus) (open!.box.querySelector<HTMLElement>(".menu-item:not([aria-disabled])") ?? open!.box.querySelector<HTMLElement>(".menu-item"))?.focus({ preventScroll: true });
   };
+  /** Whether a menu has room at one side of this one; its own width is known once it is open. */
+  const fitsBeside = () => { const r = menu.getBoundingClientRect(); return Math.max(innerWidth - r.right, r.left) >= SIDE_MIN; };
   const menu = menuBox(items, opts, act, (button, item, focus) => {
     clearTimeout(resting);
-    if (focus) { openSub(button, item, true); return; }
-    if (open?.button === button) return;
+    // Pressed again, the item closes the menu under it.
+    if (focus) { if (open?.under && open.button === button) closeSub(true); else openSub(button, item, true); return; }
+    // The items of a menu that opens in place would move under a pointer that only passes.
+    if (open?.button === button || open?.under || (item.items && !fitsBeside())) return;
     if (item.items && !item.disabled) resting = window.setTimeout(() => openSub(button, item, false), open ? CROSS : REST);
     else if (open) resting = window.setTimeout(() => closeSub(false), CROSS);
   });
   // Moving on with the keys leaves the menu of an item.
-  menu.addEventListener("focusin", (e) => { if (open && e.target !== open.button) closeSub(false); });
-  menu.addEventListener("scroll", () => { if (open && Math.abs(open.button.getBoundingClientRect().top - open.top) > 1) closeSub(false); }, { passive: true });
+  menu.addEventListener("focusin", (e) => { if (open && e.target !== open.button && !open.box.contains(e.target as Node)) closeSub(false); });
+  menu.addEventListener("scroll", () => { if (open && !open.under && Math.abs(open.button.getBoundingClientRect().top - open.top) > 1) closeSub(false); }, { passive: true });
   // Over a dialog the menu belongs to it, so assistive technology does not count it as outside.
   (menuOpener?.closest(".backdrop") ?? document.body).append(menu);
   if (opts.hang) { menu.style.maxHeight = `${Math.max(160, innerHeight - y - 8)}px`; menu.classList.add("menu-hang"); moreBelow(menu); }
+  // The options of a control in a dialog stay within its sides when they have the room there.
+  const dialog = opts.listbox ? menuOpener?.closest(".dialog")?.getBoundingClientRect() : undefined;
+  const inside = dialog && menu.offsetWidth <= dialog.width - 16 ? dialog : null;
   const r = menu.getBoundingClientRect();
-  menu.style.left = `${Math.max(8, Math.min(x, innerWidth - r.width - 8))}px`;
+  menu.style.left = `${Math.max(8, Math.min(x, (inside?.right ?? innerWidth) - r.width - 8))}px`;
   const up = opts.above !== undefined && y + r.height > innerHeight - 8;
   menu.style.top = `${Math.max(8, up ? opts.above! - r.height : Math.min(y, innerHeight - r.height - 8))}px`;
   openMenu = menu;

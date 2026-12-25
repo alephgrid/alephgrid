@@ -84,15 +84,21 @@ export class Pivots {
     } catch { return; /* the cells are there; the next change asks again */ }
     this.showChip();
     this.panel.sync();
+    // The cell that was selected while they were read may be in one.
+    const { r, c } = this.host.active();
+    this.selected(r, c);
   }
 
   at(r: number, c: number): PlacedPivot | undefined { return this.list.find((p) => areaContains(p.area, r, c)); }
 
-  /** The selection moved: an open panel shows the pivot it is in now. */
+  /** The selection moved: the panel shows the fields of the pivot it is in now. It opens by itself
+   *  for a person who can change them and did not close them, when no other panel is open and it
+   *  does not lie over the cells (shell.css, 900 px). The focus stays in the cells. */
   selected(r: number, c: number): void {
     this.showChip();
     const p = this.at(r, c);
-    if (p && this.panel.shown && this.panel.shown !== p.id) this.panel.open(p);
+    if (!p || this.panel.shown === p.id) return;
+    if (this.panel.shown || (this.host.canEdit() && !this.host.right.openId && !this.panel.dismissed.has(p.id) && innerWidth > 900)) this.panel.open(p);
   }
 
   /** Why the cell takes no typing, or null. */

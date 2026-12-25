@@ -6,6 +6,7 @@
 // workbooks whose lock is free.
 
 import { api } from "./api";
+import { numberedName } from "./format";
 import { store, stored, unstore } from "./storage";
 
 const KEY = "alephgrid-unused-workbooks";
@@ -23,6 +24,9 @@ const write = (list: string[]) => (list.length ? store(KEY, JSON.stringify(list)
 const held = new Map<string, () => void>();
 /** Removals under way: the home page waits for them before it lists the workbooks. */
 const going = new Set<Promise<void>>();
+
+/** The name of a new workbook nobody named yet: numbered, so that two can be told apart. */
+export const untitledName = async (): Promise<string> => numberedName("Untitled workbook", (await api.list().catch(() => [])).map((w) => w.name));
 
 /** Make a workbook that goes again unless `keepWorkbook` is called for it. */
 export async function unusedWorkbook(name: string, space?: string | null): Promise<string> {

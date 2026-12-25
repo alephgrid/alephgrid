@@ -520,7 +520,7 @@ export class Grid {
     const { r, c } = this.active;
     const cell = this.model.cell(r, c);
     const loaded = cell !== undefined && !cell?.loading;
-    const text = cell?.waiting ? "calculating" : cell?.text ?? "";
+    const text = cell?.waiting ? "calculating" : this.drawnText(cell);
     const where = `${this.numbered ? `R${r + 1}C${c + 1}` : `${cols[c]?.name ?? ""}${r + 1}`}${cell?.field && cell.kind !== "header" ? `, ${cell.field}` : ""}`;
     const label = `${where}: ${loaded ? text || "empty" : "loading"}${cell?.stale && !cell.waiting ? ", old value, calculating" : ""}${this.facts(cell)}`;
     this.a11yCell.setAttribute("role", cell?.kind === "header" ? "columnheader" : "gridcell");
@@ -538,6 +538,20 @@ export class Grid {
       clearTimeout(this.announceTimer);
       this.announceTimer = window.setTimeout(() => (this.announcer.textContent = message), 150);
     }
+  }
+
+  /** The active cell's text as the canvas draws it: a number too long for its column has fewer
+   *  decimals there. One that is drawn as "###" is said whole. */
+  private drawnText(cell: GridCell | null | undefined): string {
+    const { r, c } = this.active, ctx = this.ctx, text = cell?.text ?? "";
+    if (cell?.align !== "right" || cell.exact || !/\.\d{3,}$/.test(text)) return text;
+    const st = this.model.style(r, c);
+    if (st?.num_fmt) return text;
+    ctx.save();
+    ctx.font = this.font(cell, st, this.rowHeight(r));
+    const drawn = fitNumber(ctx, text, this.widths[c] - textPad(st) - 2, true);
+    ctx.restore();
+    return drawn.startsWith("#") ? text : drawn;
   }
 
   /** What the canvas shows around the active cell's text, in words. */

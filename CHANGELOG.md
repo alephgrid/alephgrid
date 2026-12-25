@@ -269,6 +269,19 @@ review did not cover the whole code.
   the changes that an earlier one left waiting. For this, a folder keeps one agent connection for the
   command: give each change a new `operation_id`, in later sessions too.
 - Messages say "1 sheet" and "3 sheets", and write large numbers with separators.
+- Find on a table keeps to the selected cells. Replace changes one match at a time there too. The bar says
+  which columns it works in, its limit of 10,000 cells, and why a button is not available.
+- Replace all in ordinary cells takes up to 1,000,000 cells. The window stopped at 10,000.
+- The fields of a pivot table open again when you select it after the workbook was closed.
+- In a narrow window a submenu opens under its item and no longer covers the menu.
+- Get data keeps the chosen file while you look at another source. Its list of sources is not cut at
+  720 px, a list of types stays inside the window, and numbers look as they will in the table.
+- New sheets are named Sheet1, Sheet2 and so on. A second untitled workbook is "Untitled workbook 2".
+- A cell keeps its earlier value until the result of a new formula is there. The formula showed first.
+- Inside the brackets of a table formula, columns are suggested and functions are not.
+- The footer stays on one line in a narrow window, and the name of the open sheet is not cut.
+- Screen readers get a number as the cell draws it.
+- More counts in messages have thousands separators and the right plural.
 
 ### Known limits
 

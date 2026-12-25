@@ -3,7 +3,8 @@
 // a stop button → errors that say what to fix, retried without uploading again.
 
 import { api, HttpError, stageUpload } from "./api";
-import { formatCount, formatValue } from "./format";
+import { formatCount, formatValue, isNumericKind } from "./format";
+import { decimalsOf, plainFormat, plainText } from "./plainnumbers";
 import { icon } from "./icons";
 import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, UploadCreated } from "./types";
 import { el, markInvalid } from "./ui";
@@ -234,8 +235,11 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
         }
         return el("th", { scope: "col", class: numeric[i] ? "num" : "" }, el("div", { class: "gd-col" }, c.name), select);
       });
+      // Numbers are written as the table's cells will write them.
+      const columns = p.columns.map((c) => ({ name: c.name, sql_type: c.sql_type, kind: kindOf(c.sql_type) }));
+      const formats = columns.map((c, i) => plainFormat(c, decimalsOf(p.rows.map((r) => r[i]))));
       const rows = p.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: numeric[i] ? "num" : "" },
-        formatValue(v, kindOf(p.columns[i].sql_type))))));
+        v !== null && isNumericKind(columns[i].kind) ? plainText(v, columns[i], formats[i]) : formatValue(v, columns[i].kind)))));
       const focused = (document.activeElement as HTMLElement | null)?.dataset?.column;
       table.replaceChildren(el("table", { class: "result-table" },
         el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.` : "This file has no rows, only columns."),

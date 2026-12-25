@@ -98,6 +98,26 @@ const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFracti
 /** "1.2M", "35K": a count in compact notation. */
 export const formatCompact = (n: number): string => compact.format(n);
 
+/** "1 row", "1,234 rows": a count with its noun; `many` for a plural that is not an added s. */
+export const counted = (n: number, one: string, many = `${one}s`): string => `${formatCount(n)} ${n === 1 ? one : many}`;
+
+/** The name of a new sheet: "Sheet1", or the first number after it that is free ("Sheet 1" takes it too). */
+export function newSheetName(taken: string[]): string {
+  const have = new Set(taken.map((t) => t.toLowerCase().replace(/\s+/g, "")));
+  let n = 1;
+  while (have.has(`sheet${n}`)) n++;
+  return `Sheet${n}`;
+}
+
+/** `name`, or with the first free number after it: "Untitled workbook 2". */
+export function numberedName(name: string, taken: string[]): string {
+  const have = new Set(taken.map((t) => t.trim().toLowerCase()));
+  if (!have.has(name.toLowerCase())) return name;
+  let n = 2;
+  while (have.has(`${name} ${n}`.toLowerCase())) n++;
+  return `${name} ${n}`;
+}
+
 export function formatCount(n: number): string {
   return n.toLocaleString();
 }

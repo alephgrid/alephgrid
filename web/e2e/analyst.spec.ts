@@ -91,7 +91,7 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   // A sheet that reads the tables, kept across reopening.
   await page.getByRole("button", { name: "New sheet", exact: true }).click();
   await page.getByRole("menuitem", { name: /^New sheet/ }).click();
-  await expect(page.getByRole("grid", { name: /^Sheet Sheet \d+$/ })).toBeVisible();
+  await expect(page.getByRole("grid", { name: /^Sheet Sheet\d+$/ })).toBeVisible();
   const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");

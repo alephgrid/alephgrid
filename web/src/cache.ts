@@ -436,6 +436,9 @@ interface CellsBlock extends CachedBlock {
 
 const typed = (value: string): SheetCell | null => (value === "" ? null : [value, /^-?\d+(\.\d+)?$/.test(value) ? "right" : "left"]);
 
+/** A formula was typed: the server says what it comes to. */
+const isFormula = (value: string) => /^=./s.test(value);
+
 /** Block cache for a sheet's ordinary cells (display values, alignment, formula text, formats). */
 export class SheetCache extends BlockCache<CellsBlock> {
   private own = new OwnWrites<string>();
@@ -453,7 +456,13 @@ export class SheetCache extends BlockCache<CellsBlock> {
 
   /** Whether the cell shows an earlier result while a new one is calculated. */
   waits(r: number, c: number): boolean {
-    return this.blockAt(r, c)?.waiting.has(cellKey(r, c)) ?? false;
+    return this.formulaSent(r, c) !== undefined || (this.blockAt(r, c)?.waiting.has(cellKey(r, c)) ?? false);
+  }
+
+  /** The formula this client sent for a cell, until its result is read. */
+  private formulaSent(r: number, c: number): string | undefined {
+    const own = this.own.get(cellKey(r, c), this.blockAt(r, c)?.loadedAt);
+    return own !== undefined && isFormula(own) ? own : undefined;
   }
 
   /** The number a cell holds, null when it holds none. */
@@ -469,8 +478,11 @@ export class SheetCache extends BlockCache<CellsBlock> {
     if (r >= MAX_SHEET_ROWS) return null;
     const block = this.blockAt(r, c);
     const own = this.own.get(cellKey(r, c), block?.loadedAt);
-    if (own !== undefined) return typed(own);
-    return block ? block.rows[r % ROW_BLOCK]?.[c % COL_BLOCK] ?? null : undefined;
+    const read = block ? block.rows[r % ROW_BLOCK]?.[c % COL_BLOCK] ?? null : undefined;
+    if (own === undefined) return read;
+    // A formula keeps what the cell showed before until its result is here (`waits`): its text is
+    // what is edited, not what the cell says.
+    return isFormula(own) ? [read?.[0] ?? "", read?.[1] ?? "left", own] : typed(own);
   }
 
   /** Edits of these cells were saved (refresh first) or refused (`ok` false). */
@@ -517,9 +529,10 @@ export class SheetCache extends BlockCache<CellsBlock> {
   }
 
   patch(r: number, c: number, value: string): void {
+    const before = this.cell(r, c);
     this.own.write(cellKey(r, c), value);
     const block = this.blockAt(r, c);
-    if (block) (block.rows[r % ROW_BLOCK] ??= [])[c % COL_BLOCK] = typed(value);
+    if (block) (block.rows[r % ROW_BLOCK] ??= [])[c % COL_BLOCK] = isFormula(value) ? [before?.[0] ?? "", before?.[1] ?? "left", value] : typed(value);
   }
 
   protected async read(_k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<CellsBlock | null> {

@@ -12,6 +12,10 @@ import { areaText } from "./shell/rulespanel";
 
 export interface FindProvider {
   label: string;
+  /** What the whole of it is called in "Search in": "This sheet", "This table". */
+  everything: string;
+  /** What the empty box says it looks in. */
+  hint?: string;
   /** Sheets offer whole-cell and in-formulas matching (S.04). */
   sheetOptions?: boolean;
   find(text: string, matchCase: boolean, from: number, backwards: boolean, count: boolean): Promise<FindResult>;
@@ -24,6 +28,10 @@ export interface FindProvider {
    *  false when no other sheet matches. */
   nextSheet?(backwards: boolean): Promise<boolean>;
   replace?: {
+    /** The most cells one replacement can change. */
+    most: number;
+    /** Why Replace all cannot be used now, for `column`, and whether Replace can; null when both can. */
+    refused?(column: string): { why: string; one: boolean } | null;
     /** Tables replace in one column; sheets in every matching cell (no column). */
     columns?(): string[];
     preview(column: string, find: string, replacement: string): Promise<number>;
@@ -34,8 +42,8 @@ export interface FindProvider {
     undoable(): boolean;
     /** What a person has to know before replacing here. */
     note?(matchCase: boolean): string;
-    /** Replace in the current match only (sheets). */
-    one?(find: string, replacement: string, matchCase: boolean): Promise<void>;
+    /** Replace in the current match only. Answers why it was left as it is, when it was. */
+    one?(find: string, replacement: string, matchCase: boolean): Promise<string | void>;
   };
 }
 
@@ -53,8 +61,6 @@ function explain(message: string): string {
   return `The pattern cannot be read: ${why}.`;
 }
 
-const MOST = 10_000;
-
 export class FindBar {
   readonly el: HTMLElement;
   private input = el("input", { type: "search", class: "find-input", placeholder: "Find", "aria-label": "Find" }) as HTMLInputElement;
@@ -67,7 +73,7 @@ export class FindBar {
   private scopeRow = el("div", { class: "find-scope", hidden: true }, el("span", { "aria-hidden": "true" }, "Search in"), this.scopeBox);
   private caseBtn = this.option("Match case", "matchCase");
   private replaceRow = el("div", { class: "find-replace", hidden: true });
-  private column = selectBox({ "aria-label": "Replace in column" });
+  private column = selectBox({ "aria-label": "Replace in column", title: "Replace all works in this text column" });
   private replacement = el("input", { type: "text", placeholder: "Replace with", "aria-label": "Replace with" }) as HTMLInputElement;
   private toggle = el("button", { class: "icon-btn find-toggle", type: "button", title: "Replace (⇧⌘H)", "aria-label": "Show replace", "aria-expanded": "false" }, icon("replace"));
   private oneBtn = el("button", { class: "btn", type: "button", title: "Replace in this cell and go to the next" }, "Replace");
@@ -137,12 +143,13 @@ export class FindBar {
     flip(this.wholeBtn, () => (this.whole = !this.whole));
     flip(this.allBtn, () => {
       this.allSheets = !this.allSheets;
-      if (this.allSheets) this.scopeBox.value = "sheet";
+      if (this.allSheets) this.scopeBox.value = "all";
       this.explainReplace();
       return this.allSheets;
     });
     this.scopeBox.addEventListener("change", () => {
       if (this.area) { this.allSheets = false; this.allBtn.setAttribute("aria-pressed", "false"); }
+      this.listColumns();
       this.explainReplace();
       void this.refresh();
     });
@@ -163,7 +170,7 @@ export class FindBar {
     close.addEventListener("click", () => this.close());
     this.toggle.addEventListener("click", () => this.showReplace(this.replaceRow.hidden));
     // A count of a preview is about what the fields said then.
-    for (const i of [this.column, this.replacement]) i.addEventListener("input", () => { if (this.previewed) void this.refresh(); });
+    for (const i of [this.column, this.replacement]) i.addEventListener("input", () => { this.explainReplace(); if (this.previewed) void this.refresh(); });
     this.oneBtn.addEventListener("click", () => void this.replaceOne());
     this.previewBtn.addEventListener("click", () => void this.work(async () => { await this.preview(); }));
     this.applyBtn.addEventListener("click", () => void this.work(async () => {
@@ -195,7 +202,7 @@ export class FindBar {
   /** Count what would change with the fields as they are; false when nothing can. */
   private async preview(): Promise<boolean> {
     const r = this.provider?.replace;
-    if (!r || !this.input.value) return false;
+    if (!r || !this.input.value || this.refusal()) return false;
     // The search for what was just typed runs first; its count must not then replace
     // the preview's (CI: "2 matches" arrived after "2 cells will change").
     await this.flush();
@@ -205,10 +212,11 @@ export class FindBar {
     const n = await r.preview(column, this.input.value, this.replacement.value);
     if (mine !== this.seq) return false;
     this.previewed = true;
-    this.count.textContent = n === 0 ? "No cell to replace" : `${this.provider?.more ? "More than " : ""}${formatCount(n)} ${n === 1 ? "cell" : "cells"} will change${column ? ` in ${column}` : this.area ? ` in ${areaText(this.area)}` : ""}`;
+    this.over = n > r.most;
+    this.count.textContent = n === 0 ? "No cell to replace" : `${this.provider?.more ? "More than " : ""}${formatCount(n)} ${n === 1 ? "cell" : "cells"} ${this.over ? n === 1 ? "matches" : "match" : "will change"}${column ? ` in ${column}` : this.area ? ` in ${areaText(this.area)}` : ""}`;
     this.count.title = this.count.textContent;
-    if (n > MOST) this.fail(`${formatCount(n)} cells match. At most ${formatCount(MOST)} can be replaced at once.`);
-    return n > 0 && n <= MOST;
+    if (this.over) this.fail(`${formatCount(n)} cells match, and at most ${formatCount(r.most)} can be replaced at once. Find a longer text that fewer cells have${r.one ? ", or use Replace for one match at a time" : ""}.`);
+    return n > 0 && !this.over;
   }
 
   private replaceOne(): Promise<void> {
@@ -220,9 +228,10 @@ export class FindBar {
       // The cell that is replaced is one that is searched: another is gone to first.
       const a = this.area, at = this.provider!.active();
       if (a && !(at.r >= a.row && at.r < a.row + a.rows && at.c >= a.column && at.c < a.column + a.columns)) { await this.step(false); return; }
-      await r.one(this.input.value, this.replacement.value, this.matchCase);
+      const kept = await r.one(this.input.value, this.replacement.value, this.matchCase);
       await this.step(false);
-      await this.refresh();
+      // A match that was left as it is still counts, and the next one is gone to already.
+      if (kept) this.fail(kept); else await this.refresh();
     });
   }
 
@@ -239,19 +248,29 @@ export class FindBar {
 
   /** The buttons that have something to work on. */
   private ready(): void {
-    const off = !this.input.value || this.broken || (!!this.provider?.replace?.columns && !this.column.value);
-    this.oneBtn.disabled = this.previewBtn.disabled = this.applyBtn.disabled = off;
+    const off = !this.input.value || this.broken, why = this.refusal();
+    this.oneBtn.disabled = off || why?.one === false;
+    this.previewBtn.disabled = off || !!why;
+    this.applyBtn.disabled = off || !!why || this.over;
     this.undoBtn.hidden = !this.provider?.replace?.undoable();
   }
 
+  /** Why Replace all cannot be used with the fields as they are, or null. */
+  private refusal(): { why: string; one: boolean } | null { return this.replaceRow.hidden ? null : this.provider?.replace?.refused?.(this.column.value) ?? null; }
+
   private previewed = false;
-  private setCount(text: string): void { this.previewed = false; this.count.textContent = this.count.title = text; }
+  /** The preview counted more cells than can be replaced at once. */
+  private over = false;
+  private setCount(text: string): void { this.previewed = this.over = false; this.count.textContent = this.count.title = text; }
 
   private explainReplace(): void {
-    const note = this.replaceRow.hidden ? "" : this.provider?.replace?.note?.(this.matchCase) ?? "";
+    const why = this.refusal()?.why;
+    const note = this.replaceRow.hidden ? "" : why ?? this.provider?.replace?.note?.(this.matchCase) ?? "";
     this.noteEl.textContent = note;
     this.noteEl.hidden = !note;
-    this.applyBtn.title = `Replace in every matching cell${this.area ? ` of ${areaText(this.area)}` : this.allSheets ? " of all sheets" : ""}. Undo takes it back in one step.`;
+    this.previewBtn.title = why ?? "Count the cells that would change";
+    this.applyBtn.title = why ?? `Replace in every matching cell${this.area ? ` of ${areaText(this.area)}` : this.allSheets ? " of all sheets" : ""}. Undo takes it back in one step.`;
+    this.ready();
   }
 
   get isOpen(): boolean { return !this.el.hidden; }
@@ -259,16 +278,17 @@ export class FindBar {
   /** `selected`: the cells selected now, when they are several. */
   open(provider: FindProvider, replace: boolean, selected: CellArea | null = null): void {
     // Going from match to match leaves one cell selected: the scope stays while the bar is open.
-    const kept = !this.el.hidden && !selected && this.provider?.label === provider.label && !!provider.sheetOptions;
+    const kept = !this.el.hidden && !selected && this.provider?.label === provider.label;
     this.provider = provider;
     if (!kept) {
-      this.scope = provider.sheetOptions ? selected : null;
-      this.scopeBox.setOptions(...(this.scope ? [el("option", { value: "selection" }, `Selection (${areaText(this.scope)})`)] : []), el("option", { value: "sheet" }, "This sheet"));
-      this.scopeBox.value = this.scope ? "selection" : "sheet";
+      this.scope = selected;
+      this.scopeBox.setOptions(...(this.scope ? [el("option", { value: "selection" }, `Selection (${areaText(this.scope)})`)] : []), el("option", { value: "all" }, provider.everything));
+      this.scopeBox.value = this.scope ? "selection" : "all";
       this.scopeRow.hidden = !this.scope;
       if (this.scope) { this.allSheets = false; this.allBtn.setAttribute("aria-pressed", "false"); }
     }
     this.el.setAttribute("aria-label", `Find in ${provider.label}`);
+    this.input.placeholder = provider.hint ?? "Find";
     this.el.hidden = false;
     this.wholeBtn.hidden = this.formulaBtn.hidden = this.wildBtn.hidden = this.regexBtn.hidden = !provider.sheetOptions;
     this.allBtn.hidden = !provider.nextSheet;
@@ -293,16 +313,19 @@ export class FindBar {
     this.toggle.setAttribute("aria-expanded", String(show));
     this.column.hidden = !r?.columns;
     this.oneBtn.hidden = !r?.one;
-    if (show && r && r.columns) {
-      const cols = r.columns();
-      this.column.setOptions(...cols.map((c) => el("option", { value: c }, c)));
-      const a = this.provider!.active();
-      const here = this.provider!.columnName?.(a.c);
-      if (here && cols.includes(here)) this.column.value = here;
-      if (!cols.length) this.setCount("Only text columns");
-    }
+    this.listColumns(true);
     this.explainReplace();
-    this.ready();
+  }
+
+  /** The columns Replace all can work in. The current cell's is chosen when the row opens. */
+  private listColumns(opening = false): void {
+    const r = this.provider?.replace;
+    if (this.replaceRow.hidden || !r?.columns) return;
+    const cols = r.columns(), before = this.column.value, here = this.provider!.columnName?.(this.provider!.active().c);
+    this.column.setOptions(...cols.map((c) => el("option", { value: c }, c)));
+    const chosen = (opening ? [here, before] : [before, here]).find((c) => c && cols.includes(c));
+    if (chosen) this.column.value = chosen;
+    this.column.hidden = !cols.length;
   }
 
   /** Run the search for the typed text now if it is still waiting for typing to pause. */

@@ -4,8 +4,9 @@
 import type { Rpc } from "./api";
 import type { FindBar, FindProvider } from "./findbar";
 import { formatCount } from "./format";
-import type { Cell } from "./grid";
-import type { CellArea, FindHit, FindResult, SheetInfo, SheetSearch } from "./protocol";
+import type { Cell, Range } from "./grid";
+import type { CellArea, Column, FindHit, FindResult, SheetInfo, SheetSearch } from "./protocol";
+import { areaOf } from "./sheetarea";
 import type { TableArea } from "./sheetmodel";
 import { areaText } from "./shell/rulespanel";
 import { store, stored, unstore } from "./storage";
@@ -25,28 +26,105 @@ export interface FinderHost {
   refresh(): Promise<void>;
   editText(row: number, column: number): string;
   layout(sheet: number, row: number): number | null;
+  /** Save what a person could have typed in this cell. */
+  write(row: number, column: number, value: string): Promise<unknown>;
+  /** Why this person cannot change these cells at all, or null. */
+  refusal(table?: TableArea): string | null;
 }
 
-/** Find in a whole Table; replace previews, applies and undoes one column. */
+/** How long a count of the matches in a selection may take. */
+const COUNT_MS = 2_000;
+
+/** The next `rows` rows of an area with matches (all of them without it). The server looks through
+ *  the whole sheet or Table, two rows of matches at a time; what is outside the area is left out
+ *  here. `stop` ends a count that nobody waits for any more. */
+async function within(area: CellArea, find: (from: number, backwards: boolean) => Promise<FindHit[]>, from: number, backwards: boolean, rows?: number, stop = () => false): Promise<{ hits: FindHit[]; more: boolean }> {
+  const first = area.row, last = area.row + area.rows - 1, until = performance.now() + COUNT_MS, hits: FindHit[] = [];
+  let at = backwards ? Math.min(from, last) : Math.max(from, first);
+  while (at >= first && at <= last) {
+    const found = await find(at, backwards);
+    if (!found.length) break;
+    for (const h of found) {
+      const columns = h.columns.filter((c) => c >= area.column && c < area.column + area.columns);
+      if (h.row >= first && h.row <= last && columns.length) hits.push({ row: h.row, columns });
+    }
+    if (rows !== undefined ? hits.length >= rows : performance.now() > until || stop()) return { hits, more: true };
+    at = found[found.length - 1].row + (backwards ? -1 : 1);
+  }
+  return { hits, more: false };
+}
+const cellsIn = (hits: FindHit[]) => hits.reduce((n, h) => n + h.columns.length, 0);
+
+/** `text` with `find` replaced everywhere in it. */
+const replaced = (text: string, find: string, replacement: string, matchCase: boolean) =>
+  text.replace(new RegExp(find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), matchCase ? "g" : "gi"), () => replacement);
+
+/** A few names in a line: "region, customer and 3 more". */
+const few = (names: string[]) => names.length > 4 ? `${names.slice(0, 3).join(", ")} and ${formatCount(names.length - 3)} more` : names.join(", ");
+
+/** The most cells the server replaces at once in a Table, and in the cells of the sheets. */
+const TABLE_MOST = 10_000, SHEET_MOST = 1_000_000;
+
+/** The part of a selection that is a Table's records: what Find can be kept to. Null when that is
+ *  one cell or none, or every record. */
+export function recordsIn(area: TableArea, sel: Range): CellArea | null {
+  const r = { r0: Math.max(1, sel.r0), r1: Math.min(area.lastRow, sel.r1), c0: Math.max(area.c0, sel.c0), c1: Math.min(area.c1, sel.c1) };
+  const rows = r.r1 - r.r0 + 1, columns = r.c1 - r.c0 + 1;
+  if (rows < 1 || columns < 1 || rows * columns === 1 || (rows === area.lastRow && columns === area.info.columns.length)) return null;
+  return areaOf(r);
+}
+
+/** Find in a whole Table, or in the selected cells of it. Replace changes the current match;
+ *  Replace all previews, applies and undoes one column. */
 export function tableFinder(host: FinderHost, table: string): FindProvider {
   const key = `alephgrid-replace-${host.workbook}`;
-  let revisionToUndo = 0;
+  let revisionToUndo = 0, asked = 0;
   let pending: { column: string; find: string; replacement: string; revision: number } | null = null;
-  return {
+  const isText = (c: Column) => c.kind === "text" && !c.formula;
+  /** The text columns, those of the selection when the bar is kept to one. */
+  const columns = () => {
+    const area = host.table(table), scope = host.bar.area;
+    return (area?.info.columns ?? []).filter((c, i) => isText(c) && (!scope || (area!.c0 + i >= scope.column && area!.c0 + i < scope.column + scope.columns))).map((c) => c.name);
+  };
+  const finder: FindProvider = {
     label: table,
+    everything: "This table",
+    hint: "Find in every column",
     find: async (text, matchCase, from, backwards, count) => {
-      const area = host.table(table);
-      if (!area) return { hits: [] };
-      // Records start in the row under the header.
-      const at = Math.max(0, Math.min(from, Number.MAX_SAFE_INTEGER) - 1);
-      const out = await host.rpc.call("find_in_view", { view_id: area.info.view_id, text, match_case: matchCase, from: at, backwards, count });
-      return { ...out, hits: out.hits.map((h) => ({ row: h.row + 1, columns: h.columns.map((c) => c + area.c0) })) };
+      const scope = host.bar.area;
+      finder.more = false;
+      const ask = async (at: number, back: boolean, total: boolean): Promise<FindResult> => {
+        const area = host.table(table);
+        if (!area) return { hits: [] };
+        // Records start in the row under the header.
+        const out = await host.rpc.call("find_in_view", { view_id: area.info.view_id, text, match_case: matchCase, from: Math.max(0, Math.min(at, Number.MAX_SAFE_INTEGER) - 1), backwards: back, count: total });
+        return { ...out, hits: out.hits.map((h) => ({ row: h.row + 1, columns: h.columns.map((c) => c + area.c0) })) };
+      };
+      if (!scope) return ask(from, backwards, count);
+      const next = async (at: number, back: boolean) => (await ask(at, back, false)).hits;
+      const near = await within(scope, next, from, backwards, 2);
+      if (!count) return { hits: near.hits };
+      const mine = ++asked, all = await within(scope, next, scope.row, false, undefined, () => mine !== asked);
+      finder.more = all.more;
+      return { hits: near.hits, matches: cellsIn(all.hits) };
     },
     active: () => host.active(),
     go: (row, c) => host.select(row, c),
     columnName: (c) => host.table(table)?.column(c)?.name ?? "",
     replace: {
-      columns: () => (host.table(table)?.info.columns ?? []).filter((c) => c.kind === "text" && !c.formula).map((c) => c.name),
+      most: TABLE_MOST,
+      columns,
+      refused: () => {
+        const area = host.table(table), scope = host.bar.area, no = host.refusal(area);
+        if (no) return { why: no, one: false };
+        if (!area) return null;
+        if (!columns().length) return { why: `Replace works in text columns, and ${scope ? "the selection" : "this table"} has none.`, one: false };
+        // The server replaces in a whole column, with the rows a filter hides.
+        if (scope && (area.filtered || scope.row > 1 || scope.row + scope.rows <= area.lastRow)) {
+          return { why: "Replace changes one match of the selection at a time. Replace all works on a whole column: to use it, search in “This table”.", one: true };
+        }
+        return null;
+      },
       preview: async (column, find, replacement) => {
         const p = await host.rpc.call("replace_preview", { spec: { table, column, find, replacement } });
         pending = { column, find, replacement, revision: p.sample.revision };
@@ -70,21 +148,32 @@ export function tableFinder(host: FinderHost, table: string): FindProvider {
         return "Replacement undone";
       },
       undoable: () => !!(revisionToUndo || stored(key)),
-      note: (matchCase) => matchCase ? "" : "Replacing in a table keeps to capital letters: “north” leaves “North” as it is.",
+      note: (matchCase) => `Find looks in every column. Replace works in text columns: ${few(columns())}. Replace all changes one column, at most ${formatCount(TABLE_MOST)} cells at once${host.table(table)?.filtered ? ", with the rows the filter hides" : ""}${matchCase ? "." : ", and keeps to capital letters: “north” leaves “North” as it is."}`,
+      one: async (find, replacement, matchCase) => {
+        const { r, c } = host.active(), area = host.table(table), col = area?.column(c);
+        if (!area || !col || !area.isRecord(r)) return;
+        const text = area.value(r, c);
+        if (!isText(col)) {
+          const shown = String(text ?? ""), hit = matchCase ? shown.includes(find) : shown.toLowerCase().includes(find.toLowerCase());
+          return hit ? `“${col.name}” is ${col.formula ? "worked out by a formula" : "not a text column"}, so that match was left as it is.` : undefined;
+        }
+        if (typeof text !== "string") return;
+        const next = replaced(text, find, replacement, matchCase);
+        if (next !== text) await host.write(r, c, next);
+      },
     },
   };
+  return finder;
 }
 
 const LAST_ROW = 1_048_575;
-/** How long a count of the matches in a selection may take. */
-const COUNT_MS = 2_000;
 
 /** Find and replace in the ordinary cells of the open sheet, or across all sheets. */
 export function sheetFinder(host: FinderHost, sheet: { index: number; name: string }): FindProvider {
   // The provider follows the open sheet: with "All sheets" it moves between them.
   const opened = sheet.index;
   const current = () => host.sheet()?.index ?? opened;
-  let last = { text: "", matchCase: false }, replaced = false;
+  let last = { text: "", matchCase: false }, changed = false, asked = 0;
   const searchOf = (text: string, matchCase: boolean) => ({ text, match_case: matchCase, whole: host.bar.whole, formulas: host.bar.formulas,
     regex: host.bar.regex, wildcards: host.bar.wildcards && /[*?~]/.test(text) });
   /** The selection the bar is kept to. It belongs to the sheet it was made on. */
@@ -92,40 +181,26 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
     if (host.bar.area && current() !== opened) throw new Error(`The selection is on “${sheet.name}”. Go back to that sheet, or search in this sheet.`);
     return host.bar.area;
   };
-  /** The next `rows` rows of an area with matches (all of them without it). The server looks
-   *  through the sheet two rows of matches at a time; what is outside the area is left out here. */
-  const within = async (area: CellArea, search: SheetSearch, from: number, backwards: boolean, rows?: number): Promise<{ hits: FindHit[]; more: boolean }> => {
-    const first = area.row, last = area.row + area.rows - 1, until = performance.now() + COUNT_MS, hits: FindHit[] = [];
-    let at = backwards ? Math.min(from, last) : Math.max(from, first);
-    while (at >= first && at <= last) {
-      const found = (await host.rpc.call("sheet_find", { sheet: current(), search, from: at, backwards })).hits;
-      if (!found.length) break;
-      for (const h of found) {
-        const columns = h.columns.filter((c) => c >= area.column && c < area.column + area.columns);
-        if (h.row >= first && h.row <= last && columns.length) hits.push({ row: h.row, columns });
-      }
-      if (rows !== undefined ? hits.length >= rows : performance.now() > until) return { hits, more: true };
-      at = found[found.length - 1].row + (backwards ? -1 : 1);
-    }
-    return { hits, more: false };
-  };
-  const cellsIn = (hits: FindHit[]) => hits.reduce((n, h) => n + h.columns.length, 0);
+  const next = (search: SheetSearch) => async (from: number, backwards: boolean) => (await host.rpc.call("sheet_find", { sheet: current(), search, from, backwards })).hits;
+  /** Every match in the area; a count that a newer one follows stops. */
+  const count = (area: CellArea, search: SheetSearch) => { const mine = ++asked; return within(area, next(search), area.row, false, undefined, () => mine !== asked); };
   const finder: FindProvider = {
     label: sheet.name,
+    everything: "This sheet",
     sheetOptions: true,
-    find: async (text, matchCase, from, backwards, count) => {
+    find: async (text, matchCase, from, backwards, total) => {
       last = { text, matchCase };
       const search = searchOf(text, matchCase), area = scope();
       finder.more = false;
       if (area) {
-        const near = await within(area, search, from, backwards, 2), out: FindResult = { hits: near.hits };
-        if (!count) return out;
-        const all = await within(area, search, area.row, false);
+        const near = await within(area, next(search), from, backwards, 2), out: FindResult = { hits: near.hits };
+        if (!total) return out;
+        const all = await count(area, search);
         finder.more = all.more;
         return { ...out, matches: cellsIn(all.hits) };
       }
-      const out = await host.rpc.call("sheet_find", { sheet: current(), search, from: Math.max(0, Math.min(from, LAST_ROW)), backwards, count: count && !host.bar.allSheets });
-      if (!count || !host.bar.allSheets) return out;
+      const out = await host.rpc.call("sheet_find", { sheet: current(), search, from: Math.max(0, Math.min(from, LAST_ROW)), backwards, count: total && !host.bar.allSheets });
+      if (!total || !host.bar.allSheets) return out;
       const all = await host.rpc.call("sheet_find_all", { search });
       return { ...out, matches: all.reduce((n, s) => n + s.matches, 0) };
     },
@@ -148,11 +223,13 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
     active: () => host.active(),
     go: (row, c) => host.select(row, c),
     replace: {
+      most: SHEET_MOST,
+      refused: () => { const no = host.refusal(); return no ? { why: no, one: false } : null; },
       preview: async (_column, find) => {
         const search = searchOf(find, last.matchCase), area = scope();
         finder.more = false;
         if (area) {
-          const all = await within(area, search, area.row, false);
+          const all = await count(area, search);
           finder.more = all.more;
           return cellsIn(all.hits);
         }
@@ -165,7 +242,7 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
         const n = host.bar.allSheets
           ? await host.rpc.call("sheet_replace_all", { search, replacement })
           : await host.rpc.call("sheet_replace", { sheet: current(), search, replacement, ...(area ? { area } : {}) });
-        replaced = n > 0;
+        changed = n > 0;
         await host.refresh();
         return `Replaced in ${formatCount(n)} ${n === 1 ? "cell" : "cells"}${host.bar.allSheets ? " across the sheets" : area ? ` of ${areaText(area)}` : ""}. Undo (⌘Z) takes it back in one step.`;
       },
@@ -173,11 +250,11 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
         const next = (await host.rpc.call("steps", { limit: 1 })).undo;
         if (next?.label !== "replace") throw new Error("Something else was changed since; undo it from the change history");
         await host.rpc.call("step_undo", { step: next.step });
-        replaced = false;
+        changed = false;
         await host.refresh();
         return "Replacement undone";
       },
-      undoable: () => replaced,
+      undoable: () => changed,
       one: async (find, replacement, matchCase) => {
         const { r, c } = host.active();
         const search = searchOf(find, matchCase);
@@ -188,8 +265,7 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
           return;
         }
         const text = host.editText(r, c);
-        const esc = find.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const next = text.replace(new RegExp(esc, matchCase ? "g" : "gi"), () => replacement);
+        const next = replaced(text, find, replacement, matchCase);
         if (next === text) return;
         const sheet = current();
         const layout = host.layout(sheet, r);

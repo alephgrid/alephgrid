@@ -121,7 +121,7 @@ test("a new sheet does not open over the tab that was pressed while it was made"
   await page.getByRole("tab", { name: "pets", exact: true }).click();
   answers.release();
   await page.waitForTimeout(500);
-  await expect(page.getByRole("tab", { name: "Sheet 3", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Sheet1", exact: true })).toBeVisible();
   await expect(page.getByRole("tab", { name: "pets", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.locator(".footer .row-count-text")).toHaveText("2 rows");
   ws.close();

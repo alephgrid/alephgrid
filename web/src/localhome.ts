@@ -11,7 +11,7 @@ import { agentSetup, connectPopover, liveAgents } from "./shell/connect";
 import { selectBox } from "./shell/dropdown";
 import { getData, savedKinds, sourceStatus } from "./shell/getdata";
 import { thumbnail } from "./shell/thumbnail";
-import { unusedWorkbook } from "./newworkbook";
+import { untitledName, unusedWorkbook } from "./newworkbook";
 import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
 import { store, stored } from "./storage";
 import { templatesDialog } from "./templates";
@@ -109,9 +109,9 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
     picker.value = "";
     if (f) void host.openFile(f).catch(toastError);
   } });
-  const blank = async (query: string) => host.navigate(`/w/${seg((await api.create("Untitled workbook")).id)}?${query}`);
+  const blank = async (query: string) => host.navigate(`/w/${seg((await api.create(await untitledName())).id)}?${query}`);
   /** Get data in a new workbook, which goes again unless something is added to it. */
-  const blankFor = async (query: string) => host.navigate(`/w/${seg(await unusedWorkbook("Untitled workbook"))}?${query}`);
+  const blankFor = async (query: string) => host.navigate(`/w/${seg(await unusedWorkbook(await untitledName()))}?${query}`);
   const sample = async () => {
     const have = [...books].sort(ORDER.opened).find((w) => w.name === SAMPLE_NAME && (w.summary?.rows ?? 0) >= SAMPLE_ROWS);
     if (have) host.navigate(`/w/${seg(have.id)}`); else await host.sample();

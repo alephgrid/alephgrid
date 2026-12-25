@@ -25,7 +25,7 @@ import { columnStyle, FormatPainter } from "./formatpainter";
 import { dashboardsDialog } from "./analysis";
 import { AnalyzePane } from "./analyzepane";
 import { FindBar } from "./findbar";
-import { sheetFinder, tableFinder, type FinderHost } from "./finders";
+import { recordsIn, sheetFinder, tableFinder, type FinderHost } from "./finders";
 import { removeRepeatsDialog, splitColumnDialog, type CleanDone, type CleanTarget } from "./cleanup";
 import { dataToolsDialog } from "./tools";
 import { functionCompletion } from "./functions";
@@ -42,11 +42,12 @@ import { controlsDialog } from "./controls";
 import { computeDialog, pausedText, profileLabel, waitForCompute } from "./compute";
 
 import { cellKey, MAX_SHEET_ROWS } from "./cache";
-import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, NAMES_SOMETHING, SheetModel, type TableArea } from "./sheetmodel";
+import { NAMES_SOMETHING } from "./plainnumbers";
+import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./sheetmodel";
 import { describeFilter, TableColumns } from "./tablecolumns";
 import { SavedViews } from "./savedviews";
 import { UndoLog, undoneText } from "./undolog";
-import { columnLetter, formatCompact, formatCount, formatStat, isNumericKind, rawText, shortStamp, shortStat } from "./format";
+import { columnLetter, counted, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
 import { parseTsv, tsvCell } from "./tsv";
 import { parseClipboardHtml } from "./clipboardhtml";
 import { staysInside } from "./clipboardshape";
@@ -1862,7 +1863,7 @@ export class WorkbookScreen {
       }),
     );
     // Another width: the numbers that fit again, and the open sheet's tab in view.
-    this.widthObserver = new ResizeObserver(() => { this.fitStats(); this.showTab(); });
+    this.widthObserver = new ResizeObserver(() => { this.roomForTab(); this.fitStats(); this.showTab(); });
     this.widthObserver.observe(this.gridWrap);
     root.addEventListener("dragover", (e) => { e.preventDefault(); root.classList.add("dropping"); });
     root.addEventListener("dragleave", (e) => { if (e.target === root) root.classList.remove("dropping"); });
@@ -1953,7 +1954,7 @@ export class WorkbookScreen {
   private reportCopy(copy: SheetCopy, what: string): void {
     const n = formatCount(copy.rows_copied);
     if (!copy.truncated) {
-      toast(`Copied ${n} rows of ${what} into sheet ${copy.sheet.name}`, "success");
+      toast(`Copied ${counted(copy.rows_copied, "row")} of ${what} into sheet ${copy.sheet.name}`, "success");
     } else {
       const of = copy.total_rows != null ? ` of ${formatCount(copy.total_rows)}` : "";
       toast(`Copied the first ${n}${of} rows of ${what} into sheet ${copy.sheet.name}. Plain cells take at most ${formatCount(copy.row_limit)} rows of this width; keep working with the full data in its table.`, "info", 10_000);
@@ -2398,7 +2399,7 @@ export class WorkbookScreen {
           try { await this.rpc.call("sheet_reorder", { sheet: from, to: s.index }); await this.loadItems(); }
           catch (err) { toastError(err); }
         },
-      }, this.agents.marks.some((m) => m.sheet === s.name) && !on && !this.locks.get(s.index)?.sheet ? el("span", { class: "tab-agent", "aria-hidden": "true" }) : null, s.name,
+      }, this.agents.marks.some((m) => m.sheet === s.name) && !on && !this.locks.get(s.index)?.sheet ? el("span", { class: "tab-agent", "aria-hidden": "true" }) : null, el("span", { class: "tab-name" }, s.name),
         this.locks.get(s.index)?.sheet ? el("span", { class: "tab-lock", title: "Protected" }, icon("lock", 12), el("span", { class: "sr-only" }, ", protected")) : null,
         this.agents.marks.some((m) => m.sheet === s.name) ? el("span", { class: "sr-only" }, ", changed by an agent") : null,
         s.tables?.some((t) => this.materialized.some((m) => m.table === t.name && m.stale)) ? el("span", { class: "tab-stale" }, el("span", { "aria-hidden": "true" }, " •"), el("span", { class: "sr-only" }, ", out of date")) : null,
@@ -2412,10 +2413,17 @@ export class WorkbookScreen {
     edges(this.tabsEl);
     // ARIA tabs: only the active tab is in the Tab order; arrow keys move between tabs.
     const current = tabs.find((t) => t.classList.contains("active")) ?? tabs[0];
+    this.roomForTab();
     if (current && this.active && this.active.id !== this.tabShown) { this.tabShown = this.active.id; this.showTab(); }
     for (const t of tabs) t.tabIndex = t === current ? 0 : -1;
     if (tabsHadFocus) tabs.find((t) => t.tabIndex === 0)?.focus();
     this.renderExplorer();
+  }
+
+  /** The row of tabs is never narrower than the open one, so that its name is not cut. */
+  private roomForTab(): void {
+    const open = this.tabsEl.querySelector<HTMLElement>(".tab.active");
+    if (open?.offsetWidth) this.tabsEl.style.setProperty("--tab-open", `${open.offsetWidth}px`);
   }
 
   /** Bring the open sheet's tab into view. */
@@ -4439,11 +4447,13 @@ export class WorkbookScreen {
       refresh: () => this.refreshSheet(),
       editText: (r, c) => this.model.editText(r, c),
       layout: (sheet, r) => this.shownLayout(sheet, r, r),
+      write: (r, c, value) => this.commitEdits([{ r, c, value }]),
+      refusal: (area) => readOnly(this.role) ? "You can only view this workbook, so nothing can be replaced." : area?.readOnly ? this.connectedNote(area) : null,
     };
     const sel = this.grid.selection(), several = !this.grid.entire() && (sel.r0 !== sel.r1 || sel.c0 !== sel.c1);
     // A sheet with nothing beside its Table has only the Table to search.
     const area = this.here() ?? (this.model.info?.rows ? undefined : this.table());
-    this.findBar.open(area ? tableFinder(host, area.name) : sheetFinder(host, this.active), replace, several ? areaOf(sel) : null);
+    this.findBar.open(area ? tableFinder(host, area.name) : sheetFinder(host, this.active), replace, several ? area ? recordsIn(area, sel) : areaOf(sel) : null);
   }
 
   // ------------------------------------------------------------------ menus
@@ -5570,10 +5580,10 @@ export class WorkbookScreen {
       { label: "Insert column left", disabled: this.fixedColumns(c), action: () => this.sheetOp("sheet_insert_columns", { at: c, count: 1 }) },
       { label: "Insert column right", disabled: this.fixedColumns(c + 1), action: () => this.sheetOp("sheet_insert_columns", { at: c + 1, count: 1 }) },
       "sep",
-      { label: count > 1 ? `Delete ${count} columns` : "Delete column", danger: true, disabled: this.fixedColumns(sel.c0, count),
+      { label: count > 1 ? `Delete ${formatCount(count)} columns` : "Delete column", danger: true, disabled: this.fixedColumns(sel.c0, count),
         action: () => this.sheetOp("sheet_delete_columns", { at: sel.c0, count }) },
       "sep",
-      { label: count > 1 ? `Hide ${count} columns` : "Hide column", action: () => void this.hideLines("columns", sel.c0, count, true) },
+      { label: count > 1 ? `Hide ${formatCount(count)} columns` : "Hide column", action: () => void this.hideLines("columns", sel.c0, count, true) },
       ...lines,
       ...(readOnly(this.role) ? [] : [{ label: "Data validation…", action: () => this.openRules("values") }]),
       { label: "Auto-fit width", action: () => { this.autoFitSheetColumn(c); } },
@@ -5673,13 +5683,13 @@ export class WorkbookScreen {
   private insertItems(): MenuItem[] {
     const sel = this.grid.selection(), rows = Math.max(1, sel.r1 - sel.r0 + 1), cols = Math.max(1, sel.c1 - sel.c0 + 1);
     const items: MenuItem[] = [
-      { label: rows > 1 ? `Insert ${rows} rows above` : "Insert row above", ...this.besideTable(), action: () => this.sheetOp("sheet_insert_rows", { at: sel.r0, count: rows }) },
-      { label: rows > 1 ? `Insert ${rows} rows below` : "Insert row below", ...this.besideTable(), action: () => this.sheetOp("sheet_insert_rows", { at: sel.r1 + 1, count: rows }) },
+      { label: rows > 1 ? `Insert ${formatCount(rows)} rows above` : "Insert row above", ...this.besideTable(), action: () => this.sheetOp("sheet_insert_rows", { at: sel.r0, count: rows }) },
+      { label: rows > 1 ? `Insert ${formatCount(rows)} rows below` : "Insert row below", ...this.besideTable(), action: () => this.sheetOp("sheet_insert_rows", { at: sel.r1 + 1, count: rows }) },
     ];
     // Whole rows: only what is done to rows.
     return this.grid.entire() === "rows" ? items : [...items,
-      { label: cols > 1 ? `Insert ${cols} columns left` : "Insert column left", disabled: this.fixedColumns(sel.c0), action: () => this.sheetOp("sheet_insert_columns", { at: sel.c0, count: cols }) },
-      { label: cols > 1 ? `Insert ${cols} columns right` : "Insert column right", disabled: this.fixedColumns(sel.c1 + 1), action: () => this.sheetOp("sheet_insert_columns", { at: sel.c1 + 1, count: cols }) },
+      { label: cols > 1 ? `Insert ${formatCount(cols)} columns left` : "Insert column left", disabled: this.fixedColumns(sel.c0), action: () => this.sheetOp("sheet_insert_columns", { at: sel.c0, count: cols }) },
+      { label: cols > 1 ? `Insert ${formatCount(cols)} columns right` : "Insert column right", disabled: this.fixedColumns(sel.c1 + 1), action: () => this.sheetOp("sheet_insert_columns", { at: sel.c1 + 1, count: cols }) },
       "sep",
       { label: "Insert cells…", hint: "⇧⌘=", action: () => this.tools.shift("insert") },
     ];
@@ -5687,9 +5697,9 @@ export class WorkbookScreen {
 
   private deleteItems(): MenuItem[] {
     const sel = this.grid.selection(), rows = Math.max(1, sel.r1 - sel.r0 + 1), cols = Math.max(1, sel.c1 - sel.c0 + 1);
-    const row: MenuItem = { label: rows > 1 ? `Delete ${rows} rows` : "Delete row", danger: true, ...this.besideTable(), action: () => this.sheetOp("sheet_delete_rows", { at: sel.r0, count: rows }) };
+    const row: MenuItem = { label: rows > 1 ? `Delete ${formatCount(rows)} rows` : "Delete row", danger: true, ...this.besideTable(), action: () => this.sheetOp("sheet_delete_rows", { at: sel.r0, count: rows }) };
     return this.grid.entire() === "rows" ? [row] : [row,
-      { label: cols > 1 ? `Delete ${cols} columns` : "Delete column", danger: true, disabled: this.fixedColumns(sel.c0, cols), action: () => this.sheetOp("sheet_delete_columns", { at: sel.c0, count: cols }) },
+      { label: cols > 1 ? `Delete ${formatCount(cols)} columns` : "Delete column", danger: true, disabled: this.fixedColumns(sel.c0, cols), action: () => this.sheetOp("sheet_delete_columns", { at: sel.c0, count: cols }) },
       "sep",
       { label: "Delete cells…", hint: "⌘-", danger: true, action: () => this.tools.shift("delete") },
     ];
@@ -6086,7 +6096,7 @@ export class WorkbookScreen {
   private async createSheet(): Promise<void> {
     const since = this.chosen;
     try {
-      const info = await this.rpc.call("sheet_create", { name: `Sheet ${this.sheets.length + 1}` });
+      const info = await this.rpc.call("sheet_create", { name: newSheetName(this.sheets.map((s) => s.name)) });
       await this.openMade(info.index, since);
       this.grid.focus();
     } catch (e) {
