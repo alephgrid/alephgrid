@@ -393,7 +393,7 @@ async fn undo_takes_back_own_changes_unless_someone_changed_them_since() {
     model[2][1] = json!("B2");
     let r = refused(&mut a, "undo", undo(None, false)).await;
     assert_eq!(r["code"], "conflict", "{r}");
-    assert!(r["error"].as_str().unwrap().contains("cell(s) of \"name\""), "{r}");
+    assert!(r["error"].as_str().unwrap().contains("1 cell of \"name\""), "{r}");
     assert_eq!(a.all_rows(va).await, model);
     // Once B takes back theirs, A's applies.
     b.ok("undo", undo(None, false)).await;

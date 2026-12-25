@@ -197,7 +197,7 @@ test("space library and quotas: publish a saved query, add it to another workboo
   await general.click();
   await page.getByRole("button", { name: "New workbook" }).click();
   await page.getByRole("button", { name: "Create" }).click();
-  await expect(page.getByText(/holds 2 workbook\(s\), its limit/)).toBeVisible();
+  await expect(page.getByText(/holds 2 workbooks, its limit/)).toBeVisible();
 });
 
 // G7 of security review 2.

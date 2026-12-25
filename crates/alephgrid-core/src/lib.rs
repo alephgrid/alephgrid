@@ -101,6 +101,7 @@ pub mod sqlpolicy;
 pub mod storage;
 pub mod table_formula;
 pub mod wire;
+pub mod words;
 mod workbook;
 
 pub use model::*;

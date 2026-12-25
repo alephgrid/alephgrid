@@ -108,7 +108,7 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await expect(dialog.getByLabel("Include")).toHaveText("Sheets and tables (each table as a sheet)");
   const notes = dialog.getByRole("list", { name: "Left out of this file" });
   await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
-  await expect(notes).toContainText("2 table(s) are in the file only when you include tables");
+  await expect(notes).toContainText("2 tables are in the file only when you include tables");
   const download = page.waitForEvent("download");
   await dialog.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);

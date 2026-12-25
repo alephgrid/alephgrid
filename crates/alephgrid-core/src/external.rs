@@ -455,7 +455,7 @@ impl ExternalFunctions for SheetHook {
             return ExternalResult::Error { error: CellError::NAME, message: format!("Invalid function: {name}") };
         };
         if args.len() != f.arguments.len() {
-            return ExternalResult::Error { error: CellError::ERROR, message: format!("{name} takes {} argument(s)", f.arguments.len()) };
+            return ExternalResult::Error { error: CellError::ERROR, message: format!("{name} takes {}", crate::words::counted(f.arguments.len() as u64, "argument")) };
         }
         let mut values = Vec::with_capacity(args.len());
         for a in args {

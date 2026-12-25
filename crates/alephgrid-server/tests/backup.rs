@@ -178,7 +178,7 @@ async fn the_cli_backs_up_accounts_and_workbooks_and_restores_them_on_a_clean_da
         .output()
         .unwrap();
     assert!(out.status.success(), "--backup-to: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("backed up 1 workbook(s)"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("backed up 1 workbook to"));
     // The operator keeps the master key apart from the backups.
     let key = std::fs::read(original.path().join(".control").join("keys").join("master.key")).unwrap();
     // The original host is gone.

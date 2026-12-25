@@ -140,6 +140,20 @@ impl Sheets {
         self.model().ok().and_then(|m| m.get_formatted_cell_value(sheet, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
     }
 
+    /// What a formula gives, to tell it from others: as shown, but a number without a format with
+    /// all of its 15 digits, of which the cell may show fewer.
+    fn result_of(&self, sheet: u32, row: u32, column: u32) -> String {
+        let shown = self.shown(sheet, row, column);
+        let Ok(m) = self.model() else { return shown };
+        let (r, c) = (row as i32 + 1, column as i32 + 1);
+        match m.get_model().get_cell_value_by_index(sheet, r, c) {
+            Ok(ironcalc::base::cell::CellValue::Number(n)) if m.get_cell_style(sheet, r, c).is_ok_and(|s| s.num_fmt.eq_ignore_ascii_case("general")) => {
+                format!("{n:.14e}").parse::<f64>().map_or(shown, |n| n.to_string())
+            }
+            _ => shown,
+        }
+    }
+
     /// Which rows of the area repeat an earlier one: `(rows, from the top, the one each repeats)`.
     #[allow(clippy::type_complexity)]
     fn repeats(&self, sheet: u32, area: &CellArea, columns: &[u32], header: bool) -> Result<(Vec<Vec<String>>, Vec<Option<usize>>)> {
@@ -156,7 +170,7 @@ impl Sheets {
             // A formula counts by what it shows.
             let key: Vec<String> = columns.iter().map(|c| {
                 let v = &row[*c as usize];
-                if v.starts_with('=') { self.shown(sheet, area.row + i as u32, area.column + c) } else { v.clone() }
+                if v.starts_with('=') { self.result_of(sheet, area.row + i as u32, area.column + c) } else { v.clone() }
             }).collect();
             match seen.entry(key) {
                 Entry::Occupied(first) => Some(*first.get()),

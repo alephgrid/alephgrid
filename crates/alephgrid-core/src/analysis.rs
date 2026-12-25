@@ -12,6 +12,14 @@ use ts_rs::TS;
 
 pub const OUTPUT_ROWS: usize = 500;
 const COPY_ROWS: usize = 10_000;
+/// Cells a replacement shows before it is made.
+const SAMPLE_CELLS: usize = 50;
+/// Characters it shows of each.
+const SAMPLE_TEXT: usize = 1_000;
+/// Text one cell may hold after a replacement.
+const REPLACED_CELL_BYTES: i64 = 4 << 20;
+/// Text a replacement may read and write in all: the undo log keeps both.
+const REPLACED_BYTES: i64 = 512 << 20;
 const ANALYSES: &str = "analyses";
 pub(crate) const PRESENTATIONS: &str = "presentations";
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
@@ -74,23 +82,58 @@ pub struct SavedAnalysis {
     #[serde(default)]
     pub chart_kind: crate::reports::ChartKind,
 }
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// Text to replace in a table: in one column, some, or all of them, and in every record or the
+/// ones a view shows at some rows. Capital letters count.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct ReplaceSpec {
     pub table: String,
-    pub column: String,
+    /// The one column to replace in. It is refused when its values cannot be replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub column: Option<String>,
+    /// The columns to replace in; those that cannot be are skipped, and the reply says why.
+    /// Without this and `column`: every column, or with `rows` every column the view shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub columns: Option<Vec<String>>,
     pub find: String,
     pub replacement: String,
+    /// Only the records at these rows of a view; without it, every record of the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rows: Option<ReplaceRows>,
+}
+/// Rows `start` (from 0) to `start + count` of an open view.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ReplaceRows {
+    pub view_id: u64,
+    pub start: u64,
+    pub count: u64,
+}
+/// A column a replacement leaves alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SkippedColumn {
+    pub column: String,
+    /// Why, as a sentence for people.
+    pub reason: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ReplacePreview {
+    /// Cells that hold the text.
     pub matches: u64,
+    /// The first 50 of them: `before`, `after` (1,000 characters of each) and `column`.
     pub sample: QueryResult,
+    pub skipped: Vec<SkippedColumn>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ReplaceOutcome {
     pub table: String,
+    /// Records it changed.
     pub rows: u64,
+    /// Cells it changed. An undo counts records only, and gives their number here too.
+    pub cells: u64,
     pub undo_revision: u64,
+    pub skipped: Vec<SkippedColumn>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -320,31 +363,121 @@ pub(crate) fn analyze(db: &Db, spec: &AnalysisSpec) -> Result<AnalysisResult> {
         Ok(AnalysisResult { result: snap.run_query(&sql, &[], OUTPUT_ROWS)?, diagnostics })
     })
 }
-fn replace_parts(db: &Db, spec: &ReplaceSpec) -> Result<(String, String)> {
-    let c = column(db, &spec.table, &spec.column)?;
-    if c.sql_type != "VARCHAR" || c.formula.is_some() {
-        bail!("replace requires an editable VARCHAR column");
+/// A replacement worked out: the columns it writes and which records it looks at.
+struct Replacement {
+    columns: Vec<Column>,
+    skipped: Vec<SkippedColumn>,
+    /// SQL condition of the records in scope.
+    scope: String,
+    find: String,
+    replacement: String,
+}
+impl Replacement {
+    /// `m`: the view of `spec.rows`, built in the snapshot `db` reads.
+    fn of(db: &Db, spec: &ReplaceSpec, m: Option<&crate::catalog::Materialized>) -> Result<Replacement> {
+        if spec.find.is_empty() || spec.find.len() > 1024 || spec.replacement.len() > 4096 {
+            bail!("find must be 1–1024 bytes; replacement at most 4096 bytes");
+        }
+        if !storage::user_tables(db.conn)?.contains(&spec.table) {
+            bail!("there is no table named {:?} in this workbook", spec.table);
+        }
+        let all = db.columns(&spec.table)?;
+        if m.is_some_and(|m| m.spec.table != spec.table) {
+            bail!("the view shows another table than {:?}", spec.table);
+        }
+        let wanted: Vec<Column> = match (&spec.column, &spec.columns) {
+            (Some(_), Some(_)) => bail!("give either column or columns, not both"),
+            (Some(name), None) => vec![column(db, &spec.table, name)?],
+            (None, Some(list)) => {
+                names(db, &spec.table, list, 1000)?;
+                all.into_iter().filter(|c| list.contains(&c.name)).collect()
+            }
+            (None, None) => match m {
+                Some(m) => all.into_iter().filter(|c| m.columns.iter().any(|v| v.name == c.name)).collect(),
+                None => all,
+            },
+        };
+        let (mut columns, mut skipped) = (Vec::new(), Vec::new());
+        for c in wanted {
+            match unreplaceable(&c) {
+                Some(why) if spec.column.is_some() => bail!("{:?} was left as it is. {why}", c.name),
+                Some(why) => skipped.push(SkippedColumn { column: c.name, reason: why.into() }),
+                None => columns.push(c),
+            }
+        }
+        let scope = match (&spec.rows, m) {
+            (Some(r), Some(m)) => {
+                let end = r.start.saturating_add(r.count).min(m.row_count);
+                if r.start < end { db.range_condition(m, r.start, end)? } else { "false".into() }
+            }
+            (Some(_), None) => bail!("the rows to replace in need their view"),
+            _ => "true".into(),
+        };
+        Ok(Replacement { columns, skipped, scope, find: lit(&spec.find), replacement: lit(&spec.replacement) })
     }
-    if spec.find.is_empty() || spec.find.len() > 1024 || spec.replacement.len() > 4096 {
-        bail!("find must be 1–1024 bytes; replacement at most 4096 bytes");
+    fn holds(&self, c: &Column) -> String {
+        format!("contains({},{})", ident(&c.name), self.find)
     }
-    let n = ident(&spec.column);
-    Ok((format!("contains({n},{})", lit(&spec.find)), format!("replace({n},{},{})", lit(&spec.find), lit(&spec.replacement))))
+    fn after(&self, c: &Column) -> String {
+        format!("replace({},{},{})", ident(&c.name), self.find, self.replacement)
+    }
+    /// The records in scope with the text in one of the columns.
+    fn records(&self) -> String {
+        let any = self.columns.iter().map(|c| self.holds(c)).collect::<Vec<_>>().join(" OR ");
+        format!("({}) AND ({})", self.scope, if any.is_empty() { "false" } else { &any })
+    }
+}
+/// Why the values of a column cannot be replaced as text, if so.
+fn unreplaceable(c: &Column) -> Option<&'static str> {
+    use crate::Kind;
+    if c.is_computed() {
+        return Some("It is calculated: change its formula instead.");
+    }
+    if c.sql_type == "VARCHAR" {
+        return None;
+    }
+    Some(match c.kind {
+        Kind::Int | Kind::Number => "It holds numbers, and only text is replaced.",
+        Kind::Date | Kind::Datetime | Kind::Time => "It holds dates or times, and only text is replaced.",
+        Kind::Bool => "It holds TRUE and FALSE, and only text is replaced.",
+        Kind::Text => "It does not hold plain text, and only text is replaced.",
+    })
 }
 pub(crate) fn replace_preview(db: &Db, spec: &ReplaceSpec) -> Result<ReplacePreview> {
-    db.snapshot(|| {
-        let snap = Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
-        let (cond, expr) = replace_parts(&snap, spec)?;
-        let count: u64 = snap.conn.query_row(&format!("SELECT count(*) FROM {} WHERE {cond}", ident(&spec.table)), [], |r| r.get(0))?;
+    let read = |snap: &Db, m: Option<&crate::catalog::Materialized>| {
+        let started = std::time::Instant::now();
+        let r = Replacement::of(snap, spec, m)?;
+        let table = ident(&spec.table);
+        let mut matches = 0u64;
+        for c in &r.columns {
+            matches += snap.conn.query_row(&format!("SELECT count(*) FROM main.{table} WHERE ({}) AND {}", r.scope, r.holds(c)), [], |r| r.get::<_, u64>(0))?;
+        }
+        let parts: Vec<String> = r.columns.iter().enumerate().map(|(i, c)| format!(
+            "SELECT left({},{SAMPLE_TEXT}) AS before,left({},{SAMPLE_TEXT}) AS after,{} AS \"column\",{} AS place,{i} AS nth FROM main.{table} WHERE ({}) AND {}",
+            ident(&c.name), r.after(c), lit(&c.name), storage::ORD, r.scope, r.holds(c)
+        )).collect();
+        let parts = if parts.is_empty() { "SELECT '' AS before,'' AS after,'' AS \"column\",0 AS place,0 AS nth WHERE false".to_string() } else { parts.join(" UNION ALL ") };
+        let shown = snap.run_select(&format!("SELECT before,after,\"column\" FROM ({parts}) ORDER BY place,nth"), SAMPLE_CELLS)?;
+        let data_rev = storage::data_revisions(snap.conn)?.get(&spec.table).copied().unwrap_or(0);
         Ok(ReplacePreview {
-            matches: count,
-            sample: snap.run_query(
-                &format!("SELECT {} AS before,{expr} AS after FROM {} WHERE {cond}", ident(&spec.column), ident(&spec.table)),
-                &[],
-                50,
-            )?,
+            matches,
+            sample: QueryResult {
+                columns: shown.columns,
+                rows: shown.rows,
+                truncated: shown.truncated,
+                row_limit: SAMPLE_CELLS as u64,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                revision: storage::revision(snap.conn)?,
+                sources: vec![crate::SourceRevision { table: spec.table.clone(), data_rev }],
+            },
+            skipped: r.skipped,
         })
-    })
+    };
+    let inside = || Db { conn: db.conn, shared: db.shared, in_txn: true, keep: Default::default(), built: Default::default(), in_snapshot: Default::default(), agent: db.agent };
+    match &spec.rows {
+        Some(rows) => db.with_view(rows.view_id, |m| read(&inside(), Some(m))),
+        None => db.snapshot(|| read(&inside(), None)),
+    }
 }
 impl Workbook {
     pub fn analyze(&self, spec: &AnalysisSpec) -> Result<AnalysisResult> {
@@ -416,51 +549,67 @@ impl Workbook {
         self.mutating("materialize_analysis", None, |wb| {
             let (sql, _) = compile(&wb.db(), spec)?;
             if wb.run_query(&sql, &[], COPY_ROWS)?.truncated {
-                bail!("analysis exceeds the 10000-row snapshot limit; summarize it first");
+                bail!("analysis exceeds the 10,000-row snapshot limit; summarize it first");
             }
             wb.create_table_from_query(name, &sql)
         })
     }
     pub fn replace_apply(&mut self, spec: &ReplaceSpec, revision: u64) -> Result<ReplaceOutcome> {
-        self.mutating("replace_apply", None, |wb| {
+        self.mutating("replace_apply", spec.rows.as_ref().map(|r| r.view_id), |wb| {
             if wb.revision()? != revision {
                 bail!("workbook changed; preview replacement again");
             }
-            let (cond, expr) = replace_parts(&wb.db(), spec)?;
-            let mut stmt = wb.conn.prepare(&format!(
-                "SELECT {},{} FROM {} WHERE {cond} LIMIT {}",
-                storage::ID,
-                ident(&spec.column),
-                ident(&spec.table),
-                COPY_ROWS + 1
-            ))?;
-            let mut cells = Vec::new();
-            let mut before_bytes = 0usize;
-            let mut after_bytes = 0usize;
-            let mut cursor = stmt.query([])?;
-            while let Some(row) = cursor.next()? {
-                let value: String = row.get(1)?;
-                before_bytes = before_bytes.saturating_add(value.len());
-                let matches = value.matches(&spec.find).count();
-                let after = value
-                    .len()
-                    .saturating_sub(matches.saturating_mul(spec.find.len()))
-                    .saturating_add(matches.saturating_mul(spec.replacement.len()));
-                after_bytes = after_bytes.saturating_add(after);
-                if before_bytes > 4 << 20 || after_bytes > 4 << 20 {
-                    bail!("replacement values exceed the 4 MiB undo/result limit");
-                }
-                cells.push((row.get::<_, i64>(0)?, value));
+            let r = {
+                let db = wb.db();
+                let view = match &spec.rows {
+                    Some(rows) => {
+                        let entry = db.shared.view(rows.view_id)?;
+                        Some(db.materialize(&entry)?)
+                    }
+                    None => None,
+                };
+                Replacement::of(&db, spec, view.as_deref())?
+            };
+            if r.columns.is_empty() {
+                let why = r.skipped.first().map(|s| format!(" {:?}: {}", s.column, s.reason)).unwrap_or_default();
+                bail!("no column here holds text to replace.{why}");
             }
-            drop(cursor);
-            if cells.len() > COPY_ROWS {
-                bail!("replace is limited to 10000 affected cells");
+            // How much it changes, before any of it is written.
+            let table = ident(&spec.table);
+            let (find, more) = (spec.find.len(), spec.replacement.len() as i64 - spec.find.len() as i64);
+            let sizes: Vec<String> = r.columns.iter().map(|c| {
+                let n = ident(&c.name);
+                format!("CASE WHEN {} THEN strlen({n}) + ((strlen({n}) - strlen(replace({n},{},''))) // {find}) * ({more}) ELSE 0 END", r.holds(c), r.find)
+            }).collect();
+            let cells: Vec<String> = r.columns.iter().map(|c| format!("CASE WHEN {} THEN 1 ELSE 0 END", r.holds(c))).collect();
+            let was: Vec<String> = r.columns.iter().map(|c| format!("coalesce(strlen({}),0)", ident(&c.name))).collect();
+            let (records, cells, widest, bytes): (i64, i64, i64, i64) = wb.conn.query_row(
+                &format!(
+                    "SELECT count(*),CAST(coalesce(sum({}),0) AS BIGINT),CAST(coalesce(max(greatest(0,{})),0) AS BIGINT),CAST(coalesce(sum({}+{}),0) AS BIGINT) FROM main.{table} WHERE {}",
+                    cells.join("+"), sizes.join(","), sizes.join("+"), was.join("+"), r.records()
+                ),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            if records as u64 > crate::undo::MAX_UNDO_ROWS {
+                bail!(crate::limits::TooLarge(format!(
+                    "this would change {}, and a change that can be undone holds at most {}; replace in fewer rows at a time",
+                    crate::words::counted(records as u64, "record"),
+                    crate::words::grouped(crate::undo::MAX_UNDO_ROWS)
+                )));
             }
-            drop(stmt);
-            let rows = cells.len() as u64;
-            let undo_revision = revision + 1;
-            wb.sql_change(&format!("UPDATE {} SET {}={expr} WHERE {cond}", ident(&spec.table), ident(&spec.column)), &[])?;
-            Ok(ReplaceOutcome { table: spec.table.clone(), rows, undo_revision })
+            if widest > REPLACED_CELL_BYTES {
+                bail!(crate::limits::TooLarge(format!("a cell would hold more than {} MiB of text after this; nothing was changed", REPLACED_CELL_BYTES >> 20)));
+            }
+            if bytes > REPLACED_BYTES {
+                bail!(crate::limits::TooLarge(format!("these cells hold more than {} MiB of text, before and after; replace in fewer rows at a time", REPLACED_BYTES >> 20)));
+            }
+            let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
+            let columns = wb.writable_columns(&spec.table, Some(&names))?;
+            let values: Vec<String> = r.columns.iter().enumerate().map(|(i, c)| format!(",{} AS _rf_v{i}", r.after(c))).collect();
+            let staged = wb.stage(&format!("SELECT {} AS _rf_target{} FROM main.{table} WHERE {}", storage::ID, values.concat(), r.records()), 0, &[])?;
+            let rows = wb.update_staged(&spec.table, &columns, &staged)?;
+            Ok(ReplaceOutcome { table: spec.table.clone(), rows, cells: cells as u64, undo_revision: revision + 1, skipped: r.skipped })
         })
     }
     /// Take back the replacement made as revision `revision` (a step of the undo log): refused
@@ -471,7 +620,7 @@ impl Workbook {
             if out.kind != crate::UndoKind::Undo {
                 bail!("this replacement was already undone");
             }
-            Ok(ReplaceOutcome { table: out.table, rows: out.rows, undo_revision: 0 })
+            Ok(ReplaceOutcome { table: out.table, rows: out.rows, cells: out.rows, undo_revision: 0, skipped: vec![] })
         })
     }
     pub fn save_presentation(&mut self, table: &str, p: Presentation) -> Result<Presentation> {

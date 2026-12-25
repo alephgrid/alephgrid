@@ -51,7 +51,7 @@ pub fn start(state: &Shared) -> anyhow::Result<Option<tokio::task::JoinHandle<()
     if let Some(f) = &cluster.trust_file {
         let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(f)?)?;
         let n = tickets.trust(&doc)?;
-        tracing::info!("cluster: trusting {n} peer ticket key(s) from {}", f.display());
+        tracing::info!("cluster: trusting {} from {}", alephgrid_core::words::counted(n as u64, "peer ticket key"), f.display());
     }
     let s = state.clone();
     Ok(Some(tokio::spawn(async move {
@@ -115,7 +115,7 @@ fn register_local(state: &Shared) {
                     state.place_local(&w.meta.id);
                 }
             }
-            tracing::info!("cluster: {} workbook(s) recorded on this node", all.len());
+            tracing::info!("cluster: {} recorded on this node", alephgrid_core::words::counted(all.len() as u64, "workbook"));
         }
         Err(e) => tracing::warn!("cluster: could not list this node's workbooks: {e:#}"),
     }

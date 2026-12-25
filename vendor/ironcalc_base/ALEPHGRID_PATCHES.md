@@ -375,6 +375,23 @@ Regression: `sheet_data/test.rs` (`bounds_follow_every_change`, `bounds_are_not_
 
 Check: run `cargo build -p alephgrid-server` twice; the second run compiles nothing.
 
+## Sheet ids are not used twice (25 December 2026)
+
+- `sheet_ids.rs`, `model.rs`, `new_empty.rs`: the model remembers the highest id a sheet ever had, and a new
+  sheet gets a higher one. A new sheet took the id of a deleted last sheet, and with it all that is kept beside
+  the cells under that id. The number is not in the saved model: the host keeps it (`sheet_ids_used`,
+  `keep_sheet_ids`), and `number_sheets_after` renumbers the sheets of a file that is taken in.
+
+Regression: the tests in `sheet_ids.rs` and alephgrid-core `tests::pivots::a_new_sheet_never_has_the_id_of_a_deleted_one`.
+
+## General shows at most ten digits (25 December 2026)
+
+- `formatter/format.rs`: a number without a format shows at most 10 digits and 9 decimals. A sum with noise in
+  its last bits showed 62666510.429999687 and shows 62666510.43. The value stays exact.
+- The expected texts of the suite that had more digits are rounded to ten.
+
+Regression: `formatter/test/test_general.rs` (`general_shows_at_most_ten_digits`).
+
 ## The engine's own suite (25 December 2026)
 
 Rerun with every patch above: 2777 pass, none fails, 8 ignored (as upstream).

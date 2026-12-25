@@ -7,6 +7,9 @@ fn fixture() -> TempWb {
         .unwrap();
     t
 }
+fn replace_in(table: &str, column: &str, find: &str, replacement: &str) -> ReplaceSpec {
+    ReplaceSpec { table: table.into(), column: Some(column.into()), find: find.into(), replacement: replacement.into(), ..Default::default() }
+}
 fn summary() -> AnalysisSpec {
     AnalysisSpec::Summary {
         table: "sales".into(),
@@ -69,10 +72,11 @@ fn saved_analysis_refreshes_and_snapshot_is_bounded() {
 #[test]
 fn replace_preview_apply_undo_restart_and_conflicts() {
     let mut t = fixture();
-    let spec = ReplaceSpec { table: "sales".into(), column: "region".into(), find: "north".into(), replacement: "east'\n".into() };
+    let spec = replace_in("sales", "region", "north", "east'\n");
     let p = t.wb.replace_preview(&spec).unwrap();
     assert_eq!(p.matches, 2);
-    assert_eq!(p.sample.rows[0], vec![json!("north"), json!("east'\n")]);
+    assert_eq!(p.sample.rows[0], vec![json!("north"), json!("east'\n"), json!("region")]);
+    assert_eq!(p.sample.revision, t.wb.revision().unwrap());
     let applied = t.wb.replace_apply(&spec, p.sample.revision).unwrap();
     t.reopen();
     assert_eq!(scalar(&t.wb, "SELECT count(*) FROM sales WHERE region='north'"), json!(0));
@@ -106,7 +110,7 @@ fn validation_and_faults_leave_state_unchanged() {
         pivot: None,
     };
     assert!(t.wb.analyze(&malicious).is_err());
-    let spec = ReplaceSpec { table: "sales".into(), column: "region".into(), find: "north".into(), replacement: "east".into() };
+    let spec = replace_in("sales", "region", "north", "east");
     for point in ["history", "commit"] {
         let p = t.wb.replace_preview(&spec).unwrap();
         let before = fingerprint(&t.wb);
@@ -183,14 +187,23 @@ fn empty_sources_skew_and_quoted_identifiers() {
 fn replacement_limits_and_undo_failure_are_atomic() {
     let mut t = fixture();
     t.wb.create_table_from_query("many", "SELECT 'aaa' AS s FROM range(10001)").unwrap();
-    let s = ReplaceSpec { table: "many".into(), column: "s".into(), find: "a".into(), replacement: "x".into() };
-    let before = fingerprint(&t.wb);
-    assert!(t.wb.replace_apply(&s, t.wb.revision().unwrap()).is_err());
-    assert_eq!(before, fingerprint(&t.wb));
+    let s = replace_in("many", "s", "a", "x");
+    // Once refused above 10,000 matches.
+    let done = t.wb.replace_apply(&s, t.wb.revision().unwrap()).unwrap();
+    assert_eq!((done.rows, done.cells), (10_001, 10_001));
+    assert_eq!(scalar(&t.wb, "SELECT count(*) FROM many WHERE s = 'xxx'"), json!(10_001));
+    t.wb.replace_undo(done.undo_revision).unwrap();
+    assert_eq!(scalar(&t.wb, "SELECT count(*) FROM many WHERE s = 'aaa'"), json!(10_001));
+    t.wb.create_table_from_query("more", "SELECT 'a' AS s FROM range(1000001)").unwrap();
+    let all = replace_in("more", "s", "a", "x");
+    let revision = t.wb.revision().unwrap();
+    let e = t.wb.replace_apply(&all, revision).unwrap_err().to_string();
+    assert!(e.contains("1,000,001 records") && e.contains("1,000,000"), "{e}");
+    assert_eq!((t.wb.revision().unwrap(), scalar(&t.wb, "SELECT count(*) FROM more WHERE s = 'a'")), (revision, json!(1_000_001)));
     t.wb.create_table_from_query("expansion", "SELECT repeat('a',2000) AS s").unwrap();
-    let s = ReplaceSpec { table: "expansion".into(), column: "s".into(), find: "a".into(), replacement: "x".repeat(4096) };
+    let s = replace_in("expansion", "s", "a", &"x".repeat(4096));
     assert!(t.wb.replace_apply(&s, t.wb.revision().unwrap()).unwrap_err().to_string().contains("4 MiB"));
-    let s = ReplaceSpec { table: "sales".into(), column: "region".into(), find: "north".into(), replacement: "east".into() };
+    let s = replace_in("sales", "region", "north", "east");
     let applied = t.wb.replace_apply(&s, t.wb.revision().unwrap()).unwrap();
     let before = fingerprint(&t.wb);
     faults::fail_next("commit");
@@ -229,4 +242,56 @@ fn different_values_are_counted_once_in_summaries_and_reports() {
     // Reports end with `row_kind`.
     assert_eq!(t.wb.analyze(&report).unwrap().result.rows, vec![vec![json!(3), json!("total")]]);
     assert_eq!(serde_json::to_value(Aggregate::CountDistinct).unwrap(), json!("count_distinct"));
+}
+/// The columns that cannot be written are named with the reason, and a selection of a sorted
+/// view is the records it shows there.
+#[test]
+fn a_replacement_covers_columns_and_a_selection() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("t", "SELECT * FROM (VALUES (1,'ab','xa',DATE '2024-01-01',true),(2,'b','a',NULL,false),(3,'aa','a',NULL,NULL),(4,NULL,'b',NULL,NULL)) v(n,p,q,d,f)").unwrap();
+    t.wb.add_formula_column("t", "up", "upper(p)").unwrap();
+    let everywhere = ReplaceSpec { table: "t".into(), find: "a".into(), replacement: "z".into(), ..Default::default() };
+    let p = t.wb.replace_preview(&everywhere).unwrap();
+    assert_eq!(p.matches, 5);
+    let skipped: Vec<(&str, &str)> = p.skipped.iter().map(|s| (s.column.as_str(), s.reason.as_str())).collect();
+    assert_eq!(skipped, [
+        ("n", "It holds numbers, and only text is replaced."),
+        ("d", "It holds dates or times, and only text is replaced."),
+        ("f", "It holds TRUE and FALSE, and only text is replaced."),
+        ("up", "It is calculated: change its formula instead."),
+    ]);
+    // In the order of the records, a cell a row.
+    assert_eq!(p.sample.rows[..3], [
+        vec![json!("ab"), json!("zb"), json!("p")], vec![json!("xa"), json!("xz"), json!("q")], vec![json!("a"), json!("z"), json!("q")],
+    ]);
+    // Largest n first: rows 1 and 2 of the view are records 3 and 2.
+    let mut sorted = spec("t");
+    sorted.sort = vec![SortKey { column: "n".into(), desc: true }];
+    let view = t.wb.open_view(sorted).unwrap().view_id;
+    let selected = ReplaceSpec { rows: Some(ReplaceRows { view_id: view, start: 1, count: 2 }), columns: Some(vec!["n".into(), "q".into()]), ..everywhere.clone() };
+    let p = t.wb.replace_preview(&selected).unwrap();
+    assert_eq!((p.matches, p.skipped.len()), (2, 1));
+    let done = t.wb.replace_apply(&selected, p.sample.revision).unwrap();
+    assert_eq!((done.rows, done.cells, done.skipped), (2, 2, p.skipped));
+    let texts = "SELECT string_agg(coalesce(p, '-') || '/' || q, ' ' ORDER BY n) FROM t";
+    assert_eq!(scalar(&t.wb, texts), json!("ab/xa b/z aa/z -/b"));
+    t.wb.replace_undo(done.undo_revision).unwrap();
+    // Every column: two cells of one record are one record changed.
+    let done = t.wb.replace_apply(&everywhere, t.wb.revision().unwrap()).unwrap();
+    assert_eq!((done.rows, done.cells), (3, 5));
+    assert_eq!(scalar(&t.wb, texts), json!("zb/xz b/z zz/z -/b"));
+    // Columns that cannot be written, named: refused with the reason, nothing changed.
+    let revision = t.wb.revision().unwrap();
+    for s in [ReplaceSpec { column: Some("n".into()), ..everywhere.clone() }, ReplaceSpec { columns: Some(vec!["n".into()]), ..everywhere.clone() }] {
+        let e = t.wb.replace_apply(&s, revision).unwrap_err().to_string();
+        assert!(e.contains("It holds numbers"), "{e}");
+    }
+    for s in [
+        ReplaceSpec { column: Some("p".into()), columns: Some(vec!["q".into()]), ..everywhere.clone() },
+        ReplaceSpec { table: "_rf_meta".into(), ..everywhere.clone() },
+        ReplaceSpec { rows: Some(ReplaceRows { view_id: 9_999, start: 0, count: 1 }), ..everywhere.clone() },
+    ] {
+        assert!(t.wb.replace_preview(&s).is_err() && t.wb.replace_apply(&s, revision).is_err(), "{s:?}");
+    }
+    assert_eq!(t.wb.revision().unwrap(), revision);
 }

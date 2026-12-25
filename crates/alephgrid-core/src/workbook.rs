@@ -1932,10 +1932,9 @@ impl Workbook {
                 sheets
             } else {
                 warnings.extend(restored);
-                // The sheets the restored tables live in are reported with the tables, in the notes.
-                let homes: Vec<u32> = self.sheet_tables(None)?.into_iter().map(|t| t.sheet).collect();
+                // A sheet that is a table again is still a sheet of the file: it keeps its name.
                 let now = self.sheets().list();
-                now.into_iter().filter(|n| !homes.contains(&n.index) && sheets.iter().any(|s| s.name == n.name)).collect()
+                now.into_iter().filter(|n| sheets.iter().any(|s| s.name == n.name)).collect()
             };
             warnings.extend(finished);
             Ok(Imported::Sheets { sheets, warnings })
@@ -2395,8 +2394,9 @@ impl Reader {
         let calling = self.sheets().cells_calling(&workers);
         if !calling.is_empty() {
             notes.push(format!(
-                "{} cell(s) call Python functions, which Excel does not have: Excel shows #NAME? there. Export with cached values to keep their results",
-                calling.len()
+                "{} {} Python functions, which Excel does not have: Excel shows #NAME? there. Export with cached values to keep their results",
+                crate::words::counted(calling.len() as u64, "cell"),
+                crate::words::either(calling.len() as u64, "calls", "call")
             ));
         }
         // What sheets hold beside their cells that the file format does not get (S.09–S.11).
@@ -2408,12 +2408,21 @@ impl Reader {
             notes.extend(self.chart_notes(info.index, &info.name)?);
             let pivots = self.sheet_pivots(info.index)?.len();
             if pivots > 0 {
-                notes.push(format!("sheet {}: {pivots} pivot table(s) are written as their values; their fields stay in the workbook", info.name));
+                notes.push(format!(
+                    "sheet {}: {} {} written as values; the fields stay in the workbook",
+                    info.name,
+                    crate::words::counted(pivots as u64, "pivot table"),
+                    crate::words::either(pivots as u64, "is", "are")
+                ));
             }
             let shapes = self.shapes(info.index)?;
             let icons = shapes.iter().filter(|s| s.kind == crate::ShapeKind::Icon).count();
             if icons > 0 {
-                notes.push(format!("sheet {}: {icons} icon(s) are not in the file; they stay in the workbook", info.name));
+                notes.push(format!(
+                    "sheet {}: {} not in the file, only in the workbook",
+                    info.name,
+                    if icons == 1 { "1 icon is".to_string() } else { format!("{} are", crate::words::counted(icons as u64, "icon")) }
+                ));
             }
             if shapes.iter().any(|s| s.group.is_some()) {
                 notes.push(format!("sheet {}: grouped shapes are written one by one", info.name));
@@ -2422,10 +2431,11 @@ impl Reader {
         let tables = self.db().list_tables()?;
         if !tables.is_empty() {
             notes.push(format!(
-                "{} table(s) are in the file only when you include tables: each becomes a sheet (at most {} cells per table, {} in all; larger tables are cut, and the notes say so). Importing the file here makes them tables again.",
-                tables.len(),
-                crate::xlsx::TABLE_CELLS,
-                crate::xlsx::TOTAL_CELLS
+                "{} {} in the file only when you include tables: each becomes a sheet (at most {} cells per table, {} in all; larger tables are cut, and the notes say so). Importing the file here makes them tables again.",
+                crate::words::counted(tables.len() as u64, "table"),
+                crate::words::either(tables.len() as u64, "is", "are"),
+                crate::words::grouped(crate::xlsx::TABLE_CELLS),
+                crate::words::grouped(crate::xlsx::TOTAL_CELLS)
             ));
         }
         for t in tables {
@@ -2652,12 +2662,34 @@ pub(crate) fn stored_sheets(conn: &Connection) -> Result<Sheets> {
     sheets.set_layouts(layouts, storage::revision(conn)?);
     sheets.restore_calculation(crate::calculation::stored(conn)?);
     sheets.restore_hidden_formulas(crate::sheetlocks::hidden_formulas(conn)?);
+    sheets.keep_ids(sheet_ids_used(conn)?);
     Ok(sheets)
+}
+
+/// The highest id a sheet of this file ever had, as stored. A file from before this was kept
+/// says it by what it still holds of sheets that are gone.
+fn sheet_ids_used(conn: &Connection) -> Result<u32> {
+    if let Some(used) = storage::meta_get(conn, SHEET_IDS)?.and_then(|v| v.parse().ok()) {
+        return Ok(used);
+    }
+    let mut parts = vec!["SELECT max(TRY_CAST(regexp_extract(key, '^(sheet_[a-z_]+|pivot_body):([0-9]+)', 2) AS BIGINT)) AS id FROM _rf_meta"];
+    for (table, part) in [
+        ("_rf_comments", "SELECT max(sheet) FROM _rf_comments"),
+        ("_rf_regions", "SELECT max(sheet) FROM _rf_regions"),
+        ("_rf_steps", "SELECT max(TRY_CAST(id AS BIGINT)) FROM (SELECT unnest(regexp_extract_all(regexp_extract(sheets, '\"tabs\":\\[([0-9,]*)\\]', 1), '[0-9]+')) AS id FROM _rf_steps)"),
+    ] {
+        if storage::table_exists(conn, table)? {
+            parts.push(part);
+        }
+    }
+    let used: Option<i64> = storage::one(conn, &format!("SELECT max(id) FROM ({})", parts.join(" UNION ALL ")), [], |r| r.get(0))?;
+    Ok(used.and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 /// Write the sheet model and its layouts (inside the caller's transaction).
 pub(crate) fn store_sheets(conn: &Connection, sheets: &Sheets) -> Result<()> {
     storage::meta_set(conn, SHEET_LAYOUTS, &serde_json::to_string(sheets.layouts())?)?;
+    storage::meta_set(conn, SHEET_IDS, &sheets.ids_used().to_string())?;
     crate::calculation::store(conn, &sheets.calculation())?;
     conn.execute_batch("DELETE FROM _rf_sheets;")?;
     if let Some(bytes) = sheets.to_bytes() {
@@ -2669,6 +2701,9 @@ pub(crate) fn store_sheets(conn: &Connection, sheets: &Sheets) -> Result<()> {
 
 /// `_rf_meta` key of the sheets' layouts (see [`SheetInfo::layout`]).
 const SHEET_LAYOUTS: &str = "sheet_layouts";
+/// `_rf_meta` key of the highest id a sheet ever had. Not named `sheet_…`: putting an earlier
+/// version back (`versions.rs`) must not lower it.
+const SHEET_IDS: &str = "ids_of_sheets";
 
 /// SQL text literal of an edit's base value as fetched (see [`wire`](crate::wire)), cast
 /// to the column's type when compared.

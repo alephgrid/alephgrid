@@ -58,7 +58,7 @@ test("F.13: an XLSX download first says what it leaves out", async ({ page }) =>
   const d = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
   const notes = d.getByRole("list", { name: "Left out of this file" });
   await expect(notes).toContainText("Report!A1: the table formula =SUM(orders[amount]) is exported as its value \"100\"");
-  await expect(notes).toContainText("1 table(s) are in the file only when you include tables");
+  await expect(notes).toContainText("1 table is in the file only when you include tables");
   // Sheets only: the table stays out of the file.
   await choose(d.getByLabel("Include"), "Sheets only");
   const download = page.waitForEvent("download");

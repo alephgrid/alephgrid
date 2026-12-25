@@ -21,16 +21,21 @@ use std::collections::HashMap;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ts_rs::TS;
 
 use crate::storage::{ID, ORD};
 use crate::workbook::{Reader, Workbook};
 
-/// Cells one table's sheet holds at most (its header included).
-pub const TABLE_CELLS: u64 = 500_000;
+/// Cells one table's sheet holds at most (its header included). This crate's own tests cut
+/// smaller tables, so that they do not write a large file.
+pub const TABLE_CELLS: u64 = if cfg!(test) { 20_000 } else { 500_000 };
 /// Cells all table sheets hold at most.
 pub const TOTAL_CELLS: u64 = 1_500_000;
 /// The hidden sheet that records which sheets were tables.
 pub const RECORD_SHEET: &str = "_alephgrid";
+
+/// How the note of a calculated column written as values ends.
+pub(crate) const FORMULA_BACK: &str = "; importing the file here gives the formula back";
 
 /// What does not survive the trip, said once in the notes and in the docs.
 pub const ROUND_TRIP_LIMITS: &[&str] = &[
@@ -62,6 +67,52 @@ pub struct TableRecord {
     /// Whether a row of totals stands under its records.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub totals: bool,
+}
+
+/// What an export of the sheets wrote.
+#[derive(Debug, Clone, Default)]
+pub struct SheetsExport {
+    /// What was cut, left out or written as values.
+    pub notes: Vec<String>,
+    /// The tables that have a sheet in the file.
+    pub tables: Vec<ExportedTable>,
+}
+
+/// A table in an exported file: how much of it is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ExportedTable {
+    pub table: String,
+    /// Its sheet in the file.
+    pub sheet: String,
+    /// Rows the table has.
+    pub rows: u64,
+    /// Rows the file has: the first ones, in the table's order.
+    pub written: u64,
+}
+
+impl ExportedTable {
+    /// Rows the file does not have.
+    pub fn left_out(&self) -> u64 {
+        self.rows.saturating_sub(self.written)
+    }
+}
+
+impl From<TableRecord> for ExportedTable {
+    fn from(r: TableRecord) -> ExportedTable {
+        ExportedTable { table: r.table, sheet: r.sheet, rows: r.rows, written: r.kept }
+    }
+}
+
+/// What a file says about a table it holds only in part.
+fn cut_warning(r: &TableRecord) -> Option<String> {
+    let lost = r.rows.checked_sub(r.kept).filter(|n| *n > 0)?;
+    Some(format!(
+        "This file holds {} of the {} of table {:?}: the export left out the other {}.",
+        crate::words::grouped(r.kept),
+        crate::words::counted(r.rows, "row"),
+        r.table,
+        crate::words::grouped(lost)
+    ))
 }
 
 /// A sheet name Excel accepts (at most 31 characters, none of `[]:*?/\`), unique in `taken`.
@@ -110,9 +161,21 @@ impl Reader {
     /// Export the sheets (cells calling `functions` as values, when given) and, with `tables`,
     /// every table as a sheet, to `path`. Returns the notes: what was cut or written as values.
     pub fn export_xlsx_round_trip(&self, path: &std::path::Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
+        Ok(self.export_xlsx_report(path, functions, tables)?.notes)
+    }
+
+    /// [`Reader::export_xlsx_round_trip`], saying also how much of each table the file holds.
+    pub fn export_xlsx_report(&self, path: &std::path::Path, functions: &[String], tables: bool) -> Result<SheetsExport> {
         let (mut notes, records) = self.export_xlsx_cells(path, functions, tables)?;
+        if !records.is_empty() {
+            notes.push(if records.len() == 1 {
+                "1 table is a sheet of its own; importing this file here makes it a table again".to_string()
+            } else {
+                format!("{} are sheets of their own; importing this file here makes them tables again", crate::words::counted(records.len() as u64, "table"))
+            });
+        }
         notes.extend(self.write_xlsx_parts(path, &records)?);
-        Ok(notes)
+        Ok(SheetsExport { notes, tables: records.into_iter().map(ExportedTable::from).collect() })
     }
 
     /// The cells of the export; returns the notes and which tables have a sheet.
@@ -225,14 +288,27 @@ impl Reader {
             }
             let lost = crate::xlsxtables::left_out(&look, &record.columns);
             if lost > 0 {
-                notes.push(format!("table {}: {lost} color rule(s) read more than their own row and show only when the file is imported here", info.name));
+                notes.push(format!(
+                    "table {}: {} more than {} own row and {} only when the file is imported here",
+                    info.name,
+                    if lost == 1 { "1 color rule reads".to_string() } else { format!("{} read", crate::words::counted(lost as u64, "color rule")) },
+                    crate::words::either(lost as u64, "its", "their"),
+                    crate::words::either(lost as u64, "shows", "show")
+                ));
             }
             if serde_json::to_value(&look)? != serde_json::to_value(crate::Presentation::default())? { record.look = Some(look); }
             if kept < info.row_count {
-                notes.push(format!("table {}: {} of its {} rows are in sheet {name:?} (an export holds at most {} cells per table and {} in all)", info.name, kept, info.row_count, TABLE_CELLS, TOTAL_CELLS));
+                notes.push(format!(
+                    "table {}: {} of its {} rows are in sheet {name:?} (an export holds at most {} cells per table and {} in all)",
+                    info.name,
+                    crate::words::grouped(kept),
+                    crate::words::grouped(info.row_count),
+                    crate::words::grouped(TABLE_CELLS),
+                    crate::words::grouped(TOTAL_CELLS)
+                ));
             }
             for c in &as_values {
-                notes.push(format!("table {}: the calculated column {c:?} is exported as values (its formula reads more than its own row, or is SQL); importing the file here gives the formula back", info.name));
+                notes.push(format!("table {}: the calculated column {c:?} is exported as values (its formula reads more than its own row, or is SQL){FORMULA_BACK}", info.name));
             }
             records.push(record);
         }
@@ -250,9 +326,16 @@ impl Reader {
         model.evaluate();
         let file = std::fs::File::create(path)?;
         ironcalc::export::save_xlsx_to_writer(&model, file).map_err(|e| anyhow!("could not write xlsx: {e}"))?;
-        notes.push(format!("{} table(s) are sheets of their own; importing this file here makes them tables again", records.len()));
         Ok((notes, records))
     }
+}
+
+/// What a file of sheets says about tables it holds only in part, by its record sheet.
+pub(crate) fn cut_tables(sheets: &crate::sheets::Sheets) -> Vec<String> {
+    let Ok(m) = sheets.model() else { return Vec::new() };
+    let Some(at) = m.get_worksheets_properties().iter().position(|p| p.name == RECORD_SHEET) else { return Vec::new() };
+    let texts: Vec<String> = (1..).map(|row| m.get_cell_content(at as u32, row, 1).unwrap_or_default()).take_while(|t| !t.is_empty()).collect();
+    records_of(&texts).iter().filter_map(cut_warning).collect()
 }
 
 /// The table records of an imported file's `_alephgrid` sheet (by its cell texts), if any.
@@ -316,7 +399,7 @@ impl Workbook {
                     self.with_sheets(|s| s.rename(home.sheet, &r.sheet))?;
                 }
             }
-            let cut = if r.kept < r.rows { format!(" (the export held {} of its {} rows)", r.kept, r.rows) } else { String::new() };
+            let cut = if r.kept < r.rows { format!(" (the export held {} of its {} rows)", crate::words::grouped(r.kept), crate::words::grouped(r.rows)) } else { String::new() };
             notes.push(format!("sheet {:?} is table {} again{cut}", r.sheet, made.name));
         }
         let record = self.sheets().list().into_iter().find(|s| s.name == rec.name).map(|s| s.index);
