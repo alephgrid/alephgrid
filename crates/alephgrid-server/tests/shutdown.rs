@@ -223,8 +223,13 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     let wb = create(&p, "twice").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 5 AS x" })).await;
-    // Something long is running, so the first signal starts a long drain.
-    ws.send("query", json!({ "sql": "SELECT sum(i) FROM range(100000000000) r(i)" })).await;
+    // Something long is running, so the first signal starts a long drain. An agent runs it:
+    // a query of this session would be stopped as soon as the shutdown ends the session, and
+    // the server could be gone before the second signal.
+    let agent: Value = p.http.post(format!("http://{}/api/agents", p.addr)).json(&json!({ "name": "long", "workbooks": [wb], "days": 1 })).send().await.unwrap().json().await.unwrap();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "run_query", "arguments": { "workbook": wb, "sql": "SELECT sum(i) FROM range(100000000000) r(i)" } } });
+    let long = p.http.post(format!("http://{}/mcp", p.addr)).bearer_auth(agent["secret"].as_str().unwrap()).json(&call);
+    tokio::spawn(async move { long.send().await.map(|r| r.status()) });
     let resources = format!("http://{}/api/admin/resources", p.addr);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -238,6 +243,8 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     p.signal("-TERM");
     // Draining has begun once the session is told the workbook is closing.
     ws.event("workbook_closed").await.expect("closing announced");
+    // Long enough for a drain with nothing to wait for to be over.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     p.signal("-TERM");
     let started = Instant::now();
     let code = p.exit_code(Duration::from_secs(10)).await;
