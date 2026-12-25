@@ -336,6 +336,8 @@ jobs:
           name: Integration and crash suites, one full run on each of the five machines
           command: |
             echo "run $((CIRCLE_NODE_INDEX + 1)) of $CIRCLE_NODE_TOTAL"
+            # A test that hangs prints the stacks of its threads with it (tests/common/mod.rs).
+            command -v gdb || { sudo apt-get update -q && sudo apt-get install -yq gdb; } || true
             cargo test --locked -p alephgrid-server
           no_output_timeout: 40m
 

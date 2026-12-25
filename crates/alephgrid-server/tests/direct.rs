@@ -434,10 +434,35 @@ async fn an_address_that_becomes_a_link_waits_after_reading_text() {
     server.stop().await;
 }
 
-/// Whether the number `n` is anywhere in a reply. A time in milliseconds that has the same
-/// digits somewhere inside is another number.
+/// Whether the digits `n` are anywhere in a reply: in a value, in a longer number, in SQL or
+/// other text, or written with commas (`5,151`). Only what has digits by chance does not count:
+/// times in milliseconds, and hashes and ids (12 or more hexadecimal digits with a letter
+/// among them), which hold any four digits every few hundred replies.
 fn tells(reply: &Value, n: &str) -> bool {
-    reply.to_string().split(|c: char| !c.is_ascii_digit()).any(|d| d == n)
+    let in_text = |s: &str| {
+        let by_chance = |w: &str| w.len() >= 12 && w.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) && w.contains(|c: char| c.is_ascii_lowercase());
+        let rest: Vec<&str> = s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| by_chance(w)).collect();
+        let rest = rest.iter().fold(s.to_string(), |s, w| s.replace(w, "#"));
+        rest.contains(n) || rest.replace(',', "").contains(n)
+    };
+    match reply {
+        Value::Array(a) => a.iter().any(|v| tells(v, n)),
+        Value::Object(o) => o.iter().any(|(k, v)| in_text(k) || tells(v, n)),
+        Value::Number(x) => !x.as_u64().is_some_and(|x| (1_600_000_000_000..2_500_000_000_000).contains(&x)) && x.to_string().contains(n),
+        Value::String(s) => in_text(s),
+        _ => false,
+    }
+}
+
+/// The check that the masking tests rest on finds a value however it is written, and does not
+/// take part of a hash for one.
+#[test]
+fn a_value_is_found_in_a_reply_and_a_hash_is_not_one() {
+    for told in [json!(5151), json!(5151.0), json!(-5151.25), json!("5151"), json!("5,151.00"), json!(["Ann", 5151]), json!({ "a": [{ "sql": "SELECT x5151 FROM pay" }] }), json!({ "5151": null }), json!("000000005151"), json!("614f4268b951a199: 5151")] {
+        assert!(tells(&json!({ "rows": [[told]] }), "5151"), "{told}");
+    }
+    let chance = json!({ "receipt": { "request_sha256": "614f4268b9515199a904d12b4c2884876530d50157a92a658df35fefb45ddb2b", "premise": "b2e5151489a1", "created_ms": 1798251515854u64 }, "id": "cs_0f185a2f905151fe", "rows": [["Ann", null, 0]] });
+    assert!(!tells(&chance, "5151"), "{chance}");
 }
 
 /// A team server with a Table `t` (one text cell) and a sheet `Notes` of numbers, where agents
@@ -646,11 +671,12 @@ async fn copies_of_masked_values_stay_masked() {
     assert!(e.to_string().contains("Label that column first"), "{e}");
     ws.ok("edit", copy("amount")).await;
     let v = a.ok("run_query", json!({ "sql": "SELECT * FROM pay" })).await;
-    assert!(!v.to_string().contains("5151"), "{v}");
+    assert_eq!(v["rows"], json!([["Ann", null, 0], ["Bo", null, 0]]), "{v}");
+    assert!(!tells(&v, "5151"), "{v}");
     // A slicer filters by the values themselves.
     ws.ok("table_view_set", json!({ "table": "pay", "sort": [], "filters": [{ "column": "amount", "op": "in", "value": ["5151"] }, { "column": "who", "op": "neq", "value": "Zed" }], "base_view_rev": 0 })).await;
-    let v = a.ok("describe_workbook", json!({})).await.to_string();
-    assert!(v.contains("Zed") && !v.contains("5151"), "{v}");
+    let v = a.ok("describe_workbook", json!({})).await;
+    assert!(v.to_string().contains("Zed") && !tells(&v, "5151"), "{v}");
 }
 
 /// An OAuth access token does only what it was issued for: with `read` alone it changes and
