@@ -10,6 +10,7 @@ release is 0.5.1.
 | Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
+| Homebrew (once the tap exists) | `brew install alephgrid/tap/alephgrid` | by hand after the release (`tools/release/homebrew.sh`, see "Homebrew") |
 
 Every archive, image, npm package and wheel holding the binary carries `LICENSE`, `NOTICE` and
 `THIRD-PARTY-NOTICES.md` (written by `tools/licenses.py`; the image keeps them in
@@ -155,6 +156,38 @@ smoke tests, zip, SBOM, the artifact check, and installing each package from the
 publishes nothing and uses no secrets. Run it after a change to the packaging or to the dependencies.
 Unlike a release, it keeps a cache of the build.
 
+## Homebrew
+
+The formula installs the release's own archives, so nothing is built. Its source is
+`packaging/homebrew/`, which has the layout of the tap repository `alephgrid/homebrew-tap`:
+`README.md` and `Formula/alephgrid.rb`. The tap does not exist yet; a maintainer creates it.
+
+After a stable release is public (step 6), on a branch from `main`:
+
+```bash
+v=X.Y.Z
+curl -fsSL -o /tmp/SHA256SUMS "https://github.com/alephgrid/alephgrid/releases/download/v$v/SHA256SUMS"
+tools/release/homebrew.sh "$v" /tmp/SHA256SUMS packaging/homebrew/Formula/alephgrid.rb
+```
+
+Merge that change, then copy the folder to a clone of the tap next to this repository and push it:
+
+```bash
+git -C ../homebrew-tap pull
+cp -R packaging/homebrew/. ../homebrew-tap/
+git -C ../homebrew-tap add README.md Formula/alephgrid.rb
+git -C ../homebrew-tap commit -m "alephgrid $v"
+git -C ../homebrew-tap push
+```
+
+Check it: `brew update && brew install alephgrid/tap/alephgrid && brew test alephgrid/tap/alephgrid`,
+then `brew audit --strict --online --formula alephgrid/tap/alephgrid`.
+
+The script refuses pre-releases and a checksum file that lacks one of the four macOS and Linux archives. Edit the
+formula's text in the script, not in the written file. Homebrew treats a formula without bottles as
+a build from source, so it stops on a Mac with outdated Apple command line tools, although nothing
+is compiled. Bottles in the tap would remove that limit (open item).
+
 ## Locally
 
 The packaging scripts run anywhere, with a binary standing in for a release build:
@@ -164,5 +197,6 @@ tools/release/smoke.sh target/debug/alephgrid 0.5.1
 tools/release/package.sh 0.5.1 aarch64-apple-darwin target/debug/alephgrid dist
 node tools/release/npm.mjs 0.5.1 dist npm-out      # needs all five archives in dist, or name targets after npm-out
 python3 tools/release/pypi.py 0.5.1 dist wheels --target aarch64-apple-darwin   # default: all five
+tools/release/homebrew.sh 0.5.1 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four macOS and Linux checksums
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```
