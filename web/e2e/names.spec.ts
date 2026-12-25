@@ -118,7 +118,7 @@ test("a formula that does not parse is kept as a draft with its error location",
   await expect.poll(async () => (await cell(0))?.[0]).toBe("3");
   // A formula refused in its cell stays in that cell, with the reason beside it.
   await page.locator(".grid-host").focus(); await page.keyboard.press("ArrowDown"); await page.keyboard.press("F2");
-  const inline = page.getByRole("textbox", { name: "Edit cell", exact: true });
+  const inline = page.getByRole("combobox", { name: "Edit cell", exact: true });
   await inline.fill("=1 2"); await inline.press("Enter");
   await expect(problem).toContainText("Formula not saved");
   await expect(inline).toBeFocused();

@@ -88,7 +88,7 @@ test("dragging a formula reference preserves its destination, F4 and Escape are 
   const grid = page.locator('.grid-host');
   await grid.focus(); await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowRight');
   await expect(page.locator('.cell-ref')).toHaveText('C1');
-  const input = page.getByRole('textbox', { name: 'Cell value or formula', exact: true });
+  const input = page.getByRole('combobox', { name: 'Cell value or formula', exact: true });
   await input.fill('=SUM(');
   const box = (await page.locator('.grid-scroller').boundingBox())!;
   // First column, rows 1–3. Drag must not select a different edit destination.
@@ -121,7 +121,7 @@ test("reference hints are accessible in light and dark mode and F4 works inside 
   await ws.call('sheet_create', { name: 'Sheet' });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator('.cell-ref')).toHaveText('A1');
-  const input = page.getByRole('textbox', { name: 'Cell value or formula', exact: true });
+  const input = page.getByRole('combobox', { name: 'Cell value or formula', exact: true });
   for (const colorScheme of ['light','dark'] as const) {
     await page.emulateMedia({ colorScheme }); await input.fill('=B1+C2+D3+E4+B1');
     // Each reference has the colour of its cells, and the same cells the same colour.
@@ -134,7 +134,7 @@ test("reference hints are accessible in light and dark mode and F4 works inside 
   }
   await input.press('Escape');
   await page.locator('.grid-host').focus(); await page.keyboard.press('F2');
-  const inline = page.getByRole('textbox', { name: 'Edit cell', exact: true });
+  const inline = page.getByRole('combobox', { name: 'Edit cell', exact: true });
   await inline.fill('=B1'); await inline.press('End'); await inline.press('F4');
   await expect(inline).toHaveValue('=$B$1'); await inline.press('Escape');
   expect((await ws.call('sheet_fetch', { sheet: 0, row_start: 0, row_count: 1, column_count: 1 })).rows[0]?.[0]).toBeFalsy();
