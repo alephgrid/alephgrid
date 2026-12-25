@@ -388,6 +388,18 @@ impl Ledger {
         }))
     }
 
+    /// [`Ledger::sign_evidence`], with the receipt key's signatures over the same statement under
+    /// `receipts`: whoever holds only the receipt key can tell that the pack, and so the
+    /// evidence and log keys in it, are this server's.
+    pub fn sign_pack(&self, statement: &str) -> Result<Value> {
+        let mut sig = self.sign_evidence(statement)?;
+        sig["receipts"] = json!({
+            "alg": ALG, "kid": self.kid, "sig": self.sign_hex(statement.as_bytes()),
+            "pq_alg": PQ_ALG, "pq_kid": self.pq_kid, "pq_sig": self.pq_sign_hex(EVIDENCE_CONTEXT, statement.as_bytes())?,
+        });
+        Ok(sig)
+    }
+
     /// The root key: `{alg, kid, public_key}`.
     pub fn root_public(&self) -> Value {
         json!({ "alg": alephgrid_auth::slh::ALG, "kid": self.root_kid, "public_key": alephgrid_auth::hex(&self.root.public()) })

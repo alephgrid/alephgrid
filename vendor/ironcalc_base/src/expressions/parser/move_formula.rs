@@ -448,6 +448,11 @@ fn to_string_moved(
         NamedFunctionKind { name, args, id: _ } => {
             move_function(name, args, move_context, locale, language)
         }
+        FunctionKind { args, .. } if crate::functions::extra::is_intersection(node) => args
+            .iter()
+            .map(|a| to_string_moved(a, move_context, locale, language))
+            .collect::<Vec<_>>()
+            .join(" "),
         FunctionKind { kind, args } => {
             let name = &kind.to_localized_name(language);
             move_function(name, args, move_context, locale, language)

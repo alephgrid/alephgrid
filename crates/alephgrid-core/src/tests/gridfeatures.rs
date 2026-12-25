@@ -44,7 +44,7 @@ fn a_histogram_and_a_second_axis_are_kept() {
     let of = |column: &str| Some(ChartSource { table: "t".into(), groups: vec![column.into()], measures: vec![], filters: vec![] });
     let chart = SheetChart {
         chart: "c".into(), kind: "histogram".into(), title: "".into(), data: area(0, 0, 2, 1), row: 0, column: 4, width: 400, height: 300,
-        options: Some(ChartOptions { bins: Some(5), lines: Some(vec![]), right: Some(vec![1]), right_unit: Some("%".into()), right_max: Some(1.0), ..Default::default() }), source: None,
+        options: Some(ChartOptions { bins: Some(5), lines: Some(vec![]), right: Some(vec![1]), right_unit: Some("%".into()), right_max: Some(1.0), ..Default::default() }), source: None, data_sheet: None, fill: None,
     };
     let from_table = SheetChart { chart: "d".into(), source: of("n"), ..chart.clone() };
     t.wb.set_sheet_charts(sheet, vec![chart.clone(), from_table.clone()]).unwrap();
@@ -264,6 +264,105 @@ fn locks_hold_against_undo_and_redo() {
     assert_eq!(t.wb.sheets().list().len(), 2);
 }
 
+/// The parts of a step were made one after the other: a write is checked where its cell is by
+/// then, not where the locks are before the rows of the same step move back.
+#[test]
+fn a_lock_holds_against_a_step_that_wrote_and_moved_rows() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    let one = |row: u32| locks(json!({ "sheet": false, "ranges": [{ "area": { "row": row, "column": 0, "rows": 1, "columns": 1 } }] }));
+    t.wb.with_sheets(|s| s.set(0, &[input(8, 0, "nine"), input(9, 0, "old"), input(10, 0, "eleven")])).unwrap();
+    // A10 is written, then row 2 goes: the value is in A9.
+    t.wb.mutating("batch", None, |wb| {
+        wb.with_sheets(|s| s.set(0, &[input(9, 0, "new")]))?;
+        wb.with_sheets(|s| s.delete_rows(0, 1, 1))
+    })
+    .unwrap();
+    let step = t.wb.steps(1).unwrap().steps[0].step;
+    assert_eq!(text(&t, 0, 8, 0), "new");
+    t.wb.set_sheet_locks(0, one(8)).unwrap();
+    let e = format!("{:#}", t.wb.undo_step(Some(step), false).unwrap_err());
+    assert!(e.contains("S!A9") && e.contains("A9 is locked"), "named as it is seen now: {e}");
+    assert_eq!([7, 8, 9].map(|r| text(&t, 0, r, 0)), ["nine", "new", "eleven"], "nothing was changed");
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(8));
+
+    // The cell under it is another one: the undo goes, and the lock stays on its cell.
+    t.wb.set_sheet_locks(0, one(9)).unwrap();
+    t.wb.undo_step(Some(step), false).unwrap();
+    assert_eq!([8, 9, 10].map(|r| text(&t, 0, r, 0)), ["nine", "old", "eleven"]);
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(10));
+    t.wb.undo_step(Some(step), true).unwrap();
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(9));
+
+    // Redo: a row goes first, then the cell that has moved up is written.
+    t.wb.set_sheet_locks(0, Default::default()).unwrap();
+    t.wb.mutating("batch", None, |wb| {
+        wb.with_sheets(|s| s.delete_rows(0, 1, 1))?;
+        wb.with_sheets(|s| s.set(0, &[input(7, 0, "newer")]))
+    })
+    .unwrap();
+    let step = t.wb.steps(1).unwrap().steps[0].step;
+    t.wb.undo_step(Some(step), false).unwrap();
+    assert_eq!(text(&t, 0, 8, 0), "new");
+    t.wb.set_sheet_locks(0, one(8)).unwrap();
+    let e = format!("{:#}", t.wb.undo_step(Some(step), true).unwrap_err());
+    assert!(e.contains("A9 is locked"), "{e}");
+    assert_eq!(text(&t, 0, 8, 0), "new");
+}
+
+/// A lock set after rows were inserted stays on its cells when the rows go again.
+#[test]
+fn a_lock_follows_its_cells_through_undo_and_redo() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    let one = |row: u32| locks(json!({ "sheet": false, "ranges": [{ "area": { "row": row, "column": 0, "rows": 1, "columns": 1 } }] }));
+    t.wb.with_sheets(|s| s.set(0, &[input(5, 0, "closed")])).unwrap();
+    t.wb.with_sheets(|s| s.insert_rows(0, 0, 2)).unwrap();
+    let step = t.wb.steps(1).unwrap().steps[0].step;
+    t.wb.set_sheet_locks(0, one(7)).unwrap();
+    t.wb.undo_step(Some(step), false).unwrap();
+    assert_eq!(text(&t, 0, 5, 0), "closed");
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(5));
+    assert!(t.wb.with_sheets(|s| s.set(0, &[input(5, 0, "x")])).is_err());
+    t.wb.undo_step(Some(step), true).unwrap();
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(7));
+
+    // Rows inserted while the lock was there: the step itself puts the lock back.
+    t.wb.with_sheets(|s| s.insert_rows(0, 0, 3)).unwrap();
+    let step = t.wb.steps(1).unwrap().steps[0].step;
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(10));
+    t.wb.undo_step(Some(step), false).unwrap();
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(7));
+    t.wb.undo_step(Some(step), true).unwrap();
+    assert_eq!(t.wb.sheet_locks(0).unwrap(), one(10));
+}
+
+/// The order of a Table's columns and its name are held by a lock against undo and redo too.
+#[test]
+fn a_locked_sheet_holds_its_table_against_undo_and_redo() {
+    let changes: [fn(&mut Workbook) -> anyhow::Result<()>; 2] = [
+        |wb| wb.set_table_column_order("t", &["b".to_string(), "a".to_string()]).map(|_| ()),
+        |wb| wb.rename_table("t", "u").map(|_| ()),
+    ];
+    for change in changes {
+        let mut t = TempWb::new();
+        t.wb.create_table_from_query("t", "SELECT 1 AS a, 2 AS b").unwrap();
+        change(&mut t.wb).unwrap();
+        let step = t.wb.steps(1).unwrap().steps[0].step;
+        let seen = |t: &TempWb| t.wb.sheet_tables(None).unwrap().into_iter().map(|t| (t.table, t.columns)).collect::<Vec<_>>();
+        for redo in [false, true] {
+            let before = seen(&t);
+            t.wb.set_sheet_locks(0, locks(json!({ "sheet": true }))).unwrap();
+            let e = format!("{:#}", t.wb.undo_step(Some(step), redo).unwrap_err());
+            assert!(e.contains("lies on a locked sheet"), "{e}");
+            assert_eq!(seen(&t), before);
+            t.wb.set_sheet_locks(0, Default::default()).unwrap();
+            t.wb.undo_step(Some(step), redo).unwrap();
+            assert_ne!(seen(&t), before);
+        }
+    }
+}
+
 /// A locked sheet holds the records of its Table, against edits and SQL alike.
 #[test]
 fn a_locked_sheet_holds_its_table() {
@@ -469,6 +568,41 @@ fn sparklines_draw_the_numbers_beside_them() {
     assert_eq!(see(&t.wb)[0], (1, 3, Bars, vec![Some(1.0), Some(2.0), None]));
     t.wb.set_sparklines(0, &area(1, 3, 2, 1), None).unwrap();
     assert_eq!(see(&t.wb).len(), 1);
+}
+
+/// `=SPARKLINE(…)` draws in its own cell, from any sheet, and follows its numbers.
+#[test]
+fn a_formula_can_draw_a_sparkline() {
+    use crate::SparkKind::{Bars, Line};
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("Show").map(|_| ())).unwrap();
+    t.wb.with_sheets(|s| s.create("My data").map(|_| ())).unwrap();
+    t.wb.with_sheets(|s| s.set(1, &[input(0, 0, "1"), input(0, 1, "=A1*2"), input(1, 0, "7")])).unwrap();
+    t.wb.with_sheets(|s| s.set(0, &[
+        input(0, 0, "=SPARKLINE('My data'!A1:B1)"),
+        input(1, 0, "=SPARKLINE('My data'!A1:A2,{\"charttype\",\"column\"})"),
+        input(2, 0, "=SPARKLINE('My data'!A1:B2)"),
+        input(3, 0, "=SPARKLINE('My data'!A1:B1,{\"charttype\",\"bar\"})"),
+        input(4, 0, "=\"x\"&SPARKLINE('My data'!A1:B1)"),
+        input(5, 0, "=LEN(A1)"),
+        input(6, 0, "=SPARKLINE('My data'!A1:B1,{\"max\",10})"),
+    ])).unwrap();
+    let see = |t: &TempWb| t.wb.reader().unwrap().sparklines(0).unwrap().into_iter().map(|s| (s.line.row, s.formula, s.line.kind, s.values)).collect::<Vec<_>>();
+    let first = (0, true, Line, vec![Some(1.0), Some(2.0)]);
+    assert_eq!(see(&t), [first.clone(), (1, true, Bars, vec![Some(1.0), Some(7.0)])]);
+    // The cell itself is empty text; a formula that cannot draw says so with an error.
+    assert_eq!([0, 2, 3, 4, 5, 6].map(|row| text(&t, 0, row, 0)), ["", "#VALUE!", "#VALUE!", "#VALUE!", "0", "#VALUE!"]);
+    // Rows above the numbers move them, and the drawing follows.
+    t.wb.with_sheets(|s| s.insert_rows(1, 0, 1)).unwrap();
+    t.wb.with_sheets(|s| s.set(1, &[input(1, 0, "3")])).unwrap();
+    assert_eq!(see(&t)[0], (0, true, Line, vec![Some(3.0), Some(6.0)]));
+    t.reopen();
+    assert_eq!(see(&t).len(), 2);
+    // One put on the same cell by hand wins, and the formula draws again when it goes.
+    t.wb.set_sparklines(0, &area(0, 0, 1, 1), Some((&area(5, 0, 1, 1), Bars))).unwrap();
+    assert!(!see(&t)[0].1);
+    t.wb.set_sparklines(0, &area(0, 0, 1, 1), None).unwrap();
+    assert!(see(&t)[0].1);
 }
 
 /// Item 7: goal seek answers without changing anything.

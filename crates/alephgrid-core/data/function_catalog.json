@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "catalog_version": "2026-12-23.1",
+  "catalog_version": "2026-12-24.1",
   "engine": "ironcalc-0.9.1",
   "sources": {
     "google": "https://support.google.com/docs/table/25273?hl=en"
@@ -902,7 +902,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "AVERAGE(number1, [number2, …])",
-      "summary": "Arithmetic mean of numeric inputs",
+      "summary": "The average of numbers",
       "argument_modes": "Per-argument rules below cite 7 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -1073,7 +1073,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "AVERAGEIF(range, criteria, [average_range])",
-      "summary": "Average values selected by one condition",
+      "summary": "The average of the values that meet a condition",
       "argument_modes": "Per-argument rules below cite 4 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -2981,7 +2981,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "COUNT(value1, [value2, …])",
-      "summary": "Count numeric values",
+      "summary": "How many cells hold numbers",
       "argument_modes": "Per-argument rules below cite 4 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -3076,7 +3076,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "COUNTA(value1, [value2, …])",
-      "summary": "Count nonempty cells",
+      "summary": "How many cells are not empty",
       "argument_modes": "Per-argument rules below cite 4 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -3192,7 +3192,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "COUNTIF(range, criteria)",
-      "summary": "Count cells selected by one condition",
+      "summary": "How many cells meet a condition",
       "argument_modes": "Per-argument rules below cite 13 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -3386,7 +3386,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "COUNTIFS(criteria_range1, criteria1, …)",
-      "summary": "Count rows selected by multiple conditions",
+      "summary": "How many rows meet all of several conditions",
       "argument_modes": "Per-argument rules below cite 4 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee.",
@@ -3992,7 +3992,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "DATE(year, month, day)",
-      "summary": "Construct a spreadsheet date serial",
+      "summary": "A date from a year, a month and a day",
       "argument_modes": "Per-argument rules below cite 6 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -4333,6 +4333,122 @@
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
       "verification_cases": []
+    },
+    {
+      "name": "DAYSINMONTH",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "DAYSINMONTH(date)",
+      "summary": "How many days the month of a date has",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=DAYSINMONTH(DATE(2024,2,10))",
+          "expected": "29"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "daysinmonth-01",
+          "mode": "2024",
+          "formula": "=DAYSINMONTH(DATE(2024,2,10))",
+          "expected": "29",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "daysinmonth-02",
+          "mode": "2023",
+          "formula": "=DAYSINMONTH(DATE(2023,2,10))",
+          "expected": "28",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "date",
+          "rule": "Any date in it.",
+          "cases": [
+            "daysinmonth-01",
+            "daysinmonth-02"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "DAYSINYEAR",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "DAYSINYEAR(date)",
+      "summary": "How many days the year of a date has",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=DAYSINYEAR(DATE(2024,2,10))",
+          "expected": "366"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "daysinyear-01",
+          "mode": "2024",
+          "formula": "=DAYSINYEAR(DATE(2024,2,10))",
+          "expected": "366",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "daysinyear-02",
+          "mode": "2023",
+          "formula": "=DAYSINYEAR(DATE(2023,2,10))",
+          "expected": "365",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "date",
+          "rule": "Any date in it.",
+          "cases": [
+            "daysinyear-01",
+            "daysinyear-02"
+          ]
+        }
+      ]
     },
     {
       "name": "DB",
@@ -5034,6 +5150,64 @@
       "verification_cases": []
     },
     {
+      "name": "EASTERSUNDAY",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "EASTERSUNDAY(year)",
+      "summary": "The date of Easter Sunday in a year",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=TEXT(EASTERSUNDAY(2026),\"yyyy-mm-dd\")",
+          "expected": "2026-04-05"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "eastersunday-01",
+          "mode": "four digits",
+          "formula": "=TEXT(EASTERSUNDAY(2026),\"yyyy-mm-dd\")",
+          "expected": "2026-04-05",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "eastersunday-02",
+          "mode": "two digits",
+          "formula": "=TEXT(EASTERSUNDAY(81),\"yyyy-mm-dd\")",
+          "expected": "1981-04-19",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "year",
+          "rule": "A year from 1900. 0 to 29 stand for 2000 to 2029, and 30 to 99 for 1930 to 1999.",
+          "cases": [
+            "eastersunday-01",
+            "eastersunday-02"
+          ]
+        }
+      ]
+    },
+    {
       "name": "ECMA.CEILING",
       "category": "Math",
       "priority": "P2",
@@ -5187,7 +5361,7 @@
       "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "Text with the characters that a web address cannot hold written as %20 and the like",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6706,10 +6880,10 @@
       "name": "GETPIVOTDATA",
       "category": "Lookup",
       "priority": "P1",
-      "sheet_status": "not_available",
+      "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Not available: use PIVOTBY, GROUPBY or SUMIFS.",
+      "summary": "A value a pivot table on a sheet shows, by its fields and items",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -6720,8 +6894,8 @@
       "sources": [
         "google"
       ],
-      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
-      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
       "verification_cases": []
     },
     {
@@ -7029,7 +7203,7 @@
       "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": "HLOOKUP(lookup_value, table_array, row_index, [approximate])",
-      "summary": "Find a key across the first row",
+      "summary": "Finds a value in the first row and returns another row of its column",
       "argument_modes": "Per-argument rules below cite 5 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7303,7 +7477,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "IF(condition, value_if_true, [value_if_false])",
-      "summary": "Choose a result by condition",
+      "summary": "One value when a condition is true, another when it is not",
       "argument_modes": "Per-argument rules below cite 7 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -7440,7 +7614,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "IFERROR(value, value_if_error)",
-      "summary": "Replace an error result",
+      "summary": "A value of your choice instead of an error",
       "argument_modes": "Per-argument rules below cite 4 verified cases and 1 known gap. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -7547,7 +7721,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "IFNA(value, value_if_na)",
-      "summary": "Replace only a missing-value error",
+      "summary": "A value of your choice instead of #N/A",
       "argument_modes": "Per-argument rules below cite 3 verified cases and 1 known gap. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -7643,7 +7817,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "IFS(condition1, value1, …)",
-      "summary": "Return the first matching branch",
+      "summary": "The value of the first condition that is true",
       "argument_modes": "Per-argument rules below cite 5 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -7770,7 +7944,7 @@
       "sheet_status": "not_available",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Not available: formulas never reach the network.",
+      "summary": "Not available: formulas never reach the network. Put the picture in the cell with Insert, Picture.",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -7920,24 +8094,62 @@
     {
       "name": "IMCOTH",
       "category": "Engineering",
-      "priority": "P2",
-      "sheet_status": "not_registered",
+      "priority": "P1",
+      "sheet_status": "registered",
       "table_status": "not_supported",
-      "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
-      "argument_modes": "Not reviewed.",
+      "signature": "IMCOTH(number)",
+      "summary": "The hyperbolic cotangent of a complex number",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
-        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+        "The cited cases are verified; other modes are not certified."
       ],
-      "evidence": [],
-      "examples": [],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=ROUND(IMREAL(IMCOTH(\"1+2i\")),6)",
+          "expected": "0.82133"
+        }
+      ],
       "sources": [
         "google"
       ],
-      "implementation": "Pure evaluator implementation with independent domain-specific golden cases",
-      "upstream": "Yes, bounded upstream function candidate",
-      "verification_cases": []
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "imcoth-01",
+          "mode": "real part",
+          "formula": "=ROUND(IMREAL(IMCOTH(\"1+2i\")),6)",
+          "expected": "0.82133",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        },
+        {
+          "id": "imcoth-02",
+          "mode": "imaginary part",
+          "formula": "=ROUND(IMAGINARY(IMCOTH(\"1+2i\")),6)",
+          "expected": "0.171384",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "number",
+          "rule": "A complex number as text, such as \"1+2i\", or a number.",
+          "cases": [
+            "imcoth-01",
+            "imcoth-02"
+          ]
+        }
+      ]
     },
     {
       "name": "IMCSC",
@@ -8052,24 +8264,70 @@
     {
       "name": "IMLOG",
       "category": "Engineering",
-      "priority": "P2",
-      "sheet_status": "not_registered",
+      "priority": "P1",
+      "sheet_status": "registered",
       "table_status": "not_supported",
-      "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
-      "argument_modes": "Not reviewed.",
+      "signature": "IMLOG(value, base)",
+      "summary": "The logarithm of a complex number to a base",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
-        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+        "The cited cases are verified; other modes are not certified."
       ],
-      "evidence": [],
-      "examples": [],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=IMLOG(\"8\",2)",
+          "expected": "3"
+        }
+      ],
       "sources": [
         "google"
       ],
-      "implementation": "Pure evaluator implementation with independent domain-specific golden cases",
-      "upstream": "Yes, bounded upstream function candidate",
-      "verification_cases": []
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "imlog-01",
+          "mode": "real part",
+          "formula": "=ROUND(IMREAL(IMLOG(\"3+4i\",2)),6)",
+          "expected": "2.321928",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        },
+        {
+          "id": "imlog-02",
+          "mode": "imaginary part",
+          "formula": "=ROUND(IMAGINARY(IMLOG(\"3+4i\",2)),6)",
+          "expected": "1.337804",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "value",
+          "rule": "A complex number as text, such as \"3+4i\", or a number. 0 gives #NUM!.",
+          "cases": [
+            "imlog-01",
+            "imlog-02"
+          ]
+        },
+        {
+          "name": "base",
+          "rule": "A number above 0 other than 1.",
+          "cases": [
+            "imlog-01",
+            "imlog-02"
+          ]
+        }
+      ]
     },
     {
       "name": "IMLOG10",
@@ -8510,24 +8768,62 @@
     {
       "name": "IMTANH",
       "category": "Engineering",
-      "priority": "P2",
-      "sheet_status": "not_registered",
+      "priority": "P1",
+      "sheet_status": "registered",
       "table_status": "not_supported",
-      "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
-      "argument_modes": "Not reviewed.",
+      "signature": "IMTANH(number)",
+      "summary": "The hyperbolic tangent of a complex number",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
-        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+        "The cited cases are verified; other modes are not certified."
       ],
-      "evidence": [],
-      "examples": [],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=ROUND(IMREAL(IMTANH(\"1+2i\")),6)",
+          "expected": "1.166736"
+        }
+      ],
       "sources": [
         "google"
       ],
-      "implementation": "Pure evaluator implementation with independent domain-specific golden cases",
-      "upstream": "Yes, bounded upstream function candidate",
-      "verification_cases": []
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "imtanh-01",
+          "mode": "real part",
+          "formula": "=ROUND(IMREAL(IMTANH(\"1+2i\")),6)",
+          "expected": "1.166736",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        },
+        {
+          "id": "imtanh-02",
+          "mode": "imaginary part",
+          "formula": "=ROUND(IMAGINARY(IMTANH(\"1+2i\")),6)",
+          "expected": "-0.243458",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Calculated with Python cmath."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "number",
+          "rule": "A complex number as text, such as \"1+2i\", or a number.",
+          "cases": [
+            "imtanh-01",
+            "imtanh-02"
+          ]
+        }
+      ]
     },
     {
       "name": "INDEX",
@@ -8536,7 +8832,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "INDEX(array, row_num, [column_num])",
-      "summary": "Select an entry by position",
+      "summary": "The value at a row and column of a range",
       "argument_modes": "Per-argument rules below cite 6 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -8995,6 +9291,64 @@
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
       "verification_cases": []
+    },
+    {
+      "name": "ISLEAPYEAR",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "ISLEAPYEAR(date)",
+      "summary": "1 when the year of a date is a leap year, otherwise 0",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=ISLEAPYEAR(DATE(2024,2,10))",
+          "expected": "1"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "isleapyear-01",
+          "mode": "2024",
+          "formula": "=ISLEAPYEAR(DATE(2024,2,10))",
+          "expected": "1",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "isleapyear-02",
+          "mode": "2023",
+          "formula": "=ISLEAPYEAR(DATE(2023,2,10))",
+          "expected": "0",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "date",
+          "rule": "Any date in it.",
+          "cases": [
+            "isleapyear-01",
+            "isleapyear-02"
+          ]
+        }
+      ]
     },
     {
       "name": "ISLOGICAL",
@@ -10421,7 +10775,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "MATCH(lookup_value, lookup_array, [match_type])",
-      "summary": "Find a matching position",
+      "summary": "The position of a value in a list",
       "argument_modes": "Per-argument rules below cite 9 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -10579,7 +10933,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "MAX(number1, [number2, …])",
-      "summary": "Largest numeric input",
+      "summary": "The largest number",
       "argument_modes": "Per-argument rules below cite 6 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -10968,7 +11322,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "MIN(number1, [number2, …])",
-      "summary": "Smallest numeric input",
+      "summary": "The smallest number",
       "argument_modes": "Per-argument rules below cite 5 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -11412,6 +11766,80 @@
       "table_modes": "Values of the row and of earlier columns, with sheet-engine coercion and error rules.",
       "table_evidence": [
         "compiled_formulas_agree_with_the_sheet_engine"
+      ]
+    },
+    {
+      "name": "MONTHS",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "MONTHS(start, end, type)",
+      "summary": "The months between two dates",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=MONTHS(DATE(2026,1,31),DATE(2026,3,30),0)",
+          "expected": "1"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "months-01",
+          "mode": "whole",
+          "formula": "=MONTHS(DATE(2026,1,31),DATE(2026,3,30),0)",
+          "expected": "1",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "months-02",
+          "mode": "calendar",
+          "formula": "=MONTHS(DATE(2026,1,31),DATE(2026,3,1),1)",
+          "expected": "2",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "start",
+          "rule": "The first date.",
+          "cases": [
+            "months-01",
+            "months-02"
+          ]
+        },
+        {
+          "name": "end",
+          "rule": "The second date. An earlier one gives a negative number.",
+          "cases": [
+            "months-01",
+            "months-02"
+          ]
+        },
+        {
+          "name": "type",
+          "rule": "0 counts whole months. 1 counts how many calendar months later the second date is.",
+          "cases": [
+            "months-01",
+            "months-02"
+          ]
+        }
       ]
     },
     {
@@ -12565,6 +12993,74 @@
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
       "verification_cases": []
+    },
+    {
+      "name": "PERCENTIF",
+      "category": "Statistical",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "PERCENTIF(range, criterion)",
+      "summary": "The part of the cells of a range that meet a criterion",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=PERCENTIF(C1:C4,\"beta\")",
+          "expected": "0.5"
+        }
+      ],
+      "sources": [
+        "google"
+      ],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "percentif-01",
+          "mode": "comparison",
+          "formula": "=PERCENTIF(A1:A4,\">1\")",
+          "expected": "0.75",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Hand-calculated from the shared fixture and the function definition."
+        },
+        {
+          "id": "percentif-02",
+          "mode": "text",
+          "formula": "=PERCENTIF(C1:C4,\"beta\")",
+          "expected": "0.5",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Hand-calculated from the shared fixture and the function definition."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "range",
+          "rule": "The cells to test. Empty cells count as cells.",
+          "cases": [
+            "percentif-01",
+            "percentif-02"
+          ]
+        },
+        {
+          "name": "criterion",
+          "rule": "A value, a comparison such as \">4\", or text with the wildcards * and ?.",
+          "cases": [
+            "percentif-01",
+            "percentif-02"
+          ]
+        }
+      ]
     },
     {
       "name": "PERCENTILE",
@@ -13847,13 +14343,71 @@
       "verification_cases": []
     },
     {
+      "name": "ROT13",
+      "category": "Text",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "ROT13(text)",
+      "summary": "Each letter moved 13 places in the alphabet; twice gives the text back",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=ROT13(C1)",
+          "expected": "nycun"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "rot13-01",
+          "mode": "from a cell",
+          "formula": "=ROT13(C1)",
+          "expected": "nycun",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Hand-calculated from the shared fixture and the function definition."
+        },
+        {
+          "id": "rot13-02",
+          "mode": "twice",
+          "formula": "=ROT13(ROT13(C4))",
+          "expected": "gamma",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Hand-calculated from the shared fixture and the function definition."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "text",
+          "rule": "Letters A to Z change; everything else stays.",
+          "cases": [
+            "rot13-01",
+            "rot13-02"
+          ]
+        }
+      ]
+    },
+    {
       "name": "ROUND",
       "category": "Math",
       "priority": "P0",
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "ROUND(number, num_digits)",
-      "summary": "Round to a decimal precision",
+      "summary": "Rounds a number to a number of decimal places",
       "argument_modes": "Per-argument rules below cite 7 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -14617,7 +15171,7 @@
       "sheet_status": "registered",
       "table_status": "not_supported",
       "signature": null,
-      "summary": "Compatibility inventory entry; usage has not been reviewed in Alephgrid.",
+      "summary": "The number of a sheet, from 1",
       "argument_modes": "Not reviewed.",
       "limitations": [
         "Spreadsheet-style references to DuckDB tables are not supported.",
@@ -15058,25 +15612,72 @@
     },
     {
       "name": "SPARKLINE",
-      "category": "Google",
-      "priority": "P2",
-      "sheet_status": "not_available",
+      "category": "Other",
+      "priority": "P1",
+      "sheet_status": "registered",
       "table_status": "not_supported",
-      "signature": null,
-      "summary": "Not available: add a chart instead.",
-      "argument_modes": "Not reviewed.",
+      "signature": "SPARKLINE(range, [options])",
+      "summary": "A small line, columns or wins and losses drawn in the cell",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
+        "It draws only when it is the whole formula of a cell.",
+        "Colours are those of the sheet. Options that set the scale are refused.",
         "Spreadsheet-style references to DuckDB tables are not supported.",
-        "Registry recognition is not a full Excel/Sheets compatibility guarantee."
+        "The cited cases are verified; other modes are not certified."
       ],
-      "evidence": [],
-      "examples": [],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=SPARKLINE(A1:A4)",
+          "expected": ""
+        }
+      ],
       "sources": [
         "google"
       ],
-      "implementation": "Recognized by the vendored engine, which always answers with an error that says why",
-      "upstream": "Not proposed: a decision of Alephgrid, not a defect",
-      "verification_cases": []
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "sparkline-01",
+          "mode": "the cell shows only the drawing",
+          "formula": "=SPARKLINE(A1:A4)",
+          "expected": "",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "The rule of the function in docs/SHEET_TOOLS.md."
+        },
+        {
+          "id": "sparkline-02",
+          "mode": "columns",
+          "formula": "=SPARKLINE(A1:A4,{\"charttype\",\"column\"})",
+          "expected": "",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "The rule of the function in docs/SHEET_TOOLS.md."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "range",
+          "rule": "One row or one column of at most 500 cells, on any sheet.",
+          "cases": [
+            "sparkline-01",
+            "sparkline-02"
+          ]
+        },
+        {
+          "name": "options",
+          "rule": "{\"charttype\",\"line\"}, {\"charttype\",\"column\"} or {\"charttype\",\"winloss\"}, written in the formula. A line without it.",
+          "cases": [
+            "sparkline-02"
+          ]
+        }
+      ]
     },
     {
       "name": "SPLIT",
@@ -15561,7 +16162,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "SUM(number1, [number2, …])",
-      "summary": "Add numeric inputs",
+      "summary": "Adds numbers",
       "argument_modes": "Per-argument rules below cite 7 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -15692,7 +16293,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "SUMIF(range, criteria, [sum_range])",
-      "summary": "Sum values selected by one condition",
+      "summary": "Adds the values that meet a condition",
       "argument_modes": "Per-argument rules below cite 7 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee."
@@ -15827,7 +16428,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "SUMIFS(sum_range, criteria_range1, criteria1, …)",
-      "summary": "Sum values selected by multiple conditions",
+      "summary": "Adds the values that meet all of several conditions",
       "argument_modes": "Per-argument rules below cite 6 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee.",
@@ -18223,7 +18824,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "VLOOKUP(lookup_value, table_array, column_index, [approximate])",
-      "summary": "Find a key in the first column",
+      "summary": "Finds a value in the first column and returns another column of its row",
       "argument_modes": "Per-argument rules below cite 10 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee.",
@@ -18528,6 +19129,138 @@
       "verification_cases": []
     },
     {
+      "name": "WEEKS",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "WEEKS(start, end, type)",
+      "summary": "The weeks between two dates",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=WEEKS(DATE(2026,1,1),DATE(2026,1,20),0)",
+          "expected": "2"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "weeks-01",
+          "mode": "whole",
+          "formula": "=WEEKS(DATE(2026,1,1),DATE(2026,1,20),0)",
+          "expected": "2",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "weeks-02",
+          "mode": "calendar",
+          "formula": "=WEEKS(DATE(2026,1,4),DATE(2026,1,5),1)",
+          "expected": "1",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "start",
+          "rule": "The first date.",
+          "cases": [
+            "weeks-01",
+            "weeks-02"
+          ]
+        },
+        {
+          "name": "end",
+          "rule": "The second date. An earlier one gives a negative number.",
+          "cases": [
+            "weeks-01",
+            "weeks-02"
+          ]
+        },
+        {
+          "name": "type",
+          "rule": "0 counts whole weeks. 1 counts how many calendar weeks later the second date is, from Monday.",
+          "cases": [
+            "weeks-01",
+            "weeks-02"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "WEEKSINYEAR",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "WEEKSINYEAR(date)",
+      "summary": "How many ISO weeks the year of a date has, 52 or 53",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=WEEKSINYEAR(DATE(2026,2,10))",
+          "expected": "53"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "weeksinyear-01",
+          "mode": "2026",
+          "formula": "=WEEKSINYEAR(DATE(2026,2,10))",
+          "expected": "53",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "weeksinyear-02",
+          "mode": "2025",
+          "formula": "=WEEKSINYEAR(DATE(2025,2,10))",
+          "expected": "52",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "date",
+          "rule": "Any date in it.",
+          "cases": [
+            "weeksinyear-01",
+            "weeksinyear-02"
+          ]
+        }
+      ]
+    },
+    {
       "name": "WEIBULL",
       "category": "Statistical",
       "priority": "P2",
@@ -18820,7 +19553,7 @@
       "sheet_status": "registered",
       "table_status": "supported",
       "signature": "XLOOKUP(lookup_value, lookup_array, return_array, [if_not_found], [match_mode], [search_mode])",
-      "summary": "Return a corresponding value for a key",
+      "summary": "Finds a value in one range and returns what stands beside it in another",
       "argument_modes": "Per-argument rules below cite 14 verified cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
       "limitations": [
         "Registry recognition is not a full Excel/Sheets compatibility guarantee.",
@@ -19397,6 +20130,80 @@
       "implementation": "Reuse IronCalc in sheets; verify arguments/errors and publish compatibility tests",
       "upstream": "No new function needed; contribute reproduced semantic/performance fixes",
       "verification_cases": []
+    },
+    {
+      "name": "YEARS",
+      "category": "Date",
+      "priority": "P1",
+      "sheet_status": "registered",
+      "table_status": "not_supported",
+      "signature": "YEARS(start, end, type)",
+      "summary": "The years between two dates",
+      "argument_modes": "Per-argument rules below cite 2 hand-checked cases. Inputs and modes not listed remain uncertified; this is not a full Excel or Sheets compatibility claim.",
+      "limitations": [
+        "Spreadsheet-style references to DuckDB tables are not supported.",
+        "The cited cases are verified; other modes are not certified."
+      ],
+      "evidence": [
+        "certification_cases_match_independent_expectations"
+      ],
+      "examples": [
+        {
+          "formula": "=YEARS(DATE(2020,6,15),DATE(2026,6,14),0)",
+          "expected": "5"
+        }
+      ],
+      "sources": [],
+      "implementation": "Added to the vendored engine; cases in function_cases.jsonl",
+      "upstream": "Candidate; not submitted",
+      "verification_cases": [
+        {
+          "id": "years-01",
+          "mode": "whole",
+          "formula": "=YEARS(DATE(2020,6,15),DATE(2026,6,14),0)",
+          "expected": "5",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        },
+        {
+          "id": "years-02",
+          "mode": "calendar",
+          "formula": "=YEARS(DATE(2020,12,31),DATE(2021,1,1),1)",
+          "expected": "1",
+          "status": "verified",
+          "note": "",
+          "group": "modes",
+          "oracle": "Counted on the calendar."
+        }
+      ],
+      "arguments": [
+        {
+          "name": "start",
+          "rule": "The first date.",
+          "cases": [
+            "years-01",
+            "years-02"
+          ]
+        },
+        {
+          "name": "end",
+          "rule": "The second date. An earlier one gives a negative number.",
+          "cases": [
+            "years-01",
+            "years-02"
+          ]
+        },
+        {
+          "name": "type",
+          "rule": "0 counts whole years. 1 counts how many calendar years later the second date is.",
+          "cases": [
+            "years-01",
+            "years-02"
+          ]
+        }
+      ]
     },
     {
       "name": "YIELD",

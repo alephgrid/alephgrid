@@ -300,3 +300,35 @@ fn test_german_locale() {
     let locale = get_locale("de").expect("");
     assert_eq!(format_number(1234.56, "General", locale).text, "1234,56");
 }
+
+/// Alephgrid patch: a half is rounded away from zero, by the number as it is written.
+#[test]
+fn halves_are_rounded_away_from_zero() {
+    let locale = crate::locale::get_locale("en").unwrap();
+    for (value, format, want) in [
+        (735_416.5, "#,##0", "735,417"),
+        (735_417.5, "#,##0", "735,418"),
+        (-735_416.5, "#,##0", "-735,417"),
+        (0.5, "0", "1"),
+        (2.5, "0", "3"),
+        (0.4999, "0", "0"),
+        (-0.4, "0", "0"),
+        (-1.0, "0", "-1"),
+        (-0.01, "0.00", "-0.01"),
+        (-0.004, "0.00", "0.00"),
+        (1.005, "0.00", "1.01"),
+        (0.045, "0.00", "0.05"),
+        (0.125, "0.00", "0.13"),
+        (0.999, "0.00", "1.00"),
+        (9.995, "0.00", "10.00"),
+        (99.95, "#,##0.0", "100.0"),
+        (0.285, "0%", "29%"),
+        (0.001, "0.00", "0.00"),
+        (0.0, "#,##0.00", "0.00"),
+        (1_234_567_890_123_456.0, "0", "1234567890123456"),
+        (1_234.5678, "#,##0.0000", "1,234.5678"),
+    ] {
+        let shown = crate::formatter::format::format_number(value, format, locale).text;
+        assert_eq!(shown, want, "{value} as {format}");
+    }
+}

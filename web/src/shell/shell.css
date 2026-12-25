@@ -113,9 +113,20 @@
 .cell-ref { padding-top: 1px; }
 .cell-ref:hover { background: var(--hover); }
 .cell-ref:focus-visible { outline-offset: -2px; }
-.fx { display: grid; place-items: center; flex: none; width: 36px; border-right: 1px solid var(--line); color: var(--text-2); }
+.fx { display: grid; place-items: center; flex: none; width: 36px; padding: 0; border: 0; border-right: 1px solid var(--line); background: none; color: var(--text-2); cursor: pointer; }
+.fx:hover { background: var(--hover); color: var(--text); }
+.fx:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .formula-field { position: relative; display: flex; align-items: center; flex: 1; min-width: 0; }
-.formula-input { flex: 1; min-width: 0; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text); font: 400 var(--text-md)/1 var(--font-mono); }
+.formula-input { flex: 1; min-width: 0; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text); font: 400 var(--text-md)/calc(var(--bar-h) - 1px) var(--font-mono); resize: none; overflow: hidden; white-space: pre; }
+/* Opened: several lines of a long formula or text. */
+.formula-bar.open { height: 112px; }
+.formula-bar.open .name-box { height: calc(var(--bar-h) - 1px); }
+.formula-bar.open .fx { place-items: start center; padding-top: 9px; }
+.formula-bar.open .formula-input { padding-block: 8px; line-height: 20px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.formula-open { flex: none; align-self: flex-start; width: 32px; height: calc(var(--bar-h) - 1px); border-radius: 0; }
+.formula-open .icon { transition: none; }
+.formula-bar.open .formula-open .icon { transform: rotate(180deg); }
+.formula-open:focus-visible { outline-offset: -2px; }
 .formula-input:focus, .name-input:focus { outline: none; box-shadow: inset 0 0 0 2px var(--focus); }
 .name-input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--danger); }
 .formula-field .reference-legend { margin: 0 12px; }
@@ -133,6 +144,8 @@
   .workbook-body:has([data-panel="trace"]) { flex-direction: column; }
 }
 @media (max-width: 900px) {
+  /* The row of menus scrolls, which would cut a ring around an item. */
+  .menubar-item:focus-visible { outline-offset: -2px; }
   .right-panel { position: absolute; z-index: 20; top: 0; bottom: 0; right: 0; width: min(var(--panel-w), 100%); box-shadow: var(--shadow); }
   /* The Chart panel goes under the grid: the chart it edits stays in view. */
   .workbook-body:has([data-panel="chart"]) { flex-direction: column; }
@@ -207,7 +220,14 @@
 .menu-item.danger:not(:disabled, [aria-disabled="true"]) { color: var(--danger); }
 .menu-hint { position: relative; top: 1px; color: var(--text-3); font-size: var(--text-sm); }
 /* A shortcut, as opposed to words about the item. */
-.menu-key { font: 400 11px/1 var(--font-mono); }
+.menu-key { font: 400 var(--text-sm)/1 var(--font-ui); }
+/* The arrow of an item with a menu beside it, and that menu: over the first one. */
+.menu-more { display: flex; align-items: center; gap: 8px; margin-right: -4px; color: var(--text-3); font-size: var(--text-sm); }
+.menu-more .icon { transform: rotate(-90deg); }
+.menu-item[aria-expanded="true"] { background: var(--hover); }
+.menu-side { z-index: 51; }
+/* Longer than the room under its button: it scrolls, and its end fades. */
+.menu-hang { overscroll-behavior: contain; }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--float-line); }
 .menu-note { padding: 0 10px 6px; color: var(--text-3); font-size: var(--text-sm); line-height: 16px; }
 .menu-lead .menu-note { padding-left: 34px; }
@@ -223,11 +243,13 @@
 .menu-lead-icon { position: absolute; left: 10px; top: 0; bottom: 0; display: flex; align-items: center; color: var(--text-2); }
 .menu-item[aria-checked="true"] .menu-lead-icon, .menu-item[aria-selected="true"] .menu-lead-icon, .menu-tick { color: var(--accent-strong); }
 /* The tick is drawn as an icon; its character stays for assistive technology. */
+.menu-box { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; width: 14px; height: 14px; border: 1px solid var(--control-line); border-radius: 3px; }
+.menu-item[aria-checked="true"] .menu-box { border-color: currentColor; }
 .menu-tick-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
 .swatches { min-width: 0; width: 196px; }
-.swatch-grid { display: grid; grid-template-columns: repeat(6, 22px); justify-content: space-between; gap: 6px; padding: 8px 10px; }
-.swatch { width: 22px; height: 22px; padding: 0; border: 0; border-radius: var(--radius); background: var(--swatch); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; }
+.swatch-grid { display: grid; grid-template-columns: repeat(6, 24px); justify-content: space-between; gap: 6px 5px; padding: 8px 10px; }
+.swatch { width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius); background: var(--swatch); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent); cursor: pointer; }
 .swatch[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--float), 0 0 0 4px var(--accent); }
 .swatch-more { position: relative; }
 .swatch-input { position: absolute; left: 10px; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }

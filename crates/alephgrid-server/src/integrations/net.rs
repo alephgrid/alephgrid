@@ -55,7 +55,8 @@ pub fn host_port(what: &str, url: &str) -> Result<(String, u16, bool)> {
     Ok((host.to_ascii_lowercase(), port, https))
 }
 
-/// Check `url` (an owner's or the operator's) and resolve it once.
+/// Check `url` (an owner's or the operator's) and resolve it once. Looking a name up says
+/// something about the server's network: a handler checks the caller's role first.
 pub async fn check(what: &str, url: &str) -> Result<Target> {
     let allow = ALLOW_PRIVATE.load(Ordering::Relaxed);
     let (host, port, https) = host_port(what, url)?;
@@ -68,8 +69,9 @@ pub async fn check(what: &str, url: &str) -> Result<Target> {
     };
     let addr = *addrs.first().ok_or_else(|| bad(format!("{what} host {host} does not resolve")))?;
     if !allow {
-        if let Some(a) = addrs.iter().find(|a| crate::auth::oauth::forbidden_ip(a.ip())) {
-            bail!(bad(format!("{what} host {host} is a private, loopback or link-local address ({}); an operator allows these with --allow-private-integration-endpoints", a.ip())));
+        // The address is not named: what an internal name resolves to is not for the caller.
+        if addrs.iter().any(|a| crate::auth::oauth::forbidden_ip(a.ip())) {
+            bail!(bad(format!("{what} host {host} is a private, loopback or link-local address; an operator allows these with --allow-private-integration-endpoints")));
         }
     }
     Ok(Target { url: url.to_string(), host, addr })
@@ -96,6 +98,11 @@ pub async fn capped(mut r: reqwest::Response) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// A failed request in words, without its URL: a webhook's URL is its secret.
+fn unreachable(what: &str, e: reqwest::Error) -> anyhow::Error {
+    anyhow!("{what} unreachable: {:#}", anyhow::Error::new(e.without_url()))
+}
+
 /// POST `body` (JSON) to a checked URL with extra headers; the status and the body read back.
 pub async fn post_json(what: &str, url: &str, headers: &[(String, String)], body: &[u8], timeout: Duration) -> Result<(u16, Vec<u8>)> {
     let t = check(what, url).await?;
@@ -103,7 +110,7 @@ pub async fn post_json(what: &str, url: &str, headers: &[(String, String)], body
     for (k, v) in headers {
         req = req.header(k.as_str(), v.as_str());
     }
-    let res = req.send().await.map_err(|e| anyhow!("{what} unreachable: {e}"))?;
+    let res = req.send().await.map_err(|e| unreachable(what, e))?;
     let status = res.status().as_u16();
     Ok((status, capped(res).await.unwrap_or_default()))
 }
@@ -111,7 +118,7 @@ pub async fn post_json(what: &str, url: &str, headers: &[(String, String)], body
 /// GET JSON from a checked URL.
 pub async fn get_json(what: &str, url: &str, timeout: Duration) -> Result<serde_json::Value> {
     let t = check(what, url).await?;
-    let res = client(&t, timeout)?.get(&t.url).header("accept", "application/json").send().await.map_err(|e| anyhow!("{what} unreachable: {e}"))?;
+    let res = client(&t, timeout)?.get(&t.url).header("accept", "application/json").send().await.map_err(|e| unreachable(what, e))?;
     if !res.status().is_success() {
         bail!("{what} answered {}", res.status());
     }
@@ -140,6 +147,26 @@ mod tests {
         assert!(host_port("x", "https://user@evil.example/").is_err());
         assert!(host_port("x", "ftp://a.example/").is_err());
         assert!(host_port("x", "https:///nohost").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_does_not_quote_the_url() {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let t = Target { url: format!("http://127.0.0.1:{port}/services/T0/B0/s3cret"), host: "127.0.0.1".into(), addr: ([127, 0, 0, 1], port).into() };
+        let e = client(&t, Duration::from_secs(2)).unwrap().post(&t.url).send().await.unwrap_err();
+        assert!(e.to_string().contains("s3cret"), "reqwest quotes it: {e}");
+        let said = format!("{:#}", unreachable("Slack", e));
+        assert!(said.starts_with("Slack unreachable") && !said.contains("s3cret"), "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_address_is_not_named() {
+        if ALLOW_PRIVATE.load(Ordering::Relaxed) {
+            return;
+        }
+        let e = check("the URL", "https://localhost/x").await.unwrap_err().to_string();
+        assert!(e.contains("private, loopback or link-local") && !e.contains("127.0.0.1") && !e.contains("::1"), "{e}");
     }
 
     #[test]

@@ -6,13 +6,15 @@
 import { agentsDialog } from "./agents";
 import { api, type Me, type SpaceListing } from "./api";
 import { membersDialog } from "./account";
+import { linksPart } from "./sharelinks";
 import { rulesDialog } from "./policy";
 import { scorecardsDialog, trustDialog } from "./trust";
-import { el, openModal, toast, toastError } from "./ui";
+import { dialogParts, el, openModal, toast, toastError } from "./ui";
 
-const ROLE: Record<string, string> = { viewer: "can view", auditor: "can view and export evidence", editor: "can edit", owner: "owns the space" };
+const ROLE: Record<string, string> = { owner: "Owner", editor: "Can edit", commenter: "Can view and comment", viewer: "Can view", auditor: "Can view and export evidence" };
 /** The same roles, said to the person themselves ("You own the space"). */
-const YOU: Record<string, string> = { ...ROLE, owner: "own the space" };
+const YOU: Record<string, string> = { viewer: "can view", commenter: "can view and comment", auditor: "can view and export evidence", editor: "can edit", owner: "own the space" };
+const RANK = Object.keys(ROLE);
 
 export async function shareDialog(workbook: { id: string; name: string; space: string }, history: () => void): Promise<void> {
   let me: Me | null = null, space: SpaceListing | undefined;
@@ -27,22 +29,21 @@ export async function shareDialog(workbook: { id: string; name: string; space: s
   });
   const who = el("div", { class: "share-who" });
   const actions = el("div", { class: "dialog-actions share-actions" });
-  const close = el("button", { class: "btn", type: "button" }, "Done");
-  const dialog = el("div", { class: "dialog share-dialog" },
-    el("h2", {}, `Share “${workbook.name}”`),
-    el("p", { class: "dialog-lede" }, space ? `It belongs to the space “${space.name}”: everyone with a role there can open it, as that role allows. You ${YOU[space.role] ?? space.role}.` : "It belongs to a space you can open."),
-    el("div", { class: "share-link" }, linkBox, copy),
-    who, actions, el("div", { class: "dialog-actions" }, close));
+  const close = el("button", { class: "btn", type: "button" }, "Close");
+  const dialog = el("div", { class: "dialog sheet-dialog share-dialog" }, ...dialogParts(`Share “${workbook.name}”`, [
+    el("p", { class: "dialog-lede" }, space ? `Everyone in the space “${space.name}” can open this workbook. You ${YOU[space.role] ?? space.role}.` : "It belongs to a space you can open."),
+    el("label", { class: "field" }, el("span", {}, me?.kind === "local" ? "Address on this computer" : "Link for people with access"), el("span", { class: "share-link" }, linkBox, copy)),
+    who, actions], [close], () => modal.close()));
   const modal = openModal(dialog, () => modal.close());
   close.addEventListener("click", () => modal.close());
   linkBox.focus();
 
   if (me?.kind === "local") {
     who.append(el("p", { class: "notice", role: "note" },
-      "This server runs without sign-in, so only this computer can open the link. To work with others, run it with --auth accounts and invite them. Agents can connect below; they read and propose changes for you to sign off."));
+      "This workbook is on this computer only. To share it, export a file, or set up a team server (start it with --auth accounts). Agents on this computer can connect below."));
   } else if (space) {
     try {
-      const members = await api.spaceMembers(space.id);
+      const members = (await api.spaceMembers(space.id)).sort((a, b) => RANK.indexOf(a.role) - RANK.indexOf(b.role));
       who.append(el("h3", {}, "Who has access"),
         members.length
           ? el("ul", { class: "share-members", "aria-label": "Members" }, ...members.map((m) => el("li", {},
@@ -52,6 +53,7 @@ export async function shareDialog(workbook: { id: string; name: string; space: s
     } catch (e) { who.append(el("p", { class: "dialog-error" }, (e as Error).message)); }
   }
   const owner = space?.role === "owner";
+  if (space && owner && me?.kind === "user") who.append(linksPart(workbook.id));
   if (space && owner && me?.kind !== "local") {
     actions.append(el("button", { class: "btn", type: "button", onclick: () => { modal.close(); membersDialog(space!, () => {}); } }, "Manage members…"));
   }

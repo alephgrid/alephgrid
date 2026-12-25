@@ -1,0 +1,28 @@
+/* The sort dialog and the colours of the filter popup. */
+.dialog.sort-dialog { width: min(768px, calc(100vw - 32px)); max-width: none; }
+.sort-options { display: flex; flex-wrap: wrap; gap: 4px 24px; }
+.sort-levels { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.sort-level { display: grid; grid-template-columns: 56px minmax(0, 1.2fr) minmax(0, .8fr) minmax(0, 1.6fr) auto; gap: 8px; align-items: center; }
+.sort-level-table { grid-template-columns: 56px minmax(0, 1fr) minmax(0, 1fr) auto; }
+.sort-by { color: var(--text-2); font-size: var(--text-sm); }
+.sort-order { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.sort-color { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 8px; align-items: center; min-width: 0; }
+.sort-order:has(.sort-color) { grid-auto-flow: row; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); }
+.sort-moves { display: flex; gap: 0; }
+.sort-dialog .sort-add { justify-self: start; align-self: flex-start; height: var(--control-h); min-height: 0; padding-block: 0; }
+.swatch-chip.fc-none { border-style: dashed; background: transparent; }
+.fp-colors { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.fc-of { display: block; margin-bottom: 6px; color: var(--text-2); font-size: 12px; }
+.fc-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 96px; overflow: auto; margin: -2px; padding: 2px; }
+.fc-chip { height: 28px; max-width: 100%; padding: 2px 8px 0; gap: 6px; font-weight: 400; }
+.fc-chip .swatch-chip { flex: none; margin-top: -2px; }
+.fc-chip > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fc-chip[aria-pressed="true"] { border-color: var(--accent-line); background: var(--accent-tint); color: var(--accent-strong); }
+.find-bar .find-pattern { font-family: var(--font-mono); font-size: 12px; }
+@media (max-width: 640px) {
+  .sort-level { grid-template-columns: minmax(0, 1fr) auto; }
+  .sort-level > :not(.sort-moves) { grid-column: 1; }
+  .sort-moves { grid-column: 2; grid-row: 1; }
+}
+/* The menu of a colour opens from the popup, so it goes over it. */
+.filter-popup ~ .menu { z-index: 61; }

@@ -1,4 +1,4 @@
-use crate::functions::{extra::Shape, Function};
+use crate::functions::{extra::Shape, ExtraFunction, Function};
 
 use super::Node;
 
@@ -1716,6 +1716,17 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
 // Returns the type of the result (Scalar, Array or Range) depending on the arguments
 fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
     match kind {
+        Function::Extra(ExtraFunction::Union) if args.len() == 1 => {
+            run_static_analysis_on_node(&args[0])
+        }
+        // With one cell, the cells in common are that cell or an error
+        Function::Extra(ExtraFunction::Intersect) => {
+            if args.iter().any(|a| matches!(a, Node::ReferenceKind { .. })) {
+                StaticResult::Scalar
+            } else {
+                StaticResult::Unknown
+            }
+        }
         Function::Extra(extra) => match extra.shape() {
             Shape::One => StaticResult::Scalar,
             Shape::Arguments(from) => scalar_arguments(args.get(from..).unwrap_or_default()),

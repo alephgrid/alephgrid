@@ -9,12 +9,13 @@ import { withStepUp } from "./agents";
 import { api, downloadFile, seg } from "./api";
 import { checkLog } from "./logcheck";
 import { readOnly } from "./roles";
-import { changesetApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type DecidedItem, type InboxItem, type RevertPlanView, type RunPlan, type SourceEvidence, type SourceWrite } from "./changesets";
+import { features } from "./features";
+import { changesetApi, mentionApi, moveText, showAmount, type BatchOutcome, type BatchResult, type ChangesetPolicy, type ChangesetView, type DecidedItem, type InboxItem, type RevertPlanView, type RunPlan, type SourceEvidence, type SourceWrite } from "./changesets";
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
-import { personName, shortDay, shortStamp as stamp } from "./format";
-import type { CellConflict, ExposureLine, Premise, TableChange } from "./protocol";
+import { columnLetter, personName, shortDay, shortStamp as stamp } from "./format";
+import type { CellConflict, ExposureLine, MentionNotice, Premise, TableChange } from "./protocol";
 import { brandMark, icon, type IconName } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -684,7 +685,7 @@ export async function reviewPage(app: HTMLElement, workbook: string, id: string,
       const d = page.querySelector<HTMLDetailsElement>(`details[data-fold="${id}"]`);
       if (!d) return;
       d.open = true;
-      d.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      d.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
       d.querySelector<HTMLElement>("summary")?.focus();
     };
     // Under the title: how it is approved, then only what needs a look; one calm line when nothing does.
@@ -831,19 +832,46 @@ function rail(active: "review" | "workbooks", navigate: Navigate): HTMLElement {
     onclick: (e: MouseEvent) => { e.preventDefault(); navigate(href); } }, el("span", { class: "nav-icon" }, icon(glyph)), el("span", { class: "nav-label" }, label));
   return el("aside", { class: "sidebar" },
     el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
-    el("nav", { class: "nav nav-review", "aria-label": "Review" }, item("/review", "Review", "review", active === "review")),
+    features().review ? el("nav", { class: "nav nav-review", "aria-label": "Review" }, item("/review", "Review", "review", active === "review"))
+      : el("nav", { class: "nav nav-review", "aria-label": "Mentions" }, item("/review?show=mentions", "Mentions", "comment", active === "review")),
     el("nav", { class: "nav", "aria-label": "Library" }, item("/", "All workbooks", "home", active === "workbooks")));
+}
+
+/** Comments that name this person or are for them: where, by whom, and whether they looked. */
+function mentionsSection(list: MentionNotice[], navigate: Navigate, again: () => void): HTMLElement {
+  const go = (m: MentionNotice) => { void mentionApi.seen(m.comment).catch(() => {}); navigate(`/w/${encodeURIComponent(m.workbook)}?on=${m.sheet}&cell=${columnLetter(m.column)}${m.row + 1}&comments=1`); };
+  const unseen = list.filter((m) => !m.seen);
+  return el("section", { "aria-label": "Mentions" },
+    unseen.length > 1 ? el("div", { class: "inbox-toolbar" }, el("button", { class: "btn", type: "button", onclick: () => void mentionApi.seen().then(again, toastError) }, "Mark all as read")) : null,
+    list.length ? el("div", { class: "inbox-list", role: "list" }, ...list.map((m) => el("div", { class: "inbox-item inbox-item-plain", role: "listitem" },
+      el("button", { class: "inbox-row mention-row", type: "button", onclick: () => go(m) }, el("span", { class: "nav-icon", "aria-hidden": "true" }, icon("comment")),
+        el("span", { class: "inbox-body" },
+          el("span", { class: "inbox-title" }, el(m.seen ? "span" : "strong", {}, m.assigned ? `${m.author} assigned you a comment` : `${m.author} mentioned you`)),
+          el("span", { class: "inbox-what muted" }, el("span", {}, `${m.workbook_name} · ${columnLetter(m.column)}${m.row + 1}`))),
+        el("span", { class: "inbox-flag" }, m.seen ? "" : "New"), el("span", { class: "muted inbox-age" }, ago(m.at))))))
+      : el("div", { class: "inbox-empty" }, el("p", {}, el("strong", {}, "Nobody has mentioned you")), el("p", { class: "muted" }, "Comments that name you or are assigned to you are listed here.")));
 }
 
 /** `/review`: changes waiting for this person's decision, newest first. Select several to
  *  approve them in one sign-off. */
 export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<void> {
-  const showDecided = new URLSearchParams(location.search).get("show") === "decided";
-  const [items, decided]: [InboxItem[], DecidedItem[]] = await Promise.all([changesetApi.inbox(), showDecided ? changesetApi.decided() : Promise.resolve([])]);
+  // Without the review group only the comments that name this person are shown.
+  if (!features().review) {
+    const mentions = await mentionApi.list();
+    document.title = "Mentions · Alephgrid";
+    app.replaceChildren(el("div", { class: "home-layout" }, rail("review", navigate), el("main", { class: "inbox", "aria-label": "Mentions" },
+      el("header", { class: "inbox-head" }, el("h1", {}, "Mentions"), el("p", { class: "muted" }, "Comments that name you or are assigned to you.")),
+      mentionsSection(mentions, navigate, () => void inboxPage(app, navigate)))));
+    return;
+  }
+  const show = new URLSearchParams(location.search).get("show"), showDecided = show === "decided", showMentions = show === "mentions";
+  const [items, decided, mentions]: [InboxItem[], DecidedItem[], MentionNotice[]] = await Promise.all([changesetApi.inbox(), showDecided ? changesetApi.decided() : Promise.resolve([]), mentionApi.list().catch(() => [])]);
+  const unseen = mentions.filter((m) => !m.seen).length;
   const tab = (href: string, label: string, on: boolean) => el("a", { class: `inbox-tab${on ? " active" : ""}`, href, "aria-current": on ? "page" : false,
     onclick: (e: MouseEvent) => { e.preventDefault(); navigate(href); } }, label);
   const tabs = el("nav", { class: "inbox-tabs", "aria-label": "Changes" },
-    tab("/review", `Waiting for you · ${items.length}`, !showDecided), tab("/review?show=decided", "Decided", showDecided));
+    tab("/review", `Waiting for you · ${items.length}`, !showDecided && !showMentions), tab("/review?show=decided", "Decided", showDecided),
+    mentions.length || showMentions ? tab("/review?show=mentions", unseen ? `Mentions · ${unseen}` : "Mentions", showMentions) : null);
   const decidedSection = () => el("section", { "aria-label": "Decided" },
     decided.length ? el("div", { class: "inbox-list", role: "list" }, ...decided.map((d) => el("div", { class: "inbox-item inbox-item-plain", role: "listitem" },
       el("a", { class: "inbox-row", href: `/review/${encodeURIComponent(d.workbook)}/${encodeURIComponent(d.changeset)}`,
@@ -904,16 +932,16 @@ export async function inboxPage(app: HTMLElement, navigate: Navigate): Promise<v
   const page = el("main", { class: "inbox", "aria-label": "Review" },
     el("header", { class: "inbox-head" },
       el("h1", {}, "Review"),
-      el("p", { class: "muted" }, "Agents propose; nothing changes until a person signs off here.")),
+      el("p", { class: "muted" }, "Changes by agents that need your approval.")),
     tabs,
-    showDecided ? decidedSection() : el("section", { "aria-label": "Needs your review" },
+    showMentions ? mentionsSection(mentions, navigate, () => void inboxPage(app, navigate)) : showDecided ? decidedSection() : el("section", { "aria-label": "Needs your review" },
       rows.length ? el("div", { class: "inbox-toolbar" },
         el("label", { class: "inbox-select-all" }, selectAll, el("span", { class: "eyebrow" }, "Select all")),
         approveSelected) : null,
       rows.length ? el("div", { class: "inbox-list", role: "list" }, ...rows.map((r) => r.item))
         : el("div", { class: "inbox-empty" },
           el("p", {}, el("strong", {}, "Nothing is waiting for your review")),
-          el("p", { class: "muted" }, "When a connected agent proposes a change, it appears here as a redline. To connect one, open a space's menu on the workbooks page and choose Agent connections."),
+          el("p", { class: "muted" }, "When a connected agent proposes a change, it appears here, with the old and new values side by side. To connect one, open a space's menu on the workbooks page and choose Agent connections."),
           el("button", { class: "btn", type: "button", onclick: () => navigate("/") }, "Go to workbooks"))));
   app.replaceChildren(el("div", { class: "home-layout" }, rail("review", navigate), page));
   let at = -1;

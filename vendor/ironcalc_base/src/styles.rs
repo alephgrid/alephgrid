@@ -302,6 +302,27 @@ impl Styles {
             .ok()
             .and_then(|index| self.cell_xfs[index as usize].alignment.clone());
 
+        // Alephgrid patch: indent, rotation and shrink to fit are kept with the font, and follow
+        // the alignment.
+        let font_id = {
+            let chosen = if record.apply_font { record.font_id } else { current.font_id };
+            let aligned = if record.apply_alignment { record.font_id } else { current.font_id };
+            match (self.fonts.get(chosen as usize), self.fonts.get(aligned as usize)) {
+                (Some(font), Some(as_in)) => {
+                    let mut font = font.clone();
+                    font.align_as(as_in);
+                    match self.fonts.iter().position(|f| *f == font) {
+                        Some(at) if self.fonts.get(chosen as usize) != Some(&font) => at as i32,
+                        Some(_) => chosen,
+                        None => {
+                            self.fonts.push(font);
+                            self.fonts.len() as i32 - 1
+                        }
+                    }
+                }
+                _ => chosen,
+            }
+        };
         let new_xf = CellXfs {
             xf_id,
             num_fmt_id: if record.apply_number_format {
@@ -309,11 +330,7 @@ impl Styles {
             } else {
                 current.num_fmt_id
             },
-            font_id: if record.apply_font {
-                record.font_id
-            } else {
-                current.font_id
-            },
+            font_id,
             fill_id: if record.apply_fill {
                 record.fill_id
             } else {

@@ -6,7 +6,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, menuItem } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -51,7 +51,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.keyboard.press("ArrowDown");
     for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowDown");
     await menus.getByRole("button", { name: "Format", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Currency: $1,234.56" }).click();
+    await (await menuItem(page, "Currency: $1,234.56")).click();
     await expect.poll(() => shown(page, 1, 1)).toBe("$125.00");
 
     // Find: two cells say West.
@@ -67,7 +67,7 @@ for (const theme of ["light", "dark"] as const) {
     await page.keyboard.press("Shift+ArrowRight");
     for (let i = 0; i < 5; i++) await page.keyboard.press("Shift+ArrowDown");
     await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
-    await page.getByRole("menuitem", { name: "Sort below the header row by A, A → Z" }).click();
+    await (await menuItem(page, "Sort below the header row by A, A to Z")).click();
     await expect.poll(() => shown(page, 1, 0)).toBe("East");
     await expect.poll(() => shown(page, 5, 0)).toBe("West");
     await expect.poll(() => shown(page, 1, 1)).toBe("$50.00");
@@ -90,7 +90,7 @@ for (const theme of ["light", "dark"] as const) {
     // Freeze the header row.
     await page.keyboard.press("ControlOrMeta+Home");
     await menus.getByRole("button", { name: "View", exact: true }).click();
-    await page.getByRole("menuitem", { name: /^Freeze rows 1–1/ }).click();
+    await (await menuItem(page, /^Freeze rows 1–1/)).click();
     await expect.poll(async () => (await ws.call("sheet_layout", { sheet: 0 })).frozen_rows).toBe(1);
 
     // Chart the data.
@@ -105,7 +105,7 @@ for (const theme of ["light", "dark"] as const) {
 
     // Comment on a cell.
     await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
-    await page.getByRole("menuitem", { name: /^Add comment/ }).click();
+    await (await menuItem(page, /^Add comment/)).click();
     const dialog = page.getByRole("dialog", { name: /^Comment on/ });
     await dialog.getByRole("textbox", { name: "Comment" }).fill("Check the East figure");
     await dialog.getByRole("button", { name: "Comment" }).click();
@@ -120,10 +120,9 @@ for (const theme of ["light", "dark"] as const) {
     expect((await ws.call("sheet_layout", { sheet: 0 })).frozen_rows).toBe(1);
     expect((await ws.call("comments", { sheet: 0 })).map((c: { text: string }) => c.text)).toEqual(["Check the East figure"]);
 
-    // XLSX: the file downloads, and the compatibility list names what it leaves out.
+    // XLSX: the file downloads, and holds the chart and the comment.
     const notes: string[] = await ws.call("xlsx_compatibility", {});
-    expect(notes.some((n) => n.includes("sheet Sales: 1 chart(s) are not in the file"))).toBe(true);
-    expect(notes.some((n) => n.includes("sheet Sales: 1 comment(s) are not in the file"))).toBe(true);
+    expect(notes.filter((n) => /(chart|comment)\(s\) are not in the file/.test(n))).toEqual([]);
     const file = await page.request.get(`${server.url}/api/workbooks/${wb}/export.xlsx`);
     expect(file.status()).toBe(200);
     const bytes = await file.body();

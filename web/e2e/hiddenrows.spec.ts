@@ -5,7 +5,7 @@
 // layout arrived.
 
 import { expect, test } from "@playwright/test";
-import { Server } from "./server";
+import { Server, menuItem } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -40,7 +40,7 @@ test("hiding a row moves the active cell past it, even when the layout reply is 
   await page.mouse.click(box.x + rhw + 30, box.y + header + row + 12);
   await expect(ref).toHaveText("A2");
   await page.mouse.click(box.x + rhw + 30, box.y + header + row + 12, { button: "right" });
-  await page.getByRole("menuitem", { name: "Hide row", exact: true }).click();
+  await (await menuItem(page, /^Hide row/)).click();
   // Straight away, while the layout reply is still held back, go to A1 and press ↓.
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");

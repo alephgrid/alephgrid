@@ -33,7 +33,8 @@ FROM debian:bookworm-slim
 # and offline ones (--backup-to /backups/...); it is not a volume unless one is mounted.
 LABEL org.opencontainers.image.title="Alephgrid" \
       org.opencontainers.image.source="https://github.com/alephgrid/alephgrid" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0" \
+      io.modelcontextprotocol.server.name="dev.alephgrid/alephgrid"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 alephgrid \
     && useradd --system --create-home --uid 10001 --gid alephgrid alephgrid \

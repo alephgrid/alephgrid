@@ -35,6 +35,12 @@ struct Case {
     formula: String,
     #[serde(default)]
     cells: BTreeMap<String, String>,
+    /// Sheets after the first one, for functions that count or name them.
+    #[serde(default)]
+    sheets: Vec<String>,
+    /// A pivot the cells show: its `area`, and in `body` which cell holds which value.
+    #[serde(default)]
+    pivot: Option<Value>,
     expect: Value,
     tol: f64,
     status: String,
@@ -127,9 +133,16 @@ fn read_cell(m: &Model, row: i32, column: i32) -> Result<Scalar, String> {
     })
 }
 
-/// Types the cells, then the formula, into a new one-sheet workbook and reads the result.
-fn evaluate(cells: &BTreeMap<String, String>, formula: &str) -> Result<Got, String> {
+/// Types the cells, then the formula, into a new workbook and reads the result. It has one
+/// sheet, and `sheets` after it.
+fn evaluate(cells: &BTreeMap<String, String>, sheets: &[String], pivot: Option<&Value>, formula: &str) -> Result<Got, String> {
     let mut m = Model::new_empty("scoreboard", "en", "UTC", "en")?;
+    if let Some(p) = pivot {
+        m.set_pivots(crate::sheetpivots::Shown::on_first_sheet(p).map_err(|e| e.to_string())?.hook());
+    }
+    for sheet in sheets {
+        m.add_sheet(sheet)?;
+    }
     for (address, text) in cells {
         let (row, column) = a1(address).ok_or_else(|| format!("bad address {address}"))?;
         m.set_user_input(0, row, column, text.clone())?;
@@ -158,8 +171,12 @@ fn evaluate(cells: &BTreeMap<String, String>, formula: &str) -> Result<Got, Stri
 }
 
 /// [`evaluate`], with an engine panic turned into a result.
-fn run(cells: &BTreeMap<String, String>, formula: &str) -> Got {
-    match catch_unwind(AssertUnwindSafe(|| evaluate(cells, formula))) {
+fn run(cells: &BTreeMap<String, String>, sheets: &[String], formula: &str) -> Got {
+    run_over(cells, sheets, None, formula)
+}
+
+fn run_over(cells: &BTreeMap<String, String>, sheets: &[String], pivot: Option<&Value>, formula: &str) -> Got {
+    match catch_unwind(AssertUnwindSafe(|| evaluate(cells, sheets, pivot, formula))) {
         Ok(Ok(got)) => got,
         Ok(Err(message)) => Got::Refused(message),
         Err(payload) => {
@@ -301,7 +318,7 @@ fn scoreboard() {
             let mut records = Vec::new();
             let mut tallies: BTreeMap<&str, Tally> = functions.keys().map(|n| (n.as_str(), Tally::default())).collect();
             for c in &cases {
-                let got = run(&c.cells, &c.formula);
+                let got = run_over(&c.cells, &c.sheets, c.pivot.as_ref(), &c.formula);
                 let pass = matches(&c.expect, &got, c.tol);
                 let tally = tallies.get_mut(c.function.as_str()).unwrap();
                 if c.status == "verified" {
@@ -324,7 +341,7 @@ fn scoreboard() {
             let mut groups: BTreeMap<String, (BTreeMap<&'static str, usize>, Tally)> = BTreeMap::new();
             for (name, tally) in &tallies {
                 let group = &functions[*name];
-                let state = state(name, tally, || run(&BTreeMap::new(), &format!("={name}(1,1,1)")));
+                let state = state(name, tally, || run(&BTreeMap::new(), &[], &format!("={name}(1,1,1)")));
                 roll_up.push(json!({
                     "fn": name, "group": group, "state": state, "verified": tally.verified, "passed": tally.passed,
                     "disputed": tally.disputed, "disputed_passed": tally.disputed_passed,
@@ -396,9 +413,9 @@ fn scoreboard_comparison_rules() {
     assert!(!matches(&row, &Got::Block(vec![vec![n], vec![t]]), 1e-9));
 
     // The engine end to end: a spilled block, a typed cell, an error.
-    let block = run(&BTreeMap::from([("A1".to_string(), "5".to_string())]), "=SEQUENCE(1,2,A1)");
+    let block = run(&BTreeMap::from([("A1".to_string(), "5".to_string())]), &[], "=SEQUENCE(1,2,A1)");
     assert!(matches!(&block, Got::Block(rows) if rows == &vec![vec![Scalar::Number(5.0), Scalar::Number(6.0)]]), "{block:?}");
-    let error = run(&BTreeMap::new(), "=1/0");
+    let error = run(&BTreeMap::new(), &[], "=1/0");
     assert_eq!(error.single(), Some(&Scalar::Error("#DIV/0!".to_string())), "{error:?}");
 }
 
@@ -415,6 +432,10 @@ fn scoreboard_added_functions_in_formulas() {
         ("=SUM((B1,B3:B3))", "4"),
         ("=INDEX((A1:A3,B1:B3),2,1,2)", "2"),
         ("=(1+2)*3", "9"),
+        // A space keeps the cells that both ranges have.
+        ("=SUM(A1:B2 B1:B3)", "3"),
+        ("=AREAS((A1:B2 B1:B3,A1))", "2"),
+        ("=SUM(A1:A3 B1:B3)", "#NULL!"),
         // A name of the formula's own, or of the workbook, wins over a function with that name.
         ("=LET(add,LAMBDA(a,b,a*b),add(3,4))", "12"),
         ("=MINUS(9,1)", "90"),

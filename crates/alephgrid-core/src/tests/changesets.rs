@@ -220,3 +220,67 @@ fn provenance_follows_writers_and_outcomes() {
     t.wb.acting_as("user:pat", |wb| wb.undo_change(None, false)).unwrap();
     assert!(t.wb.provenance_of("t", r).unwrap().is_empty());
 }
+
+/// Undo is held by a period lock as the rows are now and as they would be, not as they were
+/// when the change was made.
+#[test]
+fn period_locks_hold_against_the_undo_of_an_older_change() {
+    let locked = |e: anyhow::Error| e.chain().any(|c| c.downcast_ref::<NotAllowed>().is_some()) && format!("{e:#}").contains("locked");
+    let make = |day: &str| {
+        let mut t = TempWb::new();
+        t.wb.create_table_from_query("p", &format!("SELECT 1 AS id, DATE '{day}' AS day, 10 AS amount")).unwrap();
+        t
+    };
+    let set = |t: &mut TempWb, what: &str| {
+        t.wb.sql_change(&format!("UPDATE p SET {what} WHERE id = 1"), &[]).unwrap();
+        t.wb.steps(1).unwrap().steps[0].last
+    };
+    let row = |t: &mut TempWb| t.wb.run_query("SELECT CAST(day AS VARCHAR), amount FROM p", &[], 10).unwrap().rows;
+    let lock = |t: &mut TempWb| t.wb.lock_period("p", "day", "2026-01-31", "", "user:owner").unwrap().id;
+
+    // The row came into the locked period after the change.
+    let mut t = make("2026-03-05");
+    let amount = set(&mut t, "amount = 99");
+    set(&mut t, "day = DATE '2026-01-15'");
+    let id = lock(&mut t);
+    assert!(locked(t.wb.undo_change(Some(amount), false).unwrap_err()));
+    let digest = t.wb.revert_plan(amount, &[], None).unwrap().digest;
+    assert!(locked(t.wb.mutating("revert", None, |wb| wb.undo_partial_in_txn(amount, &[], None, &digest).map(|_| ())).unwrap_err()));
+    assert_eq!(row(&mut t), [[json!("2026-01-15"), json!(99)]]);
+    assert!(t.wb.verify_period_lock(&id).unwrap().unwrap().intact);
+    t.wb.unlock_period(&id).unwrap();
+    t.wb.undo_change(Some(amount), false).unwrap();
+    assert_eq!(row(&mut t), [[json!("2026-01-15"), json!(10)]]);
+
+    // The undo itself would bring the row into it.
+    let mut t = make("2026-01-15");
+    let moved = set(&mut t, "day = DATE '2026-03-05'");
+    let id = lock(&mut t);
+    assert!(locked(t.wb.undo_change(Some(moved), false).unwrap_err()));
+    let digest = t.wb.revert_plan(moved, &[], None).unwrap().digest;
+    assert!(locked(t.wb.mutating("revert", None, |wb| wb.undo_partial_in_txn(moved, &[], None, &digest).map(|_| ())).unwrap_err()));
+    assert_eq!(row(&mut t), [[json!("2026-03-05"), json!(10)]]);
+    assert!(t.wb.verify_period_lock(&id).unwrap().unwrap().intact);
+
+    // The row left it since: undoing the older change is as free as an edit.
+    let mut t = make("2026-01-15");
+    let amount = set(&mut t, "amount = 99");
+    set(&mut t, "day = DATE '2026-03-05'");
+    let id = lock(&mut t);
+    t.wb.undo_change(Some(amount), false).unwrap();
+    assert_eq!(row(&mut t), [[json!("2026-03-05"), json!(10)]]);
+    assert!(t.wb.verify_period_lock(&id).unwrap().unwrap().intact);
+
+    // Rows a change added or deleted.
+    let mut t = make("2026-03-05");
+    t.wb.sql_change("INSERT INTO p (id, day, amount) VALUES (2, DATE '2026-01-10', 5)", &[]).unwrap();
+    let added = t.wb.steps(1).unwrap().steps[0].last;
+    let id = lock(&mut t);
+    assert!(locked(t.wb.undo_change(Some(added), false).unwrap_err()));
+    t.wb.unlock_period(&id).unwrap();
+    t.wb.sql_change("DELETE FROM p WHERE id = 2", &[]).unwrap();
+    let deleted = t.wb.steps(1).unwrap().steps[0].last;
+    lock(&mut t);
+    assert!(locked(t.wb.undo_change(Some(deleted), false).unwrap_err()));
+    assert_eq!(row(&mut t).len(), 1);
+}

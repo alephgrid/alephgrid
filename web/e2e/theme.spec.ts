@@ -3,7 +3,7 @@
 
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page } from "@playwright/test";
-import { Server } from "./server";
+import { Server, menuItem } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -65,7 +65,7 @@ test("system theme follows changes; a chosen theme persists across reloads and r
 
   // Choosing Light from the View menu wins over the dark system, and survives a reload.
   await page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("menuitemradio", { name: "Light theme" }).click();
+  await (await menuItem(page, "Light theme")).click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await expect.poll(() => gridPixel(page)).toEqual(LIGHT_GRID);
   await page.reload();

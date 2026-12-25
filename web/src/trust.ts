@@ -7,7 +7,7 @@
 import { http, seg, type SpaceListing } from "./api";
 import { withStepUp } from "./agents";
 import type { Guard, Scorecard, Trust, TrustPolicy } from "./protocol";
-import { el, formDialog, openModal, panelDialog, refusal, toast, toastError } from "./ui";
+import { el, formDialog, openModal, panelDialog, refusal, toast, toastError, wrong } from "./ui";
 import { selectBox } from "./shell/dropdown";
 
 /** A writer's record against what it would overwrite, as the review page reads it. */
@@ -130,7 +130,7 @@ export function trustDialog(space: SpaceListing): void {
             hint: "0: every outcome counts the same. With 180, a record follows what a writer did in the last months more than what it did a year ago." },
         ], "Save", async (vals) => {
           const half = Math.floor(Number(vals.half_life || "0"));
-          if (!(half >= 0 && half <= 3650)) return "A half-life is 0 to 3,650 days";
+          if (!(half >= 0 && half <= 3650)) return wrong("half_life", "A half-life is 0 to 3,650 days");
           next = { guard: vals.guard as Guard, window_days: Math.floor(Number(vals.window)), min_outcomes: Math.floor(Number(vals.min)), half_life_days: half };
           return await refusal(async () => {
             const res = await withStepUp(() => trustApi.setSpace(space.id, next!));

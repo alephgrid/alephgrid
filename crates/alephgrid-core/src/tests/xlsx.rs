@@ -133,7 +133,7 @@ fn unsupported_parts_are_reported() {
     let mut wb = Workbook::open_in_memory().unwrap();
     let Imported::Sheets { warnings, .. } = wb.import_any(&path, None).unwrap() else { panic!() };
     let joined = warnings.join("\n");
-    for expected in ["Charts", "Macros", "Shapes and drawings", "Threaded comments"] {
+    for expected in ["1 chart(s)", "Macros", "Other shapes"] {
         assert!(joined.contains(expected), "missing {expected}: {joined}");
     }
     assert!(!joined.contains("Pivot"), "only parts that exist are reported: {joined}");
@@ -163,6 +163,12 @@ fn unknown_functions_are_counted_and_named() {
     assert!(warnings[0].starts_with("2 cells show #NAME?"), "{}", warnings[0]);
     assert!(warnings[0].contains("FOOBAR") && warnings[0].contains("NOTAFUNC"), "{}", warnings[0]);
     assert!(!warnings[0].contains("BAZ"), "names inside strings are ignored: {}", warnings[0]);
+    // One cell is told of as one.
+    wb.with_sheets(|s| s.set(0, &[sheet_input(1, 0, "1")])).unwrap();
+    wb.sheets().export_xlsx(&path).unwrap();
+    let mut one = Workbook::open_in_memory().unwrap();
+    let Imported::Sheets { warnings, .. } = one.import_any(&path, None).unwrap() else { panic!() };
+    assert!(warnings[0].starts_with("1 cell shows #NAME? because it uses functions or names"), "{}", warnings[0]);
 }
 
 #[test]
@@ -283,4 +289,99 @@ fn script_links_of_a_file_are_dropped() {
         }
         assert!(all.contains("https://example.com/a") && !all.to_lowercase().contains("javascript"));
     }
+}
+
+/// The lists of styles may be left out of a file, and so may the part they are in; a style that
+/// is not there is the plain one.
+#[test]
+fn files_without_some_styles_come_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.xlsx");
+    rich_workbook().sheets().export_xlsx(&path).unwrap();
+    let full = std::fs::read(&path).unwrap();
+    let import = |bytes: &[u8], what: &str| {
+        std::fs::write(&path, bytes).unwrap();
+        if let Err(e) = Workbook::preview_xlsx_file(&path) { panic!("{what}: {e:#}") }
+        let mut wb = Workbook::open_in_memory().unwrap();
+        wb.import_any(&path, None).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(cell_text(&wb, 0, 9, 1).as_deref(), Some("45.14159"), "{what}");
+        // Its cells can be changed and formatted, which reads every list.
+        wb.set_sheet_cells(0, &[sheet_input(1, 1, "'43"), sheet_input(4, 1, "2025-01-02")]).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+        assert_eq!(cell_text(&wb, 0, 1, 1).as_deref(), Some("43"), "{what}");
+    };
+    let without = |xml: String, list: &str| {
+        let (Some(a), Some(b)) = (xml.find(&format!("<{list}")), xml.find(&format!("</{list}>"))) else { panic!("no {list}") };
+        format!("{}{}", &xml[..a], &xml[b + list.len() + 3..])
+    };
+    for list in ["cellStyles", "cellStyleXfs", "cellXfs", "borders", "fills", "fonts"] {
+        import(&with_part(&full, "xl/styles.xml", |xml| without(xml, list)), list);
+        // There, and empty.
+        import(&with_part(&full, "xl/styles.xml", |xml| without(xml, list).replace("</styleSheet>", &format!("<{list} count=\"0\"/></styleSheet>"))), &format!("{list}, empty"));
+    }
+    import(&with_part(&full, "xl/styles.xml", |_| r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#.into()), "no lists");
+    import(&with_part(&full, "xl/styles.xml", |_| r#"<x:styleSheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:fonts count="1"><x:font><x:b/></x:font></x:fonts></x:styleSheet>"#.into()), "written with a prefix");
+    import(&without_part(&full, "xl/styles.xml"), "no styles part");
+}
+
+fn without_part(xlsx: &[u8], part: &str) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(xlsx)).unwrap();
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..archive.len() {
+        let mut f = archive.by_index(i).unwrap();
+        let name = f.name().unwrap().into_owned();
+        if name != part {
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).unwrap();
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            out.write_all(&data).unwrap();
+        }
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// Turned text is kept with the font, so a format that turns its text needs a font of its own.
+/// Each turn of a font is made once, however many formats ask for it, and is found by its number:
+/// a search through all fonts would take two equal fonts for one, and give half the count.
+#[test]
+fn many_formats_make_one_font_for_each_turn() {
+    use ironcalc::base::types::{CellXfs, Font, Styles};
+    const FORMATS: usize = 20_000;
+    let turn = |i: usize| (i / 2 % 16, i / 32 % 181);
+    let formats: String = (0..FORMATS).map(|i| {
+        let (indent, rotation) = turn(i);
+        format!(r#"<xf numFmtId="0" fontId="{}" fillId="0" borderId="0" xfId="0"><alignment indent="{indent}" textRotation="{rotation}"/></xf>"#, i % 2)
+    }).collect();
+    let mut file = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    file.start_file("xl/styles.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    write!(file, r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="{FORMATS}">{formats}</cellXfs></styleSheet>"#).unwrap();
+    let file = file.finish().unwrap().into_inner();
+    let mut styles = Styles { fonts: vec![Font::default(); 2], cell_xfs: (0..FORMATS).map(|i| CellXfs { font_id: (i % 2) as i32, ..Default::default() }).collect(), ..Default::default() };
+    crate::xlsxstyles::read(&file, &mut styles);
+    let turns: std::collections::HashSet<_> = (0..FORMATS).map(turn).filter(|t| *t != (0, 0)).collect();
+    assert_eq!(styles.fonts.len(), 2 + 2 * turns.len(), "one new font for each turn of each font");
+    for (i, x) in styles.cell_xfs.iter().enumerate() {
+        let more = styles.fonts[x.font_id as usize].more();
+        assert_eq!((more.indent as usize, more.rotation as usize), turn(i), "format {i}");
+    }
+}
+
+/// Whatever else stops the reader is said in words, and brings nothing in.
+#[test]
+fn a_file_that_stops_the_reader_is_refused_in_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("odd.xlsx");
+    rich_workbook().sheets().export_xlsx(&path).unwrap();
+    // A name that belongs to a sheet the file does not have.
+    let odd = with_part(&std::fs::read(&path).unwrap(), "xl/workbook.xml", |xml| {
+        let at = xml.find("</sheets>").unwrap() + "</sheets>".len();
+        format!("{}<definedNames><definedName name=\"lost\" localSheetId=\"99\">Inputs!$A$1</definedName></definedNames>{}", &xml[..at], &xml[at..])
+    });
+    std::fs::write(&path, odd).unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    wb.with_sheets(|s| s.create("Keep")).unwrap();
+    for e in [Workbook::preview_xlsx_file(&path).unwrap_err(), wb.import_any(&path, None).unwrap_err()] {
+        let e = format!("{e:#}");
+        assert!(e.contains("nothing was brought in") && !e.contains("panic") && !e.contains("index out of bounds"), "{e}");
+    }
+    assert_eq!(wb.sheets().list().len(), 1);
 }

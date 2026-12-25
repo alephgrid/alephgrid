@@ -14,6 +14,7 @@ use crate::{
         utils::{is_valid_column_number, is_valid_row},
     },
     model::{FmtSettings, Model},
+    spans::TabChange,
     types::{
         Alignment, ArrayKind, BorderItem, Cell, CellType, Col, Color, HorizontalAlignment,
         MergedCell, SheetProperties, SheetState, Style, Theme, VerticalAlignment,
@@ -109,6 +110,11 @@ fn update_style(old_value: &Style, style_path: &str, value: &str) -> Result<Styl
         }
         "font.u" => {
             style.font.u = boolean(value)?;
+            let more = style.font.more();
+            style.font.set_more(super::FontMore {
+                double_underline: false,
+                ..more
+            });
         }
         "font.strike" => {
             style.font.strike = boolean(value)?;
@@ -147,6 +153,7 @@ fn update_style(old_value: &Style, style_path: &str, value: &str) -> Result<Styl
                 return Err(format!("Alignment must be empty, but found: '{value}'."));
             }
             style.alignment = None;
+            style.font.align_as(&crate::types::Font::default());
         }
         "alignment.horizontal" => match style.alignment {
             Some(ref mut s) => s.horizontal = horizontal(value)?,
@@ -178,9 +185,11 @@ fn update_style(old_value: &Style, style_path: &str, value: &str) -> Result<Styl
                 style.alignment = Some(alignment)
             }
         },
-        _ => {
-            return Err(format!("Invalid style path: '{style_path}'."));
-        }
+        // Alephgrid patch: `area_format.rs`.
+        _ => match super::area_format::more_path(&mut style, style_path, value) {
+            Some(done) => done?,
+            None => return Err(format!("Invalid style path: '{style_path}'.")),
+        },
     }
     Ok(style)
 }
@@ -404,6 +413,31 @@ impl<'a> UserModel<'a> {
         self.model.evaluate()
     }
 
+    /// See [Model::set_calculation] (Alephgrid patch).
+    pub fn set_calculation(&mut self, calculation: crate::calculation::Calculation) {
+        self.model.set_calculation(calculation);
+    }
+
+    /// See [Model::calculation_pending] (Alephgrid patch).
+    pub fn calculation_pending(&self) -> bool {
+        self.model.calculation_pending()
+    }
+
+    /// See [Model::set_calculation_pending] (Alephgrid patch).
+    pub fn set_calculation_pending(&mut self, pending: bool) {
+        self.model.set_calculation_pending(pending);
+    }
+
+    /// See [Model::calculate_now] (Alephgrid patch).
+    pub fn calculate_now(&mut self) {
+        self.model.calculate_now();
+    }
+
+    /// See [Model::calculate_sheet] (Alephgrid patch).
+    pub fn calculate_sheet(&mut self, sheet: u32) {
+        self.model.calculate_sheet(sheet);
+    }
+
     /// See [Model::set_evaluation_limits] (Alephgrid patch).
     pub fn set_evaluation_limits(
         &mut self,
@@ -421,6 +455,22 @@ impl<'a> UserModel<'a> {
     /// Register (or remove) functions evaluated by the host (Alephgrid patch 2).
     pub fn set_external_functions(&mut self, hook: Option<crate::external::ExternalHook>) {
         self.model.set_external_functions(hook);
+    }
+
+    /// See [Model::set_pivots].
+    pub fn set_pivots(&mut self, hook: Option<crate::PivotHook>) {
+        self.model.set_pivots(hook);
+    }
+
+    /// See [Model::set_hidden_formulas] (Alephgrid patch).
+    pub fn set_hidden_formulas(&mut self, cells: Vec<crate::HiddenFormulas>) {
+        self.model.set_hidden_formulas(cells);
+    }
+
+    /// Alephgrid patch: sets the style of a cell without recording it in the undo history. See
+    /// [UserModel::ensure_unrecorded_sheet].
+    pub fn set_unrecorded_style(&mut self, sheet: u32, row: i32, column: i32, style: &Style) -> Result<(), String> {
+        self.model.set_cell_style(sheet, row, column, style)
     }
 
     /// See [Model::set_guarded_columns].
@@ -689,10 +739,17 @@ impl<'a> UserModel<'a> {
         let worksheet = self.model.workbook.worksheet(sheet)?;
         let sheet_id = worksheet.sheet_id;
 
-        self.push_diff_list(vec![Diff::DeleteSheet {
+        let deleted = Diff::DeleteSheet {
             sheet,
             old_data: Box::new(worksheet.clone()),
-        }]);
+        };
+        let mut diff_list = if self.model.workbook.worksheets.len() > 1 {
+            self.keep_spans(TabChange::Delete(sheet as usize))?
+        } else {
+            vec![]
+        };
+        diff_list.push(deleted);
+        self.push_diff_list(diff_list);
 
         let sheet_count = self.model.workbook.worksheets.len() as u32;
         // If we are deleting the last sheet we need to change the selected sheet
@@ -752,13 +809,35 @@ impl<'a> UserModel<'a> {
             return Ok(());
         }
         let selected = self.get_selected_sheet();
+        let mut diff_list =
+            self.keep_spans(TabChange::Move(sheet_index as usize, new_index as usize))?;
         self.model.move_sheet(sheet_index, new_index)?;
         self.set_selected_sheet(selected_sheet_after_move(selected, sheet_index, new_index))?;
-        self.push_diff_list(vec![Diff::MoveSheet {
+        diff_list.push(Diff::MoveSheet {
             sheet_index,
             new_index,
-        }]);
+        });
+        self.push_diff_list(diff_list);
         Ok(())
+    }
+
+    /// Writes the formulas that have to change before a sheet at the end of a span of sheets
+    /// goes from there (Alephgrid patch, see `spans`).
+    fn keep_spans(&mut self, change: TabChange) -> Result<Vec<Diff>, String> {
+        let mut diffs = Vec::new();
+        for (cell, new_value) in self.model.spans_after(change) {
+            let (sheet, row, column) = (cell.sheet, cell.row, cell.column);
+            let old_value = self.model.workbook.worksheet(sheet)?.cell(row, column).map(|c| c.into_owned());
+            self.model.set_user_input(sheet, row, column, new_value.clone())?;
+            diffs.push(Diff::SetCellValue {
+                sheet,
+                row,
+                column,
+                new_value,
+                old_value: Box::new(old_value),
+            });
+        }
+        Ok(diffs)
     }
 
     /// Hides sheet by index

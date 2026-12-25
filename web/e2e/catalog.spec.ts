@@ -9,49 +9,37 @@ test.afterAll(async () => server.dispose());
 test("formula help searches a bounded catalog and says where each formula works", async ({ page }) => {
   const wb = await server.createWorkbook("Catalog");
   await page.goto(`${server.url}/w/${wb}`);
-  await menuCommand(page, "Help", "Formula help");
-  const dialog = page.getByRole("dialog", { name: "Formula help" });
-  const search = dialog.getByRole("searchbox", { name: "Search built-in formulas" });
+  await menuCommand(page, "Help", "Function help");
+  const dialog = page.getByRole("dialog", { name: "Function help" });
+  const search = dialog.getByRole("searchbox", { name: "Search functions" });
   await expect(search).toBeFocused();
-  await expect(dialog.getByRole("status")).toHaveText("602 formulas");
-  await expect(dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button")).toHaveCount(602);
+  await expect(dialog.getByRole("status")).toHaveText("612 functions");
+  await expect(dialog.getByRole("region", { name: "Matching functions" }).getByRole("button")).toHaveCount(612);
   await search.fill("XLOOKUP");
-  const details = dialog.getByRole("region", { name: "Formula details" });
-  await expect(details).toContainText("Works in cells.");
-  await expect(details).toContainText("Works in Table columns.");
+  const details = dialog.getByRole("region", { name: "Function details" });
+  await expect(details).toContainText("Works in cells and in table columns.");
   await expect(details).toContainText("=XLOOKUP(2,A1:A4,B1:B4)");
-  await expect(details).toContainText("These examples are tested.");
-  await details.getByText("14 tested cases, 0 known gaps", { exact: true }).click();
-  await expect(details.getByText("Tested case: inline arrays", { exact: true })).toBeVisible();
-  await expect(details.getByText("Tested case: last duplicate", { exact: true })).toBeVisible();
-  await expect(details.getByText("Tested case: exact mode treats ? literally", { exact: true })).toBeVisible();
-  await expect(details).toContainText("Source: Microsoft Excel XLOOKUP function reference: match_mode 0 does not interpret wildcards.");
-  // Argument rules cite the cases that exercise them.
   await expect(details.getByRole("term").filter({ hasText: "match_mode" })).toBeVisible();
-  await expect(details).toContainText("Cases: xlookup-01, xlookup-05, xlookup-06, xlookup-07, xlookup-c03, xlookup-c04");
-  const typed = details.getByRole("table", { name: "Example inputs in F1:G8" });
-  await expect(typed.getByRole("row", { name: "2 '2 a?b" })).toBeVisible();
-  await expect(typed.getByRole("row", { name: "4 (empty)" })).toBeVisible();
+  // The cells an example reads are beside it.
+  await expect(details.getByRole("table", { name: "Cells of the example" })).toBeVisible();
+  // What is there for the makers of the list is not on the page.
+  await expect(details).not.toContainText(/xlookup-\d|tested case|certified|local patch/i);
   const axe = await new AxeBuilder({ page }).include('.catalog-dialog').analyze();
   expect(axe.violations.filter(v => v.impact === "serious" || v.impact === "critical")).toEqual([]);
   await search.fill("SUMIFS");
-  await dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button", { name: "SUMIFS", exact: true }).click();
-  await details.getByText(/^\d+ tested cases, 0 known gaps$/).click();
-  await expect(details.getByText("Tested case: unequal ranges", { exact: true })).toBeVisible();
-  await expect(details).toContainText('expected "#VALUE!"');
+  await dialog.getByRole("region", { name: "Matching functions" }).getByRole("button", { name: "SUMIFS", exact: true }).click();
+  await expect(details).not.toContainText("Known differences");
   // A known gap stays labelled as such, with its reason.
   await search.fill("YEAR");
-  await dialog.getByRole("region", { name: "Matching formulas" }).getByRole("button", { name: "YEAR", exact: true }).click();
-  await details.getByText("4 tested cases, 1 known gap", { exact: true }).click();
-  await expect(details.getByText("Known gap: empty cell is serial 0", { exact: true })).toBeVisible();
-  await expect(details).toContainText("Accepted gap (30 October 2026).");
+  await dialog.getByRole("region", { name: "Matching functions" }).getByRole("button", { name: "YEAR", exact: true }).click();
+  await expect(details).toContainText("Known differences from other spreadsheets");
+  await expect(details).toContainText("Empty cell is serial 0");
   await search.fill("IMPORTDATA");
-  await choose(dialog.getByLabel("Formula availability"), "Not available yet");
-  await expect(details).toContainText("Not available in cells.");
-  await expect(details).toContainText("No example yet.");
+  await choose(dialog.getByLabel("Where it works"), "Not available yet");
+  await expect(details).toContainText("Not available in cells yet.");
   await search.fill("does-not-exist");
-  await expect(dialog.getByRole("status")).toHaveText("0 formulas");
-  await expect(details).toHaveText("No matching formulas.");
+  await expect(dialog.getByRole("status")).toHaveText("0 functions");
+  await expect(details).toHaveText("No function matches.");
   await search.press("Escape");
   await expect(dialog).toHaveCount(0);
 });
@@ -82,12 +70,38 @@ test("built-in completion inserts a real sheet formula without suggesting inside
   await editor.press("Tab");
   await expect(editor).toHaveValue("=XLOOKUP(");
   await expect(suggestions).toContainText("return_array");
+  // The arrows choose another one of the list.
+  await editor.fill("=SU");
+  await editor.press("ArrowDown"); await editor.press("Enter");
+  await expect(editor).toHaveValue("=SUMIF(");
   await editor.fill("=XLOOKUP(2,A1:A3,B1:B3)");
   await editor.press("Enter");
   const cell = async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 3 })).rows[0]?.[2]?.[0];
   await expect.poll(cell).toBe("20");
   await page.reload();
   await expect.poll(cell).toBe("20");
+  ws.close();
+});
+
+test("a formula offers the tables of the workbook and their columns", async ({ page }) => {
+  const wb = await server.createWorkbook("Table names"), ws = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "sales", sql: "SELECT 5 AS units, 7 AS revenue" });
+  await ws.call("sheet_create", { name: "Calc" });
+  await page.goto(`${server.url}/w/${wb}`);
+  await page.getByRole("tab", { name: /Calc/ }).click();
+  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const suggestions = page.getByRole("region", { name: "Function suggestions" });
+  await editor.fill("=SUM(sal");
+  await expect(suggestions).toContainText("sales");
+  await editor.fill("=SUM(sales[");
+  await expect(suggestions).toContainText("units");
+  await editor.fill("=SUM(sales[rev");
+  await expect(suggestions).not.toContainText("units");
+  await editor.press("Tab");
+  await expect(editor).toHaveValue("=SUM(sales[revenue]");
+  await editor.pressSequentially(")"); await editor.press("Enter");
+  const calc = (await ws.call("sheets")).find((s: { name: string }) => s.name === "Calc").index;
+  await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: calc, row_start: 0, row_count: 1, column_count: 1 })).rows[0]?.[0]?.[0]).toBe("7");
   ws.close();
 });
 

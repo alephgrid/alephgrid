@@ -67,13 +67,21 @@ pub(crate) fn table_cell_problem(db: &Db, sheet: u32, row: u32, column: u32, inp
 
 #[allow(clippy::too_many_arguments)]
 fn problem_in(db: &Db, places: &Places, router: &Router, sheet: u32, row: u32, column: u32, input: &str, compute: bool) -> Result<Option<std::result::Result<String, crate::sheets::FormulaProblem>>> {
+    // `[@column]` beside a Table is that Table's.
+    let named = if input.contains("[@") {
+        let name = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner()).name_of(sheet)?;
+        places.name_this_row(input, &name, column + 1)
+    } else {
+        None
+    };
+    let input = named.as_deref().unwrap_or(input);
     let trimmed = input.trim_start();
     if !trimmed.starts_with('=') {
         return Ok(None);
     }
     let (found, home) = {
         let sheets = db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-        (sheets.check_formula(sheet, row, column, input)?, sheets.info(sheet)?.name)
+        (sheets.check_formula(sheet, row, column, input)?, sheets.name_of(sheet)?)
     };
     let qualified = crate::table_formula::qualify_cells(trimmed, &home);
     let refs = qualified.as_ref().ok().and_then(|(q, _)| references(q).ok()).unwrap_or_default();
@@ -154,7 +162,8 @@ impl Workbook {
         }
         self.route_strays(&places, digest)?;
         // Most workbooks have no links: one small query, before anything is parsed.
-        let candidates: i64 = self.conn.query_row(
+        let candidates: i64 = storage::one(
+            &self.conn,
             "SELECT (SELECT count(*) FROM _rf_links) + (SELECT count(*) FROM _rf_table_cells)
                   + (SELECT count(*) FROM _rf_columns WHERE language = 'sheet' AND contains(formula, '!'))",
             [],
@@ -170,7 +179,8 @@ impl Workbook {
 
     /// Everything [`Self::sync_links`] goes by, in brief.
     fn sync_state(&self, digest: u64) -> Result<(u64, u64, u64, String)> {
-        let state = self.conn.query_row(
+        let state = storage::one(
+            &self.conn,
             "SELECT concat_ws('/', (SELECT sum(gen) FROM _rf_tables), (SELECT count(*) FROM _rf_tables WHERE data_rev = -1),
                 (SELECT sum(hash(slot, formula)) FROM _rf_table_cells),
                 (SELECT sum(hash(table_name, name, formula)) FROM _rf_columns WHERE formula IS NOT NULL))",
@@ -438,6 +448,11 @@ impl Workbook {
     /// sheet engine cannot read, becomes a table cell: its formula is checked and stored with
     /// a new result slot, and the sheet engine holds a reference to that slot.
     pub fn set_sheet_cells(&mut self, sheet: u32, inputs: &[crate::sheets::SheetInput]) -> Result<()> {
+        self.set_sheet_cells_with(sheet, inputs, &[])
+    }
+
+    /// [`Self::set_sheet_cells`], with the rows that grow so that text of several lines shows.
+    pub fn set_sheet_cells_with(&mut self, sheet: u32, inputs: &[crate::sheets::SheetInput], heights: &[crate::sheets::RowHeights]) -> Result<()> {
         self.refuse_cells_under_tables(sheet, inputs)?;
         let mut inputs = inputs.to_vec();
         let new = self.table_formulas_of(sheet, &inputs)?;
@@ -453,7 +468,7 @@ impl Workbook {
                 inputs[*k].value = crate::sheets::slot_input(slot, spills);
             }
             wb.typing = true;
-            let out = wb.with_sheets(|s| s.set(sheet, &inputs));
+            let out = wb.with_sheets(|s| s.set_typed(sheet, &inputs, heights));
             wb.typing = false;
             out
         })
@@ -474,7 +489,7 @@ impl Workbook {
         let router = Router::new(&db, &places, true, None);
         let mut compute = true;
         if !places.tables.is_empty() {
-            let home = self.sheets().info(sheet)?.name;
+            let home = self.sheets().name_of(sheet)?;
             let qualified: Vec<(String, CellRef)> = formulas.iter().filter_map(|(_, i)| {
                 let (q, _) = crate::table_formula::qualify_cells(i.value.trim_start(), &home).ok()?;
                 Some((q, CellRef { sheet: home.clone(), row: i.row + 1, column: i.column + 1 }))
@@ -746,7 +761,7 @@ impl Workbook {
 
     /// Delete a sheet, refusing while a table lives on it or table formulas read its cells.
     pub fn delete_sheet(&mut self, index: u32) -> Result<()> {
-        let name = self.sheets().info(index)?.name;
+        let name = self.sheets().name_of(index)?;
         self.refuse_deleting_table_sheet(index)?;
         let users = self.sheet_readers(&name)?;
         if !users.is_empty() {

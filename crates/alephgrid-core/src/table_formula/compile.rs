@@ -360,6 +360,7 @@ impl Compiler<'_> {
                 span,
             ),
             ExprKind::Range(_) | ExprKind::Columns { .. } => fail("a range of cells is not available here; use Table[column]", span),
+            ExprKind::Bound { name } => fail(format!("{name} is a name of LET or LAMBDA, which table formulas do not have"), span),
             ExprKind::Opaque => fail("array constants are not available in table formulas", span),
             ExprKind::Unary { op, expr } => {
                 let x = self.expr(expr)?;
@@ -546,10 +547,11 @@ impl Compiler<'_> {
     fn call(&mut self, name: &str, args: &[Expr], span: Span) -> Result<V, FormulaError> {
         let name_upper = name.to_uppercase();
         match name_upper.as_str() {
-            "\u{0}THISROW" => {
+            super::parse::THIS_ROW => {
                 // Table[[#This Row],[col]]: only the formula's own table has a current row.
                 fail("refer to this row of the same table as [@column]; other tables are reached through lookups", span)
             }
+            super::parse::TOTALS => fail("this reads the total row of a Table: it works in a sheet cell, once the total row has a total for that column. Otherwise use SUM(Table[column]) or another function over the column", span),
             "IF" => {
                 Self::arity("IF", args, 2, 3, span)?;
                 let c = self.expr(&args[0])?;
@@ -1439,6 +1441,12 @@ fn references_of(ast: &Expr) -> Vec<Reference> {
             ExprKind::Columns { table, first, last } => out.push(Reference::Columns { table: table.clone(), first: first.clone(), last: last.clone(), span: e.span }),
             ExprKind::Unary { expr, .. } => walk(expr, out),
             ExprKind::Binary { left, right, .. } => { walk(left, out); walk(right, out); }
+            // This row of a named table, `T[@c]`.
+            ExprKind::Call { name, args } if name == super::parse::THIS_ROW => {
+                if let [Expr { kind: ExprKind::Text(table), .. }, Expr { kind: ExprKind::Column { name, .. }, .. }] = args.as_slice() {
+                    out.push(Reference::Column { table: table.clone(), column: name.clone(), span: e.span });
+                }
+            }
             ExprKind::Call { name, args } => {
                 let at = out.len();
                 args.iter().for_each(|a| walk(a, out));
@@ -1530,7 +1538,10 @@ pub fn rename_table_column(formula: &str, table: &str, old: &str, new: &str) -> 
     let edits: Vec<(Span, String)> = references(formula)?.into_iter().filter_map(|r| match r {
         Reference::Column { table: t, column, span } if t.eq_ignore_ascii_case(table) && column.eq_ignore_ascii_case(old) => {
             let typed: String = chars[span.start..span.start + t.chars().count()].iter().collect();
-            Some((span, format!("{typed}[{}]", escape_column(new))))
+            // `T[[#Totals],[c]]` and `T[@c]` stay what they are.
+            let rest: String = chars[span.start + t.chars().count()..span.end].iter().collect::<String>().to_lowercase();
+            let new = escape_column(new);
+            Some((span, if rest.contains("#totals") { format!("{typed}[[#Totals],[{new}]]") } else if rest.trim_start_matches(['[', ' ']).starts_with('@') || rest.contains("#this row") { format!("{typed}[@[{new}]]") } else { format!("{typed}[{new}]") }))
         }
         Reference::Columns { table: t, first, last, span } if t.eq_ignore_ascii_case(table) && (first.eq_ignore_ascii_case(old) || last.eq_ignore_ascii_case(old)) => {
             let typed: String = chars[span.start..span.start + t.chars().count()].iter().collect();

@@ -350,6 +350,11 @@ impl<'a> Lexer<'a> {
                                 self.position = position - 1;
                                 return self.consume_range(None);
                             }
+                            if next_char_is_colon {
+                                if let Some(span) = self.consume_span_of_sheets(&name) {
+                                    return self.consume_range(Some(span));
+                                }
+                            }
                             let name_upper = name.to_uppercase();
                             if name_upper == self.language.booleans.r#true {
                                 return TokenType::Boolean(true);
@@ -791,6 +796,26 @@ impl<'a> Lexer<'a> {
             return TokenType::Illegal(self.set_error("Expected '!'", self.position));
         }
         self.consume_range(Some(sheet_name))
+    }
+
+    /// `Jan:Mar!` with the lexer on the colon (Alephgrid patch, see `spans`): the sheet part of
+    /// a reference to several sheets, or None, with nothing consumed. `A1:Sheet2!B2` is the
+    /// range operator between two references, as is every cell before a name that is no cell.
+    fn consume_span_of_sheets(&mut self, first: &str) -> Option<String> {
+        let start = self.position;
+        self.position += 1;
+        let begins = self.peek_char().is_some_and(|c| c.is_alphabetic() || c == '_');
+        let last = if begins { self.consume_identifier() } else { String::new() };
+        let is_cell = |name: &str| {
+            utils::parse_reference_a1(&name.to_uppercase()).is_some()
+                || utils::parse_reference_r1c1(name).is_some()
+        };
+        if !begins || self.peek_char() != Some('!') || (is_cell(first) && !is_cell(&last)) {
+            self.position = start;
+            return None;
+        }
+        self.position += 1;
+        Some(format!("{first}:{last}"))
     }
 
     fn consume_range(&mut self, sheet: Option<String>) -> TokenType {

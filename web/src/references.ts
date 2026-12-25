@@ -3,12 +3,12 @@ import { columnIndex, columnLetter } from "./format";
 import type { SheetInfo } from "./protocol";
 
 /** A1 reference editor, not an expression evaluator. Never rewrites quoted text or names. */
-interface ReferenceToken { start: number; end: number; row: number; column: number; absoluteRow: boolean; absoluteColumn: boolean; qualified: boolean }
+interface CellToken { start: number; end: number; row: number; column: number; absoluteRow: boolean; absoluteColumn: boolean; qualified: boolean }
 const identifier = (c: string | undefined) => !!c && /[\p{L}\p{N}_.]/u.test(c);
 
-export function referenceTokens(text: string): ReferenceToken[] {
+export function referenceTokens(text: string): CellToken[] {
   if (!text.startsWith("=")) return [];
-  const out: ReferenceToken[] = [];
+  const out: CellToken[] = [];
   for (let i = 1; i < text.length;) {
     const ch = text[i];
     if (ch === '"' || ch === "'") {
@@ -47,7 +47,7 @@ export function lockReferences(text: string, start: number, end = start): { text
   return { text: result, start: tokens[0].start, end: tokens[tokens.length - 1].end + delta };
 }
 
-export function applyReferenceLock(input: HTMLInputElement): boolean {
+export function applyReferenceLock(input: HTMLTextAreaElement): boolean {
   const changed = lockReferences(input.value, input.selectionStart ?? 0, input.selectionEnd ?? 0);
   if (!changed) return false;
   input.value = changed.text;
@@ -86,7 +86,7 @@ interface ReferencePlace { home: number; shown: number; sheets: SheetInfo[] }
 /** The ranges `text` refers to. With `place`, those on the sheet on screen, whole columns
  *  (`G:G`) and columns of Tables (`flights[fare]`) included. */
 export function referenceRanges(text: string, place?: ReferencePlace): ReferenceRange[] {
-  if (place) return placedRanges(text, place);
+  if (place) return placedReferences(text, place).flatMap((t) => t.range ?? []);
   const tokens = referenceTokens(text), ranges = [];
   for (let i = 0; i < tokens.length && ranges.length < 128; i++) {
     const a = tokens[i]; let b = a;
@@ -106,9 +106,18 @@ const REFERENCE = new RegExp([
   "(?<![\\p{L}\\p{N}_.!'$])(?:(?:'(?<quoted>(?:[^']|'')+)'|(?<sheet>[\\p{L}\\p{N}_.]+))!)?\\$?(?:(?<c0>[A-Za-z]{1,3})\\$?(?<r0>[1-9][0-9]{0,9})(?:\\s*:\\s*\\$?(?<c1>[A-Za-z]{1,3})\\$?(?<r1>[1-9][0-9]{0,9}))?|(?<w0>[A-Za-z]{1,3}):\\$?(?<w1>[A-Za-z]{1,3}))(?![\\p{L}\\p{N}_.(!\\[])",
 ].join("|"), "gu");
 
-function placedRanges(text: string, { home, shown, sheets }: ReferencePlace): ReferenceRange[] {
+/** A reference as it stands in a formula. `hue` counts the different references of the whole
+ *  formula; `range` is where it lies on the sheet on screen, if it is there. */
+export interface ReferenceToken { start: number; end: number; text: string; hue: number; range?: ReferenceRange }
+
+export function placedReferences(text: string, { home, shown, sheets }: ReferencePlace): ReferenceToken[] {
   if (!text.startsWith("=")) return [];
-  const out: ReferenceRange[] = [];
+  const out: ReferenceToken[] = [], hues = new Map<string, number>();
+  const add = (at: number, words: string, range?: ReferenceRange) => {
+    const key = words.replace(/[$\s]/g, "").toLowerCase();
+    if (!hues.has(key)) hues.set(key, hues.size % 4);
+    out.push({ start: at, end: at + words.length, text: words, hue: hues.get(key)!, ...(range ? { range } : {}) });
+  };
   const tables = sheets.find((s) => s.index === shown)?.tables ?? [];
   const plain = (name: string) => name.replace(/'(.)/g, "$1").trim().toLowerCase();
   for (const m of text.matchAll(REFERENCE)) {
@@ -118,20 +127,20 @@ function placedRanges(text: string, { home, shown, sheets }: ReferencePlace): Re
       const table = tables.find((t) => t.name.toLowerCase() === g.table.toLowerCase());
       const at = (name: string) => table!.columns.findIndex((c) => c.name.toLowerCase() === plain(name));
       const first = m[2] ?? m[3];
-      if (!table || !table.row_count) continue;
+      if (!table) { if (sheets.some((s) => s.tables?.some((t) => t.name.toLowerCase() === g.table.toLowerCase()))) add(m.index, m[0]); continue; }
       const a = at(first), b = m[4] === undefined ? a : at(m[4]);
       if (a < 0 || b < 0) continue;
-      out.push({ r0: 1, r1: table.row_count, c0: table.column_start + Math.min(a, b), c1: table.column_start + Math.max(a, b) });
+      add(m.index, m[0], table.row_count ? { r0: 1, r1: table.row_count, c0: table.column_start + Math.min(a, b), c1: table.column_start + Math.max(a, b) } : undefined);
       continue;
     }
     if (!g.c0 && !g.w0) continue;
     const name = g.quoted?.replace(/''/g, "'") ?? g.sheet;
     const on = name === undefined ? home : sheets.find((s) => s.name.toLowerCase() === name.toLowerCase())?.index;
-    if (on !== shown) continue;
+    if (on === undefined) continue;
     const a = columnIndex(g.c0 ?? g.w0), b = columnIndex(g.c1 ?? g.w1 ?? g.c0);
     const top = g.w0 ? 0 : Number(g.r0) - 1, bottom = g.w0 ? MAX_TABLE_ROWS - 1 : Number(g.r1 ?? g.r0) - 1;
     if (Math.max(a, b) >= 16384 || Math.max(top, bottom) >= MAX_TABLE_ROWS) continue;
-    out.push({ r0: Math.min(top, bottom), r1: Math.max(top, bottom), c0: Math.min(a, b), c1: Math.max(a, b) });
+    add(m.index, m[0], on === shown ? { r0: Math.min(top, bottom), r1: Math.max(top, bottom), c0: Math.min(a, b), c1: Math.max(a, b) } : undefined);
   }
   return out;
 }

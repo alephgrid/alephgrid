@@ -13,7 +13,7 @@ use alephgrid_server::auth::{AuthConfig, AuthMode};
 use alephgrid_server::state::{AppState, Config};
 
 #[derive(Parser, Debug)]
-#[command(name = "alephgrid", version, about = "Open-source spreadsheet for billion-row data. Runs locally or self-hosted.")]
+#[command(name = "alephgrid", version, about = "Open-source spreadsheet for big data that your AI agents can work in. Runs locally or self-hosted.")]
 struct Cli {
     /// Files to open (CSV, TSV, Parquet, JSON/JSONL, XLSX). XLSX files become editable sheets. They are imported into a new workbook.
     files: Vec<PathBuf>,
@@ -189,6 +189,11 @@ struct Cli {
     /// Seconds a workbook start waits in line when the server is at capacity.
     #[arg(long, env = "ALEPHGRID_START_QUEUE_TIMEOUT", default_value_t = 60)]
     start_queue_timeout: u64,
+
+    /// When the server is full, close a workbook that is open but was not used for this many
+    /// seconds to make room for another. Its pages say that it is paused.
+    #[arg(long, env = "ALEPHGRID_MAKE_ROOM_AFTER", default_value_t = 30)]
+    make_room_after: u64,
 
     /// Seconds before an unused sorted or filtered view's materialization is dropped.
     #[arg(long, env = "ALEPHGRID_VIEW_TTL", default_value_t = 900)]
@@ -1026,6 +1031,7 @@ fn build_config(cli: &Cli) -> Result<Config> {
         workers: cli.python_workers.max(1),
     };
     config.start_queue_timeout = Duration::from_secs(cli.start_queue_timeout);
+    config.make_room_after = Duration::from_secs(cli.make_room_after);
     config.view_ttl = Duration::from_secs(cli.view_ttl);
     config.shutdown_grace = Duration::from_secs(cli.shutdown_grace);
     config.max_upload_bytes = cli.max_upload;

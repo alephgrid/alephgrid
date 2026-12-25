@@ -4,6 +4,297 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
+tools, more charts, protection, links to share and named versions. It also fixes the leads of a new
+security review. docs/SHEET_TOOLS.md describes each tool with its limits.
+
+### Read before upgrading
+
+- **Back up first.** The storage format of workbooks stays at 14, so no copy is made at the first
+  open. A workbook that uses new features, such as the new border styles, may not open in 0.5.1.
+- **Budgets that limit a person's agents are rewritten in the control database** at the first start. An
+  older server does not see the rewritten budgets. Do not run 0.5.1 or earlier on that database
+  afterwards. The rewrite was tested on the built-in control database, not on a shared Postgres one.
+- **Service tokens made by a disabled person stop working.** They work again if the person is enabled.
+  Before you upgrade, have an active owner make the tokens that must go on.
+- **Changing roles needs a recent sign-in,** as deciding does (`--step-up-minutes`, 60 by default). So
+  does disabling a person, choosing who decides, and inviting someone who may decide.
+- **Single sign-on without `auth_time`.** If your identity provider does not send it, people are asked
+  to sign in again at their first guarded action. If it is missing then too, the action is refused.
+  Those people cannot decide or change roles. Check your provider first. `--step-up-minutes 0` turns
+  the check off for everyone.
+- **Evidence packs made by 0.5.1 or earlier** fail `alephgrid evidence verify --public-key` with the
+  receipt key. Check them with `--keys`, or give the evidence key.
+- **SCIM:** a form of `active` that the server does not understand now gets an error (400) and changes
+  nothing. Leaving `active` out enables nobody.
+- **Only an owner of a space can move a workbook out of it.** Editors could before.
+- **There is a new role, `commenter`.** It reads like a viewer and adds comments. A shared link can give
+  it, and so can the role lists in Administration.
+- **Open workbooks are limited by memory, not by processor cores.** A full server closes a workbook
+  that has rested for 30 seconds (`--make-room-after`) and opens it again when it is used. Before,
+  a server opened only as many workbooks as it had cores.
+
+### What behaves differently
+
+- **The command palette moved to Ctrl+Shift+K** (⇧⌘K). Ctrl+K (⌘K) now inserts a link.
+- **Some browser shortcuts now act on the workbook.** Ctrl+P opens the print view. In the grid, Ctrl+1
+  opens Format cells, Ctrl+- deletes cells and Ctrl+Shift+= inserts them. docs/KEYBOARD.md has all.
+- **Typed and pasted times are values,** such as `14:30`. Start with an apostrophe to keep text.
+- **A space between two ranges** gives the cells they share, as in `=SUM(A1:B3 B2:C4)`.
+- **`SHEET`, `SHEETS` and `INFO("numfile")`** no longer count sheets that Alephgrid keeps for itself.
+- **More agent changes may wait.** Workbooks read as MCP resources, and messages of checks, now count as
+  text the agent read.
+- **Chart series** also differ by pattern, dash and mark. Five of the twenty series colors changed:
+  the fourth is red where it was rose, and none is purple or pink.
+- **Menus have a second level, and there is a Formulas menu.** Some commands moved. The command
+  palette finds them by the words people know, such as "freeze", "dropdown" or "hyperlink".
+- **One name for each thing:** Conditional formatting, Data validation, Trace cells and Possible
+  mistakes, in menus, dialogs and the palette.
+- **The color picker has new swatches.** Purple and pink are no longer offered. Files that use them
+  keep them. A tab color is chosen from the swatches.
+- **A formula that cannot be saved stays in its cell,** with the reason beside it.
+
+### New: pivot tables on a sheet
+
+- Make one from a Table or a range, on a new sheet or beside your cells. Drag fields to rows, columns,
+  values and filters.
+- Subtotals, grand totals, sorting, item filters, percentages and distinct counts.
+- It follows its source. Over 1,000,000 rows it waits for *Refresh*.
+- Double-click a value to see the rows behind it.
+- `GETPIVOTDATA` reads a value from a pivot table.
+- Slicers of the Table filter its pivot tables too.
+- Values get a number format. A pivot table says when it is out of date, with *Refresh* beside it.
+
+### New: printing
+
+- Print a sheet, a selection, a print area or all sheets, with a preview of the pages.
+- Page setup for each sheet: paper, margins, scale, repeated rows and columns, header and footer. It is
+  saved, can be undone and is kept in XLSX files.
+- Page breaks you set, and a page-break preview.
+- Ready-made headers and footers, and a button to fit all columns on one page.
+
+### New: writing and checking formulas
+
+- Pick references with the arrow keys or the mouse while you type in a cell, on other sheets too. F2
+  switches between picking and moving in the text.
+- *Evaluate formula* shows the result one part at a time.
+- Marks on possible mistakes, with a fix where there is one.
+- *Watch cells* keeps values in view. *Go to special* finds blanks, formulas, errors and more.
+- Formulas suggest Tables and their columns, and color their references.
+- *Pick on the sheet* in the fields of dialogs that ask for cells.
+
+### New: Tables
+
+- Color rules, color scales and data bars on whole columns, also by a formula over the row.
+- Text formats, colors, alignment and wrapped text on columns. The format painter carries them.
+- A total row that follows the filter, banded rows, and slicers.
+- *Format as table*, with four looks, and *Convert to range*, one undo step each.
+- Insert and delete cells over a Table insert or delete its rows.
+- `[@column]` and `Table[[#Totals],[column]]` work in cells.
+
+### New: charts
+
+- Ten types: waterfall, funnel, treemap, sunburst, radar, bubble, stock, box, pareto and gauge.
+- Trendlines with their equation and R² in the legend, and error bars.
+- Labels with a number format, logarithmic axes, gridline and legend choices, doughnuts, smooth lines,
+  and a color for each series or slice.
+- A chart can fill a sheet of its own. Copy it as an image, or download it as PNG or SVG.
+- Save the look of a chart as a template in the workbook.
+- A forecast chart shows the space between its bounds as a band. A chart that cannot use its data
+  offers to change the type or the data.
+- Box charts read every record of a Table. Scatter and bubble charts draw a sample of a large one, and
+  say so.
+
+### New: what-if and data tools
+
+- Data tables for one or two inputs, and scenarios with a report.
+- A solver with limits and whole numbers. Nothing is written until you keep the solution. It says
+  what it found, and can be run again after you change a limit.
+- Forecast sheets with a chart and bounds.
+- Subtotals, *Consolidate* and *Advanced filter*.
+- Flash fill (Ctrl+E) fills a column from your examples. It uses fixed rules and sends nothing.
+
+### New: everyday editing
+
+- AutoSum (Alt+=), line breaks in cells (Alt+Enter) and a formula bar that opens to several lines.
+- Insert and delete cells, and choose which way the others move.
+- Sort by several levels, by color or by your own lists, starting with the active column. Filter by
+  color.
+- Find in cells with wildcards and regular expressions. With several cells selected, find and replace
+  keep to the selection; *Search in* switches to the whole sheet.
+- *Refresh all* for connected Tables, Tables kept from a query and pivot tables.
+- Tables pasted from other programs keep merged cells, borders, alignment and wrapping. Their formulas
+  stay when they read only pasted cells. Column widths are kept if you ask.
+
+### New: formats, views and calculation
+
+- **Format cells** (Ctrl+1): number, alignment, font, border and fill in one dialog. Click the edges
+  of the preview to draw borders.
+- Color rules can be changed, reordered and removed in their panel.
+- Cell styles, with your own saved in the workbook. Border styles and colors.
+- Hide gridlines or headings for a sheet.
+- Split panes, zoom to selection, full screen, a second window, and R1C1 references.
+- Manual calculation (F9 calculates), and circular references worked out in rounds.
+- References across sheets, such as `=SUM(Jan:Dec!B2)`.
+- A list of links to other workbooks in imported files, and *Break links*. Those files are never opened.
+
+### New: things to insert
+
+- Shapes, text boxes that grow with their text, icons and symbols in groups you can search.
+  Checkboxes in cells.
+- Dropdown values as colored chips, and several values in one cell.
+- Allowed values by time or formula, a message when a cell is selected, three kinds of alert, and
+  *Circle invalid data*.
+- Links to web addresses, places in the workbook and email addresses.
+- On a server with accounts: `@mentions` in comments, threads assigned to a person, and a list of
+  your mentions.
+
+### New: protection, sharing and versions
+
+- **Protect a sheet.** Add the cells people can still edit, and choose what else stays allowed, who
+  edits which ranges, and which formulas viewers and agents do not see. The dialog names the cells
+  that stay open. A password is optional. An owner can open one more cell from the cell itself.
+- Cells left open for everyone who can edit are open to their agents too. Cells for *Only some people*
+  are not.
+- A range kept for some people cannot overlap one that is open to others.
+- **Protect the workbook,** so that nobody adds, deletes, renames, moves or hides sheets.
+- **Share by link.** An owner makes a link to one workbook, to view, comment or edit, for 1 to 90 days.
+  It needs accounts. Stopping the link ends open sessions.
+- **Named versions.** Open an old one read-only, or restore it as one step that can be undone. A
+  version says what it is on its own page.
+- Viewers and commenters see the tools they can use, and why a change is refused.
+- **Seven templates,** and your own, saved from a workbook.
+
+### New: files and functions
+
+- XLSX files keep charts and comment threads in both directions. They also keep long lists of allowed
+  values, scenarios of up to 32 cells, cell styles, shapes, calculation options, and the colors and
+  totals of Tables.
+- OpenDocument files keep borders, frozen panes, groups and color rules.
+- The formula engine knows 587 function names, up from 574, and calculates 561, up from 546. The other
+  26 refuse with a reason. All 2,479 verified cases pass; 31 more are in dispute.
+- `=SPARKLINE` draws a line, columns or wins and losses in its cell.
+- Also new: `IMTANH`, `IMCOTH`, `IMLOG`, `PERCENTIF`, `DAYSINMONTH`, `DAYSINYEAR`, `WEEKSINYEAR`,
+  `ISLEAPYEAR`, `EASTERSUNDAY`, `WEEKS`, `MONTHS`, `YEARS` and `ROT13`.
+
+### Faster
+
+- Sheets with many formulas over ranges are much faster to fill and edit. One edit on a sheet with
+  10,000 row sums took 19 seconds in 0.5.1 and now takes well under a second. Filling 50,000 cells
+  no longer slows as the sheet fills.
+- Small edits use less processor time.
+
+### Security
+
+A review of the code, by reading, left 45 leads to check. All 45 have a fix in this release. The
+review did not cover the whole code.
+
+- **Locks:** undo and redo could change locked cells, locked Tables or rows in a closed period. Now they
+  are refused. Locks also stay on their cells.
+- **Moved workbooks:** an editor could take a workbook away from the owners who set its limits. Only an
+  owner can now. A lake proposal can be decided only in the space that owns the connection.
+- **Agent sign-in:** a token could do more than it was issued for, and a refresh token could be used
+  twice at the same moment. Both are closed. The consent page names the real host, and waiting
+  requests and unused codes are limited.
+- **Sign-in:** wrong passwords in *Change password* now count towards the lockout. A silent single
+  sign-on no longer counts as a fresh one. Failed sign-ins leave a limited number of records.
+- **People who leave:** some forms of SCIM deactivation were ignored, and tokens outlived the person who
+  made them. Both now end access.
+- **Local mode:** a program without the local session can no longer create spaces.
+- **Masked data:** agents could learn masked values through replies, renamed columns, formulas or copies.
+  Labels now follow cells through edits, and copied or calculated values keep the strictest label.
+- **Shared links:** a link could read who changed the workbook and which agents work on it. Now it sees
+  only its own changes, and no names. A person whose account is disabled also loses the links they had
+  open.
+- **Hidden formulas:** the Excel check, sparklines, links to other workbooks and `FORMULATEXT` could show
+  them. Now none does.
+- **Protected sheets:** a Table on one could be sorted and filtered when that was not allowed.
+- **Versions:** a restore could bring masked values back unmasked. Now it keeps the labels or is refused.
+  Agents open no version, and a version shows people no more than the workbook does today.
+- **Templates:** one could carry data to another organization. Now it cannot. It also needs the role to
+  copy the workbook, and is on record in the space it came from.
+- **Labels:** a Table or sheet made from a query over masked columns was not masked, nor were cells pasted
+  after their sheet was deleted. Now they are. A deleted Table no longer leaves its labels behind.
+- **What an agent read:** some text shown to agents was not counted as read. Now it is.
+- **Budgets:** some changes were counted too low. Both keys of a moved row count. Over 1,000 keys, or a
+  value that is not a number, is past the budget. A partial revert gives back only its part. A
+  person's budgets belong to the space that set them.
+- **Evidence:** `--public-key` trusted other keys found in the pack. Now it trusts only yours and what it
+  signed. Key changes are checked against the root key.
+- **Uploads and imports:** dropped and expired uploads give their room back. Compressed files count at
+  their full size. Spreadsheet files that unpack too large are refused.
+- **Availability:** a silent source, a write-back that cannot be settled, or a malformed time stamp no
+  longer holds up other work.
+- **Outgoing connections:** the S3, Iceberg and Lance readers use a proxy in the server that connects
+  only to addresses it checked. This closes a point left open in 0.5.0. The proxy has unit tests, but
+  has not been tried in a full read.
+- **Python functions** no longer inherit open files of the server.
+- **Integrations:** the role is checked before the address. Webhook addresses stay out of errors, and
+  traces hold only the kind of error.
+- **Write-back to online workbooks** (experimental) refuses text that could be read as a formula.
+- **Releases** use no shared build cache, pin the upload tools by hash, and must come from `main`.
+
+### Fixed
+
+- Tables come back when an export is imported into an empty workbook.
+- Rules and charts on hidden sheets are exported, and no longer move to other sheets.
+- Renaming a sheet no longer points broken references at it.
+- Undo and redo keys work while a chart has the focus.
+- Viewers no longer see Reply, Resolve and Delete on comments. The server refused them already.
+- People who are signed out are asked to sign in before they connect an agent.
+- `LET`, `LAMBDA`, `MAP` and the other functions with names of their own work in a workbook that has a
+  Table. They were refused there.
+- XLSX files without some style lists open. A file that cannot be read is refused in words.
+- XLSX files with very many cell formats no longer take long to open.
+- Times that a formula works out, such as `=TIME(0,13,0)`, no longer show one minute early.
+- *Replace all* could use an earlier preview. It now uses what the fields say.
+- *Undo* in a message takes back that change only. It could take back a later one.
+- *Filter* and the quick sorts work from one ordinary cell, as the key did.
+- An error in a dialog stands at the field to correct and goes when you change the field. Keyboard
+  focus is kept after an action finishes or is refused.
+- Plain phone numbers that start with `+` can be written back to online workbooks.
+
+### Known limits
+
+- **An XLSX file exported by an editor contains the hidden formulas.** XLSX does not keep them hidden,
+  and it does not carry the people of a range.
+- A sheet password is for files and does not replace a role. Where deleting rows or columns is allowed,
+  locked cells in them are deleted too.
+- A version cannot be restored while a sheet is locked, a period is closed or a Table is connected.
+- Agents can read pivot tables but not make or change them. XLSX files get their values only.
+- XLSX files leave out waterfall, funnel, treemap, sunburst, box, pareto and gauge charts, icons, and
+  the drawing of `=SPARKLINE`. A note names the charts left out. The files have not been checked in
+  other spreadsheet programs.
+- OpenDocument files leave out allowed values, locks, charts, comments, sparklines, pictures and page
+  setup.
+- One print is at most 50,000 rows, 500,000 cells and 5,000 pages. Slicers and comment marks are not
+  printed.
+- For models that are not linear, the solver cannot prove that its answer is the best.
+- Undo does not bring back the connection of a connected Table that was converted to a range, or a
+  conversion that changed more than 64 MB of cells.
+- Labels do not follow rows that a person copies into an unlabelled Table with `INSERT ... SELECT`.
+  A kept Table gets no new labels when it is refreshed. Cells pasted from a Table that was deleted
+  while its sheet still exists keep no label.
+- Restoring a version is refused when a label is newer than the version and a column or Table was
+  renamed, or cells moved, since. A sort on that sheet can cause the refusal too.
+- On a full server where no workbook rests, a viewer may be unable to open a version.
+- On a full server, a member who keeps workbooks open in many spaces can push out the resting
+  workbooks of others. They open again when used. Limit who may create spaces.
+- Every edit still recalculates and saves all sheets of a workbook. Edits slow as its sheets grow past
+  some hundred thousand cells.
+- Find and replace in a selection covers ordinary cells, not Tables. It still reads the whole sheet,
+  so its count can stop at "More than" on a very large sheet.
+- A mention notice does not quote the comment. It names the writer only to people who may see them.
+- The speed figures above were measured on one laptop.
+- `alephgrid extensions install` got "not found" for its download when last tried. A new S3, Iceberg or
+  Lance connection may not get the extension it needs.
+- Flight SQL still looks a host name up again after the check. Limit the server's outgoing network, as
+  docs/OPERATIONS.md describes.
+- Shared links, the commenter role, hidden formulas, versions and templates are new. They had a separate
+  security review, by reading, and every finding is fixed. Nobody outside the project has reviewed them.
+
 ## 0.5.1 - 2026-12-24
 
 - Sign-in tokens are checked with newer versions of the `jsonwebtoken` and `rsa` libraries. This

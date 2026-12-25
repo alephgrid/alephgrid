@@ -75,9 +75,10 @@ transactional and use the existing mutation-id retry protection.
 
 ## Table presentation
 
-**Format table** saves hidden columns, a frozen leading pane, per-column display formats and
-conditional rules in the workbook. Formats change display, not raw values or editing input.
-Current-view exports continue to honor hidden columns and retain raw values.
+*Format → Column formats…* sets which columns show and how each one reads. The frozen leading pane
+and older color rules are kept with them in the workbook; the dialog can remove those rules, and
+*Conditional formatting* makes new ones. Formats change display, not raw values or editing input.
+The view's exports continue to honor hidden columns and retain raw values.
 
 The formats are general, number, percent, date and timestamp, with 0–12 decimal places;
 locales are en-US, en-GB, de-DE, fr-FR, hi-IN and ja-JP. Timezones are UTC, Asia/Kolkata,

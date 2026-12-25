@@ -172,7 +172,7 @@ pub(super) fn tokens(formula: &str) -> Vec<TokenType> {
 }
 
 /// What a value is typed as, so that the sheet engine holds exactly it.
-fn typed(v: &CellValue) -> String {
+pub(super) fn typed(v: &CellValue) -> String {
     match v {
         CellValue::Blank | CellValue::Array(_) => String::new(),
         // Shortest text that reads back as the same number.
@@ -384,11 +384,38 @@ impl Sheets {
     pub(crate) fn shown_input(&self, index: u32, content: String) -> String {
         match slot_of(&content).and_then(|s| self.table_cells.get(&s)) {
             Some(f) => {
-                let home = self.info(index).map(|i| i.name).unwrap_or_default();
+                let home = self.name_of(index).unwrap_or_default();
                 format!("={}", crate::table_formula::unqualify_cells(f, &home))
             }
             None => content,
         }
+    }
+
+    /// `(row, column, formula as typed)`, from 0, of the cells of a sheet whose formula calls
+    /// `function`. Cells are looked at only when some formula of the sheet does.
+    pub(crate) fn typed_calls(&self, index: u32, function: &str) -> Result<Vec<(u32, u32, String)>> {
+        let call = format!("{function}(");
+        let calls = |f: &str| f.to_ascii_uppercase().contains(&call);
+        let in_slots = self.table_cells.values().any(|f| calls(f));
+        let m = self.model()?;
+        let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
+        let wanted: HashSet<i32> = ws.shared_formulas.iter().enumerate()
+            .filter(|(_, f)| calls(f) || in_slots && f.contains("_rf_"))
+            .map(|(i, _)| i as i32).collect();
+        if wanted.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        for (row, column, cell) in ws.sheet_data.cells() {
+            if cell.get_formula().is_none_or(|f| !wanted.contains(&f)) {
+                continue;
+            }
+            let shown = self.shown_input(index, m.get_cell_content(index, row, column).unwrap_or_default());
+            if calls(&shown) {
+                out.push((row as u32 - 1, column as u32 - 1, shown));
+            }
+        }
+        Ok(out)
     }
 
     /// Every table cell on the visible sheets, in sheet, row, column order.

@@ -114,7 +114,7 @@ and the number of series is fixed. Every counter is present from the first scrap
 | `alephgrid_import_bytes_total` | counter | | bytes of files imported |
 | `alephgrid_upload_staged_bytes`, `alephgrid_upload_budget_bytes` | gauge | | staged uploads and their budget |
 | `alephgrid_memory_budget_bytes`, `alephgrid_memory_reserved_bytes` | gauge | | `--memory-budget` and what open workbooks reserve of it |
-| `alephgrid_threads_budget`, `alephgrid_threads_reserved` | gauge | | the same for engine threads |
+| `alephgrid_threads_budget`, `alephgrid_threads_reserved` | gauge | | the same for engine threads. Reserved passes the budget when more workbooks are open than there are threads: each has one at the least |
 | `alephgrid_disk_reserve_state` | gauge | `state`: held, released, off | one of them is 1 |
 | `alephgrid_disk_reserve_releases_total` | counter | | times the reserve was given back because the disk filled up (the reserve comes back by itself once there is room, so the state alone can miss a short episode) |
 | `alephgrid_disk_reserve_bytes`, `alephgrid_disk_free_bytes` | gauge | | reserve size, free disk at the data directory |
@@ -139,7 +139,7 @@ Suggested Prometheus rules; tune thresholds to your workload.
 | DiskReserveReleased | `alephgrid_disk_reserve_state{state="released"} == 1 or increase(alephgrid_disk_reserve_releases_total[15m]) > 0` | 0m | the disk filled up; follow [Disk is full](#disk-is-full) |
 | DiskLow | `alephgrid_disk_free_bytes < 5 * 1024^3` | 10m | under 5 GiB free; imports and backups will start failing |
 | AllocationStartFailures | `sum(increase(alephgrid_allocation_start_failures_total{reason=~"startup_failed\|owned_elsewhere\|incompatible"}[15m])) > 0` | 0m | a workbook could not be opened; see [stuck allocation](#a-workbook-will-not-open-or-its-compute-allocation-is-stuck) |
-| CapacityRefusals | `sum(increase(alephgrid_allocation_start_failures_total{reason="capacity"}[15m])) > 3` | 0m | starts refused after waiting in line: raise `--memory-budget` or lower `--idle-timeout` |
+| CapacityRefusals | `sum(increase(alephgrid_allocation_start_failures_total{reason="capacity"}[15m])) > 3` | 0m | starts refused after waiting in line: raise `--memory-budget`, or lower `--min-workbook-memory` or `--make-room-after` ([How many workbooks can be open](#how-many-workbooks-can-be-open)) |
 | StartQueue | `alephgrid_allocations_queued > 0` | 5m | starts keep waiting for capacity |
 | JobWaitP95 | `histogram_quantile(0.95, sum by (le, class) (rate(alephgrid_job_wait_seconds_bucket[10m]))) > 5` | 10m | jobs wait over 5 s for their workbook's queue (interactive ones should wait well under 1 s) |
 | JobsRejectedOrTimedOut | `sum(increase(alephgrid_jobs_total{outcome=~"rejected\|deadline_exceeded"}[15m])) > 5` | 0m | overloaded workbooks or too-short timeouts |
@@ -714,9 +714,10 @@ Network: private, loopback and link-local addresses are refused unless the serve
 network, and for `sslmode disable`). For a database in a private network, prefer giving the
 server that flag together with egress rules that let it reach only that database.
 
-Egress rules are worth having without the flag too. For S3, Iceberg, Lance and Flight SQL the
-reading process looks a host name up again after the server checked it, so a name that changes its
-address in between is not caught. A firewall that keeps the server away from private and metadata
+Egress rules are worth having without the flag too. For Flight SQL the reading process looks a
+host name up again after the server checked it, so a name that changes its address in between is
+not caught. (S3, Iceberg and Lance reads go through a proxy inside the server that checks the
+address it connects to.) A firewall that keeps the server away from private and metadata
 addresses closes that. One person can try at most ten connections a minute.
 
 The server's own AWS identity: with accounts on, a connection cannot use it (`credential_chain`,
@@ -819,7 +820,40 @@ and BigQuery) needs it too: it is the issuer the source trusts.
   database; it does not spread one workbook over servers.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
+- Memory limits how many workbooks are open at once, not threads. See
+  [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.
+
+### How many workbooks can be open
+
+At most `--memory-budget` divided by `--min-workbook-memory`: 12 on a machine with 4 GiB and the
+default settings, 25 with 8 GiB. The number of processor cores does not matter. Workbooks with a
+fixed profile take their memory out of the budget first.
+
+When the server is full and somebody opens another workbook:
+
+1. A workbook that nobody has open is closed.
+2. If there is none, one that is open but was not used for `--make-room-after` (30 seconds) is
+   closed. Its pages say that it is paused. It opens again when somebody uses it.
+3. If all were used in that time, the new one waits in line for up to `--start-queue-timeout`.
+   Then it is refused.
+
+Closing loses nothing: every change is saved first. Dedicated profiles are never closed this way.
+
+For small workbooks, `--min-workbook-memory 128MiB` lets twice as many be open. Each then has less
+memory for large sorts and queries, which use the disk instead and take longer.
+
+What keeps one space from taking the server from the others:
+
+- A space can close another space's open workbook only while that space has at least as many open
+  as itself.
+- Each workbook runs at most one change and two reads at once.
+- `--space-open-workbooks`, `--space-compute-memory` and `--space-jobs` set firm limits for a
+  space. They have no default. Set them when spaces do not trust each other.
+
+Processor time is not reserved. A workbook that shares the threads has at least one, so with more
+open workbooks than cores, many busy ones slow each other down. Give a workbook that must stay fast
+a fixed profile, and watch `alephgrid_jobs_running`.
 
 ## Benchmarks
 

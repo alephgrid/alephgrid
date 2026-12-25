@@ -76,3 +76,25 @@ test("a request that has expired says so on the page", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
   await expect(page.getByText("this request has expired; start again from the app")).toBeVisible();
 });
+
+test("a signed-out person signs in first and comes back to the consent page", async ({ page }) => {
+  const team = new Server(["--auth", "accounts"]);
+  try {
+    await team.start();
+    const who = { email: "admin@example.com", password: "correct horse battery" };
+    const code = /setup code (\S+)/.exec(team.output)?.[1];
+    await team.api("/api/auth/setup", {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: team.url }, body: JSON.stringify({ code, name: "Ada", ...who }),
+    });
+    await page.goto(`${team.url}/oauth/consent?request=gone`);
+    await expect(page).toHaveURL(`${team.url}/login?next=${encodeURIComponent("/oauth/consent?request=gone")}`);
+    await page.getByLabel("Email").fill(who.email);
+    await page.getByLabel("Password").fill(who.password);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    // The answer for a signed-in person comes from the server: this request does not exist.
+    await expect(page).toHaveURL(`${team.url}/oauth/consent?request=gone`);
+    await expect(page.getByText("this request has expired; start again from the app")).toBeVisible();
+  } finally {
+    await team.dispose();
+  }
+});

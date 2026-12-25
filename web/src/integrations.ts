@@ -5,7 +5,7 @@ import { api, http, seg, type SpaceListing } from "./api";
 import type { AgentConnection } from "./types";
 import { withStepUp } from "./agents";
 import type { ApprovalChannels, ApprovalRequest, GatewayHook, HookAuth, HookRules, ReceiptFeed, TrustedIssuer } from "./protocol";
-import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError } from "./ui";
+import { confirmDialog, el, formDialog, openModal, panelDialog, toast, toastError, wrong } from "./ui";
 import { shortStamp } from "./format";
 
 type Created<T> = { secret?: string; setup?: string } & T;
@@ -221,7 +221,7 @@ async function trustIssuer(space: SpaceListing, done: () => void): Promise<void>
       hint: "Blank: this server's /mcp. For a directory, the application ID URI or client id you registered." },
     { name: "jwks", label: "Keys URL (only if it has no metadata)", mono: true, placeholder: "https://…/keys" },
   ], "Trust", async (v) => {
-    if (!v.name.trim() || !v.issuer.trim()) return "Give a name and the issuer URL.";
+    if (!v.name.trim() || !v.issuer.trim()) return wrong(v.name.trim() ? "issuer" : "name", "Give a name and the issuer URL.");
     try {
       await withStepUp(() => integrationsApi.trustIssuer(space.id, { name: v.name.trim(), issuer: v.issuer.trim(), audience: v.audience.trim() || undefined, jwks_uri: v.jwks.trim() || undefined }));
       toast("Issuer trusted", "success");
@@ -247,11 +247,11 @@ async function mapIdentity(space: SpaceListing, t: TrustedIssuer, workbooks: { i
     const claims: Record<string, string> = {};
     if (v.claim.trim() && v.value.trim()) claims[v.claim.trim()] = v.value.trim();
     if (v.claim2.trim() && v.value2.trim()) claims[v.claim2.trim()] = v.value2.trim();
-    if (!Object.keys(claims).length) return "Name at least one claim and its value.";
+    if (!Object.keys(claims).length) return wrong("value", "Name at least one claim and its value.");
     const body = v.connection === "new"
       ? { claims, new: { name: v.name.trim(), scopes: v.scopes.split(" "), workbooks: v.workbook ? [v.workbook] : undefined, days: Math.floor(Number(v.days) || 90) } }
       : { claims, connection: v.connection };
-    if (v.connection === "new" && !v.name.trim()) return "Name the new connection.";
+    if (v.connection === "new" && !v.name.trim()) return wrong("name", "Name the new connection.");
     try {
       await withStepUp(() => integrationsApi.addMapping(space.id, t.id, body));
       toast("Identity mapped", "success");

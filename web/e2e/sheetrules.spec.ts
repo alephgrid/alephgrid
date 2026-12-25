@@ -5,7 +5,7 @@ import type { CellStyle, SheetColorRule, SheetRules } from "../src/protocol";
 
 // The colour helpers ask the page for a canvas when they load; these tests never draw.
 const g = globalThis as { document?: unknown };
-g.document ??= { documentElement: { dataset: {} }, createElement: () => ({ getContext: () => null }) };
+g.document ??= { addEventListener: () => {}, documentElement: { dataset: {} }, createElement: () => ({ getContext: () => null }) };
 const { ruleMatches, SheetRuleView } = await import("../src/sheetrules");
 
 const area = { row: 0, column: 0, rows: 2, columns: 2 };

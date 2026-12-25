@@ -13,14 +13,18 @@ const stub: WorkbookActions = {
   isSheet: () => true, allowSql: () => true, undo: noop, redo: noop, copy: noop, cut: noop, pasteSpecial: noop, fill: noop,
   selectAll: noop, selectEntire: noop, goTo: noop, names: noop, formulaHelp: noop, sql: noop, palette: noop, shortcuts: noop, tour: noop,
 };
-const key = (init: Partial<KeyboardEvent>) => ({ key: "", code: "", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, isComposing: false, keyCode: 0, ...init }) as KeyboardEvent;
+const key = (init: Partial<KeyboardEvent>) => ({ key: "", code: "", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, isComposing: false, keyCode: 0, getModifierState: () => false, ...init }) as KeyboardEvent;
 
 test("one registry: no key bound twice in a context; layouts and IME", () => {
   const registry = new CommandRegistry();
   registry.register(...workbookCommands(stub));
   expect(registry.conflicts()).toEqual([]);
   // Reserved browser/OS keys are never bound.
-  for (const k of ["t", "w", "n", "q", "l", "Tab"]) expect(registry.find(key({ key: k, ctrlKey: true }), "grid"), k).toBeUndefined();
+  for (const k of ["w", "n", "q", "l", "Tab"]) expect(registry.find(key({ key: k, ctrlKey: true }), "grid"), k).toBeUndefined();
+  for (const k of ["t", "w", "n", "q", "l", "Tab"]) expect(registry.find(key({ key: k, metaKey: true }), "grid"), k).toBeUndefined();
+  // Ctrl+T is free on a Mac only; Mod+Alt+T is the key for the others (docs/KEYBOARD.md).
+  expect(registry.find(key({ key: "t", ctrlKey: true }), "grid")?.id).toBe("table.fromCells");
+  expect(registry.find(key({ key: "t", ctrlKey: true, altKey: true }), "grid")?.id).toBe("table.fromCells");
   expect(registry.find(key({ key: "F5" }), "grid")).toBeUndefined();
   const copy = { key: "c", mod: true };
   expect(matches(copy, key({ key: "c", metaKey: true }))).toBe(true);
@@ -139,7 +143,7 @@ test("copy pastes formulas, cut moves cells and their references, paste special 
   // Paste special, keyboard only: values, transposed, at E1.
   await page.keyboard.press("ControlOrMeta+Home");
   for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
-  await page.keyboard.press("ControlOrMeta+Shift+v");
+  await page.keyboard.press("ControlOrMeta+Alt+v");
   const menu = page.getByRole("menu", { name: "Paste special" });
   await expect(menu).toBeVisible();
   const axe = await new AxeBuilder({ page }).include(".menu").analyze();
@@ -186,19 +190,19 @@ test("copy pastes formulas, cut moves cells and their references, paste special 
 
 test("command palette, shortcut help, table context and other keyboard layouts", async ({ page }) => {
   const { ws, content } = await sheetPage(page, "Commands", [{ row: 0, column: 0, value: "1" }]);
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   const palette = page.getByRole("dialog", { name: "Commands" });
   await expect(palette).toBeVisible();
   await expect(palette.getByRole("combobox", { name: "Search commands" })).toBeFocused();
   let axe = await new AxeBuilder({ page }).include(".command-palette").analyze();
   expect(axe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
-  await page.keyboard.type("fill d");
+  await page.keyboard.type("fill dow");
   await expect(palette.getByRole("option")).toHaveCount(1);
   await expect(palette.getByRole("option")).toContainText("Fill down");
   await page.keyboard.press("Escape");
   await expect(palette).toBeHidden();
   await page.keyboard.press("ArrowDown");
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.keyboard.type("fill down"); await page.keyboard.press("Enter");
   await expect.poll(() => content(1, 0)).toBe("1");
 
@@ -227,7 +231,7 @@ test("command palette, shortcut help, table context and other keyboard layouts",
   await page.locator(".grid-host").focus();
   expect(await send({ key: "r", code: "KeyR", ctrlKey: true })).toBe(true);
   await expect(page.locator(".toast").last()).toContainText("Fill right needs ordinary cells");
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.keyboard.type("paste special");
   await expect(palette.getByRole("option")).toHaveAttribute("aria-disabled", "true");
   await page.keyboard.press("Enter");
@@ -238,8 +242,8 @@ test("command palette, shortcut help, table context and other keyboard layouts",
 test("a dialog keeps Escape and Tab when focus has left it, as after a click in Safari", async ({ page }) => {
   const wb = await server.createWorkbook("Dialog focus");
   await page.goto(`${server.url}/w/${wb}`);
-  await menuCommand(page, "Help", "Formula help");
-  const dialog = page.getByRole("dialog", { name: "Formula help" });
+  await menuCommand(page, "Help", "Function help");
+  const dialog = page.getByRole("dialog", { name: "Function help" });
   await expect(dialog).toBeVisible();
   // Safari leaves focus on the page body after a click on a button.
   const blur = () => page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());

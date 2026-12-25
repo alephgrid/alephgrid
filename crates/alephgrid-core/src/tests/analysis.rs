@@ -126,6 +126,7 @@ fn presentation_persists_and_bounds_are_enforced() {
             DisplayFormat { kind: DisplayKind::Number, decimals: 2, locale: "de-DE".into(), timezone: "UTC".into(), plain: false, symbol: None },
         )]),
         rules: vec![ColorRule { column: "amount".into(), condition: Condition::Greater, value: 20.0, color: "green".into() }],
+        ..Default::default()
     };
     t.wb.save_presentation("sales", p.clone()).unwrap();
     // A currency is a format with a symbol, for display only.

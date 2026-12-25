@@ -91,16 +91,16 @@ fn sheet_charts_are_kept_and_noted_for_xlsx() {
     let chart = SheetChart {
         chart: "c1".into(), kind: "line".into(), title: "Sales".into(),
         data: CellArea { row: 0, column: 0, rows: 4, columns: 3 }, row: 6, column: 4, width: 420, height: 260,
-        options: None, source: None,
+        options: None, source: None, data_sheet: None, fill: None,
     };
     t.wb.set_sheet_charts(0, vec![chart.clone()]).unwrap();
     t.wb.with_sheets(|s| s.rename(0, "Renamed")).unwrap();
     t.reopen();
     assert_eq!(t.wb.sheet_charts(0).unwrap(), vec![chart.clone()]);
     let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
-    assert!(notes.iter().any(|n| n.contains("sheet Renamed: 1 chart(s) are not in the file")), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("chart(s) are not in the file")), "the file has it: {notes:?}");
     let bad = |f: fn(&mut SheetChart)| { let mut c = chart.clone(); f(&mut c); c };
-    assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.kind = "radar".into())]).is_err());
+    assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.kind = "map".into())]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.data.columns = 1)]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.width = 10)]).is_err());
     assert!(t.wb.set_sheet_charts(0, vec![chart.clone(), chart.clone()]).is_err(), "ids are unique");
@@ -120,7 +120,7 @@ fn chart_options_and_sources_are_kept_checked_and_undone() {
         chart: "c1".into(), kind: "bar".into(), title: "Sales".into(),
         data: CellArea { row: 0, column: 0, rows: 2, columns: 2 }, row: 6, column: 4, width: 420, height: 260,
         options: Some(ChartOptions { subtitle: Some("by region".into()), min: Some(0.0), zero: Some(false), hidden: Some(vec![1]), ..Default::default() }),
-        source: Some(ChartSource { table: "sales".into(), groups: vec!["region".into()], measures: vec![measure], filters: vec![] }),
+        source: Some(ChartSource { table: "sales".into(), groups: vec!["region".into()], measures: vec![measure], filters: vec![] }), data_sheet: None, fill: None,
     };
     t.wb.set_sheet_charts(sheet, vec![chart.clone()]).unwrap();
     t.reopen();

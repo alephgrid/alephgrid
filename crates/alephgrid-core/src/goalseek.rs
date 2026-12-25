@@ -132,7 +132,7 @@ impl Reader {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => bail!("another goal seek is running in this workbook; try again in a few seconds"),
         };
-        let (bytes, before) = {
+        let (bytes, before, hidden) = {
             let s = self.sheets();
             s.info(cell.sheet)?;
             s.info(by.sheet)?;
@@ -152,9 +152,10 @@ impl Reader {
                 _ if content.is_empty() => None,
                 _ => bail!("the cell to change holds a text; choose one that holds a number"),
             };
-            (m.to_bytes(), before)
+            (m.to_bytes(), before, s.hidden_formulas())
         };
         let mut copy = UserModel::from_bytes(&bytes, "en").map_err(|e| anyhow!(e))?;
+        copy.set_hidden_formulas(hidden);
         drop(bytes);
         copy.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, None);
         let until = Instant::now() + MAX_TIME;

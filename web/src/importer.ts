@@ -64,6 +64,8 @@ function bytes(n: number): string {
 }
 
 /** The choices for the decimal mark; the first leaves it to the reader. */
+/** A warning in the words of the menus: the list of links has a menu item of its own. */
+const said = (warning: string) => warning.replace("and Links lists them.", "and Formulas, Links to other workbooks lists them.");
 const MARKS = (auto: string): [string, string][] => [["", auto], [".", "Point (12.5)"], [",", "Comma (12,5)"]];
 
 /** Take one file through upload, preview and import. `done` gets what was imported; `reset` goes
@@ -141,8 +143,8 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
           return el("li", {}, el("label", {}, box, icon("sheet"), el("span", {}, x.name), facts));
         })),
         preview.warnings.length
-          ? el("div", { class: "notice", role: "note" }, el("strong", {}, "Not everything in this file comes across:"),
-            el("ul", {}, ...preview.warnings.map((w) => el("li", {}, w))))
+          ? el("div", { class: "import-note", role: "note" }, icon("file"), el("div", {}, el("strong", {}, "Not everything in this file comes across"),
+            preview.warnings.length === 1 ? el("p", {}, said(preview.warnings[0])) : el("ul", {}, ...preview.warnings.map((w) => el("li", {}, said(w))))))
           : el("p", { class: "muted" }, "Everything in this file comes across."));
       sheetNote(n);
     } else {

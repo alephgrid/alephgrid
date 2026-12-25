@@ -46,6 +46,7 @@ fn describe(state: &Shared, p: &Principal) -> anyhow::Result<Value> {
             };
             json!({ "kind": "user", "user": user.public(), "instance_admin": user.instance_admin, "orgs": orgs, "expires_at": expires_at })
         }
+        Principal::Link { .. } => json!({ "kind": "link", "instance_admin": false, "orgs": [] }),
         Principal::Token { id, name, space, role, expires_at } => {
             json!({ "kind": "token", "token": { "id": id, "name": name, "space_id": space, "role": auth.token_role(*role), "expires_at": expires_at }, "instance_admin": false, "orgs": [] })
         }
@@ -92,8 +93,10 @@ pub async fn login(State(state): State<Shared>, headers: HeaderMap, Json(b): Jso
         let user = match state.auth.password_login(&b.email, &b.password) {
             Ok(u) => u,
             Err(e) => {
-                let actor = format!("email:{}", b.email.trim().to_lowercase());
-                let _ = state.auth.store.audit(&super::store::Audit { actor: &actor, action: "sign_in_failed", denied: true, detail: json!({ "via": "password" }), ..Default::default() });
+                if e.downcast_ref::<super::NotAudited>().is_none() {
+                    let actor = format!("email:{}", b.email.trim().to_lowercase());
+                    let _ = state.auth.store.audit(&super::store::Audit { actor: &actor, action: "sign_in_failed", denied: true, detail: json!({ "via": "password" }), ..Default::default() });
+                }
                 return Err(e);
             }
         };
@@ -149,7 +152,11 @@ pub async fn change_password(State(state): State<Shared>, Extension(p): Extensio
     blocking(move || {
         let Principal::User { user, session, .. } = &p else { return Err(bad("only a signed-in user has a password")) };
         let fresh = state.auth.store.user(&user.id)?.ok_or_else(|| anyhow::Error::new(Denied::Unauthenticated))?;
-        if !fresh.password_hash.as_deref().is_some_and(|h| super::verify_password(&b.current, h)) {
+        let checked = state.auth.confirm_password(&fresh, &b.current);
+        if !matches!(checked, Ok(true)) {
+            let _ = state.auth.store.audit(&super::store::Audit { actor: &p.actor(), action: "password_change_failed", denied: true, detail: json!({}), ..Default::default() });
+        }
+        if !checked? {
             return Err(refused("the current password is wrong"));
         }
         super::check_password_rules(&b.new)?;
@@ -256,7 +263,7 @@ async fn oidc_finish(state: &Shared, oidc: &super::oidc::Oidc, q: CallbackQuery,
         if let Some(old) = &presented {
             let _ = s.auth.end_session(old);
         }
-        let (secret, expires) = s.auth.start_session(&user, "sso")?;
+        let (secret, expires) = s.auth.start_sso_session(&user, claims.auth_time)?;
         let p = Principal::User { user: std::sync::Arc::new(user), session: s.auth.store.hash(&secret), expires_at: expires };
         s.auth.audit(&p, "signed_in", None, None, None, json!({ "via": "sso", "groups": claims.groups.len() }));
         Ok(s.auth.session_cookie(Some((&secret, expires))))
@@ -439,6 +446,9 @@ fn member() -> OrgRole {
     OrgRole::Member
 }
 
+/// What a change of someone's membership or role asks a recent sign-in for.
+const ROLES: &str = "change who has which role";
+
 fn seven() -> u64 {
     7
 }
@@ -451,14 +461,22 @@ pub async fn create_invite(State(state): State<Shared>, Extension(p): Extension<
             if !(1..=30).contains(&b.days) {
                 return Err(bad("an invitation lasts 1 to 30 days"));
             }
+            // Accepting an invitation makes a freshly signed-in person, so one that lets them
+            // decide needs the same recent sign-in as deciding.
+            let mut decides = b.org_role == OrgRole::Admin;
             let space_role = match (&b.space, b.space_role) {
                 (Some(s), r) => {
                     let space = state.auth.store.space(s)?.filter(|sp| sp.org_id == org).ok_or_else(|| not_found("space not found"))?;
-                    Some((space.id, r.unwrap_or(SpaceRole::Viewer)))
+                    let role = r.unwrap_or(SpaceRole::Viewer);
+                    decides |= space.allows(role, Cap::Decide);
+                    Some((space.id, role))
                 }
                 (None, Some(_)) => return Err(bad("name the space the role is for")),
                 (None, None) => None,
             };
+            if decides {
+                state.auth.require_recent_auth(&p, "invite someone who can decide")?;
+            }
             let secret = super::secret();
             let now = super::now_ms();
             let inv = Invite {
@@ -579,6 +597,7 @@ pub async fn set_org_role(
 ) -> ApiResult<impl IntoResponse> {
     blocking(move || {
         state.auth.require_org_admin(&p, &org)?;
+        state.auth.require_recent_auth(&p, ROLES)?;
         state.auth.store.change_org_role(&org, &user, b.role).map_err(|e| bad(format!("{e:#}")))?;
         state.auth.bump();
         state.auth.audit(&p, "organization_role_changed", Some(&org), None, None, json!({ "user": user, "role": b.role }));
@@ -594,6 +613,7 @@ pub async fn remove_org_member(State(state): State<Shared>, Extension(p): Extens
         if state.auth.store.org_role(&org, &user)?.is_none() {
             return Err(not_found("that user is not a member of this organization"));
         }
+        state.auth.require_recent_auth(&p, ROLES)?;
         state.auth.store.remove_org_member(&org, &user).map_err(|e| bad(format!("{e:#}")))?;
         state.auth.bump();
         state.auth.audit(&p, "organization_member_removed", Some(&org), None, None, json!({ "user": user }));
@@ -624,6 +644,7 @@ pub async fn update_user(State(state): State<Shared>, Extension(p): Extension<Pr
                 if me && d {
                     return Err(bad("you cannot disable yourself"));
                 }
+                state.auth.require_recent_auth(&p, "disable or enable a person")?;
                 state.auth.store.set_disabled(&user, d)?;
                 state.auth.audit(&p, if d { "user_disabled" } else { "user_enabled" }, None, None, None, json!({ "user": user }));
             }
@@ -703,8 +724,9 @@ pub struct CreateSpaceBody {
 pub async fn create_space(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(b): Json<CreateSpaceBody>) -> ApiResult<impl IntoResponse> {
     Ok(Json(
         blocking(move || {
-            if matches!(p, Principal::Token { .. }) {
-                return Err(forbidden("create spaces with a service token"));
+            // Only people: a service token and a client without the local session read.
+            if !p.is_person() {
+                return Err(forbidden("create spaces"));
             }
             let org = match b.org.filter(|o| !o.is_empty()) {
                 Some(o) => o,
@@ -773,6 +795,7 @@ pub async fn rename_space(State(state): State<Shared>, Extension(p): Extension<P
                 if b.decide_role.is_some_and(SpaceRole::read_only) {
                     return Err(bad("deciding on agent proposals needs at least an editor"));
                 }
+                state.auth.require_recent_auth(&p, "change who decides on agent proposals")?;
                 state.auth.store.set_space_decisions(&id, b.decide_role, b.allow_self_approval)?;
                 state.auth.bump();
                 state.auth.audit(&p, "space_decisions_changed", Some(&space.org_id), Some(&id), None, json!({ "decide_role": b.decide_role, "allow_self_approval": b.allow_self_approval }));
@@ -858,6 +881,7 @@ pub async fn set_space_member(State(state): State<Shared>, Extension(p): Extensi
                 g.to_string()
             }
         };
+        state.auth.require_recent_auth(&p, ROLES)?;
         state.auth.store.txn(|c| Store::set_space_member(c, &id, b.kind, &principal, b.role))?;
         state.auth.bump();
         state.auth.audit(&p, "space_role_granted", Some(&space.org_id), Some(&id), None, json!({ "kind": b.kind, "principal": principal, "role": b.role }));
@@ -879,6 +903,7 @@ pub async fn remove_space_member(
             "group" => MemberKind::Group,
             _ => return Err(bad("kind is user or group")),
         };
+        state.auth.require_recent_auth(&p, ROLES)?;
         if !state.auth.store.remove_space_member(&id, kind, &principal)? {
             return Err(not_found("no such member"));
         }
@@ -924,8 +949,8 @@ pub async fn create_token(State(state): State<Shared>, Extension(p): Extension<P
             if b.role == SpaceRole::Owner {
                 return Err(bad("a service token can be a viewer or an editor, not an owner"));
             }
-            if b.role == SpaceRole::Auditor {
-                return Err(bad("auditor is a role for people; a service token is a viewer"));
+            if matches!(b.role, SpaceRole::Auditor | SpaceRole::Commenter) {
+                return Err(bad(format!("{} is a role for people; a service token is a viewer", b.role.as_str())));
             }
             if b.role == SpaceRole::Editor && !state.auth.config.legacy_writing_tokens {
                 return Err(bad("service tokens only read; changes are made by people (start the server with --legacy-writing-tokens to keep editor tokens for one release)"));

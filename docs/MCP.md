@@ -199,17 +199,32 @@ Raising it asks the owner to confirm it is them.
   of the workbook, so equal values still match (joins, counts, grouping) but a value cannot be
   guessed by hashing candidates.
 - **Formula columns.** A formula column is as sensitive as the most sensitive column it reads,
-  through any chain of formulas. If that is above the label, it is masked as NULL.
+  through any chain of formulas. If that is above the label, it is masked as NULL. The same
+  holds for the sheet cells it reads: a cell in a labelled range, and a calculated cell while
+  any range or column that sheet formulas read is above the label.
 - **Sheets.** When a sheet formula in the workbook reads a masked column, `read_sheet` shows no
   values for formula cells (their formulas still show): a sheet formula can pass a value on to
-  any other cell. Values typed or pasted into sheets carry no label.
+  any other cell. Values that people type carry no label.
+- **Copies.** A tool that writes values it read elsewhere labels what it wrote with the strictest
+  label of what it read: paste, *Format as table*, *Convert to range*, consolidate, the advanced
+  filter, flash fill, forecasts, subtotals, data tables, scenario reports, goal seek and the solver,
+  text to columns, and a calculated column turned into values. A worked-out cell counts with
+  everything that sheet formulas read. The names of a Table's columns are always shown to agents.
+  Pasting masked values into a Table's column with a lower label is refused, because a record's cell
+  has no label of its own. What a masked column is filtered by is not shown either.
+- **Results of queries.** A Table or sheet that a person makes from a query, a view or an analysis is
+  labelled too. In a plain `SELECT` each result column has the strictest label of what it reads. In any
+  other query that reads a masked column, every result column has the strictest label.
+- **Versions.** An agent opens no saved version. Restoring one keeps today's labels, or is refused.
 - **Checks.** What a tie-out check says (its message or error) is computed from stored values,
   so `list_controls` hides it for a check that reads a table with masked columns, and changeset
-  replies hide every check's message when anything is masked for the connection. Whether each
+  replies hide every check's message, and every sheet cell before and after, when anything (a
+  column or a sheet range) is masked for the connection. Whether each
   check passes still shows.
 - **Proposals.** A proposal may not use a masked column at all, because its counts and samples
   would tell the agent what the column holds. That means: no masked column by name, no `*`, no
-  whole-row reference (`SELECT p FROM people p`), no column numbers, no `NATURAL JOIN` or
+  whole-row reference (`SELECT p FROM people p`), no column numbers, no new column names after
+  the table (`FROM people p(a, b)`), no `NATURAL JOIN` or
   `USING` on a masked column, no PIVOT, DESCRIBE or SUMMARIZE of a table with masked columns,
   no INSERT without a column list into such a table, no rows appended to a masked column. A
   table with masked columns cannot be proposed for publishing. The refusal says which column.
@@ -329,13 +344,16 @@ and `propose` for every tool that changes something or asks to. Proposal tools p
   changeset records its run (the label, or the session's run id), and a person can revert a
   whole run at once, newest change first.
 - Key figures: people pin the numbers that matter (a saved query or a sheet cell). Each
-  proposal returns `figures`, each figure before and after the change. With columns masked for
-  the connection, the values are left out.
+  proposal returns `figures`, each figure before and after the change. With columns or sheet
+  ranges masked for the connection, the values are left out.
 - Exposure budgets: a space owner may give the connection rolling limits on what its changes
   move (a value over a table's changes, a move per key, or a key figure's move), counted across
   all of its pending and applied changesets. A proposal past a budget is refused (nothing is
   recorded) or recorded but blocked from approval; the reply's `exposure` says how much each
-  budget is used. Amounts are left out when columns are masked for the connection.
+  budget is used. Amounts are left out when columns or sheet ranges are masked for the
+  connection. A change counts while it waits, then in the window in which it is applied; a
+  partial revert gives back only what it took back. A value that is not a number, or a change
+  that moves more than 1,000 keys, is past the budget.
 - Tie-out checks: a workbook may keep named read-only queries that must hold after every change
   (for example, a ledger that balances). Each proposal runs them after its change and returns
   their results in `checks`; a changeset cannot be approved while one fails, and an apply that
@@ -354,7 +372,8 @@ and `propose` for every tool that changes something or asks to. Proposal tools p
   the control database, so a run is the same on every node of a cluster.
 - Masking reaches lake connections and sheets: `query_lake` reads labelled columns through
   their masks, and `read_sheet` shows labelled ranges (values pasted from labelled columns, for
-  example) through theirs.
+  example) through theirs. A label goes along with its cells when they are moved, sorted, filled,
+  copied with their sheet or shifted, and when that is undone or redone.
 - Sampled checks: a rule may ask that a large change be approved after a person checks a random
   sample of its rows. The proposal and `changeset_status` then carry `sample` with the number of
   rows a person checks. The sample is drawn from a seed made after the proposal was recorded, and

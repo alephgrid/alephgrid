@@ -316,7 +316,7 @@ pub fn report(state: &Shared, org: Option<&str>, from: u64, to: u64) -> Result<C
     for s in &spaces {
         for t in store.tokens_of_space(&s.id)? {
             tokens.push(ControlToken {
-                status: status_of(t.revoked_at, t.expires_at, false, now).into(),
+                status: status_of(t.revoked_at, t.expires_at, t.creator_disabled, now).into(),
                 id: t.id,
                 name: t.name,
                 space_id: t.space_id,

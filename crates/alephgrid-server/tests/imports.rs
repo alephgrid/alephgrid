@@ -277,6 +277,100 @@ async fn unclaimed_uploads_expire() {
     server.stop().await;
 }
 
+fn age(server: &TestServer, upload: &str) {
+    let mut uploads = server.state.uploads.lock().unwrap();
+    uploads.get_mut(upload).unwrap().touched = Instant::now() - alephgrid_server::state::UPLOAD_TTL - Duration::from_secs(1);
+}
+
+/// Expired uploads go on a timer, and make room for a file that would otherwise be refused:
+/// before, only a later upload that fitted removed them.
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_uploads_give_their_room_back() {
+    let dir = tempfile::tempdir().unwrap();
+    // The timer runs four times in this time.
+    let server = TestServer::start_with(dir.path(), |c| c.view_ttl = Duration::from_secs(4)).await;
+    let wb = server.create_workbook("room").await;
+    let room = server.state.controller.budget_use().3;
+    let hold = room - 1000;
+    let (_, body) = stage(&server, &wb, "old.csv", b"x\n1\n".to_vec()).await;
+    let old = body["upload_id"].as_str().unwrap().to_string();
+    // As if the old upload filled the pool.
+    server.state.uploads.lock().unwrap()[&old].files.reserve(hold).unwrap();
+    let big = format!("x\n{}", "1\n".repeat(2000)).into_bytes();
+    let (status, body) = stage(&server, &wb, "big.csv", big.clone()).await;
+    assert_eq!(status, 507, "{body}");
+    age(&server, &old);
+    let (status, body) = stage(&server, &wb, "big.csv", big).await;
+    assert_eq!(status, 200, "{body}");
+    // And with no other upload at all.
+    age(&server, body["upload_id"].as_str().unwrap());
+    eventually("the timer to remove the upload", || server.state.uploads.lock().unwrap().is_empty()).await;
+    assert_eq!(server.state.controller.budget_use().2, 0, "nothing stays reserved");
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
+
+/// A client that goes away while its file is imported leaves neither the file nor its share of
+/// the upload budget behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_gives_the_upload_back() {
+    use tokio::io::AsyncWriteExt;
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("gone").await;
+    let local = server.request(Method::GET, "/x").build().unwrap().headers().clone();
+    let headers: String = local.iter().map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap())).collect();
+    let body = format!("a,b\n{}", "1,some text that takes a while\n".repeat(400_000));
+    for path in [format!("/api/workbooks/{wb}/import?filename=t.csv"), format!("/api/workbooks/{wb}/uploads?filename=t.csv")] {
+        // The workbook is busy, so the request is still waiting for its job when it is cut off.
+        let mut ws = server.ws(&wb).await;
+        ws.send("query", json!({ "sql": "SELECT count(*) FROM range(3000000) a, range(2000) b WHERE a.range + b.range = 7" })).await;
+        let mut c = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        c.write_all(format!("POST {path} HTTP/1.1\r\nHost: {}\r\n{headers}Content-Length: {}\r\n\r\n", server.addr, body.len()).as_bytes()).await.unwrap();
+        c.write_all(body.as_bytes()).await.unwrap();
+        eventually("the file to arrive", || server.state.controller.budget_use().2 == body.len() as u64).await;
+        drop(c);
+        drop(ws);
+        eventually("the upload to be given back", || server.state.controller.budget_use().2 == 0).await;
+        assert!(files_under(&dir.path().join(".uploads")).is_empty(), "{path}");
+    }
+    server.stop().await;
+}
+
+/// A compressed table is charged for what it expands to, against the space's storage and the
+/// workbook size limit, before anything is imported.
+#[tokio::test(flavor = "multi_thread")]
+async fn compressed_tables_are_charged_at_their_expanded_size() {
+    use std::io::Write;
+    let text = format!("a\n{}", "0000000000000000\n".repeat(2_000_000));
+    let gz = {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    };
+    assert!(gz.len() < 1 << 20 && text.len() > 30 << 20);
+    for quota in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = TestServer::start_with(dir.path(), |c| if quota { c.quota.storage_bytes = Some(16 << 20) } else { c.max_workbook_bytes = Some(16 << 20) }).await;
+        let wb = server.create_workbook("gz").await;
+        for name in ["t.csv.gz", "t.json.gz"] {
+            let (status, body) = server.upload(&wb, name, gz.clone()).await;
+            assert!(status == 507 || status == 413, "{name}: {status} {body}");
+        }
+        let (status, body) = stage(&server, &wb, "t.csv.gz", gz.clone()).await;
+        assert_eq!(status, 200, "a preview reads the start only: {body}");
+        let (status, body) = server.send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", body["upload_id"].as_str().unwrap()), Some(json!({}))).await;
+        assert!(status == 507 || status == 413, "{status} {body}");
+        assert!(tables(&server, &wb).await.is_empty());
+        // One that fits goes in.
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b"a\n1\n2\n").unwrap();
+        let (status, body) = server.upload(&wb, "small.csv.gz", e.finish().unwrap()).await;
+        assert_eq!(status, 200, "{body}");
+        server.stop().await;
+    }
+}
+
 /// An Arrow file through the whole path: out as an export, in through the reader process.
 #[tokio::test(flavor = "multi_thread")]
 async fn arrow_files_go_out_and_come_back_in() {

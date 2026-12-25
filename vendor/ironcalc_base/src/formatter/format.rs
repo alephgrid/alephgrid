@@ -42,6 +42,33 @@ fn get_fract_part(value: f64, precision: i32, int_len: usize) -> Vec<char> {
     b[2..last_non_zero].to_vec()
 }
 
+/// Alephgrid patch: a number as it is shown with `places` digits after the point. A half goes
+/// away from zero, and it is the number as written with 15 digits that is rounded: 735416.5 is
+/// 735417, and 1.005 is 1.01 although its binary value is a little less.
+fn round_shown(value: f64, places: usize) -> f64 {
+    let written = format!("{:.14e}", value.abs());
+    let Some((digits, exponent)) = written.split_once('e') else {
+        return value;
+    };
+    let digits: String = digits.chars().filter(char::is_ascii_digit).collect();
+    let Ok(exponent) = exponent.parse::<i64>() else {
+        return value;
+    };
+    // How many of the digits are shown.
+    let kept = exponent + 1 + places as i64;
+    if kept >= digits.len() as i64 {
+        return to_precision(value, kept as usize);
+    }
+    if kept < 0 {
+        return 0.0;
+    }
+    let (kept, rest) = digits.split_at(kept as usize);
+    let up = u64::from(rest.as_bytes()[0] >= b'5');
+    let number = kept.parse::<u64>().unwrap_or(0) + up;
+    let rounded = format!("{number}e-{places}").parse::<f64>();
+    rounded.unwrap_or(value.abs()).copysign(value)
+}
+
 /// Return true if we need to add a separator in position digit_index
 /// It normally happens if if digit_index -1 is 3, 6, 9,... digit_index ≡ 1 mod 3
 fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str) -> bool {
@@ -170,11 +197,37 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
         ParsePart::Date(p) => {
             let tokens = &p.tokens;
             let mut text = "".to_string();
-            let time_fract = value.fract();
-            let hours = (time_fract * 24.0).floor();
-            let minutes = ((time_fract * 24.0 - hours) * 60.0).floor();
-            let seconds = ((((time_fract * 24.0 - hours) * 60.0) - minutes) * 60.0).round();
-            let date = from_excel_date(value as i64).ok();
+            // Alephgrid patch: a time is a fraction of a day, which is seldom exact: 0:13 is
+            // 779.9999999 seconds. So it is first taken to the nearest millisecond, or second
+            // where seconds are shown, and only then cut into hours, minutes and seconds. What
+            // comes to 60 seconds is the next minute, and what comes to 24 hours the next day.
+            let shows_seconds = tokens.iter().any(|t| {
+                matches!(
+                    t,
+                    TextToken::Second
+                        | TextToken::SecondPadded
+                        | TextToken::ElapsedSecond
+                        | TextToken::ElapsedSecondPadded
+                )
+            });
+            let whole = |days: f64| {
+                if shows_seconds {
+                    ((days * 86_400_000.0).round() / 1000.0).round()
+                } else {
+                    (days * 86_400_000.0).round() / 1000.0
+                }
+            };
+            let elapsed = whole(value);
+            let mut day = value as i64;
+            let mut time = whole(value.fract());
+            if time >= 86_400.0 {
+                day += 1;
+                time = 0.0;
+            }
+            let hours = (time / 3600.0).floor();
+            let minutes = ((time - hours * 3600.0) / 60.0).floor();
+            let seconds = (time - hours * 3600.0 - minutes * 60.0).round();
+            let date = from_excel_date(day).ok();
             for token in tokens {
                 match token {
                     TextToken::Literal(c) => {
@@ -399,27 +452,27 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
                         text = format!("{text}{minute:02}");
                     }
                     TextToken::ElapsedHour => {
-                        let hour = (value * 24.0).floor() as i32;
+                        let hour = (elapsed / 3600.0).floor() as i32;
                         text = format!("{text}{hour}");
                     }
                     TextToken::ElapsedHourPadded => {
-                        let hour = (value * 24.0).floor() as i32;
+                        let hour = (elapsed / 3600.0).floor() as i32;
                         text = format!("{text}{hour:02}");
                     }
                     TextToken::ElapsedMinute => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
+                        let minute = (elapsed / 60.0).floor() as i32;
                         text = format!("{text}{minute}");
                     }
                     TextToken::ElapsedMinutePadded => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
+                        let minute = (elapsed / 60.0).floor() as i32;
                         text = format!("{text}{minute:02}");
                     }
                     TextToken::ElapsedSecond => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
+                        let second = elapsed as i32;
                         text = format!("{text}{second}");
                     }
                     TextToken::ElapsedSecondPadded => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
+                        let second = elapsed as i32;
                         text = format!("{text}{second:02}");
                     }
                 }
@@ -438,10 +491,14 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let tokens = &p.tokens;
             value = value * 100.0_f64.powi(p.percent) / (1000.0_f64.powi(p.comma));
             // p.precision is the number of significant digits _after_ the decimal point
-            value = to_precision(
-                value,
-                (p.precision as usize) + format!("{}", value.abs().floor()).len(),
-            );
+            value = if p.is_scientific {
+                to_precision(
+                    value,
+                    (p.precision as usize) + format!("{}", value.abs().floor()).len(),
+                )
+            } else {
+                round_shown(value, p.precision as usize)
+            };
             let mut value_abs = value.abs();
             let mut exponent_part: Vec<char> = vec![];
             // Alephgrid patch: the exponent is negative below 1, not below 10 (3.14 is 3.14E+00).
@@ -481,8 +538,9 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let group_sizes = locale.numbers.decimal_formats.standard.to_owned();
             let group_separator = symbols.group.to_owned();
             let decimal_separator = symbols.decimal.to_owned();
-            // There probably are better ways to check if a number at a given precision is negative :/
-            let is_negative = value < -(10.0_f64.powf(-(p.precision as f64)));
+            // Alephgrid patch: the value is rounded by now, so what shows as zero is zero, and -1 in
+            // the format 0 keeps its sign.
+            let is_negative = value < 0.0;
             let mut needs_period = false;
 
             for token in tokens {

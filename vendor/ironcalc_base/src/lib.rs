@@ -29,16 +29,21 @@
 
 pub mod builtin_styles;
 pub mod calc_result;
+pub mod calculation;
 pub mod cell;
 pub mod cf_types;
 pub mod colors;
 pub mod expressions;
 pub mod external;
 pub mod formatter;
+pub mod formula_part;
+pub mod formula_rule;
+mod hidden_formulas;
 pub mod language;
 pub mod locale;
 pub mod new_empty;
 pub mod number_format;
+pub mod outside;
 pub mod sheet_data;
 pub mod themes;
 pub mod types;
@@ -59,6 +64,7 @@ mod implicit_intersection;
 pub mod links;
 mod merged_cells;
 mod model;
+mod spans;
 mod styles;
 mod tz;
 mod units;
@@ -72,13 +78,14 @@ mod test;
 #[cfg(any(test, feature = "mock_time"))]
 pub mod mock_time;
 
-pub use functions::ExtraFunction;
+pub use functions::{ExtraFunction, PivotHook, PivotItem, PivotLookup};
+pub use hidden_formulas::HiddenFormulas;
 pub use locale::get_supported_locales;
 pub use merged_cells::MergeStructure;
 pub use model::get_milliseconds_since_epoch;
 pub use model::FmtSettings;
 pub use model::Model;
-pub use user_model::BorderArea;
+pub use user_model::{AreaLines, BorderArea, FontMore, Script, STACKED};
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;
 pub use user_model::{LineChange, StepCell, StepDiffs, StepFootprint, StepLines};

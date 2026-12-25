@@ -11,11 +11,23 @@ use crate::{
     },
     get_all_timezones,
     model::{Model, ParsedDefinedName},
+    types::{SheetState, Worksheet},
 };
 
+/// The two documented answers are `mac` and `pcdos` (Alephgrid patch); others are the name of
+/// the system.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn get_system() -> String {
-    std::env::consts::OS.to_string()
+    match std::env::consts::OS {
+        "macos" => "mac",
+        "windows" => "pcdos",
+        other => other,
+    }
+    .to_string()
+}
+
+fn is_kept_by_the_host(sheet: &Worksheet) -> bool {
+    sheet.state == SheetState::VeryHidden && sheet.name.starts_with("_rf_")
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -281,7 +293,7 @@ impl<'a> Model<'a> {
         }
         if arg_count == 0 {
             // Sheets are 0-indexed`
-            return CalcResult::Number(cell.sheet as f64 + 1.0);
+            return self.sheet_number(cell.sheet);
         }
         // The arg could be a defined name or a table
         // let  = &args[0];
@@ -294,10 +306,10 @@ impl<'a> Model<'a> {
                 {
                     match defined_name {
                         ParsedDefinedName::CellReference(reference) => {
-                            return CalcResult::Number(reference.sheet as f64 + 1.0)
+                            return self.sheet_number(reference.sheet)
                         }
                         ParsedDefinedName::RangeReference(range) => {
-                            return CalcResult::Number(range.left.sheet as f64 + 1.0)
+                            return self.sheet_number(range.left.sheet)
                         }
                         ParsedDefinedName::InvalidDefinedNameFormula
                         | ParsedDefinedName::LambdaDefinition(..) => {
@@ -322,7 +334,7 @@ impl<'a> Model<'a> {
                 for (table_name, table) in &self.workbook.tables {
                     if table_name == name {
                         if let Some(sheet_index) = self.get_sheet_index_by_name(&table.sheet_name) {
-                            return CalcResult::Number(sheet_index as f64 + 1.0);
+                            return self.sheet_number(sheet_index);
                         } else {
                             break;
                         }
@@ -341,7 +353,7 @@ impl<'a> Model<'a> {
                 && !matches!(arg, Node::FunctionKind { .. }) =>
             {
                 return match self.get_reference(arg, cell) {
-                    Ok(range) => CalcResult::Number(range.left.sheet as f64 + 1.0),
+                    Ok(range) => self.sheet_number(range.left.sheet),
                     Err(error) => error,
                 };
             }
@@ -352,7 +364,7 @@ impl<'a> Model<'a> {
                     Err(e) => return e,
                 };
                 if let Some(sheet_index) = self.get_sheet_index_by_name(&sheet_name) {
-                    return CalcResult::Number(sheet_index as f64 + 1.0);
+                    return self.sheet_number(sheet_index);
                 }
             }
         }
@@ -411,8 +423,20 @@ impl<'a> Model<'a> {
                 Err(error) => error,
             };
         }
-        let sheet_count = self.workbook.worksheets.len() as f64;
-        CalcResult::Number(sheet_count)
+        CalcResult::Number(self.sheet_count() as f64)
+    }
+
+    /// The sheets of the workbook that belong to its user. The host keeps very hidden ones for
+    /// its own bookkeeping (see `UserModel::ensure_unrecorded_sheet`); their names start with
+    /// `_rf_` (Alephgrid patch).
+    fn sheet_count(&self) -> usize {
+        self.workbook.worksheets.iter().filter(|w| !is_kept_by_the_host(w)).count()
+    }
+
+    /// The number of a sheet among those, from 1.
+    fn sheet_number(&self, index: u32) -> CalcResult {
+        let before = self.workbook.worksheets.iter().take(index as usize);
+        CalcResult::Number(before.filter(|w| !is_kept_by_the_host(w)).count() as f64 + 1.0)
     }
 
     /// CELL(info_type, [reference])
@@ -520,14 +544,22 @@ impl<'a> Model<'a> {
         // See build.rs
         let release = env!("GIT_VERSION");
         match type_text.as_str() {
-            "DIRECTORY" | "ORIGIN" | "OSVERSION" => CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "type_text not implemented".to_string(),
-            },
+            "DIRECTORY" => {
+                CalcResult::new_error(Error::NA, cell, "A workbook has no folder".to_string())
+            }
+            "ORIGIN" => CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Everyone scrolls on their own, so a sheet has no first cell in view".to_string(),
+            ),
+            "OSVERSION" => CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Formulas do not read about the computer they run on".to_string(),
+            ),
 
-            // For now we just show the count of sheets in the current workbook
-            "NUMFILE" => CalcResult::Number(self.workbook.worksheets.len() as f64),
+            // The worksheets of the open workbooks: only this one is open to a formula
+            "NUMFILE" => CalcResult::Number(self.sheet_count() as f64),
 
             // At the moment we always do automatic recalc
             "RECALC" => CalcResult::String("Automatic".to_string()),

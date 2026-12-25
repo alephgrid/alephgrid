@@ -104,7 +104,7 @@ test("Ctrl/Cmd+A selects the filled block, then everything; copy outlines its ra
   await page.keyboard.press("ControlOrMeta+c");
   await expect(page.locator(".toast").last()).toContainText("Copied 4 cells");
   await page.keyboard.press("Escape");
-  await page.keyboard.press("ControlOrMeta+Shift+v");
+  await page.keyboard.press("ControlOrMeta+Alt+v");
   await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: "Values only", exact: true }).click();
   await expect(page.locator(".grid-note")).toContainText(/Press (⌘V|Ctrl\+V) to paste values only/);
   await grid.focus();

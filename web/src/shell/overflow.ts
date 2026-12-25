@@ -84,7 +84,7 @@ export function toolbarOverflow(bar: HTMLElement, group: HTMLElement, last: HTML
   const fit = () => {
     if (!bar.isConnected || !bar.clientWidth) return;
     // Nothing that changes the widths: leave the controls (and the focus) where they are.
-    const state = [bar.clientWidth, innerWidth, group.hidden, ...[...own, ...parts].map((e) => (e.hidden ? 0 : e.textContent))].join();
+    const state = [bar.clientWidth, innerWidth, group.hidden, ...[...own, ...parts].map((e) => (e.hidden ? 0 : `${e.dataset.extra !== undefined}${e.textContent}`))].join();
     if (state === measured) return;
     measured = state;
     const focused = document.activeElement;

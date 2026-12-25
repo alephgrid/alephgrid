@@ -12,6 +12,7 @@ pub mod feed;
 pub mod hooks;
 pub mod httpsig;
 pub mod issuers;
+pub mod mentions;
 pub mod net;
 pub mod otel;
 pub mod smtp;
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS receipt_feeds(
     token_hash VARCHAR NOT NULL, secret_sealed VARCHAR, created_by VARCHAR NOT NULL, created_at BIGINT NOT NULL, revoked_at BIGINT,
     last_attempt BIGINT, last_error VARCHAR, failures BIGINT NOT NULL DEFAULT 0, next_attempt BIGINT, last_pulled BIGINT,
     lease_until BIGINT, lease_node VARCHAR);
+CREATE TABLE IF NOT EXISTS comment_notices(
+    person VARCHAR NOT NULL, workbook VARCHAR NOT NULL, sheet BIGINT NOT NULL, row_ix BIGINT NOT NULL, col_ix BIGINT NOT NULL,
+    comment VARCHAR NOT NULL, author VARCHAR NOT NULL, assigned BOOLEAN NOT NULL, told_at BIGINT NOT NULL, seen BOOLEAN NOT NULL DEFAULT false);
 ALTER TABLE oauth_tokens ADD COLUMN IF NOT EXISTS authorization_details VARCHAR;
 CREATE TABLE IF NOT EXISTS trusted_issuers(
     id VARCHAR PRIMARY KEY, space_id VARCHAR NOT NULL, name VARCHAR NOT NULL, issuer VARCHAR NOT NULL, audience VARCHAR NOT NULL,

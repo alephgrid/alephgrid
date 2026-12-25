@@ -243,6 +243,14 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/auth/reauth", post(crate::auth::routes::reauth))
         .route("/api/workbooks", get(list_workbooks).post(create_workbook))
         .route("/api/workbooks/{id}", get(get_workbook).patch(update_workbook).delete(delete_workbook))
+        .route("/api/workbooks/{id}/versions", get(crate::kept::versions).post(crate::kept::save_version))
+        .route("/api/workbooks/{id}/versions/{version}", axum::routing::delete(crate::kept::delete_version))
+        .route("/api/workbooks/{id}/versions/{version}/restore", post(crate::kept::restore_version))
+        .route("/api/workbooks/{id}/template", post(crate::kept::save_template))
+        .route("/api/templates", get(crate::kept::templates))
+        .route("/api/templates/{template}", axum::routing::delete(crate::kept::delete_template).post(crate::kept::use_template))
+        .route("/api/workbooks/{id}/links", get(crate::auth::sharelinks::list).post(crate::auth::sharelinks::create))
+        .route("/api/workbooks/{id}/links/{link}", axum::routing::delete(crate::auth::sharelinks::stop))
         .route("/api/workbooks/{id}/duplicate", post(duplicate_workbook))
         .route("/api/workbooks/{id}/thumbnail", get(workbook_thumbnail))
         .route("/api/workbooks/{id}/export.xlsx", get(export_xlsx))
@@ -266,6 +274,8 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         .route("/api/spaces/{id}/issuers/{issuer}/mappings", post(crate::integrations::issuers::add_mapping))
         .route("/api/spaces/{id}/issuers/{issuer}/mappings/{mapping}", axum::routing::delete(crate::integrations::issuers::remove_mapping))
         .route("/api/spaces/{id}/approvals", get(crate::integrations::approvals::get).put(crate::integrations::approvals::put))
+        .route("/api/mentions", get(crate::integrations::mentions::list))
+        .route("/api/mentions/seen", post(crate::integrations::mentions::seen))
         .route("/api/approval-requests", get(crate::integrations::approvals::mine))
         .route("/api/approval-requests/{id}", get(crate::integrations::approvals::one))
         .route("/api/approval-requests/{id}/decline", post(crate::integrations::approvals::decline))
@@ -416,6 +426,7 @@ pub fn router(state: Shared, web_dir: Option<PathBuf>) -> Router {
         // Instance admins or the metrics token; checked by the handler (9.13).
         .route("/metrics", get(crate::metrics::endpoint))
         .route("/api/auth/setup", post(crate::auth::routes::setup))
+        .route("/api/workbooks/{id}/links/open", post(crate::auth::sharelinks::open))
         .route("/api/auth/login", post(crate::auth::routes::login))
         .route("/api/auth/local/redeem", post(crate::auth::routes::redeem_local))
         .route("/.well-known/alephgrid/receipts.pub", get(receipts_pub))
@@ -576,13 +587,20 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
 async fn authenticate(State(state): State<Shared>, mut req: Request, next: Next) -> Response {
     let s = state.clone();
     let headers = req.headers().clone();
-    match tokio::task::spawn_blocking(move || s.auth.authenticate(&headers)).await {
+    let shared = crate::auth::sharelinks::target(req.method(), req.uri().path());
+    match tokio::task::spawn_blocking(move || {
+        let own = s.auth.authenticate(&headers);
+        match shared {
+            Some(workbook) => s.through_link(&headers, &workbook, own),
+            None => own,
+        }
+    }).await {
         Ok(Ok(p)) => {
             req.extensions_mut().insert(p);
             next.run(req).await
         }
         Ok(Err(e)) => ApiError::from(e).into_response(),
-        Err(e) => ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => stopped(&e).into_response(),
     }
 }
 
@@ -625,6 +643,12 @@ fn python_config(state: &Shared) -> serde_json::Value {
         None if state.python_problem.is_some() => json!({ "available": false, "reason": "failed" }),
         None => json!({ "available": false, "reason": "not_set_up" }),
     }
+}
+
+/// [`allowed`], on the few routes that the holder of a link to the workbook may use too.
+async fn entered(state: &Shared, p: &Principal, id: &str, cap: Cap) -> ApiResult<(crate::auth::Space, crate::auth::SpaceRole)> {
+    let (s, p, id) = (state.clone(), p.clone(), id.to_string());
+    blocking(move || s.enter(&p, &id, cap)).await
 }
 
 /// The workbook's space, if `p` may do `cap` with it (off the async threads).
@@ -671,18 +695,24 @@ struct CreateBody {
     space: Option<String>,
 }
 
+/// The space a new workbook goes to: the one named, or the default one, or any the person may
+/// add workbooks to.
+pub(crate) fn space_for_new(state: &Shared, p: &Principal, named: Option<String>) -> anyhow::Result<crate::auth::Space> {
+    Ok(match named.filter(|s| !s.is_empty()) {
+        Some(s) => state.auth.require_space(p, &s, Cap::CreateWorkbook)?.0,
+        None => {
+            let default = state.auth.store.setting("default_space")?;
+            let mut spaces = state.auth.visible_spaces(p)?.into_iter().filter(|(_, r)| r.allows(Cap::CreateWorkbook)).map(|(s, _)| s).collect::<Vec<_>>();
+            spaces.sort_by_key(|s| Some(&s.id) != default.as_ref());
+            spaces.into_iter().next().ok_or_else(|| crate::auth::forbidden("create workbooks: you are not an editor of any space"))?
+        }
+    })
+}
+
 async fn create_workbook(State(state): State<Shared>, Extension(p): Extension<Principal>, Json(body): Json<CreateBody>) -> ApiResult<impl IntoResponse> {
     let name = if body.name.trim().is_empty() { "Untitled workbook".to_string() } else { body.name };
     let meta = blocking(move || {
-        let space = match body.space.filter(|s| !s.is_empty()) {
-            Some(s) => state.auth.require_space(&p, &s, Cap::CreateWorkbook)?.0,
-            None => {
-                let default = state.auth.store.setting("default_space")?;
-                let mut spaces = state.auth.visible_spaces(&p)?.into_iter().filter(|(_, r)| r.allows(Cap::CreateWorkbook)).map(|(s, _)| s).collect::<Vec<_>>();
-                spaces.sort_by_key(|s| Some(&s.id) != default.as_ref());
-                spaces.into_iter().next().ok_or_else(|| crate::auth::forbidden("create workbooks: you are not an editor of any space"))?
-            }
-        };
+        let space = space_for_new(&state, &p, body.space)?;
         let h = state.create(&name, &space.id)?;
         let meta = h.meta.lock().unwrap().clone();
         state.auth.audit_workbook(&p, "workbook_created", &space, &meta.id, json!({ "name": meta.name }));
@@ -698,6 +728,7 @@ async fn duplicate_workbook(State(state): State<Shared>, Extension(p): Extension
     let (pp, sid) = (p.clone(), space.id.clone());
     blocking(move || s.auth.require_space(&pp, &sid, Cap::CreateWorkbook)).await?;
     let meta = blocking(move || {
+        state.expect_as_protected(&id)?;
         let meta = state.duplicate(&id)?;
         state.auth.audit_workbook(&p, "workbook_duplicated", &space, &meta.id, json!({ "from": id }));
         Ok(meta)
@@ -707,7 +738,7 @@ async fn duplicate_workbook(State(state): State<Shared>, Extension(p): Extension
 }
 
 async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
-    let (_, role) = allowed(&state, &p, &id, Cap::View).await?;
+    let (_, role) = entered(&state, &p, &id, Cap::View).await?;
     let (meta, tables, sheets) = blocking(move || {
         let h = state.get(&id)?;
         let meta = h.meta.lock().unwrap().clone();
@@ -722,6 +753,10 @@ async fn get_workbook(State(state): State<Shared>, Extension(p): Extension<Princ
 /// Asking never opens a workbook (`preview.rs`).
 async fn workbook_thumbnail(State(state): State<Shared>, Extension(p): Extension<Principal>, Path(id): Path<String>) -> ApiResult<impl IntoResponse> {
     allowed(&state, &p, &id, Cap::View).await?;
+    // Saved copies are not on the home screen, and may show less than their preview has.
+    if state.kept(&id).is_some() {
+        return Ok(Json(None));
+    }
     Ok(Json(crate::preview::of(&state, &id).await))
 }
 
@@ -953,7 +988,9 @@ async fn resources(State(state): State<Shared>, Extension(p): Extension<Principa
     .await?))
 }
 
-/// Rename, star or move a workbook. Moving needs `delete` where it is and `create` where it goes.
+/// Rename, star or move a workbook. Moving needs an owner of the space it leaves, and `create`
+/// where it goes: locks and other owner-only settings answer to the space the workbook is in, so
+/// an editor who could take it to a space of their own could take them off there.
 async fn update_workbook(
     State(state): State<Shared>,
     Extension(p): Extension<Principal>,
@@ -964,7 +1001,10 @@ async fn update_workbook(
     let meta = blocking(move || {
         let to = match body.space.as_deref().filter(|s| *s != space.id) {
             Some(to) => {
-                state.require_workbook(&p, &id, Cap::DeleteWorkbook)?;
+                let (_, role) = state.require_workbook(&p, &id, Cap::DeleteWorkbook)?;
+                if !role.allows(Cap::ManageSpace) {
+                    return Err(crate::auth::forbidden("move workbooks out of this space: only its owners can"));
+                }
                 let (dest, _) = state.auth.require_space(&p, to, Cap::CreateWorkbook)?;
                 if dest.org_id != space.org_id {
                     return Err(crate::auth::bad_request("a workbook can move only between spaces of one organization"));
@@ -1084,8 +1124,14 @@ async fn import_file(
     let h = open(&state, &id).await?;
     state.check_workbook_size(&id)?;
     let file_name = upload_name(&q.filename)?;
-    let (scratch, path, size) = receive(&state, &id, &file_name, &headers, body).await?;
+    let (files, path, size) = receive(&state, &id, &file_name, &headers, body).await?;
+    {
+        let (st, wb, sp, file) = (state.clone(), id.clone(), space.id.clone(), path.clone());
+        blocking(move || st.check_expanded(&wb, &sp, &file)).await?;
+    }
     let import_path = path.clone();
+    // The job holds the file too: it may outlive a request that is cut off.
+    let held = files.clone();
     let actor = p.actor();
     let events = h.events.clone();
     let result = h
@@ -1094,6 +1140,7 @@ async fn import_file(
             None,
             None,
             Work::Write(Box::new(move |wb| {
+                let _held = held;
                 let imported = wb.acting_as(&actor, |wb| wb.import_any(&import_path, q.table.as_deref()))?;
                 let revision = wb.revision()?;
                 // On the writer, so events go out in revision order.
@@ -1102,8 +1149,7 @@ async fn import_file(
             })),
         )
         .await;
-    let _ = tokio::fs::remove_dir_all(&scratch).await;
-    state.controller.release_upload(size);
+    drop(files);
     count_import(&state, result.is_ok(), size);
     let (imported, revision) = result?;
     state.auth.record(&p, "data_imported", &space, &id, json!({ "file": file_name, "bytes": size, "revision": revision }));
@@ -1151,8 +1197,9 @@ async fn close_if_refused(mut res: Response) -> Response {
 /// collide, the file keeps its name (DuckDB picks the reader from it), and a broken
 /// upload leaves nothing behind. The size is checked against `--max-upload-bytes` before
 /// reading (from `Content-Length`) and while streaming, and every byte is reserved from
-/// the temporary-disk budget as it arrives. On success the caller owns the reservation.
-async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &HeaderMap, body: Body) -> ApiResult<(PathBuf, PathBuf, u64)> {
+/// the temporary-disk budget as it arrives. The directory and the reservation go when the
+/// returned [`crate::state::UploadFiles`] is dropped, also when the request is cut off.
+async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &HeaderMap, body: Body) -> ApiResult<(std::sync::Arc<crate::state::UploadFiles>, PathBuf, u64)> {
     let max = state.config.max_upload_bytes;
     let declared = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if let Some(n) = declared.filter(|&n| n > max) {
@@ -1177,8 +1224,8 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
     if let Some(u) = used {
         crate::quota::check_storage(u, declared.unwrap_or(0), quota).map_err(ApiError::from)?;
     }
-    let scratch = state.scratch_dir(crate::state::UPLOADS, workbook)?;
-    let path = scratch.join(file_name);
+    let files = crate::state::UploadFiles::new(state, state.scratch_dir(crate::state::UPLOADS, workbook)?);
+    let path = files.dir.join(file_name);
     let mut reserved = 0u64;
     let received = async {
         let mut file = tokio::fs::File::create(&path).await.map_err(io_error)?;
@@ -1192,7 +1239,7 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
             if let Some(u) = used {
                 crate::quota::check_storage(u, reserved + len, quota).map_err(ApiError::from)?;
             }
-            if let Err(left) = state.controller.reserve_upload(len) {
+            if let Err(left) = files.reserve(len) {
                 return Err(ApiError::new(
                     StatusCode::INSUFFICIENT_STORAGE,
                     format!("the server's space for uploads is full ({} MiB left); try again later or ask the administrator to raise --temp-budget", left >> 20),
@@ -1212,14 +1259,7 @@ async fn receive(state: &Shared, workbook: &str, file_name: &str, headers: &Head
         Ok::<(), ApiError>(())
     }
     .await;
-    match received {
-        Ok(()) => Ok((scratch, path, reserved)),
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&scratch).await;
-            state.controller.release_upload(reserved);
-            Err(e)
-        }
-    }
+    received.map(|()| (files, path, reserved))
 }
 
 fn too_big(n: u64, max: u64) -> String {
@@ -1251,7 +1291,7 @@ async fn stage_upload(
     let h = open(&state, &id).await?;
     state.check_workbook_size(&id)?;
     let file_name = upload_name(&q.filename)?;
-    let (dir, path, size_bytes) = receive(&state, &id, &file_name, &headers, body).await?;
+    let (files, path, size_bytes) = receive(&state, &id, &file_name, &headers, body).await?;
     let p = path.clone();
     let xlsx = alephgrid_core::Workbook::is_xlsx(&path);
     let mut encoding = None;
@@ -1280,18 +1320,14 @@ async fn stage_upload(
             let upload_id = state.add_upload(crate::state::Upload {
                 workbook: id,
                 path,
-                dir,
+                files,
                 size_bytes,
                 touched: std::time::Instant::now(),
                 preview: xlsx.then(|| preview.clone()),
             });
             Ok(Json(UploadCreated { upload_id, filename: file_name, size_bytes, preview, encoding: encoding.map(str::to_string) }))
         }
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            state.controller.release_upload(size_bytes);
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -1309,7 +1345,10 @@ async fn preview_upload(
     if let Some(preview) = u.preview {
         return Ok(Json(preview));
     }
-    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| wb.preview_any_as(&u.path, &req.types, &req.options())));
+    let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
+        let _held = u.files;
+        wb.preview_any_as(&u.path, &req.types, &req.options())
+    }));
     Ok(Json(h.run(http_job(Class::Bulk, &state), None, None, work).await?))
 }
 
@@ -1320,7 +1359,7 @@ async fn preview_xlsx(path: std::path::PathBuf) -> ApiResult<alephgrid_core::Upl
     let _permit = PARSERS.acquire().await.map_err(|e| ApiError::from(anyhow::anyhow!(e)))?;
     tokio::task::spawn_blocking(move || alephgrid_core::Workbook::preview_xlsx_file(&path))
         .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("the preview stopped: {e}")))?
+        .map_err(|e| stopped(&e))?
         .map_err(ApiError::from)
 }
 
@@ -1342,7 +1381,12 @@ async fn import_upload(
     let u = state.upload(&id, &upload)?;
     {
         let (st, sp, n) = (state.clone(), space.id.clone(), u.size_bytes);
-        blocking(move || st.check_storage(&sp, n)).await?;
+        let (wb, file) = (id.clone(), u.path.clone());
+        blocking(move || {
+            st.check_storage(&sp, n)?;
+            st.check_expanded(&wb, &sp, &file)
+        })
+        .await?;
     }
     let h2 = h.clone();
     let job = req.job.clone();
@@ -1350,6 +1394,7 @@ async fn import_upload(
     let running = named.clone();
     let (file, bytes) = (u.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), u.size_bytes);
     let work = Work::Write(Box::new(move |wb: &mut alephgrid_core::Workbook| {
+        let _held = u.files;
         *h2.job.lock().unwrap() = job;
         let out = wb.acting_as(&actor, |wb| wb.stoppable(&running.stop.import, |wb| wb.import_any_as(&u.path, req.table.as_deref(), &req.types, &req.options()))).and_then(|i| Ok((i, wb.revision()?)));
         *h2.job.lock().unwrap() = None;
@@ -1431,8 +1476,11 @@ async fn export(
     let file_name = format!("{}.{}", spec.table, q.format.extension());
     let table = spec.table.clone();
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
+    // Removed with the request and its job, also when the request is cut off.
+    let held = crate::state::UploadFiles::new(&state, scratch.clone());
     let path = scratch.join("export");
     let out = path.clone();
+    let job_holds = held.clone();
     let format = q.format;
     let written = h
         .run(
@@ -1440,6 +1488,7 @@ async fn export(
             None,
             None,
             Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
+                let _held = job_holds;
                 let view = r.open_view(spec)?;
                 let done = r.export_view(view.view_id, &out, format);
                 r.close_view(view.view_id);
@@ -1449,6 +1498,7 @@ async fn export(
         .await
         .map_err(ApiError::from);
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
+    drop(held);
     state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": "table", "table": table, "format": format.extension(), "bytes": len }));
     Ok(file_response(file, len, "application/octet-stream", &file_name))
 }
@@ -1516,22 +1566,27 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
         Some(other) => return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("values is \"python\" or absent, not {other:?}"))),
     };
     let tables = matches!(q.tables.as_deref(), Some("1") | Some("true"));
-    let (space, _) = allowed(&state, &p, &id, Cap::Export).await?;
+    let (space, role) = entered(&state, &p, &id, Cap::Export).await?;
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
     let h = open(&state, &id).await?;
     let name = h.meta.lock().unwrap().name.replace(['"', '/', '\\', '\r', '\n'], "");
     let scratch = state.scratch_dir(crate::state::EXPORTS, &id)?;
+    let held = crate::state::UploadFiles::new(&state, scratch.clone());
     let path = scratch.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
     let out = path.clone();
+    let job_holds = held.clone();
+    let (s, pp, w) = (state.clone(), p.clone(), id.clone());
     let written = h
         .run(http_job(Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
+            let _held = job_holds;
             let names = if cached { r.shared().function_results().worker_names() } else { Vec::new() };
-            if ods { r.export_ods(&out, &names, tables) } else { r.export_xlsx_round_trip(&out, &names, tables) }.map(|_| ())
+            s.read_as(&pp, &w, role, r, |r| if ods { r.export_ods(&out, &names, tables) } else { r.export_xlsx_round_trip(&out, &names, tables) }).map(|_| ())
         })))
         .await
         .map_err(ApiError::from);
     let (file, len) = open_then_unlink(written, &path, &scratch).await?;
+    drop(held);
     state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables }));
     let (kind, ext) = if ods { ("application/vnd.oasis.opendocument.spreadsheet", "ods") } else { ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx") };
     Ok(file_response(file, len, kind, &format!("{name}.{ext}")))
@@ -1544,7 +1599,7 @@ async fn websocket(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> ApiResult<Response> {
-    let (space, role) = allowed(&state, &p, &id, Cap::View).await?;
+    let (space, role) = entered(&state, &p, &id, Cap::View).await?;
     let handle = open(&state, &id).await?;
     // A local session offered as a subprotocol is echoed back, as the protocol requires.
     let offered: Vec<String> = crate::auth::local::presented(&headers).map(|s| format!("{}{s}", crate::auth::local::SUBPROTOCOL)).into_iter().collect();
@@ -1622,8 +1677,14 @@ pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Resu
     let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || span.in_scope(f))
         .await
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| stopped(&e))?
         .map_err(ApiError::from)
+}
+
+/// Work that ended without an answer. What a panic says is for the log, not for a person.
+fn stopped(e: &tokio::task::JoinError) -> ApiError {
+    tracing::error!("work for a request stopped: {e}");
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "This could not be finished because of a fault in the server; its log has the details.")
 }
 
 /// `/.well-known/alephgrid/receipts.pub`: the receipt public key (alg, kid, hex).

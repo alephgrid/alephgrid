@@ -477,6 +477,7 @@ impl<'a> Model<'a> {
             for formula in &worksheet.shared_formulas {
                 let mut t = self.parser.parse(formula, cell_reference);
                 rename_sheet_in_node(&mut t, sheet_index, new_name);
+                crate::spans::rename_ends(&mut t, &old_name, new_name);
                 formulas.push(to_rc_format(&t));
             }
             worksheet.shared_formulas = formulas;
@@ -657,6 +658,8 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             external: None,
+            pivots: None,
+            hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
             place_only: false,
             parsed_defined_names: HashMap::new(),

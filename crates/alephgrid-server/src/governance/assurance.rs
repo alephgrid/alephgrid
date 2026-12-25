@@ -1472,14 +1472,14 @@ fn exposure(store: &crate::auth::Store, space: &str, from: u64, to: u64, now: u6
         let since = now.saturating_sub(b.window_days as u64 * DAY_MS);
         let mut used: BTreeMap<Option<String>, f64> = BTreeMap::new();
         for (cs, st, amount, at, key) in usage {
-            let counted = matches!(st.as_str(), "pending" | "applied");
+            let counted = ex::counts(&st);
             if at >= from && at <= to {
                 let e = changesets.entry(cs).or_default();
                 if counted || e.is_empty() {
                     *e = st.clone();
                 }
             }
-            if counted && at >= since && (b.kind == ex::ExposureKind::PerKey) == key.is_some() {
+            if ex::counts_since(&st, at, since) && (b.kind == ex::ExposureKind::PerKey) == key.is_some() {
                 *used.entry(key).or_default() += ex::counted(b.direction, amount);
             }
         }
@@ -1492,7 +1492,7 @@ fn exposure(store: &crate::auth::Store, space: &str, from: u64, to: u64, now: u6
         }
     }
     out.changesets = changesets.len() as u64;
-    out.counted = changesets.values().filter(|s| matches!(s.as_str(), "pending" | "applied")).count() as u64;
+    out.counted = changesets.values().filter(|s| ex::counts(s)).count() as u64;
     out.given_back = out.changesets - out.counted;
     Ok(out)
 }

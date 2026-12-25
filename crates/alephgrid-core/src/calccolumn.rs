@@ -124,7 +124,7 @@ impl Rewrite<'_> {
                     self.cell(&cell, (true, true), e.span);
                 }
             }
-            ExprKind::Call { name, args } if name == "\u{0}THISROW" => {
+            ExprKind::Call { name, args } if name == crate::table_formula::THIS_ROW => {
                 if let [Expr { kind: ExprKind::Text(table), .. }, Expr { kind: ExprKind::Column { name, .. }, .. }] = args.as_slice() {
                     if table.eq_ignore_ascii_case(&self.own.table) {
                         self.reads_row = true;
@@ -298,7 +298,15 @@ impl Workbook {
         self.refuse_schema_change(table, "converted")?;
         self.mutating("formula_to_values", None, |wb| {
             let position = wb.conn.query_row("SELECT position FROM _rf_columns WHERE table_name = ? AND name = ?", [table, column], |r| r.get(0))?;
+            // What its formula read may be masked; the values stay so.
+            let before = crate::labels::rows(&wb.conn)?.into_iter().find(|l| l.table == table && l.column == column).map(|l| (l.label, l.mask));
+            let after = crate::labels::of_columns(&wb.db(), table)?.get(column).copied().or(before);
             wb.formula_to_values(table, column, &c.sql_type)?;
+            if after != before {
+                let author = wb.actor_name().unwrap_or_else(|| "someone".into());
+                crate::labels::put(&wb.conn, table, column, after, &author)?;
+                wb.note_part(Part::ColumnLabel { table: table.to_string(), column: column.to_string(), before, after });
+            }
             let mark = wb.values_mark(table, column)?;
             wb.note_part(Part::Values { table: table.to_string(), column: column.to_string(), sql_type: c.sql_type.clone(), formula, language, position, mark });
             Ok(())

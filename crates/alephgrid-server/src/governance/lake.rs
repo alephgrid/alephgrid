@@ -523,6 +523,11 @@ fn own_network(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether a reader may connect to `ip` without `--allow-private-lake-endpoints`.
+pub(super) fn public_address(ip: std::net::IpAddr) -> bool {
+    !crate::auth::oauth::forbidden_ip(unwrapped(ip))
+}
+
 /// The URLs of a connection the reader will connect to.
 fn endpoints(config: &LakeConfig) -> Vec<(&'static str, &str)> {
     match config {
@@ -535,8 +540,8 @@ fn endpoints(config: &LakeConfig) -> Vec<(&'static str, &str)> {
 /// Refuse a connection whose endpoints reach this machine, a private network, link-local
 /// addresses (cloud metadata services) or plain http, unless the operator allowed private
 /// endpoints. Every address a host name resolves to is checked, at creation and before each
-/// reader job. The reader resolves names again itself, so this does not stop DNS rebinding;
-/// run the server with egress rules when space managers are not trusted with the network.
+/// reader job. What the reader then connects to is checked again, and bound, by its proxy
+/// (`egress.rs`).
 pub fn check_network(config: &LakeConfig) -> Result<()> {
     if ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
@@ -1294,8 +1299,21 @@ pub(crate) async fn spawn_reader(job: &ReaderJob) -> Result<ReaderReply> {
     } else {
         &[]
     };
-    let env = keep.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    let mut env: Vec<(String, String)> = keep.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    // The extensions connect by name on their own: through a proxy that checks the address it
+    // connects to. Held until the job is over.
+    let networked = job.action != "derive" && matches!(&job.config, LakeConfig::S3 { .. } | LakeConfig::Lance { .. } | LakeConfig::IcebergRest { .. });
+    let proxy = if networked && !ALLOW_PRIVATE_ENDPOINTS.load(std::sync::atomic::Ordering::Relaxed) {
+        let proxy = super::egress::Egress::start(public_address).await?;
+        // The server's own identity comes from addresses on its own network; the operator
+        // allowed its use (check_identity).
+        env.extend(proxy.env(chain.then_some("169.254.169.254,169.254.170.2,169.254.170.23,localhost,127.0.0.1")));
+        Some(proxy)
+    } else {
+        None
+    };
     let text = run_child("reader", env, serde_json::to_vec(job)?).await?;
+    drop(proxy);
     let reply: ReaderReply = serde_json::from_str(&text).context("the reader stopped before it answered")?;
     if !reply.ok {
         bail!(crate::auth::bad_request(reply.error.clone().unwrap_or_else(|| "the lake read failed".into())));

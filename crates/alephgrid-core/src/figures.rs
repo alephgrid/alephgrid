@@ -408,19 +408,35 @@ fn plain_expression(expr: &str) -> Result<()> {
     Ok(())
 }
 
-/// The SQL of a valuation over a diff (`old`, `new`: relations with `_rf_id`).
+/// The SQL of a valuation over a diff (`old`, `new`: relations with `_rf_id`). Per key, a row
+/// whose key the change set to another value counts against both keys: a move between keys uses
+/// the budget of the key it leaves as well as that of the key it reaches.
 fn valuation_sql(v: &Valuation, old: &str, new: &str) -> String {
     let from = format!("FROM ({old}) AS \"old\" FULL OUTER JOIN ({new}) AS \"new\" ON \"old\".\"_rf_id\" = \"new\".\"_rf_id\"");
     match &v.key {
         None => format!("SELECT CAST(({}) AS DOUBLE), 0 {from}", v.expr),
         Some(k) => {
             let k = ident(k);
+            let (was, is) = (format!("CAST(\"old\".{k} AS VARCHAR)"), format!("CAST(\"new\".{k} AS VARCHAR)"));
+            let amount = format!("sum(CAST(({}) AS DOUBLE)) AS v {from}", v.expr);
             format!(
-                "SELECT k, v, count(*) OVER () FROM (SELECT CAST(coalesce(\"new\".{k}, \"old\".{k}) AS VARCHAR) AS k, sum(CAST(({}) AS DOUBLE)) AS v {from} GROUP BY 1) ORDER BY abs(v) DESC NULLS LAST LIMIT {MAX_KEYS}",
-                v.expr
+                "SELECT k, sum(v) AS v, count(*) OVER () FROM (
+                   SELECT CASE WHEN \"new\".\"_rf_id\" IS NULL THEN {was} ELSE {is} END AS k, {amount} GROUP BY 1
+                   UNION ALL
+                   SELECT {was} AS k, {amount} WHERE \"old\".\"_rf_id\" IS NOT NULL AND \"new\".\"_rf_id\" IS NOT NULL AND {was} IS DISTINCT FROM {is} GROUP BY 1
+                 ) GROUP BY k ORDER BY abs(sum(v)) DESC NULLS LAST LIMIT {MAX_KEYS}"
             )
         }
     }
+}
+
+/// An amount a budget can add up. A sum with a value that is not a number passes every limit it
+/// is compared with, so it is an error, never an amount.
+fn finite(amount: f64) -> Result<f64> {
+    if !amount.is_finite() {
+        bail!("its value is not a finite number");
+    }
+    Ok(amount)
 }
 
 /// Run a valuation's SQL: the amount (or the largest key's), the keys and their count.
@@ -433,7 +449,7 @@ fn run_valuation(conn: &Connection, v: &Valuation, sql: &str) -> Result<(Option<
         if rows.next()?.is_some() {
             bail!("the expression returned more than one row; use an aggregate such as sum(…)");
         }
-        return Ok((Some(amount.unwrap_or(0.0)), Vec::new(), 0));
+        return Ok((Some(finite(amount.unwrap_or(0.0))?), Vec::new(), 0));
     }
     let mut keys = Vec::new();
     let mut total = 0u64;
@@ -442,11 +458,24 @@ fn run_valuation(conn: &Connection, v: &Valuation, sql: &str) -> Result<(Option<
         let amount: Option<f64> = row.get(1)?;
         total = row.get::<_, i64>(2)?.max(0) as u64;
         if let Some(a) = amount {
-            keys.push(KeyAmount { key: key.unwrap_or_default(), amount: a });
+            keys.push(KeyAmount { key: key.unwrap_or_default(), amount: finite(a)? });
         }
     }
     let largest = keys.first().map(|k| k.amount).unwrap_or(0.0);
     Ok((Some(largest), keys, total))
+}
+
+/// Whether two runs of a valuation gave the same amounts (sums may add up in another order).
+fn same_amounts(a: &ValuationResult, b: &ValuationResult) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()).max(1.0);
+    let of = |r: &ValuationResult| r.keys.iter().map(|k| (k.key.clone(), k.amount)).collect::<std::collections::BTreeMap<_, _>>();
+    let (ka, kb) = (of(a), of(b));
+    a.error.is_none()
+        && b.error.is_none()
+        && a.keys_total == b.keys_total
+        && matches!((a.amount, b.amount), (Some(x), Some(y)) if !ka.is_empty() || near(x, y))
+        && ka.len() == kb.len()
+        && ka.iter().zip(&kb).all(|((k, x), (l, y))| k == l && near(*x, *y))
 }
 
 impl Workbook {
@@ -600,6 +629,32 @@ impl Workbook {
                 }
             })
             .collect()
+    }
+
+    /// What a partial revert of an applied changeset now would leave of each of `valuations`:
+    /// its amount over the rows the revert leaves as they are (see
+    /// [`Workbook::changeset_revert_plan`], same arguments). Only valuations that still give the
+    /// amount stored with the changeset for the whole change are here: for any other, what was
+    /// given back is not known. Writes nothing.
+    pub fn valuations_left(&self, id: &str, key_columns: &[String], exclude: Option<&crate::ExcludeKeys>, valuations: &[Valuation]) -> Result<Vec<ValuationResult>> {
+        let cs = self.changeset(id)?.ok_or_else(|| anyhow!("changeset {id} not found"))?;
+        let Some(rev) = cs.applied_revision.filter(|_| cs.state == "applied") else { return Ok(Vec::new()) };
+        self.with_rows_left(rev, key_columns, exclude, |table, before, after, keep| {
+            let diff = |only: &str| [DiffSource { table: table.to_string(), old: format!("SELECT * FROM {before}{only}"), new: format!("SELECT * FROM {after}{only}") }];
+            let mut out = Vec::new();
+            for v in valuations.iter().filter(|v| v.table.eq_ignore_ascii_case(table)) {
+                let one = std::slice::from_ref(v);
+                let whole = self.eval_valuations(&diff(""), one, true).remove(0);
+                if !cs.effect.valuations.iter().any(|s| s.id == v.id && same_amounts(s, &whole)) {
+                    continue;
+                }
+                let left = self.eval_valuations(&diff(&format!(" WHERE \"_rf_id\" IN ({keep})")), one, true).remove(0);
+                if left.error.is_none() && left.keys_total <= MAX_KEYS as u64 {
+                    out.push(left);
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Recompute `figures` with each group of revisions taken back, one scratch transaction per

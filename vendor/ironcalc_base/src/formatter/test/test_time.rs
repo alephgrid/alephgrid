@@ -70,3 +70,30 @@ fn elapsed_hour_padded() {
     let formatted = format_number(value, format, locale);
     assert_eq!(formatted.text, "02:24:00");
 }
+
+/// Alephgrid patch: a time a formula works out is seldom exact.
+#[test]
+fn times_that_are_not_exact() {
+    let locale = get_default_locale();
+    let shown = |value: f64, format: &str| format_number(value, format, locale).text;
+    // Every minute of a day, as TIME works it out.
+    for minute in 0..24 * 60 {
+        let value = (f64::from(minute) * 60.0) / 86_400.0;
+        let want = format!("{}:{:02}", minute / 60, minute % 60);
+        assert_eq!(shown(value, "h:mm"), want);
+        assert_eq!(shown(value, "[h]:mm"), want);
+        assert_eq!(shown(value, "h:mm:ss"), format!("{want}:00"));
+        assert_eq!(shown(value, "[mm]"), format!("{minute:02}"));
+        // With a date, less of the fraction is left.
+        assert_eq!(shown(46_000.0 + value, "h:mm"), want);
+    }
+    for second in 0..86_400 {
+        let value = f64::from(second) / 86_400.0;
+        let want = format!("{:02}:{:02}:{:02}", second / 3600, second / 60 % 60, second % 60);
+        assert_eq!(shown(value, "hh:mm:ss"), want);
+    }
+    // Minutes are not rounded up by their seconds; seconds carry.
+    assert_eq!(shown((13.0 * 60.0 + 59.4) / 86_400.0, "h:mm"), "0:13");
+    assert_eq!(shown((13.0 * 60.0 + 59.7) / 86_400.0, "h:mm:ss"), "0:14:00");
+    assert_eq!(shown(46_000.999_999_999_9, "yyyy-mm-dd h:mm"), shown(46_001.0, "yyyy-mm-dd h:mm"));
+}

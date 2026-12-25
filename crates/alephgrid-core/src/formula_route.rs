@@ -36,7 +36,8 @@ use crate::storage::{self, ID, ORD};
 use crate::table_formula::{
     column_type, compile_ast, constant_match, exact_match, parse_cell, CellRef, CellValue, ErrorCode, Expr, ExprKind, FormulaError, RangeForm, RangeRef, Reference, Relation, Relations, Span, Ty,
 };
-use crate::table_formula::{BinaryOp, UnaryOp};
+use crate::table_formula::{BinaryOp, UnaryOp, THIS_ROW, TOTALS};
+use crate::TotalKind;
 
 /// Most Table cells one formula may hand to the sheet engine as values.
 pub const MAX_BLOCK_CELLS: u64 = 100_000;
@@ -143,6 +144,24 @@ impl Places {
         self.tables.iter().any(|t| t.table.eq_ignore_ascii_case(name))
     }
 
+    /// A formula typed beside a Table with `[@column]` in it, naming the Table: the one on the
+    /// same sheet that has the column, the nearest to the left first. `None` when there is
+    /// nothing to name.
+    pub(crate) fn name_this_row(&self, formula: &str, sheet: &str, column: u32) -> Option<String> {
+        if !formula.contains('[') {
+            return None;
+        }
+        let refs = crate::table_formula::references(formula).ok()?;
+        let edits: Vec<(Span, String)> = refs.into_iter().filter_map(|r| {
+            let Reference::Own { column: name, span } = r else { return None };
+            let mut near: Vec<&PlacedTable> = self.tables.iter().filter(|t| t.on(sheet) && t.columns.iter().any(|c| c.eq_ignore_ascii_case(&name))).collect();
+            near.sort_by_key(|t| if t.column <= column { (0, column - t.column) } else { (1, t.column) });
+            let t = near.first()?;
+            crate::table_formula::valid_table_name(&t.table).then(|| (span, format!("{}[@[{}]]", t.table, crate::table_formula::escape_column(&name))))
+        }).collect();
+        (!edits.is_empty()).then(|| crate::table_formula::splice(formula, edits))
+    }
+
     /// Whether the formula points into a Table by address.
     pub(crate) fn addressed(&self, refs: &[Reference]) -> bool {
         refs.iter().any(|r| self.address(r).is_some())
@@ -226,12 +245,17 @@ impl Places {
             }
             tables.push(table.to_lowercase());
         }
+        // The row of totals and `T[@c]` go by the records shown.
         let upper = formula.to_uppercase();
-        if upper.contains("ROW()") || upper.contains("COLUMN()") {
+        let (totals, row) = (upper.contains("[#TOTALS]"), of_this_row(formula));
+        if totals || row {
+            self.tables.iter().filter(|t| tables.contains(&t.table.to_lowercase())).for_each(|t| t.state.hash(&mut view));
+        }
+        if row || upper.contains("ROW()") || upper.contains("COLUMN()") {
             at.map(|c| c.text((false, false))).hash(&mut view);
         }
         Reads {
-            addressed: self.addressed(&refs),
+            addressed: totals || row || self.addressed(&refs),
             ranges: ranges_of(formula),
             always: self.crosses(&refs),
             columns: self.columns_read(&refs),
@@ -240,6 +264,19 @@ impl Places {
             view: view.finish(),
         }
     }
+}
+
+/// Whether the formula reads the record in its own row, `T[@c]`.
+fn of_this_row(formula: &str) -> bool {
+    fn walk(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Unary { expr, .. } => walk(expr),
+            ExprKind::Binary { left, right, .. } => walk(left) || walk(right),
+            ExprKind::Call { name, args } => name == THIS_ROW || args.iter().any(walk),
+            _ => false,
+        }
+    }
+    (formula.contains('@') || formula.to_uppercase().contains("#THIS ROW")) && parse_cell(formula, None).is_ok_and(|e| walk(&e))
 }
 
 /// See [`Places::reads`].
@@ -1013,6 +1050,31 @@ impl<'a, 'b> Router<'a, 'b> {
         let span = e.span;
         let mut around = Around { function: Some(name.to_string()), hint: None };
         match name {
+            TOTALS => {
+                let Some(Expr { kind: ExprKind::TableColumn { table, column }, .. }) = args.first() else { return Ok(self.as_typed(f, e)) };
+                let kind = self.places.tables.iter().find(|t| t.table.eq_ignore_ascii_case(table)).and_then(|t| t.totals.iter().find(|(c, _)| c.eq_ignore_ascii_case(column)));
+                let function = match kind.map(|(_, k)| k) {
+                    Some(TotalKind::Sum) => "SUM",
+                    Some(TotalKind::Average) => "AVERAGE",
+                    Some(TotalKind::Count) => "COUNTA",
+                    Some(TotalKind::Min) => "MIN",
+                    Some(TotalKind::Max) => "MAX",
+                    None => return refuse(format!("{table}[{column}] has no total; choose one in the total row of the Table"), span),
+                };
+                if let Some(out) = self.aggregate(f, function, std::slice::from_ref(e), span)? {
+                    return Ok(out);
+                }
+            }
+            THIS_ROW => {
+                let [Expr { kind: ExprKind::Text(table), .. }, Expr { kind: ExprKind::Column { name: column, .. }, .. }] = args else { return Ok(self.as_typed(f, e)) };
+                let Some(t) = self.places.tables.iter().find(|t| t.table.eq_ignore_ascii_case(table)) else { return refuse(format!("there is no table named {table:?}"), span) };
+                let Some(c) = t.columns.iter().find(|c| c.eq_ignore_ascii_case(column)) else { return refuse(format!("table {table:?} has no column named {column:?}"), span) };
+                let Some(at) = f.at.filter(|at| t.on(&at.sheet) && at.row > 1) else {
+                    return refuse(format!("{table}[@{column}] reads the record in the formula's own row; put it beside the Table, below the column names"), span);
+                };
+                let source = Source { table: t.table.clone(), all: false, start: at.row as u64 - 2, end: Some(at.row as u64 - 1) };
+                return self.single(f, &TableRange { source, columns: vec![c.clone()], header: false, height: Some(1) }, span);
+            }
             "ROW" | "COLUMN" if args.is_empty() => {
                 if let Some(at) = f.at {
                     return Ok(self.known(f, CellValue::Number(if name == "ROW" { at.row } else { at.column } as f64), span));
@@ -1038,6 +1100,17 @@ impl<'a, 'b> Router<'a, 'b> {
             }
             // These ask where a cell is, not what it holds.
             "ROW" | "COLUMN" | "AREAS" | "ISREF" | "SHEET" | "ISFORMULA" => return Ok(self.as_typed(f, e)),
+            // The numbers are read where they are drawn (see `sparklines.rs`).
+            "SPARKLINE" => {
+                if let Some(a) = args.first().filter(|a| match &a.kind {
+                    ExprKind::Cell { .. } | ExprKind::Range(_) => false,
+                    ExprKind::Table { table } => self.places.is_table(table),
+                    _ => true,
+                }) {
+                    return refuse("SPARKLINE draws a range of cells, such as B2:F2", a.span);
+                }
+                return Ok(self.as_typed(f, e));
+            }
             "INDIRECT" if args.first().is_some_and(|a| matches!(&a.kind, ExprKind::Text(_))) => {
                 if let Some(why) = f.at.and_then(|at| self.places.indirect(&self.text(f, span), &at.sheet)) {
                     return refuse(why, span);
@@ -1128,6 +1201,15 @@ impl<'a, 'b> Router<'a, 'b> {
                     (None, _) => refuse(format!("table {table:?} has no column named {first:?}"), e.span),
                     _ => refuse(format!("table {table:?} has no column named {last:?}"), e.span),
                 };
+            }
+            ExprKind::Call { name, args } if name == TOTALS => {
+                let Some(Expr { kind: ExprKind::TableColumn { table, column }, .. }) = args.first() else { return Ok(None) };
+                let Some(t) = find(table) else { return refuse(format!("there is no table named {table:?}"), e.span) };
+                let Some(c) = t.columns.iter().find(|c| c.eq_ignore_ascii_case(column)) else {
+                    return refuse(format!("table {table:?} has no column named {column:?}"), e.span);
+                };
+                // The records shown, as the row of totals itself.
+                return Ok(Some(vec![Part::Table(TableRange { source: Source { table: t.table.clone(), all: false, start: 0, end: None }, columns: vec![c.clone()], header: false, height: None })]));
             }
             ExprKind::Table { table } => match (find(table), self.places.names.get(&table.to_lowercase())) {
                 (Some(t), _) => return Ok(Some(vec![whole(&t.table, t.columns.clone())])),

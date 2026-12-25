@@ -23,7 +23,7 @@ test("U.08: Share shows the link, who can open it and the next steps", async ({ 
   const dialog = page.getByRole("dialog", { name: "Share “Shared book”" });
   await expect(dialog.getByRole("textbox", { name: "Workbook link" })).toHaveValue(`${server.url}/w/${wb}`);
   await expect(dialog).toContainText("General");
-  await expect(dialog).toContainText("runs without sign-in");
+  await expect(dialog).toContainText("This workbook is on this computer only.");
   await expect(dialog.getByRole("button", { name: "Agent connections…" })).toBeVisible();
   expect(await serious(page, ".share-dialog")).toEqual([]);
   await dialog.getByRole("button", { name: "Change history…" }).click();

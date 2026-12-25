@@ -402,6 +402,20 @@ pub(crate) struct Evaluation {
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
     pub(crate) in_pass: bool,
+    /// True on a copy that only reads (Alephgrid patch, see `formula_part`):
+    /// a formula cell gives the value it holds and is not evaluated.
+    pub(crate) stored_only: bool,
+    /// When formulas run and whether they may go round (Alephgrid patch, see `calculation`).
+    pub(crate) calculation: crate::calculation::Calculation,
+    /// Formulas were left as they were by an evaluation in manual mode.
+    pub(crate) pending: bool,
+    /// The only formula cells that run, when set; all others keep what they hold.
+    pub(crate) runs: Option<HashSet<CellKey, KeyBuild>>,
+    /// Formula cells that keep what they hold for the rest of the evaluation: their loop has
+    /// gone round often enough.
+    pub(crate) held: HashSet<CellKey, KeyBuild>,
+    /// Cells on a loop that may go round, and cells that read one, in the current pass.
+    pub(crate) looped: HashSet<CellKey, KeyBuild>,
     /// Number of restarts the last `evaluate()` needed. For tests and tuning.
     pub(crate) restarts_in_last_evaluation: u32,
     /// Number of formulas running right now, that is the depth of the
@@ -490,6 +504,12 @@ impl Default for Evaluation {
             seen_ranges: Vec::new(),
             restart: None,
             in_pass: false,
+            stored_only: false,
+            calculation: Default::default(),
+            pending: false,
+            runs: None,
+            held: HashSet::default(),
+            looped: HashSet::default(),
             restarts_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
@@ -560,9 +580,26 @@ impl<'a> Model<'a> {
     /// circular; see there for why the loop ends. A marked anchor stores
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
+    ///
+    /// In manual mode only what has no value yet (Alephgrid patch, see `calculation`).
     pub fn evaluate(&mut self) {
+        let runs = self.evaluation.calculation.manual.then(|| self.formulas_due());
+        self.evaluate_these(runs);
+    }
+
+    /// Evaluates the formula cells in `runs`, or all of them.
+    pub(crate) fn evaluate_these(&mut self, runs: Option<HashSet<CellKey, KeyBuild>>) {
         self.evaluation.visits = 0;
         self.evaluation.stopped = None;
+        self.evaluation.runs = runs;
+        self.evaluation.held.clear();
+        self.settle();
+        self.go_round();
+        self.evaluate_conditional_formatting();
+    }
+
+    /// Runs passes until one completes: see `evaluate`.
+    pub(crate) fn settle(&mut self) {
         self.sync_anchor_order();
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
@@ -592,7 +629,6 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&spills_before);
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
-        self.evaluate_conditional_formatting();
     }
 
     /// Sets how many formulas deep the evaluation may recurse. A formula that
@@ -641,7 +677,7 @@ impl<'a> Model<'a> {
     /// Every formula cell, in natural `(sheet, row, column)` order. The other
     /// cells are left out: there is nothing to evaluate in a constant, and a
     /// spill cell holds what its anchor, a formula, writes.
-    fn formula_positions(&self) -> Vec<CellReferenceIndex> {
+    pub(crate) fn formula_positions(&self) -> Vec<CellReferenceIndex> {
         let mut found = Vec::new();
         for (sheet, worksheet) in self.sheets_with_formulas() {
             for (row, column, cell) in worksheet.sheet_data.cells() {
@@ -758,8 +794,14 @@ impl<'a> Model<'a> {
         state.unwinding = false;
         state.circular = circular_anchors.iter().copied().collect();
         state.in_pass = true;
-        // dynamic links (HYPERLINK) are rebuilt on every evaluation
-        self.links.clear();
+        state.looped.clear();
+        // dynamic links (HYPERLINK) are rebuilt on every evaluation, but for the cells
+        // that keep what they hold
+        if state.runs.is_none() && state.held.is_empty() {
+            self.links.clear();
+        } else {
+            self.links.retain(|cell, _| state.keeps(cell));
+        }
         self.clear_variable_stack();
         self.clear_lambdas();
 
@@ -792,6 +834,9 @@ impl<'a> Model<'a> {
         if !self.evaluation.spend(1) {
             let reason = self.evaluation.stopped.clone().unwrap_or_default();
             return CalcResult::new_error(Error::ERROR, cell_reference, reason);
+        }
+        if self.evaluation.stored_only {
+            return self.stored_value(cell_reference);
         }
         // The cell is looked at, not cloned: what is needed of it is copied
         // out, and the sheet is free again before anything else is evaluated.
@@ -846,7 +891,13 @@ impl<'a> Model<'a> {
             self.record_seen(cell_reference, Seen::Empty);
             return CalcResult::EmptyCell;
         };
+        if self.evaluation.keeps(&key(anchor_reference)) {
+            return self.stored_value(cell_reference);
+        }
         let anchor_state = self.evaluation.cells.get(&key(anchor_reference)).copied();
+        if self.evaluation.looped.contains(&key(anchor_reference)) {
+            self.evaluation.read_a_loop();
+        }
         match (kind, anchor_state) {
             // Written by the anchor in this pass.
             (_, Some(CellState::Evaluated)) => self.stored_value(cell_reference),
@@ -892,12 +943,24 @@ impl<'a> Model<'a> {
         cell: FormulaCell,
     ) -> CalcResult {
         let key = key(cell_reference);
+        if self.evaluation.keeps(&key) {
+            return self.stored_value(cell_reference);
+        }
         match self.evaluation.cells.get(&key) {
             Some(CellState::Evaluating) => {
+                if self.may_go_round(cell_reference) {
+                    self.evaluation.read_a_loop();
+                    return self.value_last_time(cell_reference);
+                }
                 self.mark_cycle(cell_reference);
                 return circular_reference(cell_reference);
             }
-            Some(CellState::Evaluated) => return self.stored_value(cell_reference),
+            Some(CellState::Evaluated) => {
+                if self.evaluation.looped.contains(&key) {
+                    self.evaluation.read_a_loop();
+                }
+                return self.stored_value(cell_reference);
+            }
             None => {}
         }
         self.evaluation.cells.insert(key, CellState::Evaluating);
@@ -1056,7 +1119,7 @@ impl<'a> Model<'a> {
     }
 
     /// The value currently stored at a position, empty if there is no cell.
-    fn stored_value(&self, cell_reference: CellReferenceIndex) -> CalcResult {
+    pub(crate) fn stored_value(&self, cell_reference: CellReferenceIndex) -> CalcResult {
         match self.fetch_cell(cell_reference) {
             Some(cell) => self.get_cell_value(&cell, cell_reference),
             None => CalcResult::EmptyCell,

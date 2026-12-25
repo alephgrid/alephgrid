@@ -138,3 +138,45 @@ fn undo_takes_waiting_results_along() {
     }
     assert_eq!(shown(&t, s, 0, 0), "96");
 }
+
+/// The names that LET and LAMBDA define are not Tables: counting the rows of one failed, and a
+/// statement that fails ends the transaction the server types in.
+#[test]
+fn names_of_let_and_lambda_are_no_tables() {
+    let (mut t, s) = report();
+    t.wb.put_off_results(Some(10));
+    set(&mut t, s, &[(0, 0, "a"), (1, 0, "bcd"), (2, 0, "ef")]);
+    let cases = [
+        ("=LET(a,3,b,a+1,b)", "4"),
+        ("=SUM(MAP(A1:A3,LAMBDA(x,LEN(x))))", "6"),
+        ("=LAMBDA(x,x*2)(4)", "8"),
+        ("=REDUCE(0,A1:A3,LAMBDA(acc,v,acc+LEN(v)))", "6"),
+        ("=SUM(SCAN(0,A1:A3,LAMBDA(acc,v,acc+LEN(v))))", "11"),
+        ("=SUM(BYROW(A1:A3,LAMBDA(r,LEN(CONCAT(r)))))", "6"),
+        ("=SUM(BYCOL(A1:A3,LAMBDA(c,LEN(CONCAT(c)))))", "6"),
+        ("=SUM(MAKEARRAY(2,2,LAMBDA(r_1,c_1,r_1*c_1)))", "9"),
+        ("=LET(f,LAMBDA(x,x+1),f(2))", "3"),
+        // Named as the Table is, and still the name's own value.
+        ("=LET(sales,3,sales*2)", "6"),
+        ("=LET(sales,3,sales*2+COUNT(sales[amount]))", "1006"),
+        ("=LET(n,COUNT(sales[amount]),n+1)", "1001"),
+        ("=LET(n,SUMIFS(sales[amount],sales[region],\"none\"),n+1)", "1"),
+    ];
+    for (i, (formula, want)) in cases.iter().enumerate() {
+        let row = 5 + i as u32;
+        let id = format!("m{i}");
+        // As the server does it: the whole change in one transaction.
+        t.wb.mutate(Mutation { id: Some(&id), op: "sheet_set", actor: None, summary: "typed".into() }, None, |wb| {
+            wb.set_sheet_cells(s, &[sheet_input(row, 2, formula)])?;
+            Ok(serde_json::Value::Null)
+        }).unwrap_or_else(|e| panic!("{formula}: {e:#}"));
+        if !stale(&t, s).is_empty() { calculate(&mut t); }
+        assert_eq!(shown(&t, s, row, 2), *want, "{formula}");
+    }
+    // Nor does any other name fail as one: it shows what is wrong in its cell.
+    t.wb.mutate(Mutation { id: Some("last"), op: "sheet_set", actor: None, summary: "typed".into() }, None, |wb| {
+        wb.set_sheet_cells(s, &[sheet_input(30, 2, "=nothing_called_so+1")])?;
+        Ok(serde_json::Value::Null)
+    }).unwrap();
+    assert_eq!(shown(&t, s, 30, 2), "#NAME?");
+}

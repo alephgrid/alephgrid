@@ -33,5 +33,5 @@ model providers for the built-in assistant.
 
 ## Not planned
 
-Printing and page setup, and macros or VBA. See
+Macros or VBA. See
 [SPREADSHEET_FEATURES.md](SPREADSHEET_FEATURES.md#sheets-files-and-collaboration).

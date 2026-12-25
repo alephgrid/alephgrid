@@ -1,5 +1,5 @@
 // The format painter: the next selection takes the format, in one step; a double click keeps it
-// on until Escape; a Table's column takes the number format only.
+// on until Escape; a Table's column takes what a column can hold.
 
 import { expect, test, type Page } from "@playwright/test";
 import { Server, goToCell } from "./server";

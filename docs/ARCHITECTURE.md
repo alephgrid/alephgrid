@@ -228,8 +228,10 @@ rest. A start is admitted under its space's compute quotas and reserved in the l
 controller's lock, with its record, so concurrent starts cannot pass a space's or the host's
 budget. Requests hold a **lease** on the handle while they use it; sessions only while they set up
 and during each operation. Workbooks without meaningful activity for `--idle-timeout` are closed,
-open connections or not; unused ones are closed to make room; otherwise a start waits in a
-first-come queue (`--start-queue-timeout`) and then fails with 503. A controlled restart (a new
+open connections or not. Memory, not threads, bounds how many are open. To make room, unused ones
+are closed, then ones nobody has used for `--make-room-after`; their pages show "paused" and open
+again when used. A space cannot close a workbook of a space that has fewer open. Otherwise a start
+waits in a first-come queue (`--start-queue-timeout`) and then fails with 503. A controlled restart (a new
 profile) hands the ownership lock to the replacement allocation. See COMPUTE.md.
 
 Deleting a workbook blocks new allocations, stops the live one (draining its work) and renames the

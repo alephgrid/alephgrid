@@ -77,6 +77,7 @@ security-framework = "3"
 
 [dev-dependencies]
 base64 = "0.22"
+flate2 = "1"
 libc = "0.2"
 jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 tempfile = "3"

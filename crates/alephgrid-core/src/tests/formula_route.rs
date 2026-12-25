@@ -338,3 +338,17 @@ fn a_computed_address_into_a_table_is_an_error_with_a_reason() {
     t.wb.set_sheet_cells(s, &[sheet_input(6, 8, "1")]).unwrap();
     assert_eq!((value(&t.wb, s, 0, 9), value(&t.wb, s, 3, 9)), ("#REF!".into(), "42".into()));
 }
+
+/// A sparkline reads the cells of a Table by address, and says so when given the Table by name.
+#[test]
+fn a_sparkline_draws_cells_of_a_table() {
+    let (mut t, s) = flights();
+    assert_eq!(shows(&mut t, s, "=SPARKLINE(B2:B6)"), "");
+    let drawn = t.wb.reader().unwrap().sparklines(s).unwrap();
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(drawn[0].values, [Some(100.0), Some(250.0), Some(50.0), None, Some(400.0)]);
+    let refused = t.wb.set_sheet_cells(s, &[sheet_input(29, 9, "=SPARKLINE(flights[fare])")]);
+    let shown = value(&t.wb, s, 29, 9);
+    assert!(refused.is_err() || shown.starts_with('#'), "{shown}");
+    assert_eq!(t.wb.reader().unwrap().sparklines(s).unwrap().len(), 1);
+}

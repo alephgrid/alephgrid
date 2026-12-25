@@ -53,7 +53,7 @@ export class OutlineStrips {
       this.wrap.style.setProperty(axis === "rows" ? "--outline-w" : "--outline-h", `${size}px`);
       const what = axis === "rows" ? "rows" : "columns";
       const heads = depth ? Array.from({ length: depth + 1 }, (_, i) => el("button", { class: "outline-level", type: "button", title: i === depth ? `Show all ${what}` : `Show ${what} to level ${i + 1}`,
-        "aria-label": i === depth ? `Show all ${what}` : `Show ${what} to level ${i + 1}`, style: axis === "rows" ? `left:${i * STEP}px` : `top:${i * STEP}px`, onclick: () => this.host.level(axis, i + 1) }, String(i + 1))) : [];
+        "aria-label": `Level ${i + 1}: show ${i === depth ? `all ${what}` : `${what} to this level`}`, style: axis === "rows" ? `left:${i * STEP}px` : `top:${i * STEP}px`, onclick: () => this.host.level(axis, i + 1) }, String(i + 1))) : [];
       const body = el("div", { class: "outline-body" });
       groups.forEach((group, i) => {
         const at = `${(level[i] - 1) * STEP}px`;

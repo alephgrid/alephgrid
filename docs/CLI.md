@@ -88,13 +88,14 @@ the first start. Without them the server prints a setup code that works once.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--memory-budget SIZE` | 80% of memory | Database memory that all open workbooks share. It does not bound the whole process. `--memory-limit` is another name for it |
-| `--threads N` | all cores | Database threads that all open workbooks share |
+| `--threads N` | all cores | Database threads that all open workbooks share. Each gets one at the least, so it does not limit how many are open |
 | `--temp-budget SIZE` | `64GiB` | Disk for temporary files and for uploads, half each |
 | `--disk-reserve SIZE` | `32MiB` | Disk kept back, so that the server can still record its state when the disk is full. `0` turns it off |
-| `--min-workbook-memory SIZE` | `256MiB` | The least memory an open workbook gets. When there is less left, idle workbooks are closed or new ones are refused |
+| `--min-workbook-memory SIZE` | `256MiB` | The least memory an open workbook gets. When there is less left, workbooks that nobody uses are closed, or new ones wait and are then refused |
 | `--idle-timeout SECONDS` | `600` | Close a workbook's compute after this long without work. Its data stays |
 | `--profile ID=MEMORY:THREADS[:dedicated]` | none | Another compute profile, such as `large=4GiB:4`. Can be repeated. Flag only |
 | `--start-queue-timeout SECONDS` | `60` | How long a workbook waits in line when the server is full |
+| `--make-room-after SECONDS` | `30` | When the server is full, a workbook that is open but was not used for this long is closed to make room for another. It opens again when it is used |
 | `--view-ttl SECONDS` | `900` | Drop what was prepared for a sorted or filtered view after this long without use |
 | `--max-workbook-size SIZE` | no limit | Past this size, a workbook takes no more data. Deleting still works |
 | `--max-upload SIZE` | `100GiB` | Largest file upload |
@@ -354,7 +355,7 @@ Stop the server first. [OPERATIONS.md](OPERATIONS.md) has the steps.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--keys FILE` | none | The server's keys, from its published key document |
-| `--public-key KEY` | none | The evidence key, as hex or a file |
+| `--public-key KEY` | none | The receipt key or the evidence key, as hex or a file. It must have signed the pack. Packs made by 0.5.1 or earlier are signed by the evidence key only |
 | `--only PATH` | everything | Check one file of the pack |
 | `--json` | off | Print JSON |
 

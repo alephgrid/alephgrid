@@ -58,6 +58,15 @@ test("setup, sign-in, spaces, invitation, viewer limits, revocation and sign-out
   await page.getByRole("button", { name: "Create" }).click();
   await expect(page).toHaveURL(/\/w\//);
   const workbook = new URL(page.url()).pathname.split("/")[2];
+  // A link is made and turned off; the focus stays in the dialog when its button goes.
+  await page.getByRole("button", { name: "Share", exact: true }).click();
+  const share = page.getByRole("dialog", { name: /^Share/ });
+  await share.getByRole("button", { name: "Create link" }).click();
+  await share.getByRole("button", { name: /^Turn off the link/ }).click();
+  await expect(share).toContainText("No active links.");
+  await expect.poll(() => share.evaluate((d) => d.contains(document.activeElement) && document.activeElement !== d)).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(share).toHaveCount(0);
   await page.goBack();
   await expect(page.locator("a.wb-name", { hasText: "Budget" })).toBeVisible();
 
@@ -98,6 +107,12 @@ test("setup, sign-in, spaces, invitation, viewer limits, revocation and sign-out
   await page.getByRole("button", { name: "Remove Vera <vera@example.com>" }).click();
   await expect(page.getByRole("button", { name: "Remove Vera <vera@example.com>" })).toHaveCount(0);
   await expect(page.getByRole("table", { name: "Members" })).toContainText("Ada Admin <admin@example.com>");
+  // Every role is offered, in words, also the one that only adds comments.
+  const roles = page.getByRole("combobox", { name: "New member's role" });
+  await expect(page.getByRole("dialog")).toContainText("Views and exports workbooks, and adds comments");
+  await roles.click();
+  await expect(page.getByRole("option")).toHaveText([/Viewer/, /Commenter/, /Auditor/, /Editor/, /Owner/]);
+  await page.keyboard.press("Escape");
   await page.getByRole("dialog").getByRole("button", { name: "Close", exact: true }).click();
   await expect(vera).toHaveURL(new RegExp(`${server.url}/$`), { timeout: 15_000 });
   expect(await listed(vera)).toEqual([]);

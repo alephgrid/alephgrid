@@ -4,6 +4,7 @@
 
 import { appPath } from "./base";
 import { registerPasskey } from "./passkeys";
+import { withStepUp } from "./agents";
 import { api, HttpError, type InviteInfo, type Me, type SpaceListing } from "./api";
 import type { AuditEvent, Invite, LibraryKind, OrgMember, OrgRole, SpaceMember, SpaceRole, Token } from "./types";
 import { confirmDialog, el, formDialog, panelDialog, refusal, showMenu, toast, toastError } from "./ui";
@@ -17,9 +18,10 @@ import { forgetSql } from "./sqlkept";
 type Navigate = (path: string) => void;
 type Config = Awaited<ReturnType<typeof api.config>>;
 
-const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", auditor: "Auditor", editor: "Editor", owner: "Owner" };
+const ROLE_LABEL: Record<SpaceRole, string> = { viewer: "Viewer", commenter: "Commenter", auditor: "Auditor", editor: "Editor", owner: "Owner" };
 const ROLE_HINT: Record<SpaceRole, string> = {
   viewer: "Open, read, query and download",
+  commenter: "Views and exports workbooks, and adds comments",
   auditor: "Read like a viewer, and export evidence: receipts, changesets, decisions",
   editor: "Also change workbooks, add and delete them",
   owner: "Also manage members, tokens and the space",
@@ -37,7 +39,7 @@ export function loginUrl(): string {
   return here === "/" ? "/login" : `/login?next=${encodeURIComponent(here)}`;
 }
 
-function card(title: string, ...body: (Node | null)[]): HTMLElement {
+export function card(title: string, ...body: (Node | null)[]): HTMLElement {
   return el("main", { class: "auth-page" },
     el("div", { class: "auth-card" },
       el("div", { class: "brand big" }, brandMark(26), el("span", { class: "wordmark" }, "alephgrid")),
@@ -200,7 +202,7 @@ function devicesDialog(): void {
     const sessions = await api.mySessions();
     const rows = sessions.map((s) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, s.ua_label ?? "Browser", s.current ? el("span", { class: "badge" }, "this device") : null),
-      el("span", { role: "cell", class: "muted" }, `signed in ${shortStamp(s.auth_time)} (${s.amr})`),
+      el("span", { role: "cell", class: "muted" }, `signed in ${shortStamp(s.auth_time || s.created_at)} (${s.amr})`),
       el("span", { role: "cell", class: "muted" }, `last used ${shortStamp(s.last_seen)}`),
       el("span", { role: "cell" }, s.current ? null : el("button", { class: "btn small", onclick: async () => {
         try { await api.endSession(s.id); await render(body); } catch (e) { toastError(e, body); }
@@ -244,7 +246,7 @@ function roleSelect(value: string, roles: readonly string[], labels: Record<stri
   return s;
 }
 
-const SPACE_ROLES = ["viewer", "auditor", "editor", "owner"] as const;
+const SPACE_ROLES = ["viewer", "commenter", "auditor", "editor", "owner"] as const;
 const ORG_ROLES = ["member", "admin"] as const;
 
 /** Who has which role in a space; owners can change them. */
@@ -255,7 +257,7 @@ export function membersDialog(space: SpaceListing, onChange: () => void): void {
     const rows = members.map((m) => {
       const who = m.kind === "group" ? `Group: ${m.principal}` : (m.user ? `${m.user.name} <${m.user.email}>` : m.principal);
       const act = async (f: () => Promise<void>) => {
-        try { await f(); onChange(); await render(body); } catch (e) { toastError(e, body); }
+        try { await withStepUp(f); onChange(); await render(body); } catch (e) { toastError(e, body); }
       };
       return el("div", { class: "member-row", role: "row" },
         el("span", { role: "cell" }, who),
@@ -274,7 +276,7 @@ export function membersDialog(space: SpaceListing, onChange: () => void): void {
       e.preventDefault();
       error.textContent = "";
       try {
-        await api.setSpaceMember(space.id, kind.value as "user" | "group", who.value.trim(), role.value as SpaceRole);
+        await withStepUp(() => api.setSpaceMember(space.id, kind.value as "user" | "group", who.value.trim(), role.value as SpaceRole));
         onChange();
         await render(body);
       } catch (err) { error.textContent = (err as Error).message; }
@@ -319,7 +321,7 @@ export function tokensDialog(space: SpaceListing): void {
     const rows = tokens.map((t) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, t.name),
       el("span", { role: "cell" }, ROLE_LABEL[t.role]),
-      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : `expires ${shortDay(t.expires_at)}`),
+      el("span", { role: "cell", class: "muted" }, t.revoked_at ? "revoked" : t.creator_disabled ? "stopped: its maker is disabled" : `expires ${shortDay(t.expires_at)}`),
       el("span", { role: "cell" }, t.revoked_at ? null : el("button", { class: "btn small", onclick: async () => {
         if (!(await confirmDialog(`Revoke “${t.name}”?`, "Anything using it stops working at once.", "Revoke", () => api.revokeToken(space.id, t.id)))) return;
         await render(body);
@@ -335,7 +337,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
   panelDialog(`People of ${orgName}`, async function render(body) {
     const [members, invites, spaces] = await Promise.all([api.orgMembers(org), api.invites(org), api.spaces()]);
     const act = async (f: () => Promise<unknown>) => {
-      try { await f(); await render(body); } catch (e) { toastError(e, body); }
+      try { await withStepUp(f); await render(body); } catch (e) { toastError(e, body); }
     };
     const rows = members.map((m: OrgMember) => el("div", { class: "member-row", role: "row" },
       el("span", { role: "cell" }, `${m.user.name} <${m.user.email}>`, m.user.disabled ? el("span", { class: "badge" }, "disabled") : null),
@@ -361,7 +363,7 @@ function peopleDialog(org: string, orgName: string, me: Me): void {
       e.preventDefault();
       error.textContent = "";
       try {
-        const r = await api.invite(org, email.value, orgRole.value as OrgRole, space.value || null, space.value ? spaceRole.value as SpaceRole : null);
+        const r = await withStepUp(() => api.invite(org, email.value, orgRole.value as OrgRole, space.value || null, space.value ? spaceRole.value as SpaceRole : null));
         await render(body);
         const out = el("input", { readonly: true, class: "mono", value: location.origin + r.path, "aria-label": "Invitation link" });
         body.prepend(el("div", { class: "token-secret", role: "status" },

@@ -85,7 +85,8 @@ class, which later providers will offer.
 `--memory-budget` is divided among open workbooks as DuckDB `memory_limit` (buffer manager), shrunk
 before a new workbook opens so the sum never exceeds the budget; sheet memory is estimated and taken
 out of DuckDB's share. This does **not** cap the process's resident memory (allocations outside
-DuckDB's buffer manager, the server itself). `--threads` is divided as DuckDB worker threads.
+DuckDB's buffer manager, the server itself). `--threads` is divided as DuckDB worker threads,
+at least one for each open workbook.
 `--temp-budget` bounds DuckDB spill files (half) and staged uploads (half). Cap the process with an
 OS limit (systemd `MemoryMax`, a container limit) for a hard bound; Alephgrid honours a cgroup
 memory limit when choosing its default budget.

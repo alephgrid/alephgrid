@@ -52,9 +52,41 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
    upload; `alephgrid` was free on 7 November 2026.
 4. **CircleCI:** Organization settings → Contexts → create a context named **`release`** with
    `GITHUB_TOKEN`, `GITHUB_USER` (the token's GitHub username), `NPM_TOKEN` and `PYPI_TOKEN`.
-   Restrict it to maintainers.
+   Restrict it as the next section says before adding the tokens.
 5. After the first image is pushed, make the package public: GitHub → alephgrid → Packages →
    alephgrid → Package settings → Change visibility → Public.
+
+## Once: who can release
+
+The release jobs, their tag filters and the approval step are all written in
+`.circleci/config.yml`, and CircleCI reads that file from the branch or tag being built. Whoever
+can push a branch can change the file and name the `release` context in a job of their own. So the
+file cannot protect the tokens. These settings do, and only the owner can make them:
+
+1. **CircleCI → Organization settings → Contexts → `release` → Security groups:** remove "All
+   members" and add one group that holds only the maintainers. CircleCI then gives the tokens only
+   to a pipeline that a member of the group started, and after `approve-publish` only if a member
+   approved it. (Groups are GitHub teams, for organizations connected through GitHub OAuth. A
+   changed team can take hours to arrive: use *Refresh Permissions*.)
+2. **The same context → Expression restrictions:** add
+   `pipeline.git.tag starts-with "v" and not job.ssh.enabled`. A pipeline of a branch then gets no
+   tokens, whoever starts it, and neither does a job re-run with SSH.
+3. **GitHub → Settings → Rules → Rulesets → New tag ruleset**, target `refs/tags/v*`: restrict
+   creations, updates and deletions, with only the maintainers in the bypass list.
+4. **GitHub → Settings → Rules → a branch ruleset on `main`:** require a pull request with a
+   review, and no force pushes. Require a code owner's review for `.circleci/` and
+   `tools/release/`.
+5. **CircleCI → Project settings → Advanced:** *Pass secrets to builds from forked pull requests*
+   off.
+6. **Who can start pipelines:** everyone with write access to the GitHub repository, and every
+   holder of a CircleCI token of such a person or of the project. Keep both lists to people who
+   need them, and delete project API tokens nobody uses.
+
+Check it once: start a pipeline on a branch as somebody outside the group, with a job that names
+the `release` context. The workflow must end as "Unauthorized". Check again when a maintainer leaves.
+
+In the repository, `release-check` stops a release whose tag is not on `main`. It catches
+mistakes; it is read from the tag, so it does not replace the settings.
 
 ## Each release
 
@@ -71,7 +103,8 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
    ```
 
 4. Start the release: `tools/ci.sh release vX.Y.Z`. CircleCI:
-   * checks that the tag, `Cargo.toml` and the changelog agree;
+   * checks that the tag, `Cargo.toml` and the changelog agree, and that the tagged commit is on
+     `main`;
    * builds the four binaries (about 30 minutes; DuckDB is compiled from source), runs a smoke
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
@@ -87,8 +120,9 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
 5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64, and
-   the npm packages are published (the platform packages first, then `alephgrid`; already
-   published versions are skipped, so the step can be re-run), and the four wheels are
+   the npm packages are published (the platform packages first; then the job waits, up to 15
+   minutes, until npm serves all of them; then `alephgrid`; already published versions are
+   skipped, so the step can be re-run), and the four wheels are
    uploaded to PyPI (a wheel already there with the same bytes is skipped; any other file under
    that name stops the job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N`
    becomes `X.Y.ZrcN`.

@@ -112,3 +112,28 @@ fn test_sign_prefixed() {
     assert_eq!(model._get_text("A6"), *"42");
     assert_eq!(model._get_text("A7"), *"#NAME?");
 }
+
+#[test]
+fn a_hidden_formula_is_not_told() {
+    let mut model = new_empty_model();
+    model._set("A1", "=1+2");
+    model._set("A2", "=1+3");
+    model._set("B1", "=FORMULATEXT(A1)");
+    model._set("B2", "=FORMULATEXT(A2)");
+    let sheet_id = model.workbook.worksheet(0).unwrap().sheet_id;
+    model.set_hidden_formulas(vec![crate::HiddenFormulas {
+        sheet_id,
+        first: (1, 1),
+        last: (1, 1),
+    }]);
+    model.evaluate();
+    assert_eq!(model._get_text("A1"), *"3");
+    assert_eq!(model._get_text("B1"), *"#N/A");
+    assert_eq!(model._get_text("B2"), *"=1+3");
+    // The hidden cells are those of the sheet with that id, and a copy keeps them.
+    let copy = model.copy_to_read().unwrap();
+    assert!(copy.is_formula_hidden(0, 1, 1) && !copy.is_formula_hidden(0, 2, 1));
+    model.set_hidden_formulas(vec![]);
+    model.evaluate();
+    assert_eq!(model._get_text("B1"), *"=1+2");
+}

@@ -7,7 +7,8 @@
 //! An agent connection reads up to a highest label. For its reads, every table it names is
 //! bound to a view that shows each column above that label through a mask: NULL, a keyed hash
 //! (the same value always gives the same hash, so joins and counts still work), or the last
-//! four characters. A formula column is masked too when its formula reads a masked column.
+//! four characters. A formula column is masked too when its formula reads a masked column, or
+//! a sheet cell whose value that agent may not see (`sheetlabels.rs`).
 //! The views are CTEs inlined by the engine (`NOT MATERIALIZED`): nothing is copied, and
 //! filters on readable columns still reach the scan.
 //!
@@ -32,11 +33,14 @@ use serde_json::{json, Value};
 use ts_rs::TS;
 
 use crate::changeset::ChangeOp;
+use crate::formula_route::Places;
 use crate::model::QueryResult;
 use crate::reads::{error_column, Build, Db, Expanded};
 use crate::sql::ident;
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
+use crate::sheetlabels::SheetLabel;
 use crate::storage;
+use crate::table_formula::Reference;
 use crate::workbook::{Reader, Workbook};
 
 /// How sensitive a column is, from least to most.
@@ -193,7 +197,12 @@ pub(crate) fn rows(conn: &Connection) -> Result<Vec<ColumnLabel>> {
     if !exists(conn)? {
         return Ok(Vec::new());
     }
-    let mut s = conn.prepare("SELECT table_name, column_name, label, mask, author, updated_at FROM _rf_labels ORDER BY table_name, column_name")?;
+    rows_at(conn, "main._rf_labels")
+}
+
+/// The labels in another place that keeps them (`from`: a quoted name).
+pub(crate) fn rows_at(conn: &Connection, from: &str) -> Result<Vec<ColumnLabel>> {
+    let mut s = conn.prepare(&format!("SELECT table_name, column_name, label, mask, author, updated_at FROM {from} ORDER BY table_name, column_name"))?;
     let r = s.query_map([], |r| {
         let (label, mask): (String, String) = (r.get(2)?, r.get(3)?);
         Ok(ColumnLabel {
@@ -213,6 +222,7 @@ pub(crate) fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<()
     if exists(conn)? {
         conn.execute("UPDATE _rf_labels SET table_name = ? WHERE lower(table_name) = lower(?)", params![to, from])?;
     }
+    crate::labelpast::renamed(conn, &[from, to])?;
     Ok(())
 }
 
@@ -224,6 +234,7 @@ pub(crate) fn rename_column(conn: &Connection, table: &str, from: &str, to: &str
             params![to, table, from],
         )?;
     }
+    crate::labelpast::renamed(conn, &[table])?;
     Ok(())
 }
 
@@ -279,6 +290,7 @@ impl Workbook {
                     )?;
                 }
             }
+            wb.label_data_tables()?;
             Ok(json!({ "labels": resolved.len() }))
         })
     }
@@ -317,14 +329,18 @@ impl Reader {
         crate::analysis::analyze(&self.agent_db(max), spec)
     }
 
-    /// Whether a sheet cell's table formula reads a column masked for an agent reading up to
+    /// Whether a sheet cell's table formula, or a pivot, reads a column masked for an agent reading up to
     /// `max`. Sheet formulas can pass such a value on to any other cell, so then no formula
     /// cell's value may be shown to that agent.
     pub fn sheets_read_masked(&self, max: Label) -> Result<bool> {
         let db = self.db();
         db.snapshot(|| {
             let Some(m) = masking(&db, max)? else { return Ok(false) };
-            let places = crate::formula_route::Places::load(&db)?;
+            // Any formula may read a pivot's cells.
+            if crate::sheetpivots::table_reads(db.conn)?.is_none_or(|columns| columns.iter().any(|(t, c)| m.get(t, c).is_some())) {
+                return Ok(true);
+            }
+            let places = Places::load(&db)?;
             for cell in storage::table_cells(db.conn)? {
                 let Ok(refs) = crate::table_formula::references(&cell.formula) else { return Ok(true) };
                 // An address inside a Table reads its columns too, and which records depends
@@ -333,7 +349,6 @@ impl Reader {
                     return Ok(true);
                 }
                 for r in refs {
-                    use crate::table_formula::Reference;
                     let hit = match r {
                         Reference::Column { table, column, .. } => m.get(&table, &column).is_some(),
                         Reference::Table { table, .. } | Reference::Columns { table, .. } => m.has_table(&table),
@@ -452,40 +467,142 @@ fn sql_reads(conn: &Connection, formula: &str, table: &str, order: &[String]) ->
 }
 
 /// The columns a spreadsheet formula reads. A whole-table reference reads every column of
-/// that table.
-fn sheet_reads(formula: &str, table: &str, layouts: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
-    use crate::table_formula::Reference;
-    let Ok(refs) = crate::table_formula::references(formula) else { return Vec::new() };
+/// that table. Sheet cells are [`CellReads`]'s to follow.
+fn sheet_reads(refs: &[Reference], table: &str, layouts: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for r in refs {
         match r {
             Reference::Own { column, .. } => out.push((table.to_string(), column.to_lowercase())),
             Reference::Column { table: t, column, .. } => out.push((t.to_lowercase(), column.to_lowercase())),
-            Reference::Table { table: t, .. } | Reference::Columns { table: t, .. } => {
-                let t = t.to_lowercase();
-                out.extend(layouts.get(&t).into_iter().flatten().map(|c| (t.clone(), c.to_lowercase())));
-            }
+            Reference::Table { table: t, .. } | Reference::Columns { table: t, .. } => out.extend(whole_table(t, layouts)),
             Reference::Cell { .. } | Reference::Range { .. } => {}
         }
     }
     out
 }
 
-/// The columns masked for a reader of labels up to `max`, or `None` when nothing is.
-pub(crate) fn masking(db: &Db, max: Label) -> Result<Option<Masking>> {
-    let labels = rows(db.conn)?;
-    // Unlabelled columns are `internal`: with a highest label of at least that, only labelled
-    // columns above it can be masked.
-    if max >= Label::Internal && !labels.iter().any(|l| l.label > max) {
-        return Ok(None);
+fn whole_table(table: &str, layouts: &HashMap<String, Vec<String>>) -> Vec<(String, String)> {
+    let t = table.to_lowercase();
+    layouts.get(&t).into_iter().flatten().map(|c| (t.clone(), c.to_lowercase())).collect()
+}
+
+/// Stands for every calculated sheet cell among the columns [`masking`] follows (no table has
+/// an empty name). One sheet formula can pass a value on to any other, so they share a label:
+/// the highest among the labelled ranges and the columns that sheet formulas read.
+fn calculated() -> (String, String) {
+    (String::new(), "calculated".into())
+}
+
+/// Stands for the sheet cells in a range labelled `label`.
+fn labelled(label: Label) -> (String, String) {
+    (String::new(), label.as_str().into())
+}
+
+/// What formula columns read through sheet cells.
+struct CellReads<'a, 'b> {
+    db: &'a Db<'b>,
+    ranges: &'a [SheetLabel],
+    layouts: &'a HashMap<String, Vec<String>>,
+    places: std::cell::OnceCell<Places>,
+}
+
+impl CellReads<'_, '_> {
+    fn places(&self) -> Result<&Places> {
+        if self.places.get().is_none() {
+            let _ = self.places.set(Places::load(self.db)?);
+        }
+        Ok(self.places.get().expect("just set"))
     }
-    let direct: HashMap<(String, String), (Label, Mask)> = labels.iter().map(|l| ((l.table.to_lowercase(), l.column.to_lowercase()), (l.label, l.mask))).collect();
-    struct Col {
-        table: String,
-        column: String,
-        own: Label,
-        mask: Mask,
-        reads: Vec<(String, String)>,
+
+    /// The columns of Tables that `refs` read by address. Which records those are depends on
+    /// the view, so every column of the Table counts.
+    fn addressed(&self, refs: &[Reference]) -> Result<Vec<(String, String)>> {
+        Ok(self.places()?.columns_addressed(refs).iter().flat_map(|(t, _)| whole_table(t, self.layouts)).collect())
+    }
+
+    /// What a formula column reads through the sheet cells it names: their ranges' labels, the
+    /// Table columns under them, and [`calculated`] when a cell's value was not typed.
+    fn of_column(&self, refs: &[Reference]) -> Result<Vec<(String, String)>> {
+        if !refs.iter().any(|r| matches!(r, Reference::Cell { .. } | Reference::Range { .. })) {
+            return Ok(Vec::new());
+        }
+        let mut out = self.addressed(refs)?;
+        for r in refs {
+            // Rows and columns of a reference count from 1, those of a label from 0.
+            let (sheet, r0, c0, r1, c1) = match r {
+                Reference::Cell { cell, .. } => (&cell.sheet, cell.row.saturating_sub(1), cell.column.saturating_sub(1), cell.row.saturating_sub(1), cell.column.saturating_sub(1)),
+                Reference::Range { range, .. } => (&range.sheet, range.row.saturating_sub(1), range.column.saturating_sub(1), range.end_row.saturating_sub(1), range.end_column.saturating_sub(1)),
+                _ => continue,
+            };
+            out.extend(self.ranges.iter().filter(|l| l.sheet.to_lowercase() == sheet.to_lowercase() && l.meets(r0, c0, r1, c1)).map(|l| labelled(l.label)));
+            if !matches!(r, Reference::Cell { .. }) || !self.typed(sheet, r0, c0) {
+                out.push(calculated());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether the cell (from 0) holds what someone typed, or nothing: not a formula, nor a
+    /// result spilled from one. A cell that cannot be looked at does not count as typed.
+    fn typed(&self, sheet: &str, row: u32, column: u32) -> bool {
+        let sheets = self.db.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((index, _)) = sheets.visible_sheet(sheet) else { return false };
+        // A pivot's cells are worked out, though they hold plain values.
+        let id = sheets.sheet_id(index).unwrap_or(u32::MAX);
+        if crate::sheetpivots::covers(self.db.conn, id, row, column).unwrap_or(true) {
+            return false;
+        }
+        // So are the results of a data table.
+        let Ok(tables) = crate::sheetfollow::stored::<crate::datatables::SheetDataTables>(self.db.conn, id) else { return false };
+        if tables.is_some_and(|t| t.fills(row, column)) {
+            return false;
+        }
+        sheets.cell_detail(index, row, column).is_ok_and(|d| !d.input.starts_with('=') && (!d.input.is_empty() || d.display.is_empty()))
+    }
+
+    /// The label [`calculated`] has of its own, and the columns it reads.
+    fn of_sheets(&self) -> Result<(Label, Vec<(String, String)>)> {
+        let mut label = self.ranges.iter().map(|l| l.label).max().unwrap_or(Label::Public);
+        let mut reads = Vec::new();
+        for cell in storage::table_cells(self.db.conn)? {
+            match crate::table_formula::references(&cell.formula) {
+                Ok(refs) => {
+                    reads.extend(sheet_reads(&refs, "", self.layouts));
+                    reads.extend(self.addressed(&refs)?);
+                }
+                // Nobody can say what it reads.
+                Err(_) => label = Label::Restricted,
+            }
+        }
+        // Pivots write what they read into cells, too.
+        match crate::sheetpivots::table_reads(self.db.conn)? {
+            Some(columns) => reads.extend(columns.into_iter().map(|(t, c)| (t.to_lowercase(), c.to_lowercase()))),
+            None => label = Label::Restricted,
+        }
+        reads.sort();
+        reads.dedup();
+        Ok((label, reads))
+    }
+}
+
+/// A column as [`masking`] sees it.
+struct Col {
+    table: String,
+    column: String,
+    own: Label,
+    mask: Mask,
+    reads: Vec<(String, String)>,
+    /// Its own label, or the highest among what its formula reads.
+    label: Label,
+}
+
+/// Every column with the label it has through any chain of formulas; `sheets`: the
+/// [`calculated`] cells too, whether or not a column reads them.
+fn settled(db: &Db, labels: &[ColumnLabel], ranges: &[SheetLabel], sheets: bool) -> Result<Vec<Col>> {
+    let mut direct: HashMap<(String, String), (Label, Mask)> = HashMap::new();
+    for l in labels {
+        let own = (l.label, l.mask);
+        direct.entry((l.table.to_lowercase(), l.column.to_lowercase())).and_modify(|d| *d = crate::labelpast::stricter(*d, own)).or_insert(own);
     }
     let tables = storage::user_tables(db.conn)?;
     #[allow(clippy::type_complexity)]
@@ -495,6 +612,7 @@ pub(crate) fn masking(db: &Db, max: Label) -> Result<Option<Masking>> {
         layouts.push((t.clone(), order, formulas));
     }
     let orders: HashMap<String, Vec<String>> = layouts.iter().map(|(t, o, _)| (t.to_lowercase(), o.clone())).collect();
+    let cells = CellReads { db, ranges, layouts: &orders, places: Default::default() };
     let mut cols = Vec::new();
     for (table, order, formulas) in &layouts {
         let lt = table.to_lowercase();
@@ -502,40 +620,101 @@ pub(crate) fn masking(db: &Db, max: Label) -> Result<Option<Masking>> {
             let (own, mask) = direct.get(&(lt.clone(), c.to_lowercase())).copied().unwrap_or((Label::Internal, Mask::Null));
             let reads = match formulas.iter().find(|(n, _, _)| n == c) {
                 None => Vec::new(),
-                Some((_, f, true)) => sheet_reads(f, &lt, &orders),
+                Some((_, f, true)) => {
+                    let refs = crate::table_formula::references(f).unwrap_or_default();
+                    let mut reads = sheet_reads(&refs, &lt, &orders);
+                    reads.extend(cells.of_column(&refs)?);
+                    reads
+                }
                 Some((_, f, false)) => sql_reads(db.conn, f, &lt, order),
             };
-            cols.push(Col { table: table.clone(), column: c.clone(), own, mask, reads });
+            cols.push(Col { table: table.clone(), column: c.clone(), own, mask, reads, label: own });
         }
     }
-    if !cols.iter().any(|c| c.own > max) {
-        return Ok(None);
+    // The sheet cells those columns read, as columns of a table without a name.
+    let mut read: BTreeSet<(String, String)> = cols.iter().flat_map(|c| &c.reads).filter(|(t, _)| t.is_empty()).cloned().collect();
+    if sheets {
+        read.insert(calculated());
+    }
+    for node in read {
+        let (own, reads) = match Label::parse(&node.1) {
+            Some(l) => (l, Vec::new()),
+            None => cells.of_sheets()?,
+        };
+        cols.push(Col { table: node.0, column: node.1, own, mask: Mask::Null, reads, label: own });
     }
     // A formula column is as sensitive as the most sensitive column it reads, through any
     // chain of formulas (labels only go up, so this settles).
     let index: HashMap<(String, String), usize> = cols.iter().enumerate().map(|(i, c)| ((c.table.to_lowercase(), c.column.to_lowercase()), i)).collect();
-    let mut effective: Vec<Label> = cols.iter().map(|c| c.own).collect();
     loop {
         let mut changed = false;
         for i in 0..cols.len() {
-            for r in &cols[i].reads {
-                if let Some(&j) = index.get(r) {
-                    if effective[j] > effective[i] {
-                        effective[i] = effective[j];
-                        changed = true;
-                    }
-                }
+            let highest = cols[i].reads.iter().filter_map(|r| index.get(r)).map(|&j| cols[j].label).max();
+            if let Some(l) = highest.filter(|l| *l > cols[i].label) {
+                cols[i].label = l;
+                changed = true;
             }
         }
         if !changed {
             break;
         }
     }
-    let columns: Vec<MaskedColumn> = cols
+    Ok(cols)
+}
+
+/// The label of worked-out sheet cells: any of them may pass on what another one read.
+pub(crate) fn calculated_label(db: &Db) -> Result<Label> {
+    let cols = settled(db, &rows(db.conn)?, &crate::sheetlabels::rows(db.conn)?, true)?;
+    let (table, column) = calculated();
+    Ok(cols.iter().find(|c| c.table == table && c.column == column).map_or(Label::Internal, |c| c.label))
+}
+
+/// The columns of a Table above `internal`, by their own label or by what their formula reads.
+pub(crate) fn of_columns(db: &Db, table: &str) -> Result<HashMap<String, (Label, Mask)>> {
+    let (labels, ranges) = (rows(db.conn)?, crate::sheetlabels::rows(db.conn)?);
+    if !labels.iter().any(|l| l.label > Label::Internal) && !ranges.iter().any(|l| l.label > Label::Internal) {
+        return Ok(HashMap::new());
+    }
+    let cols = settled(db, &labels, &ranges, false)?;
+    Ok(cols.into_iter().filter(|c| c.table == table && c.label > Label::Internal).map(|c| { let mask = if c.label == c.own { c.mask } else { Mask::Null }; (c.column, (c.label, mask)) }).collect())
+}
+
+/// Store the label of one column, or take it off.
+pub(crate) fn put(conn: &Connection, table: &str, column: &str, label: Option<(Label, Mask)>, author: &str) -> Result<()> {
+    conn.execute_batch(DDL)?;
+    conn.execute("DELETE FROM _rf_labels WHERE lower(table_name) = lower(?) AND lower(column_name) = lower(?)", params![table, column])?;
+    if let Some((label, mask)) = label {
+        conn.execute(
+            "INSERT INTO _rf_labels (table_name, column_name, label, mask, author, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            params![table, column, label.as_str(), mask.as_str(), author, storage::now_ms() as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Store a label as it is, beside any other of that column.
+pub(crate) fn add(conn: &Connection, l: &ColumnLabel) -> Result<()> {
+    conn.execute_batch(DDL)?;
+    conn.execute(
+        "INSERT INTO _rf_labels (table_name, column_name, label, mask, author, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        params![l.table, l.column, l.label.as_str(), l.mask.as_str(), l.author, l.updated_at as i64],
+    )?;
+    Ok(())
+}
+
+/// The columns masked for a reader of labels up to `max`, or `None` when nothing is.
+pub(crate) fn masking(db: &Db, max: Label) -> Result<Option<Masking>> {
+    let labels = rows(db.conn)?;
+    let ranges = crate::sheetlabels::rows(db.conn)?;
+    // Unlabelled columns are `internal`: with a highest label of at least that, only labelled
+    // columns above it, and those that read a sheet range above it, can be masked.
+    if max >= Label::Internal && !labels.iter().any(|l| l.label > max) && !ranges.iter().any(|l| l.label > max) {
+        return Ok(None);
+    }
+    let columns: Vec<MaskedColumn> = settled(db, &labels, &ranges, false)?
         .iter()
-        .zip(effective)
-        .filter(|(_, e)| *e > max)
-        .map(|(c, e)| MaskedColumn { table: c.table.clone(), column: c.column.clone(), label: e, mask: if c.own > max { c.mask } else { Mask::Null }, inherited: c.own <= max })
+        .filter(|c| !c.table.is_empty() && c.label > max)
+        .map(|c| MaskedColumn { table: c.table.clone(), column: c.column.clone(), label: c.label, mask: if c.own > max { c.mask } else { Mask::Null }, inherited: c.own <= max })
         .collect();
     if columns.is_empty() {
         return Ok(None);
@@ -752,7 +931,7 @@ pub(crate) fn expand_masked(db: &Db, q: &CheckedSelect, m: &Masking) -> Result<E
 // ------------------------------------------------------------------ proposals
 
 fn masked_error(c: &MaskedColumn) -> anyhow::Error {
-    let why = if c.inherited { "its formula reads a masked column".to_string() } else { format!("it is labelled {}", c.label.as_str()) };
+    let why = if c.inherited { "its formula reads a masked column or sheet cell".to_string() } else { format!("it is labelled {}", c.label.as_str()) };
     anyhow!(NotAllowed(format!(
         "{}.{} is masked for this agent connection ({why}); a proposal may not read or write it. Leave it out, or ask a space owner to raise the connection's label",
         c.table, c.column
@@ -778,20 +957,29 @@ fn check_written(m: &Masking, table: &str, written: Option<&[String]>) -> Result
     Ok(())
 }
 
-/// Refuse a query that names a masked column, by name or implicitly.
+/// Refuse a query that names a masked column, by name or implicitly. A column alias list on a
+/// table with masked columns is refused too: it renames by position, so a masked column could be
+/// read under a name that says nothing.
 fn check_refs(db: &Db, m: &Masking, sql: &str) -> Result<()> {
-    let tree = sqlpolicy::parse(db.conn, sqllex_trim(sql))?;
+    check_tree(m, &sqlpolicy::parse(db.conn, sqllex_trim(sql))?)
+}
+
+fn check_tree(m: &Masking, tree: &Value) -> Result<()> {
     let masked_tables: HashSet<String> = m.columns.iter().map(|c| c.table.to_lowercase()).collect();
     // Names a whole row of a table with masked columns can be referred to by (the table and
     // its aliases), and whether the statement reads such a table at all.
     let mut rows: HashMap<String, String> = HashMap::new();
     let mut touched: Option<String> = None;
-    objects(&tree, &mut |o| {
+    let mut renamed: Option<String> = None;
+    objects(tree, &mut |o| {
         if o.get("type").and_then(Value::as_str) == Some("BASE_TABLE") {
             let name = text(o, "table_name").to_lowercase();
             if masked_tables.contains(&name) {
                 touched.get_or_insert_with(|| text(o, "table_name").to_string());
                 rows.insert(name.clone(), text(o, "table_name").to_string());
+                if o.get("column_name_alias").is_some_and(|a| !a.is_null() && a.as_array().is_none_or(|a| !a.is_empty())) {
+                    renamed.get_or_insert_with(|| text(o, "table_name").to_string());
+                }
                 let alias = text(o, "alias").to_lowercase();
                 if !alias.is_empty() {
                     rows.insert(alias, text(o, "table_name").to_string());
@@ -799,8 +987,11 @@ fn check_refs(db: &Db, m: &Masking, sql: &str) -> Result<()> {
             }
         }
     });
+    if let Some(t) = renamed {
+        bail!(NotAllowed(format!("{t} has columns masked for this agent connection: use its own column names instead of a list of new ones after the table")));
+    }
     let mut err: Option<anyhow::Error> = None;
-    objects(&tree, &mut |o| {
+    objects(tree, &mut |o| {
         if err.is_some() {
             return;
         }
@@ -847,6 +1038,117 @@ fn check_refs(db: &Db, m: &Masking, sql: &str) -> Result<()> {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// The label each column of a query's result needs where the result is kept, by position
+/// (`columns`: their names). `sources`: the Tables it reads.
+///
+/// A plain SELECT says which column goes where. In any other query that names a masked column,
+/// or may read one without naming it, every column of the result gets the strictest label.
+pub(crate) fn of_result(db: &Db, sql: &str, sources: &[String], columns: &[String]) -> Result<Vec<Option<(Label, Mask)>>> {
+    let none = vec![None; columns.len()];
+    let Some(mut m) = masking(db, Label::Internal)? else { return Ok(none) };
+    m.columns.retain(|c| sources.iter().any(|s| s.eq_ignore_ascii_case(&c.table)));
+    if m.is_empty() {
+        return Ok(none);
+    }
+    let tree = sqlpolicy::parse(db.conn, sqllex_trim(sql))?;
+    if check_tree(&m, &tree).is_ok() {
+        return Ok(none);
+    }
+    if let Some(plain) = of_plain_select(&m, &tree, columns) {
+        return Ok(plain);
+    }
+    let all = m.columns.iter().map(|c| c.label).max().map(|l| (l, Mask::Null));
+    Ok(vec![all; columns.len()])
+}
+
+/// [`of_result`] for one SELECT without queries inside it, whose masked columns are only in
+/// what it selects; `None` when it is not that simple.
+fn of_plain_select(m: &Masking, tree: &Value, columns: &[String]) -> Option<Vec<Option<(Label, Mask)>>> {
+    let [statement] = tree["statements"].as_array()?.as_slice() else { return None };
+    let node = &statement["node"];
+    let mut selects = 0;
+    objects(node, &mut |o| selects += o.contains_key("select_list") as u32);
+    let list = node["select_list"].as_array()?;
+    if node["type"] != "SELECT_NODE" || selects != 1 || !cte_names(node).is_empty() {
+        return None;
+    }
+    let mut rest = node.clone();
+    rest["select_list"] = Value::Array(Vec::new());
+    check_tree(m, &rest).ok()?;
+    let labels_named = |n: &str| -> Vec<(Label, Mask)> { m.columns.iter().filter(|c| c.column.eq_ignore_ascii_case(n)).map(|c| (c.label, c.mask)).collect() };
+    // Everything of one Table, under the names it has there.
+    if let [star] = list.as_slice() {
+        let empty = |k: &str| star.get(k).is_none_or(|v| v.is_null() || v == false || v.as_array().is_some_and(Vec::is_empty) || v.as_str().is_some_and(str::is_empty));
+        if star["class"] == "STAR" {
+            let plain = node["from_table"]["type"] == "BASE_TABLE" && ["exclude_list", "replace_list", "rename_list", "qualified_exclude_list", "columns", "unpacked", "expr"].iter().all(|k| empty(k));
+            return plain.then(|| columns.iter().map(|c| crate::labelcarry::strictest(labels_named(c))).collect());
+        }
+    }
+    if list.len() != columns.len() {
+        return None;
+    }
+    let mut out: Vec<Option<(Label, Mask)>> = Vec::new();
+    let mut reads: Vec<Vec<String>> = Vec::new();
+    for item in list {
+        let (mut names, mut simple) = (Vec::new(), true);
+        objects(item, &mut |o| {
+            match text(o, "class") {
+                "COLUMN_REF" => names.extend(o.get("column_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_lowercase)),
+                "STAR" | "POSITIONAL_REFERENCE" | "SUBQUERY" => simple = false,
+                _ => {}
+            }
+        });
+        // A whole row by the name of its Table.
+        let mut rows = false;
+        objects(&node["from_table"], &mut |o| rows |= names.iter().any(|n| [text(o, "table_name"), text(o, "alias")].iter().any(|t| n.eq_ignore_ascii_case(t))));
+        let qualified = item["class"] == "COLUMN_REF" && names.len() == 2;
+        if !simple || rows && !qualified {
+            return None;
+        }
+        let bare = item["class"] == "COLUMN_REF";
+        out.push(crate::labelcarry::strictest(names.iter().flat_map(|n| labels_named(n))).map(|(l, mask)| (l, if bare { mask } else { Mask::Null })));
+        reads.push(names);
+    }
+    // One item may use another by its new name.
+    loop {
+        let before = out.clone();
+        for i in 0..out.len() {
+            let used = columns.iter().enumerate().filter(|(j, c)| *j != i && reads[i].iter().any(|n| n.eq_ignore_ascii_case(c))).filter_map(|(j, _)| before[j]);
+            out[i] = crate::labelcarry::strictest(used.map(|(l, _)| (l, Mask::Null)).chain(before[i]));
+        }
+        if out == before {
+            return Some(out);
+        }
+    }
+}
+
+/// The label each named column of a view of `table` needs where its rows are kept. Which rows a
+/// filter of a masked column lets through tells what it holds.
+pub(crate) fn of_view(db: &Db, spec: &crate::ViewSpec, columns: &[String]) -> Result<Vec<Option<(Label, Mask)>>> {
+    let own = of_columns(db, &spec.table)?;
+    let filtered = crate::labelcarry::strictest(spec.filters.iter().filter_map(|f| own.get(&f.column)).map(|(l, _)| (*l, Mask::Null)));
+    Ok(columns.iter().map(|c| crate::labelcarry::strictest(own.get(c).copied().into_iter().chain(filtered))).collect())
+}
+
+/// The labels of a deleted Table go, so that another one of that name has none of them.
+pub(crate) fn forget_table(conn: &Connection, table: &str) -> Result<()> {
+    let gone: Vec<ColumnLabel> = rows(conn)?.into_iter().filter(|l| l.table.eq_ignore_ascii_case(table)).collect();
+    if gone.is_empty() {
+        return Ok(());
+    }
+    conn.execute("DELETE FROM _rf_labels WHERE lower(table_name) = lower(?)", params![table])?;
+    crate::labelpast::table_gone(conn, gone)
+}
+
+/// A deleted column keeps a label above `internal`, for an undo and for another column of that
+/// name. One that opens it goes.
+pub(crate) fn column_gone(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    if exists(conn)? {
+        conn.execute("DELETE FROM _rf_labels WHERE lower(table_name) = lower(?) AND lower(column_name) = lower(?) AND label IN ('public', 'internal')", params![table, column])?;
+    }
+    Ok(())
 }
 
 fn sqllex_trim(sql: &str) -> &str {
@@ -995,6 +1297,79 @@ mod tests {
         }
         // With a high enough label, nothing is masked.
         r.check_proposal(Label::Restricted, &change("UPDATE people SET ssn = NULL")).unwrap();
+    }
+
+    /// A column alias list renames by position, so the masked name need not appear.
+    #[test]
+    fn proposals_may_not_rename_masked_columns_by_position() {
+        let wb = workbook();
+        let r = wb.reader().unwrap();
+        let table = |sql: &str| ChangeOp::CreateTableFromQuery { name: "copy".into(), sql: sql.into() };
+        let change = |sql: &str| ChangeOp::SqlChange { sql: sql.into(), params: vec![] };
+        for op in [
+            table("SELECT p.d AS v FROM people AS p(a, b, c, d)"),
+            table("SELECT d FROM main.people p(a, b, c, d)"),
+            table("SELECT 1 AS n FROM depts WHERE EXISTS (SELECT 1 FROM people p(a, b, c, d) WHERE d LIKE '1%')"),
+            table("WITH x AS (SELECT d FROM people p(a, b, c, d)) SELECT d FROM x"),
+            table("SELECT d FROM (people JOIN depts ON true) AS j(a, b, c, d)"),
+            table("SELECT d FROM (FROM people) AS s(a, b, c, d)"),
+            change("INSERT INTO depts SELECT p.d, p.c FROM people AS p(a, b, c, d)"),
+            change("UPDATE depts SET title = (SELECT max(p.d) FROM people AS p(a, b, c, d))"),
+            change("DELETE FROM depts WHERE title IN (SELECT p.d FROM people AS p(a, b, c, d))"),
+        ] {
+            assert!(r.check_proposal(Label::Internal, &op).is_err(), "{op:?}");
+        }
+        assert!(r.check_query_refs(Label::Internal, "SELECT p.d FROM people AS p(a, b, c, d)").is_err());
+        // Renaming columns of a table without masked ones, or of a query's own result, is fine.
+        for sql in ["SELECT a, b FROM depts AS x(r, i, a, b)", "SELECT p.a FROM (SELECT name FROM people) AS p(a)"] {
+            r.check_proposal(Label::Internal, &table(sql)).unwrap_or_else(|e| panic!("{sql}: {e:#}"));
+        }
+    }
+
+    /// A sheet `Settings`: B1 = 7, B3 = 4242, B4 = B3 + 1, B5 = the sum of people.salary; and
+    /// depts with a column reading each, and one reading the first of those columns.
+    fn with_sheet_columns(mut wb: Workbook) -> Workbook {
+        let s = wb.with_sheets(|s| s.create("Settings")).unwrap().index;
+        let input = |row: u32, value: &str| crate::sheets::SheetInput { row, column: 1, value: value.into(), base: None };
+        wb.set_sheet_cells(s, &[input(0, "7"), input(2, "4242"), input(3, "=B3+1"), input(4, "=SUM(people[salary])")]).unwrap();
+        for (name, f) in [("plain", "=Settings!$B$1"), ("leak", "=Settings!$B$3"), ("next", "=Settings!B4"), ("total", "=Settings!B5"), ("again", "=[@leak]*2")] {
+            wb.add_formula_column_as("depts", name, f, crate::model::FormulaLanguage::Sheet).unwrap();
+        }
+        wb
+    }
+
+    fn shown_to_agent(wb: &Workbook, column: &str) -> Value {
+        let r = wb.reader().unwrap();
+        values(&r.run_query_as(Label::Internal, &format!("SELECT {column} FROM depts LIMIT 1"), &[], 10).unwrap(), column)[0].clone()
+    }
+
+    #[test]
+    fn formula_columns_inherit_the_labels_of_the_cells_they_read() {
+        let mut plain = Workbook::open_in_memory().unwrap();
+        plain.create_table_from_query("people", "SELECT 'Ann' AS name, 100 AS salary").unwrap();
+        plain.create_table_from_query("depts", "SELECT 'eng' AS dept").unwrap();
+        let mut wb = with_sheet_columns(plain);
+        assert_eq!(shown_to_agent(&wb, "leak").as_f64(), Some(4242.0));
+        // Only a sheet range is labelled, no column.
+        wb.label_sheet_range("Settings", (2, 1, 2, 1), Label::Restricted, Mask::Last4, "test", "user:test", SALT).unwrap();
+        let r = wb.reader().unwrap();
+        for c in ["leak", "next", "total", "again"] {
+            assert!(shown_to_agent(&wb, c).is_null(), "{c}");
+            assert!(r.masking_for(Label::Internal).unwrap().get("depts", c).is_some_and(|m| m.inherited && m.mask == Mask::Null), "{c}");
+        }
+        assert_eq!(shown_to_agent(&wb, "plain").as_f64(), Some(7.0), "a typed value outside the range");
+        assert!(r.masking_for(Label::Restricted).unwrap().is_empty());
+        let person = r.run_query("SELECT leak FROM depts", &[], 10).unwrap();
+        assert_eq!(values(&person, "leak")[0].as_f64(), Some(4242.0));
+    }
+
+    #[test]
+    fn formula_columns_inherit_what_a_sheet_formula_reads() {
+        // Only a column is labelled; a cell sums it.
+        let wb = with_sheet_columns(workbook());
+        assert!(wb.reader().unwrap().sheets_read_masked(Label::Internal).unwrap());
+        assert!(shown_to_agent(&wb, "total").is_null());
+        assert_eq!(shown_to_agent(&wb, "leak").as_f64(), Some(4242.0), "a typed value, in no labelled range");
     }
 
     #[test]

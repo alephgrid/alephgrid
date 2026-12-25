@@ -110,7 +110,7 @@ impl Workbook {
         if bytes.len() > MAX_IMAGE_BYTES {
             bail!("a picture takes at most {} MB", MAX_IMAGE_BYTES >> 20);
         }
-        self.expect_unlocked(sheet)?;
+        self.expect_objects_open(sheet)?;
         let mut all: SheetImages = self.thing(sheet)?;
         if all.images.len() >= MAX_IMAGES {
             bail!("a sheet holds at most {MAX_IMAGES} pictures");
@@ -146,7 +146,7 @@ impl Workbook {
                 *old = SheetImage { image: old.image.clone(), file: old.file.clone(), row: p.row, column: p.column, width: p.width, height: p.height, alt: p.alt.trim().to_string(), in_cell: p.in_cell };
             }
         }
-        self.expect_unlocked(sheet)?;
+        self.expect_objects_open(sheet)?;
         self.put_thing(sheet, &all)
     }
 }

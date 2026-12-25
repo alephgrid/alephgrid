@@ -660,6 +660,14 @@ impl Db<'_> {
         Ok(())
     }
 
+    /// Compile `formula` over the rows of `table`, whose relation has these `columns`, for
+    /// something beside the Table that no formula can read back.
+    pub(crate) fn compile_over(&self, table: &str, formula: &str, columns: &[(String, String)], errors: &[(String, String)], prefix: &str) -> std::result::Result<crate::table_formula::Compiled, crate::table_formula::FormulaError> {
+        let build = Build::new();
+        let relations = TableRelations { db: self, own: table, own_select: format!("SELECT * FROM main.{}", ident(table)), build: &build, live: false };
+        crate::table_formula::compile_full(formula, columns, errors, &relations, prefix)
+    }
+
     /// The value of the table formula of a sheet cell that reads tables (a table cell):
     /// the formula compiled over a relation of one row with no columns, so it can read
     /// whole table columns and sheet cells but not `[@column]`. `Ok(Err(..))` for a formula
@@ -1700,7 +1708,7 @@ fn is_double(sql_type: &str) -> bool {
 
 /// SQL for a column's value as the grid writes it: a whole number in a floating-point column
 /// has no `.0`.
-fn value_text(col: &Column) -> String {
+pub(crate) fn value_text(col: &Column) -> String {
     let c = ident(&col.name);
     if is_double(&col.sql_type) {
         format!("regexp_replace(CAST({c} AS VARCHAR), '\\.0$', '')")

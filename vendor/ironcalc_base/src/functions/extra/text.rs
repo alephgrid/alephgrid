@@ -242,6 +242,29 @@ impl<'a> Model<'a> {
             Ok(ArrayNode::Number(if full { result } else { round_to(result, decimals) }))
         })
     }
+
+    /// `ROT13(text)`: each letter of the Latin alphabet 13 places on.
+    pub(super) fn fn_rot13(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let turn = |c: char| match c {
+            'a'..='m' | 'A'..='M' => (c as u8 + 13) as char,
+            'n'..='z' | 'N'..='Z' => (c as u8 - 13) as char,
+            other => other,
+        };
+        self.for_each_place(args, cell, &|_, v| {
+            Ok(ArrayNode::String(match &v[0] {
+                ArrayNode::String(s) => s.chars().map(turn).collect(),
+                ArrayNode::Number(n) => format!("{n}"),
+                ArrayNode::Boolean(b) => {
+                    (if *b { "TRUE" } else { "FALSE" }).chars().map(turn).collect()
+                }
+                ArrayNode::Empty => String::new(),
+                ArrayNode::Error(e) => return Err(e.clone()),
+            }))
+        })
+    }
 }
 
 #[cfg(test)]

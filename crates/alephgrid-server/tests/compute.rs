@@ -526,6 +526,119 @@ async fn starts_wait_in_line_for_capacity_in_order() {
     server.stop().await;
 }
 
+/// Threads do not bound how many workbooks are open; memory does. Each keeps one engine thread
+/// at the least, and the memory of all stays within the budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn more_workbooks_are_open_and_answer_than_there_are_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.memory_budget = Some(6 * 256 * MIB);
+        c.threads = Some(2);
+        c.min_workbook_memory = 256 * MIB;
+        c.start_queue_timeout = Duration::ZERO;
+    })
+    .await;
+    let mut open = Vec::new();
+    for i in 0..6 {
+        let wb = server.create_workbook(&format!("w{i}")).await;
+        open.push((server.ws(&wb).await, wb));
+    }
+    for (ws, _) in &mut open {
+        assert_eq!(ws.ok("query", json!({ "sql": "SELECT sum(i) FROM range(100000) t(i)" })).await["rows"].as_array().unwrap().len(), 1);
+    }
+    let (_, usage) = server.get("/api/admin/resources").await;
+    let allocations = usage["allocations"].as_array().unwrap();
+    assert_eq!(allocations.len(), 6, "{usage}");
+    assert!(allocations.iter().all(|a| a["duckdb_threads"] == "1"), "{usage}");
+    assert!(usage["reserved"]["memory_bytes"].as_u64().unwrap() <= 6 * 256 * MIB, "{usage}");
+    // The seventh does not fit in memory, and all six were used just now.
+    let (code, body) = server.send(Method::POST, "/api/workbooks", Some(json!({ "name": "w6" }))).await;
+    assert_eq!(code, 503, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("MiB"), "memory is what is short: {body}");
+    for (ws, _) in open {
+        ws.close().await;
+    }
+    server.stop().await;
+}
+
+/// A full server closes a workbook that is open but was not used for a while, the least
+/// recently used first, instead of refusing another; it opens again when it is wanted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_server_closes_a_resting_workbook_instead_of_refusing_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.memory_budget = Some(512 * MIB);
+        c.min_workbook_memory = 256 * MIB;
+        c.start_queue_timeout = Duration::from_secs(20);
+        c.make_room_after = Duration::from_secs(1);
+    })
+    .await;
+    let ids = stopped_workbooks(&server, 3).await;
+    let mut a = server.ws(&ids[0]).await;
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 41 AS x" })).await;
+    let mut b = server.ws(&ids[1]).await;
+    b.ok("query", json!({ "sql": "SELECT 1" })).await;
+    // Both were used just now: the third waits until one has rested, then takes its place.
+    let t0 = Instant::now();
+    let (code, body) = runtime(&server, &ids[2], json!({ "action": "start" })).await;
+    assert_eq!(code, 200, "{body}");
+    assert!(t0.elapsed() >= Duration::from_millis(500), "a workbook in use is not closed: {:?}", t0.elapsed());
+    assert_eq!(a.event("workbook_closed").await.unwrap()["reason"], "idle", "its page is told that it is paused");
+    assert_eq!(state_of(&status(&server, &ids[0]).await), "stopped", "the least recently used one");
+    assert_eq!(state_of(&status(&server, &ids[1]).await), "ready");
+    // Nothing was lost, and it opens again on demand.
+    let mut again = server.ws(&ids[0]).await;
+    assert_eq!(again.ok("query", json!({ "sql": "SELECT x FROM t" })).await["rows"], json!([[41]]));
+    again.close().await;
+    b.close().await;
+    server.stop().await;
+}
+
+/// A space that opens many workbooks closes its own to make room, not those of a space that has
+/// fewer open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_with_more_open_workbooks_never_takes_the_place_of_one_with_fewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |c| {
+        c.memory_budget = Some(768 * MIB);
+        c.min_workbook_memory = 256 * MIB;
+        c.start_queue_timeout = Duration::from_secs(20);
+        c.make_room_after = Duration::from_millis(500);
+    })
+    .await;
+    let admin = server.admin().await;
+    let mut ids = Vec::new();
+    for (space, n) in [("Few", 2), ("Many", 3)] {
+        let id = admin.ok(Method::POST, "/api/spaces", Some(json!({ "name": space }))).await["id"].as_str().unwrap().to_string();
+        for i in 0..n {
+            let wb = admin.ok(Method::POST, "/api/workbooks", Some(json!({ "name": format!("{space} {i}"), "space": id }))).await["id"].as_str().unwrap().to_string();
+            admin.ok(Method::POST, &format!("/api/workbooks/{wb}/runtime"), Some(json!({ "action": "stop" }))).await;
+            ids.push(wb);
+        }
+    }
+    let state = |wb: &str| server.state.controller.handle(wb).is_some();
+    let [few0, few1, many0, many1, many2] = [0, 1, 2, 3, 4].map(|i| ids[i].clone());
+    let start = json!({ "action": "start" });
+    // The one of Few is the least recently used of all three.
+    let mut open = Vec::new();
+    for wb in [&few0, &many0, &many1] {
+        open.push(admin.ws(wb).await.unwrap());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    admin.ok(Method::POST, &format!("/api/workbooks/{many2}/runtime"), Some(start.clone())).await;
+    assert!(state(&few0), "Few has one open, Many three: Many gives way to itself");
+    assert!(!state(&many0) && state(&many1) && state(&many2));
+    open.push(admin.ws(&many2).await.unwrap());
+    // Few asks for its second: Many has as many, so it gives one.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    open[0].ok("query", json!({ "sql": "SELECT 1" })).await;
+    admin.ok(Method::POST, &format!("/api/workbooks/{few1}/runtime"), Some(start)).await;
+    assert!(state(&few0) && state(&few1) && !state(&many1) && state(&many2));
+    drop(open);
+    server.stop().await;
+}
+
 // ------------------------------------------------------------------ 7.15
 
 #[tokio::test(flavor = "multi_thread")]

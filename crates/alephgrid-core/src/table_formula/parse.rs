@@ -211,6 +211,9 @@ pub enum ExprKind {
     Columns { table: String, first: String, last: String },
     /// Something only the sheet engine reads, such as `{1,2}`: only in formulas of sheet cells.
     Opaque,
+    /// A name that a LET or LAMBDA around it gives a value of its own, there or where it is
+    /// used: whatever Table is called the same, this is not it.
+    Bound { name: String },
     Unary { op: UnaryOp, expr: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
     Call { name: String, args: Vec<Expr> },
@@ -614,6 +617,8 @@ pub struct Parser<'a> {
     /// parsing nor compiling recurses without limit (SEC.09).
     depth: usize,
     operators: usize,
+    /// The names LET and LAMBDA around this place define, in lower case.
+    bound: Vec<String>,
 }
 
 /// The most a formula may nest, the most operators it may have, and its longest length.
@@ -646,7 +651,7 @@ fn parse_with(formula: &str, home: Option<&str>, cells: bool) -> ParseResult<Exp
     let mut lexer = Lexer { chars, pos: 0, _text: formula, home: home.map(str::to_string), cells };
     lexer.skip_space();
     if lexer.peek(0) == Some('=') { lexer.pos += 1; }
-    let mut p = Parser { lexer, tok: Tok::End, span: Span { start: 0, end: 0 }, depth: 0, operators: 0 };
+    let mut p = Parser { lexer, tok: Tok::End, span: Span { start: 0, end: 0 }, depth: 0, operators: 0, bound: Vec::new() };
     p.advance()?;
     if p.tok == Tok::End {
         return err("the formula is empty", 0, formula.chars().count());
@@ -808,6 +813,7 @@ impl Parser<'_> {
                     _ if name.eq_ignore_ascii_case("TRUE") => Ok(Expr { kind: ExprKind::Bool(true), span }),
                     _ if name.eq_ignore_ascii_case("FALSE") => Ok(Expr { kind: ExprKind::Bool(false), span }),
                     _ if looks_like_cell(&name) => err(format!("{name} needs its sheet name, e.g. Sheet1!{name}; refer to columns with [@column]"), span.start, span.end),
+                    _ if self.bound.contains(&name.to_lowercase()) => Ok(Expr { kind: ExprKind::Bound { name }, span }),
                     // A bare name is a table, as in spreadsheets; binding explains other uses.
                     _ => Ok(Expr { kind: ExprKind::Table { table: name }, span }),
                 }
@@ -820,6 +826,17 @@ impl Parser<'_> {
     }
 
     fn call(&mut self, name: String, name_span: Span) -> ParseResult<Expr> {
+        let around = self.bound.len();
+        let e = self.call_with(name, name_span);
+        self.bound.truncate(around);
+        e
+    }
+
+    /// `LET(name, value, …, result)` and `LAMBDA(name, …, result)` leave their names in
+    /// `bound`. LET's counts after its value, LAMBDA's at once.
+    fn call_with(&mut self, name: String, name_span: Span) -> ParseResult<Expr> {
+        let (lets, lambda) = (name.eq_ignore_ascii_case("LET"), name.eq_ignore_ascii_case("LAMBDA"));
+        let mut waits = None;
         self.advance()?; // (
         let mut args = Vec::new();
         if self.tok == Tok::RParen {
@@ -831,7 +848,17 @@ impl Parser<'_> {
             if matches!(self.tok, Tok::Comma | Tok::RParen) {
                 args.push(Expr { kind: ExprKind::Empty, span: Span { start: self.span.start, end: self.span.start } });
             } else {
-                args.push(self.comparison()?);
+                let word = match &self.tok { Tok::Ident(_) => Some(self.span), _ => None };
+                let mut e = self.comparison()?;
+                if let (true, true, true, ExprKind::Table { table }) = (lambda || (lets && args.len() % 2 == 0), self.tok == Tok::Comma, word == Some(e.span), &e.kind) {
+                    let name = table.clone();
+                    waits = Some(name.to_lowercase());
+                    e.kind = ExprKind::Bound { name };
+                }
+                args.push(e);
+            }
+            if lambda || args.len() % 2 == 0 {
+                self.bound.extend(waits.take());
             }
             match self.tok {
                 Tok::Comma => self.advance()?,
@@ -871,12 +898,23 @@ fn table_reference(table: &str, items: Vec<BracketItem>, span: Span) -> ParseRes
         [BracketItem::Column(a), BracketItem::To, BracketItem::Column(b)] => Ok(ExprKind::Columns { table: table.to_string(), first: a.clone(), last: b.clone() }),
         // This row of a named table: only meaningful for the formula's own table; checked when binding.
         [BracketItem::ThisRow, BracketItem::Column(c)] => Ok(ExprKind::Call {
-            name: "\u{0}THISROW".into(),
+            name: THIS_ROW.into(),
             args: vec![Expr { kind: ExprKind::Text(table.to_string()), span }, Expr { kind: ExprKind::Column { name: c.clone(), this_row: true }, span }],
         }),
+        // What the row of totals says under a column: only in formulas of sheet cells.
+        [BracketItem::Special(s), BracketItem::Column(c)] if s.eq_ignore_ascii_case("#totals") => Ok(ExprKind::Call {
+            name: TOTALS.into(),
+            args: vec![Expr { kind: ExprKind::TableColumn { table: table.to_string(), column: c.clone() }, span }],
+        }),
+        [BracketItem::Special(s)] if s.eq_ignore_ascii_case("#totals") => err(format!("{table}[#Totals] is a whole row; name one column of it, as in {table}[[#Totals],[column]]"), span.start, span.end),
         _ => special(&items, span),
     }
 }
+
+/// The call `Table[@column]` is read as.
+pub(crate) const THIS_ROW: &str = "\u{0}THISROW";
+/// The call `Table[[#Totals],[column]]` is read as.
+pub(crate) const TOTALS: &str = "\u{0}TOTALS";
 
 fn special(items: &[BracketItem], span: Span) -> ParseResult<ExprKind> {
     if let Some(BracketItem::Special(s)) = items.iter().find(|i| matches!(i, BracketItem::Special(_))) {
@@ -902,6 +940,7 @@ mod tests {
             ExprKind::Range(r) => format!("<{}>", r.text()),
             ExprKind::Columns { table, first, last } => format!("{table}[{first}..{last}]"),
             ExprKind::Opaque => "{}".into(),
+            ExprKind::Bound { name } => format!("~{name}"),
             ExprKind::Unary { op, expr } => format!("({op:?} {})", shape(expr)),
             ExprKind::Binary { op, left, right } => format!("({op:?} {} {})", shape(left), shape(right)),
             ExprKind::Call { name, args } => format!("{}({})", name.replace('\u{0}', ""), args.iter().map(shape).collect::<Vec<_>>().join(",")),
@@ -946,6 +985,11 @@ mod tests {
         // A bare name is a whole table, as in spreadsheets; so is Table[#Data].
         assert_eq!(p("=VLOOKUP(1,Customers,2,FALSE)"), "VLOOKUP(1,Customers[#Data],2,false)");
         assert_eq!(p("=Customers[#Data]"), "Customers[#Data]");
+        // LET and LAMBDA name values of their own, from where they are named on; what is in
+        // brackets is still the Table's.
+        assert_eq!(p("=LET(a,a,b,A+1,b*c)"), "LET(~a,a[#Data],~b,(Add ~A 1),(Mul ~b c[#Data]))");
+        assert_eq!(p("=MAP(t,LAMBDA(t,t+t[#Data]+t[c]+u))&t"), "(Concat MAP(t[#Data],LAMBDA(~t,(Add (Add (Add ~t t[#Data]) t[c]) u[#Data]))) t[#Data])");
+        assert_eq!(p("=LET(a,LET(b,1,b),b)"), "LET(~a,LET(~b,1,~b),b[#Data])");
         // Single sheet cells, with their sheet; `$` markers are kept for rewriting.
         assert_eq!(p("=[@a]*Settings!B2"), "(Mul [@a] <Settings!B2>)");
         assert_eq!(p("=settings!$b$2"), "<settings!$B$2>");

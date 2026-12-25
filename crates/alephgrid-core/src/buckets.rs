@@ -59,6 +59,21 @@ fn plan(n: u64, low: f64, high: f64, whole: bool, bins: Option<u32>, bin_size: O
     Ok(made)
 }
 
+/// The numbers in buckets, or `None` when there are none.
+pub(crate) fn count(values: &[f64], bins: Option<u32>, bin_size: Option<f64>) -> Result<Option<Buckets>> {
+    let (low, high) = values.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), v| (l.min(*v), h.max(*v)));
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let whole = values.iter().all(|v| v.fract() == 0.0);
+    let (from, size, count) = plan(values.len() as u64, low, high, whole, bins, bin_size)?;
+    let mut counts = vec![0u64; count as usize];
+    for v in values {
+        counts[((v - from) / size + 1e-9).floor().clamp(0.0, count - 1.0) as usize] += 1;
+    }
+    Ok(Some(Buckets { from, size, counts, low, high, whole }))
+}
+
 /// Refuse a number or a size of buckets that means nothing.
 pub(crate) fn check(bins: Option<u32>, bin_size: Option<f64>) -> Result<()> {
     if bins.is_some_and(|b| b == 0 || b > MAX_BUCKETS) {

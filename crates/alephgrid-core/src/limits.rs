@@ -64,6 +64,10 @@ pub const XLSX_MAX_RATIO: u64 = 100;
 pub const XLSX_MIN_ALLOWANCE: u64 = 16 << 20;
 /// Cells an .xlsx import may bring into sheets.
 pub const XLSX_MAX_CELLS: usize = 2_000_000;
+/// XML elements and attributes the parts of an imported .xlsx may hold in all. The reader builds
+/// a tree of each part, many times larger than its text when the elements are tiny. A cell with
+/// a formula, a style and a value takes about six.
+pub const XLSX_MAX_NODES: usize = 10 * XLSX_MAX_CELLS;
 
 /// The undo log (`steps.rs`) of people: at most this many steps, this many copied table rows and
 /// this many sheet cells in all. The steps used longest ago expire first; the newest always stays

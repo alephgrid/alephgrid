@@ -76,20 +76,23 @@ allows more. The server decides, not the agent.
 
 <sub>All pictures are recordings of the app with made-up data. Waiting time is cut. The agent here is a small script that speaks MCP.</sub>
 
+<!-- mcp-name: dev.alephgrid/alephgrid -->
 ## Quick start
 
-You need Rust 1.89 or newer and Node 20 or newer. The first build compiles DuckDB and takes
-several minutes.
+One command, on macOS and Linux (on Windows, use Docker or WSL). Nothing to build.
 
 ```sh
-git clone https://github.com/alephgrid/alephgrid && cd alephgrid
-(cd web && npm install && npm run build)
-cargo build --release
-./target/release/alephgrid            # opens http://127.0.0.1:7878
+npx alephgrid        # or: uvx alephgrid
 ```
 
-Choose **Sample: US flights** for 10 million rows to try. To let an agent in, open a workbook,
-choose **Connect agent**, and copy the command it shows. For Claude Code it looks like this:
+It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million rows to try. With Docker:
+
+```sh
+docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
+```
+
+To let an agent in, open a workbook, choose **Connect agent**, and copy the command it shows. For
+Claude Code it looks like this:
 
 ```sh
 claude mcp add --transport http alephgrid http://127.0.0.1:7878/mcp \
@@ -98,11 +101,14 @@ claude mcp add --transport http alephgrid http://127.0.0.1:7878/mcp \
 
 `alephgrid --help` lists every option. What an agent reads goes to its model provider, under that provider's terms.
 
-**The published release**, for macOS and Linux (on Windows, use Docker or WSL):
+**From source.** You need Rust 1.89 or newer and Node 20 or newer. The first build compiles DuckDB
+and takes several minutes.
 
 ```sh
-npx alephgrid        # or: uvx alephgrid
-docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
+git clone https://github.com/alephgrid/alephgrid && cd alephgrid
+(cd web && npm install && npm run build)
+cargo build --release
+./target/release/alephgrid            # opens http://127.0.0.1:7878
 ```
 
 ## How it is built
@@ -118,7 +124,7 @@ More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 - **Big tables:** scroll, sort, filter with counts, find and edit. Used with 20 million rows on a laptop with 8 GB of memory.
 - **Sheets:** formats, charts, merged cells, frozen panes, comments, XLSX and ODS in and out.
-- **Formulas:** 546 functions, checked by [2,395 test cases](docs/FORMULA_SCOREBOARD.md), and [your own](docs/FUNCTIONS.md) in formulas, SQL or Python.
+- **Formulas:** 561 functions, checked by [2,510 test cases](docs/FORMULA_SCOREBOARD.md), and [your own](docs/FUNCTIONS.md) in formulas, SQL or Python.
 - **Analysis:** summaries, pivots and charts without SQL, and a SQL workspace when you want one.
 - **Data:** files, connected Postgres and [MySQL](docs/MYSQL.md) tables, edits [sent back to Postgres](docs/SHEET_TOOLS.md#connected-tables) after you review them, and [ADBC drivers](docs/ADBC_AND_ARROW.md) that you allow.
 - **Agents:** [MCP tools](docs/MCP.md) to read and change a workbook, with undo, stop and a feed of every step.

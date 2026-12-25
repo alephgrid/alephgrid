@@ -8,7 +8,7 @@ known differences from Excel are in [FORMULA_GAPS.md](FORMULA_GAPS.md).
 
 ## The function catalog
 
-Choose **Formula help** (Shift+F3) in a workbook to search the catalog: 602 function names, with
+Choose **Function help** (Shift+F3) in a workbook to search the catalog: 612 function names, with
 categories, descriptions, signatures, examples, limitations and test evidence. Filters show
 names the engine recognizes and, for table formulas, only supported functions. Lists show at
 most 40 entries per page. Help is read-only and works with SQL turned off.
@@ -19,18 +19,18 @@ examples, so there is no second hand-maintained list.
 
 | What | Count |
 |---|---|
-| Names in the catalog | 602 |
-| Registered: the engine calculates them | 546 |
-| Not available: the engine knows the name and always answers with an error that says why, because the function needs the network or another program | 28 |
-| Not registered | 28 functions of other spreadsheet programs that no Excel function matches by name |
-| Reviewed signature, description and examples (44 P0 + 32 P1) | 76, offered by formula-bar autocomplete |
-| Not reviewed | 526, marked "Signature not yet reviewed" and not suggested |
+| Names in the catalog | 612 |
+| Registered: the engine calculates them | 561 |
+| Not available: the engine knows the name and always answers with an error that says why, because the function needs the network or another program | 26 |
+| Not registered | 25 functions of other spreadsheet programs that no Excel function matches by name |
+| Reviewed signature, description and examples (44 P0 + 46 P1) | 90, offered by formula-bar autocomplete |
+| Not reviewed | 522, marked "Signature not yet reviewed" and not suggested |
 | Supported in table formulas | 54, each with its modes and the tests that exercise it |
-| Verification cases | 351: 347 verified, 4 accepted gaps (P0 alone: 277 cases, 273 verified, 4 gaps) |
+| Verification cases | 379: 375 verified, 4 accepted gaps (P0 alone: 277 cases, 273 verified, 4 gaps) |
 
 **The scoreboard.** [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) checks every function the engine
 knows, reviewed or not, with one shared set of cases (`crates/alephgrid-core/data/function_cases.jsonl`).
-It is a separate set: its cases are not added to the 351 here. `cargo test -p alephgrid-core scoreboard`
+It is a separate set: its cases are not added to the 379 here. `cargo test -p alephgrid-core scoreboard`
 runs it, and `tools/scoreboard/render.py` writes the page.
 
 **Verification cases.** Each reviewed function has cases that pin one mode: exact and
@@ -41,7 +41,7 @@ matrix over typed inputs (a number, text `'2`, `TRUE`, an empty cell, `=NA()`, `
 a negative decimal and wildcard strings): how ranges and direct arguments treat text, logicals,
 blanks and errors. Every expected value comes from hand calculation or a documented Excel rule
 (the case's `oracle`), never from the engine's output. Each case runs through the real sheet
-adapter, before and after reopening a file-backed workbook. **Formula help** shows the cases
+adapter, before and after reopening a file-backed workbook. **Function help** shows the cases
 under **Mode evidence**, gaps included.
 
 A passing case certifies that input only. Binary-search cases use sorted input with unique
@@ -81,8 +81,9 @@ discards the draft and returns. Limits: picking works in the formula bar, not th
 editor; dragging is limited to the visible area (no auto-scroll); whole rows, whole columns and
 table references are typed, not picked.
 
-**Coloured references.** While the formula bar has focus, same-sheet references get coloured
-dashed outlines and matching text labels, so colour is never the only cue. At most 128 ranges
+**Coloured references.** While a formula is edited, same-sheet references get coloured
+dashed outlines and matching text labels, so colour is never the only cue. The text of each reference
+has the colour of its outline. At most 128 ranges
 are drawn, from visible grid geometry only; nothing is downloaded or evaluated for them.
 
 **Anchors.** Press **F4** with the caret on a reference, or with reference text selected, to cycle
@@ -101,7 +102,8 @@ deleting it leaves `#NAME?`. Each change is one undo step and survives reopening
 
 **Formula problems.** Before a formula is saved, the server parses it as the engine will store it
 (one missing final `)` is completed). A formula that does not parse is not saved: the draft
-stays, a message says what is wrong and at which character, and the caret moves there. Start
+stays where it was typed, in the cell or in the formula bar. A message beside it says what is wrong,
+and the caret moves there. Start
 with an apostrophe to enter the text as text. Input after a complete expression (`=1 2`) is an
 error.
 

@@ -821,6 +821,86 @@ async fn evidence_figures_and_exposure_govern_agent_changes() {
     server.stop().await;
 }
 
+/// Exposure budgets cannot be got round by what a change is made of or by when it is approved:
+/// a change counts in the window it is applied in, a move between keys counts for both, one with
+/// too many keys or a value that is not a number is past the budget, and a partial revert gives
+/// back only what it took back.
+#[tokio::test(flavor = "multi_thread")]
+async fn exposure_budgets_hold_whatever_the_change_is_made_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (a, _b, mut mcp) = setup(&server).await;
+    let mut ws = server.ws(&a).await;
+    ws.ok("create_table_from_query", json!({ "name": "stock", "sql": "SELECT * FROM (VALUES (1, 'A', 100.0::DOUBLE), (2, 'B', 100.0::DOUBLE)) v(id, place, qty)" })).await;
+    ws.ok("create_table_from_query", json!({ "name": "many", "sql": "SELECT i AS id, 'k' || i AS k, 1.0::DOUBLE AS price FROM range(1100) r(i)" })).await;
+    let (_, agents) = server.get("/api/agents").await;
+    let cid = agents.as_array().unwrap().iter().find(|c| c["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    let budget = |id: &str, table: &str, key: Option<&str>, expr: &str, limit: u32, days: u32| json!({ "id": id, "name": id, "workbook": a, "kind": if key.is_some() { "per_key" } else { "total" },
+        "table": table, "key": key, "expr": expr, "direction": "increase", "limit": limit, "window_days": days, "action": "refuse" });
+    let (status, set) = server.send(reqwest::Method::PUT, &format!("/api/agents/{cid}/exposure"), Some(json!({ "budgets": [
+        budget("total", "orders", None, "sum(coalesce(new.amount, 0) - coalesce(old.amount, 0))", 30, 1),
+        budget("place", "stock", Some("place"), "coalesce(new.qty, 0) - coalesce(old.qty, 0)", 8, 7),
+        budget("price", "many", Some("k"), "new.price - old.price", 5, 7),
+    ] }))).await;
+    assert_eq!(status, 200, "{set}");
+    let change = |sql: &str| json!({ "workbook": a, "sql": sql, "title": "A change" });
+    let decide = async |cs: &Value| {
+        let (status, v) = server.send(reqwest::Method::POST, &format!("/api/workbooks/{a}/changesets/{}/decide", cs["changeset"].as_str().unwrap()), Some(json!({ "approve": true }))).await;
+        assert_eq!((status, v["state"].as_str()), (200, Some("applied")), "{v}");
+    };
+    let used = async |id: &str| {
+        let (_, v) = server.get(&format!("/api/agents/{cid}/exposure")).await;
+        v["budgets"].as_array().unwrap().iter().find(|b| b["budget"]["id"] == id).unwrap()["used"].as_f64().unwrap()
+    };
+    let hours_ago = |cs: &Value, hours: u64| {
+        let at = alephgrid_server::auth::now_ms() - hours * 3_600_000;
+        server.state.auth.store.txn(|c| Ok(c.execute("UPDATE exposure_usage SET at_ms = ? WHERE changeset = ?", duckdb::params![at as i64, cs["changeset"].as_str().unwrap()])?)).unwrap();
+    };
+
+    // It waited for longer than the window: it still counts, and counts from its approval.
+    let add = "UPDATE orders SET amount = amount + 30 WHERE id = 2";
+    let first = mcp.tool("propose_sql_change", change(add)).await;
+    hours_ago(&first, 50);
+    assert_eq!(used("total").await, 30.0, "it waits");
+    let e = mcp.tool_error("propose_sql_change", change(add)).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    decide(&first).await;
+    assert_eq!(used("total").await, 30.0, "applied just now");
+    let e = mcp.tool_error("propose_sql_change", change(add)).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    hours_ago(&first, 25);
+    assert_eq!(used("total").await, 0.0, "applied before the window");
+
+    // A partial revert gives back what it took back: 15 of 20 here.
+    let two = mcp.tool("propose_sql_change", change("UPDATE orders SET amount = amount + CASE id WHEN 10 THEN 15 ELSE 5 END WHERE id IN (10, 12)")).await;
+    decide(&two).await;
+    assert_eq!(used("total").await, 20.0);
+    ws.ok("sql_change", json!({ "sql": "UPDATE orders SET amount = amount - 1 WHERE id = 12" })).await;
+    let at = format!("/api/workbooks/{a}/changesets/{}/revert", two["changeset"].as_str().unwrap());
+    let (status, plan) = server.get(&format!("{at}-plan")).await;
+    assert_eq!((status, plan["plan"]["conflicted"].as_u64()), (200, Some(1)), "{plan}");
+    let (status, v) = server.send(reqwest::Method::POST, &at, Some(json!({ "plan_digest": plan["plan"]["digest"] }))).await;
+    assert_eq!((status, v["state"].as_str()), (200, Some("partly_reverted")), "{v}");
+    assert_eq!(used("total").await, 5.0);
+
+    // Moved to another place and back, eight more each time: both places had both changes.
+    let there = mcp.tool("propose_sql_change", change("UPDATE stock SET place = 'T1', qty = qty + 8 WHERE id = 1")).await;
+    assert_eq!(there["exposure"][1]["used_after"], json!(8.0), "{there}");
+    decide(&there).await;
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE stock SET place = 'A', qty = qty + 8 WHERE id = 1")).await;
+    assert!(e.contains("exposure budget"), "{e}");
+    // Past the rows a proposal shows, where nothing else stops it.
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE many SET price = CASE id WHEN 199 THEN 'nan'::DOUBLE ELSE price + 1 END WHERE id < 200")).await;
+    assert!(e.contains("not a finite number"), "{e}");
+
+    // Each key moves by 1, but there are more keys than a budget follows.
+    let e = mcp.tool_error("propose_sql_change", change("UPDATE many SET price = price + 1")).await;
+    assert!(e.contains("more keys"), "{e}");
+    mcp.tool("propose_sql_change", change("UPDATE many SET price = price + 1 WHERE id < 1000")).await;
+    assert_eq!(used("price").await, 1.0);
+    server.stop().await;
+}
+
 /// Approval rules that match amounts: the largest amount among the rows a change touches is
 /// valued at proposal, so "two people for orders of 2,000 or more" routes each change by size,
 /// before or after it. A rule naming a column that is not there still applies (fail safe).

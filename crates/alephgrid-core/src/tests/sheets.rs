@@ -304,3 +304,39 @@ fn undo_moves_addresses_only_when_the_step_moved_them() {
     assert!(t.wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!(layout(&t.wb), now);
 }
+
+/// Entering formulas measures the sheet (walks its cells) a fixed number of times, however many
+/// formulas there are: once for each made a large paste slower the fuller the sheet was.
+#[test]
+fn entering_formulas_does_not_walk_the_sheet_for_each_of_them() {
+    let mut t = TempWb::new();
+    let sheet = numbered_sheet(&mut t.wb, 50);
+    t.wb.with_sheets(|s| s.create("Other")).unwrap();
+    let mut walks = |rows: u32, column: u32| {
+        let inputs: Vec<_> = (0..rows).map(|r| sheet_input(r, column, &format!("=A{}+1", r + 2))).collect();
+        let before = crate::sheets::MEASURED.with(|n| n.get());
+        t.wb.set_sheet_cells(sheet, &inputs).unwrap();
+        crate::sheets::MEASURED.with(|n| n.get()) - before
+    };
+    let (few, many) = (walks(2, 5), walks(400, 6));
+    assert_eq!(few, many, "sheets measured for 2 formulas and for 400");
+    assert_eq!(t.wb.sheets().fetch(sheet, 0, 1, 7).unwrap().rows[0][6].as_ref().unwrap().0, "1");
+}
+
+/// Every formula over a range asks how far the sheet goes. The engine answers from what it keeps:
+/// the number of walks over the sheet does not grow with the number of formulas.
+#[cfg(debug_assertions)]
+#[test]
+fn range_formulas_do_not_walk_the_sheet_each() {
+    use ironcalc::base::sheet_data::bounds_walks;
+    let mut t = TempWb::new();
+    let sheet = t.wb.with_sheets(|s| s.create("S")).unwrap().index;
+    let rows = 300u32;
+    let inputs: Vec<_> = (0..rows).flat_map(|r| [sheet_input(r, 0, &r.to_string()), sheet_input(r, 1, "1"), sheet_input(r, 2, &format!("=SUM(A{0}:B{0})", r + 1))]).collect();
+    t.wb.with_sheets(|s| s.set(sheet, &inputs)).unwrap();
+    let before = bounds_walks();
+    t.wb.with_sheets(|s| s.set(sheet, &[sheet_input(9, 0, "1000")])).unwrap();
+    let walks = bounds_walks() - before;
+    assert!(walks < 20, "one edit over {rows} formulas walked the sheet {walks} times");
+    assert_eq!(t.wb.sheets().fetch(sheet, 9, 1, 3).unwrap().rows[0][2].as_ref().unwrap().0, "1001");
+}

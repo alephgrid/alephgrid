@@ -47,7 +47,7 @@ as proof of scalar parity. The expected result remains an explicit product contr
 CARGO_INCREMENTAL=0 cargo test --workspace --lib tests::catalog -j 1
 ```
 
-All 351 catalog cases run (347 verified, 4 accepted gaps checked to still differ), alongside
+All 379 catalog cases run (375 verified, 4 accepted gaps checked to still differ), alongside
 dedicated regressions and a 23-case boundary suite checked before and after reopening. The added XLOOKUP support covers
 one-dimensional inline lookup arrays and equally shaped inline/range results. Since
 23 December 2026 it also returns whole rows or columns of the return range
@@ -135,7 +135,13 @@ arguments as their defaults since 23 December 2026, and the cases are verified.
 
 [FORMULA_SCOREBOARD.md](FORMULA_SCOREBOARD.md) lists them with every disputed case.
 
-- **Intersection by a space**, as in `=AREAS(B2:D4 B2)`: the formula reader has no such operator.
+- **Intersection by a space**, as in `=SUM(A1:B3 B2:C4)`, works between cells of sheets since 24 December
+  2026. Over the columns of a Table it gives an error.
+- **ECMA.CEILING** with a negative number: the published pages do not agree on it, so that case is
+  disputed. Positive numbers are verified.
+- **SPARKLINE**: no published reference says what the value of a drawing is. Here it is empty text, and
+  its cases are disputed. The drawing has its own tests.
+- **SHEET and SHEETS** count the sheets you can see or unhide, not the ones Alephgrid keeps for itself.
 - **PRICE and YIELD with basis 3** differ a little from a calculation by the actual days to the next
   coupon: 104.051 instead of 104.065 in the case. The sources disagree, so the cases are disputed.
 - **FORECAST.ETS** is checked on clean series and on its errors. For noisy series, other programs do

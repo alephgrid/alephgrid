@@ -2,7 +2,7 @@
 // reach the server as one step each and show in the grid; tables do not offer them.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, choose, menuCommand } from "./server";
+import { Server, choose, menuCommand, menuItem } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -61,12 +61,15 @@ test("format a sheet range from the toolbar and the keyboard", async ({ page }) 
   await menuCommand(page, "Format", /^Clear formatting/);
   await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 2 })).styles?.length ?? 0).toBe(0);
   await expect.poll(() => shown(page, 0, 0)).toBe("0.25");
-  // A Table's columns take a number format; bold and colours are for ordinary cells.
+  // A Table's columns take formats for the whole column; borders are for ordinary cells.
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT 1 AS x" });
   await page.reload();
   await page.getByRole("tab", { name: /^t/ }).click();
   await expect(bar.getByRole("button", { name: /^Number format/ })).toBeEnabled();
-  await expect(bar.getByRole("button", { name: "Bold" })).toBeDisabled();
+  await expect(bar.getByRole("button", { name: "Bold" })).toBeEnabled();
+  // Beside the Table's own tools the row is short: Borders may wait in the panel.
+  await page.getByRole("button", { name: "More tools", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Borders", exact: true })).toBeDisabled();
   ws.close();
 });
 
@@ -84,20 +87,20 @@ test("S.03: the cell menu inserts, deletes, clears and formats", async ({ page }
     return page.getByRole("menu", { name: "Cell actions" });
   };
   let menu = await cell();
-  for (const item of ["Cut", "Copy", "Paste", "Paste special…", "Insert row above", "Insert column left", "Delete row", "Delete column", "Clear contents", "Clear formatting"]) {
+  for (const item of ["Cut", "Copy", "Paste", "Paste special…", "Insert", "Delete", "Clear contents"]) {
     await expect(menu.getByRole("menuitem", { name: new RegExp(`^${item.replace(".", "\\.")}`) }).first()).toBeVisible();
   }
-  await menu.getByRole("menuitem", { name: "Insert row above" }).click();
+  await (await menuItem(page, "Insert row above")).click();
   await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 3, column_count: 1 })).rows.map((r: unknown[]) => (r[0] as string[] | null)?.[0] ?? null)).toEqual([null, "a", "b"]);
   // Rows are picked as the page shows them: wait until it shows the new row (a change
   // picked from the rows as they were is refused, since they have moved).
   await expect.poll(() => shown(page, 0, 0)).toBe("");
   menu = await cell();
-  await menu.getByRole("menuitem", { name: "Delete row" }).click();
+  await (await menuItem(page, "Delete row")).click();
   await expect.poll(async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 2, column_count: 1 })).rows.map((r: unknown[]) => (r[0] as string[] | null)?.[0] ?? null)).toEqual(["a", "b"]);
   await expect.poll(() => shown(page, 0, 0)).toBe("a");
   menu = await cell();
-  await menu.getByRole("menuitem", { name: "Clear contents" }).click();
+  await (await menuItem(page, "Clear contents")).click();
   await expect.poll(() => shown(page, 0, 0)).toBe("");
   ws.close();
 });
@@ -143,7 +146,7 @@ test("S.11: comment on a cell, see a collaborator's reply, resolve, and follow a
   await expect.poll(() => shown(page, 0, 0)).toBe("total");
   const box = (await page.locator(".grid-scroller").boundingBox())!;
   await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
-  await page.getByRole("menuitem", { name: /^Add comment/ }).click();
+  await (await menuItem(page, /^Add comment/)).click();
   await page.getByRole("dialog", { name: "Comment on A1" }).getByRole("textbox", { name: "Comment" }).fill("Is this the final total?");
   await page.getByRole("dialog", { name: "Comment on A1" }).getByRole("button", { name: "Comment" }).click();
   const pane = page.getByRole("complementary", { name: "Comments" });
@@ -157,7 +160,7 @@ test("S.11: comment on a cell, see a collaborator's reply, resolve, and follow a
   await expect(thread).toContainText("Resolved");
   // A row inserted above moves the thread to A2.
   await page.mouse.click(box.x + 90, box.y + 44, { button: "right" });
-  await page.getByRole("menuitem", { name: "Insert row above" }).click();
+  await (await menuItem(page, "Insert row above")).click();
   await expect(pane.getByRole("region", { name: "Comment on A2" })).toBeVisible();
   expect((await ws.call("comments", { sheet: 0 })).every((c: { row: number }) => c.row === 1)).toBe(true);
   ws.close();
@@ -172,7 +175,7 @@ test("S.08: zoom scales the grid, keeps clicks on the right cell, and is remembe
   const menus = page.getByRole("navigation", { name: "Workbook menus" });
   for (let i = 0; i < 5; i++) {
     await menus.getByRole("button", { name: "View", exact: true }).click();
-    await page.getByRole("menuitem", { name: /^Zoom in/ }).click();
+    await (await menuItem(page, /^Zoom in/)).click();
   }
   // At 150% every grid unit is 1.5 screen pixels: this point is column B, row 2 only if
   // clicks are mapped back through the zoom (unzoomed it would be about column D, row 3).
@@ -183,7 +186,7 @@ test("S.08: zoom scales the grid, keeps clicks on the right cell, and is remembe
   await page.reload();
   await page.getByRole("tab", { name: /^S/ }).click();
   await menus.getByRole("button", { name: "View", exact: true }).click();
-  await expect(page.getByRole("menuitem", { name: /^Zoom in/ })).toContainText("150%");
+  await expect(await menuItem(page, /^Zoom in/)).toContainText("150%");
   ws.close();
 });
 
@@ -274,7 +277,11 @@ test("S.10: a validation rule refuses a value; a colour rule fills matching cell
   await page.keyboard.press("ArrowRight");
   await bar.fill("maybe");
   await bar.press("Enter");
-  await expect(page.getByText(/must be one of yes, no/)).toBeVisible();
+  // Said at once, over the cell, with what was typed still at hand.
+  const said = page.getByRole("alertdialog", { name: "Value not allowed" });
+  await expect(said).toContainText("“maybe” is not allowed in B1. Use yes or no.");
+  await said.getByRole("button", { name: "Cancel" }).click();
+  await expect(bar).toHaveValue("");
   const cells = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 2 });
   expect(JSON.stringify(cells.rows)).not.toContain("maybe");
   expect((await ws.call("sheet_rules", { sheet: 0 })).colors.length).toBe(1);
@@ -291,13 +298,16 @@ test("S.10: a validation rule refuses a value; a colour rule fills matching cell
   // The panel lists the rules; deleting one removes it from the workbook.
   const menus = page.getByRole("navigation", { name: "Workbook menus" });
   await menus.getByRole("button", { name: "Format", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Color rules…" }).click();
-  const panel = page.getByRole("complementary", { name: "Cell rules" });
+  await page.getByRole("menuitem", { name: "Conditional formatting…" }).click();
+  // One panel, called by the tab that is open.
+  const panel = page.locator('[data-panel="rules"]');
+  await expect(page.getByRole("complementary", { name: "Conditional formatting" })).toBeVisible();
   await expect(panel.getByRole("listitem")).toHaveCount(1);
   await expect(panel.getByRole("listitem")).toContainText("A1:A5");
-  await panel.getByRole("button", { name: "Values", exact: true }).click();
+  await panel.getByRole("button", { name: "Validation", exact: true }).click();
+  await expect(page.getByRole("complementary", { name: "Data validation" })).toBeVisible();
   await expect(panel.getByRole("listitem")).toContainText("yes, no");
-  await panel.getByRole("button", { name: "Colors", exact: true }).click();
+  await panel.getByRole("button", { name: "Formatting", exact: true }).click();
   await panel.getByRole("button", { name: "Delete the rule on A1:A5" }).click();
   await expect(panel.getByRole("listitem")).toHaveCount(0);
   await expect.poll(async () => (await ws.call("sheet_rules", { sheet: 0 })).colors.length).toBe(0);
@@ -332,7 +342,7 @@ test("S.05: rows and columns resize by dragging, hide and unhide, freeze, and ar
   await expect(page.locator(".cell-ref")).toContainText("A2");
   // Hide row 2 from the cell menu: the keyboard skips it.
   await page.mouse.click(box.x + rhw + 30, box.y + header + 48 + 12, { button: "right" });
-  await page.getByRole("menuitem", { name: "Hide row", exact: true }).click();
+  await (await menuItem(page, /^Hide row/)).click();
   await expect.poll(() => line("rows", 1)).toEqual({ index: 1, size: 24, hidden: true });
   await expect.poll(() => shown(page, 1, 0)).toBe("r3");
   // Freeze two rows from the View menu.
@@ -340,7 +350,7 @@ test("S.05: rows and columns resize by dragging, hide and unhide, freeze, and ar
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowDown");
   await menus.getByRole("button", { name: "View", exact: true }).click();
-  await page.getByRole("menuitem", { name: /^Freeze rows 1–3/ }).click();
+  await (await menuItem(page, /^Freeze rows 1–3/)).click();
   await expect.poll(async () => (await ws.call("sheet_layout", { sheet: 0 })).frozen_rows).toBe(3);
   // Everything is kept with the workbook: reload and the sizes are back.
   await page.reload();
@@ -353,7 +363,7 @@ test("S.05: rows and columns resize by dragging, hide and unhide, freeze, and ar
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("Shift+ArrowDown");
   await page.mouse.click(box.x + rhw + 30, box.y + header + 10, { button: "right" });
-  await page.getByRole("menuitem", { name: /^Unhide rows/ }).click();
+  await (await menuItem(page, /^Unhide rows/)).click();
   await expect.poll(async () => (await ws.call("sheet_layout", { sheet: 0 })).rows.some((r: { hidden: boolean }) => r.hidden)).toBe(false);
   ws.close();
 });
@@ -406,7 +416,7 @@ test("S.05: merge and centre a range; a click inside selects the merged cell", a
   await page.keyboard.press("Shift+ArrowRight");
   const menus = page.getByRole("navigation", { name: "Workbook menus" });
   await menus.getByRole("button", { name: "Format", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Merge and center" }).click();
+  await (await menuItem(page, "Merge and center")).click();
   await expect.poll(async () => (await ws.call("sheet_layout", { sheet: 0 })).merged).toEqual([{ row: 0, column: 0, rows: 1, columns: 3 }]);
   // The page knows the merge once the keyboard leaves A1 from the merge's far edge.
   await expect.poll(async () => {

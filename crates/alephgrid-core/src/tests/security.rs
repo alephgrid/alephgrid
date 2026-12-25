@@ -424,7 +424,7 @@ fn replace_in_sheets_handles_characters_whose_lowercase_changes_length() {
     let mut s = crate::sheets::Sheets::from_bytes(None).unwrap();
     s.create("S").unwrap();
     s.set(0, &[sheet_input(0, 0, "İẞ"), sheet_input(1, 0, "\u{212A}elvin KELVIN")]).unwrap();
-    let q = |text: &str| crate::sheets::SheetSearch { text: text.into(), match_case: false, whole: false, formulas: false };
+    let q = |text: &str| crate::sheets::SheetSearch { text: text.into(), match_case: false, whole: false, formulas: false, ..Default::default() };
     let shown = |s: &crate::sheets::Sheets, r: u32| s.fetch(0, r, 1, 1).unwrap().rows[0].first().cloned().flatten().map(|x| x.0);
     // The combining dot is only part of İ's lowercase form: no whole character matches it.
     assert_eq!(s.replace_all(0, &q("\u{307}"), "x").unwrap(), 0);

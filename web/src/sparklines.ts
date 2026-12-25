@@ -2,7 +2,7 @@
 // makes them.
 import type { Rpc } from "./api";
 import type { CellArea, DrawnSparkline, SparkKind } from "./protocol";
-import { formDialog, refusal } from "./ui";
+import { formDialog, refusal, wrong } from "./ui";
 import { areaText } from "./shell/rulespanel";
 
 /** Draw one inside a cell's box. Direction, not colour, tells wins from losses. */
@@ -45,7 +45,8 @@ export class Sparklines {
   private at = new Map<string, DrawnSparkline>();
   private seq = 0;
   get(r: number, c: number): DrawnSparkline | undefined { return this.at.get(`${r}:${c}`); }
-  within(a: CellArea): boolean { return [...this.at.values()].some((s) => s.row >= a.row && s.row < a.row + a.rows && s.column >= a.column && s.column < a.column + a.columns); }
+  /** Whether some were put there by hand; one of a formula goes when the formula does. */
+  within(a: CellArea): boolean { return [...this.at.values()].some((s) => !s.formula && s.row >= a.row && s.row < a.row + a.rows && s.column >= a.column && s.column < a.column + a.columns); }
   get any(): boolean { return this.at.size > 0; }
   clear(): void { this.seq++; this.at.clear(); }
   async load(rpc: Rpc, sheet: number): Promise<boolean> {
@@ -57,20 +58,37 @@ export class Sparklines {
   }
 }
 
+type Holds = (r: number, c: number) => "empty" | "text" | "number";
+
+/** Empty cells are where the sparklines go: the nearest numbers to their left are drawn. */
+function leftOf(a: CellArea, holds: Holds): CellArea | null {
+  if (a.columns !== 1 || a.rows > 200) return null;
+  const rows = Array.from({ length: a.rows }, (_, i) => a.row + i);
+  if (!rows.every((r) => holds(r, a.column) === "empty")) return null;
+  const numbers = (c: number) => c >= 0 && rows.some((r) => holds(r, c) === "number");
+  let end = a.column - 1;
+  while (end >= 0 && end > a.column - 20 && !numbers(end)) end--;
+  if (!numbers(end)) return null;
+  let start = end;
+  while (numbers(start - 1)) start--;
+  return { row: a.row, column: start, rows: a.rows, columns: end - start + 1 };
+}
+
 /** Where to draw what is selected: right of rows of numbers, below one column. */
 export function suggest(a: CellArea): CellArea {
   return a.columns === 1 && a.rows > 1 ? { row: a.row + a.rows, column: a.column, rows: 1, columns: 1 } : { row: a.row, column: a.column + a.columns, rows: a.rows, columns: 1 };
 }
 
-export async function sparklineDialog(rpc: Rpc, sheet: number, selected: CellArea, old: DrawnSparkline | undefined, read: (text: string) => CellArea | null): Promise<boolean> {
-  const into = old ? { row: old.row, column: old.column, rows: 1, columns: 1 } : suggest(selected);
+export async function sparklineDialog(rpc: Rpc, sheet: number, selected: CellArea, old: DrawnSparkline | undefined, read: (text: string) => CellArea | null, pick: (label: string) => (now: string) => Promise<string | null>, holds: Holds): Promise<boolean> {
+  const left = old ? null : leftOf(selected, holds);
+  const into = old ? { row: old.row, column: old.column, rows: 1, columns: 1 } : left ? selected : suggest(selected);
   const v = await formDialog(old ? "Change sparkline" : "Insert sparklines", [
     { name: "kind", label: "Type", type: "select", value: old?.kind ?? "line", options: [{ value: "line", label: "Line" }, { value: "bars", label: "Bars" }, { value: "win_loss", label: "Wins and losses" }] },
-    { name: "data", label: "Data", value: areaText(old?.data ?? selected), hint: "Cells of this sheet. Each row gets a sparkline of its own." },
-    { name: "into", label: "Put in", value: areaText(into) },
+    { name: "data", label: "Data range", value: areaText(old?.data ?? left ?? selected), hint: "Each row gets a sparkline of its own.", pick: pick("Data range") },
+    { name: "into", label: "Place result in", value: areaText(into), pick: pick("Place result in") },
   ], old ? "Save" : "Insert", (x) => {
     const data = read(x.data), at = read(x.into);
-    if (!data || !at) return "Write cells of this sheet, as in B2:E9";
+    if (!data || !at) return wrong(data ? "into" : "data", "Enter cells of this sheet, as in B2:E9.");
     return refusal(() => rpc.call("sheet_sparklines_set", { sheet, into: at, data, kind: x.kind as SparkKind }));
   }, { parts: [], ...(old ? { other: { label: "Delete", run: () => refusal(() => rpc.call("sheet_sparklines_set", { sheet, into })) } } : {}) });
   return !!v;

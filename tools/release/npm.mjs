@@ -72,7 +72,9 @@ copyFileSync(join(root, "npm-launcher", "README.md"), join(main, "README.md"));
 writeFileSync(join(main, "package.json"), JSON.stringify({
   name: "alephgrid", ...common,
   description: "Open-source spreadsheet for data that doesn't fit in a spreadsheet: tens of millions of rows, Excel formulas, SQL when you want it.",
-  keywords: ["spreadsheet", "duckdb", "big-data", "sql", "excel", "csv", "parquet", "self-hosted"],
+  keywords: ["spreadsheet", "duckdb", "big-data", "sql", "excel", "csv", "parquet", "self-hosted", "mcp", "mcp-server"],
+  // The MCP registry checks this name before it lists the package as a way to install the server.
+  mcpName: "dev.alephgrid/alephgrid",
   bin: { alephgrid: "bin/alephgrid.js" },
   files: ["bin/alephgrid.js", "LICENSE", "README.md"],
   engines: { node: ">=18" },

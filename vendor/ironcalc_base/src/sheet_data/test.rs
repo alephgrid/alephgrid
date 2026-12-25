@@ -401,3 +401,62 @@ fn equality_is_about_cells_not_about_chunks() {
     b.set_cell(1, 2, number(1.0));
     assert_ne!(a, b);
 }
+
+/// The bounds by going over every cell.
+fn walked(data: &SheetData) -> Option<(i32, i32, i32, i32)> {
+    let cells: Vec<(i32, i32)> = data.cells().map(|(r, c, _)| (r, c)).collect();
+    Some((
+        cells.iter().map(|c| c.0).min()?,
+        cells.iter().map(|c| c.0).max()?,
+        cells.iter().map(|c| c.1).min()?,
+        cells.iter().map(|c| c.1).max()?,
+    ))
+}
+
+#[test]
+fn bounds_follow_every_change() {
+    let mut data = SheetData::new();
+    let mut seed = 7u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        ((seed >> 16) % n) as i32
+    };
+    for step in 0..6000 {
+        // Rows on both sides of a chunk, few enough that edges are hit often.
+        let (row, column) = (1020 + next(9), 1 + next(7));
+        match next(10) {
+            0..=3 => {
+                data.set_cell(row, column, number(1.0));
+            }
+            4..=7 => {
+                data.remove_cell(row, column);
+            }
+            8 => data.remove_row(row),
+            _ => data.set_row(row, (0..next(3)).map(|i| (column + i, number(2.0)))),
+        }
+        // Not after every change, so that some are made with nothing known.
+        if next(3) > 0 {
+            let kept = data
+                .bounds()
+                .map(|b| (b.min_row, b.max_row, b.min_column, b.max_column));
+            assert_eq!(kept, walked(&data), "after change {step}");
+        }
+    }
+    data.set_cell(0, 1, number(1.0));
+    data.set_cell(LAST_ROW + 1, 1, number(1.0));
+    let kept = data
+        .bounds()
+        .map(|b| (b.min_row, b.max_row, b.min_column, b.max_column));
+    assert_eq!(kept, walked(&data));
+}
+
+#[test]
+fn bounds_are_not_saved() {
+    let mut data = SheetData::new();
+    data.set_cell(3, 4, number(1.0));
+    let before = bitcode::encode(&data);
+    data.bounds();
+    assert_eq!(bitcode::encode(&data), before);
+    let read: SheetData = bitcode::decode(&before).unwrap();
+    assert_eq!(read.bounds(), data.bounds());
+}

@@ -174,6 +174,28 @@ pub struct PythonRuntime {
     pub started: AtomicU64,
 }
 
+/// In a child between fork and exec: mark every descriptor above 2 close-on-exec. The engine
+/// opens the files it reads (a running import's, of any workbook) without that mark, and a
+/// worker must not get them. Marked, not closed: the parent learns of a failed exec through one.
+/// Only async-signal-safe calls.
+unsafe fn keep_only_stdio() {
+    // One call for all of them (Linux 5.11).
+    #[cfg(target_os = "linux")]
+    if libc::syscall(libc::SYS_close_range, 3 as libc::c_uint, libc::c_uint::MAX, libc::CLOSE_RANGE_CLOEXEC) == 0 {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let top = libc::getdtablesize();
+    #[cfg(not(target_os = "macos"))]
+    let top = libc::sysconf(libc::_SC_OPEN_MAX).clamp(256, 1 << 20) as libc::c_int;
+    for fd in 3..top {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags != -1 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
 fn failure(kind: WorkerFailureKind, message: impl Into<String>) -> WorkerFailure {
     WorkerFailure { kind, message: message.into() }
 }
@@ -280,6 +302,7 @@ impl PythonRuntime {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
+                keep_only_stdio();
                 let set_both = |resource, soft: u64, hard: u64| {
                     let lim = libc::rlimit { rlim_cur: soft as libc::rlim_t, rlim_max: hard as libc::rlim_t };
                     libc::setrlimit(resource, &lim);
@@ -560,5 +583,38 @@ mod cpu_limit_tests {
         assert!(!super::cpu_limit_hit(&std::process::ExitStatus::from_raw(1 << 8)));
         assert!(!super::cpu_limit_hit(&std::process::ExitStatus::from_raw((128 + libc::SIGKILL) << 8)));
         assert!(!super::cpu_limit_hit(&std::process::ExitStatus::from_raw(libc::SIGKILL)));
+    }
+}
+
+#[cfg(test)]
+mod descriptor_tests {
+    /// A worker gets no file the server has open, however it was opened. Without
+    /// `keep_only_stdio` the shell below reads the file.
+    #[test]
+    fn a_worker_inherits_no_open_file() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other-space.csv");
+        std::fs::write(&path, "secret\n").unwrap();
+        // As DuckDB opens a file it only reads: without the close-on-exec mark.
+        let file = std::fs::File::open(&path).unwrap();
+        let fd = file.as_raw_fd();
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        let run = |keep: bool| {
+            let mut c = std::process::Command::new("/bin/sh");
+            c.arg("-c").arg(format!("cat /dev/fd/{fd} 2>/dev/null; echo done"));
+            if keep {
+                unsafe {
+                    c.pre_exec(|| {
+                        super::keep_only_stdio();
+                        Ok(())
+                    })
+                };
+            }
+            String::from_utf8(c.output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(run(true), "done\n");
+        assert_eq!(run(false), "secret\ndone\n", "the test's file can be inherited");
     }
 }

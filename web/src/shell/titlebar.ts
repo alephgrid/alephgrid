@@ -24,8 +24,8 @@ export function titlebar(p: TitlebarParts): HTMLElement {
     el("div", { class: "appbar-name" }, p.title, ...p.status),
     p.menubar,
     el("div", { class: "spacer" }),
-    el("button", { class: "command-search", type: "button", title: "Search all commands (⌘K)", "aria-keyshortcuts": "Meta+K Control+K", onclick: p.commands },
-      icon("search"), el("span", { class: "command-search-label" }, "Search commands"), el("kbd", { "aria-hidden": "true" }, "⌘K")),
+    el("button", { class: "command-search", type: "button", title: "Search all commands (⇧⌘K)", "aria-keyshortcuts": "Meta+Shift+K Control+Shift+K", onclick: p.commands },
+      icon("search"), el("span", { class: "command-search-label" }, "Search commands"), el("kbd", { "aria-hidden": "true" }, "⇧⌘K")),
     ...p.actions);
 }
 

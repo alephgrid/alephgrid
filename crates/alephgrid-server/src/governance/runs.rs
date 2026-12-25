@@ -223,6 +223,25 @@ pub fn has_text(v: &Value) -> bool {
     }
 }
 
+/// Whether a value holds text, at any depth, that is not part of `own` (what the agent wrote
+/// itself), or a key that is a sentence.
+pub fn has_foreign_text(v: &Value, own: &Value) -> bool {
+    fn foreign(v: &Value, known: &[String]) -> bool {
+        match v {
+            Value::String(s) => is_text(s) && {
+                let s = squeezed(s);
+                !known.iter().any(|k| k.contains(&s))
+            },
+            Value::Array(a) => a.iter().any(|v| foreign(v, known)),
+            Value::Object(o) => o.iter().any(|(k, v)| is_sentence(k) || foreign(v, known)),
+            _ => false,
+        }
+    }
+    let mut known = Vec::new();
+    texts(own, &mut known);
+    foreign(v, &known)
+}
+
 /// Whether any name in `v`, at any depth, is a sentence ([`is_sentence`]).
 pub fn has_sentence(v: &Value) -> bool {
     match v {

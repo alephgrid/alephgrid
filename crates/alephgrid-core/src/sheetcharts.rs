@@ -1,8 +1,8 @@
 //! S.09: charts placed on a sheet. Each chart reads a cell range of its sheet (first column
 //! the categories, first row the series names) and sits over the grid at an anchor cell
 //! with a size in grid pixels. Charts are kept per sheet (by its stable id) in the workbook;
-//! their values are always read from the cells, so they follow every edit. XLSX files do not
-//! carry them (the compatibility list says so).
+//! their values are always read from the cells, so they follow every edit. XLSX files carry
+//! the kinds the format has (`xlsxparts/charts.rs`); the compatibility list names the others.
 //!
 //! A chart may read a grouped Table instead of cells (`source`): the client then asks for the
 //! report the source describes. Like every chart, it is kept as a setting of its sheet, so the
@@ -12,11 +12,13 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::chartstyle::{ErrorBars, LabelPart, LabelPlace, Trend};
 use crate::sheets::CellArea;
 use crate::workbook::Workbook;
 
 /// Kinds a sheet chart can be drawn as.
-pub const CHART_KINDS: &[&str] = &["column", "bar", "line", "area", "scatter", "pie", "combo", "histogram"];
+pub const CHART_KINDS: &[&str] = &["column", "bar", "line", "area", "scatter", "pie", "combo", "histogram",
+    "waterfall", "funnel", "treemap", "sunburst", "radar", "bubble", "stock", "box", "pareto", "gauge"];
 /// Charts per sheet.
 pub const MAX_SHEET_CHARTS: usize = 50;
 /// Rows of data a chart reads (categories).
@@ -46,6 +48,15 @@ pub struct SheetChart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub source: Option<ChartSource>,
+    /// The sheet (its stable id) whose cells `data` names, when it is another one than the
+    /// chart stands on: a chart that was moved still reads its own cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub data_sheet: Option<u32>,
+    /// The chart fills its sheet, in place of standing over the cells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub fill: Option<bool>,
 }
 
 /// How a chart draws its data.
@@ -105,6 +116,60 @@ pub struct ChartOptions {
     pub bins: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bin_size: Option<f64>,
+    /// Trendlines, each of one series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trends: Option<Vec<Trend>>,
+    /// Error bars, by series.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub errors: Option<Vec<ErrorBars>>,
+    /// What data labels say, in this order. Left out, the value (a pie: the percent).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_show: Option<Vec<LabelPart>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_place: Option<LabelPlace>,
+    /// The number format of the labels, as cells have it: `#,##0.0`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_format: Option<String>,
+    /// The lines across the plot from the value axis (shown when left out), those from the
+    /// category axis, and finer ones between the steps of the value axis (hidden when left out).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_value: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_category: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grid_minor: Option<bool>,
+    /// Logarithmic horizontal axis (scatter and bubble), and right axis.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_x: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right_log: Option<bool>,
+    /// Colours of the series, or of the slices of a pie, by position: `theme:0` to `theme:19`, `#RRGGBB`, or empty for the
+    /// usual one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub colors: Option<Vec<String>>,
+    /// A pie with a hole, in percent of its width: a doughnut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hole: Option<u32>,
+    /// Lines curve through their points, and show a mark on each.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smooth: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub markers: Option<bool>,
+    /// Waterfall: categories that are totals and stand on zero, by position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totals: Option<Vec<u32>>,
+    /// Treemap and sunburst: how many of the first columns are levels. Left out, those that hold
+    /// words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub levels: Option<u32>,
+    /// Gauge: the value to reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target: Option<f64>,
+    /// Box: mark the mean, and show single far values. Both are shown when left out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outliers: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
@@ -123,10 +188,12 @@ pub enum LegendPlace {
     Right,
     Bottom,
     None,
+    Left,
 }
 
 /// Grouped records of a Table, as a report reads them (`reports.rs`). A histogram names the
-/// column it counts as its only group and has no measures (`buckets.rs`).
+/// column it counts as its only group and has no measures (`buckets.rs`); box, scatter and
+/// bubble charts without measures read single records too (`chartdata.rs`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ChartSource {
@@ -138,7 +205,7 @@ pub struct ChartSource {
 }
 
 impl ChartOptions {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if [&self.subtitle, &self.unit, &self.right_unit].into_iter().flatten().any(|t| t.chars().count() > 200) {
             bail!("a chart's subtitle and units take at most 200 characters");
         }
@@ -151,6 +218,7 @@ impl ChartOptions {
         if self.names.as_ref().is_some_and(|n| n.len() >= MAX_CHART_COLUMNS as usize || n.iter().any(|t| t.chars().count() > 200)) {
             bail!("a series name takes at most 200 characters");
         }
+        crate::chartstyle::check(self)?;
         crate::buckets::check(self.bins, self.bin_size)
     }
 }
@@ -166,9 +234,9 @@ impl SheetChart {
         if self.title.chars().count() > 200 {
             bail!("a chart title takes at most 200 characters");
         }
-        if self.kind == "histogram" {
+        if self.kind == "histogram" || self.kind == "box" {
             if self.data.rows < 2 || self.data.columns < 1 {
-                bail!("a histogram reads at least two rows of a column");
+                bail!("a histogram and a box chart read at least two rows of a column");
             }
         } else if self.data.rows < 2 || self.data.columns < 2 {
             bail!("a chart reads at least two rows and two columns (categories and a series)");
@@ -246,7 +314,7 @@ impl Workbook {
         if charts.len() > MAX_SHEET_CHARTS {
             bail!("a sheet holds at most {MAX_SHEET_CHARTS} charts");
         }
-        self.expect_unlocked(sheet)?;
+        self.expect_objects_open(sheet)?;
         let mut ids = std::collections::HashSet::new();
         for c in &charts {
             c.check()?;
@@ -260,10 +328,8 @@ impl Workbook {
         for c in charts.iter().filter(|c| c.source.is_some()) {
             if !before.iter().any(|b| b.chart == c.chart && b.source == c.source && b.kind == c.kind) {
                 let s = c.source.as_ref().expect("filtered");
-                if c.kind == "histogram" {
-                    // It counts the numbers of the one column it names.
-                    let [column] = s.groups.as_slice() else { bail!("a histogram of a table counts one column") };
-                    crate::buckets::numbers_sql(&self.db(), &s.table, column, &s.filters)?;
+                if c.kind == "histogram" || (s.measures.is_empty() && crate::chartdata::RECORD_KINDS.contains(&c.kind.as_str())) {
+                    crate::chartdata::check_source(&self.db(), &c.kind, s)?;
                     continue;
                 }
                 if s.groups.is_empty() {
@@ -275,6 +341,30 @@ impl Workbook {
         let id = { let s = self.sheets(); s.info(sheet)?; s.sheet_id(sheet)? };
         let json = serde_json::to_string(&charts)?;
         self.mutating("set_sheet_charts", None, |wb| wb.set_sheet_setting(id, "charts", &key(id), &json))
+    }
+
+    /// Move a chart to another sheet, where it goes on reading the cells it reads now. With
+    /// `fill` it takes the whole sheet; otherwise it stands right of what is there.
+    pub fn move_chart(&mut self, sheet: u32, chart: &str, to: u32, fill: bool) -> Result<()> {
+        let mut from = self.sheet_charts(sheet)?;
+        let at = from.iter().position(|c| c.chart == chart).ok_or_else(|| anyhow::anyhow!("this sheet has no chart {chart:?}"))?;
+        if sheet == to {
+            bail!("the chart is on this sheet already");
+        }
+        let (home, target, used) = { let s = self.sheets(); (s.sheet_id(sheet)?, s.sheet_id(to)?, s.info(to)?.columns) };
+        let mut c = from.remove(at);
+        if c.source.is_none() || c.options.iter().flat_map(|o| o.errors.iter().flatten()).any(|e| e.plus.is_some() || e.minus.is_some()) {
+            let read = c.data_sheet.unwrap_or(home);
+            c.data_sheet = (read != target).then_some(read);
+        }
+        let mut there = self.sheet_charts(to)?;
+        c.fill = fill.then_some(true);
+        c.column = if fill { 0 } else { used.saturating_add(1).min(crate::sheets::MAX_COLUMNS - 1) };
+        // Under the charts that stand there already (a usual row is 24 pixels high).
+        c.row = there.iter().map(|x| x.row + x.height.div_ceil(24) + 1).max().unwrap_or(0).min(crate::sheets::MAX_ROWS - 1);
+        there.push(c);
+        self.set_sheet_charts(sheet, from)?;
+        self.set_sheet_charts(to, there)
     }
 }
 

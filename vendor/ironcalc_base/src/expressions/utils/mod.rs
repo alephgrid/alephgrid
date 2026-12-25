@@ -293,7 +293,12 @@ fn name_needs_quoting(name: &str) -> bool {
 /// Quotes a string sheet name if it needs to
 /// NOTE: Invalid characters in a sheet name \, /, *, \[, \], :, ?
 pub fn quote_name(name: &str) -> String {
-    if name_needs_quoting(name) {
+    // The two ends of a span (Alephgrid patch, see `spans`) share one pair of quotes.
+    let quote = match crate::spans::ends(name) {
+        Some((first, last)) => name_needs_quoting(first) || name_needs_quoting(last),
+        None => name_needs_quoting(name),
+    };
+    if quote {
         return format!("'{}'", name.replace('\'', "''"));
     };
     name.to_string()

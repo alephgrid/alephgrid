@@ -392,3 +392,39 @@ async fn the_consent_page_is_served_and_cannot_be_framed() {
         }
     }
 }
+
+/// One refresh token is good for one use, also for requests at the same moment: at most one
+/// gets new tokens, and the reuse ends the whole family.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_uses_of_a_refresh_token_end_its_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let store = &server.state.auth.store;
+    for round in 0..15 {
+        let (id, family) = (format!("refresh{round}"), format!("family{round}"));
+        store
+            .txn(|c| {
+                Ok(c.execute(
+                    "INSERT INTO oauth_tokens (hash, id, kind, family_id, connection_id, client_id, scopes, resource, expires_at) VALUES (?, ?, 'refresh', ?, 'conn', 'client', '[\"read\"]', 'https://grid.example/mcp', ?)",
+                    [store.hash(&format!("secret{round}")), id.clone(), family.clone(), (alephgrid_server::auth::now_ms() + 60_000).to_string()],
+                )?)
+            })
+            .unwrap();
+        let live = || store.txn(|c| Ok(c.query_row("SELECT count(*) FROM oauth_tokens WHERE family_id = ? AND revoked_at IS NULL", [family.clone()], |r| r.get::<_, i64>(0))?)).unwrap();
+        let body = format!("grant_type=refresh_token&refresh_token=agr_{id}_secret{round}");
+        let tries = (0..4).map(|_| server.http.post(server.url("/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(body.clone()).send());
+        let mut worked = 0;
+        for r in futures_util::future::join_all(tries).await {
+            let r = r.unwrap();
+            let status = r.status().as_u16();
+            let v: Value = r.json().await.unwrap();
+            match status {
+                200 => worked += 1,
+                _ => assert_eq!((status, v["error"].as_str()), (400, Some("invalid_grant")), "{v}"),
+            }
+        }
+        assert_eq!(worked, 1, "round {round}");
+        assert_eq!(live(), 0, "round {round}: the reuse ends every token of the family");
+    }
+    server.stop().await;
+}

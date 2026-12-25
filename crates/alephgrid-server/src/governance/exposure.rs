@@ -12,10 +12,14 @@
 //! covers (`alephgrid_core::figures`), so the applied change has the same value. Usage lives in
 //! the control database (`exposure_usage`, `exposure_keys`): every changeset of the connection
 //! that is pending or applied counts, so splitting a change into smaller ones does not help.
+//! A change counts in the window in which it is applied: while it waits, or while its outcome
+//! is not known, it counts whatever its age, and its time is set when it is applied ([`follow`]).
 //! The check and the reservation are one transaction that first locks the budget's row, so
 //! two nodes of a cluster cannot both spend the end of a budget. A change's usage follows its
 //! state (`Store::decide_proposal`): rejected, withdrawn, stale, failed and reverted changes
-//! give their share back. Usage adds up what each change moves in the budget's direction; a
+//! give their share back; one reverted in part gives back the part that was taken back
+//! ([`keep_left`]). A value that is not a finite number, or one with more keys than a valuation
+//! keeps, goes past every budget. Usage adds up what each change moves in the budget's direction; a
 //! later change the other way does not give budget back (a revert does).
 //!
 //! Budgets per person acted for: an owner can also give budgets to a person (kept under the
@@ -166,6 +170,53 @@ pub struct BudgetUsage {
     pub keys: Vec<KeyAmount>,
 }
 
+/// Which rows of `exposure_usage` and `exposure_keys` count in a window that starts at the
+/// parameter. An applied change counts from when it was applied. One that waits, or whose
+/// outcome is not known, always counts: it can still be applied in this window. (A reservation
+/// left by a proposal that was never recorded ages out.)
+const COUNTS: &str = "(state IN ('pending', 'applied', 'partly_reverted', 'unknown') AND (at_ms >= ? OR (state IN ('pending', 'unknown') AND changeset IN (SELECT id FROM agent_proposals))))";
+
+/// Whether a change in this state counts at all.
+pub fn counts(state: &str) -> bool {
+    matches!(state, "pending" | "applied" | "partly_reverted" | "unknown")
+}
+
+/// Whether a change in this state, with this time, counts in a window that starts at `since`.
+pub fn counts_since(state: &str, at_ms: u64, since: u64) -> bool {
+    counts(state) && (at_ms >= since || matches!(state, "pending" | "unknown"))
+}
+
+/// A changeset's usage follows its state (inside the caller's transaction). Its time is when
+/// it was applied, so it counts for a whole window from then.
+pub(crate) fn follow(c: &duckdb::Connection, changeset: &str, status: &str) -> Result<()> {
+    for table in ["exposure_usage", "exposure_keys"] {
+        if matches!(status, "applied" | "partly_reverted") {
+            c.execute(
+                &format!("UPDATE {table} SET at_ms = ? WHERE changeset = ? AND state NOT IN ('applied', 'partly_reverted')"),
+                params![crate::auth::now_ms() as i64, changeset],
+            )?;
+        }
+        c.execute(&format!("UPDATE {table} SET state = ? WHERE changeset = ?"), params![status, changeset])?;
+    }
+    Ok(())
+}
+
+/// After a partial revert: what the change still uses of each budget in `left` (its valuation
+/// over the rows left as they are). A budget that is not in `left` keeps the whole usage.
+pub fn keep_left(store: &Store, changeset: &str, left: &[alephgrid_core::ValuationResult]) -> Result<()> {
+    store.txn(|c| {
+        for v in left {
+            let Some(amount) = v.amount.filter(|a| a.is_finite() && v.error.is_none()) else { continue };
+            c.execute("UPDATE exposure_usage SET amount = ? WHERE changeset = ? AND budget_id = ?", params![amount, changeset, v.id])?;
+            c.execute("UPDATE exposure_keys SET amount = 0 WHERE changeset = ? AND budget_id = ?", params![changeset, v.id])?;
+            for k in &v.keys {
+                c.execute("UPDATE exposure_keys SET amount = ? WHERE changeset = ? AND budget_id = ? AND key_value = ?", params![k.amount, changeset, v.id, k.key])?;
+            }
+        }
+        Ok(())
+    })
+}
+
 /// An amount as counted in `d`.
 pub fn counted(d: Direction, amount: f64) -> f64 {
     match d {
@@ -198,16 +249,24 @@ pub fn show(unit: &str, v: f64) -> String {
 
 // ------------------------------------------------------------------ control database
 
-/// The owner key of a person's budgets.
-pub fn person_key(user: &str) -> String {
-    format!("person:{user}")
+/// The owner key of the budgets a space set for a person. The space is part of it: its owners
+/// answer for these budgets, and another space's owners neither see nor change them. (The
+/// control database rewrites keys without a space when it opens, `auth/store.rs`.)
+pub fn person_key(space: &str, user: &str) -> String {
+    format!("person:{space}:{user}")
 }
 
-/// Whose budgets a connection's changes count against: its own, and the person it acts for.
+/// The person of an owner key, or `None` when it is a connection.
+fn person_of(owner: &str) -> Option<String> {
+    owner.strip_prefix("person:").and_then(|k| k.split_once(':')).map(|(_, user)| user.to_string())
+}
+
+/// Whose budgets a connection's changes count against: its own, and those its space set for the
+/// person it acts for.
 pub fn owners(conn: &crate::auth::store::AgentConnection) -> Vec<String> {
     let mut out = vec![conn.id.clone()];
     if let Some(u) = &conn.on_behalf_of {
-        out.push(person_key(u));
+        out.push(person_key(&conn.space_id, u));
     }
     out
 }
@@ -227,7 +286,7 @@ pub fn reserve_all(store: &Store, owners: &[String], workbook: &str, provisional
     for o in owners {
         match reserve(store, o, workbook, provisional, effect, numbers) {
             Ok(lines) => out.extend(lines.into_iter().map(|mut l| {
-                l.person = o.strip_prefix("person:").map(str::to_string);
+                l.person = person_of(o);
                 l
             })),
             Err(e) => {
@@ -244,7 +303,7 @@ pub fn lines_all(store: &Store, owners: &[String], workbook: &str, effect: &Effe
     let mut out = Vec::new();
     for o in owners {
         out.extend(lines(store, o, workbook, effect, changeset)?.into_iter().map(|mut l| {
-            l.person = o.strip_prefix("person:").map(str::to_string);
+            l.person = person_of(o);
             l
         }));
     }
@@ -295,7 +354,8 @@ fn amounts(b: &ExposureBudget, effect: &Effect) -> std::result::Result<(f64, Vec
         ExposureKind::Figure => {
             let f = effect.figures.iter().find(|f| f.figure == b.figure).ok_or_else(|| "its key figure is not pinned in this workbook any more".to_string())?;
             match (f.delta(), &f.error) {
-                (Some(d), _) => Ok((d, Vec::new())),
+                (Some(d), _) if d.is_finite() => Ok((d, Vec::new())),
+                (Some(_), _) => Err(format!("the move of the key figure {:?} is not a finite number", f.name)),
                 (None, Some(e)) => Err(format!("the key figure {:?} could not be computed ({e})", f.name)),
                 (None, None) => Err(format!("the key figure {:?} could not be computed", f.name)),
             }
@@ -305,9 +365,19 @@ fn amounts(b: &ExposureBudget, effect: &Effect) -> std::result::Result<(f64, Vec
             if let Some(e) = &v.error {
                 return Err(format!("its valuation could not be computed ({e})"));
             }
-            Ok((v.amount.unwrap_or(0.0), v.keys.clone()))
+            if v.keys_total > alephgrid_core::MAX_VALUATION_KEYS as u64 {
+                return Err(format!("it changes more keys than a budget follows ({})", alephgrid_core::MAX_VALUATION_KEYS));
+            }
+            // A stored value that is not a number reads back as none.
+            let amount = v.amount.filter(|a| a.is_finite() && v.keys.iter().all(|k| k.amount.is_finite()));
+            Ok((amount.ok_or_else(|| "its value is not a finite number".to_string())?, v.keys.clone()))
         }
     }
+}
+
+/// Whether `used` goes past `limit`. A sum that is not a number does.
+fn past(used: f64, limit: f64) -> bool {
+    !used.is_finite() || used > limit
 }
 
 /// What a change does to each budget of `workbook`, against the connection's other pending
@@ -336,7 +406,7 @@ fn lines_in(c: &duckdb::Connection, connection: &str, workbook: &str, list: &[Ex
             }
             let list = keys.iter().map(|k| alephgrid_core::sql::lit(&k.key)).collect::<Vec<_>>().join(", ");
             let mut s = c.prepare(&format!(
-                "SELECT key_value, coalesce(sum({}), 0) FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? AND changeset <> ? AND key_value IN ({list}) GROUP BY key_value",
+                "SELECT key_value, coalesce(sum({}), 0) FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND {COUNTS} AND changeset <> ? AND key_value IN ({list}) GROUP BY key_value",
                 counted_sql(b.direction)
             ))?;
             let before: BTreeMap<String, f64> = s.query_map(params![b.id, connection, since, exclude], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))?.collect::<duckdb::Result<_>>()?;
@@ -347,19 +417,19 @@ fn lines_in(c: &duckdb::Connection, connection: &str, workbook: &str, list: &[Ex
                     let was = before.get(&k.key).copied().unwrap_or(0.0);
                     (k, was, was + counted(b.direction, k.amount))
                 })
-                .max_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+                .max_by(|a, b| a.2.total_cmp(&b.2));
             if let Some((k, was, after)) = worst {
-                out.push(ExposureLine { amount: Some(counted(b.direction, k.amount)), used_before: was, used_after: after, over: after > b.limit, key: Some(k.key.clone()), ..base });
+                out.push(ExposureLine { amount: Some(counted(b.direction, k.amount)), used_before: was, used_after: after, over: past(after, b.limit), key: Some(k.key.clone()), ..base });
             }
             continue;
         }
         let used: f64 = c.query_row(
-            &format!("SELECT coalesce(sum({}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? AND changeset <> ?", counted_sql(b.direction)),
+            &format!("SELECT coalesce(sum({}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND {COUNTS} AND changeset <> ?", counted_sql(b.direction)),
             params![b.id, connection, since, exclude],
             |r| r.get(0),
         )?;
         let this = counted(b.direction, amount);
-        out.push(ExposureLine { amount: Some(this), used_before: used, used_after: used + this, over: used + this > b.limit, ..base });
+        out.push(ExposureLine { amount: Some(this), used_before: used, used_after: used + this, over: past(used + this, b.limit), ..base });
     }
     Ok(out)
 }
@@ -379,10 +449,11 @@ pub fn over_sentence(l: &ExposureLine, numbers: bool) -> String {
     if let Some(e) = &l.error {
         return format!("the exposure budget {:?} cannot be checked: {e}", l.name);
     }
-    let key = l.key.as_ref().map(|k| format!(" for {k:?}")).unwrap_or_default();
     if !numbers {
-        return format!("this change goes past the exposure budget {:?}{key} of this connection", l.name);
+        // The key is a value of a column, too.
+        return format!("this change goes past the exposure budget {:?} of this connection", l.name);
     }
+    let key = l.key.as_ref().map(|k| format!(" for {k:?}")).unwrap_or_default();
     format!(
         "this change uses {}{key} of the exposure budget {:?} ({} per {window}): {} is used already, {} with it",
         show(&l.unit, l.amount.unwrap_or(0.0)),
@@ -466,20 +537,20 @@ pub fn usage(store: &Store, connection: &str) -> Result<Vec<BudgetUsage>> {
             let since = b.window_start(now) as i64;
             let counted = counted_sql(b.direction);
             let changesets: i64 = c.query_row(
-                "SELECT count(DISTINCT changeset) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ?",
+                &format!("SELECT count(DISTINCT changeset) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND {COUNTS}"),
                 params![b.id, connection, since],
                 |r| r.get(0),
             )?;
             if b.kind == ExposureKind::PerKey {
                 let mut s = c.prepare(&format!(
-                    "SELECT key_value, sum({counted}) AS u FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ? GROUP BY key_value ORDER BY u DESC LIMIT 5"
+                    "SELECT key_value, sum({counted}) AS u FROM exposure_keys WHERE budget_id = ? AND connection_id = ? AND {COUNTS} GROUP BY key_value ORDER BY u DESC LIMIT 5"
                 ))?;
                 let keys: Vec<KeyAmount> = s.query_map(params![b.id, connection, since], |r| Ok(KeyAmount { key: r.get(0)?, amount: r.get(1)? }))?.collect::<duckdb::Result<_>>()?;
                 let used = keys.first().map(|k| k.amount).unwrap_or(0.0);
                 out.push(BudgetUsage { budget: b, used, changesets: changesets.max(0) as u64, keys });
             } else {
                 let used: f64 = c.query_row(
-                    &format!("SELECT coalesce(sum({counted}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND state IN ('pending', 'applied', 'unknown') AND at_ms >= ?"),
+                    &format!("SELECT coalesce(sum({counted}), 0) FROM exposure_usage WHERE budget_id = ? AND connection_id = ? AND {COUNTS}"),
                     params![b.id, connection, since],
                     |r| r.get(0),
                 )?;
@@ -560,7 +631,7 @@ pub fn for_agent(lines: &[ExposureLine], numbers: bool) -> Value {
                     for k in ["amount", "used_before", "used_after", "key"] {
                         o.remove(k);
                     }
-                    o.insert("hidden".into(), json!("amounts are hidden: this workbook has columns masked for this connection"));
+                    o.insert("hidden".into(), json!("amounts are hidden: this workbook has columns or cells masked for this connection"));
                 }
             }
             v
@@ -585,7 +656,8 @@ pub fn space_usage(store: &Store, space: &str) -> Result<Value> {
             })?;
             Ok(rows.collect::<duckdb::Result<Vec<_>>>()?)
         })?;
-        out.push(json!({ "owner": o, "budgets": usage(store, &o)?, "usage": rows }));
+        let owner = person_of(&o).map(|user| format!("person:{user}")).unwrap_or_else(|| o.clone());
+        out.push(json!({ "owner": owner, "budgets": usage(store, &o)?, "usage": rows }));
     }
     Ok(json!(out))
 }
@@ -628,7 +700,7 @@ pub mod routes {
         Ok(Json(
             crate::http::blocking(move || {
                 state.auth.require_space(&p, &id, Cap::ManageSpace)?;
-                let key = super::person_key(&user);
+                let key = super::person_key(&id, &user);
                 Ok(json!({ "person": user, "budgets": super::usage(&state.auth.store, &key)? }))
             })
             .await?,
@@ -656,7 +728,7 @@ pub mod routes {
                     anyhow::bail!(crate::auth::bad_request("SQL is disabled on this server: a budget can follow a key figure, not an expression"));
                 }
                 super::validate(&mut list, |budget| check_in(&state, &id, budget))?;
-                let key = super::person_key(&user);
+                let key = super::person_key(&id, &user);
                 super::set_budgets(&state.auth.store, &id, &key, &list, &p.actor())?;
                 state.auth.audit(&p, "exposure_budgets_changed", Some(&space.org_id), Some(&id), None, json!({ "person": user, "budgets": list.len() }));
                 let body = json!({ "action": "exposure_budgets_changed", "person": user, "space": id,

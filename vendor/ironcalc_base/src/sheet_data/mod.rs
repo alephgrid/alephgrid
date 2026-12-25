@@ -42,4 +42,6 @@ mod saved;
 #[cfg(test)]
 mod test;
 
-pub use chunks::SheetData;
+#[cfg(debug_assertions)]
+pub use chunks::bounds_walks;
+pub use chunks::{Bounds, SheetData};

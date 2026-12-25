@@ -5,6 +5,7 @@
 import { agentName } from "./agentwords";
 import type { Rpc } from "./api";
 import type { StepInfo } from "./protocol";
+import { retireUndo } from "./ui";
 
 /** Changes often come in runs: ask once they pause. */
 const SETTLE_MS = 150;
@@ -26,6 +27,7 @@ export class UndoLog {
         const { undo, redo } = await this.rpc.call("steps", { limit: 1 });
         this.undo = undo;
         this.redo = redo;
+        if (undo) retireUndo(undo.last);
       } catch {
         // Not known: the buttons keep their plain names and still work.
         this.undo = this.redo = undefined;

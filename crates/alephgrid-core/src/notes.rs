@@ -65,7 +65,7 @@ impl Workbook {
             bail!("a sheet holds at most {MAX_NOTES} notes");
         }
         all.notes.sort_by_key(|n| (n.row, n.column));
-        self.expect_unlocked(sheet)?;
+        self.expect_objects_open(sheet)?;
         self.put_thing(sheet, &all)
     }
 }

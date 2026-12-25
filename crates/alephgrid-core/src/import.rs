@@ -131,6 +131,36 @@ pub fn guess_encoding(path: &Path, failed: bool) -> Option<&'static str> {
     }
 }
 
+/// How many bytes a compressed CSV or JSON file (gzip or zstd) expands to, or `None` for a file
+/// that is not compressed. Nothing is kept, and reading stops soon after `limit` bytes: a larger
+/// answer than `limit` means "at least this many".
+pub fn expanded_size(path: &Path, limit: u64) -> Result<Option<u64>> {
+    use std::io::Read;
+    if !matches!(Format::from_path(path), Format::Csv | Format::Json) || crate::Workbook::is_xlsx(path) {
+        return Ok(None);
+    }
+    let mut start = Vec::new();
+    std::fs::File::open(path)?.take(4).read_to_end(&mut start)?;
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut data: Box<dyn Read> = if name.ends_with(".gz") || start.starts_with(&[0x1f, 0x8b]) {
+        Box::new(flate2::bufread::MultiGzDecoder::new(file))
+    } else if name.ends_with(".zst") || start == [0x28, 0xb5, 0x2f, 0xfd] {
+        Box::new(zstd::Decoder::with_buffer(file)?)
+    } else {
+        return Ok(None);
+    };
+    let (mut buf, mut total) = (vec![0u8; 256 << 10], 0u64);
+    while total <= limit {
+        match data.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => total += n as u64,
+            Err(e) => bail!("the compressed file cannot be read: {e}"),
+        }
+    }
+    Ok(Some(total))
+}
+
 /// A user's choice of type for one column.
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ColumnType {

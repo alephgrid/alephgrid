@@ -9,7 +9,7 @@ import { icon } from "../icons";
 import type { ArgumentType, FunctionDefinition, FunctionKind, FunctionTest, FunctionTestResult, FunctionUsage, TestValue, WorkbookFunction } from "../protocol";
 import { VIEW_ONLY } from "../roles";
 import { store, stored } from "../storage";
-import { busy, confirmDialog, currentOpener, disabledFor, el, formDialog, markInvalid, pointerDrag, refusal, showMenu, toast } from "../ui";
+import { busy, confirmDialog, currentOpener, disabledFor, el, formDialog, isBusy, markInvalid, pointerDrag, refusal, showMenu, toast } from "../ui";
 import { selectBox } from "./dropdown";
 
 export interface FunctionPanel {
@@ -905,7 +905,7 @@ export function functionPanel(host: FunctionPanelHost): FunctionPanel {
   panel.addEventListener("keydown", (e) => {
     const mod = (e.metaKey || e.ctrlKey) && !e.altKey;
     if (mod && e.key === "Enter" && at !== null) { e.preventDefault(); e.stopPropagation(); void (tab === 1 ? runTests() : runTry()); }
-    else if (mod && e.key.toLowerCase() === "s" && at !== null) { e.preventDefault(); e.stopPropagation(); if (!saveBtn.disabled) void save(); }
+    else if (mod && e.key.toLowerCase() === "s" && at !== null) { e.preventDefault(); e.stopPropagation(); if (!saveBtn.disabled && !isBusy(saveBtn)) void save(); }
     else if (e.key === "Escape" && !e.defaultPrevented && !(e.target instanceof HTMLTextAreaElement)) { e.preventDefault(); controller.close(); }
   });
 

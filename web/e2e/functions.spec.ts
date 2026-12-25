@@ -128,14 +128,14 @@ test("custom functions open from the menu, command search and formula help", asy
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   const panel = page.getByRole("complementary", { name: "Custom functions" });
-  await page.keyboard.press("ControlOrMeta+k");
+  await page.keyboard.press("ControlOrMeta+Shift+k");
   await page.keyboard.type("Custom functions");
   await page.keyboard.press("Enter");
   await expect(panel).toBeVisible();
   await panel.getByRole("button", { name: "Close custom functions" }).click();
   await page.getByRole("tab", { name: /Sheet1/ }).click();
   await page.keyboard.press("Shift+F3");
-  const help = page.getByRole("dialog", { name: "Formula help" }).or(page.locator(".catalog-dialog"));
+  const help = page.getByRole("dialog", { name: "Function help" }).or(page.locator(".catalog-dialog"));
   await expect(help.getByRole("button", { name: /^HALF/ })).toBeVisible();
   await expect(help).toContainText("HALF(x)");
   await expect(help).toContainText("Half of x.");

@@ -15,6 +15,8 @@
 //! only if its JWK `use` and `alg` allow it; `iat` must be recent; the JWKS is fetched again at
 //! most once a minute; every response body is capped at 64 KiB. A step-up sign-in (`reauth`)
 //! asks the provider for a fresh login (`prompt=login`, `max_age=0`) and checks `auth_time`.
+//! An ordinary sign-in may be silent, so its session takes the provider's `auth_time` and counts
+//! as a recent sign-in only if that is recent.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

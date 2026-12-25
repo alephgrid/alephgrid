@@ -792,6 +792,69 @@ impl<'a> Model<'a> {
         };
         CalcResult::String(complex.to_string())
     }
+
+    /// The hyperbolic tangent, written so that nothing overflows (Alephgrid addition).
+    fn complex_tanh(x: f64, y: f64) -> (f64, f64) {
+        let (t, n) = (x.tanh(), y.tan());
+        let d = 1.0 + t * t * n * n;
+        (t * (1.0 + n * n) / d, n / (x.cosh() * x.cosh()) / d)
+    }
+
+    pub(crate) fn fn_imtanh(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let (x, y, suffix) = match self.get_complex_number(&args[0], cell) {
+            Ok(s) => s,
+            Err(error) => return error,
+        };
+        let (x, y) = Self::complex_tanh(x, y);
+        CalcResult::String(Complex { x, y, suffix }.to_string())
+    }
+
+    pub(crate) fn fn_imcoth(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 1 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let (x, y, suffix) = match self.get_complex_number(&args[0], cell) {
+            Ok(s) => s,
+            Err(error) => return error,
+        };
+        let (a, b) = Self::complex_tanh(x, y);
+        let size = a * a + b * b;
+        if size == 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "The cotangent of zero".to_string());
+        }
+        let complex = Complex { x: a / size, y: -b / size, suffix };
+        CalcResult::String(complex.to_string())
+    }
+
+    /// `IMLOG(value, base)`: the logarithm of a complex number to a real base.
+    pub(crate) fn fn_imlog(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        if args.len() != 2 {
+            return CalcResult::new_args_number_error(cell);
+        }
+        let (x, y, suffix) = match self.get_complex_number(&args[0], cell) {
+            Ok(s) => s,
+            Err(error) => return error,
+        };
+        let base = match self.get_number(&args[1], cell) {
+            Ok(n) => n,
+            Err(error) => return error,
+        };
+        if x == 0.0 && y == 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Logarithm of zero".to_string());
+        }
+        if base <= 0.0 || base == 1.0 {
+            return CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "The base is a number above 0 other than 1".to_string(),
+            );
+        }
+        let complex = Complex { x: x.hypot(y).ln() / base.ln(), y: y.atan2(x) / base.ln(), suffix };
+        CalcResult::String(complex.to_string())
+    }
 }
 
 #[cfg(test)]

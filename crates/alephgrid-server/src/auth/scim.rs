@@ -247,6 +247,43 @@ fn name_of(v: &Value) -> Option<String> {
         .map(|n| n.trim().chars().take(120).collect())
 }
 
+/// An attribute's own name: SCIM names ignore case, and may carry the User schema in front.
+fn plain_name(name: &str) -> &str {
+    match name.get(..USER_SCHEMA.len()) {
+        Some(p) if p.eq_ignore_ascii_case(USER_SCHEMA) => name[USER_SCHEMA.len()..].trim_start_matches(':'),
+        _ => name,
+    }
+}
+
+/// `active` as identity providers send it: a boolean, or "true"/"false" in any case.
+fn active_value(v: &Value) -> anyhow::Result<bool> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("true") => Ok(true),
+        Value::String(s) if s.trim().eq_ignore_ascii_case("false") => Ok(false),
+        _ => anyhow::bail!(super::Denied::BadRequest("active must be true or false".into())),
+    }
+}
+
+/// The `active` of a user representation; None when it says nothing about it. A form that is
+/// not understood is an error: answering 200 would tell the provider that access has ended.
+fn active_of(v: &Value) -> anyhow::Result<Option<bool>> {
+    let mut found = None;
+    for (k, value) in v.as_object().into_iter().flatten() {
+        let said = match plain_name(k) {
+            // The attributes grouped under the schema's name.
+            "" if value.is_object() => active_of(value)?,
+            n if n.eq_ignore_ascii_case("active") => Some(active_value(value)?),
+            _ => None,
+        };
+        if said.is_some() && found.is_some() && said != found {
+            anyhow::bail!(super::Denied::BadRequest("active is given twice with different values".into()));
+        }
+        found = said.or(found);
+    }
+    Ok(found)
+}
+
 /// Disable or enable a person; disabling ends their sessions and drops cached agent tokens.
 fn set_active(state: &Shared, user: &str, active: bool) -> anyhow::Result<()> {
     state.auth.store.set_disabled(user, !active)?;
@@ -263,6 +300,7 @@ pub async fn create_user(State(state): State<Shared>, headers: HeaderMap, Json(v
         if s.auth.store.user_by_email(&email)?.is_some() {
             return Ok(Err((StatusCode::CONFLICT, format!("a user with the email {email} exists"))));
         }
+        let active = active_of(&v)?;
         let name = name_of(&v).unwrap_or_else(|| email.split('@').next().unwrap_or("").to_string());
         let id = super::random_id();
         let default_org = s.auth.store.setting("default_org")?;
@@ -275,7 +313,7 @@ pub async fn create_user(State(state): State<Shared>, headers: HeaderMap, Json(v
             }
             Ok(())
         })?;
-        if v["active"].as_bool() == Some(false) {
+        if active == Some(false) {
             set_active(&s, &id, false)?;
         }
         s.auth.audit(&super::Principal::Local, "scim_user_created", default_org.as_deref(), None, None, json!({ "user": id }));
@@ -290,8 +328,10 @@ pub async fn create_user(State(state): State<Shared>, headers: HeaderMap, Json(v
     }
 }
 
-/// Apply a full or partial user representation.
+/// Apply a full or partial user representation. One that leaves `active` out, full or not,
+/// neither disables nor enables the person.
 fn apply_user(state: &Shared, id: &str, v: &Value, full: bool) -> anyhow::Result<()> {
+    let active = active_of(v)?;
     let u = state.auth.store.user(id)?.ok_or_else(|| anyhow::anyhow!(super::Denied::NotFound("no such user".into())))?;
     if let Some(name) = name_of(v) {
         if name != u.name && !name.is_empty() {
@@ -317,10 +357,8 @@ fn apply_user(state: &Shared, id: &str, v: &Value, full: bool) -> anyhow::Result
             Ok(())
         })?;
     }
-    match v["active"].as_bool() {
-        Some(a) if a == u.disabled => set_active(state, id, a)?,
-        None if full && u.disabled => set_active(state, id, true)?,
-        _ => {}
+    if let Some(a) = active.filter(|a| *a == u.disabled) {
+        set_active(state, id, a)?;
     }
     Ok(())
 }
@@ -328,6 +366,49 @@ fn apply_user(state: &Shared, id: &str, v: &Value, full: bool) -> anyhow::Result
 pub async fn replace_user(State(state): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Json(v): Json<Value>) -> Response {
     guard!(state, headers);
     user_change(state, id, move |s, id| apply_user(s, id, &v, true)).await
+}
+
+/// The partial user representations a PatchOp asks for, one per operation. Attributes this
+/// server does not keep are passed over; anything about `active` it cannot follow is an error.
+fn patch_parts(v: &Value) -> anyhow::Result<Vec<Value>> {
+    let bad = |m: &str| anyhow::anyhow!(super::Denied::BadRequest(m.into()));
+    let ops = v["Operations"].as_array().filter(|a| !a.is_empty()).ok_or_else(|| bad("a PatchOp needs Operations"))?;
+    let mut parts = Vec::new();
+    for op in ops {
+        let path = match &op["path"] {
+            Value::Null => None,
+            Value::String(p) => Some(plain_name(p.trim())).filter(|p| !p.is_empty()),
+            _ => return Err(bad("path must be text")),
+        };
+        // `active`, and forms such as `active[…]` or `active.value`.
+        let about_active = path.is_some_and(|p| p.split(['[', '.', ' ']).next().is_some_and(|n| n.eq_ignore_ascii_case("active")));
+        match op["op"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+            "add" | "replace" => {}
+            "remove" if about_active => return Err(bad("active cannot be removed; replace it with true or false")),
+            "remove" => continue,
+            _ => return Err(bad("op must be add, replace or remove")),
+        }
+        let value = &op["value"];
+        let partial = match path {
+            None if value.is_object() => value.clone(),
+            None => return Err(bad("an operation without a path needs an object of attributes")),
+            Some(p) => {
+                let mut obj = json!({});
+                match p {
+                    p if p.eq_ignore_ascii_case("active") => obj["active"] = value.clone(),
+                    _ if about_active => return Err(bad("the path of active is just active")),
+                    "displayName" | "userName" | "externalId" | "emails" => obj[p] = value.clone(),
+                    p if p.starts_with("name.") => obj["name"][&p[5..]] = value.clone(),
+                    p if p.starts_with("emails[") => obj["emails"] = json!([{ "value": value, "primary": true }]),
+                    _ => {}
+                }
+                obj
+            }
+        };
+        active_of(&partial)?;
+        parts.push(partial);
+    }
+    Ok(parts)
 }
 
 /// RFC 7644 §3.5.2 PATCH: `replace`/`add` of `active`, `displayName`, `userName`, `emails`,
@@ -338,26 +419,8 @@ pub async fn patch_user(State(state): State<Shared>, headers: HeaderMap, Path(id
         if !v["schemas"].as_array().is_some_and(|a| a.iter().any(|x| x == PATCH_SCHEMA)) {
             anyhow::bail!(super::Denied::BadRequest("expected a PatchOp".into()));
         }
-        for op in v["Operations"].as_array().into_iter().flatten() {
-            let kind = op["op"].as_str().unwrap_or("").to_ascii_lowercase();
-            if kind == "remove" {
-                continue;
-            }
-            let value = &op["value"];
-            let partial = match op["path"].as_str() {
-                None => value.clone(),
-                Some(p) => {
-                    let mut obj = json!({});
-                    match p {
-                        "active" => obj["active"] = match value { Value::String(s) => Value::Bool(s.eq_ignore_ascii_case("true")), v => v.clone() },
-                        "displayName" | "userName" | "externalId" | "emails" => obj[p] = value.clone(),
-                        p if p.starts_with("name.") => obj["name"][&p[5..]] = value.clone(),
-                        p if p.starts_with("emails[") => obj["emails"] = json!([{ "value": value, "primary": true }]),
-                        _ => {}
-                    }
-                    obj
-                }
-            };
+        // All of it is read before any of it is applied.
+        for partial in patch_parts(&v)? {
             apply_user(s, id, &partial, false)?;
         }
         Ok(())
@@ -643,6 +706,25 @@ pub async fn new_token(State(state): State<Shared>, axum::Extension(p): axum::Ex
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn active_is_read_in_every_form_providers_send_and_refused_in_others() {
+        use serde_json::json;
+        let urn = super::USER_SCHEMA;
+        for (v, want) in [
+            (json!({ "active": false }), Some(false)),
+            (json!({ "active": "False" }), Some(false)),
+            (json!({ "Active": "TRUE" }), Some(true)),
+            (json!({ format!("{urn}:active"): "false" }), Some(false)),
+            (json!({ urn: { "active": false } }), Some(false)),
+            (json!({ "displayName": "Ann" }), None),
+        ] {
+            assert_eq!(super::active_of(&v).unwrap(), want, "{v}");
+        }
+        for v in [json!({ "active": 0 }), json!({ "active": null }), json!({ "active": "no" }), json!({ "active": [{ "value": "False" }] }), json!({ "active": true, "Active": false })] {
+            assert!(super::active_of(&v).is_err(), "{v}");
+        }
+    }
+
     #[test]
     fn filters_and_dates() {
         assert_eq!(super::eq_filter("userName eq \"Ann@X.com\""), Some(("userName".into(), "Ann@X.com".into())));

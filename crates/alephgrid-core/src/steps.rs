@@ -43,6 +43,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::comments::AnchorStep;
+use crate::sheetlabels::{Held, LabelMove};
 use crate::limits;
 use crate::model::{Conflict, FormulaLanguage, ViewSpec};
 use crate::sheets::SheetChange;
@@ -67,7 +68,7 @@ pub(crate) const V14_SCHEMA: &str = "
 pub const LABEL_BYTES: usize = 60;
 /// What a deleted column is called in the log, so a later column of the same name is never
 /// taken for it.
-const GONE: &str = "_rf_gone_";
+pub(crate) const GONE: &str = "_rf_gone_";
 
 /// A step as people see it in the undo list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -153,6 +154,8 @@ pub(crate) enum Kinds {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "part", rename_all = "snake_case")]
 pub(crate) enum Part {
+    /// The contents of the whole workbook (see `versions.rs`).
+    Contents {},
     /// Records of a table: the `_rf_undo` entry that takes the last flip back.
     Rows { table: String, revision: u64 },
     /// A table's sort, filters or hidden columns.
@@ -184,8 +187,19 @@ pub(crate) enum Part {
     FirstSheet { name: String },
     /// A stored setting of a sheet (its charts, its rules) as it was and as it is.
     Setting { sheet: u32, what: String, key: String, before: Option<String>, after: Option<String> },
+    /// Cells of a sheet (by its id) were inserted or deleted and others moved (`cellshift.rs`).
+    Shift { sheet: u32, area: crate::CellArea, how: crate::CellShift },
+    /// Labels that went along with their cells (`sheetlabels.rs`): what moved, in order, the
+    /// labels that are different for it, and those it could have changed and did not.
+    Labels { moves: Vec<LabelMove>, before: Vec<Held>, after: Vec<Held>, #[serde(default)] kept: Vec<Held> },
     /// Changes that wait to be sent to a connected Table's source (`drafts.rs`).
     Drafts { table: String, link: String, before: Vec<crate::drafts::DraftRow>, after: Vec<crate::drafts::DraftRow> },
+    /// A whole Table that came or went (`tablekeep.rs`).
+    Table(crate::tablekeep::TableKept),
+    /// The label a column got with the values it keeps (`labelcarry.rs`).
+    ColumnLabel { table: String, column: String, before: Option<(crate::Label, crate::Mask)>, after: Option<(crate::Label, crate::Mask)> },
+    /// How a Table looks: formats, colour rules, totals, its style (`tablelook.rs`).
+    Look { table: String, changes: Vec<crate::tablelook::LookChange> },
 }
 
 /// What a step did in the sheet engine, by stable sheet id.
@@ -269,6 +283,8 @@ pub(crate) struct StepDraft {
     /// Cells of the step being undone or redone move after its other parts: until then, what
     /// is beside a table is not where it will be, and the sheet change checks it.
     cells_follow: bool,
+    /// A block of cells is moving: the locks were checked, and go along.
+    shifting: bool,
     /// The agent whose proposal is being applied (see `Workbook::txn_writer`).
     agent: Option<String>,
     /// It was written to a connected Table's source: a plain undo would change the copy only.
@@ -384,7 +400,8 @@ fn label_of(op: &str) -> String {
         "table_fill" | "sheet_fill" | "sheet_drag_fill" => "fill",
         "sheet_paste" | "sheet_paste_cells" => "paste",
         "sheet_move" => "cut and paste",
-        "sheet_style" => "format",
+        "sheet_shift_cells" => "insert or delete cells",
+        "sheet_style" | "sheet_format_cells" => "format",
         "sheet_clear_format" => "clear format",
         "sheet_merge" => "merge cells",
         "sheet_freeze" => "freeze",
@@ -395,14 +412,36 @@ fn label_of(op: &str) -> String {
         "sheet_color" => "tab colour",
         "sheet_define_name" | "sheet_update_name" | "sheet_delete_name" => "named range",
         "set_sheet_charts" => "chart change",
+        "sheet_pivot_create" | "pivot_create" => "add pivot table",
+        "sheet_pivot_set" | "sheet_pivot_move" | "pivot_set" => "pivot table change",
+        "sheet_pivot_delete" | "pivot_delete" => "delete pivot table",
+        "move_chart" => "move of a chart",
         "sheet_place_summary" => "summary",
         "set_sheet_rules" | "sheet_rules" => "rule change",
         "sheet_locks" => "lock change",
         "sheet_outline" => "group change",
+        "sheet_page_setup" => "page setup",
+        "sheet_shows" | "sheet_shows_set" | "sheet_headings" => "view change",
+        "sheet_cell_style" | "sheet_cell_style_save" | "sheet_cell_style_delete" => "cell style",
         "sheet_notes" | "sheet_note_set" => "note",
         "sheet_link_set" => "link",
+        "set_calculation" => "calculation options",
+        "calculate_sheets" => "calculation",
+        "book_links_break" | "break_book_links" => "break links",
+        "sheet_checkboxes" => "checkboxes",
+        "sheet_shapes" | "sheet_shapes_edit" => "shape",
         "sheet_images" | "sheet_image_add" | "sheet_image_set" => "picture",
+        "sheet_slicers" | "sheet_slicer_set" => "slicer",
         "sheet_sparklines" | "sheet_sparklines_set" => "sparkline",
+        "sheet_data_tables" | "sheet_data_table_set" | "sheet_data_table_delete" | "sheet_data_tables_recalculate" => "data table",
+        "sheet_scenarios" | "sheet_scenario_set" | "sheet_scenario_delete" => "scenario change",
+        "sheet_scenario_show" => "scenario",
+        "scenario_report" | "sheet_scenario_report" => "scenario report",
+        "forecast_sheet" | "sheet_forecast" => "forecast sheet",
+        "sheet_subtotals" => "subtotals",
+        "sheet_subtotals_remove" => "removal of subtotals",
+        "sheet_consolidate" => "consolidated range",
+        "sheet_advanced_filter" => "advanced filter",
         "remove_repeats" => "removal of repeated rows",
         "split_column" => "split",
         "add_formula_column" => "add calculated column",
@@ -452,7 +491,7 @@ const HOLDS: &str = "(cells IS NOT NULL OR parts <> '[]')";
 /// is dropped as a whole is always the oldest end of the log: a step that stays can count on
 /// finding every later one.
 fn prune(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
+    let sql = format!(
         "DELETE FROM _rf_steps WHERE last <= (
             SELECT max(last) FROM (
                 SELECT last, row_number() OVER w AS n, sum(rows_kept) OVER w AS r, sum(cells_kept) OVER w AS c
@@ -472,7 +511,11 @@ fn prune(conn: &Connection) -> Result<()> {
         limits::UNDO_AGENT_ROWS,
         limits::UNDO_AGENT_CELLS,
         expired = lit(EXPIRED),
-    ))?;
+    );
+    // One at a time, so that each is kept. None of them holds a semicolon of its own.
+    for statement in sql.split_terminator(';') {
+        storage::run(conn, statement, [])?;
+    }
     undo::drop_unused(conn)
 }
 
@@ -490,6 +533,21 @@ pub(crate) fn forget_table(conn: &Connection, table: &str) -> Result<()> {
 /// Steps follow a table to its new name (`flipping`: not the step being undone).
 pub(crate) fn rename_table(conn: &Connection, from: &str, to: &str, flipping: Option<u64>) -> Result<()> {
     rewrite(conn, flipping, |part| part.table_renamed(from, to))
+}
+
+/// The steps of a Table that goes away wait under another name, blocked because of `why`; once
+/// it is back (`None`) they are as they were. `step`: the one that takes it away or brings it.
+pub(crate) fn table_waits(conn: &Connection, from: &str, to: &str, step: u64, why: Option<&str>) -> Result<()> {
+    const WAITS: &str = " is ordinary cells since change ";
+    let own: Vec<u64> = all_parts(conn)?.into_iter().filter(|(s, parts)| *s != step && parts.iter().any(|p| p.is_of(from))).map(|(s, _)| s).collect();
+    rename_table(conn, from, to, Some(step))?;
+    for s in own {
+        match why {
+            Some(why) => conn.execute("UPDATE _rf_steps SET blocked = coalesce(blocked, ?) WHERE step = ?", params![why, s as i64])?,
+            None => conn.execute(&format!("UPDATE _rf_steps SET blocked = NULL WHERE step = ? AND ends_with(blocked, '{WAITS}{step}')"), params![s as i64])?,
+        };
+    }
+    Ok(())
 }
 
 /// Steps that typed what was sent to a source since cannot be undone here.
@@ -534,14 +592,18 @@ impl Part {
             | Part::Formula { table, .. }
             | Part::Values { table, .. }
             | Part::Drafts { table, .. }
+            | Part::Look { table, .. }
+            | Part::ColumnLabel { table, .. }
             | Part::RenameTable { table, .. } => Some(table),
-            Part::Homes { .. } | Part::Comments { .. } | Part::Setting { .. } | Part::FirstSheet { .. } => None,
+            // It may be away; `flip_table` looks.
+            Part::Table(_) | Part::Contents {} | Part::Homes { .. } | Part::Comments { .. } | Part::Setting { .. } | Part::FirstSheet { .. } | Part::Shift { .. } | Part::Labels { .. } => None,
         }
     }
 
     fn is_of(&self, name: &str) -> bool {
         match self {
             Part::Homes { moves } => moves.iter().any(|m| m.table == name),
+            Part::Table(kept) => !kept.away && kept.table == name,
             other => other.table() == Some(name),
         }
     }
@@ -581,8 +643,15 @@ impl Part {
                 }
             }
             Part::Homes { moves } => moves.iter_mut().for_each(|m| follow(&mut m.table)),
+            Part::Table(kept) if kept.away => {}
+            Part::Table(crate::tablekeep::TableKept { table, .. }) | Part::ColumnLabel { table, .. } => follow(table),
             Part::Rows { table, .. } | Part::Order { table, .. } | Part::Rename { table, .. } | Part::RenameTable { table, .. } | Part::Drafts { table, .. } => follow(table),
-            Part::Comments { .. } | Part::Setting { .. } | Part::FirstSheet { .. } => {}
+            Part::Look { table, changes } => {
+                follow(table);
+                changes.iter_mut().for_each(|c| c.table_renamed(from, to));
+            }
+            Part::Setting { key, before, after, .. } => crate::slicers::setting_follows(key, [before, after], |s| crate::slicers::table_renamed(s, from, to)),
+            Part::Contents {} | Part::Comments { .. } | Part::FirstSheet { .. } | Part::Shift { .. } | Part::Labels { .. } => {}
         }
     }
 
@@ -637,6 +706,9 @@ impl Part {
                 }
             }
             Part::Rename { table, now, .. } if table == table_name => follow(now),
+            Part::ColumnLabel { table, column, .. } if table == table_name => follow(column),
+            Part::Look { table, changes } => changes.iter_mut().for_each(|c| c.column_renamed(table == table_name, table_name, from, to)),
+            Part::Setting { key, before, after, .. } => crate::slicers::setting_follows(key, [before, after], |s| crate::slicers::column_renamed(s, table_name, from, to)),
             Part::Drafts { table, before, after, .. } if table == table_name => before.iter_mut().chain(after).for_each(|d| follow(&mut d.col)),
             Part::Formula { table, column, before, after } => {
                 if table == table_name {
@@ -666,6 +738,69 @@ impl Workbook {
         }
     }
 
+    /// Note what became of the labels, as one part of the step: all it did since it began.
+    pub(crate) fn note_labels(&mut self, moves: Vec<LabelMove>, gone: Vec<Held>, came: Vec<Held>, same: Vec<Held>) {
+        if self.step.flipping.is_some() || moves.is_empty() && gone.is_empty() && came.is_empty() {
+            return;
+        }
+        let Some(Part::Labels { moves: all, before, after, kept }) = self.step.parts.iter_mut().find(|p| matches!(p, Part::Labels { .. })) else {
+            self.step.parts.push(Part::Labels { moves, before: gone, after: came, kept: same });
+            return;
+        };
+        all.extend(moves);
+        same.into_iter().for_each(|h| if !kept.contains(&h) { kept.push(h) });
+        for (went, h) in gone.into_iter().map(|h| (true, h)).chain(came.into_iter().map(|h| (false, h))) {
+            // One it made and took away again is no difference, and the other way round.
+            let (add, cancel) = if went { (&mut *before, &mut *after) } else { (&mut *after, &mut *before) };
+            match cancel.iter().position(|x| *x == h) {
+                Some(i) => { cancel.remove(i); }
+                None => add.push(h),
+            }
+        }
+    }
+
+    /// Note labels that were added beside a move of cells.
+    pub(crate) fn note_new_labels(&mut self, old: &[Held], new: &[Held]) {
+        self.note_labels(Vec::new(), Vec::new(), new.iter().filter(|h| !old.contains(h)).cloned().collect(), Vec::new());
+    }
+
+    /// The change in progress made this Table, and is done with it. How it looks is part of it.
+    pub(crate) fn note_new_table(&mut self, table: &str) -> Result<()> {
+        self.step.parts.retain(|p| p.table() != Some(table));
+        let kept = crate::tablekeep::TableKept::made(self, table)?;
+        self.note_part(Part::Table(kept));
+        Ok(())
+    }
+
+    /// The change in progress takes this Table away, so that undo can bring it back.
+    pub(crate) fn note_table_gone(&mut self, table: &str) -> Result<()> {
+        let kept = self.take_table(self.txn_revision, table)?;
+        self.note_part(Part::Table(kept));
+        Ok(())
+    }
+
+    /// Labels go along with a step that is undone or redone (see [`Workbook::labels_flip`]).
+    fn flip_labels(&mut self, step: u64, cells: bool, parts: &mut Vec<Part>, was: &[Held], undo: bool) -> Result<()> {
+        let mut at = parts.iter().position(|p| matches!(p, Part::Labels { .. }));
+        if at.is_none() && cells {
+            // A step of an earlier version: what moved is in its cells.
+            let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+            let mut moves: Vec<LabelMove> = Vec::new();
+            for chunk in cells.map(|c| unpack(&c)).transpose()?.unwrap_or_default() {
+                moves.extend(chunk.lines().iter().map(LabelMove::lines));
+            }
+            moves.extend(parts.iter().filter_map(|p| match p { Part::Shift { sheet, area, how } => Some(LabelMove::Shift { sheet: *sheet, area: *area, how: *how }), _ => None }));
+            if !moves.is_empty() || !was.is_empty() {
+                at = Some(parts.len());
+                parts.push(Part::Labels { moves, before: Vec::new(), after: Vec::new(), kept: Vec::new() });
+            }
+        }
+        if let Some(Part::Labels { moves, before, after, kept }) = at.map(|i| &mut parts[i]) {
+            self.labels_flip(was, moves, before, after, kept, undo)?;
+        }
+        Ok(())
+    }
+
     /// Store a setting of a sheet, as part of the step.
     pub(crate) fn set_sheet_setting(&mut self, sheet: u32, what: &str, key: &str, value: &str) -> Result<()> {
         let before = storage::meta_get(&self.conn, key)?;
@@ -674,6 +809,14 @@ impl Workbook {
             self.note_part(Part::Setting { sheet, what: what.to_string(), key: key.to_string(), before, after: Some(value.to_string()) });
         }
         Ok(())
+    }
+
+    /// Cells move as a block from here on (see `cellshift.rs`).
+    pub(crate) fn shift_step(&mut self, on: bool) {
+        self.step.shifting = on;
+    }
+    pub(crate) fn is_shifting(&self) -> bool {
+        self.step.shifting
     }
 
     /// Name the step of the change in progress.
@@ -797,8 +940,8 @@ impl Workbook {
 
     /// The tables the step in progress changed, besides their records.
     pub(crate) fn step_tables(&self) -> Vec<String> {
-        // How a Table is sorted and filtered is a way of looking at it.
-        self.step.parts.iter().filter(|p| !matches!(p, Part::View { .. } | Part::Homes { .. })).filter_map(|p| p.table().map(str::to_string)).collect()
+        // How a Table is sorted and filtered has a rule of its own (`expect_view_open`).
+        self.step.parts.iter().filter(|p| !matches!(p, Part::View { .. } | Part::Homes { .. } | Part::Look { .. })).filter_map(|p| p.table().map(str::to_string)).collect()
     }
 
     /// Start the step of a change.
@@ -924,15 +1067,27 @@ impl Workbook {
             bail!("a change undoes one step, and nothing else");
         }
         let what = format!("“{}” cannot be {verb}", info.label);
+        let mut followed = Vec::new();
         if let Some(foot) = &foot {
             self.expect_clear(&info, foot, &what)?;
             if self.has_locks()? {
                 let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
                 if let Some(cells) = cells {
-                    self.check_locks_of_step(&unpack(&cells)?, undo).map_err(|e| e.context(what.clone()))?;
+                    let shift = parts.iter().find_map(|p| match p {
+                        Part::Shift { sheet, area, how } => Some((*sheet, crate::cellshift::Block::of(area, if undo { how.reversed() } else { *how }))),
+                        _ => None,
+                    });
+                    followed = self.check_locks_of_step(&unpack(&cells)?, shift.as_ref(), undo).map_err(|e| e.context(what.clone()))?;
                 }
             }
         }
+        if foot.is_some() && self.has_pivots()? {
+            let cells: Option<Vec<u8>> = self.conn.query_row("SELECT cells FROM _rf_steps WHERE step = ?", [step as i64], |r| r.get(0))?;
+            if let Some(cells) = cells {
+                self.check_pivots_of_step(&unpack(&cells)?, undo).map_err(|e| e.context(what.clone()))?;
+            }
+        }
+        let labels = self.labels_held()?;
         self.step.flipping = Some(step);
         self.step.cells_follow = foot.is_some();
         let mut out = StepOutcome {
@@ -948,13 +1103,18 @@ impl Workbook {
             table: None,
             agent: info.agent.clone(),
         };
-        // Everything beside the cells first, in reverse to undo; comments last, on sheets that
-        // are back.
+        // Everything beside the cells first, in reverse to undo; comments last, and settings of a
+        // sheet that this step brings back, on sheets that are there again.
         let mut order: Vec<usize> = (0..parts.len()).collect();
         if undo {
             order.reverse();
         }
-        let (comments, others): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|i| matches!(parts[*i], Part::Comments { .. }));
+        let there = self.sheets().sheet_ids();
+        let (late, others): (Vec<usize>, Vec<usize>) = order.into_iter().partition(|i| match &parts[*i] {
+            Part::Comments { .. } => true,
+            Part::Setting { sheet, .. } | Part::Table(crate::tablekeep::TableKept { sheet, away: true, .. }) => foot.is_some() && !there.contains(sheet),
+            _ => false,
+        });
         for i in others {
             self.flip_part(step, &mut parts[i], undo, &what, &mut out)?;
         }
@@ -962,12 +1122,20 @@ impl Workbook {
         if let Some(foot) = &foot {
             self.step.cells_follow = false;
             marks = self.flip_cells(step, foot, undo, &what)?;
+            // Locks the step moved were put back above; those set since go along with their cells.
+            let own: Vec<&String> = parts.iter().filter_map(|p| match p { Part::Setting { key, .. } => Some(key), _ => None }).collect();
+            followed.retain(|(sheet, _)| !own.contains(&&crate::SheetLocks::key(*sheet)));
+            for (sheet, locks) in &followed {
+                self.put_thing_of(*sheet, locks)?;
+            }
             out.sheets = true;
             out.tabs |= !foot.tabs.is_empty() || foot.reordered || !foot.settings.is_empty();
         }
-        for i in comments {
+        for i in late {
             self.flip_part(step, &mut parts[i], undo, &what, &mut out)?;
         }
+        self.told_formulas_follow()?;
+        self.flip_labels(step, foot.is_some(), &mut parts, &labels, undo)?;
         out.tables.sort();
         out.tables.dedup();
         out.views.dedup();
@@ -1028,6 +1196,7 @@ impl Workbook {
             chunks.into_iter().try_for_each(|c| s.replay(c, undo, foot.moves()))
         })
         .map_err(|e| e.context(format!("{what}; nothing was changed")))?;
+        self.pivots_follow_step(&diffs, undo)?;
         self.derived_sheets = true;
         Ok(Some(mark_bytes(&self.sheets().cell_marks(&at))))
     }
@@ -1037,9 +1206,16 @@ impl Workbook {
             if sheettables::home_of(&self.conn, table)?.is_none() {
                 bail!(Conflict::moved(format!("{what}: its table {table:?} no longer exists")));
             }
+            // A locked sheet holds its Tables here as for a direct change: no part is noted while
+            // a step is flipped, so the check at the end of the change would not find them all.
+            // How it is viewed changes as far as the lock allows it (`expect_view_open`), and how
+            // it looks can change on a locked sheet (`step_tables`).
+            if !matches!(part, Part::View { .. } | Part::Look { .. }) {
+                self.expect_table_unlocked(table).map_err(|e| e.context(what.to_string()))?;
+            }
             out.tables.push(table.to_string());
         }
-        out.columns |= matches!(part, Part::Order { .. } | Part::Column { .. } | Part::Rename { .. } | Part::Formula { .. } | Part::Values { .. });
+        out.columns |= matches!(part, Part::Order { .. } | Part::Column { .. } | Part::Rename { .. } | Part::Formula { .. } | Part::Values { .. } | Part::Look { .. });
         let gone = |column: &str| match column.strip_prefix(GONE) {
             Some(rest) => anyhow!(Conflict::moved(format!("{what}: column {:?} was deleted since", rest.split_once('_').map(|(_, n)| n).unwrap_or(rest)))),
             None => anyhow!(Conflict::moved(format!("{what}: the column is called {column:?} now; undo that rename first"))),
@@ -1055,6 +1231,23 @@ impl Workbook {
                 let (from, to) = if undo { (&*after, &*before) } else { (&*before, &*after) };
                 self.flip_drafts(link, from, to, what)?;
                 out.table = Some(table.clone());
+            }
+            // Labels flip last, when the cells are back (`flip_labels`).
+            Part::Shift { .. } | Part::Labels { .. } => {}
+            Part::Look { table, changes } => self.flip_look(table, changes, undo, what)?,
+            Part::Table(kept) => {
+                self.flip_table(step, kept, what)?;
+                out.tables.push(kept.table.clone());
+                (out.columns, out.tabs) = (true, true);
+            }
+            Part::ColumnLabel { table, column, before, after } => {
+                // One that a person set since stays.
+                let (from, to) = if undo { (&*after, &*before) } else { (&*before, &*after) };
+                let now = crate::labels::rows(&self.conn)?.into_iter().find(|l| l.table.eq_ignore_ascii_case(table) && l.column.eq_ignore_ascii_case(column)).map(|l| (l.label, l.mask));
+                if now == *from {
+                    let author = self.actor_name().unwrap_or_else(|| "someone".into());
+                    crate::labels::put(&self.conn, table, column, *to, &author)?;
+                }
             }
             Part::View { table, before, after } => {
                 let (from, to) = if undo { (&*after, &*before) } else { (&*before, &*after) };
@@ -1078,6 +1271,7 @@ impl Workbook {
                     }
                     view.hidden.clone_from(&to.hidden);
                 }
+                self.expect_view_open(table, from, to).map_err(|e| e.context(what.to_string()))?;
                 self.db().validate_spec(&view).map_err(|e| anyhow!(Conflict::moved(format!("{what}: {e:#}"))))?;
                 sheettables::edit_home(&self.conn, table, |_, stored| *stored = view)?;
                 self.check_table_room(table)?;
@@ -1179,6 +1373,13 @@ impl Workbook {
             Part::Comments { steps } => {
                 self.restore_comment_step(steps, undo)?;
                 out.sheets = true;
+            }
+            Part::Contents {} => {
+                self.flip_contents(step, what)?;
+                out.sheets = true;
+                out.tabs = true;
+                out.columns = true;
+                out.tables = self.list_tables()?.into_iter().map(|t| t.name).collect();
             }
             Part::FirstSheet { name } => {
                 if undo {
@@ -1308,6 +1509,9 @@ impl Workbook {
     /// The log follows a renamed column: in the row copies, and in every other step that names
     /// it.
     pub(crate) fn log_column(&self, table: &str, from: &str, to: &str) -> Result<()> {
+        // So do how it looks and the slicers of it.
+        crate::tablelook::rename_column(&self.conn, table, from, to)?;
+        crate::slicers::rename_column(&self.conn, table, from, to)?;
         undo::rename_column(&self.conn, table, from, to)?;
         rewrite(&self.conn, self.step.flipping, |part| part.column_renamed(&self.conn, table, from, to))
     }

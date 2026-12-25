@@ -233,6 +233,9 @@ impl Workbook {
     pub(crate) fn put_off<'r>(&self, stale: impl Iterator<Item = &'r Reads>, fresh: bool) -> Result<bool> {
         let Some(most) = self.put_off_above.map(|n| if fresh { n.saturating_mul(READ_ON_ENTRY / READ_WITHIN_CHANGE) } else { n }) else { return Ok(false) };
         let db = self.db();
+        // A formula may name a table that is gone, or something that never was one. Those are not
+        // asked for: a statement that fails ends the transaction this runs in.
+        let mut there: Option<Vec<String>> = None;
         let mut rows: HashMap<&'r str, u64> = HashMap::new();
         let mut total = 0u64;
         for r in stale {
@@ -240,8 +243,14 @@ impl Workbook {
                 let n = match rows.get(t.as_str()) {
                     Some(n) => *n,
                     None => {
-                        // A formula may name a table that is gone.
-                        let n = db.count_rows(t).unwrap_or(0);
+                        let there = match &mut there {
+                            Some(there) => there,
+                            none => none.insert(storage::user_tables(&self.conn)?),
+                        };
+                        let n = match there.iter().find(|x| x.eq_ignore_ascii_case(t) || x.to_lowercase() == *t) {
+                            Some(table) => db.count_rows(table)?,
+                            None => 0,
+                        };
                         rows.insert(t, n);
                         n
                     }

@@ -394,7 +394,7 @@ A sheet cell can compute over tables with the same formulas:
 
 The sheet engine holds no cells for a Table, so it cannot read one. A formula that names a table,
 or points into one by address or through a defined name, becomes a *table cell*: Alephgrid
-works it out (`formula_route.rs`). `[@column]` is refused: a sheet cell has no row. A formula
+works it out (`formula_route.rs`). A formula
 that cannot work is refused with the place it goes wrong, before it is saved and in the formula
 bar's check. Other formulas stay sheet formulas.
 
@@ -406,6 +406,8 @@ bar's check. Other formulas stay sheet formulas.
 | `G:G` | The whole column as shown, with the header (`SUM` skips it, `COUNTA` counts it) |
 | `F:K`, `A1:K10` | Across the Table's edge: its cells and the ordinary cells beside it, as one range |
 | `flights[fare]`, `flights[[fare]:[distance]]` | Every record, whatever the sort and filter |
+| `flights[@fare]`, or `[@fare]` beside the Table | The record on the formula's own row, as shown. It needs a cell on the Table's sheet, below row 1. `[@fare]` is saved with the Table's name. |
+| `flights[[#Totals],[fare]]` | What the total row says under the column: the records that the filter keeps. Refused while the column has no total. |
 
 While a formula is being written, a click on a Table's cell inserts its address; a click on a
 column's name or letter inserts `flights[fare]`.

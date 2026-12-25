@@ -22,8 +22,8 @@ test("a Table is labelled and copies into plain cells report what was left out",
 
   // Table → plain cells from the Table's own menu.
   await table.click();
-  await page.getByRole("menuitem", { name: "Copy table as plain cells…" }).click();
-  const dialog = page.getByRole("dialog", { name: "Copy rows as plain cells" });
+  await page.getByRole("menuitem", { name: "Copy table as ordinary cells…" }).click();
+  const dialog = page.getByRole("dialog", { name: "Copy rows as ordinary cells" });
   await expect(dialog).toContainText("Copies the first 250 of 250 rows");
   await dialog.getByRole("button", { name: "Copy", exact: true }).click();
   await expect(page.locator(".toast-success")).toContainText("Copied 250 rows of rows into sheet rows copy");

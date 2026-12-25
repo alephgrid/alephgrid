@@ -47,6 +47,8 @@ function toggles(button: HTMLButtonElement, open: (closed: () => void) => void):
 
 export type Select = HTMLButtonElement & { setOptions(...options: HTMLOptionElement[]): void };
 
+let choices = 0;
+
 /** A form control that chooses one of `options`, used like the browser's own select: `value`,
  *  `disabled`, and `input` and `change` events when the user picks. Its accessible name stays the
  *  label it is given; the chosen option is its value. */
@@ -67,19 +69,37 @@ export function selectBox(attrs: Record<string, any>, ...options: (HTMLOptionEle
     button.focus({ preventScroll: true });
     const r = button.getBoundingClientRect();
     const items = [...model.options].map((o, i): MenuItem => ({ label: o.text, checked: o.selected, disabled: o.disabled, action: () => pick(i) }));
-    showMenu(items, r.left, r.bottom + 4, { label: button.getAttribute("aria-label") ?? undefined, above: r.top - 4, onClose: closed, listbox: true, minWidth: r.width });
+    showMenu(items, r.left, r.bottom + 4, { label: button.getAttribute("aria-label") ?? undefined, above: r.top - 4, onClose: () => { button.removeAttribute("aria-controls"); closed(); }, listbox: true, minWidth: r.width });
+    const list = [...document.querySelectorAll<HTMLElement>(".menu[role=listbox]")].at(-1);
+    if (list) { list.id ||= `choices-${++choices}`; button.setAttribute("aria-controls", list.id); }
   });
   Object.defineProperty(button, "value", { get: () => model.value, set: (v: string) => { model.value = v; show(); } });
   show();
   return Object.assign(button, { setOptions: (...next: HTMLOptionElement[]) => { model.replaceChildren(...next); show(); } });
 }
 
-/** Neutrals first, then one strong and one light row: readable as text and as fills. */
-const SWATCHES: [string, string][] = [
+/** Neutrals first, then one strong and one light row: readable as text and as fills. Purple, pink
+ *  and orange are left out on purpose; "More colors…" still gives any of them. */
+export const SWATCHES: [string, string][] = [
   ["Black", "#111315"], ["Dark gray", "#5C6268"], ["Gray", "#9AA1A9"], ["Light gray", "#D5D9DE"], ["Pale gray", "#F1F2F4"], ["White", "#FFFFFF"],
-  ["Green", "#047857"], ["Blue", "#2563EB"], ["Teal", "#0E7490"], ["Purple", "#7C3AED"], ["Red", "#C2362B"], ["Pink", "#BE185D"],
-  ["Light green", "#D5EFE4"], ["Light blue", "#DCE8FD"], ["Light teal", "#D3EEF3"], ["Light purple", "#E9E0FC"], ["Light red", "#FBDDD9"], ["Light pink", "#F9DCE9"],
+  ["Green", "#047857"], ["Blue", "#2563EB"], ["Teal", "#0E7490"], ["Slate", "#33475B"], ["Red", "#C2362B"], ["Yellow", "#F7D917"],
+  ["Light green", "#D5EFE4"], ["Light blue", "#DCE8FD"], ["Light teal", "#D3EEF3"], ["Light slate", "#DDE4EC"], ["Light red", "#FBDDD9"], ["Light yellow", "#FBF3C4"],
 ];
+
+/** What people call a colour: its name in the picker, else the nearest plain word for its hue
+ *  and lightness. */
+export function colorName(color: string): string {
+  const code = color.toUpperCase(), own = SWATCHES.find(([, c]) => c === code);
+  if (own) return own[0];
+  const rgb = /^#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})$/.exec(code)?.slice(1).map((x) => parseInt(x, 16) / 255);
+  if (!rgb) return code;
+  const [r, g, b] = rgb, high = Math.max(r, g, b), low = Math.min(r, g, b), light = (high + low) / 2, spread = high - low;
+  if (spread < 0.05) return light > 0.98 ? "White" : light > 0.75 ? "Light gray" : light > 0.4 ? "Gray" : light > 0.12 ? "Dark gray" : "Black";
+  const turn = 60 * (high === r ? ((g - b) / spread + 6) % 6 : high === g ? (b - r) / spread + 2 : (r - g) / spread + 4);
+  const hue = turn < 14 || turn >= 345 ? "red" : turn < 42 ? "orange" : turn < 68 ? "yellow" : turn < 165 ? "green" : turn < 200 ? "teal" : turn < 252 ? "blue" : turn < 295 ? "purple" : "pink";
+  const said = light > 0.8 ? `Light ${hue}` : light < 0.28 ? `Dark ${hue}` : hue;
+  return said[0].toUpperCase() + said.slice(1);
+}
 const COLUMNS = 6;
 
 interface SwatchOptions {
@@ -90,7 +110,12 @@ interface SwatchOptions {
   current: () => string | undefined;
   /** `""` removes the colour. */
   pick: (color: string) => void;
+  /** Colours to offer in place of the usual ones; `shown` is how the swatch is painted. */
+  colors?: { label: string; value: string; shown: string }[];
 }
+
+/** Open a grid of swatches under `anchor`. */
+export const swatchPopup = (anchor: HTMLButtonElement, o: Omit<SwatchOptions, "icon">): void => swatchPopover(anchor, o, () => {});
 
 export type SwatchButton = HTMLButtonElement & { setColor(color: string | undefined): void };
 
@@ -112,7 +137,7 @@ export function swatchField(o: { label: string; color: string }): SwatchField {
   let value = o.color;
   const chip = el("span", { class: "swatch-chip", "aria-hidden": "true" }), text = el("span", { class: "swatch-code" });
   const button = el("button", { class: "swatch-field", type: "button", "aria-haspopup": "dialog", "aria-expanded": "false" }, chip, text, icon("chevron", 12));
-  const show = () => { chip.style.background = value; text.textContent = value; button.setAttribute("aria-label", `${o.label}: ${value}`); };
+  const show = () => { chip.style.background = value; text.textContent = colorName(value); button.title = value; button.setAttribute("aria-label", `${o.label}: ${colorName(value)}`); };
   toggles(button, (closed) => swatchPopover(button, { label: o.label, current: () => value, pick: (c) => { value = c; show(); button.dispatchEvent(new Event("change", { bubbles: true })); } }, closed));
   Object.defineProperty(button, "value", { get: () => value, set: (v: string) => { value = v; show(); } });
   show();
@@ -123,8 +148,8 @@ function swatchPopover(anchor: HTMLButtonElement, o: Omit<SwatchOptions, "icon">
   closeMenu();
   const now = o.current()?.toUpperCase();
   const choose = (color: string) => { close(true); o.pick(color); };
-  const cells = SWATCHES.map(([name, color]) => el("button", { class: "swatch", type: "button", "aria-label": name, title: name,
-    "aria-pressed": color === now ? "true" : "false", style: `--swatch:${color}`, onclick: () => choose(color) }));
+  const cells = (o.colors?.map((c) => [c.label, c.value, c.shown]) ?? SWATCHES).map(([name, color, shown = color]) => el("button", { class: "swatch", type: "button", "aria-label": name, title: name,
+    "aria-pressed": color.toUpperCase() === now ? "true" : "false", style: `--swatch:${shown}`, onclick: () => choose(color) }));
   const none = o.none === undefined ? null : el("button", { class: "menu-item swatch-none", type: "button", onclick: () => choose("") }, el("span", {}, o.none));
   // The system's own picker, for any other colour.
   const custom = el("input", { type: "color", class: "swatch-input", tabindex: "-1", "aria-hidden": "true", value: /^#[0-9A-F]{6}$/.test(now ?? "") ? now!.toLowerCase() : "#047857" });
@@ -133,16 +158,20 @@ function swatchPopover(anchor: HTMLButtonElement, o: Omit<SwatchOptions, "icon">
   const box = el("div", { class: "menu swatches", role: "dialog", "aria-label": o.label }, none,
     el("div", { class: "swatch-grid", role: "group", "aria-label": "Colors" }, ...cells), el("div", { class: "swatch-more" }, more, custom));
 
+  // Escape closes the colors and nothing under them, wherever the focus is.
+  const esc = (e: KeyboardEvent) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(true); } };
   const outside = (e: Event) => { if (!box.contains(e.target as Node)) close(false); };
   const close = (refocus: boolean) => {
     if (!box.isConnected) return;
     box.remove();
     document.removeEventListener("mousedown", outside, true);
+    document.removeEventListener("keydown", esc, true);
+    anchor.setAttribute("aria-expanded", "false");
     closed();
     if (refocus && anchor.isConnected) anchor.focus();
   };
   box.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" || e.key === "Tab") { e.preventDefault(); e.stopPropagation(); close(true); return; }
+    if (e.key === "Tab") { e.preventDefault(); e.stopPropagation(); close(true); return; }
     // One column of rows: "none", the grid, "more".
     const all: HTMLElement[] = [...(none ? [none] : []), ...cells, more];
     const first = none ? 1 : 0;
@@ -154,10 +183,13 @@ function swatchPopover(anchor: HTMLButtonElement, o: Omit<SwatchOptions, "icon">
     e.preventDefault();
     all[Math.max(0, Math.min(all.length - 1, i + step))].focus();
   });
-  document.body.append(box);
+  // Over a dialog it belongs to that dialog, as a menu does.
+  (anchor.closest(".backdrop") ?? document.body).append(box);
   const r = anchor.getBoundingClientRect(), b = box.getBoundingClientRect();
   box.style.left = `${Math.max(8, Math.min(r.left, innerWidth - b.width - 8))}px`;
   box.style.top = `${Math.max(8, Math.min(r.bottom + 4, innerHeight - b.height - 8))}px`;
   document.addEventListener("mousedown", outside, true);
+  document.addEventListener("keydown", esc, true);
+  anchor.setAttribute("aria-expanded", "true");
   (cells.find((c) => c.getAttribute("aria-pressed") === "true") ?? none ?? cells[0]).focus({ preventScroll: true });
 }

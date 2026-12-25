@@ -2,6 +2,7 @@
 // client) asks to act for you. You see who asks, where it sends you back, the space, the
 // scopes, and that it can never approve changes. Always shown; nothing is remembered.
 
+import { isUnauthenticated } from "./account";
 import { api, http, seg } from "./api";
 import { features } from "./features";
 import { el } from "./ui";
@@ -14,6 +15,8 @@ export async function consentPage(app: HTMLElement, request: string): Promise<vo
   try {
     info = await http<RequestInfo>("GET", `/api/oauth/requests/${seg(request)}`);
   } catch (e) {
+    // Signed out: the router shows the sign-in page, which comes back here.
+    if (isUnauthenticated(e)) throw e;
     app.replaceChildren(el("div", { class: "auth-page" }, el("h1", {}, "Connect an agent"), el("p", { class: "dialog-error" }, (e as Error).message)));
     return;
   }

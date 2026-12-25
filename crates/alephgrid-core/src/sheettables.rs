@@ -182,7 +182,7 @@ pub(crate) struct HomeMove {
 #[derive(Debug, Clone)]
 pub(crate) struct Home {
     table: String,
-    sheet_id: u32,
+    pub(crate) sheet_id: u32,
     pub(crate) column: u32,
     pub(crate) column_order: Vec<String>,
     pub(crate) view: ViewSpec,
@@ -191,7 +191,7 @@ pub(crate) struct Home {
 }
 
 fn homes(conn: &Connection) -> Result<Vec<Home>> {
-    let mut stmt = conn.prepare("SELECT table_name, sheet_id, col, column_order, view, view_rev, source FROM _rf_sheet_tables ORDER BY sheet_id, col")?;
+    let mut stmt = conn.prepare_cached("SELECT table_name, sheet_id, col, column_order, view, view_rev, source FROM _rf_sheet_tables ORDER BY sheet_id, col")?;
     let rows = stmt.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, i64>(5)?, r.get::<_, String>(6)?))
     })?;
@@ -358,6 +358,8 @@ pub(crate) struct PlacedTable {
     /// Every column in the table's own order, which structured references go by.
     pub columns: Vec<String>,
     pub view: ViewSpec,
+    /// What its row of totals says, by column.
+    pub totals: std::collections::BTreeMap<String, crate::TotalKind>,
     /// Changes when an address inside the Table can mean another cell.
     pub state: u64,
 }
@@ -376,6 +378,7 @@ impl PlacedTable {
 pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<PlacedTable>> {
     use std::hash::{Hash, Hasher};
     let mut out = Vec::new();
+    let mut totals = crate::tablelook::totals(db.conn)?;
     for home in homes(db.conn)? {
         let Some((_, sheet)) = sheets.iter().find(|(id, _)| *id == home.sheet_id) else { continue };
         let columns: Vec<String> = db.columns(&home.table)?.into_iter().map(|c| c.name).collect();
@@ -383,8 +386,9 @@ pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<Pla
         shown.extend(columns.iter().filter(|c| !home.column_order.contains(c)).cloned());
         shown.retain(|c| !home.view.hidden.contains(c));
         let mut state = std::collections::hash_map::DefaultHasher::new();
-        (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?).hash(&mut state);
-        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, state: state.finish() });
+        let totals = totals.remove(&home.table).unwrap_or_default();
+        (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?, serde_json::to_string(&totals)?).hash(&mut state);
+        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, totals, state: state.finish() });
     }
     Ok(out)
 }
@@ -517,6 +521,7 @@ impl Workbook {
         if view == current.view {
             return Ok(current);
         }
+        self.expect_view_open(table, &current.view, &view)?;
         self.mutating("table_view_set", None, |wb| {
             let (before, after) = (current.view.clone(), view.clone());
             wb.name_step(match () {
@@ -560,11 +565,27 @@ impl Workbook {
 
     /// Give a table made by the change in progress its sheet.
     pub(crate) fn place_new_table(&mut self, table: &str, source: &TableSource) -> Result<()> {
+        self.place_table_on_new_sheet(table, source)?;
+        self.block_step("it made a table; delete the table instead");
+        Ok(())
+    }
+
+    /// The same for a step that can take the table back (`tablekeep.rs`).
+    pub(crate) fn place_table_on_new_sheet(&mut self, table: &str, source: &TableSource) -> Result<()> {
         let sheet_id = self.with_sheets(|s| s.add_table_sheet(table))?;
         add_home(&self.conn, table, sheet_id, source)?;
-        self.block_step("it made a table; delete the table instead");
         self.derived_sheets = true;
         Ok(())
+    }
+
+    /// Give a table made by the change in progress a place on a sheet that is there, where its
+    /// columns are free.
+    pub(crate) fn place_table_at(&mut self, table: &str, sheet: u32, column: u32) -> Result<()> {
+        let sheet_id = self.sheets().sheet_id(sheet)?;
+        add_home(&self.conn, table, sheet_id, &TableSource::default())?;
+        self.conn.execute("UPDATE _rf_sheet_tables SET col = ? WHERE table_name = ?", params![column as i64, table])?;
+        self.derived_sheets = true;
+        self.check_table_room(table)
     }
 
     /// Forget the home of a table that was just dropped, and delete its sheet when nothing

@@ -92,21 +92,21 @@ The older names `--bg`, `--panel`, `--border`, `--border-strong`, `--muted`, `--
 | `--grid-comment` | `#5C6268` | `#A8AEB5` |
 | `--table-head` | `#EDF6F3` | `#14231E` |
 | `--sel-fill` | `rgba(4,120,87,.08)` | `rgba(52,195,143,.12)` |
-| `--reference-0` to `-3` | `#0E7490` `#7C3AED` `#BE185D` `#4D7C0F` | `#4FC3D9` `#B79CF5` `#F07AA6` `#9BC75A` |
+| `--reference-0` to `-3` | `#0E7490` `#475569` `#8B1A1A` `#4D7C0F` | `#4FC3D9` `#B4C2CF` `#E5564A` `#9BC75A` |
 
 ### Chart series
 
 | Tokens | Light | Dark |
 |---|---|---|
-| `--chart-0` to `-3` | `#008567` `#2878C8` `#CC485D` `#714CA0` | `#32C99A` `#75ADFF` `#E0687F` `#CDBEFA` |
-| `--chart-4` to `-7` | `#5E6705` `#119CB0` `#793A25` `#C47919` | `#A2B03A` `#1AA3AC` `#C96F3A` `#F1BA58` |
-| `--chart-8` to `-11` | `#003D2F` `#134E94` `#9A3F50` `#3B2D6D` | `#B9FBDF` `#477FD9` `#FF9EAE` `#725CA4` |
-| `--chart-12` to `-15` | `#384400` `#056D7F` `#5C1D00` `#795934` | `#D3F284` `#407178` `#F9CAB4` `#8C6600` |
-| `--chart-16` to `-19` | `#619676` `#0091EF` `#920158` `#8776B1` | `#6FA88C` `#005EE5` `#B5407C` `#AD91D2` |
+| `--chart-0` to `-3` | `#008567` `#2878C8` `#C47919` `#C2362B` | `#32C99A` `#75ADFF` `#F1BA58` `#EF6B5E` |
+| `--chart-4` to `-7` | `#168B98` `#718832` `#A05C38` `#526A7A` | `#58C8D0` `#B7CF70` `#DBA080` `#A3BBCB` |
+| `--chart-8` to `-11` | `#003D2F` `#134E94` `#795934` `#8E2F2A` | `#B9FBDF` `#477FD9` `#8C6600` `#D9574C` |
+| `--chart-12` to `-15` | `#056D7F` `#384400` `#5C1D00` `#33475B` | `#407178` `#D3F284` `#F9CAB4` `#CEDDE6` |
+| `--chart-16` to `-19` | `#619676` `#0091EF` `#5A5A5A` `#7A6A00` | `#6FA88C` `#005EE5` `#BDBDBD` `#C9B458` |
 
-The first eight are emerald, blue, rose, violet, olive, teal, brown, amber. Amber reads as a
-warning, so it comes last. 8 to 15 are the same eight in a second tone, 16 to 19 the first four
-in a third.
+The first series are green, blue, amber and red, so that neighbours differ in hue and not only in
+shade. Purple and pink are not used in the app or offered in its color lists; a file or a custom
+color may still have them.
 
 ### Type
 
@@ -165,7 +165,7 @@ Three rows above the grid, the same on every sheet. Code: `web/src/shell/`.
 
 1. **Title row.** The mark (back to all workbooks), the workbook name (click to rename), the save
    state with a dot, then the menus on the same row. At the right: agents working now, **Search
-   commands** (⌘K), **Connect agent**, **Share** where sharing is on, the theme button and **More**.
+   commands** (⇧⌘K), **Connect agent**, **Share** where sharing is on, the theme button and **More**.
 2. **Toolbar.** One row with hairline dividers: Undo, Redo; **Get data** (the one filled button);
    cell formats; filter and sort; chart, Analyze, custom
    functions; explorer, find, names, SQL (when the server allows it) and Export. When the
@@ -241,20 +241,21 @@ red there.
 ## Panels and dialogs
 
 **One right-hand slot.** It holds one panel: Chart, Summarize, Custom functions, Analyze,
-Cell rules, Trace or Agent.
+Conditional formatting (with Data validation and Lock cells), Trace cells or Agent.
 Opening one closes the other. Empty, it takes no room. Each panel has a title, a close button and
 closes on Escape. Opening a panel never changes the workbook.
 
 - **Chart.** Type tiles (Column, Stacked, Bar, Line, Area, Scatter, Pie, Histogram,
-  Mixed), title,
+  Combo), title,
   subtitle, data range, categories, series (show and rename), stacking, legend, axis (minimum,
-  maximum, unit, start at zero, value labels, logarithmic). Only what applies to the type shows.
+  maximum, unit, start at zero, data labels, logarithmic). Only what applies to the type shows.
   Changes draw at once. At 900 px and below the panel sits under the grid.
 - **Summarize.** Table, group columns, values (sum, average, count, minimum, maximum, count
   different), all or filtered rows, and where to put the result.
-- **Cell rules.** Three tabs: Values, Colors and Locks. The form for the selected cells, then a list
+- **Rules.** Called Data validation, Conditional formatting or Lock cells, by the tab that is open:
+  Validation, Formatting, Locks. The form for the selected cells, then a list
   of what this sheet has.
-- **Trace.** Two lists: what the active cell reads, and what reads it. Each entry goes there.
+- **Trace cells.** Two lists: what the active cell reads, and what reads it. Each entry goes there.
 - **Custom functions.** A list, then an editor with Function, Tests and Versions tabs. 480 px at
   first, resizable from 360 px while 560 px of grid remain. See [FUNCTIONS.md](FUNCTIONS.md).
 
@@ -335,7 +336,8 @@ sortable list with menus that follow the person's role.
 
 ## Menus, command search, keyboard
 
-Menus: File, Edit, View, Insert, Format, Sheet, Data, Tools, Help. They, the toolbar, command
+Menus: File, Edit, View, Insert, Format, Sheet, Formulas, Data, Tools, Help. Commands of one
+kind stand in a submenu, so no menu is longer than the window. They, the toolbar, command
 search and the shortcut list use one set of commands. A command that cannot run stays reachable
 and says why in place of its shortcut ("SQL is off on this server").
 
@@ -343,17 +345,18 @@ and says why in place of its shortcut ("SQL is off on this server").
 
 | Menu | Holds |
 |---|---|
-| File | New sheet, Get data, exports, rename workbook, all workbooks |
+| File | New sheet, templates, Get data, versions, Export, print, rename workbook, all workbooks |
 | Edit | Undo and redo (named after the step), paste special, go to, find, find and replace |
-| View | Zoom, show formulas, trace cells, freeze, hide and unhide, group and ungroup, explorer, theme |
-| Insert | Sheet, chart, column, pictures, sparklines, link, note, named range, Table from SQL query, sample flights |
-| Format | Table column formats, text style, number formats, sizes, merge, color rules, format painter, clear formatting |
-| Sheet | New sheet and what can be done to the open one, locked cells included |
-| Data | Get data, connected Tables, filter, sort, saved views, allowed values, remove duplicates, split text, goal seek, columns and Tables, summarize, analyze, dashboards, data tools |
-| Tools | SQL workspace, custom functions, change history, compute and size, command palette |
-| Help | Formula help, keyboard shortcuts, tips, tour |
+| View | Zoom, Freeze, Split, show formulas, gridlines, headings, page-break preview, windows, saved views, comments, explorer, Theme |
+| Insert | Chart, pivot table, sparklines, slicer, link, comment, note, checkbox, Picture, Shape, symbol, Rows and columns, table, Table from SQL query, Page break, sheet, sample flights |
+| Format | Format cells, cell styles, conditional formatting, text style, Number, Merge, Rows, Columns, column formats, format as table, format painter, clear formatting |
+| Sheet | New sheet and what can be done to the open one, locks and protection included |
+| Formulas | Function help, AutoSum, named ranges, custom functions, trace, evaluate, watch, possible mistakes, calculation options, links to other workbooks |
+| Data | Get data, connected tables, sort, filter, data validation, remove duplicates, split text, flash fill, summarize, analyze, subtotals, consolidate, What-if analysis, Table |
+| Tools | SQL workspace, dashboards, change history, evidence pack, compute and size, command palette |
+| Help | Function help, keyboard shortcuts, tips, tour |
 
-**Command search** (⌘K) is a search field over one list, with shortcuts at the right. ⌘/ lists
+**Command search** (⇧⌘K) is a search field over one list, with shortcuts at the right. ⌘/ lists
 every shortcut. The toolbar is one Tab stop; arrows move along it. Shift+F10 and the menu key
 open the menu of the cell, column, row or tab. See [KEYBOARD.md](KEYBOARD.md).
 
@@ -408,7 +411,13 @@ The save state by the workbook name, first match wins:
 `web/src/charts.ts`, plain SVG in theme colours. Charts are placed on a sheet and are also drawn
 by Analyze.
 
-- Types: column, bar, line, area, scatter, pie, histogram, mixed, and stacked columns.
+- Types: column, bar, line, area, scatter, bubble, pie, histogram, mixed, and stacked columns in
+  `charts.ts`; waterfall, funnel, pareto, box, stock, radar, treemap, sunburst and gauge in
+  `chartkinds.ts`.
+- **Not by colour alone.** Series that fill an area also have a light texture, which gets stronger in print
+  and when the system asks for more contrast. Trendlines are dotted, a fall in a waterfall has a signed label,
+  a rise in a stock chart is hollow, and radar series differ by dash and mark. Parts of a treemap and
+  a sunburst are named in place.
 - **Right axis.** In mixed and line charts, and in column and area charts that are not stacked, a
   series can use the right axis, which has its own ends and unit. One series always keeps the left.
   By itself, a line goes right in a mixed chart when it is over four times smaller or larger than the
@@ -421,7 +430,7 @@ by Analyze.
 - Hairline guides, 11 px tabular ticks, legend placed automatically or by choice.
 - The tooltip is dark in both themes. Other categories dim to 70%.
 - A selected chart has an accent edge, eight handles and a small bar: type, Edit, Duplicate,
-  Delete. Delete offers Undo. Arrow keys read values.
+  Delete, More. Delete offers Undo. Arrow keys read values.
 - Every chart also carries its values as a table for screen readers.
 - Limits: 100 categories, 1,000 points, 20 series, 8 pie slices, 50 charts on a sheet.
 
