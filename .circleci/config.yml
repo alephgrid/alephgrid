@@ -618,10 +618,11 @@ jobs:
           paths:
             - dist/*-apple-darwin.tar.gz*
 
-  # The Windows program and its zip. The C++ runtime is linked in (crt-static), so that nobody
-  # needs to install it; tools/release/pypi.py refuses a program that needs it. A release restores
-  # no cache; tools/ci.sh windows-release does.
-  release-windows:
+  # DuckDB for the Windows program. A release restores no cache, and all of the build together
+  # takes more than the hour a job may last, so this job compiles DuckDB and hands it to
+  # release-windows through the workspace, which only this pipeline can write.
+  # tools/ci.sh windows-release does restore a cache here.
+  release-windows-duckdb:
     machine:
       image: windows-server-2022-gui:current
     resource_class: windows.medium
@@ -631,35 +632,71 @@ jobs:
       CARGO_TERM_COLOR: never
       # The assembler output shipped with aws-lc, so the machine needs no NASM.
       AWS_LC_SYS_PREBUILT_NASM: "1"
+      # The C++ runtime is linked in, so that nobody needs to install it; tools/release/pypi.py
+      # refuses a program that needs it.
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
       PYTHONUTF8: "1"
     steps:
       - checkout
-      - attach_workspace:
-          at: .
       - windows-setup
       - unless:
           condition: << pipeline.parameters.run_release >>
           steps:
             - restore_cache:
                 keys:
-                  - v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
                   - v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
       - run:
-          name: Release build
-          command: source ~/ci-env; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; touch ~/built; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
+          name: Release build, stopped once DuckDB is compiled
           no_output_timeout: 58m
+          command: |
+            source ~/ci-env
+            # Building DuckDB's crate alone would give it other features, and it would be compiled
+            # again. Cargo writes `output` when the crate's build script has succeeded.
+            build=target/x86_64-pc-windows-msvc/release/build
+            compiled() { compgen -G "$build/libduckdb-sys-*/output" >/dev/null; }
+            if ! compiled; then
+              cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc &
+              cargo=$!
+              until compiled; do
+                kill -0 $cargo 2>/dev/null || { wait $cargo; break; }
+                [ "$(left)" -gt 1 ] || { echo "DuckDB was not compiled in time"; exit 1; }
+                sleep 5
+              done
+              if kill -0 $cargo 2>/dev/null; then sleep 10; taskkill //F //T //PID "$(cat /proc/$cargo/winpid)"; fi
+            fi
+            for d in "$build"/libduckdb-sys-*/; do
+              if [ -f "$d/output" ]; then echo "DuckDB took $(( $(stat -c %Y "$d/output") - $(stat -c %Y "$d/invoked.timestamp") )) s"; fi
+              rm -f "$d"/out/*.o   # they are in the library now
+            done
+            du -sh target
       - unless:
           condition: << pipeline.parameters.run_release >>
           steps:
-            - run:
-                name: Name the cache
-                when: always
-                command: "[ -f ~/built ] || date > cache-name"
             - save_cache:
-                when: always
-                key: v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+                key: v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-duckdb
                 paths: *win-cache
+      - persist_to_workspace:
+          root: .
+          paths:
+            - target/x86_64-pc-windows-msvc/release
+            - target/release
+
+  # The Windows program and its zip.
+  release-windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment: *windows-release-env
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - windows-setup
+      - run:
+          name: Release build
+          command: source ~/ci-env; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
+          no_output_timeout: 58m
       - run:
           name: Smoke tests, then package
           command: |
@@ -676,42 +713,6 @@ jobs:
             - dist/*-x86_64-pc-windows-msvc.zip*
       - store_artifacts:
           path: dist
-
-  # A trial, once: does it cross-compile for Windows on ARM64?
-  windows-arm64-trial:
-    machine:
-      image: windows-server-2022-gui:current
-    resource_class: windows.medium
-    shell: bash.exe --login -eo pipefail
-    environment:
-      CARGO_INCREMENTAL: "0"
-      CARGO_TERM_COLOR: never
-      AWS_LC_SYS_PREBUILT_NASM: "1"
-      CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-    steps:
-      - checkout
-      - attach_workspace:
-          at: .
-      - windows-setup
-      - run:
-          name: What the machine has
-          command: |
-            source ~/ci-env; rustup target add aarch64-pc-windows-msvc
-            ls -d "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/MSVC/*/bin/Hostx64/* || true
-            ls "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/Llvm/x64/bin/clang.exe "/c/Program Files/LLVM/bin/clang.exe" || true
-            which clang cmake ninja || true
-      - run:
-          name: The crates with assembly first, then all
-          no_output_timeout: 58m
-          command: |
-            source ~/ci-env
-            for d in "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Tools/Llvm/x64/bin "/c/Program Files/LLVM/bin"; do [ -d "$d" ] && export PATH="$PATH:$d"; done
-            t=aarch64-pc-windows-msvc
-            timeout "$(left)" cargo build --release --locked --target $t -p ring -p aws-lc-rs
-            timeout "$(left)" cargo build --release --locked --target $t -p alephgrid-server
-            ls -l target/$t/release/alephgrid.exe
-      - store_artifacts:
-          path: target/aarch64-pc-windows-msvc/release/alephgrid.exe
 
   # The npm package, the wheel and tools/install.ps1, each installed from the built files on a
   # machine that did not build them.
@@ -921,10 +922,9 @@ workflows:
     when: << pipeline.parameters.run_windows_release >>
     jobs:
       - web
+      - release-windows-duckdb
       - release-windows:
-          requires: [web]
-      - windows-arm64-trial:
-          requires: [web]
+          requires: [web, release-windows-duckdb]
       - release-windows-install:
           requires: [release-windows]
       - release-sbom
@@ -1047,8 +1047,11 @@ workflows:
       - release-macos:
           requires: [release-check, web]
           filters: *on-tags
+      - release-windows-duckdb:
+          requires: [release-check]
+          filters: *on-tags
       - release-windows:
-          requires: [release-check, web]
+          requires: [web, release-windows-duckdb]
           filters: *on-tags
       - release-windows-install:
           requires: [release-windows]
