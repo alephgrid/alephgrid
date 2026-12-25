@@ -126,6 +126,10 @@ impl Realms {
             let (from, to) = (root.data_dir.join(".control").join("keys").join("ticket.key"), dir.join(".control").join("keys").join("ticket.key"));
             if from.exists() && !to.exists() {
                 std::fs::create_dir_all(to.parent().unwrap_or(&dir))?;
+                // A copy keeps the mode on Unix; Windows gives it the folder's access list instead.
+                #[cfg(windows)]
+                std::io::Write::write_all(&mut alephgrid_auth::private::open_new(&std::fs::OpenOptions::new(), &to)?, &zeroize::Zeroizing::new(std::fs::read(&from)?))?;
+                #[cfg(not(windows))]
                 std::fs::copy(&from, &to).with_context(|| format!("giving realm {slug} this node's ticket key"))?;
             }
         }

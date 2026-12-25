@@ -7,6 +7,7 @@
 //! * [`slh`]: SLH-DSA (hash-based) signatures for the long-lived root key.
 //! * [`merkle`]: RFC 9162 Merkle trees (the receipt log, content-addressed files).
 //! * [`note`]: C2SP signed notes, checkpoints and witness cosignatures.
+//! * [`private`]: files and directories only the current user can open.
 //! * [`cbor`] and [`cose`]: COSE_Sign1 statements and receipts (RFC 9052, RFC 9943).
 //!
 //! The crate has no HTTP and no database, so it can be tested, fuzzed and audited alone.
@@ -18,6 +19,7 @@ pub mod keys;
 pub mod merkle;
 pub mod note;
 pub mod pq;
+pub mod private;
 pub mod slh;
 pub mod ticket;
 pub mod webauthn;

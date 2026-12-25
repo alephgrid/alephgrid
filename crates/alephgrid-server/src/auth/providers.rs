@@ -57,6 +57,9 @@ pub struct KeychainProvider {
 impl KeychainProvider {
     /// `SERVICE[/ACCOUNT]`; the account defaults to `master`.
     pub fn parse(spec: &str) -> Result<KeychainProvider> {
+        if cfg!(windows) {
+            bail!("--master-key-keychain does not work on Windows yet; use the default key file, --master-key-file or --master-key-command");
+        }
         let (service, account) = spec.split_once('/').unwrap_or((spec, "master"));
         if service.trim().is_empty() || account.trim().is_empty() {
             bail!("--master-key-keychain takes SERVICE or SERVICE/ACCOUNT");
@@ -176,7 +179,16 @@ pub struct CommandProvider {
 
 impl KeyProvider for CommandProvider {
     fn master(&self) -> Result<Zeroizing<[u8; KEY_LEN]>> {
-        let out = Command::new("sh").arg("-c").arg(&self.command).stdin(Stdio::null()).stderr(Stdio::inherit()).output().context("running --master-key-command")?;
+        #[cfg(not(windows))]
+        let mut shell = Command::new("sh");
+        #[cfg(not(windows))]
+        shell.arg("-c").arg(&self.command);
+        // `/S` with the outer quotes: cmd runs exactly what is between them.
+        #[cfg(windows)]
+        let mut shell = Command::new("cmd");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(shell.args(["/D", "/S", "/C"]), format!("\"{}\"", self.command));
+        let out = shell.stdin(Stdio::null()).stderr(Stdio::inherit()).output().context("running --master-key-command")?;
         if !out.status.success() {
             bail!("--master-key-command failed ({})", out.status);
         }
@@ -279,7 +291,7 @@ impl KmsProvider {
             use std::os::unix::fs::OpenOptionsExt;
             o.mode(0o600);
         }
-        let mut f = o.open(path).with_context(|| format!("creating {}", path.display()))?;
+        let mut f = alephgrid_auth::private::open_new(&o, path).with_context(|| format!("creating {}", path.display()))?;
         f.write_all(blob.as_bytes())?;
         f.sync_all()?;
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
@@ -379,6 +391,13 @@ mod tests {
         assert!(p.stage_next().is_err(), "a command's key is rotated where it is kept");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn the_keychain_is_refused_on_windows() {
+        assert!(KeychainProvider::parse("alephgrid/prod").err().unwrap().to_string().contains("does not work on Windows yet"));
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn keychain_specs_parse() {
         let k = KeychainProvider::parse("alephgrid/prod").unwrap();

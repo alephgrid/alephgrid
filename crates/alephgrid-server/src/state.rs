@@ -1568,6 +1568,11 @@ pub fn fault_at(point: &'static str, path: &Path) -> Result<()> {
 impl AppState {
     pub fn new(config: Config) -> Result<Shared> {
         crate::tls::install();
+        // On Windows a folder on a drive's root lets every user change what is in it, so one
+        // made here is the current user's alone, and so is everything inside it.
+        #[cfg(windows)]
+        alephgrid_auth::private::create_dir(&std::fs::DirBuilder::new(), &config.data_dir)
+            .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         std::fs::create_dir_all(&config.data_dir)
             .with_context(|| format!("creating data dir {}", config.data_dir.display()))?;
         let control = config.data_dir.join(".control");

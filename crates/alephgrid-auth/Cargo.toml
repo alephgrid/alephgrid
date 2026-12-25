@@ -22,5 +22,9 @@ ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
 # Hash-based signatures (FIPS 205) for the root key and sealed checkpoints; pinned.
 slh-dsa = { version = "=0.2.0", features = ["zeroize"] }
 
+# Key files only the current user can open (private.rs): Windows has no file modes.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"

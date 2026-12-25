@@ -300,12 +300,20 @@ fn backup_path(path: &Path, version: u32) -> PathBuf {
 pub fn copy_durably(from: &Path, to: &Path) -> Result<()> {
     let tmp = to.with_extension("partial");
     std::fs::copy(from, &tmp).with_context(|| format!("copying {} to {}", from.display(), tmp.display()))?;
-    std::fs::File::open(&tmp)?.sync_all()?;
+    open_to_sync(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, to)?;
     if let Some(dir) = to.parent() {
         sync_dir(dir);
     }
     Ok(())
+}
+
+/// `path`, opened so that it can be synced: Windows syncs only files open for writing.
+pub fn open_to_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    return std::fs::OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    std::fs::File::open(path)
 }
 
 /// Make a rename or new file in `dir` durable. Best effort: not every platform can
