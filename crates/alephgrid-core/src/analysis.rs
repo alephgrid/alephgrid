@@ -562,7 +562,10 @@ impl Workbook {
             let r = {
                 let db = wb.db();
                 let view = match &spec.rows {
-                    Some(rows) => Some(db.materialize(&db.shared.view(rows.view_id)?)?),
+                    Some(rows) => {
+                        let entry = db.shared.view(rows.view_id)?;
+                        Some(db.materialize(&entry)?)
+                    }
                     None => None,
                 };
                 Replacement::of(&db, spec, view.as_deref())?
