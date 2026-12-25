@@ -105,6 +105,7 @@ Implemented is not the same as executed. As of 7 November 2026:
 |---|---|---|
 | pr (`check`) | yes | yes, the earlier `check` workflow on several PRs (9.16); not yet with the test gate and the fuzz targets added on 7 Nov |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
+| windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache) |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
 Run locally on 7 Nov: the test gate, `tools/mutants.py` (9 killed, 1 known survivor), the fuzz targets (64 cases each; then up to 5,000 cases
