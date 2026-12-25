@@ -111,7 +111,8 @@ fn no_formula_tells_a_hidden_one() {
     assert_eq!(t.wb.sheets().cell_detail(0, 2, 0).unwrap().input.replace(' ', ""), "=A1*21");
     assert_eq!((shows(&t, 0), shows(&t, 1)), ("#N/A".into(), "#N/A".into()));
     assert!(t.wb.undo_step(None, false).is_err(), "the lock stands in the way of an undo");
-    // Opened again, by hand, and without the lock.
+    // Opened again (without the reader, as after a restart), by hand, and without the lock.
+    drop(r);
     t.reopen();
     assert_eq!(shows(&t, 0), "#N/A");
     hide(&mut t, 2, false);

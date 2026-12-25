@@ -2553,6 +2553,9 @@ fn backup_to(conn: &Connection, path: &Path) -> Result<u64> {
     let detached = conn.execute_batch(&format!("DETACH {};", ident(&alias)));
     let revision = result?;
     detached?;
+    #[cfg(windows)]
+    crate::storage::sync_when_closed(path)?;
+    #[cfg(not(windows))]
     if let Ok(f) = crate::storage::open_to_sync(path) {
         f.sync_all()?;
     }

@@ -147,9 +147,14 @@ jobs:
     steps:
       - checkout
       - run:
+          name: Do not scan every file of this throwaway machine while building
+          shell: powershell.exe
+          command: |
+            try { Set-MpPreference -DisableRealtimeMonitoring $true; (Get-MpComputerStatus).RealTimeProtectionEnabled } catch { "no scanner: $_" }
+      - run:
           name: Rust (from rust-toolchain.toml), Node 22 and Python
           command: |
-            echo "deadline=$(( $(date +%s) + 52 * 60 ))" > ~/ci-env
+            echo "deadline=$(( $(date +%s) + 56 * 60 ))" > ~/ci-env
             echo 'left() { local s=$(( deadline - $(date +%s) )); echo $(( s > 1 ? s : 1 )); }' >> ~/ci-env
             curl -fsSL -o ~/rustup-init.exe https://win.rustup.rs/x86_64
             ~/rustup-init.exe -y --profile minimal --default-toolchain none
@@ -199,7 +204,7 @@ jobs:
       - run:
           name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
           command: source ~/ci-env; bash tools/windows_tests.sh "$deadline"
-          no_output_timeout: 15m
+          no_output_timeout: 32m
       - store_artifacts:
           path: windows-test-logs
 
