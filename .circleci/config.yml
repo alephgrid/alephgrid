@@ -642,42 +642,44 @@ jobs:
           steps:
             - restore_cache:
                 keys:
-                  - v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
+                  - v2-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
       - run:
           name: Release build, stopped once DuckDB is compiled
           no_output_timeout: 58m
           command: |
             source ~/ci-env
+            [ ! -f windows-target.tgz ] || { echo "from the cache"; exit 0; }
             # Building DuckDB's crate alone would give it other features, and it would be compiled
             # again. Cargo writes `output` when the crate's build script has succeeded.
             build=target/x86_64-pc-windows-msvc/release/build
             compiled() { compgen -G "$build/libduckdb-sys-*/output" >/dev/null; }
-            if ! compiled; then
-              cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc &
-              cargo=$!
-              until compiled; do
-                kill -0 $cargo 2>/dev/null || { wait $cargo; break; }
-                [ "$(left)" -gt 1 ] || { echo "DuckDB was not compiled in time"; exit 1; }
-                sleep 5
-              done
-              if kill -0 $cargo 2>/dev/null; then sleep 10; taskkill //F //T //PID "$(cat /proc/$cargo/winpid)"; fi
-            fi
-            for d in "$build"/libduckdb-sys-*/; do
-              if [ -f "$d/output" ]; then echo "DuckDB took $(( $(stat -c %Y "$d/output") - $(stat -c %Y "$d/invoked.timestamp") )) s"; fi
-              rm -f "$d"/out/*.o   # they are in the library now
+            cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc &
+            cargo=$!
+            until compiled; do
+              kill -0 $cargo 2>/dev/null || { wait $cargo; break; }
+              [ "$(left)" -gt 1 ] || { echo "DuckDB was not compiled in time"; exit 1; }
+              sleep 5
             done
+            echo "DuckDB was compiled after $SECONDS s"
+            if kill -0 $cargo 2>/dev/null; then sleep 10; taskkill //F //T //PID "$(cat /proc/$cargo/winpid)" || true; fi
+            wait $cargo || true   # stopped on purpose
+            # The library holds the object files, and its sources are in the crate. One file: the
+            # workspace is slow with many.
+            rm -rf "$build"/libduckdb-sys-*/out/*.o "$build"/libduckdb-sys-*/out/duckdb
             du -sh target
+            tar -cf - target | gzip -1 > windows-target.tgz
+            ls -l windows-target.tgz; echo "packed after $SECONDS s"
       - unless:
           condition: << pipeline.parameters.run_release >>
           steps:
             - save_cache:
-                key: v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-duckdb
-                paths: *win-cache
+                key: v2-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
+                paths:
+                  - windows-target.tgz
       - persist_to_workspace:
           root: .
           paths:
-            - target/x86_64-pc-windows-msvc/release
-            - target/release
+            - windows-target.tgz
 
   # The Windows program and its zip.
   release-windows:
@@ -693,7 +695,7 @@ jobs:
       - windows-setup
       - run:
           name: Release build
-          command: source ~/ci-env; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
+          command: source ~/ci-env; tar -xzf windows-target.tgz; rm windows-target.tgz; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
           no_output_timeout: 58m
       - run:
           name: Smoke tests, then package
