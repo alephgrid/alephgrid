@@ -53,7 +53,7 @@ export interface FindProvider {
     /** What a person has to know before replacing here. */
     note?(): string;
     /** Replace in the active cell, which is a match. False when it was not changed. */
-    one(find: string, replacement: string, matchCase: boolean): Promise<boolean>;
+    one(at: { r: number; c: number }, find: string, replacement: string, matchCase: boolean): Promise<boolean>;
   };
 }
 
@@ -356,13 +356,15 @@ export class FindBar {
     return this.work(async () => {
       const p = this.provider, r = p?.replace;
       if (!p || !r || !this.input.value) return;
-      await this.flush();
+      // The cell of the press, wherever the selection goes while the server answers.
+      let at = p.active();
+      if (await this.flush()) at = p.active();
       if (this.broken) return;
       // Only a match in the scope is replaced: from another cell the next match is gone to first.
-      const at = p.active(), inScope = !this.fresh && this.holds(at);
+      const inScope = !this.fresh && this.holds(at);
       const here = inScope && (await p.find(this.input.value, this.matchCase, at.r, false, false)).hits.some((h) => h.row === at.r && h.columns.includes(at.c));
       if (!here) { await this.step(false); return; }
-      const changed = await r.one(this.input.value, this.replacement.value, this.matchCase);
+      const changed = await r.one(at, this.input.value, this.replacement.value, this.matchCase);
       if (changed) this.typed = true;
       await this.step(false);
       await this.refresh(false, changed ? "1 replaced" : "");
@@ -524,16 +526,22 @@ export class FindBar {
 
   /** Search once typing pauses. */
   private later(move = true): void {
+    // What was typed in the search is still to be gone to, whatever is typed after it.
+    this.goes = move || (this.goes && this.timer !== 0);
     window.clearTimeout(this.timer);
-    this.timer = window.setTimeout(() => { this.timer = 0; void this.refresh(move); }, 200);
+    this.timer = window.setTimeout(() => { this.timer = 0; void this.refresh(this.goes); }, 200);
   }
 
-  /** Run the search for the typed text now if it is still waiting for typing to pause. */
-  private async flush(): Promise<void> {
-    if (!this.timer) return;
+  /** The waiting search goes to its first match. */
+  private goes = false;
+  /** Run the search for the typed text now if it is still waiting for typing to pause; true when
+   *  it went to a match. */
+  private async flush(): Promise<boolean> {
+    if (!this.timer) return false;
     window.clearTimeout(this.timer);
     this.timer = 0;
-    await this.refresh();
+    await this.refresh(this.goes);
+    return this.goes;
   }
 
   /** Count the matches and, with `move`, go to the first one from the current cell. `done`: what

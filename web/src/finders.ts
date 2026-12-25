@@ -136,8 +136,8 @@ export function tableFinder(host: FinderHost, table: string): FindProvider {
           (scope ? scope.rows : area?.info.total_rows ?? 0) > TABLE_MOST ? `At most ${formatCount(TABLE_MOST)} rows change at once.` : "",
         ].filter(Boolean).join(" ");
       },
-      one: async (find, replacement, matchCase) => {
-        const { r, c } = host.active(), text = host.table(table)?.value(r, c);
+      one: async ({ r, c }, find, replacement, matchCase) => {
+        const text = host.table(table)?.value(r, c);
         if (typeof text !== "string") return false;
         const next = replaced(text, find, replacement, matchCase);
         return next !== text && host.write(r, c, next);
@@ -221,8 +221,7 @@ export function sheetFinder(host: FinderHost, sheet: { index: number; name: stri
         await host.refresh();
         return { cells, step };
       },
-      one: async (find, replacement, matchCase) => {
-        const { r, c } = host.active();
+      one: async ({ r, c }, find, replacement, matchCase) => {
         const search = searchOf(find, matchCase);
         if (search.regex || search.wildcards || search.whole) {
           // The server knows the pattern, and a whole cell.

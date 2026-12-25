@@ -97,6 +97,26 @@ test("rows selected by their numbers are what Find and Replace work in, on a tab
   expect(got.rows.map((r: (string[] | null)[]) => r[1]?.[0])).toEqual(["South", "South", "East", "East", "East", "South", "South", "South"]);
 });
 
+test("Replace changes the match it was pressed on, also when the selection moves on at once", async ({ page }) => {
+  // The answers to the search come late.
+  await page.routeWebSocket(/\/ws\//, (ws) => {
+    const up = ws.connectToServer(), ids = new Set<number>();
+    ws.onMessage((m) => { const x = JSON.parse(String(m)) as { id: number; op: string }; if (x.op === "sheet_find") ids.add(x.id); up.send(m); });
+    up.onMessage((m) => { if (typeof m === "string" && ids.has((JSON.parse(m) as { id: number }).id)) setTimeout(() => ws.send(m), 300); else ws.send(m); });
+  });
+  const { ws } = await setUp(page, "Moves on", async (w) => { await w.call("sheet_create", { name: "S" }); await w.call("sheet_set", { sheet: 0, inputs: [0, 2, 4].map((row) => ({ row, column: 0, value: `South ${row}` })) }); });
+  await goToCell(page, "A3");
+  const bar = await replaceBar(page);
+  await expect(bar.getByRole("status")).toHaveText("3 matches");
+  await expect(page.locator(".cell-ref")).toHaveText("A3");
+  await bar.getByRole("button", { name: "Replace", exact: true }).click();
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ControlOrMeta+Home");
+  await expect(bar.getByRole("status")).toHaveText("1 replaced. 2 matches");
+  const got = await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 5, column_count: 1 });
+  expect(got.rows.map((r: (string[] | null)[]) => r[0]?.[0] ?? "")).toEqual(["South 0", "", "East 2", "", "South 4"]);
+});
+
 test("a selected column is the scope, and a column that holds no text says why it is left", async ({ page }) => {
   await setUp(page, "Column", table(12, "i AS id, 'Item ' || i AS customer, i * 10 AS amount"));
   await page.locator(".grid-host").focus();
