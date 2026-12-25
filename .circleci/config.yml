@@ -13,7 +13,10 @@
 #            CircleCI, then publish (docs/RELEASING.md)
 #
 #   windows  run_windows = true (tools/ci.sh windows): the native Windows build, its tests and a
-#            smoke test, alone; not part of the other tiers yet
+#            smoke test, alone
+#   windows-release  run_windows_release = true (tools/ci.sh windows-release): the Windows part of a
+#            release, on a branch: release build, zip, SBOM, and installing the npm package, the
+#            wheel and tools/install.ps1 from the files it built. Publishes nothing.
 #
 # A failing test fails its job in every tier: no retries, no "|| true" (tools/test_gate.py checks).
 
@@ -37,6 +40,9 @@ parameters:
     type: string
     default: ""
   run_windows:
+    type: boolean
+    default: false
+  run_windows_release:
     type: boolean
     default: false
 
@@ -125,29 +131,8 @@ commands:
             echo "export PATH=\"$HOME/node-v$v-linux-$a/bin:\$PATH\"" >> "$BASH_ENV"
             source "$BASH_ENV"
             node --version && npm --version
-
-jobs:
-  # The native Windows build (tools/ci.sh windows). Two machines, so that all of it fits in an
-  # hour: the first runs the library tests, the second the smoke test and the server's suites.
-  # Stages run in order and the first that fails ends the job. Each long command stops at a
-  # deadline counted from the start, which caps what one run can cost and leaves time to keep
-  # the cache.
-  windows:
-    machine:
-      image: windows-server-2022-gui:current
-    resource_class: windows.medium
-    parallelism: 2
-    shell: bash.exe --login -eo pipefail
-    environment:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_TERM_COLOR: never
-      # The assembler output shipped with aws-lc, so the machine needs no NASM.
-      AWS_LC_SYS_PREBUILT_NASM: "1"
-      PROPTEST_CASES: "32"
-      PYTHONUTF8: "1"
+  windows-setup:
     steps:
-      - checkout
       - run:
           name: Do not scan every file of this throwaway machine while building
           shell: powershell.exe
@@ -168,6 +153,41 @@ jobs:
             rustup toolchain install
             echo complete > cache-name
             rustc -vV; node --version; python --version; nproc
+
+jobs:
+  # The native Windows build (tools/ci.sh windows). Two machines, so that all of it fits in an
+  # hour: the first runs the library tests, the second the smoke test and the server's suites.
+  # Stages run in order and the first that fails ends the job. Each long command stops at a
+  # deadline counted from the start, which caps what one run can cost and leaves time to keep
+  # the cache.
+  #
+  # A release starts without a cache, and compiling everything then takes most of the hour. So it
+  # runs this job twice: first with `compile_only`, on one machine, which keeps what it compiled
+  # for its own pipeline; then the tests.
+  windows:
+    parameters:
+      compile_only:
+        type: boolean
+        default: false
+      machines:
+        type: integer
+        default: 2
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    parallelism: << parameters.machines >>
+    shell: bash.exe --login -eo pipefail
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_TERM_COLOR: never
+      # The assembler output shipped with aws-lc, so the machine needs no NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      PROPTEST_CASES: "32"
+      PYTHONUTF8: "1"
+    steps:
+      - checkout
+      - windows-setup
       - run:
           name: "Stage 1: client (npm ci, tsc, build)"
           command: |
@@ -175,53 +195,74 @@ jobs:
             PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm ci
             npx tsc --noEmit
             npm run build
-      - restore_cache:
-          keys:
-            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
-            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
-            - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-
+      - when:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - restore_cache:
+                keys:
+                  - release-win-cargo-<< pipeline.id >>
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - restore_cache:
+                keys:
+                  - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+                  - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
+                  - v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-
       - run:
           name: "Stage 2: build (DuckDB compiles here on a cold cache)"
           command: source ~/ci-env; timeout "$(left)" cargo build -p alephgrid-server --locked; touch ~/built
           no_output_timeout: 55m
       # Kept after a failure too, under a name of its own: the next run starts from what did
       # compile. A complete cache is saved once per Cargo.lock.
-      - run:
-          name: Name the cache
-          when: always
-          command: "[ -f ~/built ] || date > cache-name"
-      - save_cache:
-          when: always
-          key: v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
-          paths:
-            - ~/.cargo/registry
-            - target
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - run:
+                name: Name the cache
+                when: always
+                command: "[ -f ~/built ] || date > cache-name"
+            - save_cache:
+                when: always
+                key: v1-win-cargo-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+                paths: &win-cache
+                  - ~/.cargo/registry
+                  - target
       - run:
           name: "Stage 3: smoke test"
           command: source ~/ci-env; [ "$CIRCLE_NODE_INDEX" = 0 ] || python tools/windows_smoke.py target/debug/alephgrid.exe
       - run:
           name: "Stage 4: compile the tests"
-          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" != 0 ] || echo --lib --bins)
+          command: source ~/ci-env; timeout "$(left)" cargo test --workspace --locked --no-run --no-fail-fast $([ "$CIRCLE_NODE_INDEX" != 0 ] || << parameters.compile_only >> || echo --lib --bins)
           no_output_timeout: 55m
-      - run:
-          name: A small drive for the disk-full tests (tests/storage_faults.rs)
-          shell: powershell.exe
-          command: |
-            @"
-            create vdisk file=C:\rfsmall.vhdx maximum=80 type=expandable
-            attach vdisk
-            create partition primary
-            format fs=ntfs quick label=rfsmall
-            assign letter=S
-            "@ | Set-Content -Encoding ascii $env:TEMP\small.txt
-            diskpart /s $env:TEMP\small.txt
-            Get-PSDrive S
-      - run:
-          name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
-          command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline" $([ "$CIRCLE_NODE_INDEX" = 0 ] && echo libraries || echo server)
-          no_output_timeout: 32m
-      - store_artifacts:
-          path: windows-test-logs
+      - when:
+          condition: << parameters.compile_only >>
+          steps:
+            - save_cache:
+                key: release-win-cargo-<< pipeline.id >>
+                paths: *win-cache
+      - unless:
+          condition: << parameters.compile_only >>
+          steps:
+            - run:
+                name: A small drive for the disk-full tests (tests/storage_faults.rs)
+                shell: powershell.exe
+                command: |
+                  @"
+                  create vdisk file=C:\rfsmall.vhdx maximum=80 type=expandable
+                  attach vdisk
+                  create partition primary
+                  format fs=ntfs quick label=rfsmall
+                  assign letter=S
+                  "@ | Set-Content -Encoding ascii $env:TEMP\small.txt
+                  diskpart /s $env:TEMP\small.txt
+                  Get-PSDrive S
+            - run:
+                name: "Stage 5: tests, suite by suite (tools/windows_tests.sh)"
+                command: source ~/ci-env; export ALEPHGRID_SMALL_FS='S:\'; bash tools/windows_tests.sh "$deadline" $([ "$CIRCLE_NODE_INDEX" = 0 ] && echo libraries || echo server)
+                no_output_timeout: 32m
+            - store_artifacts:
+                path: windows-test-logs
 
   web:
     executor: node
@@ -575,6 +616,86 @@ jobs:
           paths:
             - dist/*-apple-darwin.tar.gz*
 
+  # The Windows program and its zip. The C++ runtime is linked in (crt-static), so that nobody
+  # needs to install it; tools/release/pypi.py refuses a program that needs it. A release restores
+  # no cache; tools/ci.sh windows-release does.
+  release-windows:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment: &windows-release-env
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      # The assembler output shipped with aws-lc, so the machine needs no NASM.
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      PYTHONUTF8: "1"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - windows-setup
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - restore_cache:
+                keys:
+                  - v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+                  - v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-
+      - run:
+          name: Release build
+          command: source ~/ci-env; timeout "$(left)" cargo build --release --locked -p alephgrid-server --target x86_64-pc-windows-msvc; touch ~/built; ls -l target/x86_64-pc-windows-msvc/release/alephgrid.exe
+          no_output_timeout: 58m
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - run:
+                name: Name the cache
+                when: always
+                command: "[ -f ~/built ] || date > cache-name"
+            - save_cache:
+                when: always
+                key: v1-win-release-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}-{{ checksum "cache-name" }}
+                paths: *win-cache
+      - run:
+          name: Smoke tests, then package
+          command: |
+            source ~/ci-env
+            v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+            bin=target/x86_64-pc-windows-msvc/release/alephgrid.exe
+            tools/release/smoke.sh "$bin" "$v"
+            python tools/windows_smoke.py "$bin"
+            tools/release/package.sh "$v" x86_64-pc-windows-msvc "$bin" dist
+            ls -l dist; cat dist/*.sha256
+      - persist_to_workspace:
+          root: .
+          paths:
+            - dist/*-x86_64-pc-windows-msvc.zip*
+      - store_artifacts:
+          path: dist
+
+  # The npm package, the wheel and tools/install.ps1, each installed from the built files on a
+  # machine that did not build them.
+  release-windows-install:
+    machine:
+      image: windows-server-2022-gui:current
+    resource_class: windows.medium
+    shell: bash.exe --login -eo pipefail
+    environment:
+      PYTHONUTF8: "1"
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - windows-setup
+      - run:
+          name: Install and use it each way (tools/release/windows_install.sh)
+          command: |
+            source ~/ci-env
+            v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+            tools/release/windows_install.sh "$v" dist
+
   # Software bills of materials (CycloneDX JSON), uploaded next to the archives and listed in
   # SHA256SUMS: one per release target for the Rust dependencies linked into that binary, and
   # one for the web bundle's production npm dependencies. The C/C++ libraries bundled in DuckDB
@@ -590,12 +711,12 @@ jobs:
       - run:
           name: CycloneDX SBOMs (cargo-cyclonedx 0.5.9, npm sbom)
           command: |
-            v="<< pipeline.parameters.release_version >>"
+            v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)   # release-check: the same as the tag's
             # Pinned and installed from the lock file it was published with; update deliberately.
             cargo install cargo-cyclonedx --version 0.5.9 --locked
             export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
             mkdir -p dist
-            for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin; do
+            for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
               cargo cyclonedx --manifest-path Cargo.toml --format json --spec-version 1.5 --all \
                 --no-build-deps --target "$t" --override-filename sbom
               mv crates/alephgrid-server/sbom.json "dist/alephgrid-$v-$t.cdx.json"
@@ -611,6 +732,10 @@ jobs:
 
   # The artifacts match the tagged source before anything is drafted (tools/release/verify.sh).
   release-verify:
+    parameters:
+      targets:
+        type: string
+        default: ""
     executor: node
     steps:
       - checkout
@@ -618,7 +743,9 @@ jobs:
           at: .
       - run:
           name: Archives, SBOMs, checksums, notices and the reported version
-          command: tools/release/verify.sh "<< pipeline.parameters.release_version >>" dist
+          command: |
+            v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+            tools/release/verify.sh "$v" dist << parameters.targets >>
 
   release-draft:
     executor: node
@@ -752,6 +879,19 @@ workflows:
     jobs:
       - windows
 
+  windows-release:
+    when: << pipeline.parameters.run_windows_release >>
+    jobs:
+      - web
+      - release-windows:
+          requires: [web]
+      - release-windows-install:
+          requires: [release-windows]
+      - release-sbom
+      - release-verify:
+          targets: x86_64-pc-windows-msvc
+          requires: [release-windows, release-sbom]
+
   pr:
     when:
       and:
@@ -867,17 +1007,34 @@ workflows:
       - release-macos:
           requires: [release-check, web]
           filters: *on-tags
+      - release-windows:
+          requires: [release-check, web]
+          filters: *on-tags
+      - release-windows-install:
+          requires: [release-windows]
+          filters: *on-tags
+      - windows:
+          name: windows-compile
+          compile_only: true
+          machines: 1
+          requires: [release-check]
+          filters: *on-tags
+      - windows:
+          requires: [windows-compile]
+          filters: *on-tags
       - release-sbom:
           requires: [release-check]
           filters: *on-tags
       - release-verify:
-          requires: [release-linux-amd64, release-linux-arm64, release-macos, release-sbom]
+          requires: [release-linux-amd64, release-linux-arm64, release-macos, release-windows, release-sbom]
           filters: *on-tags
       - release-draft:
           context: release
           requires:
             - release-verify
+            - release-windows-install
             - rust-test
+            - windows
             - clippy
             - e2e-chromium
             - e2e-firefox
