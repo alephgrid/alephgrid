@@ -2476,7 +2476,7 @@ export class WorkbookScreen {
         class: `tab${on ? " active" : ""}`, role: "tab", "aria-selected": on ? "true" : "false", "aria-haspopup": "menu", "aria-controls": this.gridWrap.id, title: this.sheetTitle(s),
         // While a formula is being written, a tab shows that sheet for picking references
         // and keeps the formula bar focused (the edit still belongs to its own cell).
-        onmousedown: (e: MouseEvent) => { if (this.pickingFormula()) e.preventDefault(); },
+        onmousedown: (e: MouseEvent) => { this.tabPresses = e.detail; if (this.pickingFormula()) e.preventDefault(); },
         onclick: (e: MouseEvent) => this.pressTab(s, e),
         oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.sheetTabMenu(s, e.clientX, e.clientY); },
         // S.07: drag a sheet tab onto another to move it there.
@@ -2540,15 +2540,14 @@ export class WorkbookScreen {
   /** A press on a sheet's tab; the second one of a double click renames the sheet. The tabs are
    *  drawn again when a sheet opens, so the event of a double click may never come: presses are counted. */
   private pressTab(s: SheetInfo, e: MouseEvent): void {
-    // Some browsers count from one again when the tab under the pointer is a new one: the time
-    // decides there. A key press has no count.
-    const again = this.tabPressed === s.id && (e.detail > 1 || (e.detail === 1 && e.timeStamp - this.tabPressedAt < 500));
+    // Some browsers count the click from one again when the tab under the pointer is a new one; the
+    // press itself is counted by the system. A key has no count.
+    const again = this.tabPressed === s.id && e.detail > 0 && Math.max(e.detail, this.tabPresses) > 1;
     this.tabPressed = again ? -1 : s.id;
-    this.tabPressedAt = e.timeStamp;
     if (again && !readOnly(this.role) && !this.pickingFormula()) this.renameSheet(s); else this.pressSheet(s);
   }
   private tabPressed = -1;
-  private tabPressedAt = 0;
+  private tabPresses = 0;
 
   /** A sheet that carries its Table's name is renamed with it. */
   private renameSheet(s: SheetInfo): void {

@@ -221,11 +221,10 @@ fn each(xml: &str, list: &str, item: &str, mut change: impl FnMut(usize, &str) -
 fn own_format_ids(xml: &str) -> String {
     let mut used: Vec<u32> = Vec::new();
     each(xml, "numFmts", "numFmt", |_, f| { used.extend(attr(f, "numFmtId").and_then(|i| i.parse::<u32>().ok())); String::new() });
-    let mut next = used.iter().copied().max().unwrap_or(0).max(163) + 1;
+    let free = used.iter().copied().max().unwrap_or(0).max(163) + 1;
     let mut out = xml.to_string();
-    for id in used.into_iter().filter(|id| matches!(id, 23..=36 | 50..=163)) {
+    for (next, id) in (free..).zip(used.into_iter().filter(|id| matches!(id, 23..=36 | 50..=163))) {
         out = out.replace(&format!(" numFmtId=\"{id}\""), &format!(" numFmtId=\"{next}\""));
-        next += 1;
     }
     out
 }

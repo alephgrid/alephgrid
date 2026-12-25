@@ -60,7 +60,8 @@ test("table journey: import, edit, reject bad input, filter, export, restart, re
 
   // Invalid input is refused with a visible error and changes nothing.
   await typeInto(page, 1, 2, "lots");
-  await expect(page.locator(".toast-error")).toContainText("is not a number");
+  await expect(page.locator(".formula-problem")).toContainText("is not a number");
+  await page.keyboard.press("Escape");
   await goTo(page, 1, 2);
   await expect.poll(() => activeCell(page)).toEqual({ ref: "C2", value: "10.5" });
   expect(await server.exportCsv(wb, { table: "people" })).toContain("1,Ada,10.5\n");
