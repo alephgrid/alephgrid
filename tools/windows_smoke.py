@@ -36,7 +36,12 @@ def run(exe, data, already):
     reader = threading.Thread(target=lambda: lines.extend(iter(server.stdout.readline, "")), daemon=True)
     reader.start()
     try:
-        base = wait(lambda: next((m.group(1) for l in list(lines) if (m := re.search(r"running → (http://[^/\s]+)", l))), None), "the address")
+        def address():
+            if server.poll() is not None:
+                raise SystemExit(f"the server stopped at start with exit code {server.returncode:#x}")
+            return next((m.group(1) for l in list(lines) if (m := re.search(r"running → (http://[^/\s]+)", l))), None)
+
+        base = wait(address, "the address")
         wait(lambda: ok(base + "/healthz"), "/healthz")
 
         def call(method, path, body=None, kind="application/json"):
