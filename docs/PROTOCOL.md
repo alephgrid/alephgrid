@@ -156,8 +156,8 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `insert_rows` | `view_id, at, count, generation?` | `null` |
 | `delete_rows` | `view_id, start, count, generation?` | `null` |
 | `undo` | `revision?, redo?` | `UndoOutcome {table, undone, kind, rows}` or `null` when there is nothing to take back. Without `revision`: the caller's own latest table change (`redo`: their latest undo). `conflict` when anything it would take back changed since |
-| `steps` | `limit?` (default 20) | `StepList {undo, redo, steps}`: what `step_undo` and `step_redo` would do for the caller (`null`: nothing), and the latest steps of everyone, newest first |
-| `step_undo` / `step_redo` | `step?` | `StepOutcome {step, label, kind, …}` with what changed, or `null` when there is nothing. Without `step`: the caller's own latest. Covers tables, sheets, views and columns ([COLLABORATION.md](COLLABORATION.md)). `conflict` when later work is in the way |
+| `steps` | `limit?` (default 20) | `StepList {undo, redo, steps}`: what `step_undo` and `step_redo` would do for the caller (`null`: nothing; an `undo` with `blocked` cannot be undone, for that reason), and the latest steps of everyone, newest first |
+| `step_undo` / `step_redo` | `step?` | `StepOutcome {step, label, kind, …}` with what changed, or `null` when there is nothing. Without `step`: the caller's own latest. Covers tables, sheets, views and columns ([COLLABORATION.md](COLLABORATION.md)). `conflict` when later work is in the way. When the step cannot be undone the error says why, and no older step is taken instead |
 | `stats` | `view_id, column, start, end` | `{rows, count, sum?, avg?, min?, max?}`; `sum`, `min`, `max` follow the exact-value rules below |
 | `add_column` | `table, name, sql_type` | `null` |
 | `add_formula_column` | `table, name, formula` | `null` |

@@ -25,9 +25,10 @@
 //! for a person are that person's, and carry the agent and its run.
 //!
 //! A change that cannot be undone (a table made or deleted, one too large to keep) is a step
-//! too, with the reason in `blocked`: undo passes over it and says what it did take back. The
-//! log keeps [`limits::UNDO_STEPS`] steps of people, [`limits::UNDO_ROWS`] copied rows and
-//! [`limits::UNDO_CELLS`] sheet cells; the steps used longest ago expire first. An expired step
+//! too, with the reason in `blocked`. When it is the caller's latest, undo without a step says that
+//! reason and changes nothing: it never takes back an older step in its place. The older steps
+//! can still be undone by naming them. The log keeps [`limits::UNDO_STEPS`] steps of people,
+//! [`limits::UNDO_ROWS`] copied rows and [`limits::UNDO_CELLS`] sheet cells; the steps used longest ago expire first. An expired step
 //! is simply gone: it never stands in the way of the others.
 //!
 //! Agents' steps have limits of their own ([`limits::UNDO_AGENT_STEPS`] and the ones beside it),
@@ -291,9 +292,15 @@ pub(crate) struct StepDraft {
     sent: bool,
 }
 
-/// Marks the actor of a step that was written to a source, so that no plain undo finds it: it
-/// is taken back at the source, by reverting its changeset.
+/// Marks the actor of a step that was written to a source. A plain undo refuses it ([`SENT_WHY`]):
+/// it is taken back at the source, by reverting its changeset.
 const SENT: &str = "sent:";
+const SENT_WHY: &str = "it was written to the table's source; revert it in Review instead";
+
+/// Reasons of steps that are no change by their actor: working out formulas again, and a refresh
+/// that a schedule started. Undo passes over these, and only these.
+pub(crate) const CALCULATED: &str = "calculating changes no input";
+pub(crate) const REFRESHED_ON_SCHEDULE: &str = "its schedule read the table's rows from their source again";
 
 /// A stored step.
 struct Step {
@@ -320,17 +327,34 @@ fn info_of(r: &duckdb::Row) -> duckdb::Result<StepInfo> {
     })
 }
 
-/// The step an undo (or redo) by `actor` takes.
+/// The step an undo (or redo) by `actor` takes. An undo's may be `blocked`: it is then refused with
+/// that reason ([`Workbook::flip_next`]), as an older step in its place would be a surprise.
 fn next(conn: &Connection, actor: Option<&str>, redo: bool, kinds: Kinds) -> Result<Option<StepInfo>> {
     let kinds = match kinds {
         Kinds::All => "true",
-        Kinds::Rows => "contains(s.parts, '\"part\":\"rows\"')",
+        // A step that kept no parts may have changed rows.
+        Kinds::Rows => "(contains(s.parts, '\"part\":\"rows\"') OR (s.blocked IS NOT NULL AND s.parts = '[]'))",
         Kinds::Sheets => "s.sheets IS NOT NULL",
     };
     // Redo ends with the next thing its owner does.
-    let still = if redo { "NOT s.done AND NOT EXISTS (SELECT 1 FROM _rf_steps o WHERE o.actor IS NOT DISTINCT FROM s.actor AND o.step > s.last)" } else { "s.done" };
-    let sql = format!("SELECT {INFO} FROM _rf_steps s WHERE s.actor IS NOT DISTINCT FROM ? AND s.blocked IS NULL AND {still} AND {kinds} ORDER BY s.last DESC LIMIT 1");
-    Ok(conn.query_row(&sql, [actor], info_of).optional()?)
+    let still = if redo {
+        "NOT s.done AND s.blocked IS NULL AND NOT EXISTS (SELECT 1 FROM _rf_steps o WHERE o.actor IS NOT DISTINCT FROM s.actor AND o.step > s.last)".to_string()
+    } else {
+        format!("s.done AND coalesce(s.blocked NOT IN ({}, {}), true)", lit(CALCULATED), lit(REFRESHED_ON_SCHEDULE))
+    };
+    let sent = actor.filter(|_| !redo).map(|a| format!("{SENT}{a}"));
+    let sql = format!("SELECT {INFO}, s.actor IS NOT DISTINCT FROM ? FROM _rf_steps s WHERE (s.actor IS NOT DISTINCT FROM ? OR s.actor = ?) AND {still} AND {kinds} ORDER BY s.last DESC LIMIT 1");
+    let found = conn.query_row(&sql, params![actor, actor, sent], |r| Ok((info_of(r)?, r.get::<_, bool>(10)?))).optional()?;
+    Ok(found.map(|(mut info, own)| {
+        if !own {
+            info.blocked.get_or_insert_with(|| SENT_WHY.to_string());
+        }
+        info
+    }))
+}
+
+fn blocked_error(label: &str, why: &str) -> anyhow::Error {
+    anyhow!("“{label}” cannot be undone: {why}")
 }
 
 fn list(conn: &Connection, actor: Option<&str>, limit: usize) -> Result<StepList> {
@@ -1014,23 +1038,21 @@ impl Workbook {
     }
 
     /// Undo (`redo`: redo) a step: `step`, or without one the caller's own next one. `None`
-    /// when there is nothing to undo.
+    /// when there is nothing to undo; an error with the reason when that step cannot be undone.
     pub fn undo_step(&mut self, step: Option<u64>, redo: bool) -> Result<Option<StepOutcome>> {
         self.mutating(if redo { "step_redo" } else { "step_undo" }, None, |wb| match step {
             Some(step) => wb.flip_step(step, Some(redo)).map(Some),
-            None => wb.flip_next(redo, Kinds::All),
+            None => Ok(wb.flip_next(redo, Kinds::All)?.map(|(_, out)| out)),
         })
     }
 
-    pub(crate) fn next_step(&self, redo: bool, kinds: Kinds) -> Result<Option<StepInfo>> {
-        next(&self.conn, self.txn_actor.as_deref(), redo, kinds)
-    }
-
-    pub(crate) fn flip_next(&mut self, redo: bool, kinds: Kinds) -> Result<Option<StepOutcome>> {
-        match self.next_step(redo, kinds)? {
-            Some(found) => self.flip_step(found.step, Some(redo)).map(Some),
-            None => Ok(None),
+    /// The caller's next step of these kinds, flipped, with the revision that made it as it was.
+    pub(crate) fn flip_next(&mut self, redo: bool, kinds: Kinds) -> Result<Option<(u64, StepOutcome)>> {
+        let Some(found) = next(&self.conn, self.txn_actor.as_deref(), redo, kinds)? else { return Ok(None) };
+        if let Some(why) = &found.blocked {
+            return Err(blocked_error(&found.label, why));
         }
+        Ok(Some((found.last, self.flip_step(found.step, Some(redo))?)))
     }
 
     /// The step whose latest flip is `revision`: undoing a revision reverses what it did.
@@ -1058,7 +1080,7 @@ impl Workbook {
         let undo = info.done;
         let (verb, done) = if undo { ("undone", "redone") } else { ("redone", "undone") };
         if let Some(why) = &info.blocked {
-            bail!("“{}” cannot be undone: {why}", info.label);
+            return Err(blocked_error(&info.label, why));
         }
         if redo == Some(undo) {
             bail!(Conflict::values(format!("“{}” was already {}", info.label, if undo { done } else { "undone" })));

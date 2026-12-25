@@ -824,7 +824,7 @@ impl WorkbookHandle {
             // interrupt may have hit any statement, not only one that says INTERRUPT. A job
             // that finished anyway keeps its result.
             (Err(_), Some(why)) => Err(anyhow::Error::new(why)),
-            (r, _) => r,
+            (r, _) => r.map_err(|e| alephgrid_core::limits::temp_space(e, "this")),
         }
     }
 

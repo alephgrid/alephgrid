@@ -104,8 +104,11 @@ renamed or deleted column, a move of a table on its sheet. The log is stored in 
   delete does block it: those values are someone's work.
 * **What cannot be undone:** making or deleting a table, refreshing a table from its source, a
   change of more than 1,000,000 rows, a sheet change of more than 64 MB, and deleting a column of
-  more than 20,000,000 rows. These are in the log with the reason. Undo passes over them to the
-  caller's step before.
+  more than 20,000,000 rows. These are in the log with the reason. When such a change is
+  the caller's latest, Undo says why and changes nothing. It never takes back an older change
+  instead. The older ones can still be undone from Change history. A refresh that a schedule
+  started and *Calculate now* are no changes of the caller: Undo passes over those two. A change that
+  was written to a source is reverted in Review.
 * **How long steps are kept:** the 200 used last, and at most 5,000,000 copied rows and 500,000
   sheet cells in all. The oldest go first; the newest always stays. A step that is gone does not
   block the others.

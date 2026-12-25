@@ -158,6 +158,28 @@ async fn undo_is_for_the_agents_own_steps_and_the_person_takes_the_latest() {
     assert_eq!((out["label"].as_str(), out["agent"].as_str()), (Some("Write Z1"), Some("Claude Code")));
 }
 
+/// An agent names the step it takes back. One that cannot be undone is refused with the reason, and
+/// the agent's older step stays; the person's Undo behaves the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_undo_never_takes_an_older_step_instead() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, _wb, mut ws, mut a) = local(dir.path()).await;
+    let v = a.ok("write_cells", json!({ "sheet": "Notes", "start": "Z1", "values": [[1]], "label": "Older" })).await;
+    assert_eq!(v["status"], "applied", "{v}");
+    let v = a.ok("add_column", json!({ "table": "orders", "name": "note", "type": "VARCHAR" })).await;
+    assert_eq!(v["status"], "applied", "{v}");
+    ws.ok("drop_table", json!({ "table": "orders" })).await;
+    let revision = ws.ok("history", json!({ "after": 0, "limit": 1000 })).await.as_array().unwrap().last().unwrap()["revision"].clone();
+    let why = a.refused("undo_step", json!({ "step": v["step"] })).await;
+    assert!(why.contains("cannot be undone: its table \"orders\" was deleted"), "{why}");
+    let why = a.refused("undo_step", json!({})).await;
+    assert!(why.contains("step is required"), "an agent has no undo of its latest step: {why}");
+    let why = ws.call("step_undo", json!({})).await.unwrap_err();
+    assert!(why.contains("“delete table” cannot be undone: a deleted table cannot be brought back"), "{why}");
+    let last = ws.ok("history", json!({ "after": 0, "limit": 1000 })).await.as_array().unwrap().last().unwrap()["revision"].clone();
+    assert_eq!(last, revision, "nothing changed");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_waiting_change_applies_only_if_nothing_moved() {
     let dir = tempfile::tempdir().unwrap();

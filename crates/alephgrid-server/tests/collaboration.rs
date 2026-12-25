@@ -533,6 +533,12 @@ async fn undo_is_kept_across_restarts_for_recent_changes_of_bounded_size() {
     let last = a.ok("history", json!({ "after": r["revision"].as_u64().unwrap() - 1 })).await;
     assert!(last[0].get("undo").is_none(), "{last}");
     assert_eq!(a.ok("view_info", json!({ "view_id": vbig })).await["row_count"], 0);
+    // Undo says so, and does not take back the edit before it.
+    for op in ["step_undo", "undo"] {
+        let e = a.call(op, json!({})).await.unwrap_err();
+        assert!(e.contains("“delete rows” cannot be undone: it changed more than 1,000,000 rows of \"big\""), "{op}: {e}");
+    }
+    assert_eq!(a.all_rows(va).await[0][0], 203);
     server.stop().await;
 }
 

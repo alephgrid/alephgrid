@@ -120,13 +120,35 @@ fn a_locked_sheet_holds_waiting_changes_against_undo_and_redo() {
     }
 }
 
+/// A refresh that a person asked for is theirs, and cannot be undone. One that a schedule started
+/// is not: their Undo still takes back what they did.
+#[test]
+fn undo_passes_over_a_scheduled_refresh_only() {
+    for scheduled in [true, false] {
+        let (mut t, id) = linked(false);
+        t.wb.with_sheets(|s| s.create("Notes")).unwrap();
+        let notes = t.wb.sheets().list().iter().position(|s| s.name == "Notes").unwrap() as u32;
+        t.wb.acting_as("user:p", |wb| wb.set_sheet_cells(notes, &[sheet_input(0, 0, "mine")])).unwrap();
+        let file = parquet(&t, "again.parquet", "SELECT i::BIGINT AS id, 'new' || i AS city FROM range(1, 11) r(i)");
+        t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: None, high_water: None, source_rows: 10, scheduled }, "user:p").unwrap();
+        let undone = t.wb.acting_as("user:p", |wb| wb.undo_step(None, false));
+        if scheduled {
+            undone.unwrap().unwrap();
+        } else {
+            let e = undone.unwrap_err().to_string();
+            assert!(e.contains("cannot be undone: it read the table's rows from their source again"), "{e}");
+        }
+        assert_eq!(cell_text(&t.wb, notes, 0, 0).is_none(), scheduled);
+    }
+}
+
 #[test]
 fn a_refresh_keeps_drafts_and_marks_what_changed_at_the_source() {
     let (mut t, id) = linked(true);
     let v = view(&t);
     person(&mut t, |wb| wb.edit(v, &[edit(Some(0), 0, "city", "Mine"), edit(Some(1), 1, "city", "Also mine"), edit(Some(2), 2, "city", "Same")])).unwrap();
     let file = parquet(&t, "b.parquet", "SELECT i::BIGINT AS id, CASE i WHEN 1 THEN 'Theirs' WHEN 3 THEN 'Same' ELSE 'c' || i END AS city FROM range(1, 11) r(i)");
-    t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: None, high_water: None, source_rows: 10 }, "user:owner").unwrap();
+    t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: None, high_water: None, source_rows: 10, scheduled: false }, "user:owner").unwrap();
     let d = t.wb.source_drafts("orders").unwrap();
     assert_eq!((d.cells.len(), d.conflicts), (2, 1), "what the source holds already is done: {d:?}");
     let c = d.cells.iter().find(|c| c.conflict.is_some()).unwrap();

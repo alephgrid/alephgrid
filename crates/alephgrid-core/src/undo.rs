@@ -399,7 +399,8 @@ impl Workbook {
 
     /// Take back (or put back) the step whose latest revision is `revision`, or without one the
     /// caller's own latest step that changed rows (`redo`: the one they undid last). `None`
-    /// when there is nothing to take back. See the module docs for what is refused.
+    /// when there is nothing to take back; an error when that step cannot be undone. See the
+    /// module docs for what is refused.
     pub fn undo_change(&mut self, revision: Option<u64>, redo: bool) -> Result<Option<UndoOutcome>> {
         self.mutating(if redo { "redo" } else { "undo" }, None, |wb| wb.undo_in_txn(revision, redo))
     }
@@ -408,8 +409,8 @@ impl Workbook {
         let (undone, out) = match revision {
             Some(r) => (r, self.flip_step(self.step_of_revision(r)?, None)?),
             None => {
-                let Some(next) = self.next_step(redo, Kinds::Rows)? else { return Ok(None) };
-                (next.last, self.flip_step(next.step, Some(redo))?)
+                let Some(found) = self.flip_next(redo, Kinds::Rows)? else { return Ok(None) };
+                found
             }
         };
         let table = out.table.or_else(|| out.tables.into_iter().next()).unwrap_or_default();

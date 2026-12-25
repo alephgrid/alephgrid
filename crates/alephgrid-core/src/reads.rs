@@ -1611,6 +1611,10 @@ impl Db<'_> {
     }
 
     pub fn copy_to(&self, select: &str, path: &Path, format: ExportFormat) -> Result<()> {
+        self.write_copy(select, path, format).map_err(|e| crate::limits::temp_space(e, "this export"))
+    }
+
+    fn write_copy(&self, select: &str, path: &Path, format: ExportFormat) -> Result<()> {
         let Some(options) = copy_options(format) else {
             crate::arrowio::export(&mut self.conn.prepare(select)?, vec![], path).with_context(|| format!("writing {}", path.display()))?;
             return Ok(());

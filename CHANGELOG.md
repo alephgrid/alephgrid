@@ -250,6 +250,12 @@ review did not cover the whole code.
 - XLSX files with very many cell formats no longer take long to open.
 - Times that a formula works out, such as `=TIME(0,13,0)`, no longer show one minute early.
 - *Replace all* could use an earlier preview. It now uses what the fields say.
+- **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an
+  import or a deleted table, Undo took back an older change instead, without a word. Now it says why
+  the latest change cannot be undone, and changes nothing. Older changes can still be undone from
+  Change history.
+- An export, sort or query that needs more temporary disk space than `--temp-budget` allows says so,
+  and what to do. It showed an error of the database.
 - *Undo* in a message takes back that change only. It could take back a later one.
 - *Filter* and the quick sorts work from one ordinary cell, as the key did.
 - An error in a dialog stands at the field to correct and goes when you change the field. Keyboard

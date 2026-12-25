@@ -104,6 +104,9 @@ impl From<anyhow::Error> for ApiError {
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::limits::TooLarge>().is_some()) {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("{e:#}"));
         }
+        if let Some(t) = e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::limits::TempSpace>()) {
+            return ApiError::new(StatusCode::INSUFFICIENT_STORAGE, t.0.clone());
+        }
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::Conflict>().is_some()) {
             return ApiError::new(StatusCode::CONFLICT, format!("{e:#}"));
         }

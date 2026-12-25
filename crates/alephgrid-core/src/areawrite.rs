@@ -68,7 +68,7 @@ impl Workbook {
     pub fn undo_sheet_step(&mut self, redo: bool) -> Result<SheetStep> {
         self.mutating(if redo { "sheet_redo" } else { "sheet_undo" }, None, |wb| {
             let out = wb.flip_next(redo, crate::steps::Kinds::Sheets)?;
-            Ok(SheetStep { changed: out.is_some(), table: out.and_then(|o| o.table) })
+            Ok(SheetStep { changed: out.is_some(), table: out.and_then(|(_, o)| o.table) })
         })
     }
 
