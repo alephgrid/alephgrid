@@ -21,8 +21,8 @@ Nothing below is finished. Where a first part exists, the item says so.
 5. **Extensions** (phase E): published contracts for runtime providers, data connectors and
    function runtimes, with conformance tests.
 
-Packaging follows the release: Homebrew and WinGet, signed macOS binaries and a native Windows
-build are not done yet.
+Packaging follows the release: Homebrew and WinGet, and signed macOS and Windows binaries,
+are not done yet.
 
 ## Being considered
 
