@@ -233,6 +233,10 @@
 .menu-item[aria-expanded="true"]:has(+ .menu-under) .menu-more .icon { transform: none; }
 /* Longer than the room under its button: it scrolls, and its end fades. */
 .menu-hang { overscroll-behavior: contain; }
+/* The items fade, not the menu: what is behind it does not show through. */
+.menu-hang[data-below] { mask-image: none; }
+.menu-hang[data-below]::after { content: ""; position: sticky; bottom: -4px; display: block; height: 32px; margin-top: -32px; background: linear-gradient(to top, var(--float), transparent); pointer-events: none; }
+.menu-under .menu-item { white-space: normal; }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--float-line); }
 .menu-note { padding: 0 10px 6px; color: var(--text-3); font-size: var(--text-sm); line-height: 16px; }
 .menu-lead .menu-note { padding-left: 34px; }

@@ -456,7 +456,16 @@ export class SheetCache extends BlockCache<CellsBlock> {
 
   /** Whether the cell shows an earlier result while a new one is calculated. */
   waits(r: number, c: number): boolean {
-    return this.formulaSent(r, c) !== undefined || (this.blockAt(r, c)?.waiting.has(cellKey(r, c)) ?? false);
+    return this.draft(r, c) !== undefined || (this.blockAt(r, c)?.waiting.has(cellKey(r, c)) ?? false);
+  }
+
+  private checking: { key: string; formula: string } | null = null;
+  /** A formula typed in this cell is checked before it is sent (null: the check is over). */
+  check(r: number, c: number, formula: string | null): void { this.checking = formula === null ? null : { key: cellKey(r, c), formula }; }
+
+  /** The formula a person entered in a cell, until its result is read. */
+  draft(r: number, c: number): string | undefined {
+    return this.checking?.key === cellKey(r, c) ? this.checking.formula : this.formulaSent(r, c);
   }
 
   /** The formula this client sent for a cell, until its result is read. */
@@ -504,6 +513,7 @@ export class SheetCache extends BlockCache<CellsBlock> {
   reset(sheet: number, columns: number): void {
     this.sheet = sheet;
     this.columns = columns;
+    this.checking = null;
     this.own.clear();
     this.clear();
   }

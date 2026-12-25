@@ -3,8 +3,8 @@
 //! Export: the workbook's sheets go to `.xlsx` with their formulas and formats where the
 //! sheet engine can write them (`Sheets::export_xlsx`). With tables included, each table
 //! becomes a sheet of its own: a header row of column names, then its rows in the grid's order,
-//! up to [`TABLE_CELLS`] cells per table and [`TOTAL_CELLS`] in all (a note says when a table
-//! was cut). A calculated column written as a spreadsheet formula that reads only its own row
+//! up to [`TABLE_CELLS`] cells per table and [`TOTAL_CELLS`] in all (the export says when a table
+//! was cut; the file itself has it in the hidden sheet only). A calculated column written as a spreadsheet formula that reads only its own row
 //! (`=[@price] * [@qty]`) is written as a live Excel formula on every row (`=C2*D2`); other
 //! calculated columns (SQL, lookups, whole-column references) are written as their values,
 //! and the notes say so. A hidden sheet `_alephgrid` records which sheets were tables, how many
@@ -13,8 +13,8 @@
 //! Import: sheets keep their formulas (the sheet engine reads them). When the file carries an
 //! `_alephgrid` sheet, each sheet that was a table becomes a table again (named after it, or
 //! the next free name), its calculated columns get their formulas back, and the sheet and the
-//! record are removed. What does not round-trip is said in plain words: see
-//! [`ROUND_TRIP_LIMITS`].
+//! record are removed. What does not round-trip is said in plain words before the export: see
+//! `exportnotes.rs`.
 
 use std::collections::HashMap;
 
@@ -36,18 +36,6 @@ pub const RECORD_SHEET: &str = "_alephgrid";
 
 /// How the note of a calculated column written as values ends.
 pub(crate) const FORMULA_BACK: &str = "; importing the file here gives the formula back";
-
-/// What does not survive the trip, said once in the notes and in the docs.
-pub const ROUND_TRIP_LIMITS: &[&str] = &[
-    "Tables larger than the export limit are cut: the sheet holds their first rows and a note says how many.",
-    "Calculated columns written in SQL, and spreadsheet formulas that look up other tables or whole columns, are exported as values; they come back as formulas only when the file is imported here again.",
-    "Table cells (sheet cells holding a table formula) and Python functions are exported as values.",
-    "Charts are in the file as column, stacked column, bar, line, area, scatter, pie, doughnut, radar, bubble, stock and mixed charts, and histograms as columns that touch. Other kinds of chart are left out, and a note names each.",
-    "A chart that draws a table reads that table's sheet when the file has one and a formula can give its values; otherwise it shows the values of the export, and a note says so.",
-    "A cell has one comment thread in the file: further threads, and a note on the same cell, are joined to it.",
-    "Column labels, period locks, checks, history and receipts stay in the workbook; they are not in the file.",
-    "Row ids are not exported: a table imported back is a new table with new row ids, so changesets and history refer to the original.",
-];
 
 /// One table as the record sheet keeps it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,16 +185,13 @@ impl Reader {
         model.set_calculation(self.sheets().calculation);
         let mut taken: Vec<String> = model.get_worksheets_properties().iter().map(|p| p.name.clone()).collect();
         let db = self.db();
-        let mut budget = TOTAL_CELLS;
         let mut records = Vec::new();
-        for info in db.list_tables()? {
+        let listed = db.list_tables()?;
+        let fits = crate::exportnotes::rows_that_fit(&listed.iter().map(|t| (t.column_count.max(1) as u64, t.row_count)).collect::<Vec<_>>());
+        for (info, kept) in listed.into_iter().zip(fits) {
             let cols = db.columns(&info.name)?;
             let formulas: HashMap<String, String> = db.formulas(&info.name)?.into_iter().map(|(n, f)| (n.to_lowercase(), f)).collect();
             let sheet_lang = db.sheet_formulas(&info.name)?;
-            let width = cols.len().max(1) as u64;
-            let fit = (TABLE_CELLS.min(budget) / width).saturating_sub(1);
-            let kept = info.row_count.min(fit);
-            budget = budget.saturating_sub((kept + 1) * width);
             // The table's own sheet, when nothing else is on it; otherwise a sheet beside it.
             let home = self.sheet_table(&info.name)?.and_then(|t| self.sheets().info(t.sheet).ok()).filter(|s| s.rows == 0);
             let name = match home.filter(|s| taken.contains(&s.name)) {

@@ -197,7 +197,7 @@ pub enum Op {
     ApplyTransform { table: String, transform: alephgrid_core::tools::Transform, name: String },
     InspectFormula { table: String, column: String },
     /// What an XLSX download leaves out or replaces by values (F.13), one note each.
-    XlsxCompatibility,
+    ExportNotes { #[serde(default)] #[ts(optional, as = "Option<bool>")] ods: bool },
     /// The view spec of the rows behind one result row of a summary or report.
     Drill { spec: alephgrid_core::AnalysisSpec, #[ts(type = "CellValue[]")] row: Vec<Value> },
     MaterializeAnalysis { name: String, spec: alephgrid_core::AnalysisSpec },
@@ -345,7 +345,9 @@ pub enum Op {
     },
     Stats { view_id: u64, column: String, start: u64, end: u64 },
     /// Find text in a view's visible cells (U.17).
-    FindInView { view_id: u64, text: String, #[serde(default)] #[ts(optional, as = "Option<bool>")] match_case: bool, #[serde(default)] #[ts(optional, as = "Option<u64>")] from: u64, #[serde(default)] #[ts(optional, as = "Option<bool>")] backwards: bool, #[serde(default)] #[ts(optional, as = "Option<bool>")] count: bool },
+    FindInView { view_id: u64, text: String, #[serde(default)] #[ts(optional, as = "Option<bool>")] match_case: bool, #[serde(default)] #[ts(optional, as = "Option<u64>")] from: u64, #[serde(default)] #[ts(optional, as = "Option<bool>")] backwards: bool, #[serde(default)] #[ts(optional, as = "Option<bool>")] count: bool,
+        /// Look only in these columns, and only in these rows of the view.
+        #[serde(default)] #[ts(optional, as = "Option<Vec<String>>")] columns: Option<Vec<String>>, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::ViewRows>")] rows: Option<alephgrid_core::ViewRows> },
     /// Distinct values of a column with counts, for a header filter (U.16).
     ColumnValues { spec: ViewSpec, column: String, #[serde(default)] #[ts(optional, as = "Option<String>")] search: String, #[serde(default = "default_value_limit")] #[ts(optional, as = "Option<usize>")] limit: usize },
     /// A SELECT over the rows a view spec shows, for the SQL workspace (U.05).
@@ -475,7 +477,7 @@ pub enum Op {
     /// Show or hide them; what is not given stays.
     SheetShowsSet { sheet: u32, #[serde(default)] #[ts(optional, as = "Option<bool>")] gridlines: Option<bool>, #[serde(default)] #[ts(optional, as = "Option<bool>")] headings: Option<bool> },
     /// Find text in a sheet (S.04), as `find_in_view` does for tables.
-    SheetFind { sheet: u32, search: alephgrid_core::SheetSearch, #[serde(default)] #[ts(optional, as = "Option<u64>")] from: u64, #[serde(default)] #[ts(optional, as = "Option<bool>")] backwards: bool, #[serde(default)] #[ts(optional, as = "Option<bool>")] count: bool },
+    SheetFind { sheet: u32, search: alephgrid_core::SheetSearch, #[serde(default)] #[ts(optional, as = "Option<u64>")] from: u64, #[serde(default)] #[ts(optional, as = "Option<bool>")] backwards: bool, #[serde(default)] #[ts(optional, as = "Option<bool>")] count: bool, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::CellArea>")] area: Option<alephgrid_core::CellArea> },
     /// Replace in every matching cell of a sheet, as one undo step; replies how many changed.
     /// With `area`, only in those cells.
     SheetReplace { sheet: u32, search: alephgrid_core::SheetSearch, replacement: String, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::CellArea>")] area: Option<alephgrid_core::CellArea> },
@@ -483,6 +485,8 @@ pub enum Op {
     SheetFindAll { search: alephgrid_core::SheetSearch },
     /// Replace in every visible sheet as one undo step (S.04).
     SheetReplaceAll { search: alephgrid_core::SheetSearch, replacement: String },
+    /// What `sheet_replace` (or, without `sheet`, `sheet_replace_all`) would change.
+    SheetReplacePreview { #[serde(default)] #[ts(optional, as = "Option<u32>")] sheet: Option<u32>, search: alephgrid_core::SheetSearch, replacement: String, #[serde(default)] #[ts(optional, as = "Option<alephgrid_core::CellArea>")] area: Option<alephgrid_core::CellArea> },
     /// The comments of a sheet (S.11).
     Comments { sheet: u32 },
     /// Comment on a cell, or reply to a thread (S.11).
@@ -901,8 +905,8 @@ pub fn required_caps(op: &Op) -> &'static [Cap] {
     const EDIT_QUERY: &[Cap] = &[Cap::Edit, Cap::Query];
     match op {
         Analyze { .. } | Analyses | Dashboards | Dashboard { .. } | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. }
-        | XlsxCompatibility | Drill { .. } | ReplacePreview { .. } | Presentation { .. } | TableRuleValues { .. } | TableRuleMarks { .. } | TableTotals { .. } | SheetSlicers { .. } | SheetPivots { .. } | PivotColumns { .. } | PivotItems { .. } | PivotRows { .. } | Functions | FunctionUsage { .. } | Tables | OpenView { .. }
-        | UpdateView { .. } | ViewInfo { .. } | CloseView { .. } | Fetch { .. } | Stats { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetPageSetup { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetDataTables { .. } | SheetScenarios { .. } | Solve { .. } | SolveProgress { .. } | SolveStop { .. } | SheetFlashFill { .. } | SheetTrace { .. } | SheetFormulaSteps { .. } | SheetChecks { .. } | SheetSpecial { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | WorkbookStructure | SheetRuleList { .. } | SheetRuleCheck { .. } | SheetShapes { .. } | CommentPeople | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | TableBuckets { .. } | TablePoints { .. } | TableBoxes { .. } | ChartTemplates | ChartCells { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetRangeColors { .. } | SortLists | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames
+        | ExportNotes { .. } | Drill { .. } | ReplacePreview { .. } | Presentation { .. } | TableRuleValues { .. } | TableRuleMarks { .. } | TableTotals { .. } | SheetSlicers { .. } | SheetPivots { .. } | PivotColumns { .. } | PivotItems { .. } | PivotRows { .. } | Functions | FunctionUsage { .. } | Tables | OpenView { .. }
+        | UpdateView { .. } | ViewInfo { .. } | CloseView { .. } | Fetch { .. } | Stats { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | SheetReplacePreview { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetPageSetup { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetDataTables { .. } | SheetScenarios { .. } | Solve { .. } | SolveProgress { .. } | SolveStop { .. } | SheetFlashFill { .. } | SheetTrace { .. } | SheetFormulaSteps { .. } | SheetChecks { .. } | SheetSpecial { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | WorkbookStructure | SheetRuleList { .. } | SheetRuleCheck { .. } | SheetShapes { .. } | CommentPeople | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | TableBuckets { .. } | TablePoints { .. } | TableBoxes { .. } | ChartTemplates | ChartCells { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetRangeColors { .. } | SortLists | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames
         | Calculation | BookLinks | SheetFormatPreview { .. } | SheetCellStyles | SheetShows { .. } | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Steps { .. } | AgentFeed { .. } | Schema | SavedQueries
         | QueryVersions { .. } | Materialized | Cancel { .. } | SheetTableFetch { .. } | ViewRecords { .. } | RecordPlaces { .. } | SourceDrafts { .. } | AreaRead { .. } | AreaStats { .. } | AreaEdge { .. } => VIEW,
         TestFunction { definition } if definition.kind == alephgrid_core::FunctionKind::Sql => QUERY,
@@ -942,9 +946,9 @@ pub fn required_caps(op: &Op) -> &'static [Cap] {
 pub(crate) fn classify(op: &Op) -> Option<(bool, Class)> {
     use Op::*;
     match op {
-        Analyses | Dashboards | Dashboard { .. } | Drill { .. } | XlsxCompatibility | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. } | Presentation { .. } | TableRuleMarks { .. } | SheetSlicers { .. } | SheetPivots { .. } | Functions | FunctionUsage { .. } | Tables | ViewInfo { .. } | Fetch { .. } | Stats { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetPageSetup { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetDataTables { .. } | SheetScenarios { .. } | SolveProgress { .. } | SolveStop { .. } | SheetTrace { .. } | SheetFormulaSteps { .. } | SheetChecks { .. } | SheetSpecial { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | WorkbookStructure | SheetRuleList { .. } | SheetRuleCheck { .. } | SheetShapes { .. } | CommentPeople | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | ChartTemplates | ChartCells { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetRangeColors { .. } | SortLists | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Steps { .. } | AgentFeed { .. }
+        Analyses | Dashboards | Dashboard { .. } | Drill { .. } | ExportNotes { .. } | Validations { .. } | PreviewTransform { .. } | InspectFormula { .. } | Presentation { .. } | TableRuleMarks { .. } | SheetSlicers { .. } | SheetPivots { .. } | Functions | FunctionUsage { .. } | Tables | ViewInfo { .. } | Fetch { .. } | Stats { .. } | Comments { .. } | HiddenSheets | SheetRules { .. } | SheetPageSetup { .. } | SheetLinks { .. } | SheetNotes { .. } | SheetSparklines { .. } | SheetImages { .. } | ImageData { .. } | GoalSeek { .. } | SheetDataTables { .. } | SheetScenarios { .. } | SolveProgress { .. } | SolveStop { .. } | SheetTrace { .. } | SheetFormulaSteps { .. } | SheetChecks { .. } | SheetSpecial { .. } | CountRepeats { .. } | PreviewSplit { .. } | SheetOutline { .. } | SheetLocks | WorkbookStructure | SheetRuleList { .. } | SheetRuleCheck { .. } | SheetShapes { .. } | CommentPeople | SheetRuleProblems { .. } | SheetRuleScales { .. } | SheetCharts { .. } | ChartTemplates | ChartCells { .. } | SheetLayout { .. } | SheetColumnTexts { .. } | SheetRangeValues { .. } | SheetRangeColors { .. } | SortLists | SheetNumbers { .. } | Sheets | SheetFetch { .. } | SheetNames | SheetCellDetail { .. } | SheetRegion { .. } | SheetCheckFormula { .. } | SavedViews { .. } | History { .. } | Steps { .. } | AgentFeed { .. }
         | Calculation | BookLinks | SheetFormatPreview { .. } | SheetCellStyles | SheetShows { .. } | Schema | SavedQueries | QueryVersions { .. } | Materialized | ViewSql { .. } | SheetTableFetch { .. } | ViewRecords { .. } | RecordPlaces { .. } | SourceDrafts { .. } | AreaStats { .. } | AreaEdge { .. } => Some((false, Class::Interactive)),
-        Solve { .. } | SheetFlashFill { .. } | TableRuleValues { .. } | TableTotals { .. } | PivotColumns { .. } | PivotItems { .. } | PivotRows { .. } | AreaRead { .. } | Analyze { .. } | TableBuckets { .. } | TablePoints { .. } | TableBoxes { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | ReplacePreview { .. } | TestFunction { .. } | OpenView { .. } | UpdateView { .. } | Query { .. } | ExportQuery { .. } => Some((false, Class::Bulk)),
+        Solve { .. } | SheetFlashFill { .. } | TableRuleValues { .. } | TableTotals { .. } | PivotColumns { .. } | PivotItems { .. } | PivotRows { .. } | AreaRead { .. } | Analyze { .. } | TableBuckets { .. } | TablePoints { .. } | TableBoxes { .. } | ColumnValues { .. } | FindInView { .. } | SheetFind { .. } | SheetFindAll { .. } | SheetReplacePreview { .. } | ReplacePreview { .. } | TestFunction { .. } | OpenView { .. } | UpdateView { .. } | Query { .. } | ExportQuery { .. } => Some((false, Class::Bulk)),
         CloseView { .. } | Cancel { .. } | CancelRecalculation { .. } | Recalculate { .. } => None,
         // Beside the queue: they wait for a provider, never for the workbook.
         AssistantState | AssistantSend { .. } | AssistantStop | AssistantClear | AssistantSql { .. } => None,
@@ -1366,9 +1370,10 @@ fn read(r: &Reader, op: Op, ctx: &Ctx) -> Result<Value> {
         Op::SheetRangeColors { sheet, area, header, column } => json!(r.sheets().range_colors(sheet, &area, header, column)?),
         Op::SortLists => json!(r.sort_lists()?),
         Op::SheetNumbers { sheet, area } => json!(r.sheets().range_numbers(sheet, &area)?),
-        Op::SheetFind { sheet, search, from, backwards, count } => json!(r.sheets().find(sheet, &search, from, backwards, count)?),
+        Op::SheetFind { sheet, search, from, backwards, count, area } => json!(r.sheets().find(sheet, &search, from, backwards, count, area)?),
+        Op::SheetReplacePreview { sheet, search, replacement, area } => json!(r.sheets().replace_preview(sheet, &search, &replacement, area)?),
         Op::SheetFindAll { search } => json!(r.sheets().find_all_sheets(&search)?),
-        Op::FindInView { view_id, text, match_case, from, backwards, count } => json!(r.find_in_view(view_id, &text, match_case, from, backwards, count)?),
+        Op::FindInView { view_id, text, match_case, from, backwards, count, columns, rows } => json!(r.find_in_view(view_id, &text, match_case, from, backwards, count, &alephgrid_core::FindWithin { columns, rows })?),
         Op::ColumnValues { spec, column, search, limit } => json!(r.column_values(&spec, &column, &search, limit)?),
         Op::ViewSql { spec } => {
             require_sql(ctx)?;
@@ -1401,7 +1406,7 @@ fn read(r: &Reader, op: Op, ctx: &Ctx) -> Result<Value> {
         Op::Dashboards => json!(r.dashboards()?),
         Op::Dashboard { dashboard } => json!(r.dashboard_results(&dashboard)?),
         Op::Drill { spec, row } => json!(r.drill(&spec, &row)?),
-        Op::XlsxCompatibility => json!(r.xlsx_compatibility()?),
+        Op::ExportNotes { ods } => json!(r.export_notes(ods)?),
         Op::Validations { table } => json!(r.validations(&table)?),
         Op::PreviewTransform { table, transform } => json!(r.preview_transform(&table, &transform)?),
         Op::InspectFormula { table, column } => json!(r.inspect_formula(&table, &column)?),

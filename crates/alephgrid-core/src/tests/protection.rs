@@ -67,8 +67,8 @@ fn a_hidden_formula_is_in_no_read() {
         assert!(r.sheet_trace(0, 1, 0).is_err());
         assert!(!serde_json::to_string(&r.sheet_trace(0, 0, 0).unwrap()).unwrap().contains("*21"));
         let search = serde_json::from_value(json!({ "text": "*21", "formulas": true })).unwrap();
-        assert!(r.sheets().find(0, &search, 0, false, true).unwrap().hits.is_empty());
-        let notes = r.xlsx_compatibility().unwrap().join("\n");
+        assert!(r.sheets().find(0, &search, 0, false, true, None).unwrap().hits.is_empty());
+        let notes = export_said(r, false).join("\n");
         assert!(!notes.contains("*23") && !notes.contains("SEQUENCE") && !notes.contains("DIVIDE"), "{notes}");
         let drawn = r.sparklines(0).unwrap();
         assert_eq!((drawn[0].line.data.row, drawn[0].line.data.rows, drawn[0].values.len()), (5, 1, 3), "drawn, without its range");
@@ -79,7 +79,7 @@ fn a_hidden_formula_is_in_no_read() {
     assert_eq!(back.wb.sheets().cell_detail(0, 1, 0).unwrap().input, "42");
     assert_eq!(back.wb.sheets().cell_detail(0, 2, 0).unwrap().input.replace(' ', ""), "=A1*22");
     // The next reader, and a change, see the formula again.
-    assert!(r.xlsx_compatibility().unwrap().join("\n").contains("*23"));
+    assert!(export_said(&r, false).join("\n").contains("*23"));
     assert_eq!(r.sparklines(0).unwrap()[0].line.data.rows, 3);
     assert_eq!(r.sheets().cell_detail(0, 1, 0).unwrap().input, "=A1*21");
 }

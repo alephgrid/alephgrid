@@ -10,15 +10,49 @@ fn xlsx_downloads_say_what_they_leave_out_or_replace() {
         // One name Excel does not have, and ones it has: also as the end of a longer name.
         sheet_input(20, 0, "=JOIN(\"-\",A10:A12)"), sheet_input(21, 0, "=AVERAGE(A10:A12)+SUM(A10:A12)"), sheet_input(22, 0, "=TEXTJOIN(\"-\",TRUE,A10:A12)")];
     t.wb.set_sheet_cells(s, &inputs).unwrap();
-    let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
+    let notes = export_said(&t.wb.reader().unwrap(), false);
     let has = |needle: &str| notes.iter().any(|n| n.contains(needle));
     assert!(has("Report!B1: the table formula =SUM(orders[amount]) is exported as its value \"150\""), "{notes:?}");
     assert!(has("Report!A2: =SORT(A10:A12) is a dynamic array formula"), "{notes:?}");
-    assert!(has("1 table is in the file only when you include tables"), "{notes:?}");
+    assert!(has("1 table becomes a sheet of its own"), "{notes:?}");
     let unknown: Vec<&String> = notes.iter().filter(|n| n.contains("is not an Excel function")).collect();
     assert!(unknown.len() == 1 && unknown[0].starts_with("Report!A21: JOIN "), "{unknown:?}");
     // Nothing is written where the user would see it.
     assert!(t.wb.sheets().list().iter().all(|i| ["orders", "Report"].contains(&i.name.as_str())));
+}
+
+/// Every line is about something this workbook has, and is on the right side of the two lists.
+#[test]
+fn export_notes_name_only_what_the_workbook_has() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("Plain")).unwrap();
+    let kept = "change history, receipts, column labels, period locks and checks, which stay in the workbook";
+    for ods in [false, true] {
+        let n = t.wb.reader().unwrap().export_notes(ods).unwrap();
+        assert!(n.tables.is_empty());
+        assert_eq!(n.notes.iter().map(|n| (n.text.as_str(), n.lost)).collect::<Vec<_>>(), [(kept, true)]);
+    }
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "a"), sheet_input(0, 1, "b"), sheet_input(1, 0, "x"), sheet_input(1, 1, "2")]).unwrap();
+    let chart = crate::SheetChart {
+        chart: "c1".into(), kind: "line".into(), title: "Sales".into(), data: crate::CellArea { row: 0, column: 0, rows: 2, columns: 2 }, row: 6, column: 4, width: 420, height: 260,
+        options: None, source: None, data_sheet: None, fill: None,
+    };
+    t.wb.set_sheet_charts(0, vec![chart]).unwrap();
+    t.wb.add_comment(0, 0, 0, "Check", None).unwrap();
+    // More cells than a sheet of the file holds, and a calculated column that reads all of one.
+    t.wb.create_table_from_query("big", "SELECT i AS id, 'n' || i AS name FROM range(15000) r(i)").unwrap();
+    t.wb.add_formula_column("big", "up", "upper(name)").unwrap();
+    let r = t.wb.reader().unwrap();
+    let says = |ods: bool, lost: bool, tables: bool| -> Vec<String> { r.export_notes(ods).unwrap().notes.into_iter().filter(|n| n.lost == lost && n.tables == tables).map(|n| n.text).collect() };
+    assert_eq!(says(false, true, false), [kept]);
+    assert_eq!(says(true, true, false), ["sheet Plain: 1 chart, 1 comment", kept]);
+    assert!(says(false, false, true).iter().any(|n| n.contains("calculated column up is written as values; importing")));
+    assert!(says(true, false, true).iter().all(|n| !n.contains("importing")), "an .ods file does not record its tables");
+    // The rows it says fit are the rows an export writes.
+    let told = r.export_notes(false).unwrap().tables;
+    let done = r.export_xlsx_report(&t.dir.path().join("big.xlsx"), &[], true).unwrap().tables;
+    assert_eq!(told.iter().map(|t| (&t.table, t.rows, t.written)).collect::<Vec<_>>(), done.iter().map(|t| (&t.table, t.rows, t.written)).collect::<Vec<_>>());
+    assert!(told[0].written > 0 && told[0].left_out() > 0, "{told:?}");
 }
 
 /// The sample workbook (docs/samples/analyst-sample.xlsx): sheets only, so it opens anywhere.

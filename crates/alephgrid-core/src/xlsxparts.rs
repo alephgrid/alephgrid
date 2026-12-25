@@ -1179,15 +1179,6 @@ struct LaterSheet {
     locks: SheetLocks,
 }
 
-impl Reader {
-    /// What an export says about the charts of a sheet, when the file does not hold the tables.
-    pub(crate) fn chart_notes(&self, sheet: u32, name: &str) -> Result<Vec<String>> {
-        let mut notes = Vec::new();
-        self.chart_parts(sheet, name, &[], &mut helper::Helper::new(&[]), &mut notes)?;
-        Ok(notes.into_iter().map(|n| n.replace(", which is not in the file: it shows", ": unless the file includes tables, it shows")).collect())
-    }
-}
-
 impl Workbook {
     /// Put on the sheets what waited. `tables` pairs the name of each table in the file with
     /// its name now. Returns notes.

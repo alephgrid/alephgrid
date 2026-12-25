@@ -47,7 +47,7 @@ export function pointerDrag(target: HTMLElement, e: PointerEvent, move: (m: Poin
  */
 /** A message as a sentence: a capital, unless it begins with a name somebody gave, and a stop. */
 export function sentence(text: string): string {
-  const s = text.trim(), first = /^(an?|all|any|at|choose|for|in|it|no|nothing|only|open|some|the|there|these|this|to|type|you|your)\b/.test(s) ? s[0].toUpperCase() + s.slice(1) : s;
+  const s = text.trim(), first = /^(an?|all|any|at|choose|for|in|it|no|nothing|only|open|sheet names|some|the|there|these|this|to|type|you|your)\b/.test(s) ? s[0].toUpperCase() + s.slice(1) : s;
   return /[\p{L}\p{N})”"\]!]$/u.test(first) && !first.endsWith("!") && /\s/.test(first) ? `${first}.` : first;
 }
 
@@ -232,7 +232,9 @@ export function toast(message: string, kind: "info" | "error" | "success" = "inf
   // One message at a time: the newest replaces what is showing.
   host.replaceChildren(t);
   // A toast with an action stays long enough to use it.
-  setTimeout(() => t.remove(), (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1));
+  const stays = (kind === "error" ? ms * 2 : ms) * (actions.length ? 2 : 1);
+  // One without an end stays until it is closed, or another one comes.
+  if (Number.isFinite(stays)) setTimeout(() => t.remove(), stays);
 }
 
 /**
@@ -270,6 +272,7 @@ export type MenuItem =
   /** `disabled` as text disables the item and shows why in place of its shortcut (U.04a). */
   | { label: string; action: () => void; danger?: boolean; disabled?: boolean | string; hint?: string;
     icon?: IconName; /** One of a set of choices: the chosen one has a tick. */ checked?: boolean;
+    /** Its action shows another menu in place of this one. */ opens?: boolean;
     /** A switch of its own, not one of a set: it has a box, empty while it is off. */ toggle?: boolean;
     /** The rows of a menu beside this one (`submenu`); `action` is not used then. */ items?: MenuItem[] }
   | "sep";
@@ -461,7 +464,7 @@ function menuBox(items: MenuItem[], opts: MenuOptions, act: (item: Exclude<MenuI
         role: opts.listbox ? "option" : item.checked === undefined ? "menuitem" : item.toggle ? "menuitemcheckbox" : "menuitemradio",
         [opts.listbox ? "aria-selected" : "aria-checked"]: item.checked === undefined ? false : String(item.checked),
         "aria-disabled": item.disabled ? "true" : false,
-        "aria-haspopup": item.items ? "menu" : false,
+        "aria-haspopup": item.items || item.opens ? "menu" : false,
         "aria-expanded": item.items ? "false" : false,
         title: typeof item.disabled === "string" ? item.disabled : false,
         onclick: () => { if (item.disabled) return; if (item.items) sub(button, item, true); else act(item); },
@@ -470,7 +473,7 @@ function menuBox(items: MenuItem[], opts: MenuOptions, act: (item: Exclude<MenuI
       item.toggle ? el("span", { class: "menu-lead-icon", "aria-hidden": "true" }, el("span", { class: "menu-box" }, item.checked ? icon("check", 12) : null))
         : item.checked || ticked(item.label) ? leading("check") : item.icon ? leading(item.icon) : null,
       typeof item.disabled === "string" && !shared ? el("span", { class: "menu-hint menu-reason" }, item.disabled)
-        : item.items ? el("span", { class: "menu-more" }, item.hint ?? "", icon("chevron", 12))
+        : item.items || item.opens ? el("span", { class: "menu-more" }, item.hint ?? "", icon("chevron", 12))
           : item.hint && (!shared || isShortcut(item.hint)) ? el("span", { class: `menu-hint${isShortcut(item.hint) ? " menu-key" : ""}` }, item.hint) : null,
     );
     // The pointer resting on an item opens its menu, and closes the one of another item.
@@ -519,6 +522,8 @@ export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOpti
         open.under = true;
         box.classList.add("menu-under");
         button.after(box);
+        // Opening it does not make the menu wider.
+        menu.style.width = `${edge.width}px`;
         const all = menu.getBoundingClientRect();
         menu.style.left = `${Math.max(8, Math.min(all.left, innerWidth - all.width - 8))}px`;
         menu.style.top = `${Math.max(8, Math.min(all.top, innerHeight - all.height - 8))}px`;
@@ -723,6 +728,12 @@ export function dialogParts(title: string, body: Child[], actions: Child[], clos
 interface FormOptions {
   /** In the Get data shape (`dialogParts`), with these lines or lists before the fields. */
   parts?: Child[];
+  /** The same, after the fields. */
+  after?: Child[];
+  /** The id of what is read out with the dialog's name. */
+  described?: string;
+  /** Called with the values at the start and whenever they change. */
+  changed?: (v: Record<string, string>) => void;
   /** A second way out, at the left of the foot: it runs as the form's check does. */
   other?: { label: string; run: () => Promise<string | null> };
 }
@@ -774,16 +785,18 @@ export function formDialog(
       if (msg) errors.show(msg); else finish({});
     } }, other.label);
     const form = el("form", { class: parts ? "dialog sheet-dialog" : "dialog", onsubmit: submit },
-      ...(parts ? dialogParts(title, [...parts, ...nodes, error], [more, cancel, submitButton], () => finish(null))
+      ...(parts ? dialogParts(title, [...parts, ...nodes, ...(options.after ?? []), error], [more, cancel, submitButton], () => finish(null))
         : [el("h2", {}, title), ...nodes, error, el("div", { class: "dialog-actions" }, cancel, submitButton)]));
     // Fields that depend on other answers show and hide as those change; a group with nothing
     // to show loses its heading.
     const reveal = () => {
       const v = values();
+      options.changed?.(v);
       for (const c of conditional) c.node.hidden = !c.f.when!(v);
       for (const h of headings) h.node.hidden = ![...form.querySelectorAll<HTMLElement>(`.field[data-group="${CSS.escape(h.group)}"]`)].some((n) => !n.hidden);
     };
-    if (conditional.length) { form.addEventListener("input", reveal); form.addEventListener("change", reveal); }
+    if (conditional.length || options.changed) { form.addEventListener("input", reveal); form.addEventListener("change", reveal); }
+    if (options.described) form.setAttribute("aria-describedby", options.described);
     const errors = formErrors(form, error);
     const modal = openModal(form, () => finish(null));
     reveal();

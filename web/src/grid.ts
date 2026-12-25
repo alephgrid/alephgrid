@@ -735,6 +735,12 @@ export class Grid {
     return s.r0 === 0 && s.r1 >= this.displayRows() - 1 ? "columns" : null;
   }
 
+  /** Whether all cells are selected. */
+  everything(): boolean {
+    const s = this.selection();
+    return s.c0 === 0 && s.c1 >= this.widths.length - 1 && s.r0 === 0 && s.r1 >= this.displayRows() - 1;
+  }
+
   scrollToTop(): void {
     this.scrollY = 0;
     this.syncScroller();
@@ -1872,6 +1878,14 @@ export class Grid {
     this.invalidate();
   }
 
+  private scope: Range | null = null;
+  /** Outline the cells that Find is kept to. */
+  setScope(range: Range | null): void {
+    if (!range && !this.scope) return;
+    this.scope = range;
+    this.invalidate();
+  }
+
   private cancelEditor(): void {
     this.editing = null;
     this.editor.style.display = "none";
@@ -2417,6 +2431,15 @@ export class Grid {
         const a = this.cellRect({ r: Math.max(x.r0, Math.min(x.r1, Math.max(0, first - 50))), c: Math.min(x.c0, cols.length - 1) }), b = this.cellRect({ r: Math.min(x.r1, last + 50), c: Math.min(x.c1, cols.length - 1) });
         ctx.strokeRect(a.x + 0.5, a.y + 0.5, b.x + b.w - a.x - 1, b.y + b.h - a.y - 1);
       }
+      ctx.restore();
+    }
+
+    if (this.scope && this.scope.r1 >= first && this.scope.r0 <= last && this.scope.c0 < cols.length) {
+      ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
+      // Only as far as the screen: a dashed line down a million rows takes seconds to draw.
+      const a = this.cellRect({ r: Math.max(this.scope.r0, first - 1), c: this.scope.c0 }), b = this.cellRect({ r: Math.min(this.scope.r1, last + 1), c: Math.min(this.scope.c1, cols.length - 1) });
+      ctx.strokeStyle = colors.accent; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
+      ctx.strokeRect(a.x + 1, a.y + 1, b.x + b.w - a.x - 2, b.y + b.h - a.y - 2);
       ctx.restore();
     }
 

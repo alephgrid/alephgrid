@@ -59,7 +59,7 @@ test("a formula beside a Table is written by clicking it, and reads what is show
   await page.keyboard.press("ArrowUp");
   for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
   await expect(page.locator(".cell-ref")).toHaveText("E1");
-  const input = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const input = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   const box = (await page.locator(".grid-scroller").boundingBox())!;
   await input.fill("=");
   await page.mouse.click(box.x + 80, box.y + 70);

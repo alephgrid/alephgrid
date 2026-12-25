@@ -31,46 +31,151 @@ async function replaceBar(page: Page) {
   return bar;
 }
 
+const lines = async (wb: string) => (await server.exportCsv(wb, { table: "orders" })).trim().split(/\r?\n/).slice(1);
+/** Press a row number, and with Shift another: the rows between are selected. */
+async function pickRows(page: Page, from: number, to: number) {
+  const box = (await page.locator(".grid-host").boundingBox())!, y = (row: number) => box.y + 24 + 24 * (row - 1) + 12;
+  await page.mouse.click(box.x + 12, y(from));
+  await page.keyboard.down("Shift");
+  await page.mouse.click(box.x + 12, y(to));
+  await page.keyboard.up("Shift");
+}
+
 test("find and replace on a Table keep to the selection", async ({ page }) => {
   const { wb } = await setUp(page, "Selection", table(12, REGIONS));
-  const rows = async () => (await server.exportCsv(wb, { table: "orders" })).trim().split(/\r?\n/).slice(1);
   await goToCell(page, "B2:B5");
   const bar = await replaceBar(page), scope = bar.getByRole("combobox", { name: "Search in" }), status = bar.getByRole("status");
   await expect(scope).toHaveText("Selection (B2:B5)");
-  await expect(status).toHaveText("3 matches");
+  await expect(status).toHaveText("3 matches in region");
   // One match at a time.
   await bar.getByRole("button", { name: "Replace", exact: true }).click();
-  await expect(status).toHaveText("2 matches");
-  expect((await rows())[0]).toBe("1,East,South 1");
-  // All of the selection, and nothing outside it.
+  await expect(status).toHaveText("1 replaced. 2 matches in region");
+  expect((await lines(wb))[0]).toBe("1,East,South 1");
+  // All of the selection, and nothing outside it. The first changes are shown before.
   await bar.getByRole("button", { name: "Preview" }).click();
-  await expect(status).toHaveText("2 cells will change in region, B2:B5");
+  await expect(status).toHaveText("2 cells will change in region");
+  await expect(bar.getByRole("list", { name: "Changes" }).getByRole("listitem")).toHaveText([/region\s*South\s*→\s*becomes\s*East/, /region/]);
   await bar.getByRole("button", { name: "Replace all" }).click();
   await expect(page.getByText("Replaced 2 cells.")).toBeVisible();
-  expect((await rows()).slice(0, 5)).toEqual(["1,East,South 1", "2,East,South 2", "3,East,South 3", "4,North,South 4", "5,South,South 5"]);
+  await expect(status).toHaveText("2 replaced. No matches in region");
+  expect((await lines(wb)).slice(0, 5)).toEqual(["1,East,South 1", "2,East,South 2", "3,East,South 3", "4,North,South 4", "5,South,South 5"]);
   // The whole table is one choice away.
   await choose(scope, "This table");
   await expect(status).toHaveText("18 matches");
 });
 
-test("replace in several columns counts cells, and says what is left as it is and why", async ({ page }) => {
-  const { wb } = await setUp(page, "Several", table(4, REGIONS));
-  await goToCell(page, "A2:C3");
-  const bar = await replaceBar(page), status = bar.getByRole("status");
-  await expect(bar.getByRole("combobox", { name: "Replace in column" })).toHaveText("All columns");
-  await expect(bar).toContainText("Replace all keeps to capital letters");
-  await bar.getByRole("button", { name: "Preview" }).click();
-  // Two rows, two text columns of each.
-  await expect(status).toHaveText("4 cells will change in A2:C3");
-  await expect(bar).toContainText("Left as it is: id. It holds numbers, and only text is replaced.");
+test("rows selected by their numbers are what Find and Replace work in, on a table and on a sheet", async ({ page }) => {
+  const { wb, ws } = await setUp(page, "Rows", async (w) => {
+    await table(12, REGIONS)(w);
+    const { index } = await w.call("sheet_create", { name: "Cells" });
+    await w.call("sheet_set", { sheet: index, inputs: Array.from({ length: 8 }, (_, row) => ({ row, column: 1, value: "South" })) });
+  });
+  const bar = page.locator(".find-bar"), scope = bar.getByRole("combobox", { name: "Search in" }), status = bar.getByRole("status");
+  await pickRows(page, 2, 4);
+  await replaceBar(page);
+  await expect(scope).toHaveText("3 selected rows (2 to 4)");
+  await expect(status).toHaveText("6 matches");
+  // Other rows, with the bar open: the search follows, and the selection stays.
+  await pickRows(page, 6, 7);
+  await expect(scope).toHaveText("2 selected rows (6 to 7)");
+  await expect(status).toHaveText("4 matches");
+  // One cell is not a new scope: the bar still says which one it uses.
+  await goToCell(page, "A10");
+  await expect(scope).toHaveText("2 selected rows (6 to 7)");
   await bar.getByRole("button", { name: "Replace all" }).click();
-  await expect(page.getByText("Replaced 4 cells. id was left as it was.")).toBeVisible();
-  const csv = await server.exportCsv(wb, { table: "orders" });
-  expect(csv).toContain("2,East,East 2");
-  expect(csv).toContain("3,South,South 3");
-  await bar.getByRole("button", { name: "Undo replace" }).click();
+  await expect(page.getByText("Replaced 4 cells.")).toBeVisible();
+  expect((await lines(wb)).map((l) => l.includes("East"))).toEqual([false, false, false, false, true, true, false, false, false, false, false, false]);
+  // The same on ordinary cells; the bar goes along to the other sheet.
+  await page.getByRole("tab", { name: /^Cells/ }).click();
+  await pickRows(page, 3, 5);
+  await expect(scope).toHaveText("3 selected rows (3 to 5)");
+  await expect(status).toHaveText("3 matches");
+  await expect(bar.getByRole("button", { name: "Undo replace" })).toBeHidden();
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(page.getByText("Replaced 3 cells.")).toBeVisible();
+  const got = await ws.call("sheet_fetch", { sheet: 1, row_start: 0, row_count: 8, column_count: 2 });
+  expect(got.rows.map((r: (string[] | null)[]) => r[1]?.[0])).toEqual(["South", "South", "East", "East", "East", "South", "South", "South"]);
+});
+
+test("a selected column is the scope, and a column that holds no text says why it is left", async ({ page }) => {
+  await setUp(page, "Column", table(12, "i AS id, 'Item ' || i AS customer, i * 10 AS amount"));
+  await page.locator(".grid-host").focus();
+  await goToCell(page, "B3");
+  await page.keyboard.press("Control+Space");
+  const bar = await replaceBar(page), status = bar.getByRole("status");
+  await expect(bar.getByRole("combobox", { name: "Search in" })).toHaveText("Column B");
+  await bar.getByRole("searchbox", { name: "Find" }).fill("1");
+  await expect(status).toHaveText("4 matches in customer");
+  await choose(bar.getByRole("combobox", { name: "Search in" }), "This table");
+  await expect(status).toHaveText("4 matches in customer");
+  await expect(bar.locator("#find-note")).toContainText("Left as it is: 4 in id, which holds numbers.");
+  await expect(bar.locator("#find-note")).toHaveAttribute("aria-live", "polite");
+});
+
+test("the count is what Replace all changes, with one rule for capital letters", async ({ page }) => {
+  const { wb } = await setUp(page, "Count", table(4, REGIONS));
+  await goToCell(page, "B2");
+  const bar = await replaceBar(page), status = bar.getByRole("status"), find = bar.getByRole("searchbox", { name: "Find" }), column = bar.getByRole("combobox", { name: "Replace in column" });
+  await expect(column).toHaveText("All text columns");
+  await find.fill("south");
+  await expect(status).toHaveText("7 matches");
+  await expect(bar).toContainText("“south” also finds “South”.");
+  await choose(column, "region");
+  await expect(status).toHaveText("3 matches in region");
+  await expect(bar).toContainText("Not looked in: customer (4).");
+  await bar.getByRole("button", { name: "Match case" }).click();
+  await expect(status).toHaveText("No matches in region");
+  await expect(bar).toContainText("“south” does not find “South”.");
+  await bar.getByRole("button", { name: "Match case" }).click();
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(status).toHaveText("3 replaced. No matches in region");
+  expect(await lines(wb)).toEqual(["1,East,South 1", "2,East,South 2", "3,East,South 3", "4,North,South 4"]);
+});
+
+test("Undo replace takes it back from the bar, keeps the focus, and goes away by any route", async ({ page }) => {
+  const { wb, ws } = await setUp(page, "Undo replace", table(4, REGIONS));
+  await ws.call("create_table_from_query", { name: "other", sql: "SELECT 'South' AS place" });
+  await goToCell(page, "B2");
+  const bar = await replaceBar(page), undo = bar.getByRole("button", { name: "Undo replace" }), all = bar.getByRole("button", { name: "Replace all" });
+  await all.click();
+  await expect(undo).toBeVisible();
+  await undo.click();
   await expect(page.getByText("Replacement undone")).toBeVisible();
-  expect(await server.exportCsv(wb, { table: "orders" })).not.toContain("East");
+  await expect(undo).toBeHidden();
+  await expect(all).toBeFocused();
+  expect((await lines(wb))[0]).toBe("1,South,South 1");
+  // The key of the message, from the bar.
+  await all.click();
+  await expect(undo).toBeVisible();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(undo).toBeHidden();
+  await expect.poll(async () => (await lines(wb))[0]).toBe("1,South,South 1");
+  // Undone in the grid it is not offered either; nor on another table.
+  await all.click();
+  await expect(undo).toBeVisible();
+  await page.getByRole("tab", { name: /^other/ }).click();
+  await expect(undo).toBeHidden();
+  await page.getByRole("tab", { name: /^orders/ }).click();
+  await expect(undo).toBeVisible();
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(undo).toBeHidden();
+  await expect(page.locator("body")).not.toContainText(/revision/i);
+});
+
+test("the find bar is whole in narrow windows", async ({ page }) => {
+  await setUp(page, "Narrow find", table(4, REGIONS));
+  await goToCell(page, "B2:C4");
+  const bar = await replaceBar(page);
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect(bar.getByRole("button", { name: "Undo replace" })).toBeVisible();
+  for (const width of [720, 460, 320]) {
+    await page.setViewportSize({ width, height: 760 });
+    const out = await bar.evaluate((b) => [...b.querySelectorAll<HTMLElement>("button, input, .find-count")].filter((e) => e.offsetParent && (e.getBoundingClientRect().right > innerWidth || e.getBoundingClientRect().left < 0 || (e.matches(".btn, .find-count") && e.scrollWidth > e.clientWidth + 1))).map((e) => e.textContent || e.ariaLabel));
+    expect(out, `${width} px`).toEqual([]);
+    const [close, find] = await Promise.all([bar.getByRole("button", { name: "Close find" }).boundingBox(), bar.getByRole("searchbox", { name: "Find" }).boundingBox()]);
+    expect(Math.abs(close!.y + close!.height / 2 - find!.y - find!.height / 2)).toBeLessThan(4);
+  }
 });
 
 test("Replace all on a Table takes more than 10,000 cells", async ({ page }) => {
@@ -78,8 +183,10 @@ test("Replace all on a Table takes more than 10,000 cells", async ({ page }) => 
   await goToCell(page, "B2");
   const bar = await replaceBar(page);
   await expect(bar).toContainText("Replace works in text columns: region and customer.");
+  await choose(bar.getByRole("combobox", { name: "Replace in column" }), "region");
   await bar.getByRole("button", { name: "Preview" }).click();
   await expect(bar.getByRole("status")).toHaveText("15,000 cells will change in region");
+  await expect(bar).toContainText("The first 50 of 15,000 changes");
   await bar.getByRole("button", { name: "Replace all" }).click();
   await expect(page.getByText("Replaced 15,000 cells.")).toBeVisible();
 });
@@ -89,8 +196,15 @@ test("an Excel export says how many rows it holds and how many it left out", asy
   await setUp(page, "Big export", table(260_000, "i AS id, i * 2 AS amount"));
   await moreTool(page, "Export");
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
-  const file = page.waitForEvent("download");
-  await page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" }).getByRole("button", { name: "Export", exact: true }).click();
+  const file = page.waitForEvent("download"), dialog = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
+  // Said first, with the numbers; sheets alone lose no rows.
+  const cut = dialog.getByRole("note");
+  await expect(cut).toContainText("10,001 rows will not be in the file");
+  await expect(cut).toContainText("orders keeps its first 249,999 of 260,000.");
+  await choose(dialog.getByLabel("Include"), "Sheets only");
+  await expect(cut).toBeHidden();
+  await choose(dialog.getByLabel("Include"), "Sheets and tables (each table as a sheet)");
+  await dialog.getByRole("button", { name: "Export", exact: true }).click();
   expect((await file).suggestedFilename()).toBe("Big export.xlsx");
   const said = page.locator(".toasts");
   await expect(said).toContainText(/Exported 2\d\d,\d{3} rows of 1 table in Big export\.xlsx\./);
@@ -101,7 +215,12 @@ test("a Table without text columns says why nothing can be replaced", async ({ p
   await setUp(page, "Numbers", table(5, "i AS id, i * 2 AS amount"));
   const bar = await replaceBar(page);
   await expect(bar).toContainText("Replace works in text columns, and this table has none.");
-  await expect(bar.getByRole("button", { name: "Replace", exact: true })).toBeDisabled();
+  const one = bar.getByRole("button", { name: "Replace", exact: true });
+  await expect(one).toBeDisabled();
+  // It can be reached, and says why.
+  await one.focus();
+  await expect(one).toBeFocused();
+  await expect(one).toHaveAccessibleDescription(/this table has none/);
 });
 
 const PIVOT = { row: 0, column: 0, spec: { source: { from: "table", table: "orders" }, rows: [{ column: "region", sort: { descending: false } }], columns: [], values: [{ aggregate: "sum", column: "id", show: "plain" }], filters: [], subtotals: true, total_row: true, total_column: true, slicers: true } };
@@ -225,7 +344,7 @@ test("inside the brackets of a table formula only columns are suggested", async 
   for (const formula of ["=COUNTIF(orders[re", "=SUM(orders[[#This Row],[re"]) {
     await goToCell(page, "C3");
     await page.keyboard.type(formula);
-    await expect(offered).toHaveText("region");
+    await expect(offered.getByRole("option")).toHaveText([/^region/]);
     for (let i = 0; i < 3; i++) await page.keyboard.press("Escape");
   }
   await goToCell(page, "C3");
@@ -290,4 +409,107 @@ test("new checkboxes answer to Space as soon as they are said to be there", asyn
   await expect(page.getByText("Checkboxes added")).toBeVisible();
   await page.keyboard.press("Space");
   await expect.poll(() => firstCell(ws)).toBe("TRUE");
+});
+
+test("from Enter to its result a formula waits, and nothing says Saved", async ({ page }) => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r)), ids = new Set<number>();
+  await page.routeWebSocket(/\/ws\//, (ws) => {
+    const up = ws.connectToServer();
+    ws.onMessage((m) => { const x = JSON.parse(String(m)) as { id: number; op: string }; if (x.op === "sheet_check_formula") ids.add(x.id); up.send(m); });
+    up.onMessage((m) => { if (typeof m === "string" && ids.has((JSON.parse(m) as { id: number }).id)) void held.then(() => ws.send(m)); else ws.send(m); });
+  });
+  await setUp(page, "Pending", (w) => w.call("sheet_create", { name: "S" }));
+  await page.locator(".grid-host").focus();
+  await page.keyboard.type("=1+2");
+  await page.keyboard.press("Enter");
+  await expect(page.getByText("Saving…")).toBeVisible();
+  await goToCell(page, "A1");
+  await expect(page.getByLabel("Cell value or formula", { exact: true }).first()).toHaveValue("=1+2");
+  release();
+  await expect(page.getByText("Saving…")).toBeHidden();
+});
+
+test("the suggestions of a formula are a list that is read out", async ({ page }) => {
+  await setUp(page, "Suggest", (w) => w.call("sheet_create", { name: "S" }));
+  const field = page.locator(".formula-input");
+  await field.click();
+  await field.pressSequentially("=SU");
+  await expect(field).toHaveRole("combobox");
+  await expect(field).toHaveAttribute("aria-expanded", "true");
+  const list = page.getByRole("listbox", { name: "Suggestions" });
+  await expect(list.getByRole("option", { selected: true })).toContainText("SUM");
+  await expect(page.getByText(/^SUM, 1 of \d+ suggestions/)).toBeAttached();
+  await field.press("ArrowDown");
+  const id = await list.getByRole("option", { selected: true }).getAttribute("id");
+  await expect(field).toHaveAttribute("aria-activedescendant", id!);
+  await expect(page.getByText(/, 2 of \d+ suggestions/)).toBeAttached();
+  await field.press("Escape");
+  await expect(field).toHaveAttribute("aria-expanded", "false");
+});
+
+test("a name that is refused says the rule, and nothing is renamed", async ({ page }) => {
+  const { ws } = await setUp(page, "Rename", table(3, REGIONS));
+  await page.getByRole("tab", { name: /^orders/ }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: /^Rename/ }).first().click();
+  const dialog = page.getByRole("dialog"), name = dialog.getByRole("textbox", { name: "Name" });
+  await name.fill("Quarterly revenue by region and product line");
+  await dialog.getByRole("button", { name: "Rename" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("up to 31 characters");
+  await expect(dialog.getByRole("alert")).toContainText("44");
+  expect((await ws.call("tables", {})).map((t: { name: string }) => t.name)).toEqual(["orders"]);
+  await name.fill("revenue");
+  await dialog.getByRole("button", { name: "Rename" }).click();
+  await expect(page.getByRole("tab", { name: /^revenue/ })).toBeVisible();
+});
+
+test("a type that does not fit marks the values, and its reason stands by the button", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await setUp(page, "Misfit", (w) => w.call("sheet_create", { name: "S" }));
+  await page.getByRole("button", { name: "Get data", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await dialog.locator("input[type=file]").setInputFiles(csv);
+  await choose(dialog.getByRole("combobox", { name: "Type of region" }), "Whole number");
+  const alert = dialog.locator(".gd-refused");
+  await expect(alert).toContainText("cannot be read as “Whole number”");
+  await expect(alert).toBeInViewport({ ratio: 1 });
+  await expect(dialog.locator("caption")).toContainText("12 of them do not fit the type chosen for region, so nothing can be added yet.");
+  await expect(dialog.locator("td.gd-misfit")).toHaveCount(12);
+  await choose(dialog.getByRole("combobox", { name: "Type of region" }), "Text");
+  await expect(alert).toBeHidden();
+  await choose(dialog.getByRole("combobox", { name: "Type of amount" }), "Whole number");
+  await expect(dialog.locator("caption")).toContainText("amount is rounded to whole numbers: 252.5 becomes 253.");
+});
+
+test("the name of the file is shown in the narrowest window", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await setUp(page, "File name", (w) => w.call("sheet_create", { name: "S" }));
+  await page.goto(page.url().replace(/#.*/, ""));
+  await openMenuData(page);
+  const dialog = page.getByRole("dialog", { name: "Get data" });
+  await dialog.locator("input[type=file]").setInputFiles(csv);
+  const name = dialog.locator(".gd-file strong").first();
+  await expect(name).toHaveText("orders.csv");
+  expect(await name.evaluate((n) => n.scrollWidth - n.clientWidth)).toBeLessThanOrEqual(0);
+});
+/** Get data by the command palette, which is there at every width. */
+async function openMenuData(page: Page) {
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ControlOrMeta+Shift+k");
+  await page.keyboard.type("Get data");
+  await page.keyboard.press("Enter");
+}
+
+test("a tall menu is solid and keeps its last items", async ({ page }) => {
+  await page.setViewportSize({ width: 460, height: 500 });
+  await setUp(page, "Tall", (w) => w.call("sheet_create", { name: "S" }));
+  await page.getByRole("button", { name: "Menu", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Data", exact: true }).click();
+  const menu = page.locator(".menu-hang");
+  await expect(menu).toHaveAttribute("data-below", "");
+  expect(await menu.evaluate((m) => getComputedStyle(m).maskImage)).toBe("none");
+  const box = (await menu.boundingBox())!;
+  expect(box.y + box.height).toBeLessThanOrEqual(492);
+  await page.keyboard.press("End");
+  await expect(menu.locator(":scope > .menu-item").last()).toBeInViewport({ ratio: 1 });
 });

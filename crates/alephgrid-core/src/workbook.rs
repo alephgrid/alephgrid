@@ -1356,8 +1356,8 @@ impl Workbook {
     }
 
     /// Find text in a view (see [`Db::find_in_view`]).
-    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
-        self.db().find_in_view(id, text, match_case, from, backwards, count)
+    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
+        self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }
 
     /// Distinct values of a column with their counts (see [`Db::column_values`]).
@@ -2386,68 +2386,6 @@ impl Reader {
         self.db().recalculate(table, ticket)
     }
 
-    /// Everything an XLSX download leaves out or changes (F.13): the sheets' notes (see
-    /// [`crate::sheets::Sheets::xlsx_compatibility`]), and tables, which are not part of the file.
-    pub fn xlsx_compatibility(&self) -> Result<Vec<String>> {
-        let mut notes = self.sheets().xlsx_compatibility()?;
-        let workers: Vec<String> = self.shared.functions.active.read().unwrap().keys().cloned().collect();
-        let calling = self.sheets().cells_calling(&workers);
-        if !calling.is_empty() {
-            notes.push(format!(
-                "{} {} Python functions, which Excel does not have: Excel shows #NAME? there. Export with cached values to keep their results",
-                crate::words::counted(calling.len() as u64, "cell"),
-                crate::words::either(calling.len() as u64, "calls", "call")
-            ));
-        }
-        // What sheets hold beside their cells that the file format does not get (S.09–S.11).
-        let infos = self.sheets().list();
-        for info in infos {
-            if let Some(lost) = crate::xlsxpage::left_out(&self.sheet_page_setup(info.index)?) {
-                notes.push(format!("sheet {}: {lost}", info.name));
-            }
-            notes.extend(self.chart_notes(info.index, &info.name)?);
-            let pivots = self.sheet_pivots(info.index)?.len();
-            if pivots > 0 {
-                notes.push(format!(
-                    "sheet {}: {} {} written as values; the fields stay in the workbook",
-                    info.name,
-                    crate::words::counted(pivots as u64, "pivot table"),
-                    crate::words::either(pivots as u64, "is", "are")
-                ));
-            }
-            let shapes = self.shapes(info.index)?;
-            let icons = shapes.iter().filter(|s| s.kind == crate::ShapeKind::Icon).count();
-            if icons > 0 {
-                notes.push(format!(
-                    "sheet {}: {} not in the file, only in the workbook",
-                    info.name,
-                    if icons == 1 { "1 icon is".to_string() } else { format!("{} are", crate::words::counted(icons as u64, "icon")) }
-                ));
-            }
-            if shapes.iter().any(|s| s.group.is_some()) {
-                notes.push(format!("sheet {}: grouped shapes are written one by one", info.name));
-            }
-        }
-        let tables = self.db().list_tables()?;
-        if !tables.is_empty() {
-            notes.push(format!(
-                "{} {} in the file only when you include tables: each becomes a sheet (at most {} cells per table, {} in all; larger tables are cut, and the notes say so). Importing the file here makes them tables again.",
-                crate::words::counted(tables.len() as u64, "table"),
-                crate::words::either(tables.len() as u64, "is", "are"),
-                crate::words::grouped(crate::xlsx::TABLE_CELLS),
-                crate::words::grouped(crate::xlsx::TOTAL_CELLS)
-            ));
-        }
-        for t in tables {
-            let cells = t.row_count.saturating_add(1).saturating_mul(t.column_count.max(1) as u64);
-            if cells > crate::xlsx::TABLE_CELLS {
-                notes.push(format!("table {} ({} rows) is larger than an export holds: its sheet would keep its first rows only; download all of it as CSV or Parquet", t.name, t.row_count));
-            }
-        }
-        notes.extend(crate::xlsx::ROUND_TRIP_LIMITS.iter().map(|s| s.to_string()));
-        Ok(notes)
-    }
-
     /// Check a formula as if typed into a sheet cell: the sheet engine's parse, or for a
     /// formula that reads tables, whether it compiles as a table cell.
     pub fn check_sheet_formula(&self, sheet: u32, row: u32, column: u32, formula: &str) -> Result<Option<crate::sheets::FormulaProblem>> {
@@ -2495,8 +2433,8 @@ impl Reader {
         self.db().view_sql(spec)
     }
 
-    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
-        self.db().find_in_view(id, text, match_case, from, backwards, count)
+    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
+        self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }
 
     pub fn preview_query(&self, sql: &str, limit: usize) -> Result<QueryPreview> {

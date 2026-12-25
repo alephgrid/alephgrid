@@ -23,9 +23,6 @@ use crate::sheets::{MAX_COLUMNS, MAX_ROWS};
 use crate::xlsxparts::{esc, parse, Node};
 use crate::Reader;
 
-/// Said with every export.
-const LIMITS: &str = "An .ods file carries values, formulas, formats, widths, merged cells, borders, links, notes, frozen panes, groups and color rules. Allowed values, locks, charts, comments, sparklines, pictures and page setup are left out.";
-
 pub(crate) fn is_ods(path: &Path) -> bool {
     path.to_string_lossy().to_ascii_lowercase().ends_with(".ods")
 }
@@ -970,7 +967,7 @@ const SPACES: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:offi
 /// has beside its cells.
 fn write(m: &Model, told: &HashMap<String, Extras>, path: &Path) -> Result<Vec<String>> {
     let e = |e: String| anyhow!("could not write ods: {e}");
-    let mut notes = vec![LIMITS.to_string()];
+    let mut notes = Vec::new();
     let (mut data, mut cells, mut widths, mut heights) = (BTreeMap::new(), BTreeMap::<String, usize>::new(), BTreeMap::<u32, ()>::new(), BTreeMap::<u32, ()>::new());
     let mut by_index: HashMap<i32, String> = HashMap::new();
     let mut body = String::new();
@@ -1119,6 +1116,9 @@ impl Reader {
             }
         }
         notes.extend(write(&m, &told, path)?);
+        let mut lost = Vec::new();
+        self.left_out_of_ods(&mut lost)?;
+        notes.extend(lost.into_iter().map(|l| format!("not in the file: {l}")));
         Ok(crate::xlsx::SheetsExport { notes, tables: records.into_iter().map(Into::into).collect() })
     }
 }

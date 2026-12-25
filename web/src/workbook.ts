@@ -24,8 +24,9 @@ import { codeOfFormat, formatFromCode, presentationDialog } from "./presentation
 import { columnStyle, FormatPainter } from "./formatpainter";
 import { dashboardsDialog } from "./analysis";
 import { AnalyzePane } from "./analyzepane";
-import { FindBar } from "./findbar";
-import { recordsIn, sheetFinder, tableFinder, type FinderHost } from "./finders";
+import { exportParts } from "./exportnotes";
+import { FindBar, type FindTarget } from "./findbar";
+import { scopeOf, sheetFinder, tableFinder, type FinderHost } from "./finders";
 import { removeRepeatsDialog, splitColumnDialog, type CleanDone, type CleanTarget } from "./cleanup";
 import { dataToolsDialog } from "./tools";
 import { functionCompletion } from "./functions";
@@ -80,10 +81,10 @@ import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
 import { labelApi, labelOf, labelTag } from "./labels";
-import type { LinkedTable } from "./protocol";
+import type { ExportNotes, LinkedTable } from "./protocol";
 import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
-import { choiceDialog, closeMenu, submenu, confirmDialog, disabledFor, edges, el, formDialog, markInvalid, moreBelow, openModal, refusal, sentence, showMenu, toast, toastError, unwatch, type MenuItem, type ToastAction, wrong } from "./ui";
+import { choiceDialog, closeMenu, submenu, confirmDialog, disabledFor, edges, el, formDialog, markInvalid, openModal, refusal, sentence, showMenu, toast, toastError, unwatch, type MenuItem, type ToastAction, wrong } from "./ui";
 import { sheetList } from "./sheetlist";
 import { canAudit, canComment, forViewer, readerWords, readOnly, VIEW_ONLY } from "./roles";
 import { evidenceDialog } from "./evidence";
@@ -120,6 +121,8 @@ import { saveTemplate, templatesDialog } from "./templates";
 import { restoreVersion, saveVersion, versionsDialog } from "./versions";
 
 /** Most cells copied at once, and most records one change names (`MAX_AREA_CELLS` of the server). */
+/** The longest name a sheet can have, as the server checks it. */
+const SHEET_NAME_MAX = 31;
 const MAX_COPY_CELLS = 100_000;
 const ROWS_MOVED = "The rows changed while you were working; they are being refreshed. Try again in a moment.";
 const NO_TABLE = "Select a cell in a table first";
@@ -302,7 +305,7 @@ export class WorkbookScreen {
   /** Table edits, like sheet changes, are sent one after another in the user's order: an
    *  edit of a row the previous one appended then knows its record id. */
   private inTableOrder = serialQueue();
-  private tabsEl = el("div", { class: "tabs", role: "tablist" });
+  private tabsEl = el("div", { class: "tabs", role: "tablist", "aria-label": "Sheets" });
   private statsEl = el("div", { class: "stats", role: "group" });
   /** How many rows the current Table shows, and the way back to all of them. */
   private rowsEl = el("div", { class: "row-count" });
@@ -349,7 +352,7 @@ export class WorkbookScreen {
   private sql: SqlWorkspace | null = null;
   private analysis: AnalyzePane | null = null;
   private closePresentation: (() => void) | null = null;
-  private findBar = new FindBar(() => this.grid.focus());
+  private findBar!: FindBar;
   /** S.11: comments of the open sheet (cell keys) and the comments pane. */
   private commentCells = new Set<string>();
   private commentsPane: CommentsPane | null = null;
@@ -779,7 +782,13 @@ export class WorkbookScreen {
       focus: () => this.grid.focus(),
       marked: () => { this.fitStats(); this.showTab(); },
     });
-    this.undoLog = new UndoLog(this.rpc, () => this.showUndo(), (step) => this.agents.words(step));
+    this.findBar = new FindBar({
+      closed: () => this.grid.focus(),
+      outline: (area) => this.grid.setScope(area && rangeOf(area)),
+      undoStep: () => this.undoLog.next(),
+      undo: async (step) => { await this.rpc.call("step_undo", { step }); await this.refreshSheet(true); },
+    }, `alephgrid-replace-${meta.id}`);
+    this.undoLog = new UndoLog(this.rpc, () => { this.showUndo(); this.findBar.undoKnown(); }, (step) => this.agents.words(step));
     this.agents = new AgentPanel({
       id: meta.id, rpc: this.rpc, right: this.right,
       space: () => this.meta.space,
@@ -1783,7 +1792,7 @@ export class WorkbookScreen {
     const allMenus: HTMLButtonElement = el("button", { class: "menubar-item menubar-all", type: "button", "aria-haspopup": "menu", "aria-expanded": "false", onclick: () => {
       const r = allMenus.getBoundingClientRect();
       allMenus.setAttribute("aria-expanded", "true");
-      showMenu(menus.map(([label], i) => ({ label, action: () => openMenuAt(i) })), r.left, r.bottom + 2, { label: "Menu", hang: true, onClose: () => allMenus.setAttribute("aria-expanded", "false") });
+      showMenu(menus.map(([label], i) => ({ label, opens: true, action: () => openMenuAt(i) })), r.left, r.bottom + 2, { label: "Menu", hang: true, onClose: () => allMenus.setAttribute("aria-expanded", "false") });
     } }, "Menu");
     const openMenuAt = (i: number) => {
       const own = menuButtons[(i + menuButtons.length) % menuButtons.length], b = own.getClientRects().length ? own : allMenus;
@@ -1976,12 +1985,19 @@ export class WorkbookScreen {
     this.reportCopy(made.copy, area.name);
   }
 
-  /** Rename a Table; its sheet follows while both carry the same name. */
+  /** Rename a Table; its sheet follows while both carry the same name. What the sheet could not be
+   *  called is refused before anything is renamed. */
   private async renameTable(name: string): Promise<void> {
-    const sheet = this.sheets.find((s) => s.tables?.some((t) => t.name === name));
+    const sheet = this.sheets.find((s) => s.tables?.some((t) => t.name === name)), follows = sheet?.name === name;
     await this.renameDialog("Rename table", name, async (to) => {
+      if (follows && to !== name) {
+        const length = [...to].length;
+        if (length > SHEET_NAME_MAX) throw new Error(`The table’s sheet takes the same name, and sheet names can have up to ${SHEET_NAME_MAX} characters. This one has ${length}.`);
+        if (this.sheets.some((s) => s !== sheet && s.name.toLowerCase() === to.toLowerCase())) throw new Error(`There is already a sheet named “${to}”.`);
+      }
       const next = await this.rpc.call("rename_table", { table: name, new_name: to });
-      if (sheet?.name === name && next !== name) await this.rpc.call("sheet_rename", { sheet: sheet.index, name: next });
+      // The table has its name by now: a sheet that keeps its own is no reason to ask again.
+      if (follows && next !== name) await this.rpc.call("sheet_rename", { sheet: sheet!.index, name: next }).catch(toastError);
     });
   }
 
@@ -2795,6 +2811,11 @@ export class WorkbookScreen {
     this.tracePanel?.moved();
     this.checks?.moved();
     this.pivots?.selected(active.r, active.c);
+    if (this.findBar.isOpen && !this.findBar.moving) {
+      // Once, at the end of a drag.
+      clearTimeout(this.findTimer);
+      this.findTimer = window.setTimeout(() => { if (this.active) this.findBar.follow(this.findTarget(this.active)); }, 120);
+    }
     if (this.chartsLayer?.selected) return;
     clearTimeout(this.statsTimer);
     this.statsSeq++;
@@ -2830,6 +2851,7 @@ export class WorkbookScreen {
 
   private shownTable: string | undefined;
   private rulesTimer = 0;
+  private findTimer = 0;
 
   /** Sum and count of the selected records in the active column, computed on the server. */
   private tableSelectionStats(area: TableArea, range: Range, c: number): void {
@@ -2908,7 +2930,7 @@ export class WorkbookScreen {
     if (this.chartsLayer?.selected) return;
     const { r, c } = this.grid.active;
     const formula = r > 0 ? this.here()?.column(c)?.formula : undefined;
-    this.formulaInput.value = !this.active ? "" : formula ? (formula.startsWith("=") ? formula : `=${formula}`) : this.model.at(c) ? this.model.editText(r, c) : this.look.shown(this.model.editText(r, c), r, c);
+    this.formulaInput.value = !this.active ? "" : formula ? (formula.startsWith("=") ? formula : `=${formula}`) : this.model.at(c) ? this.model.editText(r, c) : this.look.shown(this.model.cells.draft(r, c) ?? this.model.editText(r, c), r, c);
   }
 
   // ------------------------------------------------------------------ edits
@@ -3536,11 +3558,19 @@ export class WorkbookScreen {
   private async formulaParses(origin: { index: number; r: number; c: number }, value: string): Promise<boolean> {
     if (!value.trimStart().startsWith("=")) { this.showProblem(null); return true; }
     let problem;
+    // From here on the cell waits for its result, and nothing says "Saved".
+    const sent = this.rpc.hold(), cells = this.active?.index === origin.index ? this.model.cells : null;
+    cells?.check(origin.r, origin.c, value);
+    this.grid.invalidate();
     try {
       problem = await this.rpc.call("sheet_check_formula", { sheet: origin.index, row: origin.r, column: origin.c, formula: value });
     } catch (e) {
       toastError(e);
       return false;
+    } finally {
+      cells?.check(origin.r, origin.c, null);
+      // The change itself is sent before this runs.
+      window.setTimeout(sent);
     }
     if (!problem) { this.showProblem(null); return true; }
     const shown = this.look.shown(value, origin.r, origin.c), at = this.look.shown([...value].slice(0, problem.position).join(""), origin.r, origin.c).length;
@@ -4439,8 +4469,14 @@ export class WorkbookScreen {
   /** U.17: the find bar over the Table (server-side, every record) or the sheet's cells. */
   private openFind(replace: boolean): void {
     if (!this.active) { toast("Open a sheet to find in it"); return; }
+    this.findBar.open(this.findTarget(this.active), replace);
+  }
+
+  /** Where Find looks with the cells that are selected now. Every way of selecting several cells
+   *  keeps it to them: rows or columns by their headers, or a range. */
+  private findTarget(sheet: { index: number; name: string }): FindTarget {
     const host: FinderHost = {
-      rpc: this.rpc, workbook: this.meta.id, bar: this.findBar,
+      rpc: this.rpc, bar: this.findBar,
       table: (name) => this.model.named(name),
       sheets: () => this.sheets,
       sheet: () => this.active,
@@ -4449,14 +4485,17 @@ export class WorkbookScreen {
       openSheet: (index) => this.chooseSheet(index),
       refresh: () => this.refreshSheet(),
       editText: (r, c) => this.model.editText(r, c),
-      layout: (sheet, r) => this.shownLayout(sheet, r, r),
+      layout: (index, r) => this.shownLayout(index, r, r),
       write: (r, c, value) => this.commitEdits([{ r, c, value }]),
       refusal: (area) => readOnly(this.role) ? "You can only view this workbook, so nothing can be replaced." : area?.readOnly ? this.connectedNote(area) : null,
     };
-    const sel = this.grid.selection(), several = !this.grid.entire() && (sel.r0 !== sel.r1 || sel.c0 !== sel.c1);
+    const sel = this.grid.selection(), kind = this.grid.entire(), all = this.grid.everything();
+    const several = !all && (!!kind || sel.r0 !== sel.r1 || sel.c0 !== sel.c1);
+    // Whole rows end in the last column, which is no Table's: the Table they cross is meant.
+    const crossed = several ? this.model.tables.find((t) => t.c0 <= sel.c1 && t.c1 >= sel.c0 && sel.r1 >= 1 && sel.r0 <= t.lastRow) : undefined;
     // A sheet with nothing beside its Table has only the Table to search.
-    const area = this.here() ?? (this.model.info?.rows ? undefined : this.table());
-    this.findBar.open(area ? tableFinder(host, area.name) : sheetFinder(host, this.active), replace, several ? area ? recordsIn(area, sel) : areaOf(sel) : null);
+    const area = this.here() ?? crossed ?? (this.model.info?.rows ? undefined : this.table());
+    return { provider: area ? tableFinder(host, area.name) : sheetFinder(host, sheet), scope: several ? scopeOf(sel, kind, area) : null };
   }
 
   // ------------------------------------------------------------------ menus
@@ -6072,23 +6111,21 @@ export class WorkbookScreen {
    *  (live formulas where a calculated column reads only its own row) and become tables again
    *  when the file is imported here. Say what does not round-trip before downloading (F.13). */
   private async downloadXlsx(ods = false): Promise<void> {
-    let notes: string[] = [];
-    try { notes = await this.rpc.call("xlsx_compatibility", {}); } catch (e) { toastError(e); return; }
-    if (ods) notes = ["Allowed values, locks, charts, comments, sparklines, pictures and page setup", ...notes];
-    const more = notes.length - 40, items = [...notes.slice(0, 40), ...(more > 0 ? [`and ${formatCount(more)} more`] : [])];
-    const lost = notes.length ? [el("section", { class: "dialog-lost" }, el("h3", { id: "dialog-lost" }, "Left out of this file"),
-      moreBelow(el("ul", { tabindex: "0", "aria-labelledby": "dialog-lost" }, ...items.map((t) => el("li", {}, t.replace(/\.$/, ""))))))] : [];
+    let said: ExportNotes;
+    try { said = await this.rpc.call("export_notes", { ods }); } catch (e) { toastError(e); return; }
+    const parts = exportParts(said, ods);
     const v = await formDialog(ods ? "Export OpenDocument (.ods)" : "Export Excel workbook (.xlsx)", [
       { name: "what", label: "Include", type: "select", value: "tables", options: [
         { value: "tables", label: "Sheets and tables (each table as a sheet)" }, { value: "sheets", label: "Sheets only" }] },
-    ], "Export", undefined, { parts: lost });
+    ], "Export", undefined, { parts: [parts.warning], after: [parts.lists], described: parts.warning.id, changed: (x) => parts.show(x.what === "tables") });
     if (!v) return;
-    toast("Preparing the file…");
+    // It stays until the file is there, or is refused.
+    toast("Preparing the file…", "info", Infinity);
     try {
       const file = await api.prepareXlsx(this.meta.id, v.what === "tables", ods);
       this.fetchFile(api.downloadUrl(this.meta.id, file.download));
       const said = exportSays(file);
-      toast(said.text, said.cut ? "info" : "success", said.cut ? 20_000 : undefined);
+      toast(said.text, said.cut ? "info" : "success", Infinity);
     } catch (e) { toastError(e); }
   }
 

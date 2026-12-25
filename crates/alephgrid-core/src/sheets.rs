@@ -22,7 +22,7 @@ mod format;
 mod layout;
 pub(crate) mod series;
 pub use layout::{Axis, ColorFilter, ColorOf, RangeColors, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
-pub use find::{SheetMatches, SheetSearch, SortBy, SortOn};
+pub use find::{SheetMatches, SheetReplacePreview, SheetReplaced, SheetSearch, SortBy, SortOn};
 pub(crate) use find::MAX_LIST;
 mod links;
 mod pivots;
@@ -237,6 +237,31 @@ impl Drop for HiddenToo {
     fn drop(&mut self) {
         HIDDEN_TOO.with(|n| n.set(n.get() - 1));
     }
+}
+
+/// The most characters a sheet's name can have, as in the files it is exported to.
+const MAX_NAME: usize = 31;
+
+/// Why `name` cannot name a sheet: the rule the sheet engine keeps, in words.
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("a sheet needs a name");
+    }
+    let mut odd: Vec<char> = Vec::new();
+    for c in name.chars().filter(|c| "\\/*?:[]".contains(*c)) {
+        if !odd.contains(&c) {
+            odd.push(c);
+        }
+    }
+    if !odd.is_empty() {
+        let said: Vec<String> = odd.iter().map(char::to_string).collect();
+        bail!("sheet names cannot contain {}", said.join(" or "));
+    }
+    let length = name.chars().count();
+    if length > MAX_NAME {
+        bail!("sheet names can have up to {MAX_NAME} characters; this one has {length}");
+    }
+    Ok(())
 }
 
 impl Sheets {
@@ -718,6 +743,9 @@ impl Sheets {
 
     pub fn create(&mut self, name: &str) -> Result<SheetInfo> {
         let name = name.trim();
+        if !name.is_empty() {
+            check_name(name)?;
+        }
         let mut entries = 0;
         self.changes += 1;
         let index = match &mut self.model {
@@ -781,8 +809,9 @@ impl Sheets {
     pub fn rename(&mut self, index: u32, name: &str) -> Result<()> {
         self.check_index(index)?;
         let name = name.trim();
-        if name.is_empty() {
-            bail!("sheet name cannot be empty");
+        check_name(name)?;
+        if self.unique_name(name, index) != name {
+            bail!("there is already a sheet named “{name}”");
         }
         let n = self.rename_raw(index, name)?;
         self.record(n);
@@ -1441,14 +1470,10 @@ impl Sheets {
         Ok(notes)
     }
 
-    /// What an XLSX export of the sheets cannot keep (F.13), one note per finding, without
-    /// writing a file the user sees: table cells exported as values, dynamic arrays that need
+    /// The formulas of the sheets that Excel reads in another way: dynamic arrays that need
     /// Excel 365/2021 to spill, and functions Excel does not have.
-    pub fn xlsx_compatibility(&self) -> Result<Vec<String>> {
-        let path = std::env::temp_dir().join(format!("alephgrid-compat-{}-{}.xlsx", std::process::id(), crate::storage::now_ms()));
-        let notes = self.export_xlsx(&path);
-        let _ = std::fs::remove_file(&path);
-        let mut notes = notes?;
+    pub(crate) fn formulas_for_excel(&self) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
         let m = self.model()?;
         for info in self.list() {
             let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };

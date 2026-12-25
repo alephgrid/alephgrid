@@ -105,15 +105,23 @@ fn sheet_find_and_replace() {
     s.create("S").unwrap();
     s.set(0, &[sheet_input(0, 0, "North"), sheet_input(0, 2, "north pole"), sheet_input(2, 1, "=\"nor\"&\"th\""), sheet_input(3, 0, "south")]).unwrap();
     let q = |text: &str, match_case: bool, whole: bool, formulas: bool| SheetSearch { text: text.into(), match_case, whole, formulas, ..Default::default() };
-    let r = s.find(0, &q("north", false, false, false), 0, false, true).unwrap();
+    let r = s.find(0, &q("north", false, false, false), 0, false, true, None).unwrap();
     // Values: A1, C1 and B3's result.
     assert_eq!(r.matches, Some(3));
     assert_eq!(r.hits, vec![crate::FindHit { row: 0, columns: vec![0, 2] }, crate::FindHit { row: 2, columns: vec![1] }]);
-    assert_eq!(s.find(0, &q("North", true, false, false), 0, false, true).unwrap().matches, Some(1));
-    assert_eq!(s.find(0, &q("north", false, true, false), 0, false, true).unwrap().matches, Some(2));
+    assert_eq!(s.find(0, &q("North", true, false, false), 0, false, true, None).unwrap().matches, Some(1));
+    assert_eq!(s.find(0, &q("north", false, true, false), 0, false, true, None).unwrap().matches, Some(2));
     // In formulas the formula's text is searched instead.
-    assert_eq!(s.find(0, &q("nor\"", false, false, true), 0, false, true).unwrap().matches, Some(1));
-    assert_eq!(s.find(0, &q("north", false, false, false), 1, true, false).unwrap().hits[0].row, 0);
+    assert_eq!(s.find(0, &q("nor\"", false, false, true), 0, false, true, None).unwrap().matches, Some(1));
+    assert_eq!(s.find(0, &q("north", false, false, false), 1, true, false, None).unwrap().hits[0].row, 0);
+    // Kept to an area, and what a replacement there would do.
+    let area = crate::CellArea { row: 0, column: 1, rows: 3, columns: 2 };
+    let r = s.find(0, &q("north", false, false, false), 0, false, true, Some(area.clone())).unwrap();
+    assert_eq!((r.matches, r.hits), (Some(2), vec![crate::FindHit { row: 0, columns: vec![2] }, crate::FindHit { row: 2, columns: vec![1] }]));
+    let p = s.replace_preview(Some(0), &q("north", false, false, false), "east", Some(area)).unwrap();
+    assert_eq!((p.matches, p.cells, p.formulas), (2, 1, 1));
+    assert_eq!(p.sample, vec![crate::SheetReplaced { sheet: "S".into(), row: 0, column: 2, before: "north pole".into(), after: "east pole".into() }]);
+    assert_eq!(s.replace_preview(None, &q("north", false, false, false), "east", None).unwrap().cells, 2);
     // Replace in values: formulas are left alone; one undo step takes it all back.
     let n = s.replace_all(0, &q("north", false, false, false), "east").unwrap();
     assert_eq!(n, 2);
@@ -472,4 +480,27 @@ fn cached_value_export_notes_name_the_right_cell() {
     let dir = tempfile::tempdir().unwrap();
     let notes = s.export_xlsx_cached(&dir.path().join("out.xlsx"), &["SUM".to_string()]).unwrap();
     assert_eq!(notes, vec!["S!C2: =SUM(1,2) is exported as its value \"3\"".to_string()]);
+}
+
+/// A name that is refused says the rule it breaks.
+#[test]
+fn refused_sheet_names_say_the_rule() {
+    let mut s = Sheets::from_bytes(None).unwrap();
+    s.create("One").unwrap();
+    s.create("Two").unwrap();
+    let long = "Quarterly revenue by region and product line";
+    for (name, why) in [
+        (long, "sheet names can have up to 31 characters; this one has 44"),
+        ("Summary Q1/Q2?", "sheet names cannot contain / or ?"),
+        (" ", "a sheet needs a name"),
+        ("two", "there is already a sheet named “two”"),
+    ] {
+        assert_eq!(s.rename(0, name).unwrap_err().to_string(), why);
+    }
+    assert!(s.create(long).is_err());
+    assert_eq!(s.list().len(), 2, "a refused sheet is not made");
+    s.rename(0, &long[..31]).unwrap();
+    // The same name in other letters is the sheet's own.
+    s.rename(1, "TWO").unwrap();
+    assert_eq!(s.info(1).unwrap().name, "TWO");
 }

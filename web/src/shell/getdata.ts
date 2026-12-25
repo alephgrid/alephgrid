@@ -294,11 +294,16 @@ export function getData(o: GetDataOptions): () => void {
     // On a narrow window the sources are one line that scrolls: the open one is in view.
     if (on && list.scrollWidth > list.clientWidth) list.scrollLeft = on.offsetLeft - list.offsetLeft - (list.clientWidth - on.offsetWidth) / 2;
   }
+  // A line of sources in a narrow window, a column beside the pane otherwise.
+  const narrow = matchMedia("(max-width: 720px)");
+  const turn = () => list.setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
+  narrow.addEventListener("change", turn);
+  turn();
   // Arrows move between sources; Enter or Space shows one, so nothing connects on the way past.
   list.addEventListener("keydown", (e) => {
     const all = [...list.querySelectorAll<HTMLElement>("button")];
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    const to = e.key === "ArrowDown" ? i + 1 : e.key === "ArrowUp" ? i - 1 : e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : null;
+    const i = all.indexOf(document.activeElement as HTMLElement), across = list.getAttribute("aria-orientation") === "horizontal";
+    const to = e.key === "ArrowDown" || (across && e.key === "ArrowRight") ? i + 1 : e.key === "ArrowUp" || (across && e.key === "ArrowLeft") ? i - 1 : e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : null;
     if (to === null || i < 0) return;
     e.preventDefault();
     all[(to + all.length) % all.length].focus();

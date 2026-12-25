@@ -322,7 +322,7 @@ export class SheetModel {
     if (area) return this.tableCell(area, r, c);
     const cell = this.cells.cell(r, c);
     if (cell?.[2]?.startsWith("=") && this.showsFormulas) return { text: this.notation(cell[2], r, c), align: "left", code: true };
-    if (!cell?.[0] && cell !== undefined && (this.cells.waits(r, c) || this.cells.expects(r, c))) return { text: "…", align: "left", stale: true, waiting: true };
+    if (!cell?.[0] && cell !== undefined && (this.cells.waits(r, c) || this.cells.expects(r, c))) return { text: "…", align: "right", stale: true, waiting: true };
     // A formula whose cells are still being worked out says 0, which nobody should read as a result.
     // The server marks every formula that reads one as waiting too.
     if (cell && this.cells.waits(r, c) && /^-?[$€£]?0([.,]0+)?%?$/.test(cell[0])) return { text: "…", align: cell[1], stale: true, waiting: true };

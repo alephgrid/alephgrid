@@ -56,29 +56,39 @@ result rows. Delete removes the saved plan, not its sources or previously create
 
 ## Find and replace
 
-From a table, open the find bar (Mod+F) and its replace row (Mod+H, or Mod+Shift+H on macOS).
-Find looks in every column of the rows that show. With several cells selected it keeps to them;
-**Search in** changes to the whole table.
+Open the find bar (Mod+F) and its replace row (Mod+H, or Mod+Shift+H on macOS). On a table, Find looks
+in every column of the rows that show.
 
-**Replace** changes the match that is selected, in a text column, and goes to the next one. A match in
-another column is left as it is, and the bar says why.
+**What is searched.** Select several cells first and Find and Replace keep to them, on tables and on
+sheets: a range, whole rows by their numbers, or whole columns by their letters. **Search in** names
+the selection, such as "11 selected rows (2 to 12)", and a dashed outline shows it while you go from
+match to match. Selecting several other cells while the bar is open moves the search to them. Clicking
+one cell does not. **Search in** also changes to the whole table or sheet.
 
-**Replace all** works on literal, case-sensitive substrings in text (VARCHAR) columns: one column, or
-all. Columns that hold numbers, dates or TRUE/FALSE and calculated columns are left alone, and the
-reply names each with the reason. It affects the whole table, including rows hidden by filters,
-unless Find keeps to a selection (protocol clients name rows of an open view with `rows`). NULL cells
-remain NULL. Find text must be nonempty; regex is not supported.
+**One count.** While the replace row is open, the number of matches is the number of cells that
+**Replace all** changes. On a table that is the text columns, or the one you choose. Columns that hold
+numbers, dates or TRUE/FALSE and calculated columns are left alone, and the bar says how many matches
+they have. Rows that a filter hides are left as they are. On a sheet, cells whose value comes from a
+formula are left unless *In formulas* is on.
 
-In the find bar's replace row, **Preview** gives the total affected-cell count and up to 50
-before/after examples. **Replace all** is tied to that workbook revision: any intervening
-workbook change requires a new preview.
+**Capital letters** follow one rule for Find, Replace and Replace all: they do not count unless
+**Match case** is on. The bar says which, with your text.
+
+**Replace** changes the match that is selected and goes to the next one. **Preview** lists the first
+50 changes, each before and after. **Replace all** is tied to the workbook revision of its preview, which it makes
+again itself: any change in between requires a new one. NULL cells remain NULL.
+
+Protocol clients name columns, rows of an open view (`rows`) and `match_case` in the request; without
+them a replacement covers every text column of every record, and capital letters count.
+
 A replacement changes at most 1,000,000 records, the most one undo step holds. No cell may grow
 beyond 4 MiB of text, and the text read and written may be 512 MiB in all. A larger replacement
 fails before changing data.
 
 A replacement is one step of the workbook's undo log ([COLLABORATION.md](COLLABORATION.md)).
-**Undo replace** restores it unless a value it wrote changed since. The browser retains the undo
-revision locally, so it remains available after reloading in the same browser. Protocol clients
+**Undo replace** is there while an Undo would take back that replacement, on the table or sheet it was
+made on, also after reloading in the same browser. Undo (Mod+Z) does the same, also from the find bar
+if you typed nothing in it since. Protocol clients
 can retain `undo_revision` themselves. Replacement, undo, revision, history and data invalidation are
 transactional and use the existing mutation-id retry protection.
 

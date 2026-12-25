@@ -56,11 +56,13 @@ test("F.13: an XLSX download first says what it leaves out", async ({ page }) =>
   await moreTool(page, "Export");
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
   const d = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
-  const notes = d.getByRole("list", { name: "Left out of this file" });
+  const notes = d.getByRole("list", { name: "Changed in Excel" });
   await expect(notes).toContainText("Report!A1: the table formula =SUM(orders[amount]) is exported as its value \"100\"");
-  await expect(notes).toContainText("1 table is in the file only when you include tables");
+  await expect(notes).toContainText("1 table becomes a sheet of its own");
   // Sheets only: the table stays out of the file.
   await choose(d.getByLabel("Include"), "Sheets only");
+  await expect(d.getByRole("list", { name: "Left out" })).toContainText("1 table: orders");
+  await expect(notes).not.toContainText("becomes a sheet");
   const download = page.waitForEvent("download");
   await d.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toBe("Compat.xlsx");

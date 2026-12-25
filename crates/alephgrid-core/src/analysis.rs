@@ -83,7 +83,7 @@ pub struct SavedAnalysis {
     pub chart_kind: crate::reports::ChartKind,
 }
 /// Text to replace in a table: in one column, some, or all of them, and in every record or the
-/// ones a view shows at some rows. Capital letters count.
+/// ones a view shows at some rows.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 pub struct ReplaceSpec {
     pub table: String,
@@ -98,6 +98,10 @@ pub struct ReplaceSpec {
     pub columns: Option<Vec<String>>,
     pub find: String,
     pub replacement: String,
+    /// Whether capital letters count: they do unless this is false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub match_case: Option<bool>,
     /// Only the records at these rows of a view; without it, every record of the table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -371,6 +375,7 @@ struct Replacement {
     scope: String,
     find: String,
     replacement: String,
+    match_case: bool,
 }
 impl Replacement {
     /// `m`: the view of `spec.rows`, built in the snapshot `db` reads.
@@ -413,13 +418,32 @@ impl Replacement {
             (Some(_), None) => bail!("the rows to replace in need their view"),
             _ => "true".into(),
         };
-        Ok(Replacement { columns, skipped, scope, find: lit(&spec.find), replacement: lit(&spec.replacement) })
+        Ok(Replacement { columns, skipped, scope, find: spec.find.clone(), replacement: spec.replacement.clone(), match_case: spec.match_case.unwrap_or(true) })
     }
     fn holds(&self, c: &Column) -> String {
-        format!("contains({},{})", ident(&c.name), self.find)
+        crate::reads::holds_text(&ident(&c.name), &self.find, self.match_case)
+    }
+    fn with(&self, c: &Column, replacement: &str) -> String {
+        let name = ident(&c.name);
+        if self.match_case {
+            return format!("replace({name},{},{})", lit(&self.find), lit(replacement));
+        }
+        // A backslash would stand for a group.
+        format!("regexp_replace({name},{},{},'gi')", lit(&regex::escape(&self.find)), lit(&replacement.replace('\\', "\\\\")))
     }
     fn after(&self, c: &Column) -> String {
-        format!("replace({},{},{})", ident(&c.name), self.find, self.replacement)
+        self.with(c, &self.replacement)
+    }
+    /// The bytes a cell holds after it, without building the text.
+    fn size(&self, c: &Column) -> String {
+        let n = ident(&c.name);
+        let (kept, times) = if self.match_case {
+            let kept = format!("strlen({})", self.with(c, ""));
+            (kept.clone(), format!("((strlen({n}) - {kept}) // {})", self.find.len()))
+        } else {
+            (format!("strlen({})", self.with(c, "")), format!("len(regexp_extract_all({n},{},0,'i'))", lit(&regex::escape(&self.find))))
+        };
+        format!("CASE WHEN {} THEN {kept} + {times} * {} ELSE 0 END", self.holds(c), self.replacement.len())
     }
     /// The records in scope with the text in one of the columns.
     fn records(&self) -> String {
@@ -576,11 +600,7 @@ impl Workbook {
             }
             // How much it changes, before any of it is written.
             let table = ident(&spec.table);
-            let (find, more) = (spec.find.len(), spec.replacement.len() as i64 - spec.find.len() as i64);
-            let sizes: Vec<String> = r.columns.iter().map(|c| {
-                let n = ident(&c.name);
-                format!("CASE WHEN {} THEN strlen({n}) + ((strlen({n}) - strlen(replace({n},{},''))) // {find}) * ({more}) ELSE 0 END", r.holds(c), r.find)
-            }).collect();
+            let sizes: Vec<String> = r.columns.iter().map(|c| r.size(c)).collect();
             let cells: Vec<String> = r.columns.iter().map(|c| format!("CASE WHEN {} THEN 1 ELSE 0 END", r.holds(c))).collect();
             let was: Vec<String> = r.columns.iter().map(|c| format!("coalesce(strlen({}),0)", ident(&c.name))).collect();
             let (records, cells, widest, bytes): (i64, i64, i64, i64) = wb.conn.query_row(

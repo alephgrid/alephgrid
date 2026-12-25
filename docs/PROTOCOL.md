@@ -341,7 +341,11 @@ for input semantics, limits, supported built-ins and export limitations.
 | `save_analysis` | `saved: string \| null`, `name`, `spec`, `chart: boolean` | `SavedAnalysis` |
 | `delete_analysis` | `analysis: string` | `null` |
 | `materialize_analysis` | `name`, `spec` | `TableInfo` |
-| `replace_preview` | `spec: ReplaceSpec {table, column? or columns?, find, replacement, rows?: {view_id, start, count}}`; without `column` and `columns`, every column (with `rows`, every column the view shows) | `ReplacePreview {matches, sample, skipped: [{column, reason}]}`: the cells that hold the text, the first 50 of them (`before`, `after`, `column`), and the columns left alone |
+| `replace_preview` | `spec: ReplaceSpec {table, column? or columns?, find, replacement, match_case?, rows?: {view_id, start, count}}`; capital letters count unless `match_case` is false; without `column` and `columns`, every column (with `rows`, every column the view shows) | `ReplacePreview {matches, sample, skipped: [{column, reason}]}`: the cells that hold the text, the first 50 of them (`before`, `after`, `column`), and the columns left alone |
+| `find_in_view` | `view_id`, `text`, `match_case?`, `from?`, `backwards?`, `count?`, `columns?`, `rows?: {start, count}` | `FindResult {hits, matches?, by_column?}`; `by_column` counts the matches of every column in those rows, also of those not in `columns` |
+| `sheet_find` | `sheet`, `search: SheetSearch`, `from?`, `backwards?`, `count?`, `area?` | `FindResult` |
+| `sheet_replace_preview` | `sheet?` (all sheets without it), `search`, `replacement`, `area?` | `SheetReplacePreview {matches, cells, formulas, sample}`; `cells` would change, `formulas` stay because a formula gives their value |
+| `export_notes` | `ods?` | `ExportNotes {tables, notes}`: the rows of each table that fit in an `.xlsx` or `.ods` file, and what the file leaves out (`lost`) or holds in another form |
 | `replace_apply` | `spec`, `revision` from `sample.revision` of the preview | `ReplaceOutcome {table, rows, cells, undo_revision, skipped}`; at most 1,000,000 records |
 | `replace_undo` | `revision` from `undo_revision` | `ReplaceOutcome` |
 | `presentation` | `table` | `Presentation` |

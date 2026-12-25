@@ -144,11 +144,11 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
       } },
       { label: "Duplicate", disabled: no, action: act(async () => { toast(`Created “${(await api.duplicate(w.id)).name}”`, "success"); }, w.id) },
       { label: "Export Excel workbook (.xlsx)", disabled: !w.summary?.sheets ? "Empty" : rows > EXCEL_ROWS && "Too many rows", action: async () => {
-        toast(`Preparing “${w.name}.xlsx”…`);
+        toast(`Preparing “${w.name}.xlsx”…`, "info", Infinity);
         try {
           const file = await api.prepareXlsx(w.id, true), said = exportSays(file);
           await downloadFile(api.downloadUrl(w.id, file.download), file.file_name);
-          toast(said.text, said.cut ? "info" : "success", said.cut ? 20_000 : undefined);
+          toast(said.text, said.cut ? "info" : "success", said.cut ? Infinity : undefined);
         } catch (e) { toastError(e); }
       } },
       "sep",
@@ -272,7 +272,7 @@ function draw(app: HTMLElement, host: LocalHomeHost, { books, deleted, me, space
     drawToggle();
     fill();
     return el("section", { class: "hm-books", "aria-labelledby": "hm-books" },
-      el("div", { class: "hm-head" }, el("h2", { id: "hm-books" }, "Workbooks", books.length ? count : null),
+      el("div", { class: "hm-head" }, el("h2", { id: "hm-books" }, "Workbooks", books.length ? el("span", { class: "sr-only" }, ", ") : null, books.length ? count : null),
         canEdit ? el("button", { class: "btn", type: "button", onclick: () => templatesDialog((id) => host.navigate(`/w/${seg(id)}`), space ?? null) }, "From template…") : null,
         ...(books.length ? [el("div", { class: "hm-find" }, icon("search"), search, el("kbd", { "aria-hidden": "true" }, "/")), sort, toggle] : [])),
       said, area);

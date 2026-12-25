@@ -295,3 +295,27 @@ fn a_replacement_covers_columns_and_a_selection() {
     }
     assert_eq!(t.wb.revision().unwrap(), revision);
 }
+
+/// With and without capital letters, a preview counts what Find counts and what is then changed.
+#[test]
+fn a_replacement_can_ignore_capital_letters() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("t", "SELECT * FROM (VALUES (1,'Lamp a.b'),(2,'desk LAMP lamp'),(3,'A.B'),(4,'axb'),(5,NULL)) v(n,p)").unwrap();
+    let view = t.wb.open_view(spec("t")).unwrap().view_id;
+    let texts = "SELECT string_agg(p, '|' ORDER BY n) FROM t";
+    let mut run = |find: &str, replacement: &str, match_case: Option<bool>| {
+        let s = ReplaceSpec { table: "t".into(), column: Some("p".into()), find: find.into(), replacement: replacement.into(), match_case, ..Default::default() };
+        let p = t.wb.replace_preview(&s).unwrap();
+        let found = t.wb.find_in_view(view, find, match_case.unwrap_or(true), 0, false, true, &FindWithin::default()).unwrap();
+        assert_eq!(found.matches, Some(p.matches));
+        let done = t.wb.replace_apply(&s, p.sample.revision).unwrap();
+        assert_eq!(done.cells, p.matches);
+        let out = scalar(&t.wb, texts);
+        t.wb.replace_undo(done.undo_revision).unwrap();
+        (p.matches, out)
+    };
+    assert_eq!(run("lamp", "x", Some(false)), (2, json!("x a.b|desk x x|A.B|axb")));
+    assert_eq!(run("lamp", "x", None), (1, json!("Lamp a.b|desk LAMP x|A.B|axb")));
+    // Neither the text nor the replacement is a pattern.
+    assert_eq!(run("a.b", r"\0$1\", Some(false)), (2, json!(r"Lamp \0$1\|desk LAMP lamp|\0$1\|axb")));
+}

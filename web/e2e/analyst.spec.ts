@@ -92,7 +92,7 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await page.getByRole("button", { name: "New sheet", exact: true }).click();
   await page.getByRole("menuitem", { name: /^New sheet/ }).click();
   await expect(page.getByRole("grid", { name: /^Sheet Sheet\d+$/ })).toBeVisible();
-  const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const bar = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
   await bar.fill('=SUMIFS(orders[amount],orders[region],"West")');
@@ -106,9 +106,9 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
   const dialog = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
   await expect(dialog.getByLabel("Include")).toHaveText("Sheets and tables (each table as a sheet)");
-  const notes = dialog.getByRole("list", { name: "Left out of this file" });
+  const notes = dialog.getByRole("list", { name: "Changed in Excel" });
   await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
-  await expect(notes).toContainText("2 tables are in the file only when you include tables");
+  await expect(notes).toContainText("2 tables become a sheet each");
   const download = page.waitForEvent("download");
   await dialog.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);

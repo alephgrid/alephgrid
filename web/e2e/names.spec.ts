@@ -7,7 +7,7 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const formulaBar = (page: Page) => page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+const formulaBar = (page: Page) => page.getByRole("combobox", { name: "Cell value or formula", exact: true });
 
 test("addresses, quoting and name resolution", () => {
   expect(parseAddress("b2")).toEqual({ sheet: null, r0: 1, c0: 1, r1: 1, c1: 1 });
