@@ -206,6 +206,11 @@ abstract class BlockCache<B extends CachedBlock> {
   /** Nothing is being read or waits to be. */
   get idle(): boolean { return !this.queue.length && !this.inFlight.size; }
 
+  /** What is on screen was read since the last refresh. */
+  get current(): boolean {
+    return this.visible.every((v) => { for (let rb = v.r0; rb <= v.r1; rb++) for (let cb = v.c0; cb <= v.c1; cb++) if (!this.blocks.has(key(rb, cb))) return false; return true; });
+  }
+
   private isVisible(k: number): boolean { return inside(this.visible, k); }
   protected isWanted(k: number): boolean { return inside(this.wanted, k); }
 

@@ -293,6 +293,8 @@ review did not cover the whole code.
 - Get data marks the values that do not fit a type you chose, says when decimals are rounded away, and
   shows the reason beside the button.
 - Replace changes the match it was pressed on, also when the selection moves before the server answers.
+- A value or an AutoSum entered right after an Undo is saved. It could be refused as "someone else
+  changed" the cell. AutoSum does not write over a formula that is still being worked out.
 - A sheet tab opens when it is pressed while the row of tabs changes. In Firefox the open tab keeps its
   whole name when the totals arrive. The Solve button works at the first press in Safari.
 - Screen readers hear the formula suggestions, and why a button in the find bar is not available.

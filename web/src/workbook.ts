@@ -786,7 +786,10 @@ export class WorkbookScreen {
       closed: () => this.grid.focus(),
       outline: (area) => this.grid.setScope(area && rangeOf(area)),
       undoStep: () => this.undoLog.next(),
-      undo: async (step) => { await this.rpc.call("step_undo", { step }); await this.refreshSheet(true); },
+      undo: async (step) => {
+        this.flipped = ++this.flips;
+        try { await this.rpc.call("step_undo", { step }); await this.refreshSheet(true); } finally { void this.afterUndo(); }
+      },
     }, `alephgrid-replace-${meta.id}`);
     this.undoLog = new UndoLog(this.rpc, () => { this.showUndo(); this.findBar.undoKnown(); }, (step) => this.agents.words(step));
     this.agents = new AgentPanel({
@@ -879,7 +882,8 @@ export class WorkbookScreen {
         editText: (r, c) => (model.at(c) ? model.editText(r, c) : this.look.shown(model.editText(r, c), r, c)),
         rowTitle: (r) => this.recordTitle(r),
         rowIsNew: (r) => model.rowIsNew(r),
-        base: (r, c) => model.base(r, c),
+        // Not known until an Undo is on screen: the edit takes the value as it is sent.
+        base: (r, c) => (self.flipped && !model.at(c) ? undefined : model.base(r, c)),
         edge: (from, dr, dc) => model.edge(from, dr, dc),
         lastUsed: () => model.lastUsed(),
       },
@@ -3317,6 +3321,7 @@ export class WorkbookScreen {
   }
 
   private async commitSheetEdits(sheet: number, edits: GridEdit[], force = false): Promise<boolean> {
+    await this.afterUndo();
     const own = this.sheetInputs(sheet, edits, force);
     if (!own) return false;
     const { inputs, layout } = own;
@@ -3397,9 +3402,23 @@ export class WorkbookScreen {
     })() };
   }
 
+  /** The Undo (or Redo) whose result is not on screen yet, counted from 1; 0 when there is none. */
+  private flipped = 0;
+  private flips = 0;
+  /** The cells on screen are read again after an Undo: an edit based on the ones before it would be
+   *  refused as if somebody else had changed them. */
+  private async afterUndo(): Promise<void> {
+    const which = this.flipped;
+    if (!which) return;
+    const end = Date.now() + 3000;
+    while (this.active && !this.disposed && !this.model.cells.current && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+    if (this.flipped === which) this.flipped = 0;
+  }
+
   /** The same for one `step`: why the server refused it, or null. */
   private async flip(redo: boolean, step?: number): Promise<string | null> {
     let refused: string | null = null;
+    this.flipped = ++this.flips;
     // After any edit still being sent, whichever kind it is.
     await this.inTableOrder(() => this.inSheetOrder(async () => {
       try {
@@ -3416,6 +3435,7 @@ export class WorkbookScreen {
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
       }
     }));
+    void this.afterUndo();
     this.agents.refresh();
     return refused;
   }
@@ -4981,13 +5001,15 @@ export class WorkbookScreen {
       selection: () => this.grid.selection(), active: () => this.grid.active, entire: () => this.grid.entire(),
       select: (s) => this.grid.select({ r: s.r0, c: s.c0 }, { r: s.r1, c: s.c1 }), focus: () => this.grid.focus(),
       sums: {
-        filled: (r, c) => !this.model.at(c) && !!this.model.cells.cell(r, c)?.[0],
+        // A formula fills its cell before its result is here.
+        filled: (r, c) => { const cell = this.model.at(c) ? null : this.model.cells.cell(r, c); return !!(cell?.[0] || cell?.[2]); },
         number: (r, c) => !this.model.at(c) && this.model.cells.number(r, c) !== null,
         edge: (from, dr, dc) => this.jump(from, dr, dc),
       },
       text: (r, c) => this.model.cells.cell(r, c)?.[0] ?? "",
       isText: (r, c) => !!this.model.cells.cell(r, c)?.[0] && this.model.cells.number(r, c) === null,
       edit: (text, from, to) => { this.grid.focus(); this.grid.startEdit(this.look.shown(text, this.grid.active.r, this.grid.active.c)); const field = this.grid.editField(); if (field && field.value === text) field.setSelectionRange(from, to); this.updateReferenceHints(); },
+      settled: () => this.inSheetOrder(() => this.afterUndo()),
       commit: (edits) => this.commitEdits(edits),
       layout: (sheet, r0, r1) => this.shownLayout(sheet, r0, r1),
       over: (c0, c1) => this.model.over(c0, c1), table: () => this.table(),
