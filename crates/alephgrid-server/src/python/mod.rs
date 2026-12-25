@@ -475,6 +475,7 @@ impl FunctionRuntime for PythonRuntime {
 fn private_dir(root: &Path) -> Result<PathBuf> {
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = root.join(format!("w{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
