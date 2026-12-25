@@ -30,7 +30,8 @@ suite() {
 
 # Built as one workspace, as the tests were compiled: a crate alone gets other features, and
 # DuckDB would be compiled again.
-LIMIT=1500 suite libraries --workspace --lib --bins
+# Its output is not held back, so that a run cut short still says what failed.
+LIMIT=1800 suite libraries --workspace --lib --bins -- --nocapture
 for t in crates/alephgrid-server/tests/*.rs; do
   n=$(basename "$t" .rs)
   suite "$n" -p alephgrid-server --test "$n"
@@ -39,7 +40,8 @@ done
 for n in ${failed[@]+"${failed[@]}"}; do
   [ -f "$logs/$n.log" ] || continue
   echo; echo "######## $n"
-  grep -v -E '^test .* \.\.\. ok$|^ +(Compiling|Downloaded|Downloading) ' "$logs/$n.log" | tail -n 300
+  grep -E -A6 '\.\.\. FAILED|^test result: FAILED|^error|^    [a-z_:]+$' "$logs/$n.log" | tail -n 200
+  grep -E -A4 'panicked at' "$logs/$n.log" | tail -n 200
 done
 echo; echo "| suite | state | passed | failed | ignored | time |"; echo "|---|---|---|---|---|---|"; printf '%s\n' "${rows[@]}"
 [ ${#failed[@]} -eq 0 ]
