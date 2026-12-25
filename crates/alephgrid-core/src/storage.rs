@@ -311,6 +311,24 @@ pub fn open_to_sync(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
+/// Sync the database file `path` once the engine has let go of it. The engine opens a database
+/// so that nobody else can on Windows, and a change that runs meanwhile can keep a detached one
+/// open for a moment: wait for it, so that the file is on disk and can be opened after this.
+#[cfg(windows)]
+pub fn sync_when_closed(path: &Path) -> Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match open_to_sync(path) {
+            Ok(f) => return f.sync_all().with_context(|| format!("syncing {}", path.display())),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e).with_context(|| format!("syncing {}", path.display())),
+        }
+    }
+}
+
 /// Make a rename or new file in `dir` durable. Best effort: not every platform can
 /// open a directory for syncing.
 pub fn sync_dir(dir: &Path) {
