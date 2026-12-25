@@ -1243,7 +1243,7 @@ async fn space_quotas_limit_storage_workbooks_jobs_and_open_workbooks() {
     assert_eq!(new(&t.owner, &alpha).await.0, 200);
     let (s, v) = new(&t.owner, &alpha).await;
     assert_eq!(s, 507, "{v}");
-    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbook(s)"), "{v}");
+    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbooks,"), "{v}");
     // Owners cannot raise their own limits; organization admins can.
     assert_eq!(t.owner.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 403);
     assert_eq!(t.outsider.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 404);

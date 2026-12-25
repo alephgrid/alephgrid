@@ -260,7 +260,7 @@ review did not cover the whole code.
   agents, in OpenDocument files and in find. `62666510.429999687` is shown as `62666510.43`. The value
   does not change.
 - An XLSX or OpenDocument export says how many rows of a large table it wrote and how many it left
-  out. The preview of such a file says so too.
+  out. The preview of such an XLSX file says so too.
 - Importing a file that holds only tables counts their sheets. It said that none were imported.
 - *Replace all* in a Table is no longer limited to 10,000 matches. It takes up to 1,000,000 records at
   once. The server can also replace in several columns and in selected rows, and says which columns it

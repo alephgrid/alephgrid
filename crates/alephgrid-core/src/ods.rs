@@ -1112,6 +1112,12 @@ impl Reader {
             let rules: crate::SheetRules = self.thing(s.index)?;
             Ok((s.name, Extras { notes: self.cell_notes(s.index)?, outline: self.sheet_outline(s.index)?, colors: rules.colors }))
         }).collect::<Result<HashMap<_, _>>>()?;
+        // An .ods file has no record of its tables: they come back as sheets.
+        for n in &mut notes {
+            if let Some(kept) = n.strip_suffix(crate::xlsx::FORMULA_BACK) {
+                *n = kept.to_string();
+            }
+        }
         notes.extend(write(&m, &told, path)?);
         Ok(crate::xlsx::SheetsExport { notes, tables: records.into_iter().map(Into::into).collect() })
     }

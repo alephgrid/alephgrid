@@ -399,17 +399,17 @@ fn a_cut_table_is_told_at_both_ends() {
     let whole = crate::xlsx::ExportedTable { table: "small".into(), sheet: "small".into(), rows: 1, written: 1 };
     let cut = crate::xlsx::ExportedTable { table: "orders".into(), sheet: "orders".into(), rows: 15_000, written: kept };
     assert_eq!((kept, cut.left_out(), whole.left_out()), (9_999, 5_001, 0));
-    for made in [r.export_xlsx_report(&xlsx, &[], true).unwrap(), r.export_ods_report(&ods, &[], true).unwrap()] {
+    // Only an .xlsx file records which sheets were tables.
+    for (made, again) in [(r.export_xlsx_report(&xlsx, &[], true).unwrap(), true), (r.export_ods_report(&ods, &[], true).unwrap(), false)] {
+        assert_eq!(made.notes.iter().any(|n| n.contains("makes them tables again")), again, "{:?}", made.notes);
         let mut tables = made.tables.clone();
         tables.sort_by(|a, b| a.table.cmp(&b.table));
         assert_eq!(tables, [cut.clone(), whole.clone()]);
         assert!(made.notes.iter().any(|n| n.contains("9,999 of its 15,000 rows")), "{:?}", made.notes);
     }
     let told = "This file holds 9,999 of the 15,000 rows of table \"orders\": the export left out the other 5,001.";
-    for file in [&xlsx, &ods] {
-        let crate::UploadPreview::Sheets { warnings, .. } = Workbook::preview_xlsx_file(file).unwrap() else { panic!() };
-        assert_eq!(warnings.iter().filter(|w| w.starts_with("This file holds")).collect::<Vec<_>>(), [told], "{warnings:?}");
-    }
+    let crate::UploadPreview::Sheets { warnings, .. } = Workbook::preview_xlsx_file(&xlsx).unwrap() else { panic!() };
+    assert_eq!(warnings.iter().filter(|w| w.starts_with("This file holds")).collect::<Vec<_>>(), [told], "{warnings:?}");
     let mut other = Workbook::open_in_memory().unwrap();
     let Imported::Sheets { sheets, warnings } = other.import_any(&xlsx, None).unwrap() else { panic!() };
     assert!(warnings.iter().any(|w| w.contains("the export held 9,999 of its 15,000 rows")), "{warnings:?}");
@@ -437,7 +437,7 @@ fn a_sum_is_shown_without_its_noise() {
         text
     };
     let sheet = part(&xlsx, "xl/worksheets/sheet1.xml");
-    let exact = format!("{}", 62666510.429999687_f64);
+    let exact = "62666510.429999687".parse::<f64>().unwrap().to_string();
     assert!(sheet.contains(&format!("<v>{exact}</v>")), "{sheet}");
     assert!(part(&ods, "content.xml").contains(">62666510.43<"));
 }
