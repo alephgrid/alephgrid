@@ -426,21 +426,26 @@ async fn sheet_memory_comes_out_of_duckdbs_share() {
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_workbooks_close_and_reopen_but_not_while_in_use() {
     let dir = tempfile::tempdir().unwrap();
-    let server = TestServer::start_with(dir.path(), |c| c.idle_timeout = Duration::from_millis(200)).await;
+    let server = TestServer::start_with(dir.path(), |c| c.idle_timeout = Duration::from_millis(500)).await;
     let idle = server.create_workbook("idle").await;
     let busy = server.create_workbook("busy").await;
     let mut ws = server.ws(&busy).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 7 AS x" })).await;
-    let state = server.state.clone();
-    let i = idle.clone();
-    eventually("the idle workbook is closed", move || state.controller.handle(&i).is_none()).await;
+    // Used all the while: left alone it would reach the timeout just after the idle one.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while server.state.controller.handle(&idle).is_some() {
+        assert!(std::time::Instant::now() < deadline, "the idle workbook was not closed");
+        ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await;
     let s = status(&server, &idle).await;
     assert_eq!(state_of(&s), "stopped");
     assert!(s["allocation"]["transitions"].as_array().unwrap().iter().any(|t| t["operation"].as_str().unwrap().starts_with("evict")));
     // A workbook in use (an operation every 50 ms) stays open well past the timeout. An
     // open connection alone does not keep it open (compute.rs).
     let epoch = status(&server, &busy).await["allocation"]["epoch"].clone();
-    for _ in 0..16 {
+    for _ in 0..30 {
         assert_eq!(ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await["rows"], json!([[7]]));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
