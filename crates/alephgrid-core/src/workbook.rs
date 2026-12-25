@@ -2553,7 +2553,7 @@ fn backup_to(conn: &Connection, path: &Path) -> Result<u64> {
     let detached = conn.execute_batch(&format!("DETACH {};", ident(&alias)));
     let revision = result?;
     detached?;
-    if let Ok(f) = std::fs::File::open(path) {
+    if let Ok(f) = crate::storage::open_to_sync(path) {
         f.sync_all()?;
     }
     Ok(revision)
