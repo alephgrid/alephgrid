@@ -8,6 +8,9 @@
 #                                  and fuzz runs, repeated server suites, mutation testing
 #                                  ("full" is the earlier name and still works)
 #   tools/ci.sh windows [branch]   the native Windows build, tests and smoke test, nothing else
+#   tools/ci.sh windows-release [branch]   the Windows part of a release: release build, zip, SBOM, and
+#                                  installing the npm package, wheel and tools/install.ps1 from the
+#                                  built files; publishes nothing
 #   tools/ci.sh status [number]    the workflows of a pipeline (default: the latest)
 #   tools/ci.sh release vX.Y.Z     build, test and package a release from tag vX.Y.Z (pushed);
 #                                  publishes only after approval in CircleCI (docs/RELEASING.md)
@@ -42,10 +45,10 @@ app_url() { # pipeline number
 }
 
 case "${1:-}" in
-  check|pr|nightly|full|windows)
+  check|pr|nightly|full|windows|windows-release)
     need
     branch=${2:-$(git rev-parse --abbrev-ref HEAD)}
-    case "$1" in check|pr) params='{"run_check":true}' ;; windows) params='{"run_windows":true}' ;; *) params='{"run_nightly":true}' ;; esac
+    case "$1" in check|pr) params='{"run_check":true}' ;; windows) params='{"run_windows":true}' ;; windows-release) params='{"run_windows_release":true}' ;; *) params='{"run_nightly":true}' ;; esac
     if [ -n "${CIRCLECI_DEFINITION_ID:-}" ]; then
       body=$(jq -n --arg d "$CIRCLECI_DEFINITION_ID" --arg b "$branch" --argjson p "$params" \
         '{definition_id:$d, config:{branch:$b}, checkout:{branch:$b}, parameters:$p}')
@@ -98,7 +101,7 @@ case "${1:-}" in
     app_url "$number"
     ;;
   *)
-    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
