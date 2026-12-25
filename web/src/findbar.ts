@@ -252,7 +252,8 @@ export class FindBar {
     this.oneBtn.disabled = off || why?.one === false;
     this.previewBtn.disabled = off || !!why;
     this.applyBtn.disabled = off || !!why || this.over;
-    this.undoBtn.hidden = !this.provider?.replace?.undoable();
+    // Offered once the bar can act on it: a press while it works would be lost.
+    this.undoBtn.hidden = this.working || !this.provider?.replace?.undoable();
   }
 
   /** Why Replace all cannot be used with the fields as they are, or null. */

@@ -281,6 +281,8 @@ review did not cover the whole code.
 - Inside the brackets of a table formula, columns are suggested and functions are not.
 - The footer stays on one line in a narrow window, and the name of the open sheet is not cut.
 - Screen readers get a number as the cell draws it.
+- Undo replace is offered when the find bar is ready for it. A quick press could be lost.
+- Space ticks new checkboxes as soon as the message says that they were added.
 - More counts in messages have thousands separators and the right plural.
 
 ### Known limits

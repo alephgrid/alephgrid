@@ -427,6 +427,9 @@ export class WorkbookScreen {
     try {
       const did = await this.rpc.call("sheet_checkboxes", { sheet, area: areaOf(this.grid.selection()), on });
       await Promise.all([this.loadComments(), this.refreshSheet()]);
+      // Said when the grid shows them: before that, Space would start an edit.
+      const { r, c } = this.grid.active;
+      for (let i = 0; i < 40 && on && this.active?.index === sheet && !this.model.cell(r, c)?.text; i++) await new Promise((ok) => setTimeout(ok, 50));
       const left = did.others ? ` ${formatCount(did.others)} ${did.others === 1 ? "cell holds" : "cells hold"} something else and stayed as ${did.others === 1 ? "it was" : "they were"}.` : "";
       toast(`${on ? "Checkboxes added." : "Checkboxes removed. The cells keep TRUE and FALSE."}${left}`, "success", 5000, this.back());
     } catch (e) { toastError(e); }

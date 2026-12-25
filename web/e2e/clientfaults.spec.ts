@@ -3,7 +3,7 @@
 // that showed before their result.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, choose, goToCell, type WsClient } from "./server";
+import { Server, choose, goToCell, menuCommand, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -218,4 +218,43 @@ test("a screen reader hears a number as the cell shows it", async ({ page }) => 
   const cell = page.locator(".grid-host [role=gridcell][aria-selected=true]");
   await expect(cell).toContainText("62666510");
   await expect(cell).not.toContainText("429999687");
+});
+
+/** Hold back the answers to `op` for a while, once `after` was sent. */
+async function slowAnswers(page: Page, op: string, after: string): Promise<void> {
+  await page.routeWebSocket(/\/ws\//, (ws) => {
+    const up = ws.connectToServer(), ids = new Set<number>();
+    let slow = false;
+    ws.onMessage((m) => {
+      const x = JSON.parse(String(m)) as { id: number; op: string };
+      if (x.op === after) slow = true;
+      if (slow && x.op === op) ids.add(x.id);
+      up.send(m);
+    });
+    up.onMessage((m) => {
+      const late = typeof m === "string" && ids.has((JSON.parse(m) as { id: number }).id);
+      if (late) setTimeout(() => ws.send(m), 600); else ws.send(m);
+    });
+  });
+}
+const firstCell = async (ws: WsClient) => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 1 })).rows[0]?.[0]?.[0];
+
+test("Undo of a replacement is offered when it can be pressed", async ({ page }) => {
+  await slowAnswers(page, "sheet_find", "sheet_replace");
+  const { ws } = await setUp(page, "Undo", async (w) => { await w.call("sheet_create", { name: "S" }); await w.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value: "South" }] }); });
+  const bar = await replaceBar(page);
+  await bar.getByRole("button", { name: "Replace all" }).click();
+  await expect.poll(() => firstCell(ws)).toBe("East");
+  await bar.getByRole("button", { name: "Undo replace" }).click();
+  await expect.poll(() => firstCell(ws)).toBe("South");
+});
+
+test("new checkboxes answer to Space as soon as they are said to be there", async ({ page }) => {
+  await slowAnswers(page, "sheet_fetch", "sheet_checkboxes");
+  const { ws } = await setUp(page, "Checkbox", (w) => w.call("sheet_create", { name: "S" }));
+  await page.locator(".grid-host").focus();
+  await menuCommand(page, "Insert", "Checkbox");
+  await expect(page.getByText("Checkboxes added")).toBeVisible();
+  await page.keyboard.press("Space");
+  await expect.poll(() => firstCell(ws)).toBe("TRUE");
 });
