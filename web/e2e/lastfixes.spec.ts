@@ -136,8 +136,11 @@ test("Filter works in ordinary cells from the toolbar, the menu and the keyboard
     await expect.poll(hidden, { timeout: 1500 }).toEqual([]);
   }).toPass();
   await expect(popup).toBeHidden();
-  await page.keyboard.press("ControlOrMeta+Shift+l");
-  await expect(popup).toBeVisible();
+  // The page hears that the filter is off a moment after the server took it off.
+  await expect(async () => {
+    await page.keyboard.press("ControlOrMeta+Shift+l");
+    await expect(popup).toBeVisible({ timeout: 1500 });
+  }).toPass();
 });
 
 test("flash fill with nothing to go by gives a hint, not an error", async ({ page }) => {
