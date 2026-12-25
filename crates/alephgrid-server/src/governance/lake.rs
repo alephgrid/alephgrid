@@ -1300,6 +1300,10 @@ pub(crate) async fn spawn_reader(job: &ReaderJob) -> Result<ReaderReply> {
         &[]
     };
     let mut env: Vec<(String, String)> = keep.iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))).collect();
+    // Windows cannot open sockets without the first, nor find a temporary folder of this user's
+    // without the others.
+    #[cfg(windows)]
+    env.extend(["SystemRoot", "TEMP", "TMP"].iter().filter_map(|k| Some((k.to_string(), std::env::var(k).ok()?))));
     // The extensions connect by name on their own: through a proxy that checks the address it
     // connects to. Held until the job is over.
     let networked = job.action != "derive" && matches!(&job.config, LakeConfig::S3 { .. } | LakeConfig::Lance { .. } | LakeConfig::IcebergRest { .. });

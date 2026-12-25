@@ -431,11 +431,11 @@ struct Cli {
     master_key_file: Option<std::path::PathBuf>,
 
     /// Keep the master key in the OS keychain (macOS keychain, or the Secret Service through
-    /// secret-tool on Linux) under SERVICE[/ACCOUNT]; made at first start.
+    /// secret-tool on Linux; not on Windows yet) under SERVICE[/ACCOUNT]; made at first start.
     #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", value_name = "SERVICE[/ACCOUNT]")]
     master_key_keychain: Option<String>,
 
-    /// Run this command (sh -c) at start; its first line is the master key in 64 hex
+    /// Run this command (sh -c; cmd /C on Windows) at start; its first line is the master key in 64 hex
     /// characters (Vault, 1Password, a hardware token).
     #[arg(long, env = "ALEPHGRID_MASTER_KEY_COMMAND", value_name = "CMD")]
     master_key_command: Option<String>,
@@ -1092,6 +1092,13 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
         use tokio::signal::unix::{signal, SignalKind};
         (signal(SignalKind::interrupt()).ok(), signal(SignalKind::terminate()).ok())
     };
+    // Ctrl-C, Ctrl-Break, closing the console window, and Windows shutting down. After the
+    // last two Windows ends the process itself within seconds; committed changes are safe.
+    #[cfg(windows)]
+    let (int, brk, close, down) = {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok(), ctrl_shutdown().ok())
+    };
     async move {
         #[cfg(unix)]
         {
@@ -1108,7 +1115,28 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
                 _ = wait(term) => {},
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            macro_rules! wait {
+                ($s:expr) => {
+                    async move {
+                        match $s {
+                            Some(mut s) => {
+                                s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+                };
+            }
+            tokio::select! {
+                _ = wait!(int) => {},
+                _ = wait!(brk) => {},
+                _ = wait!(close) => {},
+                _ = wait!(down) => {},
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tokio::signal::ctrl_c().await;
         }
@@ -1244,6 +1272,8 @@ async fn mcp_command() -> Result<()> {
 /// `alephgrid mcp --serve DIR` (backlog E2.1). Logs go to stderr: stdout carries MCP.
 async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(tracing_subscriber::EnvFilter::new("warn")).try_init().ok();
+    #[cfg(windows)]
+    alephgrid_auth::private::create_dir(&std::fs::DirBuilder::new(), dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut config = Config::new(dir.to_path_buf());
     config.auth = AuthConfig::default();

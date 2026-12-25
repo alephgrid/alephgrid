@@ -11,8 +11,6 @@
 
 mod common;
 
-use std::os::unix::fs::PermissionsExt;
-
 use common::*;
 use serde_json::json;
 
@@ -23,6 +21,28 @@ fn small_fs() -> Option<std::path::PathBuf> {
             eprintln!("ALEPHGRID_SMALL_FS is not set: disk-full test not run");
             None
         }
+    }
+}
+
+/// Take away, or give back, the right to write to `path`. Windows has no such mode for a
+/// directory: there only the database file becomes read-only.
+fn writable(path: &std::path::Path, yes: bool) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match (path.is_dir(), yes) {
+            (true, true) => 0o755,
+            (true, false) => 0o555,
+            (false, true) => 0o644,
+            (false, false) => 0o444,
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(windows)]
+    if path.is_file() {
+        let mut p = std::fs::metadata(path).unwrap().permissions();
+        p.set_readonly(!yes);
+        std::fs::set_permissions(path, p).unwrap();
     }
 }
 
@@ -136,26 +156,29 @@ async fn a_read_only_workbook_directory_fails_to_open_cleanly_and_recovers() {
     assert_eq!(code, 200);
     let wbdir = dir.path().join(&wb);
     let db = wbdir.join("data.duckdb");
-    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o444)).unwrap();
-    std::fs::set_permissions(&wbdir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    writable(&db, false);
+    writable(&wbdir, false);
     let before = std::fs::read(&db).unwrap();
     let (code, err) = server.get(&format!("/api/workbooks/{wb}")).await;
     assert_eq!(code, 503, "{err}");
     eprintln!("read-only error: {}", err["error"]);
     assert_eq!(std::fs::read(&db).unwrap(), before, "nothing was written");
-    std::fs::set_permissions(&wbdir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    writable(&wbdir, true);
+    writable(&db, true);
     let mut ws = server.ws(&wb).await;
     assert_eq!(ws.ok("query", json!({ "sql": "SELECT x FROM t" })).await["rows"], json!([[9]]));
     ws.close().await;
     server.stop().await;
     // A data directory the server cannot write is refused at startup with a clear error.
     let locked = tempfile::tempdir().unwrap();
-    std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    writable(locked.path(), false);
+    // On Windows a file stands where the directory should be made.
+    #[cfg(windows)]
+    std::fs::write(locked.path().join("data"), b"").unwrap();
     let err = alephgrid_server::state::AppState::new(alephgrid_server::state::Config::new(locked.path().join("data")))
         .err()
         .expect("must fail")
         .to_string();
     assert!(err.contains("creating data dir") || err.contains("ermission"), "{err}");
-    std::fs::set_permissions(locked.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    writable(locked.path(), true);
 }

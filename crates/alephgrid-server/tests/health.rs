@@ -40,12 +40,25 @@ async fn readiness_reports_each_check_and_fails_when_the_data_directory_is_read_
     assert!(!std::fs::read_dir(&control).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".ready-")));
 
     // Root ignores permissions, so the read-only half only means something for others.
-    if unsafe { libc::geteuid() } != 0 {
-        use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    let ignores_permissions = unsafe { libc::geteuid() } == 0;
+    #[cfg(windows)]
+    let ignores_permissions = false;
+    if !ignores_permissions {
+        #[cfg(unix)]
         let before = std::fs::metadata(&control).unwrap().permissions();
-        std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o555)).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&control, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+        // Everyone (S-1-1-0) is denied making files in the folder.
+        #[cfg(windows)]
+        let icacls = |args: &[&str]| assert!(std::process::Command::new("icacls").arg(&control).args(args).output().unwrap().status.success());
+        #[cfg(windows)]
+        icacls(&["/deny", "*S-1-1-0:(WD)"]);
         let (status, body) = srv.get("/readyz").await;
+        #[cfg(unix)]
         std::fs::set_permissions(&control, before).unwrap();
+        #[cfg(windows)]
+        icacls(&["/remove:d", "*S-1-1-0"]);
         assert_eq!(status, 503, "{body}");
         assert_eq!(body["status"], "unavailable");
         assert_eq!(body["checks"]["data_dir_writable"], "failed");

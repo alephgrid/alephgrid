@@ -2387,6 +2387,13 @@ pub fn redact(text: &str, data_dir: &std::path::Path) -> String {
     let mut forms = vec![data_dir.to_string_lossy().to_string()];
     if let Ok(c) = data_dir.canonicalize() {
         forms.push(c.to_string_lossy().to_string());
+        // Windows resolves to `\\?\C:\…`, and the engine writes some paths with `/`.
+        #[cfg(windows)]
+        for f in forms.clone() {
+            let plain = f.trim_start_matches(r"\\?\").to_string();
+            forms.push(plain.replace('\\', "/"));
+            forms.push(plain);
+        }
     }
     forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
     for f in forms.iter().filter(|f| f.len() > 1) {
