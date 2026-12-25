@@ -84,7 +84,9 @@ async fn queries_bind_parameters_and_explain_refusals_with_codes() {
     let id = ws.send("query", json!({ "sql": format!("SELECT * FROM '{}'", secret.display()) })).await;
     let r = reply_code(&mut ws, id).await;
     let msg = r["error"].as_str().unwrap();
-    assert!(!msg.contains(&dir.path().to_string_lossy().to_string()) && msg.contains("<data>/secret.csv"), "{msg}");
+    // The name is quoted, which doubles the backslashes of a Windows path.
+    let (hidden, shown) = if cfg!(windows) { (dir.path().to_string_lossy().replace('\\', r"\\"), r"<data>\\secret.csv") } else { (dir.path().to_string_lossy().to_string(), "<data>/secret.csv") };
+    assert!(!msg.contains(&dir.path().to_string_lossy().to_string()) && !msg.contains(&hidden) && msg.contains(shown), "{msg}");
     // Errors point into the user's text.
     let err = ws.call("query", json!({ "sql": "SELECT id,\n  nope\nFROM people" })).await.unwrap_err();
     assert!(err.contains("nope") && err.contains("LINE 2:"), "{err}");

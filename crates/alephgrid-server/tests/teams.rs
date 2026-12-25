@@ -1629,7 +1629,7 @@ async fn auditors_read_and_export_evidence_but_change_nothing() {
     assert!(unzipped.join("changesets").join(format!("{wa}.json")).is_file());
     assert!(!unzipped.join("changesets").join(format!("{wb}.json")).exists(), "nothing of another space");
     // The pack's own Python checker agrees, the receipt log included (v2 leaves, salted ids).
-    if let Ok(out) = std::process::Command::new("python3").arg("verify_receipts.py").current_dir(&unzipped).output() {
+    if let Ok(out) = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" }).arg("verify_receipts.py").current_dir(&unzipped).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "verify_receipts.py: {text}{}", String::from_utf8_lossy(&out.stderr));
         assert!(text.contains("the log's checkpoint rebuilt from them"), "{text}");

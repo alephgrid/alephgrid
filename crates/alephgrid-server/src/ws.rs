@@ -2389,10 +2389,12 @@ pub fn redact(text: &str, data_dir: &std::path::Path) -> String {
     if let Ok(c) = data_dir.canonicalize() {
         forms.push(c.to_string_lossy().to_string());
         // Windows resolves to `\\?\C:\…`, and the engine writes some paths with `/`.
+        // A message that quotes a name doubles its backslashes.
         #[cfg(windows)]
         for f in forms.clone() {
             let plain = f.trim_start_matches(r"\\?\").to_string();
             forms.push(plain.replace('\\', "/"));
+            forms.push(plain.replace('\\', r"\\"));
             forms.push(plain);
         }
     }
