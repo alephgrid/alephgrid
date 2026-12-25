@@ -7,7 +7,7 @@
 What ships, and where its licence comes from:
 
 * Rust crates linked into the `alephgrid` binary: the normal (not dev, not build) dependencies
-  of alephgrid-server on the four release targets, from `cargo metadata`. The licence texts are
+  of alephgrid-server on the release targets, from `cargo metadata`. The licence texts are
   the LICENSE/COPYING/NOTICE files inside each crate (the cargo registry, or vendor/ for
   IronCalc). Run `cargo fetch` first if a crate's sources are missing.
 * DuckDB and the libraries bundled in its source (libduckdb-sys's duckdb.tar.gz). The tarball
@@ -37,6 +37,7 @@ TARGETS = [
     "aarch64-unknown-linux-gnu",
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
 ]
 ROOT_CRATE = "alephgrid-server"
 
@@ -272,14 +273,16 @@ def shipped_crates():
         packages.update({p["id"]: p for p in meta["packages"]})
         nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
         stack = [p["id"] for p in meta["packages"] if p["name"] == ROOT_CRATE and p["source"] is None]
+        seen = set()  # per target: each links crates that the others do not
         while stack:
             pid = stack.pop()
-            if pid in shipped:
+            if pid in seen:
                 continue
-            shipped.add(pid)
+            seen.add(pid)
             for dep in nodes[pid]["deps"]:
                 if any(k["kind"] is None for k in dep["dep_kinds"]):
                     stack.append(dep["pkg"])
+        shipped |= seen
     crates = [packages[i] for i in shipped if packages[i]["source"] is not None or "/vendor/" in packages[i]["manifest_path"]]
     return sorted(crates, key=lambda p: (p["name"], p["version"]))
 

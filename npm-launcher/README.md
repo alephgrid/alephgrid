@@ -11,7 +11,6 @@ alephgrid --demo-rows 10000000     # try it on 10 million generated rows
 ```
 
 This package installs the prebuilt binary for your platform (Linux x64/arm64 with glibc,
-macOS Apple silicon/Intel). On Windows, use Docker or WSL:
-`docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid`.
+macOS Apple silicon/Intel, Windows x64). Python functions are not available on Windows.
 
 Documentation, source and issues: <https://github.com/alephgrid/alephgrid>. Apache-2.0.

@@ -3,6 +3,8 @@
 back, and stop the server with Ctrl-Break (the `windows` job in .circleci/config.yml).
 
     python tools/windows_smoke.py target/debug/alephgrid.exe
+
+The program may be a command with arguments, such as the npm launcher under node.
 """
 
 import json
@@ -18,17 +20,17 @@ import urllib.parse
 import urllib.request
 
 
-def main(exe):
+def main(command):
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as root:
         data = os.path.join(root, "data folder")
         for expected in ([], ["Pune", "Oslo"]):  # the second start finds the first one's data
-            run(exe, data, expected)
+            run(command, data, expected)
     print("smoke test passed")
 
 
-def run(exe, data, already):
+def run(command, data, already):
     server = subprocess.Popen(
-        [exe, "--data-dir", data, "--port", "0", "--no-browser", "--unsafe-trust-loopback"],
+        [*command, "--data-dir", data, "--port", "0", "--no-browser", "--unsafe-trust-loopback"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
     )
@@ -91,4 +93,5 @@ def wait(what, name):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    main(os.path.abspath(sys.argv[1]))
+    program, *arguments = sys.argv[1:]
+    main([os.path.abspath(program) if os.path.exists(program) else program, *arguments])
