@@ -110,8 +110,17 @@ impl Reader {
     /// The notes about tables, which hold when the file includes them.
     fn table_notes(&self, ods: bool, out: &mut ExportNotes) -> Result<()> {
         let db = self.db();
-        for t in &out.tables {
+        let mut taken: Vec<String> = {
+            let _all = crate::sheets::HiddenToo::new();
+            self.sheets().list().into_iter().map(|s| s.name).collect()
+        };
+        for t in &mut out.tables {
+            let (sheet, _, said) = self.table_sheet(&t.table, &mut taken)?;
+            t.sheet = sheet;
             let columns = db.columns(&t.table)?;
+            for text in said.into_iter().chain(self.date_notes(&t.table)?) {
+                out.notes.push(ExportNote { text, lost: false, tables: true });
+            }
             let positions = columns.iter().enumerate().map(|(i, c)| (c.name.to_lowercase(), i as u32)).collect();
             let sheet = db.sheet_formulas(&t.table)?;
             let as_values: Vec<String> = db.formulas(&t.table)?.into_iter().filter(|(n, f)| !sheet.contains(n) || crate::xlsx::row_formula(f, &positions, 2).is_none()).map(|(n, _)| n).collect();

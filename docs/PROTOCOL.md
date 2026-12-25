@@ -168,6 +168,7 @@ layout, chart and rule operations), is `Op` and `Results` in
 | `create_table_from_query` | `name, sql, params?, saved?, version?` | `TableInfo`; keeps every row and records provenance (see `materialized`) |
 | `create_demo_table` | `rows?` | `TableInfo` |
 | `drop_table` | `table` | `null` |
+| `table_uses` | `table` | `TableUse`: the formulas that keep the table from being deleted, and the pivot tables, charts, slicers and queries that stop working without it |
 | `rename_table` | `table, new_name` | new name |
 | `sheets` | – | `SheetInfo[]` (`{index, name, rows, columns, layout}`; rows/columns = used range; `layout` is the revision that last moved its cells or index) |
 | `sheet_create` | `name?` | `SheetInfo` |

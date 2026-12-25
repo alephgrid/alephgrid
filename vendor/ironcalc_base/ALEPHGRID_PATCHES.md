@@ -394,7 +394,7 @@ Regression: `formatter/test/test_general.rs` (`general_shows_at_most_ten_digits`
 
 ## The engine's own suite (25 December 2026)
 
-Rerun with every patch above: 2777 pass, none fails, 8 ignored (as upstream).
+Rerun with every patch above: 2780 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

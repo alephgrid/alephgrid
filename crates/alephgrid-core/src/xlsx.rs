@@ -4,7 +4,9 @@
 //! sheet engine can write them (`Sheets::export_xlsx`). With tables included, each table
 //! becomes a sheet of its own: a header row of column names, then its rows in the grid's order,
 //! up to [`TABLE_CELLS`] cells per table and [`TOTAL_CELLS`] in all (the export says when a table
-//! was cut; the file itself has it in the hidden sheet only). A calculated column written as a spreadsheet formula that reads only its own row
+//! was cut; the file itself has it in the hidden sheet only). Dates and dates with times are written as dates; what a cell cannot say (days before
+//! March 1900, a time zone, a time of day alone) is told in the notes.
+//! A calculated column written as a spreadsheet formula that reads only its own row
 //! (`=[@price] * [@qty]`) is written as a live Excel formula on every row (`=C2*D2`); other
 //! calculated columns (SQL, lookups, whole-column references) are written as their values,
 //! and the notes say so. A hidden sheet `_alephgrid` records which sheets were tables, how many
@@ -23,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
+use crate::model::{Column, Kind};
 use crate::storage::{ID, ORD};
 use crate::workbook::{Reader, Workbook};
 
@@ -52,6 +55,9 @@ pub struct TableRecord {
     /// Its columns, for the rules.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<String>,
+    /// Its columns of dates, which the file holds as numbers: only for writing the rules.
+    #[serde(skip)]
+    pub dates: Vec<String>,
     /// Whether a row of totals stands under its records.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub totals: bool,
@@ -116,6 +122,72 @@ pub(crate) fn sheet_name(table: &str, taken: &mut Vec<String>) -> String {
     }
     taken.push(name.clone());
     name
+}
+
+fn is_date(c: &Column) -> bool {
+    matches!(c.kind, Kind::Date | Kind::Datetime)
+}
+
+/// The number a cell holds for a date or a date and time as the engine writes it
+/// (`2026-12-25 10:11:12.5`, and `+00` after it for a time in UTC): days since the end of 1899.
+/// None for what a cell cannot say: a day before March 1900 (the two programs that began this
+/// calendar count those differently), after 9999, or finer than a millionth of a second.
+pub(crate) fn serial_of(text: &str) -> Option<f64> {
+    let t = text.strip_suffix("+00").unwrap_or(text);
+    if t.split_once('.').is_some_and(|(_, part)| part.len() > 6) {
+        return None;
+    }
+    crate::ods::date_number(&t.replacen(' ', "T", 1)).filter(|n| (61.0..2_958_466.0).contains(n))
+}
+
+impl Reader {
+    /// The sheet of a file that holds a table's rows, whether it must be added, and what to say when
+    /// it does not have the table's name. `taken` are the sheets of the file so far.
+    ///
+    /// It is the table's own sheet when nothing else is on it; otherwise a sheet named after the
+    /// table, or `orders (table)` when a sheet has that name already.
+    pub(crate) fn table_sheet(&self, table: &str, taken: &mut Vec<String>) -> Result<(String, bool, Option<String>)> {
+        let home = self.sheet_table(table)?.and_then(|t| self.sheets().info(t.sheet).ok()).filter(|s| taken.contains(&s.name));
+        if let Some(sheet) = home.as_ref().filter(|s| s.rows == 0) {
+            return Ok((sheet.name.clone(), false, None));
+        }
+        let other = taken.iter().find(|t| t.eq_ignore_ascii_case(table)).cloned();
+        let name = match other {
+            Some(_) => sheet_name(&format!("{} (table)", table.chars().take(23).collect::<String>()), taken),
+            None => sheet_name(table, taken),
+        };
+        let note = match (home, other) {
+            (Some(home), _) => Some(format!("table {table}: its rows are in sheet {name:?}, because sheet {:?} holds the cells beside it", home.name)),
+            (None, Some(other)) => Some(format!("table {table}: its rows are in sheet {name:?}, because there is another sheet {other:?}")),
+            (None, None) => None,
+        };
+        Ok((name, true, note))
+    }
+
+    /// What a file will change in the dates and times of a table, said before it is written.
+    pub(crate) fn date_notes(&self, table: &str) -> Result<Vec<String>> {
+        let db = self.db();
+        let mut notes = Vec::new();
+        for c in db.columns(table)? {
+            if is_date(&c) {
+                let v = crate::sql::ident(&c.name);
+                let sql = format!("SELECT coalesce(min({v}) < '1900-03-01' OR max({v}) >= '10000-01-01', false) FROM ({})", db.base_select(table)?);
+                if self.connection().query_row(&sql, [], |r| r.get::<_, bool>(0))? {
+                    notes.push(format!("table {table}: dates of {:?} before March 1900 or after 9999 are written as text", c.name));
+                }
+            }
+            notes.extend(time_note(table, &c));
+        }
+        Ok(notes)
+    }
+}
+
+/// What a cell cannot say about a column of times.
+fn time_note(table: &str, c: &Column) -> Option<String> {
+    if c.sql_type.to_ascii_uppercase().contains("TIMESTAMP WITH TIME ZONE") {
+        return Some(format!("table {table}: the times of {:?} are in UTC: a cell has no time zone", c.name));
+    }
+    (c.kind == Kind::Time).then(|| format!("table {table}: the times of day of {:?} are written as text", c.name))
 }
 
 /// `=[@price] * [@qty]` as an Excel formula on row `row` (1-based), when it reads only its own
@@ -192,27 +264,44 @@ impl Reader {
             let cols = db.columns(&info.name)?;
             let formulas: HashMap<String, String> = db.formulas(&info.name)?.into_iter().map(|(n, f)| (n.to_lowercase(), f)).collect();
             let sheet_lang = db.sheet_formulas(&info.name)?;
-            // The table's own sheet, when nothing else is on it; otherwise a sheet beside it.
-            let home = self.sheet_table(&info.name)?.and_then(|t| self.sheets().info(t.sheet).ok()).filter(|s| s.rows == 0);
-            let name = match home.filter(|s| taken.contains(&s.name)) {
-                Some(sheet) => sheet.name,
-                None => {
-                    let name = sheet_name(&info.name, &mut taken);
-                    model.add_sheet(&name).map_err(|e| anyhow!(e))?;
-                    name
-                }
-            };
+            let (name, new, note) = self.table_sheet(&info.name, &mut taken)?;
+            notes.extend(note);
+            if new {
+                model.add_sheet(&name).map_err(|e| anyhow!(e))?;
+            }
             let index = model.get_worksheets_properties().iter().position(|p| p.name == name).ok_or_else(|| anyhow!("the sheet {name:?} vanished"))? as u32;
             let positions: HashMap<String, u32> = cols.iter().enumerate().map(|(i, c)| (c.name.to_lowercase(), i as u32)).collect();
-            let mut record = TableRecord { table: info.name.clone(), sheet: name.clone(), rows: info.row_count, kept, formulas: Vec::new(), look: None, columns: cols.iter().map(|c| c.name.clone()).collect(), totals: false };
+            let mut record = TableRecord { table: info.name.clone(), sheet: name.clone(), rows: info.row_count, kept, formulas: Vec::new(), look: None, columns: cols.iter().map(|c| c.name.clone()).collect(), dates: cols.iter().filter(|c| is_date(c)).map(|c| c.name.clone()).collect(), totals: false };
             let look = crate::analysis::presentation(&db, &info.name)?;
             let plain = model.get_style_for_cell(index, 1, 1).map_err(|e| anyhow!(e))?;
+            let block = if kept > 0 {
+                let select = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({}) ORDER BY {ORD} LIMIT {kept}", db.base_select(&info.name)?);
+                Some(db.run_select(&select, kept as usize)?)
+            } else {
+                None
+            };
+            let places: Vec<Option<usize>> = cols.iter().map(|c| block.as_ref()?.columns.iter().position(|b| b.name.eq_ignore_ascii_case(&c.name))).collect();
             // Cells written into a column take its style. The names above are plain.
             for (i, c) in cols.iter().enumerate() {
-                model.update_cell_with_text(index, 1, i as i32 + 1, &c.name).map_err(|e| anyhow!(e))?;
-                if let Some(style) = crate::xlsxtables::style_of(&look, &c.name, i == 0, &plain) {
-                    model.set_column_style(index, i as i32 + 1, &style).map_err(|e| anyhow!(e))?;
+                let col = i as i32 + 1;
+                model.update_cell_with_text(index, 1, col, &c.name).map_err(|e| anyhow!(e))?;
+                let mut style = crate::xlsxtables::style_of(&look, &c.name, i == 0, &plain).unwrap_or_else(|| plain.clone());
+                if is_date(c) {
+                    let texts = || block.iter().flat_map(|b| &b.rows).filter_map(|r| r.get(places[i]?)?.as_str());
+                    let parts = texts().any(|t| t.contains('.'));
+                    if style.num_fmt == plain.num_fmt {
+                        style.num_fmt = match (c.kind, parts) { (Kind::Date, _) => "yyyy-mm-dd", (_, false) => "yyyy-mm-dd hh:mm:ss", _ => "yyyy-mm-dd hh:mm:ss.000" }.into();
+                    }
+                    // A date that does not fit in its column is shown as ####.
+                    let wide = match (c.kind, parts) { (Kind::Date, _) => 90.0, (_, false) => 150.0, _ => 180.0 };
+                    if model.get_column_width(index, col).map_err(|e| anyhow!(e))? < wide { model.set_column_width(index, col, wide).map_err(|e| anyhow!(e))?; }
+                    let odd = texts().filter(|t| serial_of(t).is_none()).count() as u64;
+                    if odd > 0 {
+                        notes.push(format!("table {}: {} of {:?} {} written as text: a cell holds dates from March 1900 to the end of 9999, to a millionth of a second", info.name, crate::words::counted(odd, "value"), c.name, crate::words::either(odd, "is", "are")));
+                    }
                 }
+                notes.extend(time_note(&info.name, c));
+                if style != plain { model.set_column_style(index, col, &style).map_err(|e| anyhow!(e))?; }
             }
             let mut as_values = Vec::new();
             for c in &cols {
@@ -224,10 +313,7 @@ impl Reader {
                     }
                 }
             }
-            if kept > 0 {
-                let select = format!("SELECT * EXCLUDE ({ID}, {ORD}) FROM ({}) ORDER BY {ORD} LIMIT {kept}", db.base_select(&info.name)?);
-                let block = db.run_select(&select, kept as usize)?;
-                let names: Vec<String> = block.columns.iter().map(|c| c.name.to_lowercase()).collect();
+            if let Some(block) = block {
                 for (r, row) in block.rows.iter().enumerate() {
                     let excel_row = r as u32 + 2;
                     for (i, c) in cols.iter().enumerate() {
@@ -239,13 +325,13 @@ impl Reader {
                                 continue;
                             }
                         }
-                        let Some(at) = names.iter().position(|n| *n == key) else { continue };
+                        let Some(at) = places[i] else { continue };
                         match row.get(at).unwrap_or(&Value::Null) {
                             Value::Null => {}
                             Value::Bool(b) => model.update_cell_with_bool(index, excel_row as i32, col, *b).map_err(|e| anyhow!(e))?,
                             Value::Number(n) => model.update_cell_with_number(index, excel_row as i32, col, n.as_f64().unwrap_or(0.0)).map_err(|e| anyhow!(e))?,
-                            Value::String(s) => match (c.kind.is_numeric(), s.parse::<f64>()) {
-                                (true, Ok(n)) => model.update_cell_with_number(index, excel_row as i32, col, n).map_err(|e| anyhow!(e))?,
+                            Value::String(s) => match if is_date(c) { serial_of(s) } else if c.kind.is_numeric() { s.parse().ok() } else { None } {
+                                Some(n) => model.update_cell_with_number(index, excel_row as i32, col, n).map_err(|e| anyhow!(e))?,
                                 _ => model.update_cell_with_text(index, excel_row as i32, col, s).map_err(|e| anyhow!(e))?,
                             },
                             other => model.update_cell_with_text(index, excel_row as i32, col, &other.to_string()).map_err(|e| anyhow!(e))?,
@@ -419,8 +505,18 @@ mod tests {
     }
 
     #[test]
+    fn dates_are_the_numbers_of_a_sheet() {
+        for (text, n) in [("1900-03-01", 61.0), ("2026-12-25", 46_381.0), ("2026-12-25 12:00:00", 46_381.5), ("2026-12-25 06:00:00+00", 46_381.25), ("9999-12-31", 2_958_465.0)] {
+            assert_eq!(serial_of(text), Some(n), "{text}");
+        }
+        for none in ["1900-02-28", "infinity", "10000-01-01", "2026-01-05 (BC)", "2026-01-05 10:00:00.1234567", "10:00:00", ""] {
+            assert_eq!(serial_of(none), None, "{none}");
+        }
+    }
+
+    #[test]
     fn records_need_their_header() {
-        let r = TableRecord { table: "t".into(), sheet: "t".into(), rows: 3, kept: 3, formulas: vec![], look: None, columns: vec![], totals: false };
+        let r = TableRecord { table: "t".into(), sheet: "t".into(), rows: 3, kept: 3, formulas: vec![], look: None, columns: vec![], dates: vec![], totals: false };
         let texts = vec!["alephgrid tables v1".to_string(), serde_json::to_string(&r).unwrap()];
         assert_eq!(records_of(&texts).len(), 1);
         assert!(records_of(&texts[1..]).is_empty());

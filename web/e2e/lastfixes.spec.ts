@@ -207,7 +207,7 @@ test("a light colour of a rule keeps its hue on the dark sheet", async ({ page }
   await expect.poll(async () => [await strongest(0), await strongest(1), await strongest(2)]).toEqual(["red", "green", "blue"]);
 });
 
-test("the card about a function stands under the line about the cell being edited", async ({ page }) => {
+test("the card about a function and the line about the cell being edited do not cover each other", async ({ page }) => {
   const { ws } = await setUp(page, [["1"], ["2"]]);
   await ws.call("sheet_create", { name: "Other" });
   await goToCell(page, "C1");
@@ -216,7 +216,7 @@ test("the card about a function stands under the line about the cell being edite
   const line = page.getByText("Click cells to put them in the formula.", { exact: false }), card = page.getByRole("region", { name: "Function suggestions" });
   await expect(line).toBeVisible();
   await expect(card).toBeVisible();
-  const [above, below] = [await line.boundingBox(), await card.boundingBox()];
+  const [above, below] = [await card.boundingBox(), await line.boundingBox()];
   expect(below!.y).toBeGreaterThanOrEqual(above!.y + above!.height - 1);
 });
 

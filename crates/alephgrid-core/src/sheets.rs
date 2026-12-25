@@ -1839,11 +1839,14 @@ fn serial_to_date(n: f64) -> Result<String> {
 fn serial_to_timestamp(n: f64) -> Result<String> {
     let days = n.floor();
     let date = from_excel_date(days as i64).map_err(|e| anyhow!("invalid date serial {n}: {e}"))?;
-    let secs = ((n - days) * 86_400.0).round() as u32;
-    let time = date
-        .and_hms_opt((secs / 3600).min(23), (secs % 3600) / 60, secs % 60)
-        .ok_or_else(|| anyhow!("invalid time in serial {n}"))?;
-    Ok(time.to_string())
+    // The number is good to a millionth of a second. Arithmetic on times is not: what is that near
+    // to a whole second is one.
+    let micros = ((n - days) * 86_400e6).round() as i64;
+    let whole = (micros + 500_000).div_euclid(1_000_000) * 1_000_000;
+    let micros = if (micros - whole).abs() <= 3 { whole } else { micros }.min(86_400_000_000 - 1);
+    let (secs, part) = (micros / 1_000_000, micros % 1_000_000);
+    let part = if part == 0 { String::new() } else { format!(".{part:06}") };
+    Ok(format!("{date} {:02}:{:02}:{:02}{part}", secs / 3600, secs / 60 % 60, secs % 60))
 }
 
 /// Table column names from header cells: blanks become `column_N`, duplicates get a

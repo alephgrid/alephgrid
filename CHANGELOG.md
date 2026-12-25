@@ -301,6 +301,23 @@ review did not cover the whole code.
 - A tall menu no longer lets the page show through its last items.
 - Space ticks new checkboxes as soon as the message says that they were added.
 - More counts in messages have thousands separators and the right plural.
+- Dates of a table are dates in XLSX and OpenDocument exports, exact to a millionth of a second. They
+  were text. The notes say what a cell cannot hold: days before March 1900, times of day alone, and
+  time zones (such times are written in UTC).
+- A table whose sheet also holds other cells is exported to a sheet named after it, `orders (table)`,
+  and the export says so. It was `orders (2)`, and nothing said which sheet held the rows.
+- Choosing a type that would change the values of a file says so before the import: how many, and
+  an example.
+- The question before a table is deleted lists the pivot tables, charts, slicers and saved queries
+  that read it. If a formula reads it, the dialog names the cell and offers no delete button.
+- A pivot table whose source was deleted says so, and offers to choose another source or to delete it.
+  It showed an error of the database.
+- A formula without its last closing brackets is saved with them. When a formula is refused, the cursor
+  goes to the place of the fault, not to the start.
+- Clicking the note "Editing Sheet1!A10" no longer discards the formula. The note does not push the grid
+  down, and goes when the edit ends.
+- A double click on a sheet tab renames it. What was typed next went into a cell.
+- After cells entered with Tab, Enter goes to the next row at the column where they began.
 
 ### Known limits
 

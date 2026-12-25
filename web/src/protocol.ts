@@ -260,6 +260,25 @@ stale: boolean,
  */
 problem?: string, refreshed_at: number, };
 
+export type TableUse = { 
+/**
+ * Formulas elsewhere: cells (`Sheet1!A10`) and columns of other tables (`invoices[total]`).
+ * While there are any, the table cannot be deleted.
+ */
+formulas: Array<string>, 
+/**
+ * First cells of the pivot tables, charts and slicers that read it.
+ */
+pivots: Array<string>, charts: Array<string>, slicers: Array<string>, 
+/**
+ * Names of the saved queries and analyses that read it.
+ */
+queries: Array<string>, 
+/**
+ * Tables made from it by a query, which can no longer be refreshed without it.
+ */
+results: Array<string>, };
+
 export type PivotColumn = { name: string, kind: Kind, };
 
 export type PivotItems = { items: Array<string | null>, 
@@ -3085,7 +3104,7 @@ task?: string, sheet?: string, range?: string, } | { "event": "agents_changed", 
  */
 scheduled: boolean, rows?: number, changed?: [number, number, number], error?: string, } | { "event": "assistant", update: AssistantUpdate, } | { "event": "source_changed", link: string, table: string, };
 
-export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "export_notes", ods?: boolean, } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "table_rule_values", table: string, } | { "op": "table_rule_marks", table: string, records: number[], } | { "op": "table_totals", table: string, } | { "op": "sheet_pivots", sheet: number, } | { "op": "pivot_columns", source: PivotSource, } | { "op": "pivot_items", source: PivotSource, column: string, } | { "op": "pivot_rows", sheet: number, pivot: string, row: number, column: number, } | { "op": "pivot_create", sheet?: number, row: number, column: number, spec: PivotSpec, layout?: number, } | { "op": "pivot_set", sheet: number, pivot: string, spec: PivotSpec, } | { "op": "pivot_move", sheet: number, pivot: string, to: number, row: number, column: number, layout?: number, } | { "op": "pivot_refresh", sheet: number, pivot?: string, } | { "op": "pivot_delete", sheet: number, pivot: string, } | { "op": "sheet_slicers", sheet: number, } | { "op": "sheet_slicer_add", sheet: number, table: string, column: string, place: SlicerPlace, } | { "op": "sheet_slicer_set", sheet: number, slicer: string, place?: SlicerPlace, } | { "op": "range_to_table", sheet: number, area: CellArea, name: string, header: boolean, layout?: number, } | { "op": "table_to_range", table: string, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, copied?: { [key in string]: SheetRange }, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, 
+export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "export_notes", ods?: boolean, } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "table_rule_values", table: string, } | { "op": "table_rule_marks", table: string, records: number[], } | { "op": "table_totals", table: string, } | { "op": "sheet_pivots", sheet: number, } | { "op": "table_uses", table: string, } | { "op": "pivot_columns", source: PivotSource, } | { "op": "pivot_items", source: PivotSource, column: string, } | { "op": "pivot_rows", sheet: number, pivot: string, row: number, column: number, } | { "op": "pivot_create", sheet?: number, row: number, column: number, spec: PivotSpec, layout?: number, } | { "op": "pivot_set", sheet: number, pivot: string, spec: PivotSpec, } | { "op": "pivot_move", sheet: number, pivot: string, to: number, row: number, column: number, layout?: number, } | { "op": "pivot_refresh", sheet: number, pivot?: string, } | { "op": "pivot_delete", sheet: number, pivot: string, } | { "op": "sheet_slicers", sheet: number, } | { "op": "sheet_slicer_add", sheet: number, table: string, column: string, place: SlicerPlace, } | { "op": "sheet_slicer_set", sheet: number, slicer: string, place?: SlicerPlace, } | { "op": "range_to_table", sheet: number, area: CellArea, name: string, header: boolean, layout?: number, } | { "op": "table_to_range", table: string, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, copied?: { [key in string]: SheetRange }, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, 
 /**
  * Look only in these columns, and only in these rows of the view.
  */
@@ -3151,7 +3170,22 @@ sql_type: string, kind: Kind,
 /**
  * What the reader detected, before overrides.
  */
-detected: string, };
+detected: string, 
+/**
+ * Values that the chosen type would change without an error: fractions rounded away, a time
+ * cut off a date, zeros before a number.
+ */
+changes?: TypeChanges, };
+
+export type TypeChanges = { count: number, 
+/**
+ * The rows looked at, when the file has more: the count is of these.
+ */
+of_first?: number, 
+/**
+ * The first changed value, as the file has it and as it would be kept.
+ */
+from: string, to: string, };
 
 export type FilePreview = { 
 /**
@@ -4791,6 +4825,7 @@ export interface Results {
   table_rule_marks: ColumnRuleMarks[];
   table_totals: ColumnTotal[];
   sheet_pivots: PlacedPivot[];
+  table_uses: TableUse;
   pivot_columns: PivotColumn[];
   pivot_items: PivotItems;
   pivot_rows: PivotRows;

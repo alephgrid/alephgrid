@@ -26,6 +26,7 @@ mod labelcarry;
 mod labelpast;
 mod exportnotes;
 mod tablekeep;
+mod tableuse;
 mod forecast;
 mod scenarios;
 mod solver;
@@ -149,6 +150,7 @@ pub use cleanup::{RepeatCount, RepeatPair, Repeats, SplitBy, SplitPlace, SplitPr
 pub use outline::{LineGroup, SheetOutline};
 pub use pagesetup::{LineRun, PageFit, PageMargins, PageSetup, PageText, Paper};
 pub use sheetshows::SheetShows;
+pub use tableuse::TableUse;
 pub use sheetpivots::{PivotColumn, PivotField, PivotItems, PivotRows, PivotShow, PivotSort, PivotSource, PivotSpec, PivotValue, PlacedPivot};
 pub use sheetlocks::{EditableCells, Hiding, LockedCells, LockedSheet, SheetAllowed, SheetLocks, SheetPassword};
 pub use shapes::{ShapeAlign, ShapeEdit, ShapeKind, SheetShape};
@@ -159,7 +161,7 @@ pub use sheetcharts::{ChartOptions, ChartSource, LegendPlace, SheetChart, Stacki
 pub use sheettables::{SheetTable, SheetTableBlock, SheetTableInfo, TableSource, TableSourceKind};
 pub use exportnotes::{ExportNote, ExportNotes};
 pub use sheets::{SheetMatches, SheetReplacePreview, SheetReplaced, Axis, LineSize, MergeMode, SheetLayout, SortBy, SortOn, ColorFilter, ColorOf, RangeColors, SheetSearch, CellFormat, CellLine, CellLines, CellStyle, FormatPreview, LinePatch, LinesPatch, NamedCellStyle, RowHeights, StyledCell, StylePatch, Align, CellArea, CellDetail, CellError, FillDirection, FormulaProblem, NamedRange, PastedBorder, PastedCell, PasteMode, PasteShape, SheetBlock, SheetInfo, SheetInput};
-pub use import::{guess_encoding, ColumnType, FilePreview, ImportOptions, ImportProblem, PreviewColumn};
+pub use import::{guess_encoding, ColumnType, FilePreview, ImportOptions, ImportProblem, PreviewColumn, TypeChanges};
 pub use queries::SchemaChanged;
 pub use results::{ResultsActivity, RESULTS_MIN_ROWS};
 pub use sqlpolicy::{BadParameter, IsChange, NotAllowed, ParamType, QueryParam};

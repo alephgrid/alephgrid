@@ -1101,7 +1101,7 @@ impl Reader {
         let mut people = threads::People::default();
         for (at, (name, part)) in package.sheets()?.into_iter().enumerate() {
             // The colour rules of the Table whose records are here.
-            let of_table = |dxfs: &mut Vec<String>| tables.iter().find(|t| t.sheet == name).and_then(|t| Some(crate::xlsxtables::write_rules(t.look.as_ref()?, &t.columns, t.kept, dxfs))).unwrap_or_default();
+            let of_table = |dxfs: &mut Vec<String>| tables.iter().find(|t| t.sheet == name).and_then(|t| Some(crate::xlsxtables::write_rules(t.look.as_ref()?, &t.columns, &t.dates, t.kept, dxfs))).unwrap_or_default();
             let Some(info) = sheets.iter().find(|s| s.name == name) else {
                 let added = of_table(&mut dxfs);
                 if let Some(xml) = package.get(&part).filter(|_| !added.is_empty()) {

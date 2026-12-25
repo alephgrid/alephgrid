@@ -575,6 +575,7 @@ export class Grid {
   }
 
   select(active: Cell, anchor: Cell = active, scroll = true): void {
+    this.run = null;
     const maxR = Math.max(0, this.displayRows() - 1);
     const maxC = Math.max(0, this.widths.length - 1);
     const clamp = (p: Cell): Cell => ({ r: Math.max(0, Math.min(maxR, p.r)), c: Math.max(0, Math.min(maxC, p.c)) });
@@ -589,6 +590,10 @@ export class Grid {
     this.handlers.selectionChanged(this.selection(), this.active);
     this.invalidate();
   }
+
+  /** Entering cells with Tab: the column it began in, where Enter goes on in the next row, and
+   *  whether anything was typed. Any other move of the selection ends it. */
+  private run: { c: number; typed: boolean } | null = null;
 
   focus(): void {
     this.host.focus({ preventScroll: true });
@@ -1768,9 +1773,17 @@ export class Grid {
       case "Tab":
         // At the grid's edge Tab leaves the grid, so keyboard users are never trapped.
         if (e.shiftKey ? this.active.c === 0 : this.active.c >= lastCol) return;
-        move(0, e.shiftKey ? -1 : 1);
+        {
+          const run = this.run ?? { c: this.active.c, typed: false };
+          const c = this.shownLine(this.active.c + (e.shiftKey ? -1 : 1), e.shiftKey ? -1 : 1, lastCol, (i) => this.widths[i] === 0);
+          if (e.shiftKey) this.select({ r: this.active.r, c }); else move(0, 1);
+          this.run = run;
+        }
         break;
-      case "Enter": case "F2": this.startEdit(); break;
+      case "Enter": case "F2":
+        if (e.key === "Enter" && this.run?.typed) this.select(this.next({ r: this.active.r, c: this.run.c }, e.shiftKey ? -1 : 1, 0));
+        else this.startEdit();
+        break;
       case "Escape":
         if (this.copied) { this.copied = null; this.handlers.copyCancelled?.(); }
         else this.handlers.escaped?.();
@@ -1906,8 +1919,9 @@ export class Grid {
     // Move first: keys pressed while the server confirms must not be overridden by a late
     // jump. A rejected value is reported by the handler and its cell is refreshed.
     if (dr || dc) {
-      const next = { r: Math.max(0, cell.r + dr), c: Math.max(0, cell.c + dc) };
+      const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
       this.select(next, next);
+      if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
     if (value !== before) {
       await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase }]);

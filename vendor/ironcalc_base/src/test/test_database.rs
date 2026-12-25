@@ -345,7 +345,7 @@ fn locale_de() {
     assert_eq!(model._get_text("A16"), *"2");
     assert_eq!(model._get_text("A17"), *"720000");
     assert_eq!(model._get_text("A18"), *"360000");
-    assert_eq!(model._get_text("A19"), *"848,528137424");
+    assert_eq!(model._get_text("A19"), *"848,5281374");
     assert_eq!(model._get_text("A20"), *"600");
 }
 

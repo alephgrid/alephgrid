@@ -994,6 +994,14 @@ fn typed_kinds(columns: &[TypedColumn]) -> Vec<Column> {
     columns.iter().map(|c| Column { name: c.name.clone(), sql_type: c.sql_type.to_string(), kind: Kind::from_sql_type(c.sql_type), formula: None, formula_language: None }).collect()
 }
 
+/// A pivot outlives the Table it reads, with its last numbers.
+fn expect_there(db: &crate::reads::Db, table: &str) -> Result<()> {
+    if !db.table_exists(table)? {
+        bail!("the table {table:?} it reads was deleted");
+    }
+    Ok(())
+}
+
 fn source_name(sheets: &crate::sheets::Sheets, source: &PivotSource) -> String {
     match source {
         PivotSource::Table { table } => table.clone(),
@@ -1206,10 +1214,8 @@ impl Workbook {
     fn work_out(&self, spec: &PivotSpec) -> Result<Layout> {
         let sums = match &spec.source {
             PivotSource::Table { table } => {
-                if !self.table_exists(table)? {
-                    bail!("the table {table:?} it reads was deleted");
-                }
                 let db = self.db();
+                expect_there(&db, table)?;
                 let (mut relation, columns) = (db.relation(table)?, db.columns(table)?);
                 let kept = self.sliced(spec)?.iter().map(|f| filter_sql(find(&columns, &f.column)?, f)).collect::<Result<Vec<_>>>()?;
                 if !kept.is_empty() { relation = format!("SELECT * FROM ({relation}) WHERE {}", kept.join(" AND ")); }
@@ -1637,7 +1643,11 @@ impl Reader {
     /// The columns a pivot over `source` can use.
     pub fn pivot_columns(&self, source: &PivotSource) -> Result<Vec<PivotColumn>> {
         let columns = match source {
-            PivotSource::Table { table } => self.db_for_reports().columns(table)?,
+            PivotSource::Table { table } => {
+                let db = self.db_for_reports();
+                expect_there(&db, table)?;
+                db.columns(table)?
+            }
             PivotSource::Cells { sheet_id, area } => typed_kinds(&range_columns(&self.sheets(), *sheet_id, area)?),
         };
         Ok(columns.into_iter().map(|c| PivotColumn { name: c.name, kind: c.kind }).collect())
@@ -1649,6 +1659,7 @@ impl Reader {
             PivotSource::Table { table } => {
                 let db = self.db_for_reports();
                 db.snapshot(|| {
+                    expect_there(&db, table)?;
                     let columns = db.columns(table)?;
                     let c = find(&columns, column)?;
                     let sql = format!("SELECT nullif({}, '') AS k FROM ({}) t GROUP BY k ORDER BY min({}) NULLS LAST LIMIT {}", value_text(c), db.relation(table)?, ident(column), MAX_PIVOT_ITEMS + 1);
@@ -1688,6 +1699,7 @@ impl Reader {
         let fields: Vec<&PivotField> = pivot.spec.fields().filter(|f| f.items.is_some() && !cell.iter().any(|c| c.column == f.column)).chain(&cell).collect();
         match &pivot.spec.source {
             PivotSource::Table { table } => {
+                expect_there(&self.db_for_reports(), table)?;
                 let mut filters: Vec<Filter> = fields.iter().filter_map(|f| kept(f)).collect();
                 if pivot.spec.slicers {
                     let view = self.sheet_table(table)?.map(|t| t.view.filters).unwrap_or_default();

@@ -242,12 +242,19 @@ fn renames_drill_down_and_a_source_that_goes() {
     assert_eq!(rows.title, "area: East, year: 2024");
     let view = t.wb.open_view(rows.view.unwrap()).unwrap();
     assert_eq!(view.row_count, 2);
+    let uses = t.wb.reader().unwrap().table_uses("orders").unwrap();
+    assert_eq!((uses.pivots, uses.formulas.len()), (vec!["Report!A1".to_string()], 0));
     t.wb.drop_table("orders").unwrap();
     // The sheet the Table was on went with it.
     let s = t.wb.sheets().list().into_iter().find(|i| i.name == "Report").unwrap().index;
     let now = t.wb.sheet_pivots(s).unwrap().remove(0);
     assert!(now.problem.is_some_and(|w| w.contains("deleted")));
     assert_eq!(cell_text(&t.wb, s, 2, 1).as_deref(), Some("30"), "the last result stays");
+    // Said in words, not as the database says it.
+    let r = t.wb.reader().unwrap();
+    for said in [r.pivot_columns(&now.spec.source).unwrap_err(), r.pivot_items(&now.spec.source, "area").unwrap_err(), r.pivot_rows(s, &p.id, 2, 1).unwrap_err()] {
+        assert_eq!(said.to_string(), "the table \"orders\" it reads was deleted");
+    }
 }
 
 #[test]

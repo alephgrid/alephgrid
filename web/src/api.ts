@@ -320,7 +320,7 @@ export function stageUpload(
 const READS = new Set<OpName>([
   "tables", "open_view", "update_view", "view_info", "close_view", "fetch", "stats", "query", "sheets", "sheet_fetch", "sheet_table_fetch",
   "calculation", "book_links",
-  "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "pivot_columns", "pivot_items", "pivot_rows",
+  "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "table_uses", "pivot_columns", "pivot_items", "pivot_rows",
   "view_records", "area_read", "area_stats", "area_edge",
   "analyze", "analyses", "replace_preview", "sheet_replace_preview", "presentation", "functions", "function_usage", "test_function", "saved_views", "history", "steps", "agent_feed", "cancel", "schema", "saved_queries", "query_versions", "materialized",
   "sheet_names", "comments", "sheet_layout", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_cells", "chart_templates", "sheet_rules", "sheet_rule_list", "sheet_locks", "sheet_outline", "sheet_format_preview", "sheet_cell_styles", "sheet_shows", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "count_repeats", "preview_split", "sheet_rule_problems", "sheet_rule_scales", "hidden_sheets", "column_values", "view_sql", "find_in_view", "sheet_find", "sheet_find_all",

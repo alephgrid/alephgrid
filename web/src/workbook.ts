@@ -12,7 +12,7 @@ import { appPath, withBase } from "./base";
 import { formulaHelp } from "./catalog";
 import { tableStyles } from "./tablestyles";
 import { inkReferences } from "./formulaink";
-import { errorWords, refusedFormula } from "./formulawords";
+import { closeBrackets, errorWords, refusedFormula } from "./formulawords";
 import { applyReferenceLock, columnReference, placedReferences, rangeAddress, referenceInsertion, type ReferenceToken } from "./references";
 import { goToDialog, namesDialog, parseAddress, quoteSheet, resolveTarget, type Address, type NamesContext } from "./names";
 import { CommandRegistry, commandPalette, isMac, shortcutHelp, type Command, type PalettePlace } from "./commands";
@@ -46,6 +46,7 @@ import { cellKey, MAX_SHEET_ROWS } from "./cache";
 import { NAMES_SOMETHING } from "./plainnumbers";
 import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./sheetmodel";
 import { describeFilter, TableColumns } from "./tablecolumns";
+import { confirmTableDelete } from "./tabledelete";
 import { SavedViews } from "./savedviews";
 import { UndoLog, undoneText } from "./undolog";
 import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
@@ -280,7 +281,7 @@ export class WorkbookScreen {
   /** The sheet cell a formula-bar edit belongs to; picking may show another sheet meanwhile. */
   private formulaOrigin: { index: number; r: number; c: number } | null = null;
   /** Which cell a formula is for, while another sheet is shown to point at. */
-  private elsewhere = el("div", { class: "formula-elsewhere", role: "status", hidden: true });
+  private elsewhere = el("div", { class: "formula-elsewhere", role: "status", hidden: true, onmousedown: (e: Event) => e.preventDefault() });
   private formulaProblem = el("p", { class: "formula-problem", role: "alert", hidden: true });
   private cellNote = el("p", { class: "cell-note", role: "status", hidden: true });
   /** Shown while a Table is sorted or filtered by stale formula results, or its filter failed. */
@@ -1135,7 +1136,7 @@ export class WorkbookScreen {
       back: () => this.back(),
     });
     this.commands.register(...this.printing.commands());
-    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.failureEl, this.findBar.el);
+    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.failureEl, this.findBar.el, this.elsewhere);
     this.root = this.render();
     this.titleEl.textContent = meta.name;
     this.rpc.onSaveState = () => this.renderStatus();
@@ -1565,10 +1566,10 @@ export class WorkbookScreen {
     this.formulaInput.addEventListener("focus", () => this.updateReferenceHints());
     this.formulaInput.addEventListener("blur", () => {
       this.referencePickState = null;
-      this.updateReferenceHints();
       // Leaving the formula bar while another sheet is shown for picking returns to the edit's sheet.
       const origin = this.formulaOrigin;
       this.formulaOrigin = null;
+      this.updateReferenceHints();
       if (origin && this.active && this.active.index !== origin.index) void this.returnToOrigin(origin);
     });
     const act = this.act;
@@ -1867,7 +1868,6 @@ export class WorkbookScreen {
       this.versionBar,
       this.formulaBarEl = formulaBar(nameBox(this.cellRef, { text: () => this.nameBoxText(), go: (text) => this.goToName(text), done: () => this.grid.focus() }),
         this.formulaInput, this.referenceLegend, () => this.act.formulaHelp(), this.cellNote, this.sourceChip.el, this.snapshotEl, this.pivots.chip),
-      this.elsewhere,
       this.staleNote,
       el("div", { class: "workbook-body" },
         this.explorerEl,
@@ -2016,8 +2016,7 @@ export class WorkbookScreen {
   }
 
   private async deleteTable(area: TableArea): Promise<void> {
-    const gone = await confirmDialog(`Delete “${area.name}”?`, `${formatCount(area.info.total_rows)} rows will be permanently removed from this workbook.`, "Delete",
-      () => this.rpc.call("drop_table", { table: area.name }));
+    const gone = await confirmTableDelete(this.rpc, [{ name: area.name, rows: area.info.total_rows }], () => this.rpc.call("drop_table", { table: area.name }), (at) => void this.goToName(at));
     if (gone) this.grid.focus();
   }
 
@@ -2430,7 +2429,7 @@ export class WorkbookScreen {
         // While a formula is being written, a tab shows that sheet for picking references
         // and keeps the formula bar focused (the edit still belongs to its own cell).
         onmousedown: (e: MouseEvent) => { if (this.pickingFormula()) e.preventDefault(); },
-        onclick: () => this.pressSheet(s),
+        onclick: (e: MouseEvent) => this.pressTab(s, e),
         oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.sheetTabMenu(s, e.clientX, e.clientY); },
         // S.07: drag a sheet tab onto another to move it there.
         draggable: "true",
@@ -2486,6 +2485,24 @@ export class WorkbookScreen {
       const linked = this.linked.get(t.name);
       return `${formatCount(t.total_rows)} rows · ${t.columns.length} columns${linked ? ` · linked to ${linked.link.schema}.${linked.link.source_table}, ${freshness(linked)}` : ""}${this.snapshotNote(t.name)}`;
     })].join(" · ");
+  }
+
+  /** A press on a sheet's tab; the second one of a double click renames the sheet. The tabs are
+   *  drawn again when a sheet opens, so the event of a double click may never come: presses are counted. */
+  private pressTab(s: SheetInfo, e: MouseEvent): void {
+    const again = e.detail > 1 && this.tabPressed === s.id;
+    this.tabPressed = again ? -1 : s.id;
+    if (again && !readOnly(this.role) && !this.pickingFormula()) this.renameSheet(s); else this.pressSheet(s);
+  }
+  private tabPressed = -1;
+
+  /** A sheet that carries its Table's name is renamed with it. */
+  private renameSheet(s: SheetInfo): void {
+    if (s.tables?.[0]?.name === s.name) void this.renameTable(s.name);
+    else void this.renameDialog("Rename sheet", s.name, (name) => this.rpc.call("sheet_rename", { sheet: s.index, name, layout: s.layout }));
+    // Typing replaces the old name.
+    const field = document.activeElement;
+    if (field instanceof HTMLInputElement) field.select();
   }
 
   /** A tab, or a name in the explorer, was pressed. */
@@ -3153,7 +3170,11 @@ export class WorkbookScreen {
       if (edits.length === 1 && !force && !await this.ruleAllows(index, plain[0])) return false;
       ok = await this.inSheetOrder(async () => {
         const [only] = plain;
-        if (plain.length === 1 && only.value?.trimStart().startsWith("=") && !await this.formulaParses({ index, r: only.r, c: only.c }, only.value)) return false;
+        if (plain.length === 1 && only.value?.trimStart().startsWith("=")) {
+          const value = await this.formulaParses({ index, r: only.r, c: only.c }, only.value);
+          if (value === null) return false;
+          plain[0] = { ...only, value };
+        }
         return this.commitSheetEdits(index, plain, force);
       });
     }
@@ -3351,9 +3372,11 @@ export class WorkbookScreen {
   /** A formula typed beside a Table, or in one of its calculated columns: the server makes it
    *  the formula of the whole column, or says it was an ordinary cell's (null). */
   private async commitCalculated(sheet: number, e: GridEdit, force: boolean): Promise<boolean> {
-    const input = e.value!, beside = !this.model.at(e.c);
+    const beside = !this.model.at(e.c), typed = e.value!;
     // `[@column]` has a meaning only for a column; anything else is checked as in any cell.
-    if (beside && !input.includes("[") && !await this.formulaParses({ index: sheet, r: e.r, c: e.c }, input)) return false;
+    const input = beside && !typed.includes("[") ? await this.formulaParses({ index: sheet, r: e.r, c: e.c }, typed) : closeBrackets(typed);
+    if (input === null) return false;
+    e = { ...e, value: input };
     return this.inTableOrder(() => this.inSheetOrder(async () => {
       const own = this.sheetInputs(sheet, [e], force || !beside);
       if (!own) return false;
@@ -3375,7 +3398,11 @@ export class WorkbookScreen {
       } catch (err) {
         this.model.cells.settled(keys, false);
         await this.refreshSheet(true);
-        this.reportConflict(err, beside ? () => void this.commitCalculated(sheet, e, true) : undefined);
+        // A formula that was refused stays where it was typed, as in any cell.
+        if ((err as RpcError).code !== "conflict" && this.active?.index === sheet) {
+          this.keepDraft({ index: sheet, r: e.r, c: e.c }, typed, typed.length);
+          this.showProblem(`Formula not saved: ${(err as Error).message.replace(/\.$/, "")}. Correct it, or press Escape to discard it.`);
+        } else this.reportConflict(err, beside ? () => void this.commitCalculated(sheet, e, true) : undefined);
         return false;
       }
     }));
@@ -3482,18 +3509,16 @@ export class WorkbookScreen {
     this.showElsewhere();
   }
 
-  /** Say which cell is being written while another sheet is on the screen. */
+  /** Say which cell is being written while another sheet is on the screen. The line lies over the
+   *  grid's last rows: the column that is about to be clicked stays where it is. */
   private showElsewhere(): void {
     const o = this.formulaOrigin, home = o && this.active && o.index !== this.active.index ? this.sheets.find((s) => s.index === o.index) : undefined;
     const key = home ? `${home.name}!${o!.r}:${o!.c}` : "";
     if (this.elsewhere.dataset.for === key) return;
     this.elsewhere.dataset.for = key;
     this.elsewhere.hidden = !home;
-    if (!home) this.formulaBarEl?.style.removeProperty("--line-below");
     if (home) this.elsewhere.replaceChildren(el("span", {}, "Editing ", el("strong", {}, `${quoteSheet(home.name)}!${columnLetter(o!.c)}${o!.r + 1}`), ". Click cells to put them in the formula. Enter saves, Escape cancels."),
-      el("button", { class: "btn btn-small", type: "button", onmousedown: (e: Event) => e.preventDefault(), onclick: () => void this.showSheetForPicking(home.index) }, `Go back to ${home.name}`));
-    // The card about the function stands under this line, not over it.
-    if (home) this.formulaBarEl?.style.setProperty("--line-below", `${this.elsewhere.offsetHeight}px`);
+      el("button", { class: "btn btn-small", type: "button", onclick: () => void this.showSheetForPicking(home.index) }, `Go back to ${home.name}`));
   }
 
   /** A click on a cell inserts its address; a click on a Table column's name or letter inserts
@@ -3548,7 +3573,9 @@ export class WorkbookScreen {
         return;
       }
       const saved = await this.inSheetOrder(async () => {
-        if (!await this.formulaParses(origin, value)) return null;
+        const whole = await this.formulaParses(origin, value);
+        if (whole === null) return null;
+        value = whole;
         return this.commitSheetEdits(origin.index, [{ r: origin.r, c: origin.c, value: value === "" ? null : value }]);
       });
       if (saved === null) return;
@@ -3565,7 +3592,7 @@ export class WorkbookScreen {
       const locked = this.columns.locked(area);
       if (locked) { this.refuse(locked); return; }
       try {
-        await this.rpc.call("update_formula", { table: area.name, name: col.name, formula: value });
+        await this.rpc.call("update_formula", { table: area.name, name: col.name, formula: closeBrackets(value) });
         toast(`Updated formula for ${col.name}`, "success");
       } catch (e) {
         toastError(e);
@@ -3594,36 +3621,42 @@ export class WorkbookScreen {
     style.top = `${below + h > room.clientHeight ? Math.max(8, cell.offsetTop - h - 4) : below}px`;
   }
 
-  /** A formula that does not parse is not saved: the draft stays where it was typed, in its cell or
-   *  in the formula bar, with the caret where parsing stopped. Text starting with an apostrophe is saved as text. */
-  private async formulaParses(origin: { index: number; r: number; c: number }, value: string): Promise<boolean> {
-    if (!value.trimStart().startsWith("=")) { this.showProblem(null); return true; }
+  /** The formula to save: what was typed, with closing brackets added when only they are missing.
+   *  Null when it does not parse: the draft stays where it was typed, with the caret where parsing
+   *  stopped. Text starting with an apostrophe is saved as text. */
+  private async formulaParses(origin: { index: number; r: number; c: number }, value: string): Promise<string | null> {
+    if (!value.trimStart().startsWith("=")) { this.showProblem(null); return value; }
+    const whole = closeBrackets(value);
     let problem;
     // From here on the cell waits for its result, and nothing says "Saved".
     const sent = this.rpc.hold(), cells = this.active?.index === origin.index ? this.model.cells : null;
     cells?.check(origin.r, origin.c, value);
     this.grid.invalidate();
     try {
-      problem = await this.rpc.call("sheet_check_formula", { sheet: origin.index, row: origin.r, column: origin.c, formula: value });
+      problem = await this.rpc.call("sheet_check_formula", { sheet: origin.index, row: origin.r, column: origin.c, formula: whole });
     } catch (e) {
       toastError(e);
-      return false;
+      return null;
     } finally {
       cells?.check(origin.r, origin.c, null);
       // The change itself is sent before this runs.
       window.setTimeout(sent);
     }
-    if (!problem) { this.showProblem(null); return true; }
-    const shown = this.look.shown(value, origin.r, origin.c), at = this.look.shown([...value].slice(0, problem.position).join(""), origin.r, origin.c).length;
-    const why = refusedFormula(value, problem.position, problem.message);
-    // Back in the cell, unless the formula was typed in the bar.
-    if (document.activeElement !== this.formulaInput && this.active?.index === origin.index && this.grid.resumeEdit({ r: origin.r, c: origin.c }, shown, at)) { this.showProblem(why); return false; }
+    if (!problem) { this.showProblem(null); return whole; }
+    this.keepDraft(origin, value, problem.position);
+    this.showProblem(refusedFormula(value, problem.position, problem.message));
+    return null;
+  }
+
+  /** A formula that was refused goes on being typed, with the caret at `position` of its characters:
+   *  back in its cell, unless it was typed in the formula bar. */
+  private keepDraft(origin: { index: number; r: number; c: number }, value: string, position: number): void {
+    const shown = this.look.shown(value, origin.r, origin.c), at = this.look.shown([...value].slice(0, position).join(""), origin.r, origin.c).length;
+    if (document.activeElement !== this.formulaInput && this.active?.index === origin.index && this.grid.resumeEdit({ r: origin.r, c: origin.c }, shown, at)) return;
     this.formulaOrigin = origin;
     this.formulaInput.value = shown;
-    this.showProblem(why);
     this.formulaInput.focus();
     this.formulaInput.setSelectionRange(at, at);
-    return false;
   }
 
   private async cancelFormulaBar(): Promise<void> {
@@ -5894,8 +5927,7 @@ export class WorkbookScreen {
   private sheetItems(s: SheetInfo): MenuItem[] {
     const table = s.tables?.[0];
     return [
-      { label: "Rename sheet…", icon: "pencil", action: () => table?.name === s.name ? this.renameTable(s.name)
-        : this.renameDialog("Rename sheet", s.name, (name) => this.rpc.call("sheet_rename", { sheet: s.index, name, layout: s.layout })) },
+      { label: "Rename sheet…", icon: "pencil", action: () => this.renameSheet(s) },
       { label: "Duplicate sheet", icon: "copy", disabled: !!table && "Copy a table from the Data menu", action: async () => {
         const since = this.chosen;
         try { const copy = await this.rpc.call("sheet_duplicate", { sheet: s.index }); await this.openMade(copy.index, since); }
@@ -5943,9 +5975,8 @@ export class WorkbookScreen {
           } catch (e) { toastError(e); }
         } }, "sep" as const]),
       { label: "Delete sheet…", icon: "trash", danger: true, action: async () => {
-        const rows = (s.tables ?? []).reduce((n, t) => n + t.total_rows, 0);
-        await confirmDialog(`Delete sheet “${s.name}”?`, `${table ? `Its ${formatCount(rows)} rows` : "Its cells and formulas"} will be permanently removed. Formulas in other sheets that point at it will show #REF!.`, "Delete",
-          () => this.deleteSheet(s));
+        if (s.tables?.length) await confirmTableDelete(this.rpc, s.tables.map((t) => ({ name: t.name, rows: t.total_rows })), () => this.deleteSheet(s), (at) => void this.goToName(at), s.name);
+        else await confirmDialog(`Delete sheet “${s.name}”?`, "Its cells and formulas will be permanently removed. Formulas in other sheets that point at it will show #REF!.", "Delete", () => this.deleteSheet(s));
       } },
     ];
   }

@@ -599,7 +599,17 @@ impl Workbook {
         let found = import::file_select(&db, path, &[], options).map_err(import::import_error)?;
         let detected = db.describe(&found).map_err(import::import_error)?;
         self.check_type_overrides(path, types, options)?;
-        let select = if types.is_empty() { found } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
+        let changes = |c: &Column, detected: &str| -> Option<import::TypeChanges> {
+            if detected == c.sql_type {
+                return None;
+            }
+            let sql = import::changed_values(&found, &c.name, detected, &c.sql_type)?;
+            // A file that cannot be read to its end is refused by the import, not here.
+            let (count, from, to, rows): (i64, Option<String>, Option<String>, i64) = self.conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?;
+            let more = rows as u64 > import::CHECKED_ROWS;
+            (count > 0).then(|| import::TypeChanges { count: count as u64, of_first: more.then_some(import::CHECKED_ROWS), from: from.unwrap_or_default(), to: to.unwrap_or_default() })
+        };
+        let select = if types.is_empty() { found.clone() } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
         let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(import::import_error)?;
         let columns = rows
             .columns
@@ -607,6 +617,7 @@ impl Workbook {
             .map(|c| {
                 let i = detected.iter().position(|d| d.name == c.name);
                 PreviewColumn {
+                    changes: i.and_then(|i| changes(c, &detected[i].sql_type)),
                     name: c.name.clone(),
                     sql_type: c.sql_type.clone(),
                     kind: c.kind,
@@ -780,7 +791,7 @@ impl Workbook {
 
     /// Refuse to take a table away that formulas elsewhere read.
     pub(crate) fn refuse_table_in_use(&self, table: &str) -> Result<()> {
-        let users: Vec<String> = self.cross_users(table, None)?.into_iter().filter(|u| u.contains('.') || u.starts_with("sheet cell ")).collect();
+        let users: Vec<String> = self.db().cross_users(table, None)?.into_iter().filter(|u| !matches!(u, crate::tableuse::Use::Own(_))).map(|u| u.to_string()).collect();
         if !users.is_empty() {
             bail!("{table:?} is read by formula column{} {}; change or delete {} first",
                 if users.len() == 1 { "" } else { "s" }, users.join(", "), if users.len() == 1 { "it" } else { "them" });
@@ -984,61 +995,9 @@ impl Workbook {
         })
     }
 
-    /// Every spreadsheet formula in the workbook as (table, column, formula).
+    /// See [`Db::all_sheet_formulas`].
     pub(crate) fn all_sheet_formulas(&self) -> Result<Vec<(String, String, String)>> {
-        let mut out = Vec::new();
-        for t in storage::user_tables(&self.conn)? {
-            let sheet = self.db().sheet_formulas(&t)?;
-            for (name, f) in self.formulas(&t)? {
-                if sheet.contains(&name) {
-                    out.push((t.clone(), name, f));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Spreadsheet formulas, in any table, that read `table` as a whole: its column `column`
-    /// (`Table[column]`), or with `column` set to None, the table at all. A VLOOKUP reads by
-    /// column number, so deleting a column before its returned column counts as reading it.
-    fn cross_users(&self, table: &str, column: Option<&str>) -> Result<Vec<String>> {
-        use crate::table_formula::Reference;
-        let position = match column {
-            Some(c) => self.db().layout(table)?.0.iter().position(|n| formula::same_name(n, c)).map(|p| p + 1),
-            None => None,
-        };
-        let mut out = Vec::new();
-        for (t, name, f) in self.all_sheet_formulas()? {
-            let Ok(refs) = crate::table_formula::references(&f) else { continue };
-            let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
-                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
-                (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
-                (Reference::Table { table: rt, positions, .. }, Some(_)) => {
-                    rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p))
-                }
-                _ => false,
-            });
-            if uses && !(t == table && Some(name.as_str()) == column) {
-                out.push(if t == table { format!("{name:?}") } else { format!("{t}.{name:?}") });
-            }
-        }
-        // Sheet cells that name tables. Those that only point into one by address do not hold
-        // it: they read whatever is there, as any address does.
-        for (place, f) in self.table_cells_in_use()? {
-            let Ok(refs) = crate::table_formula::references(&f) else { continue };
-            let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
-                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
-                (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
-                (Reference::Table { table: rt, positions, .. }, Some(_)) => rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p)),
-                _ => false,
-            });
-            if uses {
-                out.push(format!("sheet cell {}", place.text((false, false))));
-            }
-        }
-        Ok(out)
+        self.db().all_sheet_formulas()
     }
 
     /// Formula columns of `table`, other than `column` itself, that reference `column`.
@@ -1058,7 +1017,8 @@ impl Workbook {
             bail!("unknown column {name:?}");
         }
         let mut users: Vec<String> = self.dependents(table, name)?.into_iter().map(|u| format!("{u:?}")).collect();
-        for u in self.cross_users(table, Some(name))? {
+        for u in self.db().cross_users(table, Some(name))? {
+            let u = u.to_string();
             if !users.contains(&u) { users.push(u); }
         }
         if !users.is_empty() {

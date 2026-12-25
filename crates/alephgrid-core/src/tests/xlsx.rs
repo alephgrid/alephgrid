@@ -1,6 +1,7 @@
 //! 2.03: XLSX round trips and compatibility warnings.
 
 use super::*;
+use serde_json::json;
 use std::io::{Read, Write};
 
 /// Every non-empty cell of every sheet: (sheet, row, col) -> (display, align, input).
@@ -440,4 +441,89 @@ fn a_sum_is_shown_without_its_noise() {
     let exact = "62666510.429999687".parse::<f64>().unwrap().to_string();
     assert!(sheet.contains(&format!("<v>{exact}</v>")), "{sheet}");
     assert!(part(&ods, "content.xml").contains(">62666510.43<"));
+}
+
+fn part_of(path: &std::path::Path, name: &str) -> String {
+    let mut text = String::new();
+    zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
+    text
+}
+
+/// Dates of a Table are dates in the file, exactly, and come back as such.
+#[test]
+fn dates_of_a_table_are_dates_in_the_file() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("visits", "SELECT * FROM (VALUES
+        (DATE '2026-12-25', TIMESTAMP '2026-12-25 10:11:12', TIMESTAMP '2026-12-25 10:11:12.123456', TIMESTAMPTZ '2026-12-25 12:00:00+02', TIME '08:30:00', DATE '1899-01-01'),
+        (DATE '1900-03-01', TIMESTAMP '1999-12-31 23:59:59', TIMESTAMP '2026-01-01 00:00:00', NULL, NULL, DATE '2026-01-02')) v(day, moment, fine, zoned, clock, old)").unwrap();
+    let (xlsx, ods) = (t.dir.path().join("d.xlsx"), t.dir.path().join("d.ods"));
+    let r = t.wb.reader().unwrap();
+    let made = r.export_xlsx_report(&xlsx, &[], true).unwrap();
+    r.export_ods_report(&ods, &[], true).unwrap();
+    for wanted in ["1 value of \"old\" is written as text", "times of \"zoned\" are in UTC", "times of day of \"clock\" are written as text"] {
+        assert!(made.notes.iter().any(|n| n.contains(wanted)), "{wanted}: {:?}", made.notes);
+    }
+    let before = r.export_notes(false).unwrap().notes;
+    for wanted in ["dates of \"old\" before March 1900", "times of \"zoned\" are in UTC", "times of day of \"clock\" are written as text"] {
+        assert!(before.iter().any(|n| n.text.contains(wanted)), "{wanted}: {before:?}");
+    }
+    let sheet = part_of(&xlsx, "xl/worksheets/sheet1.xml");
+    for n in ["<v>46381</v>", "<v>61</v>", "<v>46381.41666666", "<v>46024</v>"] {
+        assert!(sheet.contains(n), "{n}: {sheet}");
+    }
+    let styles = part_of(&xlsx, "xl/styles.xml");
+    for code in ["yyyy-mm-dd", "yyyy-mm-dd hh:mm:ss", "yyyy-mm-dd hh:mm:ss.000"] {
+        assert!(styles.contains(&format!("formatCode=\"{code}\"")), "{code}: {styles}");
+    }
+    let content = part_of(&ods, "content.xml");
+    for d in ["2026-12-25", "1900-03-01", "2026-12-25T10:00:00", "1999-12-31T23:59:59", "2026-01-02"] {
+        assert!(content.contains(&format!("office:value-type=\"date\" office:date-value=\"{d}\"")), "{d}: {content}");
+    }
+    let mut other = Workbook::open_in_memory().unwrap();
+    other.import_any(&xlsx, None).unwrap();
+    let types: Vec<String> = other.columns("visits").unwrap().into_iter().map(|c| c.sql_type).collect();
+    assert_eq!(types, ["DATE", "TIMESTAMP", "TIMESTAMP", "TIMESTAMP", "VARCHAR", "VARCHAR"]);
+    assert_eq!(scalar(&other, "SELECT string_agg(concat_ws(' ', day, moment, fine), '; ' ORDER BY day DESC) FROM visits"),
+        json!("2026-12-25 2026-12-25 10:11:12 2026-12-25 10:11:12.123456; 1900-03-01 1999-12-31 23:59:59 2026-01-01 00:00:00"));
+}
+
+/// A color rule on dates compares with the number that the file holds.
+#[test]
+fn rules_on_dates_compare_with_dates() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("visits", "SELECT DATE '2026-12-25' AS day").unwrap();
+    let mut look = t.wb.reader().unwrap().presentation("visits").unwrap();
+    for (condition, value) in [("greater", "2026-12-01"), ("contains", "2026-12")] {
+        look.colors.push(serde_json::from_value(json!({ "column": "day", "condition": condition, "value": value, "color": "#FFF2CC" })).unwrap());
+    }
+    t.wb.save_presentation("visits", look).unwrap();
+    let xlsx = t.dir.path().join("r.xlsx");
+    t.wb.reader().unwrap().export_xlsx_report(&xlsx, &[], true).unwrap();
+    let sheet = part_of(&xlsx, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("operator=\"greaterThan\"") && sheet.contains("<formula>46357</formula>"), "{sheet}");
+    assert!(sheet.contains("type=\"expression\"") && sheet.contains("TEXT(A2,"), "{sheet}");
+}
+
+/// A table whose sheet holds cells beside it goes to `orders (table)`, and that is said.
+#[test]
+fn a_table_beside_cells_has_a_sheet_that_is_named_after_it() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("orders", "SELECT i AS id FROM range(3) r(i)").unwrap();
+    let home = t.wb.sheet_table("orders").unwrap().unwrap().sheet;
+    let path = t.dir.path().join("o.xlsx");
+    let export = |wb: &Workbook| wb.reader().unwrap().export_xlsx_report(&path, &[], true).unwrap();
+    let made = export(&t.wb);
+    assert_eq!(made.tables[0].sheet, "orders");
+    assert!(!made.notes.iter().any(|n| n.contains("its rows are in sheet")), "{:?}", made.notes);
+    t.wb.set_sheet_cells(home, &[sheet_input(2, 6, "7")]).unwrap();
+    let made = export(&t.wb);
+    assert_eq!(made.tables[0].sheet, "orders (table)");
+    // Said before the export too, with the same name.
+    let before = t.wb.reader().unwrap().export_notes(false).unwrap();
+    assert_eq!(before.tables[0].sheet, "orders (table)");
+    assert!(before.notes.iter().any(|n| n.tables && !n.lost && n.text.contains("its rows are in sheet \"orders (table)\"")), "{:?}", before.notes);
+    assert!(made.notes.contains(&"table orders: its rows are in sheet \"orders (table)\", because sheet \"orders\" holds the cells beside it".to_string()), "{:?}", made.notes);
+    let mut other = Workbook::open_in_memory().unwrap();
+    other.import_any(&path, None).unwrap();
+    assert_eq!(scalar(&other, "SELECT count(*) FROM orders"), json!(3));
 }

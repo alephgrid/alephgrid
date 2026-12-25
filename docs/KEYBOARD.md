@@ -122,7 +122,7 @@ Keys go to whatever has focus, in this order of precedence:
 
 | Command | Keys |
 |---|---|
-| Save and move down | Enter |
+| Save and move down | Enter. After Tab it goes to the column where the row of entries began; Shift+Enter does the same upwards |
 | Line break in the text | Alt+Enter (Option+Enter) |
 | Expand the formula bar | Mod+Shift+U |
 | Save and move right | Tab (accepts a suggestion first) |

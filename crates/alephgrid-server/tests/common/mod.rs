@@ -604,6 +604,7 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("table_totals", json!({"table":"t"})),
         ("pivot_create", json!({"sheet":0,"row":1,"column":80,"spec":{"source":{"from":"table","table":"t"},"rows":[{"column":"s"}],"values":[{"aggregate":"count"}]}})),
         ("sheet_pivots", json!({"sheet":0})),
+        ("table_uses", json!({"table":"t"})),
         ("pivot_columns", json!({"source":{"from":"table","table":"t"}})),
         ("pivot_items", json!({"source":{"from":"table","table":"t"},"column":"s"})),
         ("pivot_rows", json!({"sheet":0,"pivot":"p1","row":2,"column":81})),

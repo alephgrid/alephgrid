@@ -6,7 +6,7 @@ import { api, HttpError, stageUpload } from "./api";
 import { formatCount, formatValue, isNumericKind } from "./format";
 import { decimalsOf, plainFormat, plainText } from "./plainnumbers";
 import { icon } from "./icons";
-import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, UploadCreated } from "./types";
+import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, PreviewColumn, UploadCreated } from "./types";
 import { el, markInvalid } from "./ui";
 import { selectBox, type Select } from "./shell/dropdown";
 
@@ -45,6 +45,12 @@ export const TYPE_LABELS: Record<string, string> = {
   TIMESTAMPTZ: "Date and time with zone",
   TIME: "Time",
 };
+
+/** What the chosen type does to the values of a column that it changes. */
+function changeWords(c: PreviewColumn): string {
+  const { count, of_first, from, to } = c.changes!, one = count === 1;
+  return `${formatCount(count)} ${one ? "value" : "values"}${of_first ? ` in the first ${formatCount(of_first)} rows` : ""} would change as “${TYPE_LABELS[c.sql_type] ?? c.sql_type}”: ${from} becomes ${to}. Choose another type to keep ${one ? "it" : "them"}. `;
+}
 
 function kindOf(sqlType: string): Kind {
   const t = sqlType.toUpperCase();
@@ -126,6 +132,8 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     /** The first rows with the types the reader found: what the file says. */
     let asRead: FilePreview | null = null;
     const table = el("div", { class: "gd-preview", tabindex: "0", role: "region", "aria-label": "First rows" });
+    /** What the chosen types would change in the file's values. */
+    const changed = el("p", { class: "import-changes", role: "status" });
     const content: HTMLElement[] = [];
     /** What the reader is told about a CSV file, or which sheets of an Excel file to take. */
     let reading: Pick<ImportRequest, "delimiter" | "header" | "encoding" | "sheets" | "decimal"> = s.encoding ? { encoding: s.encoding } : {};
@@ -154,7 +162,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       const p = preview.preview;
       detail += ` · ${p.format} · ${formatCount(p.columns.length)} column${p.columns.length === 1 ? "" : "s"}`;
       nameInput = el("input", { name: "table", value: p.suggested_name.trim().replace(/[\s-]+/g, "_"), spellcheck: false, autocomplete: "off" }) as HTMLInputElement;
-      content.push(el("label", { class: "field gd-name" }, el("span", {}, "Table name"), nameInput, el("small", {}, "Used in formulas. Spaces and hyphens become _.")), table);
+      content.push(el("label", { class: "field gd-name" }, el("span", {}, "Table name"), nameInput, el("small", {}, "Used in formulas. Spaces and hyphens become _.")), changed, table);
       nameInput.addEventListener("change", () => { nameInput!.value = nameInput!.value.trim().replace(/[\s-]+/g, "_"); });
       if (p.format === "CSV") content.push(readingOptions());
       renderTable(p);
@@ -247,6 +255,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       table.replaceChildren(el("table", { class: "result-table" },
         el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.${rounded(p)}` : "This file has no rows, only columns."),
         el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
+      changed.replaceChildren(...p.columns.filter((c) => c.changes).map((c) => el("span", {}, el("strong", {}, `${c.name}: `), changeWords(c))));
       // The type controls moved into the new header: keep the keyboard where it was.
       if (focused) selects.get(focused)?.focus();
     }

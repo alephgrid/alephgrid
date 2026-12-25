@@ -328,6 +328,7 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "ColumnTotal[]" => conforms::<Vec<alephgrid_core::ColumnTotal>>(op, v),
         "PlacedPivot[]" => conforms::<Vec<alephgrid_core::PlacedPivot>>(op, v),
         "PlacedPivot" => conforms::<alephgrid_core::PlacedPivot>(op, v),
+        "TableUse" => conforms::<alephgrid_core::TableUse>(op, v),
         "PivotColumn[]" => conforms::<Vec<alephgrid_core::PivotColumn>>(op, v),
         "PivotItems" => conforms::<alephgrid_core::PivotItems>(op, v),
         "PivotRows" => conforms::<alephgrid_core::PivotRows>(op, v),
