@@ -116,6 +116,8 @@ mistakes; it is read from the tag, so it does not replace the settings.
    * builds the five binaries (DuckDB is compiled from source), runs a smoke
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
+   * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
+     last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest;
    * on Windows, also runs every Rust suite (`windows-compile`, then `windows`) and installs the npm
      package, the wheel and the zip (with `tools/install.ps1`) from the built files, on another
      machine (`release-windows-install`);
