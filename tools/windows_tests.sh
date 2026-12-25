@@ -2,11 +2,14 @@
 # Every Rust test suite on Windows, one at a time, to the end, then the output of those that
 # failed and a table of the results (the `windows` job in .circleci/config.yml).
 #
-#   bash tools/windows_tests.sh [deadline, in seconds since 1970]
+#   bash tools/windows_tests.sh [deadline, in seconds since 1970] [libraries|server]
+#
+# Without the second argument both parts run.
 #
 # After the deadline the remaining suites are listed as "not run", which also fails.
 set -uo pipefail
 deadline=${1:-9999999999}
+part=${2:-all}
 logs=windows-test-logs
 mkdir -p "$logs"
 failed=()
@@ -31,15 +34,15 @@ suite() {
 # Built as one workspace, as the tests were compiled: a crate alone gets other features, and
 # DuckDB would be compiled again.
 # Its output is not held back, so that a run cut short still says what failed.
-LIMIT=1800 suite libraries --workspace --lib --bins -- --nocapture
-for t in crates/alephgrid-server/tests/*.rs; do
+[ "$part" = server ] || LIMIT=1800 suite libraries --workspace --lib --bins -- --nocapture
+[ "$part" = libraries ] || for t in crates/alephgrid-server/tests/*.rs; do
   n=$(basename "$t" .rs)
   suite "$n" -p alephgrid-server --test "$n"
 done
 
 # How a connection ends depends on timing, and this test failed now and then: run it often.
 closing() { for _ in $(seq 15); do cargo test --locked -p alephgrid-server --test compute heartbeats_alone || return 1; done; }
-if closing >"$logs/closing.log" 2>&1; then rows+=("| closing, 15 times | ok | 15 | 0 | 0 | |"); else rows+=("| closing, 15 times | FAILED | | | | |"); failed+=(closing); fi
+if [ "$part" = libraries ]; then :; elif closing >"$logs/closing.log" 2>&1; then rows+=("| closing, 15 times | ok | 15 | 0 | 0 | |"); else rows+=("| closing, 15 times | FAILED | | | | |"); failed+=(closing); fi
 
 for n in ${failed[@]+"${failed[@]}"}; do
   [ -f "$logs/$n.log" ] || continue
