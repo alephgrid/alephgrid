@@ -162,28 +162,26 @@ test("new sheets and new workbooks get names that can be told apart", async ({ p
 });
 
 test("a formula never shows in its cell before its result", async ({ page }) => {
-  // The answer to the edit is held back, so that what the cell says meanwhile can be read.
-  let release = () => {};
+  // From the moment the formula is sent to be saved, the server's answers are held back, so that
+  // what the cell says meanwhile can be read.
+  let release = () => {}, sent = false;
   const held = new Promise<void>((ok) => { release = ok; });
-  let hold = false;
   await page.routeWebSocket(/\/ws\//, (ws) => {
     const up = ws.connectToServer();
-    ws.onMessage((m) => up.send(m));
-    up.onMessage(async (m) => { if (hold) await held; ws.send(m); });
+    ws.onMessage((m) => { if (String(m).includes('"op":"sheet_set"') && String(m).includes("=40+2")) sent = true; up.send(m); });
+    up.onMessage(async (m) => { if (sent) await held; ws.send(m); });
   });
   await setUp(page, "Formula", async (ws) => { await ws.call("sheet_create", { name: "S" }); await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 0, value: "7" }] }); });
   const cell = page.locator(".grid-host [role=gridcell][aria-selected=true]");
   await goToCell(page, "A1");
   await expect(cell).toContainText("7");
-  hold = true;
   await page.keyboard.type("=40+2");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowUp");
-  await expect(page.locator(".grid-host input, .grid-host textarea").first()).toBeHidden();
+  await expect.poll(() => sent).toBe(true);
   await expect(cell).toContainText("7");
   await expect(cell).not.toContainText("=40");
   release();
-  hold = false;
   await expect(cell).toContainText("42");
 });
 
