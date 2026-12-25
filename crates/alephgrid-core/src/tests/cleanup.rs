@@ -74,14 +74,24 @@ fn find_counts_matching_cells_and_walks_them_in_view_order() {
     // Sorted by id descending: rows 4, 3, 2, 1.
     let spec = ViewSpec { table: "t".into(), sort: vec![SortKey { column: "id".into(), desc: true }], ..Default::default() };
     let v = t.wb.open_view(spec).unwrap().view_id;
-    let r = t.wb.find_in_view(v, "north", false, 0, false, true).unwrap();
+    let r = t.wb.find_in_view(v, "north", false, 0, false, true, &FindWithin::default()).unwrap();
     // "North", "north" (note of 2), "north" (region of 4): three cells.
     assert_eq!(r.matches, Some(3));
     assert_eq!(r.hits, vec![FindHit { row: 0, columns: vec![1] }, FindHit { row: 2, columns: vec![2] }]);
-    let r = t.wb.find_in_view(v, "north", true, 1, false, false).unwrap();
+    let r = t.wb.find_in_view(v, "north", true, 1, false, false, &FindWithin::default()).unwrap();
     assert_eq!(r.matches, None);
     assert_eq!(r.hits, vec![FindHit { row: 2, columns: vec![2] }]);
-    let r = t.wb.find_in_view(v, "north", false, 2, true, false).unwrap();
+    let r = t.wb.find_in_view(v, "north", false, 2, true, false, &FindWithin::default()).unwrap();
     assert_eq!(r.hits, vec![FindHit { row: 2, columns: vec![2] }, FindHit { row: 0, columns: vec![1] }]);
-    assert_eq!(t.wb.find_in_view(v, "zzz", false, 0, false, true).unwrap().matches, Some(0));
+    // Kept to a column: what the others hold is told, not counted.
+    let region = FindWithin { columns: Some(vec!["region".into()]), rows: None };
+    let r = t.wb.find_in_view(v, "NORTH", false, 0, false, true, &region).unwrap();
+    assert_eq!((r.matches, r.hits.iter().map(|h| h.row).collect::<Vec<_>>()), (Some(2), vec![0, 3]));
+    assert_eq!(r.by_column.unwrap(), vec![ColumnMatches { column: "region".into(), matches: 2 }, ColumnMatches { column: "note".into(), matches: 1 }]);
+    // Kept to the second and third row, whatever row it starts from.
+    let rows = FindWithin { columns: None, rows: Some(ViewRows { start: 1, count: 2 }) };
+    let r = t.wb.find_in_view(v, "north", false, 0, false, true, &rows).unwrap();
+    assert_eq!((r.matches, r.hits), (Some(1), vec![FindHit { row: 2, columns: vec![2] }]));
+    assert!(t.wb.find_in_view(v, "north", false, 0, false, false, &FindWithin { columns: Some(vec!["gone".into()]), rows: None }).is_err());
+    assert_eq!(t.wb.find_in_view(v, "zzz", false, 0, false, true, &FindWithin::default()).unwrap().matches, Some(0));
 }

@@ -45,7 +45,7 @@
 .fc-sides > div:first-child { flex-direction: column; }
 .fc-sides > div:last-child { grid-column: 2; }
 .fc-side { width: 28px; height: 28px; min-width: 0; min-height: 0; }
-.fc-side[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
+.fc-side[aria-pressed="true"] { box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
 .fc-border .side-note { margin-left: 36px; }
 .dialog.cs-dialog { width: min(560px, 100%); }
 .cs-list { display: flex; flex-direction: column; gap: 12px; }

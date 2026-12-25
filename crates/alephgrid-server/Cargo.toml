@@ -75,6 +75,13 @@ bytes = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
 
+# Free disk space and memory size.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
 [dev-dependencies]
 base64 = "0.22"
 flate2 = "1"

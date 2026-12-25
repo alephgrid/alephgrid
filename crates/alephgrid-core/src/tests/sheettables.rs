@@ -138,6 +138,8 @@ fn a_new_table_and_its_sheet_are_one_change() {
     let people = home(&t.wb, "people");
     assert_eq!((people.sheet, people.source.kind, people.source.label.as_str()), (0, TableSourceKind::File, "people.csv"));
     assert!(!t.wb.undo_sheet_step(false).unwrap().changed, "sheet undo cannot take a table's sheet away");
+    let e = t.wb.undo_step(None, false).unwrap_err().to_string();
+    assert_eq!(e, "“import” cannot be undone: it made a table; delete the table instead");
 
     let before = fingerprint(&t.wb);
     faults::fail_next("commit");

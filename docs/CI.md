@@ -14,6 +14,8 @@ tier) refuses unlisted skips and forgiving test commands.
 | **pr** | `run_check = true` (`tools/ci.sh check`) | web type check and bundle; `cargo test --workspace` (protocol drift, authorization, reconnect, crash, backup/restore, disk-full on a tmpfs, property and fuzz targets at their per-change bounds); clippy with warnings as errors; licence notices up to date (`tools/licenses.py --check`); the test gate; browser journeys in Chromium |
 | **nightly** | the CircleCI schedule (below), or `run_nightly = true` (`tools/ci.sh nightly`; `run_full` still works) | everything in pr, plus browser journeys in Firefox and WebKit; the install check (`tools/release/smoke.sh` on the built binary: empty data directory, UI served, workbook created, CSV imported); 2,000-case property tests; fuzz targets up to 200,000 cases or 5 minutes each; every `alephgrid-server` test five times; targeted mutation testing (`tools/mutants.py`) |
 | **release** | `run_release = true`, `release_version`, on a tag (`tools/ci.sh release vX.Y.Z`) | every nightly job on the tagged commit, then binaries, SBOMs and the artifact check (`tools/release/verify.sh`); the draft release waits for all of them, then (after approval) GitHub release, Docker image, npm and PyPI; see [RELEASING.md](RELEASING.md) |
+| **windows** | `run_windows = true` (`tools/ci.sh windows`) | the native Windows port alone, on a Windows VM: client type check and bundle, build, smoke test (`tools/windows_smoke.py`), every Rust suite (`tools/windows_tests.sh`); the job stops at the first failing stage and after about an hour |
+| **windows-release** | `run_windows_release = true` (`tools/ci.sh windows-release`) | the Windows part of a release, on a branch: release build with the C++ runtime linked in, smoke tests, zip, SBOM, artifact check, then the npm package, the wheel and `tools/install.ps1` installed from the built files on another machine (`tools/release/windows_install.sh`); publishes nothing |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
 `long-props` (2,000-case property tests as four shards of 500 with nightly-changing seeds
@@ -103,6 +105,7 @@ Implemented is not the same as executed. As of 7 November 2026:
 |---|---|---|
 | pr (`check`) | yes | yes, the earlier `check` workflow on several PRs (9.16); not yet with the test gate and the fuzz targets added on 7 Nov |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
+| windows-release | yes (25 Dec) | yes, on 25 December 2026 (pipeline 172, without a cache) |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
 Run locally on 7 Nov: the test gate, `tools/mutants.py` (9 killed, 1 known survivor), the fuzz targets (64 cases each; then up to 5,000 cases

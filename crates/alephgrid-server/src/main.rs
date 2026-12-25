@@ -431,11 +431,11 @@ struct Cli {
     master_key_file: Option<std::path::PathBuf>,
 
     /// Keep the master key in the OS keychain (macOS keychain, or the Secret Service through
-    /// secret-tool on Linux) under SERVICE[/ACCOUNT]; made at first start.
+    /// secret-tool on Linux; not on Windows yet) under SERVICE[/ACCOUNT]; made at first start.
     #[arg(long, env = "ALEPHGRID_MASTER_KEY_KEYCHAIN", value_name = "SERVICE[/ACCOUNT]")]
     master_key_keychain: Option<String>,
 
-    /// Run this command (sh -c) at start; its first line is the master key in 64 hex
+    /// Run this command (sh -c; cmd /C on Windows) at start; its first line is the master key in 64 hex
     /// characters (Vault, 1Password, a hardware token).
     #[arg(long, env = "ALEPHGRID_MASTER_KEY_COMMAND", value_name = "CMD")]
     master_key_command: Option<String>,
@@ -698,14 +698,14 @@ async fn main() -> Result<()> {
             alephgrid_server::backup::write_keys(dest, &cli.data_dir.join(".control"), &master_key, &pass)?;
             println!("the backup holds the master and receipt keys, encrypted under your passphrase");
         }
-        println!("backed up {} workbook(s) to {}", m.workbooks.len(), dest.display());
+        println!("backed up {} to {}", alephgrid_core::words::counted(m.workbooks.len() as u64, "workbook"), dest.display());
         return Ok(());
     }
     if let Some(src) = &cli.restore_from {
         let pass = backup_passphrase(&cli)?;
         let with_keys = pass.is_some() && src.join(alephgrid_server::backup::KEYS_FILE).exists();
         let m = alephgrid_server::backup::restore_with_keys(src, &cli.data_dir, &master_key, pass.as_deref().map(|p| p.as_str()))?;
-        println!("restored {} workbook(s) into {}", m.workbooks.len(), cli.data_dir.display());
+        println!("restored {} into {}", alephgrid_core::words::counted(m.workbooks.len() as u64, "workbook"), cli.data_dir.display());
         if with_keys {
             println!("restored the master and receipt keys from the backup: sessions, tokens and agent connections keep working");
         } else if matches!(master_key, alephgrid_auth::KeySource::Default) {
@@ -824,7 +824,7 @@ async fn main() -> Result<()> {
                 alephgrid_server::realms::checkpoint_all();
                 s.checkpoint_all()
             });
-            tokio::spawn(async move {
+            let at_once = async move {
                 second.await;
                 tracing::warn!("second signal: exiting without waiting for running work (committed changes are safe)");
                 // `_exit`, not `exit`: running exit handlers and static destructors while
@@ -832,6 +832,17 @@ async fn main() -> Result<()> {
                 // it exit with 130. Committed changes are already on disk.
                 // SAFETY: `_exit` only ends the process.
                 unsafe { libc::_exit(130) }
+            };
+            #[cfg(not(windows))]
+            tokio::spawn(at_once);
+            // Windows ends the process itself, with a status of its own, when nobody listens
+            // for the event. A thread listens until the process is gone; a task would stop
+            // with the runtime, while the last work is still ending.
+            #[cfg(windows)]
+            std::thread::spawn(move || {
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+                    rt.block_on(at_once);
+                }
             });
             let _ = begun_tx.send(());
         });
@@ -1092,6 +1103,13 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
         use tokio::signal::unix::{signal, SignalKind};
         (signal(SignalKind::interrupt()).ok(), signal(SignalKind::terminate()).ok())
     };
+    // Ctrl-C, Ctrl-Break, closing the console window, and Windows shutting down. After the
+    // last two Windows ends the process itself within seconds; committed changes are safe.
+    #[cfg(windows)]
+    let (int, brk, close, down) = {
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_shutdown};
+        (ctrl_c().ok(), ctrl_break().ok(), ctrl_close().ok(), ctrl_shutdown().ok())
+    };
     async move {
         #[cfg(unix)]
         {
@@ -1108,7 +1126,28 @@ fn shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
                 _ = wait(term) => {},
             }
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            macro_rules! wait {
+                ($s:expr) => {
+                    async move {
+                        match $s {
+                            Some(mut s) => {
+                                s.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    }
+                };
+            }
+            tokio::select! {
+                _ = wait!(int) => {},
+                _ = wait!(brk) => {},
+                _ = wait!(close) => {},
+                _ = wait!(down) => {},
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = tokio::signal::ctrl_c().await;
         }
@@ -1170,7 +1209,7 @@ fn python_runtime_command() -> Result<()> {
     match cli.command {
         PythonRuntimeCommand::Create { python, wheels, requirements, dir } => {
             let m = alephgrid_server::python::create::create(&alephgrid_server::python::create::Options { python, wheels, requirements, dir: dir.clone() })?;
-            println!("Created Python runtime {} (Python {}, {} package(s)) in {}", m.id(), m.python, m.packages.len(), dir.display());
+            println!("Created Python runtime {} (Python {}, {}) in {}", m.id(), m.python, alephgrid_core::words::counted(m.packages.len() as u64, "package"), dir.display());
             for p in &m.packages {
                 println!("  {}=={} sha256:{}", p.name, p.version, p.sha256);
             }
@@ -1222,8 +1261,8 @@ struct McpCli {
     #[arg(long, env = "ALEPHGRID_AGENT_TOKEN", hide_env_values = true, required_unless_present = "serve")]
     token: Option<String>,
     /// Serve this data directory in-process instead (`alephgrid mcp --serve ./data`): starts
-    /// a local server on a free loopback port, gives this process a short-lived read+propose
-    /// agent connection, speaks MCP on stdin/stdout, and writes the page a person opens to
+    /// a local server on a free loopback port, gives this process the folder's own read+propose
+    /// agent connection (the same one each time, so a later session sees earlier waiting changes), speaks MCP on stdin/stdout, and writes the page a person opens to
     /// review changes to stderr. Nothing else is needed.
     #[arg(long, value_name = "DIR")]
     serve: Option<PathBuf>,
@@ -1244,10 +1283,15 @@ async fn mcp_command() -> Result<()> {
 /// `alephgrid mcp --serve DIR` (backlog E2.1). Logs go to stderr: stdout carries MCP.
 async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
     tracing_subscriber::fmt().with_writer(std::io::stderr).with_env_filter(tracing_subscriber::EnvFilter::new("warn")).try_init().ok();
+    #[cfg(windows)]
+    alephgrid_auth::private::create_dir(&std::fs::DirBuilder::new(), dir).with_context(|| format!("creating {}", dir.display()))?;
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut config = Config::new(dir.to_path_buf());
     config.auth = AuthConfig::default();
-    let state = AppState::new(config)?;
+    let state = AppState::new(config).map_err(|e| match e.downcast_ref::<alephgrid_server::state::DirInUse>() {
+        Some(_) => anyhow::anyhow!(alephgrid_server::mcp::serve_in_use(dir)),
+        None => e,
+    })?;
     let janitor = alephgrid_server::state::start_janitor(&state);
     let app = http::router(state.clone(), None);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1255,10 +1299,8 @@ async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
     });
-    // A connection for this process only: read and propose, one day, revoked on exit.
-    let space = state.auth.store.setting("default_space")?.context("the default space is missing")?;
-    let (id, secret) = (alephgrid_server::auth::random_id(), alephgrid_server::auth::secret());
-    state.auth.store.create_agent_scoped(&id, &state.auth.store.hash(&secret), "agent (mcp --serve)", &space, None, "local", alephgrid_server::auth::now_ms() + 86_400_000, &["read", "propose"])?;
+    // The folder's own connection: read and propose; its token lasts a day, or until exit.
+    let (id, token) = alephgrid_server::mcp::open_serve_connection(&state)?;
     if let Some(local) = &state.auth.local {
         local.record_address(&base)?;
         let page = local.launch_file(&base, "")?;
@@ -1267,9 +1309,8 @@ async fn serve_mcp(dir: &std::path::Path, open: bool) -> Result<()> {
             let _ = alephgrid_server::auth::local::open_in_browser(&page);
         }
     }
-    let token = format!("agc_{id}_{secret}");
     let result = alephgrid_server::mcp::stdio_bridge(&base, &token).await;
-    let _ = state.auth.store.revoke_agent(&id);
+    let _ = alephgrid_server::mcp::close_serve_connection(&state, &id);
     janitor.abort();
     server.abort();
     state.checkpoint_all();
@@ -1377,7 +1418,7 @@ fn keys_command() -> anyhow::Result<()> {
     }
     let control = cli.data_dir.join(".control");
     let r = alephgrid_server::auth::keys::rotate_master(&control, &key, compromise)?;
-    println!("rotated the master key: pepper version {}, {} sealed secret(s) kept, {} credential(s) ended", r.version, r.resealed, r.ended);
+    println!("rotated the master key: pepper version {}, {} kept, {} ended", r.version, alephgrid_core::words::counted(r.resealed as u64, "sealed secret"), alephgrid_core::words::counted(r.ended as u64, "credential"));
     if compromise {
         println!("a new workload identity key is made at the next start; trust policies that pin the old key id must be updated");
     }

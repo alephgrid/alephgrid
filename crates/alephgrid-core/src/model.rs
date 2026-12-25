@@ -287,7 +287,33 @@ pub struct FindResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub matches: Option<u64>,
+    /// With a count in a table's view: the columns that hold the text, also those that were not
+    /// looked in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub by_column: Option<Vec<ColumnMatches>>,
     pub hits: Vec<FindHit>,
+}
+
+/// How many cells of a column hold a text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ColumnMatches {
+    pub column: String,
+    pub matches: u64,
+}
+
+/// The part of a view to look in; all of it by default.
+#[derive(Debug, Clone, Default)]
+pub struct FindWithin {
+    pub columns: Option<Vec<String>>,
+    pub rows: Option<ViewRows>,
+}
+
+/// Rows `start` (from 0) to `start + count` of a view.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ViewRows {
+    pub start: u64,
+    pub count: u64,
 }
 
 /// One distinct value of a column and how many rows hold it.

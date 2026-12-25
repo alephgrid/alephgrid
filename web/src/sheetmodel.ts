@@ -7,6 +7,7 @@ import type { Rpc } from "./api";
 import { MAX_SHEET_ROWS, RowCache, SheetCache, type FetchRpc, type Region } from "./cache";
 import { columnLetter, isNumericKind, rawText } from "./format";
 import type { Cell, GridCell, GridTable, Pending } from "./grid";
+import { decimalsOf, plainFormat, plainText, type Decimals } from "./plainnumbers";
 import { cellColor, displayValue, emptyPresentation } from "./presentation";
 import type { CellValue, Column, DisplayFormat, DraftCell, Presentation, RowBlock, SheetInfo, SheetTableInfo, SourceDrafts, Validation } from "./protocol";
 
@@ -14,10 +15,6 @@ const MIN_ROWS = 1000;
 const MIN_COLS = 26;
 /** Default width of a column of ordinary cells, and of the one that offers "Add column". */
 export const COLUMN_WIDTH = 104;
-/** Columns of whole numbers that name something instead of counting it: "2,026" is no year. */
-export const NAMES_SOMETHING = /(^|[^a-z])(id|ids|key|year|yr|zip|zipcode|postcode|postal|code|phone|tel|fax|no|nr|num|number|sku|ean|isbn|pin)$/;
-/** The format a column of numbers has until someone picks one. */
-const plainNumber = (decimals: number): DisplayFormat => ({ kind: "number", decimals, locale: "en-US", timezone: "UTC" });
 export const ADD_COLUMN_WIDTH = 102;
 export const HEADER_ROW_HEIGHT = 28;
 /** What a header holds beside its name: the icon on the left, the caret on the right. */
@@ -73,7 +70,7 @@ export class TableArea {
   /** How many decimals each column of numbers shows, learned from its values (see `learn`), and
    *  the most it may show: settled by the first values seen, so that a column does not change
    *  its look when it is sorted or filtered. */
-  private decimals = new Map<string, { digits: number; most: number }>();
+  private decimals = new Map<string, Decimals>();
   /** Changes that wait to be sent to its source; null when it has none, or no write-back. */
   drafts: Drafts | null = null;
   private asked = 0;
@@ -153,29 +150,17 @@ export class TableArea {
   learn(r0: number, r1: number, c: number): void {
     const col = this.column(c);
     if (!col || col.kind !== "number" || this.presentation.formats[col.name]) return;
-    let known = this.decimals.get(col.name);
+    const known = this.decimals.get(col.name);
     if (known && known.digits >= known.most) return;
-    let digits = known?.digits ?? 0, small = true, seen = false;
-    for (let r = Math.max(1, r0); r <= Math.min(r1, this.lastRow); r++) {
-      const v = this.value(r, c);
-      if (v === null || v === undefined || typeof v === "boolean") continue;
-      const n = Number(v);
-      if (!Number.isFinite(n)) continue;
-      seen = true;
-      if (Math.abs(n) >= 1) small = false;
-      while (digits < 3 && Math.abs(Number(n.toFixed(digits)) - n) > Math.abs(n) * 1e-12) digits++;
-    }
-    if (!seen) return;
-    known = { digits, most: known?.most ?? (small ? 3 : 2) };
-    this.decimals.set(col.name, known);
+    const values: (CellValue | undefined)[] = [];
+    for (let r = Math.max(1, r0); r <= Math.min(r1, this.lastRow); r++) values.push(this.value(r, c));
+    const found = decimalsOf(values, known);
+    if (found) this.decimals.set(col.name, found);
   }
 
   /** How a column of numbers is written when nobody chose a format; undefined for others. */
   plainFormat(col: Column): DisplayFormat | undefined {
-    if (col.kind === "int") return NAMES_SOMETHING.test(col.name.toLowerCase()) ? undefined : plainNumber(0);
-    if (col.kind !== "number") return undefined;
-    const known = this.decimals.get(col.name);
-    return plainNumber(known ? Math.min(known.digits, known.most) : 0);
+    return plainFormat(col, this.decimals.get(col.name));
   }
 
   /** A value of a column as its cells show it. */
@@ -205,13 +190,6 @@ export class TableArea {
     // The new rows sit after the old last one; the next edit of them goes by record.
     if (first !== undefined) this.cache.learn(last, first, count, generation);
   }
-}
-
-/** A number as a column writes it by default: very large and very small ones keep their own form. */
-function plainText(v: CellValue, col: Column, f: DisplayFormat | undefined): string {
-  const n = Math.abs(Number(v));
-  if (!f || (n >= 1e15 && col.kind === "number") || (n !== 0 && n < 0.5 * 10 ** -f.decimals)) return displayValue(v, col);
-  return displayValue(v, col, f);
 }
 
 const EMPTY = (row_start: number, column_start: number): RowBlock => ({ row_start, rows: [], ids: [], column_start, truncated: false, generation: NaN });
@@ -343,11 +321,11 @@ export class SheetModel {
     const area = this.at(c);
     if (area) return this.tableCell(area, r, c);
     const cell = this.cells.cell(r, c);
-    if (!cell?.[0] && cell !== undefined && (this.cells.waits(r, c) || this.cells.expects(r, c))) return { text: "…", align: "left", stale: true, waiting: true };
+    if (cell?.[2]?.startsWith("=") && this.showsFormulas) return { text: this.notation(cell[2], r, c), align: "left", code: true };
+    if (!cell?.[0] && cell !== undefined && (this.cells.waits(r, c) || this.cells.expects(r, c))) return { text: "…", align: "right", stale: true, waiting: true };
     // A formula whose cells are still being worked out says 0, which nobody should read as a result.
     // The server marks every formula that reads one as waiting too.
     if (cell && this.cells.waits(r, c) && /^-?[$€£]?0([.,]0+)?%?$/.test(cell[0])) return { text: "…", align: cell[1], stale: true, waiting: true };
-    if (cell?.[2]?.startsWith("=") && this.showsFormulas) return { text: this.notation(cell[2], r, c), align: "left", code: true };
     if (cell) {
       const plain: GridCell = { text: cell[0], align: cell[1], ...(this.cells.waits(r, c) ? { stale: true } : {}) };
       return this.decorate && cell[0] ? this.decorate(r, c, plain) : plain;

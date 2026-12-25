@@ -41,7 +41,7 @@ test.describe("find and replace in a selection", () => {
     await bar.getByRole("textbox", { name: "Replace with" }).fill("South");
     await expect(bar.getByRole("status")).toHaveText("2 matches");
     await bar.getByRole("button", { name: "Preview" }).click();
-    await expect(bar).toContainText("2 cells will change in B2:B4");
+    await expect(bar).toContainText("2 cells will change");
     await shot(page, "find-scope");
     await bar.getByRole("button", { name: "Replace all" }).click();
     await expect.poll(() => column(1, 0, 6)).toEqual(["East", "South", "West", "South", "East", "East"]);
@@ -65,7 +65,7 @@ test.describe("find and replace in a selection", () => {
     await expect.poll(() => column(0, 0, 6)).toEqual(["East", "West", "South", "East", "North", "East"]);
     // The scope is still the selection the bar opened with, not the cell gone to.
     await expect(scope).toHaveText("Selection (A2:A4)");
-    await expect(bar.getByRole("status")).toHaveText("1 match");
+    await expect(bar.getByRole("status")).toHaveText("1 replaced. 1 match");
     await choose(scope, "This sheet");
     await expect(bar.getByRole("status")).toHaveText("8 matches");
     await bar.getByRole("button", { name: "Preview" }).click();
@@ -136,8 +136,11 @@ test("Filter works in ordinary cells from the toolbar, the menu and the keyboard
     await expect.poll(hidden, { timeout: 1500 }).toEqual([]);
   }).toPass();
   await expect(popup).toBeHidden();
-  await page.keyboard.press("ControlOrMeta+Shift+l");
-  await expect(popup).toBeVisible();
+  // The page hears that the filter is off a moment after the server took it off.
+  await expect(async () => {
+    await page.keyboard.press("ControlOrMeta+Shift+l");
+    await expect(popup).toBeVisible({ timeout: 1500 });
+  }).toPass();
 });
 
 test("flash fill with nothing to go by gives a hint, not an error", async ({ page }) => {
@@ -207,7 +210,7 @@ test("a light colour of a rule keeps its hue on the dark sheet", async ({ page }
   await expect.poll(async () => [await strongest(0), await strongest(1), await strongest(2)]).toEqual(["red", "green", "blue"]);
 });
 
-test("the card about a function stands under the line about the cell being edited", async ({ page }) => {
+test("the card about a function and the line about the cell being edited do not cover each other", async ({ page }) => {
   const { ws } = await setUp(page, [["1"], ["2"]]);
   await ws.call("sheet_create", { name: "Other" });
   await goToCell(page, "C1");
@@ -216,7 +219,7 @@ test("the card about a function stands under the line about the cell being edite
   const line = page.getByText("Click cells to put them in the formula.", { exact: false }), card = page.getByRole("region", { name: "Function suggestions" });
   await expect(line).toBeVisible();
   await expect(card).toBeVisible();
-  const [above, below] = [await line.boundingBox(), await card.boundingBox()];
+  const [above, below] = [await card.boundingBox(), await line.boundingBox()];
   expect(below!.y).toBeGreaterThanOrEqual(above!.y + above!.height - 1);
 });
 

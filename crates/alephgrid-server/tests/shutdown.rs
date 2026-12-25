@@ -35,7 +35,11 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
     // parallel tests and a TCP readiness probe can connect to the wrong child.
     args.extend(["--port", "0"]);
     args.extend(extra);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_alephgrid")).args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_alephgrid"));
+    // A process group of its own, so that `signal` reaches the server and not this test.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x200);
+    let mut child = cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -60,6 +64,16 @@ async fn spawn(data_dir: &std::path::Path, extra: &[&str]) -> Proc {
 }
 
 impl Proc {
+    /// Windows has no SIGTERM: a Ctrl-Break event is what another program can send there.
+    #[cfg(windows)]
+    fn signal(&self, _sig: &str) {
+        use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+        // SAFETY: takes two numbers; the id is of a process group this test started.
+        let ok = unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, self.child.id()) };
+        assert!(ok != 0, "{}", std::io::Error::last_os_error());
+    }
+
+    #[cfg(not(windows))]
     fn signal(&self, sig: &str) {
         let ok = Command::new("kill").args([sig, &self.child.id().to_string()]).status().unwrap().success();
         assert!(ok);
@@ -209,8 +223,13 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     let wb = create(&p, "twice").await;
     let mut ws = Ws::connect(p.addr, &wb).await;
     ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT 5 AS x" })).await;
-    // Something long is running, so the first signal starts a long drain.
-    ws.send("query", json!({ "sql": "SELECT sum(i) FROM range(100000000000) r(i)" })).await;
+    // Something long is running, so the first signal starts a long drain. An agent runs it:
+    // a query of this session would be stopped as soon as the shutdown ends the session, and
+    // the server could be gone before the second signal.
+    let agent: Value = p.http.post(format!("http://{}/api/agents", p.addr)).json(&json!({ "name": "long", "workbooks": [wb], "days": 1 })).send().await.unwrap().json().await.unwrap();
+    let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "run_query", "arguments": { "workbook": wb, "sql": "SELECT sum(i) FROM range(100000000000) r(i)" } } });
+    let long = p.http.post(format!("http://{}/mcp", p.addr)).bearer_auth(agent["secret"].as_str().unwrap()).json(&call);
+    tokio::spawn(async move { long.send().await.map(|r| r.status()) });
     let resources = format!("http://{}/api/admin/resources", p.addr);
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -224,6 +243,8 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     p.signal("-TERM");
     // Draining has begun once the session is told the workbook is closing.
     ws.event("workbook_closed").await.expect("closing announced");
+    // Long enough for a drain with nothing to wait for to be over.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     p.signal("-TERM");
     let started = Instant::now();
     let code = p.exit_code(Duration::from_secs(10)).await;

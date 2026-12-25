@@ -87,6 +87,7 @@ dependencies = [
  "slh-dsa",
  "subtle",
  "tempfile",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -163,6 +164,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ts-rs",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]

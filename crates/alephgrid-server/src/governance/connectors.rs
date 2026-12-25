@@ -705,9 +705,9 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
         }
     };
     let (lid, f, a) = (link.id.clone(), file.clone(), actor.to_string());
-    let (snap, high, rows) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows);
+    let (snap, high, rows, scheduled) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows, run.scheduled);
     let merged = run.merging(state, workbook, move |wb| {
-        let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: "full", snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows }, &a)?;
+        let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: "full", snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows, scheduled }, &a)?;
         Ok((out, wb.revision()?))
     })
     .await;

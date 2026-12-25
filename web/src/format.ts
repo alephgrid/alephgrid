@@ -1,3 +1,4 @@
+import type { SheetsExported } from "./protocol";
 import type { CellValue, Kind } from "./types";
 
 /** A person id as people read it; the local user of a server without sign-in is "the local user". */
@@ -97,6 +98,36 @@ export function bytes(n: number): string {
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 /** "1.2M", "35K": a count in compact notation. */
 export const formatCompact = (n: number): string => compact.format(n);
+
+/** "1 row", "1,234 rows": a count with its noun; `many` for a plural that is not an added s. */
+export const counted = (n: number, one: string, many = `${one}s`): string => `${formatCount(n)} ${n === 1 ? one : many}`;
+
+/** What a file of all sheets holds: the rows of the tables, and which tables were cut. */
+export function exportSays({ file_name, tables, rows_left_out }: SheetsExported): { text: string; cut: boolean } {
+  if (!tables.length) return { text: `Exported ${file_name}`, cut: false };
+  const said = `Exported ${counted(tables.reduce((n, t) => n + t.written, 0), "row")} of ${counted(tables.length, "table")} in ${file_name}.`;
+  if (!rows_left_out) return { text: said, cut: false };
+  const cut = tables.filter((t) => t.written < t.rows), more = cut.length - 3;
+  const which = cut.slice(0, 3).map((t) => `${t.table} has its first ${formatCount(t.written)} of ${formatCount(t.rows)} rows`).join("; ");
+  return { text: `${said} ${counted(rows_left_out, "row")} did not fit and ${rows_left_out === 1 ? "is" : "are"} not in the file: ${which}${more > 0 ? `; and ${counted(more, "more table")}` : ""}. CSV and Parquet exports hold every row.`, cut: true };
+}
+
+/** The name of a new sheet: "Sheet1", or the first number after it that is free ("Sheet 1" takes it too). */
+export function newSheetName(taken: string[]): string {
+  const have = new Set(taken.map((t) => t.toLowerCase().replace(/\s+/g, "")));
+  let n = 1;
+  while (have.has(`sheet${n}`)) n++;
+  return `Sheet${n}`;
+}
+
+/** `name`, or with the first free number after it: "Untitled workbook 2". */
+export function numberedName(name: string, taken: string[]): string {
+  const have = new Set(taken.map((t) => t.trim().toLowerCase()));
+  if (!have.has(name.toLowerCase())) return name;
+  let n = 2;
+  while (have.has(`${name} ${n}`.toLowerCase())) n++;
+  return `${name} ${n}`;
+}
 
 export function formatCount(n: number): string {
   return n.toLocaleString();

@@ -280,7 +280,7 @@ fn shape(conn: &Connection, e: &Entry, what: &str) -> Result<Shape> {
         let n = count(conn, &format!("SELECT count(*) FROM main.{b} b WHERE b.{c_} IS NOT NULL AND b.{ID} NOT IN (SELECT {ID} FROM main.{a})"))?;
         if n > 0 {
             let name = if is_gone(c) { gone_name(c) } else { c };
-            bail!(Conflict::moved(format!("{what}: column {name:?} was deleted since, and {n} row(s) to bring back had values in it")));
+            bail!(Conflict::moved(format!("{what}: column {name:?} was deleted since, and {} to bring back had values in it", crate::words::counted(n, "row"))));
         }
     }
     Ok(shape)
@@ -355,7 +355,7 @@ impl Workbook {
         if count(&self.conn, &format!("SELECT count(*) FROM main.{t} WHERE {condition}"))? > MAX_UNDO_ROWS {
             // Too large to keep, and too large to track who wrote what (provenance.rs).
             crate::provenance::forget(&self.conn, table)?;
-            self.block_step(format!("it changed more than {MAX_UNDO_ROWS} rows of {table:?}"));
+            self.block_step(format!("it changed more than {} rows of {table:?}", crate::words::grouped(MAX_UNDO_ROWS)));
             return Ok(None);
         }
         let before = side_table(self.txn_revision, "b");
@@ -380,7 +380,7 @@ impl Workbook {
         let t = ident(&table);
         let rows = count(&self.conn, &format!("SELECT (SELECT count(*) FROM main.{t} WHERE {condition}) + (SELECT count(*) FROM main.{})", ident(&before)))?;
         if twice || rows > 2 * MAX_UNDO_ROWS {
-            self.block_step(if twice { "it changed rows in two ways at once".to_string() } else { format!("it changed more than {MAX_UNDO_ROWS} rows of {table:?}") });
+            self.block_step(if twice { "it changed rows in two ways at once".to_string() } else { format!("it changed more than {} rows of {table:?}", crate::words::grouped(MAX_UNDO_ROWS)) });
             self.conn.execute(&format!("DELETE FROM _rf_undo WHERE revision = {revision}"), [])?;
             return drop_unused(&self.conn);
         }
@@ -399,7 +399,8 @@ impl Workbook {
 
     /// Take back (or put back) the step whose latest revision is `revision`, or without one the
     /// caller's own latest step that changed rows (`redo`: the one they undid last). `None`
-    /// when there is nothing to take back. See the module docs for what is refused.
+    /// when there is nothing to take back; an error when that step cannot be undone. See the
+    /// module docs for what is refused.
     pub fn undo_change(&mut self, revision: Option<u64>, redo: bool) -> Result<Option<UndoOutcome>> {
         self.mutating(if redo { "redo" } else { "undo" }, None, |wb| wb.undo_in_txn(revision, redo))
     }
@@ -408,8 +409,8 @@ impl Workbook {
         let (undone, out) = match revision {
             Some(r) => (r, self.flip_step(self.step_of_revision(r)?, None)?),
             None => {
-                let Some(next) = self.next_step(redo, Kinds::Rows)? else { return Ok(None) };
-                (next.last, self.flip_step(next.step, Some(redo))?)
+                let Some(found) = self.flip_next(redo, Kinds::Rows)? else { return Ok(None) };
+                found
             }
         };
         let table = out.table.or_else(|| out.tables.into_iter().next()).unwrap_or_default();
@@ -677,7 +678,7 @@ impl Workbook {
             &format!("SELECT count(*) FROM main.{a} a LEFT JOIN main.{t} t ON t.{ID} = a.{ID} WHERE {inserted} AND (t.{ID} IS NULL OR {differs})"),
         )?;
         if n > 0 {
-            problems.push(format!("{n} row(s) it added were changed or deleted"));
+            problems.push(format!("{} it added {} changed or deleted", crate::words::counted(n, "row"), crate::words::either(n, "was", "were")));
         }
         // Cells it set must still hold what it wrote.
         for (column, ids) in &e.cells {
@@ -695,18 +696,18 @@ impl Workbook {
                 ),
             )?;
             if n > 0 {
-                problems.push(format!("{n} cell(s) of {column:?} it set were changed or their rows deleted"));
+                problems.push(format!("{} of {column:?} it set {} changed or deleted with the row", crate::words::counted(n, "cell"), crate::words::either(n, "was", "were")));
             }
         }
         // Rows it deleted must still be gone, and their places in the order free.
         let deleted = format!("b.{ID} NOT IN (SELECT {ID} FROM main.{a})");
         let back = count(conn, &format!("SELECT count(*) FROM main.{b} b JOIN main.{t} t ON t.{ID} = b.{ID} WHERE {deleted}"))?;
         if back > 0 {
-            problems.push(format!("{back} row(s) it deleted are back"));
+            problems.push(format!("{} it deleted {} back", crate::words::counted(back, "row"), crate::words::either(back, "is", "are")));
         }
         let taken = count(conn, &format!("SELECT count(*) FROM main.{b} b JOIN main.{t} t ON t.{ORD} = b.{ORD} WHERE {deleted}"))?;
         if taken > 0 {
-            problems.push(format!("rows were inserted where {taken} row(s) it deleted were"));
+            problems.push(format!("rows were inserted where {} it deleted {}", crate::words::counted(taken, "row"), crate::words::either(taken, "was", "were")));
         }
         if !problems.is_empty() {
             bail!(Conflict::values(format!("{what}: since then {}; nothing was changed", problems.join(", "))));

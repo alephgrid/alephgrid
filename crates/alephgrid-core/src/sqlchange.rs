@@ -323,26 +323,8 @@ impl Workbook {
                 self.mutating("sql_change", None, |wb| {
                     let q = wb.db().expand_query(&checked)?;
                     let staged = wb.stage(&q.sql, q.lines_before, params)?;
-                    let pairs: Vec<(&Column, String)> = cols.iter().enumerate().map(|(i, c)| (c, format!("_rf_v{i}"))).collect();
-                    wb.check_conversions(&pairs, &staged)?;
-                    let assignments: Vec<String> =
-                        pairs.iter().map(|(c, v)| format!("{} = CAST(s.{v} AS {})", ident(&c.name), c.sql_type)).collect();
-                    let targets = format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})");
-                    wb.scope_rows(&table, &targets)?;
-                    let capture = wb.undo_begin(&table, &targets)?;
-                    let n = wb.conn.execute(
-                        &format!(
-                            "UPDATE main.{t} SET {} FROM temp.{STAGE} s WHERE main.{t}.{ID} = s._rf_target",
-                            assignments.join(", "),
-                            t = ident(&table)
-                        ),
-                        [],
-                    )?;
-                    crate::faults::check("sql_change")?;
-                    storage::update_table(&wb.conn, &table, None, None)?;
-                    wb.undo_finish(&table, capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
-                    wb.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;
-                    Ok(SqlChangeOutcome { table: table.clone(), kind: "update".into(), rows: n as u64 })
+                    let n = wb.update_staged(&table, &cols, &staged)?;
+                    Ok(SqlChangeOutcome { table: table.clone(), kind: "update".into(), rows: n })
                 })
             }
             Change::Delete { table, alias, cond } => {
@@ -375,7 +357,7 @@ impl Workbook {
 
     /// Target columns: the named ones, or every data column in order. Formula and internal
     /// columns cannot be written.
-    fn writable_columns(&self, table: &str, names: Option<&[String]>) -> Result<Vec<Column>> {
+    pub(crate) fn writable_columns(&self, table: &str, names: Option<&[String]>) -> Result<Vec<Column>> {
         let all = self.columns(table)?;
         let Some(names) = names else {
             return Ok(all.into_iter().filter(|c| !c.is_computed()).collect());
@@ -435,7 +417,7 @@ impl Workbook {
     }
 
     /// Run a checked, expanded SELECT once into the staging table; returns its columns.
-    fn stage(&mut self, select: &str, lines_before: usize, params: &[QueryParam]) -> Result<Vec<Column>> {
+    pub(crate) fn stage(&mut self, select: &str, lines_before: usize, params: &[QueryParam]) -> Result<Vec<Column>> {
         let sql = format!("CREATE OR REPLACE TEMP TABLE {STAGE} AS SELECT * FROM (\n{select}\n)");
         let mut stmt = self.conn.prepare(&sql).map_err(|e| user_error(e.into(), lines_before + 1))?;
         sqlpolicy::bind(&mut stmt, params)?;
@@ -463,6 +445,26 @@ impl Workbook {
             }
         }
         Ok(())
+    }
+
+    /// Set `cols` of the staged records (`_rf_target`) to the staged values (`_rf_v0`, …), and
+    /// drop the staging table. Returns how many records it changed.
+    pub(crate) fn update_staged(&mut self, table: &str, cols: &[Column], staged: &[Column]) -> Result<u64> {
+        let pairs: Vec<(&Column, String)> = cols.iter().enumerate().map(|(i, c)| (c, format!("_rf_v{i}"))).collect();
+        self.check_conversions(&pairs, staged)?;
+        let assignments: Vec<String> = pairs.iter().map(|(c, v)| format!("{} = CAST(s.{v} AS {})", ident(&c.name), c.sql_type)).collect();
+        let targets = format!("{ID} IN (SELECT _rf_target FROM temp.{STAGE})");
+        self.scope_rows(table, &targets)?;
+        let capture = self.undo_begin(table, &targets)?;
+        let n = self.conn.execute(
+            &format!("UPDATE main.{t} SET {} FROM temp.{STAGE} s WHERE main.{t}.{ID} = s._rf_target", assignments.join(", "), t = ident(table)),
+            [],
+        )?;
+        crate::faults::check("sql_change")?;
+        storage::update_table(&self.conn, table, None, None)?;
+        self.undo_finish(table, capture, &targets, cols.iter().map(|c| (c.name.clone(), None)).collect())?;
+        self.conn.execute_batch(&format!("DROP TABLE temp.{STAGE};"))?;
+        Ok(n as u64)
     }
 
     /// Append the staged rows after the last row, with new record ids and order keys.
