@@ -37,6 +37,10 @@ for t in crates/alephgrid-server/tests/*.rs; do
   suite "$n" -p alephgrid-server --test "$n"
 done
 
+# How a connection ends depends on timing, and this test failed now and then: run it often.
+closing() { for _ in $(seq 15); do cargo test --locked -p alephgrid-server --test compute heartbeats_alone || return 1; done; }
+if closing >"$logs/closing.log" 2>&1; then rows+=("| closing, 15 times | ok | 15 | 0 | 0 | |"); else rows+=("| closing, 15 times | FAILED | | | | |"); failed+=(closing); fi
+
 for n in ${failed[@]+"${failed[@]}"}; do
   [ -f "$logs/$n.log" ] || continue
   echo; echo "######## $n"
