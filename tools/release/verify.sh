@@ -5,8 +5,8 @@
 #   tools/release/verify.sh VERSION DIST [TARGET...]   (default: every release target)
 #
 # Fails unless DIST holds, for every release target, alephgrid-VERSION-TARGET.tar.gz
-# (.zip for Windows) with a matching .sha256, holding exactly the binary, LICENSE, NOTICE, THIRD-PARTY-NOTICES.md,
-# README.md and CHANGELOG.md in a folder of the same name, with the notices and licence
+# (.zip for Windows) with a matching .sha256, holding exactly the binary, LICENSE, NOTICE,
+# THIRD-PARTY-NOTICES.md, README.md and CHANGELOG.md in a folder of the same name, with the notices and licence
 # identical to this checkout's; a CycloneDX SBOM (.cdx.json, with a matching .sha256) for
 # every target and for the web bundle; and, on Linux x86_64, the x86_64 binary reports
 # VERSION.
