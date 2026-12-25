@@ -117,7 +117,8 @@ mistakes; it is read from the tag, so it does not replace the settings.
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
    * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
-     last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest;
+     last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest (measured without a
+     cache on 25 December 2026: 40 and 35 minutes);
    * on Windows, also runs every Rust suite (`windows-compile`, then `windows`) and installs the npm
      package, the wheel and the zip (with `tools/install.ps1`) from the built files, on another
      machine (`release-windows-install`);
