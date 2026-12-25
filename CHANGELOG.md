@@ -292,6 +292,9 @@ review did not cover the whole code.
 - A sheet name that is refused says the rule. A table whose name is refused keeps its old name.
 - Get data marks the values that do not fit a type you chose, says when decimals are rounded away, and
   shows the reason beside the button.
+- Replace changes the match it was pressed on, also when the selection moves before the server answers.
+- A sheet tab opens when it is pressed while the row of tabs changes. In Firefox the open tab keeps its
+  whole name when the totals arrive. The Solve button works at the first press in Safari.
 - Screen readers hear the formula suggestions, and why a button in the find bar is not available.
 - A tall menu no longer lets the page show through its last items.
 - Space ticks new checkboxes as soon as the message says that they were added.

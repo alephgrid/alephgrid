@@ -148,6 +148,21 @@ test("a summary beside a table is not written on the sheet opened while it was c
   ws.close();
 });
 
+test("a tab held down opens, also when the tabs change before it is let go", async ({ page }) => {
+  const wb = await server.createWorkbook("Held"), ws = await server.connect(wb);
+  for (const name of ["people", "pets"]) await ws.call("create_table_from_query", { name, sql: "SELECT 1 AS a" });
+  await page.goto(`${server.url}/w/${wb}`);
+  const pets = page.getByRole("tab", { name: "pets", exact: true });
+  await pets.hover();
+  await page.mouse.down();
+  await ws.call("sheet_create", { name: "Late" });
+  await page.waitForTimeout(700);
+  await page.mouse.up();
+  await expect(pets).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Late", exact: true })).toBeVisible();
+  ws.close();
+});
+
 test("Overwrite after a conflict changes the table that was edited, not the one open now", async ({ page }) => {
   const wb = await server.createWorkbook("Conflict"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "people", sql: "SELECT * FROM (VALUES ('Ann'), ('Bo')) v(name)" });

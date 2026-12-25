@@ -225,7 +225,8 @@ test("an Excel export says how many rows it holds and how many it left out", asy
   await expect(cut).toBeHidden();
   await choose(dialog.getByLabel("Include"), "Sheets and tables (each table as a sheet)");
   await dialog.getByRole("button", { name: "Export", exact: true }).click();
-  expect((await file).suggestedFilename()).toBe("Big export.xlsx");
+  // Playwright's WebKit writes the space of a file name as "_".
+  expect((await file).suggestedFilename()).toMatch(/^Big[ _]export\.xlsx$/);
   const said = page.locator(".toasts");
   await expect(said).toContainText(/Exported 2\d\d,\d{3} rows of 1 table in Big export\.xlsx\./);
   await expect(said).toContainText(/[\d,]+ rows did not fit and are not in the file: orders has its first 2\d\d,\d{3} of 260,000 rows\./);

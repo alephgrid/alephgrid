@@ -1881,6 +1881,7 @@ export class WorkbookScreen {
     // The totals beside the tabs take room from them when they arrive.
     this.tabsObserver = new ResizeObserver(() => this.showTab());
     this.tabsObserver.observe(this.tabsEl);
+    this.tabsEl.addEventListener("pointerdown", () => this.holdTabs());
     root.addEventListener("dragover", (e) => { e.preventDefault(); root.classList.add("dropping"); });
     root.addEventListener("dragleave", (e) => { if (e.target === root) root.classList.remove("dropping"); });
     root.addEventListener("drop", (e) => {
@@ -2402,7 +2403,22 @@ export class WorkbookScreen {
     } catch (e) { toastError(e); }
   }
 
+  /** A tab is held down: the row is made again once it is let go, or the press would be lost. */
+  private tabHeld = false;
+  private tabsOld = false;
+  private holdTabs(): void {
+    this.tabHeld = true;
+    const free = () => {
+      for (const end of ["pointerup", "pointercancel"]) window.removeEventListener(end, free, true);
+      // The click comes right after the pointer goes up.
+      setTimeout(() => { this.tabHeld = false; if (this.tabsOld) this.renderTabs(); });
+    };
+    for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, free, true);
+  }
+
   private renderTabs(): void {
+    this.tabsOld = this.tabHeld;
+    if (this.tabHeld) return;
     const tabs = this.sheets.map((s) => {
       const on = this.active?.id === s.id;
       return el("button", {
