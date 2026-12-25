@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Start a built alephgrid.exe on an empty data folder, import a small CSV over HTTP, read it
-back, and stop the server with Ctrl-Break (.github/workflows/windows.yml).
+back, and stop the server with Ctrl-Break (the `windows` job in .circleci/config.yml).
 
     python tools/windows_smoke.py target/debug/alephgrid.exe
 """
