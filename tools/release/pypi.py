@@ -3,9 +3,9 @@
 
     python3 tools/release/pypi.py VERSION DIST OUT [--target TRIPLE ...]
 
-DIST holds alephgrid-VERSION-<target>.tar.gz, or .zip for Windows (tools/release/package.sh). OUT receives one
-binary-only wheel per target, alephgrid-<pep440 version>-py3-none-<platform>.whl, holding the
-binary as alephgrid-<v>.data/scripts/alephgrid, so `pip install alephgrid`, `pipx install
+DIST holds alephgrid-VERSION-<target>.tar.gz, or .zip for Windows (tools/release/package.sh).
+OUT receives one binary-only wheel per target, alephgrid-<pep440 version>-py3-none-<platform>.whl,
+holding the binary as alephgrid-<v>.data/scripts/alephgrid (alephgrid.exe for Windows), so `pip install alephgrid`, `pipx install
 alephgrid` and `uvx alephgrid` put the same `alephgrid` command on the PATH. No sdist: there is
 nothing to build from source on the installing machine.
 
