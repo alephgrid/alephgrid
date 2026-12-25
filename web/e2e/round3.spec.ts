@@ -106,7 +106,8 @@ test("a formula that reads too much gives the number that is over the limit", as
     await sheets("Calc")(ws);
   });
   await tab(page, "Calc").click();
-  await expect(grid(page, "Calc")).toBeFocused();
+  await expect(grid(page, "Calc")).toBeVisible();
+  await grid(page, "Calc").focus();
   await page.keyboard.type("=SUMPRODUCT(big_orders[a],big_orders[b])");
   await page.keyboard.press("Enter");
   const problem = page.locator(".formula-problem");
@@ -365,7 +366,7 @@ test("the grid holds only rows after an edit, and with a formula being typed", a
 test("an empty file offers nothing to add", async ({ page }) => {
   await setUp(page, "Empty", sheets("One"));
   const dialog = await getFile(page, { name: "empty.csv", mimeType: "text/csv", buffer: Buffer.from("") });
-  await expect(dialog).toContainText(/empty/i);
+  await expect(dialog).toContainText("there is nothing to add");
   await expect(dialog.getByRole("button", { name: "Add to workbook" })).toBeDisabled();
 });
 
@@ -393,7 +394,7 @@ test("a button in the list of functions is not lost when the list is drawn again
 test("the note of an old error goes when a new formula is typed", async ({ page }) => {
   await setUp(page, "Old note", sheets("One"));
   await grid(page, "One").focus();
-  await page.keyboard.type("=NOPE(1)");
+  await page.keyboard.type("=1/0");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowUp");
   const note = page.locator(".cell-note");

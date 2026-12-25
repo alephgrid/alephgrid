@@ -3866,9 +3866,10 @@ export class WorkbookScreen {
     if (!this.active || this.here()) { this.cellNoteKey = ""; ++this.cellNoteSeq; this.cellNote.hidden = true; return; }
     const { r, c } = this.grid.active;
     const sheet = this.active.index;
-    const key = `${sheet}:${r}:${c}`;
-    if (!selectionChanged && key === this.cellNoteKey) return;
     const cell = this.model.cells.cell(r, c);
+    // With what the cell shows: the result of a formula can come after the cell was selected.
+    const key = `${sheet}:${r}:${c}:${cell?.[0]}`;
+    if (!selectionChanged && key === this.cellNoteKey) return;
     if (selectionChanged || cell !== undefined) {
       this.cellNoteKey = cell === undefined ? "" : key;
       ++this.cellNoteSeq;
