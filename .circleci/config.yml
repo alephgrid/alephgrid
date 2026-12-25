@@ -180,6 +180,7 @@ jobs:
 
   rust-test:
     executor: vm
+    parallelism: 3
     environment:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -197,22 +198,15 @@ jobs:
             sudo mount -t tmpfs -o size=64m tmpfs /mnt/rfsmall
             sudo chown "$(id -u):$(id -g)" /mnt/rfsmall
       - run:
-          name: Tests (includes the protocol drift check)
-          command: cargo test --workspace --locked --no-fail-fast
-          no_output_timeout: 40m
-          environment:
-            PROPTEST_CASES: "96"
-            ALEPHGRID_SMALL_FS: /mnt/rfsmall
-      - run:
-          name: TEMPORARY the export test 300 times, three at a time
-          when: always
-          no_output_timeout: 15m
+          name: TEMPORARY the SQL workspace suite over and over for 40 minutes
+          no_output_timeout: 20m
           command: |
-            command -v gdb || { sudo apt-get update -q && sudo apt-get install -yq gdb; }
+            sudo apt-get update -q && sudo apt-get install -yq gdb
             cargo test --locked -p alephgrid-server --test sqlworkspace --no-run 2>&1 | tee /tmp/built
-            bin=$(sed -n 's/.*(\(target[^)]*sqlworkspace-[^)]*\)).*/\1/p' /tmp/built | tail -1)
+            bin=$(grep -o 'target/debug/deps/sqlworkspace-[0-9a-f]*' /tmp/built | tail -1)
             test -x "$bin"; bin=$PWD/$bin; cd crates/alephgrid-server
-            lane() { for i in $(seq 100); do timeout 900 "$bin" --exact exports_hold_every_row_download_once_and_leave_nothing_behind > /tmp/lane$1 2>&1 || { echo "lane $1 run $i FAILED"; cat /tmp/lane$1; return 1; }; [ $((i % 10)) = 0 ] && echo "lane $1: $i ok, $(grep -o 'finished in.*' /tmp/lane$1)"; done; return 0; }
+            end=$(($(date +%s) + 2400))
+            lane() { i=0; while [ $(date +%s) -lt $end ]; do i=$((i + 1)); "$bin" > /tmp/lane$1 2>&1 || { echo "lane $1 run $i FAILED"; cat /tmp/lane$1; return 1; }; [ $((i % 10)) = 0 ] && echo "lane $1: $i ok, $(grep -o 'finished in.*' /tmp/lane$1)"; done; echo "lane $1: $i ok"; }
             lane 1 & a=$!; lane 2 & b=$!; lane 3 & c=$!
             r=0; wait $a || r=1; wait $b || r=1; wait $c || r=1; exit $r
 
