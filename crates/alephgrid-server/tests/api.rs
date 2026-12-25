@@ -319,6 +319,8 @@ fn check_result(op: &str, ty: &str, v: &Value) {
         "SavedAnalysis" => conforms::<alephgrid_core::SavedAnalysis>(op,v),
         "SavedAnalysis[]" => conforms::<Vec<alephgrid_core::SavedAnalysis>>(op,v),
         "ReplacePreview" => conforms::<alephgrid_core::ReplacePreview>(op,v),
+        "SheetReplacePreview" => conforms::<alephgrid_core::SheetReplacePreview>(op,v),
+        "ExportNotes" => conforms::<alephgrid_core::ExportNotes>(op,v),
         "ReplaceOutcome" => conforms::<alephgrid_core::ReplaceOutcome>(op,v),
         "Presentation" => conforms::<alephgrid_core::Presentation>(op,v),
         "ColumnRuleValue[]" => conforms::<Vec<alephgrid_core::ColumnRuleValue>>(op, v),
