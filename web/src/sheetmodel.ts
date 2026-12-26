@@ -227,7 +227,7 @@ export class SheetModel {
     this.tables = (info?.tables ?? []).map((t) => new TableArea(t, () => this.info?.index ?? 0, this.rpc, this.hooks));
     this.grown = { rows: 0, columns: 0 };
     this.layout();
-    this.cells.reset(info?.index ?? 0, this.cols.length);
+    this.cells.reset(info?.id ?? -1, info?.index ?? 0, this.cols.length);
   }
 
   /** The open sheet as the server describes it now. Replies about one sheet leave `tables` out. */
@@ -365,7 +365,8 @@ export class SheetModel {
     const record = area.drafts && area.isRecord(r) ? area.record(r - 1) : undefined;
     const mark = record === undefined ? undefined : area.drafts!.mark(record, col.name);
     const blank: GridCell = { text: "", align, owned: true, field: col.name, computed: !!col.formula && area.isRecord(r), ...(r % 2 === 0 && area.isRecord(r) && area.presentation.style?.endsWith("banded") ? { band: true } : {}), ...mark };
-    if (!area.isRecord(r)) return blank;
+    // A record that is being added is not one yet.
+    if (!area.isRecord(r) && !area.cache.pending(r - 1, c - area.c0)) return blank;
     const v = area.value(r, c);
     if (v === undefined) return { ...blank, loading: true };
     if (v === null) return blank;
@@ -385,7 +386,7 @@ export class SheetModel {
       if (r === 0) return area.column(c)!.name;
       const formula = area.isRecord(r) ? area.column(c)!.formula : undefined;
       if (formula) return formula.startsWith("=") ? formula : `=${formula}`;
-      const v = area.isRecord(r) ? area.value(r, c) : undefined;
+      const v = area.isRecord(r) || this.pending(r, c) ? area.value(r, c) : undefined;
       return v === undefined ? "" : rawText(v);
     }
     const cell = this.cells.cell(r, c);
@@ -399,6 +400,18 @@ export class SheetModel {
     if (area) return area.isRecord(r) ? area.value(r, c) : undefined;
     const cell = this.cells.cell(r, c);
     return cell === undefined ? undefined : cell === null ? "" : cell[2] ?? cell[0];
+  }
+
+  /** Whether an entry of this client in the cell is still being saved. */
+  pending(r: number, c: number): boolean {
+    const area = this.at(c);
+    return area ? area.cache.pending(r - 1, c - area.c0) : this.cells.pending(r, c);
+  }
+
+  /** Whether what the cell holds is known: it was read, or this client wrote it. */
+  known(r: number, c: number): boolean {
+    const area = this.at(c);
+    return area ? r === 0 || !area.isRecord(r) || !!area.column(c)!.formula || area.value(r, c) !== undefined : this.cells.cell(r, c) !== undefined;
   }
 
   /** The last used row and column, a Table's records included. */

@@ -641,6 +641,7 @@ textarea.inked { color: transparent !important; caret-color: var(--text); }
 .over-note .btn { flex: none; }
 .entry-refused { flex-wrap: wrap; border-color: var(--danger); }
 .entry-refused > span { flex: 1 1 200px; min-width: 0; overflow-wrap: anywhere; }
+.entry-refused > .entry-key { flex: none; font-size: 12px; color: var(--muted); }
 .entry-refused > .icon { flex: none; color: var(--danger); }
 .cell-note { flex: 0 1 auto; align-self: center; min-width: 0; max-width: 45%; margin: 0 8px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cell-note[hidden] { display: none; }

@@ -37,8 +37,11 @@ test("F.12: a list rule becomes a dropdown and refuses other values; dedupe make
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowRight"); await page.keyboard.press("ArrowRight");
   // Alt+Down lists the allowed values; another one typed is refused.
-  await page.keyboard.press("Alt+ArrowDown");
-  await expect(page.getByRole("option")).toHaveText(["gold", "silver"]);
+  // The rule is read after the sheet is shown; until then the keys open the column's filter.
+  await expect(async () => {
+    await page.keyboard.press("Alt+ArrowDown");
+    try { await expect(page.getByRole("option")).toHaveText(["gold", "silver"], { timeout: 1000 }); } catch (e) { await page.keyboard.press("Escape"); throw e; }
+  }).toPass();
   await page.keyboard.press("Escape");
   await page.keyboard.type("platinum");
   await page.keyboard.press("Enter");

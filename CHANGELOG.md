@@ -356,8 +356,21 @@ review did not cover the whole code.
   Shift+Tab or a click the bar shows the next cell at once. Until the entry was saved it held the last
   text, and what was typed quickly in the bar was added to it.
 - A slow save of your own no longer says that someone else changed the cell.
-- What you type before a new sheet, a copy of a sheet or a new table is there is entered nowhere, and a
-  message says what it was.
+- What you type before a new sheet or a copy of a sheet is there is the start of an entry in it. The first
+  letters were lost. When you also press Enter, an arrow or a shortcut in that time, or while a new table is
+  being made, it is entered nowhere, and a message says what it was.
+- An entry that is still being saved is shown when you come back to its sheet, and the next edit of the cell
+  starts from it. The cell looked empty, and the next edit replaced the entry.
+- F2, a double click and a click in the formula bar right after a sheet is opened wait for what the cell
+  holds. The edit started empty, and replaced it.
+- F2 puts the caret at the end of the text. It selected the text, so the next letter replaced it.
+- When somebody deletes or hides the sheet you are on, a message names it and says which sheet you are on now.
+- When somebody moves your sheet while entries are being saved, they are saved there. When rows, columns or
+  cells were added, deleted or moved meanwhile, each entry is kept in a note with its place.
+- The note of an entry that was refused can be reached from the cells with F6, and says so.
+- Quick undos after quick entries in cells with a rule take back all of them. An undo could get ahead of an
+  entry.
+- Typing over cells you just pasted no longer says that someone else changed them.
 - Hiding the open sheet opens the one beside it. Its cells stayed on the screen, and nothing could be typed.
 - The tab of a formula's own sheet leads back to it, and the formula goes on. It was saved as it was, and
   what you typed next replaced it.

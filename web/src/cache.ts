@@ -26,28 +26,33 @@ export interface FetchRpc {
  * cell would be checked against it and refused as if someone else had changed the cell.
  */
 class OwnWrites<V> {
-  private map = new Map<string, { value: V; until: number; sent: number }>();
-  write(key: string, value: V): void {
+  /** `sent`: what is on its way, oldest first. `truth`: what the server has as far as this client
+   *  knows, which is not `value` while that is on its way; undefined when it cannot be told. */
+  private map = new Map<string, { value: V; until: number; sent: V[]; truth: V | undefined; saved: boolean }>();
+  /** `base`: what the server had when the cell is written for the first time. */
+  write(key: string, value: V, base?: V): void {
     // An earlier write of the cell may still be on its way: its answer is not this one's.
-    this.map.set(key, { value, until: Infinity, sent: (this.map.get(key)?.sent ?? 0) + 1 });
+    const e = this.map.get(key), waits = !!e?.sent.length;
+    this.map.set(key, { value, until: Infinity, sent: [...(e?.sent ?? []), value], truth: waits ? e!.truth : base, saved: waits && e!.saved });
   }
-  waits(key: string): boolean { return !!this.map.get(key)?.sent; }
-  /** One write of the cell was answered: whether that was the last one on its way. */
-  private answered(key: string): boolean {
-    const e = this.map.get(key);
-    if (e && e.sent > 0) e.sent--;
-    return !e?.sent;
-  }
-  /** The writes committed: blocks whose load started at `generation` or later show them. */
-  committed(keys: string[], generation: number): void {
+  waits(key: string): boolean { return !!this.map.get(key)?.sent.length; }
+  truth(key: string): V | undefined { return this.map.get(key)?.truth; }
+  /** The oldest write of each cell was answered. Blocks whose load started at `generation` or
+   *  later show the ones that were saved. */
+  answered(keys: string[], ok: boolean, generation: number): void {
     for (const k of keys) {
-      const last = this.answered(k), e = this.map.get(k);
-      if (e && last) e.until = Math.min(e.until, generation);
+      const e = this.map.get(k);
+      if (!e?.sent.length) continue;
+      const value = e.sent.shift()!;
+      if (ok) { e.truth = value; e.saved = true; }
+      if (e.sent.length) continue;
+      if (!e.saved) { this.map.delete(k); continue; }
+      e.value = e.truth!;
+      e.until = generation;
     }
   }
-  drop(keys: string[]): void {
-    for (const k of keys) if (this.answered(k)) this.map.delete(k);
-  }
+  /** Keep only what is still on its way. */
+  forget(): void { for (const [k, e] of this.map) if (!e.sent.length) this.map.delete(k); }
   clear(): void {
     this.map.clear();
   }
@@ -333,8 +338,7 @@ export class RowCache extends BlockCache<RowsBlock> {
 
   /** Edits of these cells were saved (refresh first) or refused (`ok` false). */
   settled(cells: string[], ok: boolean): void {
-    if (ok) this.own.committed(cells, this.generation);
-    else this.own.drop(cells);
+    this.own.answered(cells, ok, this.generation);
     for (const k of cells) {
       if (this.own.waits(k)) continue;
       const was = this.replaced.get(k);
@@ -403,10 +407,14 @@ export class RowCache extends BlockCache<RowsBlock> {
     this.own.clear();
   }
 
+  /** Whether an edit of the cell is still on its way, and what the server has then. */
+  pending(r: number, c: number): boolean { return this.own.waits(cellKey(r, c)); }
+  truth(r: number, c: number): CellValue | undefined { return this.own.truth(cellKey(r, c)); }
+
   /** Optimistically show an edit before the server confirms it. */
-  patch(r: number, c: number, value: CellValue): void {
+  patch(r: number, c: number, value: CellValue, base?: CellValue): void {
     const key = cellKey(r, c);
-    this.own.write(key, value);
+    this.own.write(key, value, base);
     const block = this.blockAt(r, c);
     const row = block?.rows[r % ROW_BLOCK];
     if (!block || !row) return;
@@ -469,6 +477,9 @@ const isFormula = (value: string) => /^=./s.test(value);
 
 /** Block cache for a sheet's ordinary cells (display values, alignment, formula text, formats). */
 export class SheetCache extends BlockCache<CellsBlock> {
+  /** By the id of the sheet: an entry that is still being saved is shown when its sheet is opened
+   *  again, and is what the next edit of its cell starts from. */
+  private owns = new Map<number, OwnWrites<string>>();
   private own = new OwnWrites<string>();
   sheet = 0;
 
@@ -487,17 +498,8 @@ export class SheetCache extends BlockCache<CellsBlock> {
     return this.draft(r, c) !== undefined || (this.blockAt(r, c)?.waiting.has(cellKey(r, c)) ?? false);
   }
 
-  private checking: { key: string; formula: string } | null = null;
-  /** A formula typed in this cell is checked before it is sent (null: the check is over). */
-  check(r: number, c: number, formula: string | null): void { this.checking = formula === null ? null : { key: cellKey(r, c), formula }; }
-
-  /** The formula a person entered in a cell, until its result is read. */
-  draft(r: number, c: number): string | undefined {
-    return this.checking?.key === cellKey(r, c) ? this.checking.formula : this.formulaSent(r, c);
-  }
-
   /** The formula this client sent for a cell, until its result is read. */
-  private formulaSent(r: number, c: number): string | undefined {
+  draft(r: number, c: number): string | undefined {
     const own = this.own.get(cellKey(r, c), this.blockAt(r, c)?.loadedAt);
     return own !== undefined && isFormula(own) ? own : undefined;
   }
@@ -522,20 +524,17 @@ export class SheetCache extends BlockCache<CellsBlock> {
     return isFormula(own) ? [read?.[0] ?? "", read?.[1] ?? "left", own] : typed(own);
   }
 
-  /** Edits of these cells were saved (refresh first) or refused (`ok` false). */
-  settled(cells: string[], ok: boolean): void {
-    if (ok) this.own.committed(cells, this.generation);
-    else this.own.drop(cells);
-    for (const k of cells) {
-      if (this.own.waits(k)) continue;
-      const was = this.replaced.get(k);
-      this.replaced.delete(k);
-      // Refused: what was there is shown at once, and is what the next edit starts from.
-      if (!ok) was?.();
-    }
+  /** Edits of these cells of sheet `id` were saved (refresh first) or refused (`ok` false). */
+  settled(id: number, cells: string[], ok: boolean): void { this.owns.get(id)?.answered(cells, ok, this.generation); }
+
+  /** Whether an entry in the cell is still on its way, and what the server has then. */
+  pending(r: number, c: number): boolean { return this.own.waits(cellKey(r, c)); }
+  truth(id: number, r: number, c: number): string | undefined { return this.owns.get(id)?.truth(cellKey(r, c)); }
+  /** What was read for the cell, whatever this client wrote since. */
+  loaded(r: number, c: number): string | undefined {
+    const block = this.blockAt(r, c), cell = block?.rows[r % ROW_BLOCK]?.[c % COL_BLOCK];
+    return block && (cell ? cell[2] ?? cell[0] : "");
   }
-  /** How to put back what stood in a loaded cell before this client's unsaved value. */
-  private replaced = new Map<string, () => void>();
 
   /** Layouts of the rows [r0, r1] on screen; see `RowCache.generations`. */
   layoutsIn(r0: number, r1: number): Set<number> {
@@ -547,11 +546,12 @@ export class SheetCache extends BlockCache<CellsBlock> {
     return out;
   }
 
-  reset(sheet: number, columns: number): void {
+  reset(id: number, sheet: number, columns: number): void {
     this.sheet = sheet;
     this.columns = columns;
-    this.checking = null;
-    this.own.clear();
+    for (const own of this.owns.values()) own.forget();
+    this.own = this.owns.get(id) ?? new OwnWrites();
+    this.owns.set(id, this.own);
     this.clear();
   }
 
@@ -575,15 +575,8 @@ export class SheetCache extends BlockCache<CellsBlock> {
     return f.from(r, c);
   }
 
-  patch(r: number, c: number, value: string): void {
-    const before = this.cell(r, c), key = cellKey(r, c);
-    this.own.write(key, value);
-    const block = this.blockAt(r, c);
-    if (!block) return;
-    const row = block.rows[r % ROW_BLOCK] ??= [], was = row[c % COL_BLOCK];
-    if (!this.replaced.has(key)) this.replaced.set(key, () => { if (this.blockAt(r, c) === block) row[c % COL_BLOCK] = was; });
-    row[c % COL_BLOCK] = isFormula(value) ? [before?.[0] ?? "", before?.[1] ?? "left", value] : typed(value);
-  }
+  /** Show an edit before the server confirms it. `base`: what the cell had. */
+  patch(r: number, c: number, value: string, base?: string): void { this.own.write(cellKey(r, c), value, base); }
 
   protected async read(_k: number, rb: number, cb: number, loadedAt: number, used: number, live: () => boolean): Promise<CellsBlock | null> {
     const res = await this.rpc.call("sheet_fetch", {

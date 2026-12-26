@@ -411,6 +411,8 @@ export class Rpc {
   made = 0;
   /** Revisions announced so far; a skip makes the client refresh (see `RevisionTracker`). */
   readonly revisions = new RevisionTracker();
+  /** The revision the workbook was at when this connection began. */
+  greeting = 0;
   private greeted = false;
   onEvent: (e: ServerEvent) => void = () => {};
   onStatus: (s: "connecting" | "open" | "closed") => void = () => {};
@@ -649,6 +651,7 @@ export class Rpc {
         this.session = msg.session;
         // A reconnect refreshes everything anyway (`onReconnect`); the first hello starts the count.
         this.revisions.hello(msg.revision);
+        this.greeting = msg.revision;
         this.greeted = true;
       }
       let gap = false;

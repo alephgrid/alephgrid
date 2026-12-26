@@ -226,6 +226,8 @@ test("an entry of the formula bar that is refused is there again with its reason
   await tab(page, "Calc").click();
   await expect(grid(page, "Calc")).toBeFocused();
   await bar(page).fill("=SUM(A1:A2)+*2");
+  // The bar waits for what the cell of the sheet just opened holds.
+  await expect(bar(page)).toHaveValue("=SUM(A1:A2)+*2");
   await pressCell(page, 3, 6);
   await expect(problem).toBeVisible();
   await expect(bar(page)).toHaveValue("=SUM(A1:A2)+*2");

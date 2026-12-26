@@ -133,7 +133,10 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 /** `from`: the cells of this workbook that the value was copied from. */
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
-  typed?: boolean };
+  typed?: boolean;
+  /** The value it is checked against is not `base`: the cell showed an entry of ours that was
+   *  still being saved, an Undo was not on screen yet, or a paste of ours was on its way. */
+  over?: "entry" | "undo" | "paste" };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -427,7 +430,8 @@ export class Grid {
       void this.leaveEditor();
     }, { signal });
     window.addEventListener("pointerdown", (e) => { this.pointing = e.button ? null : { since: Date.now(), left: false }; }, { signal, capture: true });
-    for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { this.pointing = null; }, { signal, capture: true });
+    // Not every browser sends all of them for every press.
+    for (const type of ["pointerup", "pointercancel", "mouseup", "click"]) window.addEventListener(type, () => { this.pointing = null; }, { signal, capture: true });
   }
 
   /** Detach everything: listeners, the resize observer and any pending frame. */
@@ -817,8 +821,16 @@ export class Grid {
     this.editor.style.display = "block";
     this.editor.style.textAlign = cell?.owned && cell.align === "right" && initial === undefined ? "right" : "left";
     this.editor.focus();
-    if (initial === undefined) this.editor.select();
+    // The caret is at the end of what is there.
+    this.editor.setSelectionRange(this.editor.value.length, this.editor.value.length);
     this.handlers.editing?.(this.editor.value);
+  }
+
+  /** Go on typing at the end of the open editor. */
+  typeOn(text: string): void {
+    if (!this.editing || !text) return;
+    this.editor.setRangeText(text, this.editor.value.length, this.editor.value.length, "end");
+    this.editor.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
   /** The input that is placed over a cell while it is edited (help for formulas attaches to it). */

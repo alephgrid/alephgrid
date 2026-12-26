@@ -72,8 +72,8 @@ test("a stale edit of the same cell is refused and can be overwritten; other cel
   await expect(b.getByRole("combobox", { name: "Edit cell" })).toHaveValue("a");
   await typeInto(a, 1, 1, "from A");
   await expect.poll(() => stored(wb, 1)).toBe("from A");
-  // B finishes (the editor's text is selected, so typing replaces it): refused, and B now
-  // sees A's value.
+  // B types another text over it and finishes: refused, and B now sees A's value.
+  await b.keyboard.press("ControlOrMeta+a");
   await b.keyboard.type("from B");
   await b.keyboard.press("Enter");
   const toast = b.locator(".toast-error").filter({ hasText: "someone else changed" });
