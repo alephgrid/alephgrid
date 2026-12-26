@@ -5,7 +5,7 @@ Apache-2.0 ([LICENSE](LICENSE)). The `alephgrid` binary, its container image and
 packages include the software below. Where a component offers a choice of licences, the
 column *Used under* names the one Alephgrid uses.
 
-## Rust crates (406)
+## Rust crates (411)
 
 | Crate | Version | Licence | Used under | Texts |
 |---|---|---|---|---|
@@ -388,11 +388,16 @@ column *Used under* names the one Alephgrid uses.
 | webpki-roots | 1.0.11 | CDLA-Permissive-2.0 | CDLA-Permissive-2.0 | [d30183ec6610](#d30183ec6610) |
 | whoami | 2.1.3 | Apache-2.0 OR BSL-1.0 OR MIT | MIT | [1847e0e06981](#1847e0e06981) |
 | winapi-util | 0.1.11 | Unlicense OR MIT | MIT | [739620ea44ad](#739620ea44ad), [65314a6c9668](#65314a6c9668) |
+| windows-core | 0.62.2 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
+| windows-implement | 0.60.2 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
+| windows-interface | 0.59.3 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-link | 0.101.0 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-link | 0.2.1 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-registry | 0.101.0 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-result | 0.101.0 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
+| windows-result | 0.4.1 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-strings | 0.101.0 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
+| windows-strings | 0.5.1 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | windows-sys | 0.61.2 | MIT OR Apache-2.0 | MIT | [ff82c90f8494](#ff82c90f8494) |
 | winnow | 1.0.4 | MIT | MIT | [8793aa4141de](#8793aa4141de) |
 | wnaf | 0.14.1 | Apache-2.0 OR MIT | MIT | [076425e3ad4d](#076425e3ad4d) |
@@ -10337,7 +10342,7 @@ insights.
 <a id="ff82c90f8494"></a>
 ### ff82c90f8494
 
-Used by: windows-link 0.101.0, windows-link 0.2.1, windows-registry 0.101.0, windows-result 0.101.0, windows-strings 0.101.0, windows-sys 0.61.2.
+Used by: windows-core 0.62.2, windows-implement 0.60.2, windows-interface 0.59.3, windows-link 0.101.0, windows-link 0.2.1, windows-registry 0.101.0, windows-result 0.101.0, windows-result 0.4.1, windows-strings 0.101.0, windows-strings 0.5.1, windows-sys 0.61.2.
 
 ````text
 MIT License
