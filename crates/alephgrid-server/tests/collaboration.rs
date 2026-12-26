@@ -246,6 +246,39 @@ async fn sheet_edits_check_values_and_layouts() {
     server.stop().await;
 }
 
+/// An entry on its way while another window copies or deletes a sheet further left: the position it
+/// names holds another sheet now, so it is refused, and written nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_sent_before_a_sheet_was_copied_or_deleted_is_not_written_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    for op in ["sheet_duplicate", "sheet_delete"] {
+        let wb = server.create_workbook(op).await;
+        let mut a = server.ws(&wb).await;
+        let mut b = server.ws(&wb).await;
+        for name in ["Calc", "Other", "Third"] {
+            a.ok("sheet_create", json!({ "name": name })).await;
+        }
+        let read = a.ok("sheets", json!({})).await;
+        b.ok(op, json!({ "sheet": 0 })).await;
+        let entry = json!({ "sheet": 1, "inputs": [{ "row": 1, "column": 1, "value": "one", "base": "" }], "layout": read[1]["layout"] });
+        let r = refused(&mut a, "sheet_set", entry).await;
+        assert_eq!((r["code"].clone(), r["moved"].clone()), (json!("conflict"), json!(true)), "{op}: {r}");
+        let fill = json!({ "sheet": 1, "area": { "row": 0, "column": 0, "rows": 2, "columns": 1 }, "direction": "down", "layout": read[1]["layout"] });
+        assert_eq!(refused(&mut a, "sheet_fill", fill).await["moved"], true, "{op}");
+        // Sent again with what the sheets are now, it is taken.
+        let now = a.ok("sheets", json!({})).await;
+        let other = now.as_array().unwrap().iter().find(|s| s["name"] == "Other").unwrap();
+        a.ok("sheet_set", json!({ "sheet": other["index"], "inputs": [{ "row": 1, "column": 1, "value": "one", "base": "" }], "layout": other["layout"] })).await;
+        for s in now.as_array().unwrap() {
+            let block = a.ok("sheet_fetch", json!({ "sheet": s["index"], "row_start": 1, "row_count": 1, "column_count": 2 })).await;
+            let held = block["rows"][0].get(1).filter(|c| !c.is_null()).map(|c| c[0].clone());
+            assert_eq!(held, (s["name"] == "Other").then(|| json!("one")), "{op}: {}", s["name"]);
+        }
+    }
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_revision_is_announced_once_in_order() {
     let dir = tempfile::tempdir().unwrap();

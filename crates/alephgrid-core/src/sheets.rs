@@ -507,6 +507,15 @@ impl Sheets {
         self.layouts = vec![self.stamp; n];
     }
 
+    /// A sheet was put in at `index`: it and every later position hold another sheet than before.
+    /// Earlier positions keep their layout, so what is on its way to them is still taken.
+    fn moved_from(&mut self, index: u32) {
+        self.settle_layouts();
+        for l in self.layouts.iter_mut().skip(index as usize) {
+            *l = self.stamp;
+        }
+    }
+
     /// Refuse with [`Conflict`](crate::Conflict) unless sheet `index` still has layout
     /// `expected`.
     pub fn expect_layout(&self, index: u32, expected: u64) -> Result<()> {
@@ -630,9 +639,12 @@ impl Sheets {
         self.attach();
     }
 
-    /// Take the place of `earlier`: whoever waits for a change to commit sees that there is one.
-    pub(crate) fn continue_from(&mut self, earlier: &Sheets) {
+    /// Take the place of `earlier` in revision `stamp`: whoever waits for a change to commit sees
+    /// that there is one. Any position may hold another sheet or other cells now.
+    pub(crate) fn continue_from(&mut self, earlier: &Sheets, stamp: u64) {
         self.changes = earlier.changes + 1;
+        self.stamp = stamp;
+        self.moved_all();
     }
 
     /// Every sheet by index: id, name, and whether it is hidden.

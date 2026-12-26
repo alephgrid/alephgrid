@@ -305,6 +305,119 @@ fn undo_moves_addresses_only_when_the_step_moved_them() {
     assert_eq!(layout(&t.wb), now);
 }
 
+/// Sheets Calc, Other and Third, and the layouts a page read of them.
+fn three_sheets() -> (TempWb, Vec<u64>) {
+    let mut t = TempWb::new();
+    for name in ["Calc", "Other", "Third"] {
+        t.wb.with_sheets(|s| s.create(name)).unwrap();
+    }
+    let read = t.wb.sheets().layouts().to_vec();
+    (t, read)
+}
+
+/// The names of the sheets that would take a write addressed by position with the layouts `read`
+/// of the sheets `names`: each must be the sheet the write was meant for.
+fn taken(wb: &Workbook, names: &[&str], read: &[u64]) -> Vec<String> {
+    let sheets = wb.sheets();
+    let mut out = Vec::new();
+    for (i, (name, layout)) in names.iter().zip(read).enumerate() {
+        match sheets.expect_layout(i as u32, *layout) {
+            Ok(()) => {
+                assert_eq!(sheets.name_of(i as u32).unwrap(), *name, "a write for {name} at position {i} would land in another sheet");
+                out.push(name.to_string());
+            }
+            Err(e) => {
+                let gone = i >= sheets.list().len();
+                assert!(gone || e.downcast_ref::<crate::Conflict>().is_some(), "{e}");
+            }
+        }
+    }
+    out
+}
+
+/// A copy goes in after its sheet: a write sent before that for a sheet further right names the
+/// position of another sheet now, and is refused. One for a sheet that kept its place is taken.
+#[test]
+fn a_duplicated_sheet_refuses_writes_for_the_places_that_shifted() {
+    let (mut t, read) = three_sheets();
+    let names = ["Calc", "Other", "Third"];
+    t.wb.with_sheets(|s| s.duplicate(0)).unwrap();
+    let copied = t.wb.sheets().layouts().to_vec();
+    assert_eq!(taken(&t.wb, &names, &read), ["Calc"], "duplicated left of Other");
+    let with_copy = ["Calc", "Calc (1)", "Other", "Third"];
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
+    let undone = t.wb.sheets().layouts().to_vec();
+    taken(&t.wb, &with_copy, &copied);
+    taken(&t.wb, &names, &read);
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
+    taken(&t.wb, &names, &undone);
+    taken(&t.wb, &names, &read);
+
+    // Right of Calc and Other: writes for them still name the right sheet.
+    let (mut t, read) = three_sheets();
+    t.wb.with_sheets(|s| s.duplicate(1)).unwrap();
+    assert_eq!(taken(&t.wb, &names, &read), ["Calc", "Other"], "duplicated Other itself");
+    let (mut t, read) = three_sheets();
+    let copy = t.wb.with_sheets(|s| s.duplicate(2)).unwrap();
+    assert_eq!(taken(&t.wb, &names, &read), names, "a copy at the end shifts nothing");
+    assert_eq!(copy.layout, t.wb.sheets().layouts()[3], "the reply tells the layout of the copy");
+}
+
+/// The sheets right of a deleted one move a place to the left; those left of it stay.
+#[test]
+fn a_deleted_sheet_refuses_writes_for_the_places_that_shifted() {
+    let (mut t, read) = three_sheets();
+    let names = ["Calc", "Other", "Third"];
+    t.wb.delete_sheet(0).unwrap();
+    let deleted = t.wb.sheets().layouts().to_vec();
+    assert!(taken(&t.wb, &names, &read).is_empty(), "deleted left of the others");
+    assert!(t.wb.undo_sheet_step(false).unwrap().changed);
+    let undone = t.wb.sheets().layouts().to_vec();
+    taken(&t.wb, &["Other", "Third"], &deleted);
+    assert!(t.wb.undo_sheet_step(true).unwrap().changed);
+    taken(&t.wb, &names, &undone);
+
+    let (mut t, read) = three_sheets();
+    t.wb.delete_sheet(2).unwrap();
+    assert_eq!(taken(&t.wb, &names, &read), ["Calc", "Other"], "deleted right of them");
+}
+
+/// Hiding, showing and renaming a sheet, and adding one, leave every sheet at its place.
+#[test]
+fn a_hidden_renamed_or_added_sheet_shifts_no_place() {
+    let (mut t, read) = three_sheets();
+    let ids = |wb: &Workbook| wb.sheets().every_sheet().into_iter().map(|(id, _)| id).take(3).collect::<Vec<_>>();
+    let before = ids(&t.wb);
+    let same = |wb: &Workbook, what: &str| {
+        assert_eq!(ids(wb), before, "{what}");
+        assert_eq!(wb.sheets().layouts()[..3], read[..], "{what}");
+    };
+    t.wb.with_sheets(|s| s.hide_sheet(0)).unwrap();
+    same(&t.wb, "hidden");
+    t.wb.with_sheets(|s| s.unhide_sheet("Calc")).unwrap();
+    same(&t.wb, "shown");
+    t.wb.with_sheets(|s| s.rename(0, "Sums")).unwrap();
+    same(&t.wb, "renamed");
+    t.wb.with_sheets(|s| s.create("Last")).unwrap();
+    same(&t.wb, "added");
+}
+
+/// Restoring a version puts other sheets at the positions, also when there are as many as before.
+#[test]
+fn a_restored_version_refuses_writes_sent_before_it() {
+    let (mut t, _) = three_sheets();
+    let file = t.dir.path().join("version.duckdb");
+    t.wb.backup_to(&file).unwrap();
+    t.wb.with_sheets(|s| s.move_tab(0, 2)).unwrap();
+    let names = ["Other", "Third", "Calc"];
+    let read = t.wb.sheets().layouts().to_vec();
+    t.wb.restore_version(&file, crate::Mutation { id: None, op: "restore_version", actor: None, summary: "restore".into() }).unwrap();
+    assert!(taken(&t.wb, &names, &read).is_empty());
+    let restored = t.wb.sheets().layouts().to_vec();
+    assert!(t.wb.undo_step(None, false).unwrap().is_some());
+    assert!(taken(&t.wb, &["Calc", "Other", "Third"], &restored).is_empty());
+}
+
 /// Entering formulas measures the sheet (walks its cells) a fixed number of times, however many
 /// formulas there are: once for each made a large paste slower the fuller the sheet was.
 #[test]
