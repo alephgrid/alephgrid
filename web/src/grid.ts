@@ -1815,6 +1815,7 @@ export class Grid {
 
   /** Something typed waits for the rows. */
   get keeping(): boolean { return !!this.kept.length; }
+  get keptText(): string { return this.kept.map((e) => (typeof e === "function" ? "" : prints(e) ? e.key : e.key === "Enter" || e.key === "Tab" ? " " : "")).join("").trim(); }
 
   private hold(what: KeyboardEvent | (() => void)): void {
     if (!this.kept.length) {
@@ -1853,7 +1854,7 @@ export class Grid {
 
   /** Forget what waits; the text in it. */
   private takeKept(): string {
-    const text = this.kept.map((e) => (typeof e === "function" ? "" : prints(e) ? e.key : e.key === "Enter" || e.key === "Tab" ? " " : "")).join("").trim();
+    const text = this.keptText;
     if (this.kept.length) this.handlers.keeping?.(false);
     this.kept = [];
     clearTimeout(this.keptTimer);

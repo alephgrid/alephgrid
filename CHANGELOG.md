@@ -389,6 +389,9 @@ review did not cover the whole code.
   the old row, get lost under the next word, or be refused as changed by somebody else.
 - A sort of ordinary cells leaves your selection as it was. The whole block was selected, and the next word
   replaced its first cell.
+- A sort in the filter of ordinary cells sorts whole rows. By any column but the first of the range, the cells
+  to its left stayed where they were, and the rows were mixed up.
+- When you leave a workbook while something you typed waits for rows, you are asked first.
 - What you type over a cell of a table right after you open its sheet no longer replaces a change that somebody
   else just made, and does not go into the next record.
 - A field that you tick in the panel of a pivot table keeps its tick while the change is being made.

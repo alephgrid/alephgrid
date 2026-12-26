@@ -1472,12 +1472,14 @@ export class WorkbookScreen {
 
   /** An entry that was refused waits for a correction: whether to leave without it. */
   async givesUp(): Promise<boolean> {
+    if (!this.disposed && this.grid.keeping && !await confirmDialog("Leave without this entry?",
+      `${this.grid.keptText ? `“${this.grid.keptText}” is` : "The keys you pressed are"} not entered yet: rows or columns are still being moved. It is lost when you leave.`, "Leave anyway")) return false;
     const [e] = this.disposed || this.rpc.isClosed ? [] : this.refusedEntries;
     return !e || confirmDialog("Leave without this entry?", `“${e.shown}” in ${this.placeOf(e)} was not saved. It is lost when you leave.`, "Leave anyway");
   }
 
   /** Whether something is typed that was not sent, or was refused and waits. */
-  typed(): boolean { return this.grid.changed || !!this.barEdit || !!this.refusedEntries.length; }
+  typed(): boolean { return this.grid.changed || this.grid.keeping || !!this.barEdit || !!this.refusedEntries.length; }
 
   /** Changes are on their way to a server that answers. */
   saving(): boolean { return this.rpc.saveState === "saving" || (this.leaving() && this.rpc.saveState !== "unsaved"); }
@@ -1485,8 +1487,15 @@ export class WorkbookScreen {
   /** What was typed is checked before it is sent. */
   private leaving(): boolean { return !!this.entries.size && !this.rpc.isClosed; }
 
-  /** Another page is on its way: the keys pressed in the meantime are for no cell here. */
-  goingAway(work: () => Promise<boolean>): Promise<boolean> { return this.whileAway({ label: "Saving…", why: "you stayed on this page", page: true }, work); }
+  /** Another page is on its way: the keys pressed in the meantime are for no cell here. Those that
+   *  wait for rows already do so until the person stays, or are given up with the page. */
+  goingAway(work: () => Promise<boolean>): Promise<boolean> {
+    return this.grid.holdKeys(async () => {
+      const went = await this.whileAway({ label: "Saving…", why: "you stayed on this page", page: true }, work);
+      if (went) this.grid.stopWaiting();
+      return went;
+    });
+  }
 
   /** Leave the screen: close the socket, drop pending replies, stop timers and listeners. */
   dispose(): void {
@@ -6647,7 +6656,8 @@ export class WorkbookScreen {
       apply: async (next) => {
         const sort = next.sort[0];
         if (sort) {
-          await this.sortRange(sort.desc, header, 0, { r0: area.row, c0: column, r1: area.row + area.rows - 1, c1: area.column + area.columns - 1 });
+          // The whole range by this column: its rows stay together.
+          await this.sortRange(sort.desc, header, column - area.column, { r0: area.row, c0: area.column, r1: area.row + area.rows - 1, c1: area.column + area.columns - 1 });
           return;
         }
         const f = next.filters.find((x) => x.column === col.name && x.op === "in");

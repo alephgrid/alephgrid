@@ -348,6 +348,56 @@ for (const [way, sort] of [
   await expect(errors(page)).toHaveCount(0);
 });
 
+for (const [what, rows, from, by, order, sorted] of [
+  ["the second of two columns, largest first", [["Rent", "3"], ["Food", "1"], ["Bus", "2"]], "A1:B3", 1, "Largest to smallest", [["Rent", "3"], ["Bus", "2"], ["Food", "1"]]],
+  ["the second of two columns, smallest first", [["Rent", "1"], ["Food", "3"], ["Bus", "2"]], "A1:B3", 1, "Smallest to largest", [["Rent", "1"], ["Bus", "2"], ["Food", "3"]]],
+  ["the one in the middle of three", [["Rent", "3", "x"], ["Food", "1", "y"], ["Bus", "2", "z"]], "A1:C3", 1, "Largest to smallest", [["Rent", "3", "x"], ["Bus", "2", "z"], ["Food", "1", "y"]]],
+  ["the first one", [["Alps", "3"], ["Food", "1"], ["Bus", "2"]], "A1:B3", 0, "A to Z", [["Alps", "3"], ["Bus", "2"], ["Food", "1"]]],
+] as [string, string[][], string, number, string, string[][]][]) test(`a sort in the filter of a range keeps its rows together and the selection as it was (by ${what})`, async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, row] of rows.entries()) for (const [c, value] of row.entries()) await put(ws, 0, r, c, value);
+  await goToCell(page, from);
+  await expect(at(page)).toHaveText(from);
+  const box = (await page.locator(".grid-scroller").boundingBox())!;
+  await page.mouse.click(box.x + (by ? 190 : 90), box.y + 44, { button: "right" });
+  await pick(page, new RegExp(`^Filter by column ${by ? "B" : "A"}`));
+  await page.getByRole("button", { name: order, exact: true }).click();
+  const apply = page.getByRole("button", { name: "Apply", exact: true });
+  if (await apply.isVisible()) await apply.click();
+  // The first row has the names of the columns.
+  await expect.poll(async () => { const c = await Promise.all(rows[0].map((_, i) => column(ws, "Calc", i))); return rows.map((_, r) => c.map((x) => x[r])); }).toEqual(sorted);
+  await expect(at(page)).toHaveText(from);
+  await expect(errors(page)).toHaveCount(0);
+});
+
+for (const stays of [true, false]) test(`leaving the workbook while a word waits for inserted rows asks first, and the word is ${stays ? "entered when the person stays" : "given up when they leave"}`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await put(ws, 0, 1, 1, "old");
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("old");
+  const go = gate(line, ["sheet_insert_rows"]);
+  await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  await page.keyboard.type("word");
+  await page.keyboard.press("Enter");
+  await menuCommand(page, "File", "All workbooks");
+  const question = page.getByRole("alertdialog", { name: "Leave without this entry?" });
+  await expect(question).toContainText("“word” is not entered yet");
+  // The rows are there while the question is: the word still waits for the answer to it.
+  go();
+  await expect.poll(async () => (await column(ws, "Calc", 1))[2]).toBe("old");
+  await page.waitForTimeout(300);
+  await expect(question).toBeVisible();
+  await question.getByRole("button", { name: stays ? "Cancel" : "Leave anyway" }).click();
+  if (!stays) {
+    await page.waitForURL((u) => !u.pathname.startsWith("/w/"));
+    expect(await column(ws, "Calc", 1)).toEqual([null, null, "old", null, null, null]);
+    return;
+  }
+  await expect.poll(() => column(ws, "Calc", 1)).toEqual([null, "word", "old", null, null, null]);
+  await expect(at(page)).toHaveText("B3");
+  await expect(errors(page)).toHaveCount(0);
+});
+
 for (const where of ["an ordinary sheet", "a table"]) test(`Escape leaves the menu of the Sort button for the button, on ${where}`, async ({ page }) => {
   if (where === "a table") await trips(page);
   else { const { ws } = await start(page, "Calc"); await put(ws, 0, 0, 0, "a"); await put(ws, 0, 1, 0, "b"); }
