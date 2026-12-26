@@ -104,6 +104,9 @@ impl From<anyhow::Error> for ApiError {
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::limits::TooLarge>().is_some()) {
             return ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, format!("{e:#}"));
         }
+        if let Some(t) = e.chain().find_map(|c| c.downcast_ref::<alephgrid_core::limits::TempSpace>()) {
+            return ApiError::new(StatusCode::INSUFFICIENT_STORAGE, t.0.clone());
+        }
         if e.chain().any(|c| c.downcast_ref::<alephgrid_core::Conflict>().is_some()) {
             return ApiError::new(StatusCode::CONFLICT, format!("{e:#}"));
         }
@@ -1489,10 +1492,13 @@ async fn export(
             None,
             Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
                 let _held = job_holds;
-                let view = r.open_view(spec)?;
-                let done = r.export_view(view.view_id, &out, format);
-                r.close_view(view.view_id);
-                done
+                // Opening a sorted view sorts it, which can take as much room as writing the file.
+                let written = r.open_view(spec).and_then(|view| {
+                    let done = r.export_view(view.view_id, &out, format);
+                    r.close_view(view.view_id);
+                    done
+                });
+                written.map_err(|e| alephgrid_core::limits::temp_space(e, "this export"))
             })),
         )
         .await
@@ -1548,7 +1554,29 @@ struct XlsxQuery {
     /// formulas where a calculated column reads only its own row (`alephgrid_core::xlsx`).
     #[serde(default)]
     tables: Option<String>,
+    /// `1`: write the file and answer with [`SheetsExported`] instead of the file, which is
+    /// then fetched once from `/api/workbooks/{id}/downloads/{download}`.
+    #[serde(default)]
+    prepare: Option<String>,
 }
+
+/// An exported file waiting to be fetched, and what it holds.
+#[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS)]
+pub struct SheetsExported {
+    /// Fetch it once, soon, from `/api/workbooks/{id}/downloads/{download}`.
+    pub download: String,
+    pub file_name: String,
+    pub bytes: u64,
+    /// The tables that have a sheet in the file, with the rows written of each.
+    pub tables: Vec<alephgrid_core::xlsx::ExportedTable>,
+    /// Rows of those tables that are not in the file.
+    pub rows_left_out: u64,
+    /// What was cut, left out or written as values.
+    pub notes: Vec<String>,
+}
+
+/// On an exported file: how many rows of its tables are not in it.
+const ROWS_LEFT_OUT: &str = "x-alephgrid-rows-left-out";
 
 async fn export_xlsx(state: State<Shared>, p: Extension<Principal>, id: Path<String>, q: Query<XlsxQuery>) -> ApiResult<Response> {
     export_sheets(state, p, id, q, false).await
@@ -1565,7 +1593,8 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
         Some("python") => true,
         Some(other) => return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("values is \"python\" or absent, not {other:?}"))),
     };
-    let tables = matches!(q.tables.as_deref(), Some("1") | Some("true"));
+    let yes = |v: &Option<String>| matches!(v.as_deref(), Some("1") | Some("true"));
+    let (tables, prepare) = (yes(&q.tables), yes(&q.prepare));
     let (space, role) = entered(&state, &p, &id, Cap::Export).await?;
     // One of the space's bulk-job slots while this runs (7.07).
     let _slot = state.job_slot(&space.id).map_err(ApiError::from)?;
@@ -1581,15 +1610,42 @@ async fn export_sheets(State(state): State<Shared>, Extension(p): Extension<Prin
         .run(http_job(Class::Bulk, &state), None, None, Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
             let _held = job_holds;
             let names = if cached { r.shared().function_results().worker_names() } else { Vec::new() };
-            s.read_as(&pp, &w, role, r, |r| if ods { r.export_ods(&out, &names, tables) } else { r.export_xlsx_round_trip(&out, &names, tables) }).map(|_| ())
+            s.read_as(&pp, &w, role, r, |r| if ods { r.export_ods_report(&out, &names, tables) } else { r.export_xlsx_report(&out, &names, tables) })
         })))
         .await
         .map_err(ApiError::from);
-    let (file, len) = open_then_unlink(written, &path, &scratch).await?;
+    let report = written?;
+    let rows_left_out: u64 = report.tables.iter().map(|t| t.left_out()).sum();
+    let kept = if prepare {
+        // `held` removes its directory: the file waits in one of its own, as query exports do.
+        let dir = state.scratch_dir(crate::state::EXPORTS, &id)?;
+        let to = dir.join(if ods { "sheets.ods" } else { "sheets.xlsx" });
+        let moved = std::fs::rename(&path, &to).and_then(|()| std::fs::metadata(&to));
+        match moved {
+            Ok(m) => Some((dir, to, m.len())),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(ApiError::from(anyhow::Error::from(e)));
+            }
+        }
+    } else {
+        None
+    };
+    let audit = |len: u64| state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables, "rows_left_out": rows_left_out }));
+    if let Some((dir, file, bytes)) = kept {
+        drop(held);
+        audit(bytes);
+        let file_name = format!("{name}.{}", if ods { "ods" } else { "xlsx" });
+        let download = state.downloads.register(&id, dir, file, &file_name);
+        return Ok(Json(SheetsExported { download, file_name, bytes, tables: report.tables, rows_left_out, notes: report.notes }).into_response());
+    }
+    let (file, len) = open_then_unlink(Ok(()), &path, &scratch).await?;
     drop(held);
-    state.auth.record(&p, "data_exported", &space, &id, json!({ "kind": if ods { "ods" } else { "xlsx" }, "bytes": len, "tables": tables }));
+    audit(len);
     let (kind, ext) = if ods { ("application/vnd.oasis.opendocument.spreadsheet", "ods") } else { ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx") };
-    Ok(file_response(file, len, kind, &format!("{name}.{ext}")))
+    let mut res = file_response(file, len, kind, &format!("{name}.{ext}"));
+    res.headers_mut().insert(ROWS_LEFT_OUT, rows_left_out.into());
+    Ok(res)
 }
 
 async fn websocket(

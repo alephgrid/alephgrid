@@ -160,6 +160,8 @@ pub struct RefreshFacts<'a> {
     pub snapshot: Option<&'a str>,
     pub high_water: Option<&'a str>,
     pub source_rows: u64,
+    /// A schedule asked for it, not a person: their undo passes over it.
+    pub scheduled: bool,
 }
 
 /// What a refresh did to the table.
@@ -879,7 +881,7 @@ impl Workbook {
                 if inserted + updated + deleted > 0 {
                     let dense = if deleted > 0 { Some(false) } else { None };
                     storage::update_table(&wb.conn, &table, Some(meta.next_id + inserted as i64), dense)?;
-                    wb.block_step("it read the table's rows from their source again");
+                    wb.block_step(if facts.scheduled { crate::steps::REFRESHED_ON_SCHEDULE } else { "it read the table's rows from their source again" });
                 }
                 let keep_high = if incremental || high_water.is_some() { high_water.clone().or(link.high_water.clone()) } else { None };
                 wb.conn.execute(

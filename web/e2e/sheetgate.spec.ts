@@ -121,8 +121,8 @@ for (const theme of ["light", "dark"] as const) {
     expect((await ws.call("comments", { sheet: 0 })).map((c: { text: string }) => c.text)).toEqual(["Check the East figure"]);
 
     // XLSX: the file downloads, and holds the chart and the comment.
-    const notes: string[] = await ws.call("xlsx_compatibility", {});
-    expect(notes.filter((n) => /(chart|comment)\(s\) are not in the file/.test(n))).toEqual([]);
+    const { notes } = await ws.call("export_notes", {});
+    expect(notes.filter((n: { text: string }) => /chart|comment/.test(n.text) && !/change history/.test(n.text))).toEqual([]);
     const file = await page.request.get(`${server.url}/api/workbooks/${wb}/export.xlsx`);
     expect(file.status()).toBe(200);
     const bytes = await file.body();

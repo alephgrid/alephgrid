@@ -7,7 +7,7 @@ const server = new Server();
 test.beforeAll(async () => server.start());
 test.afterAll(async () => server.dispose());
 
-const formulaBar = (page: Page) => page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+const formulaBar = (page: Page) => page.getByRole("combobox", { name: "Cell value or formula", exact: true });
 
 test("addresses, quoting and name resolution", () => {
   expect(parseAddress("b2")).toEqual({ sheet: null, r0: 1, c0: 1, r1: 1, c1: 1 });
@@ -118,7 +118,7 @@ test("a formula that does not parse is kept as a draft with its error location",
   await expect.poll(async () => (await cell(0))?.[0]).toBe("3");
   // A formula refused in its cell stays in that cell, with the reason beside it.
   await page.locator(".grid-host").focus(); await page.keyboard.press("ArrowDown"); await page.keyboard.press("F2");
-  const inline = page.getByRole("textbox", { name: "Edit cell", exact: true });
+  const inline = page.getByRole("combobox", { name: "Edit cell", exact: true });
   await inline.fill("=1 2"); await inline.press("Enter");
   await expect(problem).toContainText("Formula not saved");
   await expect(inline).toBeFocused();

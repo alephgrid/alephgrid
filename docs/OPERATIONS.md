@@ -820,6 +820,10 @@ and BigQuery) needs it too: it is the issuer the source trusts.
   database; it does not spread one workbook over servers.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
+- `--temp-budget` (64 GiB by default) bounds those files. Half of it is for uploads; the open
+  workbooks share the other half. Exporting or sorting a very large table can need more: an export of
+  1 billion rows ran out of the default 32 GiB. The message then says so. Start the server with a
+  larger `--temp-budget`, if the disk has the room, or export fewer rows.
 - Memory limits how many workbooks are open at once, not threads. See
   [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.

@@ -45,7 +45,7 @@ fn a_full_refresh_merges_by_key_and_keeps_row_ids() {
         "SELECT i::BIGINT AS id, CASE WHEN i = 5 THEN 'held' WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount
          FROM (SELECT * FROM range(1, 101) UNION ALL SELECT 500) r(i) WHERE i <> 7",
     );
-    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("20:21:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("20:21:"), high_water: None, source_rows: 100, scheduled: false }, "user:owner").unwrap();
     assert_eq!((out.inserted, out.updated, out.deleted, out.rows), (1, 1, 1, 100));
     assert_eq!(ids_of(&mut t, "id BETWEEN 10 AND 20"), kept_before, "unchanged rows keep their ids");
     assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 5", &[], 1).unwrap().rows[0][0], json!("held"));
@@ -71,17 +71,17 @@ fn a_refresh_flags_rows_that_changed_at_the_source_without_the_ledger() {
         "SELECT i::BIGINT AS id, CASE WHEN i = 2 THEN 'held' WHEN i = 5 THEN 'other' WHEN i % 2 = 0 THEN 'open' ELSE 'closed' END AS status, (i * 1.5)::DECIMAL(12,2) AS amount
          FROM (SELECT * FROM range(1, 101) UNION ALL SELECT 500) r(i) WHERE i <> 7",
     );
-    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("40:41:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("40:41:"), high_water: None, source_rows: 100, scheduled: false }, "user:owner").unwrap();
     let d = out.drift.expect("compared with the source as the last read saw it");
     assert_eq!((d.updated, d.inserted, d.deleted), (1, 1, 1), "{d:?}");
     let has = |k: &str, kind: &str| d.keys.iter().any(|x| x.key == k && x.kind == kind);
     assert!(has("id=5", "updated") && has("id=500", "inserted") && has("id=7", "deleted"), "{d:?}");
     // Reading the same again finds nothing new.
-    let again = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("41:42:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let again = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "full", snapshot: Some("41:42:"), high_water: None, source_rows: 100, scheduled: false }, "user:owner").unwrap();
     assert_eq!(again.drift.map(|d| d.total()), Some(0));
     // An incremental read sees changed rows only, never deletes.
     let delta = parquet(&t, "delta2.parquet", "SELECT 9::BIGINT AS id, 'moved' AS status, 13.50::DECIMAL(12,2) AS amount");
-    let inc = t.wb.refresh_source(&id, &delta, RefreshFacts { mode: "incremental", snapshot: Some("42:43:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let inc = t.wb.refresh_source(&id, &delta, RefreshFacts { mode: "incremental", snapshot: Some("42:43:"), high_water: None, source_rows: 100, scheduled: false }, "user:owner").unwrap();
     let d = inc.drift.unwrap();
     assert_eq!((d.updated, d.deleted), (1, 0));
 }
@@ -92,11 +92,11 @@ fn an_incremental_refresh_that_misses_deletes_is_taken_back() {
     // Only changed rows come in; the source says it has 99 rows (one was deleted), the merge
     // leaves 100: nothing is kept and the server reads the whole table.
     let file = parquet(&t, "delta.parquet", "SELECT 3::BIGINT AS id, 'held' AS status, 4.50::DECIMAL(12,2) AS amount");
-    let err = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 99 }, "user:owner").unwrap_err();
+    let err = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 99, scheduled: false }, "user:owner").unwrap_err();
     assert!(err.downcast_ref::<NeedsFullRefresh>().is_some(), "{err:#}");
     assert_eq!(t.wb.run_query("SELECT status FROM orders WHERE id = 3", &[], 1).unwrap().rows[0][0], json!("closed"));
     // With the right count it is kept.
-    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 100 }, "user:owner").unwrap();
+    let out = t.wb.refresh_source(&id, &file, RefreshFacts { mode: "incremental", snapshot: Some("30:31:"), high_water: None, source_rows: 100, scheduled: false }, "user:owner").unwrap();
     assert_eq!((out.inserted, out.updated, out.deleted), (0, 1, 0));
 }
 
@@ -305,7 +305,7 @@ fn a_query_is_kept_with_its_link() {
     let (info, saved) = t.wb.link_source(&file, "by status", link, "user:owner").unwrap();
     assert_eq!((saved.query.as_deref(), saved.qualified().as_str(), saved.has_key()), (Some(sql), "public (query)", false));
     let file = parquet(&t, "q2.parquet", "SELECT * FROM (VALUES ('open', 49)) v(status, n)");
-    let out = t.wb.refresh_source(&saved.id, &file, RefreshFacts { mode: "full", snapshot: Some("3:4:"), high_water: None, source_rows: 1 }, "user:owner").unwrap();
+    let out = t.wb.refresh_source(&saved.id, &file, RefreshFacts { mode: "full", snapshot: Some("3:4:"), high_water: None, source_rows: 1, scheduled: false }, "user:owner").unwrap();
     assert_eq!(out.rows, 1);
     t.reopen();
     let again = t.wb.source_link_for_table(&info.name).unwrap().unwrap();

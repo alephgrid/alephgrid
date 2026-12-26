@@ -129,7 +129,9 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 
 /** One cell edit; `base` is the cell's value when the user started editing it. */
 /** `from`: the cells of this workbook that the value was copied from. */
-export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[] };
+export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
+  /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
+  typed?: boolean };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -329,6 +331,10 @@ export class Grid {
     this.ctx = this.canvas.getContext("2d")!;
     this.scroller = document.createElement("div");
     this.scroller.className = "grid-scroller";
+    // It only holds the scroll bars: the keyboard scrolls by moving in the cells.
+    this.scroller.tabIndex = -1;
+    this.scroller.setAttribute("role", "rowgroup");
+    this.scroller.setAttribute("aria-label", "Cells");
     this.spacer = document.createElement("div");
     this.spacer.className = "grid-spacer";
     this.scroller.appendChild(this.spacer);
@@ -343,6 +349,7 @@ export class Grid {
     const cellId = `grid-active-${Grid.nextId++}`;
     this.a11yRow = document.createElement("div");
     this.a11yRow.className = "sr-only";
+    this.a11yRow.id = `${cellId}-row`;
     this.a11yRow.setAttribute("role", "row");
     this.a11yCell = document.createElement("div");
     this.a11yCell.id = cellId;
@@ -354,6 +361,7 @@ export class Grid {
     this.announcer.className = "sr-only";
     this.announcer.setAttribute("aria-live", "polite");
     this.announcer.setAttribute("aria-atomic", "true");
+    this.scroller.setAttribute("aria-owns", this.a11yRow.id);
     this.host.append(this.canvas, this.scroller, this.editor, this.a11yRow);
     this.bars = new SplitBars(this.host, {
       move: (axis, to) => this.moveSplit(axis, to / this.zoom - (axis === "x" ? this.rowHeaderWidth() : HEADER_H)),
@@ -575,6 +583,7 @@ export class Grid {
   }
 
   select(active: Cell, anchor: Cell = active, scroll = true): void {
+    this.run = null;
     const maxR = Math.max(0, this.displayRows() - 1);
     const maxC = Math.max(0, this.widths.length - 1);
     const clamp = (p: Cell): Cell => ({ r: Math.max(0, Math.min(maxR, p.r)), c: Math.max(0, Math.min(maxC, p.c)) });
@@ -589,6 +598,10 @@ export class Grid {
     this.handlers.selectionChanged(this.selection(), this.active);
     this.invalidate();
   }
+
+  /** Entering cells with Tab: the column it began in, where Enter goes on in the next row, and
+   *  whether anything was typed. Any other move of the selection ends it. */
+  private run: { c: number; typed: boolean } | null = null;
 
   focus(): void {
     this.host.focus({ preventScroll: true });
@@ -733,6 +746,12 @@ export class Grid {
     const s = this.selection();
     if (s.c0 === 0 && s.c1 >= this.widths.length - 1) return "rows";
     return s.r0 === 0 && s.r1 >= this.displayRows() - 1 ? "columns" : null;
+  }
+
+  /** Whether all cells are selected. */
+  everything(): boolean {
+    const s = this.selection();
+    return s.c0 === 0 && s.c1 >= this.widths.length - 1 && s.r0 === 0 && s.r1 >= this.displayRows() - 1;
   }
 
   scrollToTop(): void {
@@ -1762,9 +1781,17 @@ export class Grid {
       case "Tab":
         // At the grid's edge Tab leaves the grid, so keyboard users are never trapped.
         if (e.shiftKey ? this.active.c === 0 : this.active.c >= lastCol) return;
-        move(0, e.shiftKey ? -1 : 1);
+        {
+          const run = this.run ?? { c: this.active.c, typed: false };
+          const c = this.shownLine(this.active.c + (e.shiftKey ? -1 : 1), e.shiftKey ? -1 : 1, lastCol, (i) => this.widths[i] === 0);
+          if (e.shiftKey) this.select({ r: this.active.r, c }); else move(0, 1);
+          this.run = run;
+        }
         break;
-      case "Enter": case "F2": this.startEdit(); break;
+      case "Enter": case "F2":
+        if (e.key === "Enter" && this.run?.typed) this.select(this.next({ r: this.active.r, c: this.run.c }, e.shiftKey ? -1 : 1, 0));
+        else this.startEdit();
+        break;
       case "Escape":
         if (this.copied) { this.copied = null; this.handlers.copyCancelled?.(); }
         else this.handlers.escaped?.();
@@ -1872,6 +1899,14 @@ export class Grid {
     this.invalidate();
   }
 
+  private scope: Range | null = null;
+  /** Outline the cells that Find is kept to. */
+  setScope(range: Range | null): void {
+    if (!range && !this.scope) return;
+    this.scope = range;
+    this.invalidate();
+  }
+
   private cancelEditor(): void {
     this.editing = null;
     this.editor.style.display = "none";
@@ -1892,11 +1927,12 @@ export class Grid {
     // Move first: keys pressed while the server confirms must not be overridden by a late
     // jump. A rejected value is reported by the handler and its cell is refreshed.
     if (dr || dc) {
-      const next = { r: Math.max(0, cell.r + dr), c: Math.max(0, cell.c + dc) };
+      const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
       this.select(next, next);
+      if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
     if (value !== before) {
-      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase }]);
+      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
     }
   }
 
@@ -2417,6 +2453,15 @@ export class Grid {
         const a = this.cellRect({ r: Math.max(x.r0, Math.min(x.r1, Math.max(0, first - 50))), c: Math.min(x.c0, cols.length - 1) }), b = this.cellRect({ r: Math.min(x.r1, last + 50), c: Math.min(x.c1, cols.length - 1) });
         ctx.strokeRect(a.x + 0.5, a.y + 0.5, b.x + b.w - a.x - 1, b.y + b.h - a.y - 1);
       }
+      ctx.restore();
+    }
+
+    if (this.scope && this.scope.r1 >= first && this.scope.r0 <= last && this.scope.c0 < cols.length) {
+      ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
+      // Only as far as the screen: a dashed line down a million rows takes seconds to draw.
+      const a = this.cellRect({ r: Math.max(this.scope.r0, first - 1), c: this.scope.c0 }), b = this.cellRect({ r: Math.min(this.scope.r1, last + 1), c: Math.min(this.scope.c1, cols.length - 1) });
+      ctx.strokeStyle = colors.accent; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
+      ctx.strokeRect(a.x + 1, a.y + 1, b.x + b.w - a.x - 2, b.y + b.h - a.y - 2);
       ctx.restore();
     }
 

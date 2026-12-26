@@ -91,6 +91,35 @@ async fn a_full_disk_fails_the_change_and_keeps_everything_acknowledged() {
     server.stop().await;
 }
 
+/// Work that needs more temporary files than `--temp-budget` allows says so in plain words, with
+/// what to do about it, and no path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_temp_budget_is_explained() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_with(dir.path(), |c| {
+        c.memory_budget = Some(128 << 20);
+        c.min_workbook_memory = 64 << 20;
+        c.temp_budget = Some(8 << 20); // half of it for the engine
+    })
+    .await;
+    let wb = server.create_workbook("wide").await;
+    let mut ws = server.ws(&wb).await;
+    // Text that does not compress, more of it than fits in memory.
+    let text = (0..8).map(|k| format!("md5((i + {k}0000000)::VARCHAR)")).collect::<Vec<_>>().join(" || ");
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": format!("SELECT i AS n, {text} AS s FROM range(800000) r(i)") })).await;
+    let spec = json!({ "table": "t", "sort": [{ "column": "s", "desc": true }] });
+    for format in ["parquet", "csv"] {
+        let (status, v) = server.get(&format!("/api/workbooks/{wb}/export?spec={}&format={format}", urlencode(&spec.to_string()))).await;
+        assert_eq!((status, v["error"].as_str()), (507, Some("This export needs more temporary disk space than the server may use (4 MiB). Start Alephgrid with a larger --temp-budget, or use fewer rows.")), "{format}: {v}");
+    }
+    // The same for a query, and the workbook goes on working.
+    let e = ws.call("query", json!({ "sql": "SELECT max(k) FROM (SELECT row_number() OVER (ORDER BY s) AS k, s FROM t)" })).await.unwrap_err();
+    assert!(e.contains("this needs more temporary disk space than the server may use (4 MiB)") && !e.contains("max_temp_directory_size"), "{e}");
+    assert_eq!(ws.ok("query", json!({ "sql": "SELECT count(*) FROM t" })).await["rows"], json!([[800000]]));
+    ws.close().await;
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_workbook_directory_fails_to_open_cleanly_and_recovers() {
     if is_root() {

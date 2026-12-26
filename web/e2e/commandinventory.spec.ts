@@ -213,7 +213,8 @@ const label = (l: string) => l.replace(/^✓ /, "").replace(/^Freeze (columns|ro
 CHANGES.add("Freeze columns").add("Freeze rows");
 
 test("U.T05: every visible menu and toolbar command works or says why; tools leave the workbook unchanged", async ({ page }) => {
-  test.setTimeout(240_000);
+  // It runs some 150 commands and waits after each one: 3 to 4 minutes, more on a slow machine.
+  test.setTimeout(480_000);
   const wb = await server.createWorkbook("Inventory"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) v(x, y)" });
   await ws.call("sheet_create", { name: "S" });
@@ -261,6 +262,16 @@ test("U.T05: every visible menu and toolbar command works or says why; tools lea
         const got = await outcome(page, () => runItem(page, menu, item.label, item.under));
         if (got !== want) problems.push(`${tab.source} ${menu} › ${item.label}: expected ${want}, got ${got}`);
         await closeAll(page);
+        if (key === "Refresh all") {
+          // It read the table's query again, which cannot be undone: Undo says so and does not take
+          // back the change before it. A new change is the next one to undo.
+          const was = await cells();
+          await tools.getByRole("button", { name: "Undo", exact: true }).click();
+          await expect(page.locator(".toast")).toContainText("“refresh” cannot be undone: it replaced the table's rows with a new result of its query");
+          expect(await cells()).toBe(was);
+          for (const value of ["11", "10"]) await ws.call("sheet_set", { sheet: 1, inputs: [{ row: 0, column: 0, value }] });
+          await closeAll(page);
+        }
       }
     }
     // The toolbar: every visible button opens its tool, or is disabled with a reason.

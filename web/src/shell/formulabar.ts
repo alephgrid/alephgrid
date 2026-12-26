@@ -55,7 +55,9 @@ const OPEN_KEY = "alephgrid-formula-bar";
 export function formulaBar(name: HTMLElement, input: HTMLElement, legend: HTMLElement, insert: () => void, ...end: HTMLElement[]): FormulaBar {
   const button = el("button", { class: "icon-btn formula-open", type: "button", onclick: () => bar.toggle() }, icon("chevron", 12));
   const node = el("div", { class: "formula-bar" }, name,
-    el("button", { class: "fx", type: "button", title: "Function help: find a function and insert it", "aria-label": "Function help", onclick: insert }, icon("fx")),
+    el("button", { class: "fx", type: "button", title: "Function help: find a function and insert it", "aria-label": "Function help",
+      // What is typed in the bar goes on: the function is put into it.
+      onmousedown: (e: MouseEvent) => e.preventDefault(), onclick: insert }, icon("fx")),
     el("div", { class: "formula-field" }, input, legend), ...end, button);
   const show = (open: boolean) => {
     node.classList.toggle("open", open);

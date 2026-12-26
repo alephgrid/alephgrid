@@ -14,7 +14,7 @@ import { changesetApi, mentionApi, moveText, showAmount, type BatchOutcome, type
 import { checkLine } from "./controls";
 import { needsFullReview, sampleBlocks, sampleSection } from "./sampling";
 import { trustSection } from "./trust";
-import { columnLetter, personName, shortDay, shortStamp as stamp } from "./format";
+import { columnLetter, counted, personName, shortDay, shortStamp as stamp } from "./format";
 import type { CellConflict, ExposureLine, MentionNotice, Premise, TableChange } from "./protocol";
 import { brandMark, icon, type IconName } from "./icons";
 import { el, formDialog, openModal, toast, toastError } from "./ui";
@@ -794,7 +794,7 @@ function batchSignOff(chosen: InboxItem[]): Promise<boolean> {
     const sign = el("button", { class: "btn btn-primary", type: "button" }, `Sign and apply ${rows}`);
     const cancel = el("button", { class: "btn", type: "button" }, "Cancel");
     const dialog = el("div", { class: "dialog signoff", "aria-label": "Sign off these changes" },
-      el("p", { class: "eyebrow" }, `Sign-off · ${rows} changes`),
+      el("p", { class: "eyebrow" }, `Sign-off · ${counted(rows, "change")}`),
       el("ol", { class: "batch-list" }, ...chosen.map((i) => el("li", {}, el("strong", {}, i.title), el("span", { class: "muted mono" }, ` ${counts(totalOf(i))} · ${i.effect.map((t) => t.table).join(", ")}`),
         i.writes_to ? el("span", { class: "flag-taint" }, ` writes to ${i.writes_to}`) : null))),
       chosen.some((i) => i.writes_to) ? el("p", { class: "rv-margin-note" }, `Some of these write to their source on approval: ${[...new Set(chosen.filter((i) => i.writes_to).map((i) => i.writes_to))].join("; ")}.`) : null,

@@ -586,6 +586,20 @@ impl Workbook {
             wb.place_new_table(&name, &TableSource::file(path))?;
             wb.table_info(&name)
         })
+        .map_err(|e| self.with_misfits(e, path, types, options))
+    }
+
+    /// The refusal of a file, with every value that does not fit the type of the refused column.
+    fn with_misfits(&self, mut e: anyhow::Error, path: &Path, types: &[ColumnType], options: &import::ImportOptions) -> anyhow::Error {
+        let Some(p) = e.downcast_mut::<import::ImportProblem>() else { return e };
+        let (Some(column), Some(value)) = (p.column.clone(), p.value.clone()) else { return e };
+        let chosen = types.iter().find(|t| t.name == column).map(|t| t.sql_type.clone());
+        let target = chosen.or_else(|| {
+            let found = import::reader_select_with(path, &[], options).ok()?;
+            self.db().describe(&found).ok()?.into_iter().find(|c| c.name == column).map(|c| c.sql_type)
+        });
+        p.misfits = target.and_then(|t| import::misfits(&self.conn, path, &column, &t, &value, types, options));
+        e
     }
 
     /// Detected columns and the first rows of a file, as they would be imported.
@@ -599,14 +613,25 @@ impl Workbook {
         let found = import::file_select(&db, path, &[], options).map_err(import::import_error)?;
         let detected = db.describe(&found).map_err(import::import_error)?;
         self.check_type_overrides(path, types, options)?;
-        let select = if types.is_empty() { found } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
-        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(import::import_error)?;
+        let changes = |c: &Column, detected: &str| -> Option<import::TypeChanges> {
+            if detected == c.sql_type {
+                return None;
+            }
+            let sql = import::changed_values(&found, &c.name, detected, &c.sql_type)?;
+            // A file that cannot be read to its end is refused by the import, not here.
+            let (count, from, to, rows): (i64, Option<String>, Option<String>, i64) = self.conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?;
+            let more = rows as u64 > import::CHECKED_ROWS;
+            (count > 0).then(|| import::TypeChanges { count: count as u64, of_first: more.then_some(import::CHECKED_ROWS), from: from.unwrap_or_default(), to: to.unwrap_or_default() })
+        };
+        let select = if types.is_empty() { found.clone() } else { import::file_select(&db, path, types, options).map_err(import::import_error)? };
+        let rows = db.run_preview(&select, import::PREVIEW_ROWS).map_err(|e| self.with_misfits(import::import_error(e), path, types, options))?;
         let columns = rows
             .columns
             .iter()
             .map(|c| {
                 let i = detected.iter().position(|d| d.name == c.name);
                 PreviewColumn {
+                    changes: i.and_then(|i| changes(c, &detected[i].sql_type)),
                     name: c.name.clone(),
                     sql_type: c.sql_type.clone(),
                     kind: c.kind,
@@ -780,7 +805,7 @@ impl Workbook {
 
     /// Refuse to take a table away that formulas elsewhere read.
     pub(crate) fn refuse_table_in_use(&self, table: &str) -> Result<()> {
-        let users: Vec<String> = self.cross_users(table, None)?.into_iter().filter(|u| u.contains('.') || u.starts_with("sheet cell ")).collect();
+        let users: Vec<String> = self.db().cross_users(table, None)?.into_iter().filter(|u| !matches!(u, crate::tableuse::Use::Own(_))).map(|u| u.to_string()).collect();
         if !users.is_empty() {
             bail!("{table:?} is read by formula column{} {}; change or delete {} first",
                 if users.len() == 1 { "" } else { "s" }, users.join(", "), if users.len() == 1 { "it" } else { "them" });
@@ -984,61 +1009,9 @@ impl Workbook {
         })
     }
 
-    /// Every spreadsheet formula in the workbook as (table, column, formula).
+    /// See [`Db::all_sheet_formulas`].
     pub(crate) fn all_sheet_formulas(&self) -> Result<Vec<(String, String, String)>> {
-        let mut out = Vec::new();
-        for t in storage::user_tables(&self.conn)? {
-            let sheet = self.db().sheet_formulas(&t)?;
-            for (name, f) in self.formulas(&t)? {
-                if sheet.contains(&name) {
-                    out.push((t.clone(), name, f));
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Spreadsheet formulas, in any table, that read `table` as a whole: its column `column`
-    /// (`Table[column]`), or with `column` set to None, the table at all. A VLOOKUP reads by
-    /// column number, so deleting a column before its returned column counts as reading it.
-    fn cross_users(&self, table: &str, column: Option<&str>) -> Result<Vec<String>> {
-        use crate::table_formula::Reference;
-        let position = match column {
-            Some(c) => self.db().layout(table)?.0.iter().position(|n| formula::same_name(n, c)).map(|p| p + 1),
-            None => None,
-        };
-        let mut out = Vec::new();
-        for (t, name, f) in self.all_sheet_formulas()? {
-            let Ok(refs) = crate::table_formula::references(&f) else { continue };
-            let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
-                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
-                (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
-                (Reference::Table { table: rt, positions, .. }, Some(_)) => {
-                    rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p))
-                }
-                _ => false,
-            });
-            if uses && !(t == table && Some(name.as_str()) == column) {
-                out.push(if t == table { format!("{name:?}") } else { format!("{t}.{name:?}") });
-            }
-        }
-        // Sheet cells that name tables. Those that only point into one by address do not hold
-        // it: they read whatever is there, as any address does.
-        for (place, f) in self.table_cells_in_use()? {
-            let Ok(refs) = crate::table_formula::references(&f) else { continue };
-            let uses = refs.iter().any(|r| match (r, column) {
-                (Reference::Column { table: rt, .. } | Reference::Table { table: rt, .. } | Reference::Columns { table: rt, .. }, None) => rt.eq_ignore_ascii_case(table),
-                (Reference::Columns { table: rt, first, last, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && (formula::same_name(first, c) || formula::same_name(last, c)),
-                (Reference::Column { table: rt, column: rc, .. }, Some(c)) => rt.eq_ignore_ascii_case(table) && formula::same_name(rc, c),
-                (Reference::Table { table: rt, positions, .. }, Some(_)) => rt.eq_ignore_ascii_case(table) && position.is_some_and(|p| positions.iter().any(|q| *q >= p)),
-                _ => false,
-            });
-            if uses {
-                out.push(format!("sheet cell {}", place.text((false, false))));
-            }
-        }
-        Ok(out)
+        self.db().all_sheet_formulas()
     }
 
     /// Formula columns of `table`, other than `column` itself, that reference `column`.
@@ -1058,7 +1031,8 @@ impl Workbook {
             bail!("unknown column {name:?}");
         }
         let mut users: Vec<String> = self.dependents(table, name)?.into_iter().map(|u| format!("{u:?}")).collect();
-        for u in self.cross_users(table, Some(name))? {
+        for u in self.db().cross_users(table, Some(name))? {
+            let u = u.to_string();
             if !users.contains(&u) { users.push(u); }
         }
         if !users.is_empty() {
@@ -1356,8 +1330,9 @@ impl Workbook {
     }
 
     /// Find text in a view (see [`Db::find_in_view`]).
-    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
-        self.db().find_in_view(id, text, match_case, from, backwards, count)
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
+        self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }
 
     /// Distinct values of a column with their counts (see [`Db::column_values`]).
@@ -1932,10 +1907,9 @@ impl Workbook {
                 sheets
             } else {
                 warnings.extend(restored);
-                // The sheets the restored tables live in are reported with the tables, in the notes.
-                let homes: Vec<u32> = self.sheet_tables(None)?.into_iter().map(|t| t.sheet).collect();
+                // A sheet that is a table again is still a sheet of the file: it keeps its name.
                 let now = self.sheets().list();
-                now.into_iter().filter(|n| !homes.contains(&n.index) && sheets.iter().any(|s| s.name == n.name)).collect()
+                now.into_iter().filter(|n| sheets.iter().any(|s| s.name == n.name)).collect()
             };
             warnings.extend(finished);
             Ok(Imported::Sheets { sheets, warnings })
@@ -2387,57 +2361,6 @@ impl Reader {
         self.db().recalculate(table, ticket)
     }
 
-    /// Everything an XLSX download leaves out or changes (F.13): the sheets' notes (see
-    /// [`crate::sheets::Sheets::xlsx_compatibility`]), and tables, which are not part of the file.
-    pub fn xlsx_compatibility(&self) -> Result<Vec<String>> {
-        let mut notes = self.sheets().xlsx_compatibility()?;
-        let workers: Vec<String> = self.shared.functions.active.read().unwrap().keys().cloned().collect();
-        let calling = self.sheets().cells_calling(&workers);
-        if !calling.is_empty() {
-            notes.push(format!(
-                "{} cell(s) call Python functions, which Excel does not have: Excel shows #NAME? there. Export with cached values to keep their results",
-                calling.len()
-            ));
-        }
-        // What sheets hold beside their cells that the file format does not get (S.09–S.11).
-        let infos = self.sheets().list();
-        for info in infos {
-            if let Some(lost) = crate::xlsxpage::left_out(&self.sheet_page_setup(info.index)?) {
-                notes.push(format!("sheet {}: {lost}", info.name));
-            }
-            notes.extend(self.chart_notes(info.index, &info.name)?);
-            let pivots = self.sheet_pivots(info.index)?.len();
-            if pivots > 0 {
-                notes.push(format!("sheet {}: {pivots} pivot table(s) are written as their values; their fields stay in the workbook", info.name));
-            }
-            let shapes = self.shapes(info.index)?;
-            let icons = shapes.iter().filter(|s| s.kind == crate::ShapeKind::Icon).count();
-            if icons > 0 {
-                notes.push(format!("sheet {}: {icons} icon(s) are not in the file; they stay in the workbook", info.name));
-            }
-            if shapes.iter().any(|s| s.group.is_some()) {
-                notes.push(format!("sheet {}: grouped shapes are written one by one", info.name));
-            }
-        }
-        let tables = self.db().list_tables()?;
-        if !tables.is_empty() {
-            notes.push(format!(
-                "{} table(s) are in the file only when you include tables: each becomes a sheet (at most {} cells per table, {} in all; larger tables are cut, and the notes say so). Importing the file here makes them tables again.",
-                tables.len(),
-                crate::xlsx::TABLE_CELLS,
-                crate::xlsx::TOTAL_CELLS
-            ));
-        }
-        for t in tables {
-            let cells = t.row_count.saturating_add(1).saturating_mul(t.column_count.max(1) as u64);
-            if cells > crate::xlsx::TABLE_CELLS {
-                notes.push(format!("table {} ({} rows) is larger than an export holds: its sheet would keep its first rows only; download all of it as CSV or Parquet", t.name, t.row_count));
-            }
-        }
-        notes.extend(crate::xlsx::ROUND_TRIP_LIMITS.iter().map(|s| s.to_string()));
-        Ok(notes)
-    }
-
     /// Check a formula as if typed into a sheet cell: the sheet engine's parse, or for a
     /// formula that reads tables, whether it compiles as a table cell.
     pub fn check_sheet_formula(&self, sheet: u32, row: u32, column: u32, formula: &str) -> Result<Option<crate::sheets::FormulaProblem>> {
@@ -2485,8 +2408,9 @@ impl Reader {
         self.db().view_sql(spec)
     }
 
-    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
-        self.db().find_in_view(id, text, match_case, from, backwards, count)
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &crate::FindWithin) -> Result<FindResult> {
+        self.db().find_in_view(id, text, match_case, from, backwards, count, within)
     }
 
     pub fn preview_query(&self, sql: &str, limit: usize) -> Result<QueryPreview> {
@@ -2652,12 +2576,34 @@ pub(crate) fn stored_sheets(conn: &Connection) -> Result<Sheets> {
     sheets.set_layouts(layouts, storage::revision(conn)?);
     sheets.restore_calculation(crate::calculation::stored(conn)?);
     sheets.restore_hidden_formulas(crate::sheetlocks::hidden_formulas(conn)?);
+    sheets.keep_ids(sheet_ids_used(conn)?);
     Ok(sheets)
+}
+
+/// The highest id a sheet of this file ever had, as stored. A file from before this was kept
+/// says it by what it still holds of sheets that are gone.
+fn sheet_ids_used(conn: &Connection) -> Result<u32> {
+    if let Some(used) = storage::meta_get(conn, SHEET_IDS)?.and_then(|v| v.parse().ok()) {
+        return Ok(used);
+    }
+    let mut parts = vec!["SELECT max(TRY_CAST(regexp_extract(key, '^(sheet_[a-z_]+|pivot_body):([0-9]+)', 2) AS BIGINT)) AS id FROM _rf_meta"];
+    for (table, part) in [
+        ("_rf_comments", "SELECT max(sheet) FROM _rf_comments"),
+        ("_rf_regions", "SELECT max(sheet) FROM _rf_regions"),
+        ("_rf_steps", "SELECT max(TRY_CAST(id AS BIGINT)) FROM (SELECT unnest(regexp_extract_all(regexp_extract(sheets, '\"tabs\":\\[([0-9,]*)\\]', 1), '[0-9]+')) AS id FROM _rf_steps)"),
+    ] {
+        if storage::table_exists(conn, table)? {
+            parts.push(part);
+        }
+    }
+    let used: Option<i64> = storage::one(conn, &format!("SELECT max(id) FROM ({})", parts.join(" UNION ALL ")), [], |r| r.get(0))?;
+    Ok(used.and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 /// Write the sheet model and its layouts (inside the caller's transaction).
 pub(crate) fn store_sheets(conn: &Connection, sheets: &Sheets) -> Result<()> {
     storage::meta_set(conn, SHEET_LAYOUTS, &serde_json::to_string(sheets.layouts())?)?;
+    storage::meta_set(conn, SHEET_IDS, &sheets.ids_used().to_string())?;
     crate::calculation::store(conn, &sheets.calculation())?;
     conn.execute_batch("DELETE FROM _rf_sheets;")?;
     if let Some(bytes) = sheets.to_bytes() {
@@ -2669,6 +2615,9 @@ pub(crate) fn store_sheets(conn: &Connection, sheets: &Sheets) -> Result<()> {
 
 /// `_rf_meta` key of the sheets' layouts (see [`SheetInfo::layout`]).
 const SHEET_LAYOUTS: &str = "sheet_layouts";
+/// `_rf_meta` key of the highest id a sheet ever had. Not named `sheet_…`: putting an earlier
+/// version back (`versions.rs`) must not lower it.
+const SHEET_IDS: &str = "ids_of_sheets";
 
 /// SQL text literal of an edit's base value as fetched (see [`wire`](crate::wire)), cast
 /// to the column's type when compared.

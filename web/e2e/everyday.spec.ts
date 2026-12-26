@@ -52,6 +52,45 @@ test("Alt+= offers the block above and totals every column of a selection", asyn
   await expect.poll(async () => [...await cells(4, 1, 0), ...await cells(4, 1, 1)]).toEqual(["6", "60"]);
 });
 
+/** The page hears the answers to its reads of cells late, as on a slow computer. */
+const slowReads = (page: Page, ms: number) => page.routeWebSocket(/\/ws\//, (ws) => {
+  const up = ws.connectToServer(), ids = new Set<number>();
+  ws.onMessage((m) => { const x = JSON.parse(String(m)) as { id: number; op: string }; if (x.op === "sheet_fetch") ids.add(x.id); up.send(m); });
+  up.onMessage((m) => { if (typeof m === "string" && ids.has((JSON.parse(m) as { id: number }).id)) setTimeout(() => ws.send(m), ms); else ws.send(m); });
+});
+
+test("Alt+= right after an Undo sums the cells as they are then", async ({ page }) => {
+  await slowReads(page, 500);
+  const { cells } = await setUp(page, [["1"], ["2"], ["3"]]);
+  await expect(page.locator(".formula-input")).toHaveValue("1");
+  await press(page, "Shift+ArrowDown", 3);
+  await press(page, "Alt+=");
+  await expect.poll(() => cells(3, 1, 0)).toEqual(["6"]);
+  await press(page, "ControlOrMeta+z");
+  await expect.poll(() => cells(3, 1, 0)).toEqual([""]);
+  await press(page, "ControlOrMeta+Home");
+  await press(page, "Shift+ArrowDown", 3);
+  await press(page, "Alt+=");
+  await expect.poll(() => cells(3, 1, 0)).toEqual(["6"]);
+  await expect(page.locator(".toasts")).not.toContainText("someone else");
+});
+
+test("a value typed right after an Undo is saved, and nobody else is blamed", async ({ page }) => {
+  await slowReads(page, 500);
+  const { cells } = await setUp(page, [["1"]]);
+  await expect(page.locator(".formula-input")).toHaveValue("1");
+  await page.keyboard.type("2");
+  await press(page, "Enter");
+  await expect.poll(() => cells(0, 1, 0)).toEqual(["2"]);
+  await press(page, "ControlOrMeta+z");
+  await expect.poll(() => cells(0, 1, 0)).toEqual(["1"]);
+  await press(page, "ArrowUp");
+  await page.keyboard.type("3");
+  await press(page, "Enter");
+  await expect.poll(() => cells(0, 1, 0)).toEqual(["3"]);
+  await expect(page.locator(".toasts")).not.toContainText("someone else");
+});
+
 test("Alt+Enter starts a line in the cell and in the opened formula bar", async ({ page }) => {
   const { cells, ws } = await setUp(page, [[""]]);
   await page.keyboard.type("one");
@@ -83,6 +122,9 @@ test("cells are inserted and deleted, and formulas follow", async ({ page }) => 
   await expect.poll(() => cells(0, 4, 0)).toEqual(["1", "", "2", "3"]);
   expect(await cells(0, 3, 1)).toEqual(["x", "y", "z"]);
   expect(await cells(0, 1, 2)).toEqual(["6"]);
+  // The dialog is there until the sheet is read again, and keys are its own until then.
+  await expect(insert).toBeHidden();
+  await expect(page.locator(".grid-host")).toBeFocused();
   await press(page, "ControlOrMeta+-");
   const del = page.getByRole("dialog", { name: "Delete cells" });
   await del.getByRole("radio", { name: "Shift cells up" }).check();

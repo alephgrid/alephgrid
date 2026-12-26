@@ -9,6 +9,27 @@ use serde_json::Value;
 #[error("{0}")]
 pub struct TooLarge(pub String);
 
+/// An operation needed more room for temporary files than the engine may use.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("{0}")]
+pub struct TempSpace(pub String);
+
+/// `e` in plain words when the engine ran into its limit on temporary files; any other error as it
+/// is. `what` starts the sentence ("this export").
+pub fn temp_space(e: anyhow::Error, what: &str) -> anyhow::Error {
+    let text = format!("{e:#}");
+    // "Out of Memory Error: failed to offload data block … (31.9 GiB/32.0 GiB used). This limit was
+    // set by the 'max_temp_directory_size' setting."
+    if !(text.contains("Out of Memory Error") && text.contains("'max_temp_directory_size'")) {
+        return e;
+    }
+    let limit = text.split_once(" used)").and_then(|(before, _)| before.rsplit_once('/')).map(|(_, limit)| limit.trim());
+    // Only a size is repeated, never another part of the message.
+    let limit = limit.filter(|l| l.split_once(' ').is_some_and(|(n, unit)| n.parse::<f64>().is_ok() && ["bytes", "KiB", "MiB", "GiB", "TiB"].contains(&unit)));
+    let limit = limit.map(|l| format!(" ({})", l.replace(".0 ", " "))).unwrap_or_default();
+    TempSpace(format!("{what} needs more temporary disk space than the server may use{limit}. Start Alephgrid with a larger --temp-budget, or use fewer rows.")).into()
+}
+
 /// Most rows in one fetch.
 pub const MAX_FETCH_ROWS: u64 = 5_000;
 /// Most cells (rows × columns) in one fetch; wide views get fewer rows.
@@ -92,6 +113,20 @@ pub const UNDO_COLUMN_ROWS: u64 = 20_000_000;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_limit_on_temporary_files_is_said_in_plain_words() {
+        let raw = "writing /srv/data/.exports/x/export: Out of Memory Error: failed to offload data block of size 256.0 KiB (31.9 GiB/32.0 GiB used).\nThis limit was set by the 'max_temp_directory_size' setting.";
+        let e = super::temp_space(anyhow::anyhow!(raw), "this export");
+        assert!(e.downcast_ref::<super::TempSpace>().is_some());
+        assert_eq!(e.to_string(), "this export needs more temporary disk space than the server may use (32 GiB). Start Alephgrid with a larger --temp-budget, or use fewer rows.");
+        // A second pass and other errors change nothing.
+        assert!(super::temp_space(e, "this").to_string().starts_with("this export needs"));
+        assert_eq!(super::temp_space(anyhow::anyhow!("Out of Memory Error: could not allocate block"), "this").to_string(), "Out of Memory Error: could not allocate block");
+        // What stands where the size should is not repeated.
+        let odd = super::temp_space(anyhow::anyhow!("Out of Memory Error: /srv/secret used) 'max_temp_directory_size'"), "this").to_string();
+        assert!(!odd.contains("secret"), "{odd}");
+    }
 
     #[test]
     fn fetch_rows_is_clamped_by_rows_and_cells() {

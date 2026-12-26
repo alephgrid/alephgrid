@@ -596,8 +596,8 @@ async fn xlsx_keeps_formulas_or_exports_cached_values() {
     ws.ok("sheet_create", json!({ "name": "Plan" })).await;
     set(&mut ws, json!([{ "row": 0, "column": 0, "value": " ab " }, { "row": 0, "column": 1, "value": "=NORMALIZE_SKU(A1)" }])).await;
     assert_eq!(computed(&mut ws, 0, 1).await, "AB");
-    let notes = ws.ok("xlsx_compatibility", json!({})).await;
-    assert!(notes.to_string().contains("1 cell(s) call Python functions"), "{notes}");
+    let notes = ws.ok("export_notes", json!({})).await;
+    assert!(notes.to_string().contains("1 cell calls Python functions"), "{notes}");
     let (code, _, plain) = server.download(&format!("/api/workbooks/{wb}/export.xlsx")).await;
     assert_eq!(code, 200);
     let px = sheet_xml(&plain).to_lowercase();

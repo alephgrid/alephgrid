@@ -251,7 +251,7 @@ that start their servers as programs. See [MCP.md](MCP.md).
 |---|---|---|
 | `--url URL` | `ALEPHGRID_URL`, else `http://127.0.0.1:7878` | The server to connect to |
 | `--token TOKEN` | `ALEPHGRID_AGENT_TOKEN` | The agent connection's token. Needed without `--serve` |
-| `--serve DIR` | none | Run a server on this folder inside the program instead, with a connection that lasts a day |
+| `--serve DIR` | none | Run a server on this folder inside the program instead. The folder keeps one connection for this, so a later session sees changes that still wait; its token ends with the session. The app must not be open on the folder |
 | `--open` | off | With `--serve`, open the browser too |
 
 ## wrap
