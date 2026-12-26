@@ -1076,7 +1076,8 @@ for (const ms of [0, 300]) {
     else await page.keyboard.press("F2");
     await page.keyboard.type(" mine");
     await ws.call("insert_rows", { view_id, at: 0, count: 1 });
-    await expect(page.locator(".statusbar, .status, body").first()).toContainText("3 rows");
+    // The page has read the rows again: another record is in this one.
+    await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /old$/);
     line.out = ms;
     await page.keyboard.press("Enter");
     await expect.poll(cities).toEqual([null, "old", "x mine"]);
@@ -1090,7 +1091,7 @@ for (const ms of [0, 300]) {
     await page.keyboard.press("F2");
     await page.keyboard.type(" mine");
     await ws.call("delete_rows", { view_id, start: 0, count: 1 });
-    await expect(page.locator("body")).toContainText("1 row");
+    await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /x$/);
     line.out = ms;
     await page.keyboard.press("Enter");
     await expect(note(page)).toContainText("trips!B2, “old mine”");
@@ -1259,4 +1260,17 @@ test("a version is restored while entries are on their way: they are kept in the
   await expect(note(page)).toContainText("Other!A2, “one”");
   await page.waitForTimeout(300);
   expect([await column(ws, "Calc"), await column(ws, "Other")]).toEqual([[null, null, null, null, null, null], ["kept", null, null, null, null, null]]);
+});
+
+for (const where of ["the cell", "the formula bar"]) test(`a cell that is emptied while its record is deleted elsewhere: that is said (${where})`, async ({ page }) => {
+  const { ws, cities } = await trips(page);
+  const { view_id } = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+  if (where === "the cell") await page.keyboard.press("F2"); else await bar(page).click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await ws.call("delete_rows", { view_id, start: 0, count: 1 });
+  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /x$/);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("alert").filter({ hasText: "Not saved: rows or columns were added, deleted or moved while you were typing." })).toBeVisible();
+  expect(await cities()).toEqual(["x"]);
 });

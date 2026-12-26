@@ -3623,7 +3623,7 @@ export class WorkbookScreen {
     const { id } = this.active;
     if (edits.length === 1 && edits[0].began && !force) {
       const now = this.whereNow(edits[0]);
-      if (!now) { this.lost(id, edits, edits[0].began.added?.refused ? ROW_LOST : SHIFTED); this.grid.invalidate(); return false; }
+      if (!now) return this.strayed(id, edits[0]);
       edits = [now];
     }
     const [one] = edits;
@@ -3878,6 +3878,14 @@ export class WorkbookScreen {
     if (edits.length !== 1 || !e.typed || e.value === null) return false;
     this.keepDraft({ sheet, r: e.r, c: e.c }, e.value, e.value.length, `Not saved: ${why}`, false, true);
     return true;
+  }
+
+  /** An entry whose cell is not known any more is not saved. */
+  private strayed(sheet: number, e: GridEdit): false {
+    const why = e.began?.added?.refused ? ROW_LOST : SHIFTED;
+    if (!this.lost(sheet, [e], why)) this.refuse(`Not saved: ${why}`);
+    this.grid.invalidate();
+    return false;
   }
 
   /** Edits of a Table's records as they are sent. Existing records are named by id, so an edit
@@ -4336,7 +4344,7 @@ export class WorkbookScreen {
   private async saveBar(at: Place, { text, base, began }: BarEdit): Promise<boolean> {
     if (readOnly(this.role)) { this.refuse("You can only view this workbook."); return true; }
     const now = this.whereNow({ r: at.r, c: at.c, began });
-    if (!now) { this.lost(at.sheet, [{ r: at.r, c: at.c, value: text, typed: true }], began?.added?.refused ? ROW_LOST : SHIFTED); return false; }
+    if (!now) return this.strayed(at.sheet, { r: at.r, c: at.c, value: text || null, typed: true, began });
     const { r, c } = now;
     const area = this.model.at(c), col = area?.column(c);
     const refused = (value: string, e: unknown) => { this.keepDraft(at, value, value.length, `Formula not saved: ${clause((e as Error).message)} Correct it, or press Escape to discard it.`); return false; };
