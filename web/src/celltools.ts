@@ -180,7 +180,7 @@ export class CellTools {
       return;
     }
     // One cell stands for the block around it, which is sorted by that cell's column.
-    const from = host.active().c;
+    const cell = host.active(), from = cell.c;
     if (s.r0 === s.r1) { const block = await grow(); if (block && block.r1 > block.r0) host.select(block); }
     const at = selected();
     if (!at) return;
@@ -190,7 +190,8 @@ export class CellTools {
     const columns = Array.from({ length: area.columns }, (_, i) => area.column + i);
     const heads = this.headed(area);
     await sortDialog({
-      sorted: () => host.focus(),
+      // The block was selected to show what is sorted: the person's own selection comes back.
+      sorted: () => { if (s.r0 === s.r1) host.select({ r0: cell.r, c0: cell.c, r1: s.r0, c1: cell.c === s.c0 ? s.c1 : s.c0 }); host.focus(); },
       title: "Sort", start: before?.by ?? [{ column: Math.min(area.columns - 1, Math.max(0, from - area.column)) }],
       kind: (i, header) => { const c = columns[i], from = area.row + (header ? 1 : 0); return guessKind(Array.from({ length: Math.min(40, area.row + area.rows - from) }, (_, n) => ({ text: host.text(from + n, c), words: host.isText(from + n, c) }))); },
       columns: (header) => columns.map((c) => (header && host.text(area.row, c)) || `Column ${columnLetter(c)}`),

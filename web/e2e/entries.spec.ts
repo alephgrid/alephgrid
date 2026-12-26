@@ -331,6 +331,35 @@ test("a press on something else does not let the next key replace the entry", as
   await expect.poll(() => column(ws, "Calc", 1)).toEqual([null, "first", null, null, null, null]);
 });
 
+for (const [way, sort] of [
+  ["the Sort button", async (page) => { await tool(page, "Sort").click(); await pick(page, /^Sort (by|rows by|below) .*A to Z/); }],
+  ["the Sort dialog", async (page) => { await tool(page, "Sort").click(); await pick(page, /^Sort…/); await page.getByRole("dialog", { name: /^Sort/ }).getByRole("button", { name: "Sort", exact: true }).click(); await expect(page.getByRole("dialog")).toHaveCount(0); }],
+] as [string, (page: Page) => Promise<void>][]) for (const wait of [0, 600]) test(`a sort of a sheet from ${way} leaves the selection as it was, and the next word is for that cell (${wait} ms later)`, async ({ page }) => {
+  const { ws } = await start(page, "Calc");
+  for (const [r, name, n] of [[0, "Rent", "77"], [1, "Food", "88"], [2, "Bus", "99"]] as [number, string, string][]) { await put(ws, 0, r, 0, name); await put(ws, 0, r, 1, n); }
+  await goToCell(page, "A2");
+  await expect(bar(page)).toHaveValue("Food");
+  await sort(page);
+  if (wait) { await page.waitForTimeout(wait); await expect(at(page)).toHaveText("A2"); }
+  await page.keyboard.type("word");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await column(ws, "Calc")).slice(0, 3)).toEqual(["Bus", "word", "Rent"]);
+  await expect(at(page)).toHaveText("A3");
+  await expect(errors(page)).toHaveCount(0);
+});
+
+for (const where of ["an ordinary sheet", "a table"]) test(`Escape leaves the menu of the Sort button for the button, on ${where}`, async ({ page }) => {
+  if (where === "a table") await trips(page);
+  else { const { ws } = await start(page, "Calc"); await put(ws, 0, 0, 0, "a"); await put(ws, 0, 1, 0, "b"); }
+  for (const name of where === "a table" ? ["Sort"] : ["Sort", "Fill color"]) {
+    await tool(page, name).click();
+    await expect(tool(page, name)).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Escape");
+    await expect(tool(page, name)).toHaveAttribute("aria-expanded", "false");
+    await expect(tool(page, name)).toBeFocused();
+  }
+});
+
 test("an entry begun before a table's rows were there is kept, not sent, when a row was deleted meanwhile", async ({ page }) => {
   const { ws, line } = await start(page, "Calc");
   await ws.call("create_table_from_query", { name: "trips", sql: "SELECT i::INTEGER AS id, 'old' || i AS city FROM range(1, 9) r(i) ORDER BY i" });

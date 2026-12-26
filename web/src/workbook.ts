@@ -2793,7 +2793,9 @@ export class WorkbookScreen {
     if (!tool) return;
     this.toolPressed = e.detail > 0 ? tool : null;
     const on = document.activeElement;
-    if (this.toolPressed && (on === tool || !on || on === document.body) && !this.barEdit) this.toCells();
+    // A button with a menu keeps the keyboard until something is chosen, though its menu may come a
+    // moment later: Escape goes back to it.
+    if (this.toolPressed && !tool.hasAttribute("aria-haspopup") && (on === tool || !on || on === document.body) && !this.barEdit) this.toCells();
   };
   /** So it is after a command of the menu bar, or of a menu that a pressed toolbar button opened. */
   private commandDone = (e: Event): void => {
@@ -5565,10 +5567,10 @@ export class WorkbookScreen {
 
   /** The open sheet, its selected ordinary cells and the layout they are shown in; null when no
    *  sheet is open, a Table is under the selection, or the layout is out of date. */
-  private selectedSheetArea(what: string): { sheet: number; area: CellArea; layout: number } | null {
-    if (!this.active || this.overTable(what)) return null;
+  private selectedSheetArea(what: string, range?: Range): { sheet: number; area: CellArea; layout: number } | null {
+    const sel = { ...range ?? this.grid.selection() };
+    if (!this.active || this.overTable(what, sel.c0, sel.c1)) return null;
     const sheet = this.active.index;
-    const sel = this.grid.selection();
     sel.r1 = Math.min(sel.r1, MAX_SHEET_ROWS - 1);
     const layout = this.shownLayout(sheet, sel.r0, sel.r1);
     if (layout === null) return null;
@@ -5985,8 +5987,8 @@ export class WorkbookScreen {
   }
 
   /** S.06: sort the selected rows of the sheet by the first selected column. */
-  private async sortRange(desc: boolean, header: boolean, column = 0): Promise<void> {
-    const at = this.selectedSheetArea("Sorting a range");
+  private async sortRange(desc: boolean, header: boolean, column = 0, range?: Range): Promise<void> {
+    const at = this.selectedSheetArea("Sorting a range", range);
     if (!at) return;
     const { sheet, area, layout } = at;
     await this.rearranging(async () => {
@@ -6607,8 +6609,7 @@ export class WorkbookScreen {
       apply: async (next) => {
         const sort = next.sort[0];
         if (sort) {
-          this.grid.select({ r: area.row, c: column }, { r: area.row + area.rows - 1, c: area.column + area.columns - 1 });
-          await this.sortRange(sort.desc, header);
+          await this.sortRange(sort.desc, header, 0, { r0: area.row, c0: column, r1: area.row + area.rows - 1, c1: area.column + area.columns - 1 });
           return;
         }
         const f = next.filters.find((x) => x.column === col.name && x.op === "in");
@@ -7036,10 +7037,8 @@ export class WorkbookScreen {
       ];
     })() : (() => {
       const none = sel.r1 === sel.r0 && !(block && block.r1 > block.r0) && "Go to a cell of the rows to sort first", by = columnLetter(block ? c : sel.c0);
-      const run = (desc: boolean, header: boolean) => () => {
-        if (block) this.grid.select({ r: block.r0, c: block.c0 }, { r: block.r1, c: block.c1 });
-        void this.sortRange(desc, header, block ? c - block.c0 : 0);
-      };
+      // The person's selection stays as it is.
+      const run = (desc: boolean, header: boolean) => () => void this.sortRange(desc, header, block ? c - block.c0 : 0, block ?? undefined);
       const heads = block && !none && this.tools.headed(areaOf(block)) ? this.model.cells.cell(block.r0, c)?.[0] : "";
       if (heads) return [
         { label: `Sort by ${heads}, A to Z`, icon: "arrowUp" as const, action: run(false, true) },
