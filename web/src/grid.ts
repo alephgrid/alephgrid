@@ -138,7 +138,19 @@ export type GridEdit = { r: number; c: number; value: string | null; base?: Cell
    *  on its way, or before an Undo was on screen. */
   over?: Write | "undo";
   /** This edit itself, for the ones made over it. */
-  write?: Write };
+  write?: Write;
+  /** Where it stood when it began. */
+  began?: Began;
+  /** Its record, which can have another row by the time it is saved, or the new row it is in. */
+  record?: number; added?: NewRow };
+/** A row that entries of ours add to a Table: its record, once it was added, and the row it follows. */
+export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
+/** Where an edit stood when it began: rows and columns can move while the person types. `lay`: the
+ *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row. */
+export interface Began {
+  lay?: { layout: number; at: number };
+  table?: string; column?: string; record?: number; generation?: number; added?: NewRow;
+}
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -160,6 +172,10 @@ export interface GridHandlers {
   /** Editing is about to start (`typed`: with this character): false when the cell is not
    *  edited in place, and the handler did or said something else. */
   beforeEdit(cell: Cell, typed?: string): boolean;
+  /** Where an edit that begins in `cell` stands. */
+  began?(cell: Cell): Began;
+  /** Whether a copy of ours has not reached the clipboard yet. */
+  copying?(): boolean;
   /** The text being typed in a cell, after each change; null when that ends without a change. */
   editing?(text: string | null): void;
   /** The arrow of a cell with a list was clicked (or Alt+↓ pressed): offer its values under it. */
@@ -302,6 +318,7 @@ export class Grid {
   private editing: Cell | null = null;
   /** The edited cell's value when editing started (see `GridModel.base`). */
   private editingBase: CellValue | undefined;
+  private editingBegan: Began | undefined;
   private referenceAnchor: Cell | null = null;
   /** A fill-handle drag in progress. */
   private fillDrag: { source: Range; target: Range } | null = null;
@@ -416,7 +433,7 @@ export class Grid {
       if (this.editing) return;
       const text = e.clipboardData?.getData("text/plain") ?? "";
       const html = e.clipboardData?.getData("text/html") ?? "";
-      if (text || html) {
+      if (text || html || this.handlers.copying?.()) {
         e.preventDefault();
         // A jump or a select-all under way moves the active cell first.
         const paste = () => this.handlers.paste(this.active, text, html || undefined);
@@ -817,6 +834,7 @@ export class Grid {
     const cell = this.model.cell(this.active.r, this.active.c);
     this.editing = { ...this.active };
     this.editingBase = this.model.base(this.active.r, this.active.c);
+    this.editingBegan = this.handlers.began?.({ ...this.active });
     this.editor.value = initial ?? this.currentText(this.active);
     this.placeEditor();
     this.editorRow.hidden = false;
@@ -2017,7 +2035,7 @@ export class Grid {
     this.focus();
     this.handlers.editing?.(null);
     if (dr || dc) this.moveOn(cell, dr, dc, changed);
-    if (changed) void this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
+    if (changed) void this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true, began: this.editingBegan }]);
   }
 
   // --------------------------------------------------------------- drawing

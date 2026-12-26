@@ -51,6 +51,12 @@ class OwnWrites<V> {
     const e = this.map.get(key), waits = !!e?.sent.length;
     this.map.set(key, { value, until: Infinity, sent: [...(e?.sent ?? []), value], truth: waits ? e!.truth : base, saved: waits && e!.saved, last });
   }
+  /** Cells of ours have another place now. */
+  move(keys: [string, string][]): void {
+    const held = keys.map(([from, to]) => [to, this.map.get(from)] as const);
+    for (const [from] of keys) this.map.delete(from);
+    for (const [to, e] of held) if (e) this.map.set(to, e);
+  }
   waits(key: string): boolean { return !!this.map.get(key)?.sent.length; }
   /** The latest write of the cell, while it is on its way. */
   last(key: string): Write | undefined { const e = this.map.get(key); return e?.sent.length ? e.last : undefined; }
@@ -424,6 +430,8 @@ export class RowCache extends BlockCache<RowsBlock> {
     this.own.clear();
   }
 
+  /** New rows of ours come after ones of somebody else: `keys` are their cells, before and now. */
+  moveOwn(keys: [string, string][]): void { this.own.move(keys); }
   /** Whether an edit of the cell is still on its way, and the latest one that is. */
   pending(r: number, c: number): boolean { return this.own.waits(cellKey(r, c)); }
   last(r: number, c: number): Write | undefined { return this.own.last(cellKey(r, c)); }

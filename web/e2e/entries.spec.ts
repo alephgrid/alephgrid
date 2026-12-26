@@ -269,7 +269,7 @@ for (const [way, go] of [
   ["New sheet", async (page: Page) => { await page.getByRole("button", { name: "New sheet", exact: true }).click(); await page.getByRole("menuitem", { name: /New sheet/ }).click(); }],
   ["Duplicate sheet", (page: Page) => menuCommand(page, "Sheet", "Duplicate sheet")],
   ["Turn sheet into a table", (page: Page) => menuCommand(page, "Sheet", "Turn sheet into a table")],
-] as const) test(`keys pressed before the sheet of “${way}” is there are entered nowhere, and that is said`, async ({ page }) => {
+] as const) test(`keys pressed before the sheet of “${way}” is there: an entry in it, or it is said that they are lost`, async ({ page }) => {
   const { ws, line } = await start(page, "Calc", "Other");
   await put(ws, 0, 0, 0, "head");
   await put(ws, 0, 1, 0, "row");
@@ -278,7 +278,6 @@ for (const [way, go] of [
   await page.keyboard.type("first");
   line.ms = 500;
   await go(page);
-  // With an Enter in it, it is more than the start of an entry.
   await page.keyboard.type("lo");
   await page.keyboard.insertText("😀");
   await page.keyboard.type("stx");
@@ -286,11 +285,13 @@ for (const [way, go] of [
   await expect(page.locator(".busy")).toHaveText("Adding the sheet…");
   await page.keyboard.press("Enter");
   await page.keyboard.press("Delete");
-  await expect(errors(page)).toContainText(/“lo😀st” was not entered: the .* (not there yet|being made)\./);
+  // The Enter ends an entry in the new sheet; the Delete after it is for nobody.
+  const kept = way !== "Turn sheet into a table";
+  await expect(errors(page)).toContainText(kept ? "The keys you pressed were not entered: the new sheet was not there yet." : "“lo😀st” was not entered: the table was still being made.");
   line.ms = 0;
   await expect(page.locator(".busy")).toBeHidden();
-  const cells = JSON.stringify(await Promise.all((await ws.call("sheets")).map((s) => column(ws, s.name))));
-  expect(cells).not.toContain("lo");
+  if (kept) await expect.poll(async () => (await column(ws, (await open(page).textContent())!))[0]).toBe("lo😀st");
+  else expect(JSON.stringify(await Promise.all((await ws.call("sheets")).map((s) => column(ws, s.name))))).not.toContain("lo");
   if (way !== "Turn sheet into a table") expect(await column(ws, "Calc")).toEqual(["head", "row", "first", null, null, null]);
   // From now on the keys are for the new sheet.
   await expect(open(page)).not.toHaveText("Other");
@@ -998,6 +999,31 @@ for (const what of ["refused", "full of changes"]) test(`an entry that cannot be
   expect((await column(ws, "Calc"))[0]).not.toBe("two");
 });
 
+test("an entry over one that the person took back at the question of a rule is checked against what was there before", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await ws.call("set_sheet_rules", { sheet: 0, rules: { colors: [], validations: [{ area: { row: 0, column: 0, rows: 5, columns: 1 }, kind: "whole", min: 1, max: 5, warn: true, alert: "warning", title: "", message: "" }] } });
+  // The page has read the rule once it asks.
+  const asked = page.getByRole("button", { name: "Edit again" });
+  await expect(async () => {
+    await goToCell(page, "A5");
+    await page.keyboard.type("9");
+    await page.keyboard.press("Enter");
+    await expect(asked).toBeVisible({ timeout: 1000 });
+  }).toPass();
+  await page.keyboard.press("Escape");
+  await expect(asked).toBeHidden();
+  await goToCell(page, "A1");
+  const go = gate(line, ["sheet_set"]);
+  for (const t of ["1", "9", "3"]) { await page.keyboard.type(t); await page.keyboard.press("Enter"); await page.keyboard.press("ArrowUp"); }
+  go();
+  await expect(asked).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(asked).toBeHidden();
+  await expect.poll(async () => (await column(ws, "Calc"))[0]).toBe("3");
+  await expect(note(page)).toBeHidden();
+  await expect(errors(page)).toHaveCount(0);
+});
+
 test("an entry over a paste that was refused is kept, not sent", async ({ page }) => {
   const { ws, line } = await start(page, "Calc", "Other");
   await put(ws, 0, 0, 0, "old");
@@ -1014,4 +1040,177 @@ test("an entry over a paste that was refused is kept, not sent", async ({ page }
   await expect(note(page)).toContainText("Calc!A1, “two”");
   await page.waitForTimeout(300);
   expect((await column(ws, "Calc"))[0]).toBe("theirs");
+});
+
+for (const ms of [0, 300]) {
+  for (const where of ["the cell", "the formula bar"]) for (const change of ["a row added above", "a row deleted above", "its own row deleted", "a column added before it"]) {
+    test(`text typed in ${where} is not saved in another cell after ${change} (${ms} ms)`, async ({ page }) => {
+      const { ws, line } = await start(page, "Calc");
+      for (let r = 0; r < 5; r++) await put(ws, 0, r, 1, `row ${r + 1}`);
+      await goToCell(page, "B3");
+      await expect(bar(page)).toHaveValue("row 3");
+      if (where === "the formula bar") { await bar(page).click(); await page.keyboard.press("End"); }
+      else await page.keyboard.press("F2");
+      await page.keyboard.type(" mine");
+      const at = { sheet: 0, count: 1, layout: (await ws.call("sheets"))[0].layout }, read = line.done.sheets ?? 0;
+      if (change === "a row added above") await ws.call("sheet_insert_rows", { ...at, at: 0 });
+      else if (change === "a column added before it") await ws.call("sheet_insert_columns", { ...at, at: 0 });
+      else await ws.call("sheet_delete_rows", { ...at, at: change === "a row deleted above" ? 0 : 2 });
+      // The page has heard of it.
+      await expect.poll(() => line.done.sheets ?? 0).toBeGreaterThan(read);
+      line.out = ms;
+      await page.keyboard.press("Enter");
+      await expect(note(page)).toContainText("Calc!B3, “row 3 mine”");
+      await page.waitForTimeout(ms + 300);
+      expect(JSON.stringify([await column(ws, "Calc", 1), await column(ws, "Calc", 2)])).not.toContain("mine");
+      await expect(errors(page)).toHaveCount(0);
+    });
+  }
+
+  for (const where of ["the cell", "the formula bar"]) test(`text typed for a record of a table goes to that record when rows move (${where}, ${ms} ms)`, async ({ page }) => {
+    const { ws, line, cities } = await trips(page);
+    const { view_id } = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+    await goToCell(page, "B3");
+    await expect(bar(page)).toHaveValue("x");
+    if (where === "the formula bar") { await bar(page).click(); await page.keyboard.press("End"); }
+    else await page.keyboard.press("F2");
+    await page.keyboard.type(" mine");
+    await ws.call("insert_rows", { view_id, at: 0, count: 1 });
+    await expect(page.locator(".statusbar, .status, body").first()).toContainText("3 rows");
+    line.out = ms;
+    await page.keyboard.press("Enter");
+    await expect.poll(cities).toEqual([null, "old", "x mine"]);
+    await expect(errors(page)).toHaveCount(0);
+    await expect(note(page)).toBeHidden();
+  });
+
+  test(`text typed for a record that is deleted meanwhile is kept in the note (${ms} ms)`, async ({ page }) => {
+    const { ws, line, cities } = await trips(page);
+    const { view_id } = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+    await page.keyboard.press("F2");
+    await page.keyboard.type(" mine");
+    await ws.call("delete_rows", { view_id, start: 0, count: 1 });
+    await expect(page.locator("body")).toContainText("1 row");
+    line.out = ms;
+    await page.keyboard.press("Enter");
+    await expect(note(page)).toContainText("trips!B2, “old mine”");
+    await page.waitForTimeout(ms + 300);
+    expect(await cities()).toEqual(["x"]);
+  });
+
+  for (const others of [false, true]) test(`rows typed quickly under the last one are all added, in order (${others ? "somebody else adds one too, " : ""}${ms} ms)`, async ({ page }) => {
+    const { ws, line, cities } = await trips(page);
+    const { view_id } = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+    await goToCell(page, "B4");
+    const go = gate(line, ["edit"], async () => { if (others) await ws.call("edit", { view_id, edits: [{ row: 2, column: "city", value: "theirs" }] }); });
+    line.out = ms;
+    for (const n of ["n1", "n2", "n3"]) { await page.keyboard.type(n); await page.keyboard.press("Enter"); }
+    go();
+    await expect.poll(cities, { timeout: 20_000 }).toEqual(["old", "x", ...(others ? ["theirs"] : []), "n1", "n2", "n3"]);
+    await expect(errors(page)).toHaveCount(0);
+    await expect(note(page)).toBeHidden();
+  });
+
+  test(`cells of one new row typed quickly are in one row (${ms} ms)`, async ({ page }) => {
+    const { ws, line, cities } = await trips(page);
+    const { view_id } = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+    await goToCell(page, "A4");
+    const go = gate(line, ["edit"], async () => { await ws.call("edit", { view_id, edits: [{ row: 2, column: "city", value: "theirs" }] }); });
+    line.out = ms;
+    for (const [id, city] of [["7", "n1"], ["8", "n2"]]) {
+      await page.keyboard.type(id); await page.keyboard.press("Tab");
+      await page.keyboard.type(city); await page.keyboard.press("Enter");
+    }
+    go();
+    await expect.poll(cities, { timeout: 20_000 }).toEqual(["old", "x", "theirs", "n1", "n2"]);
+    const ids = await ws.call("fetch", { view_id, row_start: 0, row_count: 10, column_start: 0, column_count: 1 });
+    expect(ids.rows.map((x) => x[0])).toEqual([1, 2, null, 7, 8]);
+    await expect(errors(page)).toHaveCount(0);
+  });
+
+  test(`rows typed under one that is refused are kept in the note (${ms} ms)`, async ({ page }) => {
+    const { line, cities } = await trips(page);
+    await goToCell(page, "A4");
+    const go = gate(line, ["edit"]);
+    line.out = ms;
+    for (const n of ["word", "8", "9"]) { await page.keyboard.type(n); await page.keyboard.press("Enter"); }
+    go();
+    await expect(note(page)).toContainText("trips!A5, “8”");
+    await expect(note(page)).toContainText("the row typed above it was not saved");
+    await page.waitForTimeout(ms + 300);
+    expect(await cities()).toEqual(["old", "x"]);
+  });
+
+  test(`a paste right after a copy pastes what was copied (${ms} ms)`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc");
+    await put(ws, 0, 0, 0, "first");
+    await put(ws, 0, 1, 0, "second");
+    await expect(bar(page)).toHaveValue("first");
+    await page.keyboard.press("ControlOrMeta+c");
+    await expect(messages(page).filter({ hasText: "Copied 1 cell" })).toBeVisible();
+    await page.keyboard.press("ArrowDown");
+    await expect(at(page)).toHaveText("A2");
+    const go = gate(line, ["area_read"]);
+    line.out = ms;
+    await page.keyboard.press("ControlOrMeta+c");
+    await page.keyboard.press("ArrowDown");
+    // What the clipboard still has.
+    await paste(page, "first");
+    go();
+    await expect.poll(async () => (await column(ws, "Calc"))[2], { timeout: 15_000 }).toBe("second");
+    await expect(errors(page)).toHaveCount(0);
+  });
+}
+
+test("a paste right after the first copy of all waits for it, and a copy that fails pastes nothing", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await put(ws, 0, 0, 0, "first");
+  await expect(bar(page)).toHaveValue("first");
+  let go = gate(line, ["area_read"]);
+  await page.keyboard.press("ControlOrMeta+c");
+  await page.keyboard.press("ArrowDown");
+  await paste(page, "");
+  go();
+  await expect.poll(async () => (await column(ws, "Calc"))[1]).toBe("first");
+  go = gate(line, ["area_read"]);
+  const before = line.before!;
+  line.before = async (op, m) => { await before(op, m); if (op === "area_read") m.sheet = 99; };
+  await page.keyboard.press("ControlOrMeta+c");
+  await page.keyboard.press("ArrowDown");
+  await paste(page, "first");
+  go();
+  await expect(page.getByRole("alert").filter({ hasText: "Nothing was pasted: the copy before it did not finish." })).toBeVisible();
+  expect((await column(ws, "Calc"))[2]).toBeNull();
+});
+
+test("an edit that waits for the text of its cell does not open in another row", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc", "Other");
+  for (let r = 0; r < 4; r++) await put(ws, 1, r, 0, `row ${r + 1}`);
+  line.hold = "sheet_fetch";
+  await tab(page, "Other").click();
+  await page.keyboard.press("F2");
+  await page.keyboard.type("mine");
+  await expect(page.locator(".busy")).toHaveText("Loading the cell…");
+  const read = line.done.sheets ?? 0;
+  await ws.call("sheet_insert_rows", { sheet: 1, at: 0, count: 1, layout: (await ws.call("sheets"))[1].layout });
+  await expect.poll(() => line.done.sheets ?? 0).toBeGreaterThan(read);
+  line.release();
+  await expect(errors(page).filter({ hasText: "“mine” was not entered" })).toContainText("Rows or columns were added, deleted or moved.");
+  await page.waitForTimeout(300);
+  expect(await column(ws, "Other")).toEqual([null, "row 1", "row 2", "row 3", "row 4", null]);
+});
+
+for (const key of ["Enter", "Tab"]) test(`a word and ${key} typed before the new sheet is there are its first entry`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  line.hold = "sheet_create";
+  await menuCommand(page, "Insert", /^New sheet/);
+  await page.keyboard.type("word");
+  await page.keyboard.press(key);
+  await expect(page.locator(".busy")).toHaveText("Adding the sheet…");
+  line.release();
+  await expect(names(page)).toHaveCount(2);
+  await expect(at(page)).toHaveText(key === "Enter" ? "A2" : "B1");
+  await expect.poll(async () => (await column(ws, (await open(page).textContent())!))[0]).toBe("word");
+  expect((await column(ws, "Calc"))[0]).toBeNull();
+  await expect(errors(page)).toHaveCount(0);
 });

@@ -357,8 +357,8 @@ review did not cover the whole code.
   text, and what was typed quickly in the bar was added to it.
 - A slow save of your own no longer says that someone else changed the cell.
 - What you type before a new sheet or a copy of a sheet is there is the start of an entry in it. The first
-  letters were lost. When you also press Enter, an arrow or a shortcut in that time, or while a new table is
-  being made, it is entered nowhere, and a message says what it was.
+  letters were lost. Enter or Tab ends that entry. When you press an arrow or a shortcut in that time, or
+  type while a new table is being made, it is entered nowhere, and a message says what it was.
 - An entry that is still being saved is shown when you come back to its sheet, and the next edit of the cell
   starts from it. The cell looked empty, and the next edit replaced the entry.
 - F2, a double click and a click in the formula bar right after a sheet is opened wait for what the cell
@@ -373,6 +373,11 @@ review did not cover the whole code.
 - F2, a double click and a click in the formula bar right after a paste, a fill, a clear, an Undo or a Redo
   wait for what that leaves in the cell. The edit started from the old text and replaced the new one.
 - F6 goes on from the note of a refused entry, and Shift+F6 back. A message no longer covers the note.
+- What you type is not saved in another row or column when somebody adds or deletes rows or columns before you
+  press Enter. In a table it goes to its own record. Elsewhere it is kept in the note.
+- Rows typed quickly under the last row of a table are all added, in order. The second and third were lost.
+  When a row is refused, the ones typed under it are kept in the note.
+- A paste right after a copy waits for the copy. It pasted what the clipboard held before.
 - Quick undos after quick entries in cells with a rule take back all of them. An undo could get ahead of an
   entry.
 - Typing over cells you just pasted no longer says that someone else changed them.
