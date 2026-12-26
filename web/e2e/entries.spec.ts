@@ -912,6 +912,13 @@ test("an entry is sent once more after its sheet was moved, and then kept in a n
   await page.keyboard.press("F6");
   await expect(note(page).getByRole("button", { name: "Correct" })).toBeFocused();
   await page.keyboard.press("Enter");
+  // Its cell is shown first, and the text goes there when the person says so: with the keys alone.
+  await expect(cells(page)).toBeFocused();
+  await expect(open(page)).toHaveText("Calc");
+  await page.keyboard.press("F6");
+  await expect(note(page).getByRole("button", { name: "Put it in the selected cell" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(editor(page)).toBeFocused();
   await expect(editor(page)).toHaveValue("alone");
   await page.keyboard.press("Enter");
   await expect.poll(async () => (await column(ws, "Calc"))[0]).toBe("alone");
