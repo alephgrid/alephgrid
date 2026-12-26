@@ -353,6 +353,200 @@ test("an entry begun before a table's rows were there is kept, not sent, when a 
   expect(rows.map((x) => x[0])).not.toContain("mine");
 });
 
+test("an entry still being saved is edited before the rows of its table are there", async ({ page }) => {
+  const { line, cities } = await trips(page);
+  const go = gate(line, ["edit"]);
+  await page.keyboard.type("new");
+  await tab(page, "Calc").click();
+  await expect(open(page)).toHaveText("Calc");
+  line.hold = "sheet_table_fetch";
+  await tab(page, "trips").click();
+  await expect(bar(page)).toHaveValue("new");
+  await page.keyboard.press("F2");
+  await page.keyboard.type("er");
+  line.release();
+  // The rows are here before the entry ends.
+  await page.waitForTimeout(300);
+  await page.keyboard.press("Enter");
+  go();
+  await expect.poll(cities).toEqual(["newer", "x"]);
+  await expect(errors(page)).toHaveCount(0);
+  await expect(note(page)).toBeHidden();
+});
+
+test("a double click on a tab renames also when no pointerdown came with the press", async ({ page }) => {
+  await start(page, "One", "Two");
+  // As a browser does that takes the first press after a drag for the end of the drag.
+  await page.evaluate(() => { for (const type of ["pointerdown", "pointerup"]) window.addEventListener(type, (e) => e.stopImmediatePropagation(), true); });
+  await tab(page, "Two").dblclick();
+  await expect(page.getByRole("dialog", { name: "Rename sheet" })).toBeVisible();
+});
+
+const cells = (page: Page) => page.locator(".grid-host[role=grid], [role=grid]").first();
+const tool = (page: Page, name: string | RegExp) => page.getByRole("toolbar", { name: "Workbook tools" }).getByRole("button", typeof name === "string" ? { name, exact: true } : { name });
+
+for (const [what, press, then] of [
+  ["Insert row above in the menu bar", (page) => menuCommand(page, "Insert", /[Rr]ow.* above/), ["word", "old", null]],
+  ["Clear contents in the menu bar", (page) => menuCommand(page, "Edit", "Clear contents"), ["word", null, null]],
+  ["Undo in the menu bar", (page) => menuCommand(page, "Edit", /^Undo/), null],
+  ["Undo in the toolbar", (page) => tool(page, "Undo").click(), null],
+  ["Bold in the toolbar", (page) => tool(page, "Bold").click(), ["word", null, null]],
+  ["Percent in a menu of the toolbar", async (page) => { await tool(page, /^Number format/).click(); await page.getByRole("menuitemradio", { name: /^Percent/ }).or(page.getByRole("menuitem", { name: /^Percent/ })).first().click(); }, ["word", null, null]],
+  ["a fill colour", async (page) => { await tool(page, "Fill color").click(); await page.getByRole("button", { name: "Pale gray" }).click(); }, ["word", null, null]],
+] as [string, (page: Page) => Promise<void>, (string | null)[] | null][]) for (const ms of [0, 300]) test(`what is typed after ${what} is for the cell (answers ${ms} ms late)`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await goToCell(page, "B2");
+  await page.keyboard.type("old");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(async () => (await column(ws, "Calc", 1))[1]).toBe("old");
+  await expect(page.getByText("Saved", { exact: true }).first()).toBeVisible();
+  line.ms = ms;
+  await press(page);
+  await expect(cells(page)).toBeFocused();
+  // The change is there: what is typed next is not a second one on its way.
+  if (what.startsWith("Insert")) await expect.poll(async () => (await column(ws, "Calc", 1))[2]).toBe("old");
+  if (!then) await expect.poll(async () => (await column(ws, "Calc", 1))[1]).toBeNull();
+  await page.waitForTimeout(ms * 3 + 100);
+  await page.keyboard.type("word");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await column(ws, "Calc", 1)).slice(1, 4)).toEqual(then ?? ["word", null, null]);
+  await expect(errors(page)).toHaveCount(0);
+  await expect(page.locator(".menu")).toHaveCount(0);
+});
+
+test("rows inserted in a table, and a sort from the toolbar, give the keyboard back to the cells", async ({ page }) => {
+  const { cities } = await trips(page);
+  await menuCommand(page, "Edit", "Insert table rows above");
+  await expect(cells(page)).toBeFocused();
+  await expect.poll(cities).toEqual([null, "old", "x"]);
+  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /empty/);
+  await page.keyboard.type("word");
+  await page.keyboard.press("Enter");
+  await expect.poll(cities).toEqual(["word", "old", "x"]);
+  await expect(bar(page)).toHaveValue("old");
+  await menuCommand(page, "Edit", "Delete table rows");
+  await expect(cells(page)).toBeFocused();
+  await expect.poll(cities).toEqual(["word", "x"]);
+  await tool(page, "Sort").click();
+  await page.getByRole("menuitem", { name: /^city: / }).or(page.getByRole("menuitemradio", { name: /^city: / })).first().click();
+  await expect(cells(page)).toBeFocused();
+});
+
+test("keys on the toolbar stay on it, and Escape leaves a menu for its button", async ({ page }) => {
+  await start(page, "Calc");
+  await tool(page, "Bold").focus();
+  await page.keyboard.press("Enter");
+  await expect(tool(page, "Bold")).toHaveAttribute("aria-pressed", "true");
+  await expect(tool(page, "Bold")).toBeFocused();
+  // Pressed with the pointer before, walked with the keys now.
+  await tool(page, "Bold").click();
+  await expect(cells(page)).toBeFocused();
+  await tool(page, "Bold").focus();
+  await page.keyboard.press("Space");
+  await expect(tool(page, "Bold")).toBeFocused();
+  const edit = page.getByRole("navigation", { name: "Workbook menus" }).getByRole("button", { name: "Edit", exact: true });
+  await edit.click();
+  await expect(page.getByRole("menu", { name: "Edit" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(edit).toBeFocused();
+  // A command chosen with the keys goes to the cells too.
+  await page.keyboard.type("before");
+  await page.keyboard.press("ArrowDown");
+  await (page.getByRole("menuitem", { name: /^Clear contents/ })).focus();
+  await page.keyboard.press("Enter");
+  await expect(cells(page)).toBeFocused();
+});
+
+for (const ms of [0, 300]) test(`a word typed right after a sort chosen at a column's name does not rename the column (${ms} ms)`, async ({ page }) => {
+  const { ws, line, cities } = await trips(page);
+  await goToCell(page, "B1");
+  await page.keyboard.press("Shift+F10");
+  const go = gate(line, ["table_view_set"]);
+  line.out = ms;
+  await page.getByRole("menu").getByRole("menuitem", { name: /Z to A|Z → A/ }).or(page.getByRole("menu").getByRole("menuitemradio", { name: /Z to A|Z → A/ })).first().click();
+  await page.keyboard.type("word");
+  await page.keyboard.press("Enter");
+  go();
+  // The word is in the record that was shown first when it was typed.
+  await expect.poll(async () => [...await cities()].sort()).toEqual(["word", "x"]);
+  const { tables } = (await ws.call("sheets")).find((s) => s.name === "trips")!;
+  expect(tables![0].columns.map((c) => c.name)).toEqual(["id", "city"]);
+  await expect(errors(page)).toHaveCount(0);
+});
+
+test("Correct shows the cell first when rows were deleted above it, and writes over nothing", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  for (const [r, name, n] of [[0, "Top", "1"], [1, "Rent", "77"], [2, "Food", "88"]] as [number, string, string][]) { await put(ws, 0, r, 0, name); await put(ws, 0, r, 1, n); }
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("77");
+  const go = gate(line, ["sheet_set"], async () => { await ws.call("sheet_delete_rows", { sheet: 0, at: 0, count: 1, layout: (await ws.call("sheets"))[0].layout }); });
+  await page.keyboard.type("900");
+  await page.keyboard.press("Enter");
+  go();
+  await expect(note(page)).toContainText("Calc!B2, “900”");
+  await goToCell(page, "A1");
+  await note(page).getByRole("button", { name: "Correct Calc!B2" }).click();
+  await expect(at(page)).toHaveText("B2");
+  await expect(bar(page)).toHaveValue("88");
+  await expect(editor(page)).toBeHidden();
+  await expect(cells(page)).toBeFocused();
+  await expect(note(page)).toContainText("“900”");
+  await expect(note(page)).toContainText("B2 may be another cell now. Select the right one.");
+  await page.keyboard.press("ArrowUp");
+  await expect(bar(page)).toHaveValue("77");
+  await note(page).getByRole("button", { name: "Put it in the selected cell" }).click();
+  await expect(editor(page)).toHaveValue("900");
+  await expect(note(page)).toBeHidden();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => column(ws, "Calc", 1)).toEqual(["900", "88", null, null, null, null]);
+});
+
+test("a cell in a new row whose first cell was refused says that, and not the row above", async ({ page }) => {
+  const { line, cities } = await trips(page);
+  await goToCell(page, "A4");
+  const go = gate(line, ["edit"]);
+  await page.keyboard.type("word");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("Rome");
+  await page.keyboard.press("Enter");
+  go();
+  await expect(note(page)).toContainText("trips!B4, “Rome”");
+  await expect(note(page)).toContainText("the entry made just before it in the same new row was not saved");
+  expect(await cities()).toEqual(["old", "x"]);
+});
+
+test("a fill that is refused after a sheet was copied names no other sheet", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc", "Other");
+  await tab(page, "Other").click();
+  await page.keyboard.type("1");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(async () => (await column(ws, "Other"))[0]).toBe("1");
+  const go = gate(line, ["sheet_fill"], async () => { await ws.call("sheet_duplicate", { sheet: 0 }); });
+  await page.keyboard.press("Shift+ArrowDown");
+  await page.keyboard.press("ControlOrMeta+d");
+  go();
+  await expect(errors(page)).toContainText("rows, columns or cells of the sheet were inserted, deleted or moved");
+  await expect(errors(page)).not.toContainText("(1)");
+});
+
+for (const ms of [0, 300]) test(`a click in the bar right after Delete starts from the empty cell (${ms} ms)`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await put(ws, 0, 0, 0, "old");
+  await expect(bar(page)).toHaveValue("old");
+  const go = gate(line, ["sheet_set"]);
+  line.out = ms;
+  await page.keyboard.press("Delete");
+  await bar(page).click();
+  await page.keyboard.type("x");
+  await page.keyboard.press("Enter");
+  go();
+  await expect.poll(async () => (await column(ws, "Calc"))[0]).toBe("x");
+  await expect(errors(page)).toHaveCount(0);
+  await expect(note(page)).toBeHidden();
+});
+
 test("a tab is dragged to its new place while something is typed, and a double click still renames", async ({ page }) => {
   const { ws } = await start(page, "One", "Two", "Three");
   await goToCell(page, "B2");
@@ -911,11 +1105,14 @@ for (const ms of [0, 300]) {
         await put(ws, 0, 0, 0, "theirs");
       };
       line.out = ms;
+      // The second entry is made before the first is answered, however slow the keys are.
+      line.hold = "sheet_set";
       await page.keyboard.type(first);
       await page.keyboard.press("Enter");
       await page.keyboard.press("ArrowUp");
       await page.keyboard.type("two");
       await page.keyboard.press("Enter");
+      line.release();
       if (when === "before") await expect(note(page)).toContainText("Calc!A1, “two”");
       else await expect(errors(page)).toContainText("someone else changed A1");
       await page.waitForTimeout(ms + 300);
@@ -1051,11 +1248,14 @@ for (const what of ["refused", "full of changes"]) test(`an entry that cannot be
     if (what === "refused") Object.assign(m, { op: "sheet_fetch", sheet: 99, row_start: 0, row_count: 1 });
     else await put(ws, 0, 0, 0, "theirs");
   };
+  // The second entry is made before the first is answered, however slow the keys are.
+  line.hold = "sheet_set";
   await page.keyboard.type("$5");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowUp");
   await page.keyboard.type("two");
   await page.keyboard.press("Enter");
+  line.release();
   await expect(note(page)).toContainText("Calc!A1, “two”");
   await page.waitForTimeout(300);
   expect(sets).toBe(1);

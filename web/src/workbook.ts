@@ -2749,6 +2749,8 @@ export class WorkbookScreen {
   /** The pointer goes down on a sheet's tab: the sheet opens with the press, so that a key pressed
    *  before the pointer is up again is for that sheet, and not for the cell just left. */
   private tabDown(s: SheetInfo, e: MouseEvent): void {
+    // After a drag a browser may send the next press without a pointerdown.
+    if (!this.tabHeld) this.holdTabs();
     this.tabPresses = e.detail;
     this.tabOpened = -1;
     this.tabKeys = false;
