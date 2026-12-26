@@ -1214,3 +1214,49 @@ for (const key of ["Enter", "Tab"]) test(`a word and ${key} typed before the new
   expect((await column(ws, "Calc"))[0]).toBeNull();
   await expect(errors(page)).toHaveCount(0);
 });
+
+for (const ms of [0, 300]) {
+  for (const [left, how] of [[true, "one entry"], [true, "three quick entries"], [true, "a fill"], [false, "one entry"]] as const) test(`a sheet is duplicated ${left ? "to the left" : "to the right"} while ${how} is on its way: nothing lands in another sheet (${ms} ms)`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc", "Other", "Third");
+    await put(ws, 1, 0, 1, "top");
+    await tab(page, "Other").click();
+    await goToCell(page, "B2");
+    if (how === "a fill") { await page.keyboard.press("ArrowUp"); await expect(bar(page)).toHaveValue("top"); }
+    const go = gate(line, ["sheet_set", "sheet_fill"], async () => { await ws.call("sheet_duplicate", { sheet: left ? 0 : 2 }); });
+    line.out = ms;
+    const typed = how === "one entry" ? ["one"] : how === "a fill" ? [] : ["one", "two", "three"];
+    for (const t of typed) { await page.keyboard.type(t); await page.keyboard.press("Enter"); }
+    if (how === "a fill") { await page.keyboard.press("Shift+ArrowDown"); await page.keyboard.press("Shift+ArrowDown"); await page.keyboard.press("ControlOrMeta+d"); }
+    go();
+    await expect(page.locator(".tab-name")).toHaveCount(4);
+    if (how === "a fill") await expect(page.locator(".toast-error, .grid-note")).not.toHaveCount(0);
+    else await expect.poll(() => column(ws, "Other", 1)).toEqual(["top", ...typed, null, null, null, null].slice(0, 6));
+    await page.waitForTimeout(ms + 300);
+    for (const s of (await ws.call("sheets")).filter((s) => s.name !== "Other")) expect(await column(ws, s.name, 1), s.name).toEqual([null, null, null, null, null, null]);
+    if (how !== "a fill") { await expect(note(page)).toBeHidden(); await expect(errors(page)).toHaveCount(0); }
+    else expect(await column(ws, "Other", 1)).toEqual(["top", null, null, null, null, null]);
+  });
+}
+
+test("a version is restored while entries are on their way: they are kept in the note", async ({ page }) => {
+  const { wb, ws, line } = await start(page, "Calc", "Other");
+  await put(ws, 1, 0, 0, "kept");
+  const post = (path: string, body: unknown) => page.evaluate(async ([path, body]) => {
+    const r = await fetch(path as string, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.ok) throw new Error(await r.text());
+    return r.json();
+  }, [path, body] as const);
+  const { id } = await post(`/api/workbooks/${wb}/versions`, { name: "Before", note: "" });
+  // The restore gives the sheets another order as well.
+  await reorder(ws, 1, 0);
+  await expect(page.locator(".tab-name")).toHaveText(["Other", "Calc"]);
+  await tab(page, "Other").click();
+  await goToCell(page, "A2");
+  const go = gate(line, ["sheet_set"], async () => { await post(`/api/workbooks/${wb}/versions/${id}/restore`, {}); });
+  await page.keyboard.type("one");
+  await page.keyboard.press("Enter");
+  go();
+  await expect(note(page)).toContainText("Other!A2, “one”");
+  await page.waitForTimeout(300);
+  expect([await column(ws, "Calc"), await column(ws, "Other")]).toEqual([[null, null, null, null, null, null], ["kept", null, null, null, null, null]]);
+});

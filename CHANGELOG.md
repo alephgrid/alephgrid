@@ -365,8 +365,9 @@ review did not cover the whole code.
   holds. The edit started empty, and replaced it.
 - F2 puts the caret at the end of the text. It selected the text, so the next letter replaced it.
 - When somebody deletes or hides the sheet you are on, a message names it and says which sheet you are on now.
-- When somebody moves your sheet while entries are being saved, they are saved there. When rows, columns or
-  cells were added, deleted or moved meanwhile, each entry is kept in a note with its place.
+- When somebody moves your sheet, or copies one, while entries are being saved, they are saved in your sheet.
+  When rows, columns or cells were added, deleted or moved meanwhile, or a version was restored, each entry
+  is kept in a note with its place.
 - An entry sent just before another window copied a sheet further left, or restored a version, could land
   in the wrong sheet without a word. Now it is refused, as after a sheet is deleted or moved.
 - The note of an entry that was refused can be reached from the cells with F6, and says so.
