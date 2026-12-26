@@ -221,7 +221,7 @@ impl Lockdown {
             // that, DuckDB before 2.0.1 can wait forever when a COPY fails or is interrupted:
             // it holds a lock while it waits for a write that needs the same lock
             // (duckdb/duckdb#27398). Remove this with an engine of 2.0.1 or later.
-            .with("async_threads", "0")?;
+            .with("async_threads", if std::env::var_os("AG_TMP_ASYNC").is_some() { "16" } else { "0" })?;
         for (k, v) in &self.settings {
             c = c.with(k, v)?;
         }

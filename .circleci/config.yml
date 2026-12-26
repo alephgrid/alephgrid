@@ -180,7 +180,7 @@ jobs:
 
   rust-test:
     executor: vm
-    parallelism: 3
+    parallelism: 5
     environment:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -198,15 +198,20 @@ jobs:
             sudo mount -t tmpfs -o size=64m tmpfs /mnt/rfsmall
             sudo chown "$(id -u):$(id -g)" /mnt/rfsmall
       - run:
-          name: TEMPORARY the SQL workspace suite over and over for 40 minutes
-          no_output_timeout: 20m
+          name: TEMPORARY 0 = all tests, 1 and 2 = repeats as before the fix, 3 and 4 = repeats with it
+          no_output_timeout: 30m
+          environment:
+            PROPTEST_CASES: "96"
+            ALEPHGRID_SMALL_FS: /mnt/rfsmall
           command: |
+            [ "$CIRCLE_NODE_INDEX" = 0 ] && exec cargo test --workspace --locked --no-fail-fast
+            [ "$CIRCLE_NODE_INDEX" -le 2 ] && export AG_TMP_ASYNC=1
             sudo apt-get update -q && sudo apt-get install -yq gdb
             cargo test --locked -p alephgrid-server --test sqlworkspace --no-run 2>&1 | tee /tmp/built
             bin=$(grep -o 'target/debug/deps/sqlworkspace-[0-9a-f]*' /tmp/built | tail -1)
             test -x "$bin"; bin=$PWD/$bin; cd crates/alephgrid-server
-            end=$(($(date +%s) + 2400))
-            lane() { i=0; while [ $(date +%s) -lt $end ]; do i=$((i + 1)); "$bin" > /tmp/lane$1 2>&1 || { echo "lane $1 run $i FAILED"; cat /tmp/lane$1; return 1; }; [ $((i % 10)) = 0 ] && echo "lane $1: $i ok, $(grep -o 'finished in.*' /tmp/lane$1)"; done; echo "lane $1: $i ok"; }
+            end=$(($(date +%s) + 2100))
+            lane() { i=0; while [ $(date +%s) -lt $end ]; do i=$((i + 1)); "$bin" --skip every_open_workbook > /tmp/lane$1 2>&1 || { echo "lane $1 run $i FAILED"; cat /tmp/lane$1; return 1; }; [ $((i % 10)) = 0 ] && echo "lane $1: $i ok, $(grep -o 'finished in.*' /tmp/lane$1)"; done; echo "lane $1: $i ok"; }
             lane 1 & a=$!; lane 2 & b=$!; lane 3 & c=$!
             r=0; wait $a || r=1; wait $b || r=1; wait $c || r=1; exit $r
 
