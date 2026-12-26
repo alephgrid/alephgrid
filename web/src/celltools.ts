@@ -33,6 +33,8 @@ export interface CellToolsHost {
   isText(r: number, c: number): boolean;
   /** Open the editor of the active cell with this in it, and select `from` to `to` of it. */
   edit(text: string, from: number, to: number): void;
+  /** What was typed or undone last is in the cells. */
+  settled(): Promise<void>;
   commit(edits: { r: number; c: number; value: string }[]): Promise<boolean>;
   /** The layout the rows are shown in; null when it is out of date (and that was said). */
   layout(sheet: number, r0: number, r1: number): number | null;
@@ -88,6 +90,9 @@ export class CellTools {
       return;
     }
     if (s.r1 - s.r0 > 100_000 || s.c1 - s.c0 > 500) { host.refuse("Select fewer cells, or one cell under the numbers."); return; }
+    const sheet = host.sheet();
+    await host.settled();
+    if (host.sheet() !== sheet) return;
     const totals = totalsOf(s, host.sums);
     if (!totals.length) { host.refuse("The selected cells hold nothing to add up."); return; }
     if (totals.some((t) => host.over(t.at.c, t.at.c))) { host.refuse("The totals would go into a Table. Leave an empty column in the selection for them."); return; }

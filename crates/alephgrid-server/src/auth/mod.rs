@@ -640,9 +640,9 @@ impl Auth {
         if auth.config.mode == AuthMode::Accounts {
             let writing = auth.store.writing_tokens()?;
             if auth.config.legacy_writing_tokens {
-                tracing::warn!("--legacy-writing-tokens: {writing} service token(s) made as editor change data without review; each change is recorded as unreviewed automation. This flag will be removed in the next release");
+                tracing::warn!("--legacy-writing-tokens: {} made as editor may change data without review; each change is recorded as unreviewed automation. This flag will be removed in the next release", alephgrid_core::words::counted(writing, "service token"));
             } else if writing > 0 {
-                tracing::warn!("{writing} service token(s) made as editor now only read; to keep them writing for one release, start with --legacy-writing-tokens");
+                tracing::warn!("{} made as editor can now only read; to keep writing for one release, start with --legacy-writing-tokens", alephgrid_core::words::counted(writing, "service token"));
             }
         }
         if auth.config.mode == AuthMode::Accounts && auth.store.user_count()? == 0 {
@@ -734,7 +734,7 @@ impl Auth {
     /// `key` already has `MAX_FAILURES` failures within `LOCKOUT`.
     fn begin_attempt(&self, key: &str) -> Result<()> {
         let Err(t) = self.store.throttle_attempt(&format!("email:{key}"), MAX_FAILURES, LOCKOUT.as_millis() as u64)? else { return Ok(()) };
-        let e = refused(format!("too many failed sign-ins; try again in {} minute(s)", Duration::from_millis(t.left_ms).as_secs().div_ceil(60)));
+        let e = refused(format!("too many failed sign-ins; try again in {}", alephgrid_core::words::counted(Duration::from_millis(t.left_ms).as_secs().div_ceil(60), "minute")));
         Err(if t.first { e } else { e.context(NotAudited) })
     }
 
@@ -1130,7 +1130,7 @@ fn audit_writer(store: &Store, rx: std::sync::mpsc::Receiver<AuditMessage>) {
     let mut waiting: Vec<std::sync::mpsc::Sender<()>> = Vec::new();
     let write = |batch: &mut Vec<store::AuditRecord>, waiting: &mut Vec<std::sync::mpsc::Sender<()>>| {
         if let Err(e) = store.audit_many(batch) {
-            tracing::error!("writing {} audit record(s): {e:#}", batch.len());
+            tracing::error!("writing {}: {e:#}", alephgrid_core::words::counted(batch.len() as u64, "audit record"));
         }
         batch.clear();
         for w in waiting.drain(..) {

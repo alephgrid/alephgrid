@@ -258,3 +258,24 @@ fn a_decimal_comma_with_grouped_thousands_is_a_number() {
     let point = crate::ImportOptions { decimal: Some(".".into()), ..Default::default() };
     assert_eq!(ty(&wb.preview_file_as(&path, &[], &point).unwrap(), "total"), "VARCHAR");
 }
+
+/// A type that rounds, cuts or loses something is told before the import, with how often and an example.
+#[test]
+fn a_type_that_changes_values_is_told_in_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "orders.csv", "code,amount,at,n\n007,20.00,2024-01-01 00:00:00,1\nA1,49.50,2024-01-02 10:30:00,2\n012,7.25,2024-01-03 00:00:00,3\n");
+    let wb = Workbook::open_in_memory().unwrap();
+    let changes = |types: &[ColumnType]| wb.preview_file(&path, types).unwrap().columns.into_iter().filter_map(|c| Some((c.name, c.changes?))).collect::<Vec<_>>();
+    assert_eq!(changes(&[]), []);
+    let told = |count: u64, from: &str, to: &str| crate::TypeChanges { count, of_first: None, from: from.into(), to: to.into() };
+    assert_eq!(changes(&types(&[("amount", "BIGINT"), ("at", "DATE")])), [("amount".to_string(), told(2, "49.5", "50")), ("at".to_string(), told(1, "2024-01-02 10:30:00", "2024-01-02"))]);
+    // Nothing is lost here.
+    assert_eq!(changes(&types(&[("amount", "DECIMAL(18,2)"), ("code", "VARCHAR"), ("n", "DOUBLE")])), []);
+    // Only the first rows of a long file are looked at, and that is said.
+    let long = write(&dir, "long.csv", &format!("x\n{}", "1.5\n".repeat(1_500)));
+    let c = wb.preview_file(&long, &types(&[("x", "BIGINT")])).unwrap().columns.remove(0).changes.unwrap();
+    assert_eq!((c.count, c.of_first), (1_000, Some(1_000)));
+    let zips = write(&dir, "zips.csv", "zip\n00123\n04500\nnone\n");
+    let c = wb.preview_file(&zips, &types(&[("zip", "BIGINT")]));
+    assert!(c.is_err() || c.unwrap().columns[0].changes.as_ref().is_some_and(|c| c.from == "00123" && c.to == "123"));
+}

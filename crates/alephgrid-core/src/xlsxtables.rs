@@ -54,14 +54,25 @@ pub(crate) fn total_formula(kind: TotalKind, column: u32, last: u64) -> String {
 }
 
 /// The colour rules of a Table as conditional formatting over its records.
-pub(crate) fn write_rules(p: &Presentation, columns: &[String], kept: u64, dxfs: &mut Vec<String>) -> String {
+pub(crate) fn write_rules(p: &Presentation, columns: &[String], dates: &[String], kept: u64, dxfs: &mut Vec<String>) -> String {
     let positions: HashMap<String, u32> = columns.iter().enumerate().map(|(i, c)| (c.to_lowercase(), i as u32)).collect();
     let mut out = String::new();
     // Of two rules here the later one counts; in the file the one of the lower number does.
     for (n, r) in p.colors.iter().rev().enumerate() {
         let Some(column) = positions.get(&r.column.to_lowercase()) else { continue };
         let area = CellArea { row: 1, column: *column, rows: kept.max(1) as u32, columns: 1 };
-        out += &rule_xml(r, area, &positions, n + 1, dxfs);
+        // The file holds a date as a number, so the rule compares with one.
+        let dated = dates.iter().any(|d| d.eq_ignore_ascii_case(&r.column));
+        let as_number = |t: &str| crate::xlsx::serial_of(t.trim()).map_or_else(|| t.to_string(), |n| n.to_string());
+        let r = &if dated && r.condition != ColumnCondition::Contains { ColumnColorRule { value: as_number(&r.value), and: r.and.as_deref().map(as_number), ..r.clone() } } else { r.clone() };
+        let mut xml = rule_xml(r, area, &positions, n + 1, dxfs);
+        if dated && r.condition == ColumnCondition::Contains {
+            // Words are looked for in the date as it is written.
+            let first = format!("{}2", column_name(*column));
+            xml = xml.replace(&format!(r#"type="containsText" operator="containsText" text="{}""#, esc(&r.value)), r#"type="expression""#)
+                .replace(&format!(",{first})))"), &format!(",TEXT({first},\"yyyy-mm-dd hh:mm:ss\"))))"));
+        }
+        out += &xml;
     }
     out
 }

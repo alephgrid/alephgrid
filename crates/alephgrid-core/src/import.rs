@@ -177,6 +177,54 @@ pub struct PreviewColumn {
     pub kind: Kind,
     /// What the reader detected, before overrides.
     pub detected: String,
+    /// Values that the chosen type would change without an error: fractions rounded away, a time
+    /// cut off a date, zeros before a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<TypeChanges>,
+}
+
+/// How many values of a column a chosen type changes, and the first of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TypeChanges {
+    pub count: u64,
+    /// The rows looked at, when the file has more: the count is of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub of_first: Option<u64>,
+    /// The first changed value, as the file has it and as it would be kept.
+    pub from: String,
+    pub to: String,
+}
+
+/// Rows of a file that [`changed_values`] reads.
+pub const CHECKED_ROWS: u64 = if cfg!(test) { 1_000 } else { 1_000_000 };
+
+/// A query of the values of `column` in `found` (the file as it was detected) that casting to
+/// `target` changes: their count, the first as it is and as it would be, and the rows read.
+/// None when this cast changes nothing, or refuses what it cannot keep.
+pub(crate) fn changed_values(found: &str, column: &str, detected: &str, target: &str) -> Option<String> {
+    let (from, to) = (Kind::from_sql_type(detected), Kind::from_sql_type(target));
+    let v = ident(column);
+    let cast = format!("TRY_CAST({v} AS {target})");
+    let differs = match (from, to) {
+        (_, Kind::Text) => return None,
+        // Text read as numbers: `007` loses its zeros, and `49.5` its fraction.
+        (Kind::Text, Kind::Int | Kind::Number) => format!("regexp_matches(trim({v}), '^[+-]?0[0-9]') OR TRY_CAST({cast} AS DOUBLE) IS DISTINCT FROM TRY_CAST({v} AS DOUBLE)"),
+        (Kind::Text, Kind::Date) => format!("TRY_CAST({cast} AS TIMESTAMP) IS DISTINCT FROM TRY_CAST({v} AS TIMESTAMP)"),
+        (Kind::Text, _) => return None,
+        // The day goes.
+        (Kind::Datetime, Kind::Time) => "TRUE".into(),
+        // Anything else is the same when it comes back the same.
+        _ => format!("TRY_CAST({cast} AS {detected}) IS DISTINCT FROM {v}"),
+    };
+    // What the cast refuses, the import refuses too, and says so.
+    Some(format!(
+        "SELECT count(*) FILTER (hit AND n <= {CHECKED_ROWS}), (min_by(shown, n) FILTER (hit)), (min_by(kept, n) FILTER (hit)), count(*)
+         FROM (SELECT row_number() OVER () AS n, CAST({v} AS VARCHAR) AS shown, CAST({cast} AS VARCHAR) AS kept, ({v} IS NOT NULL AND {cast} IS NOT NULL AND ({differs})) AS hit
+               FROM (SELECT {v} FROM ({found}) LIMIT {}))",
+        CHECKED_ROWS + 1
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

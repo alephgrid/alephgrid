@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use ironcalc::base::cell::CellValue;
+use ironcalc::base::formatter::dates::from_excel_date;
 use ironcalc::base::types::{Alignment, Color, HorizontalAlignment, Link, MergedCell, SheetState, Style, VerticalAlignment};
 use ironcalc::base::Model;
 use quick_xml::events::{BytesStart, Event};
@@ -22,9 +23,6 @@ use crate::LineGroup;
 use crate::sheets::{MAX_COLUMNS, MAX_ROWS};
 use crate::xlsxparts::{esc, parse, Node};
 use crate::Reader;
-
-/// Said with every export.
-const LIMITS: &str = "An .ods file carries values, formulas, formats, widths, merged cells, borders, links, notes, frozen panes, groups and color rules. Allowed values, locks, charts, comments, sparklines, pictures and page setup are left out.";
 
 pub(crate) fn is_ods(path: &Path) -> bool {
     path.to_string_lossy().to_ascii_lowercase().ends_with(".ods")
@@ -427,7 +425,7 @@ pub(crate) fn pixels(s: &str) -> Option<f64> {
 }
 
 /// Days since the start of the calendar of sheets, with the time as a part of a day.
-fn date_number(s: &str) -> Option<f64> {
+pub(crate) fn date_number(s: &str) -> Option<f64> {
     let (day, time) = s.split_once('T').map_or((s, None), |(d, t)| (d, Some(t)));
     let mut it = day.splitn(3, '-');
     let (y, m, d): (i64, i64, i64) = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
@@ -445,6 +443,26 @@ fn date_number(s: &str) -> Option<f64> {
         }
     };
     Some(days as f64 + part)
+}
+
+/// The date a sheet's number stands for, as the format writes it; none when that would not be
+/// read back as the same number, and before March 1900, where calendars differ.
+fn date_text(n: f64) -> Option<String> {
+    let day = from_excel_date(n.floor() as i64).ok().filter(|_| n >= 61.0)?;
+    let time = (n - n.floor()) * 86_400.0;
+    // The fewest digits that say it: the number of 08:52:30 is a little less than that time.
+    [0, 6, 9].into_iter().find_map(|digits: usize| {
+        let units = (time * 10f64.powi(digits as i32)).round() as u64;
+        let (s, part) = (units / 10u64.pow(digits as u32), units % 10u64.pow(digits as u32));
+        let mut text = day.to_string();
+        if units > 0 {
+            text += &format!("T{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+        }
+        if part > 0 {
+            text += format!(".{part:0digits$}").trim_end_matches('0');
+        }
+        (s < 86_400 && date_number(&text) == Some(n)).then_some(text)
+    })
 }
 
 /// `PT12H30M00S` as a part of a day.
@@ -832,7 +850,7 @@ pub(crate) fn as_xlsx(path: &Path) -> Result<AsXlsx> {
             for c in g.start..g.start + g.count { m.set_column_hidden(at, c as i32 + 1, true).map_err(e)?; }
         }
         let (colors, odd) = odsrules::rules_in(s.rules, |name| formats.styles.get(name).copied().and_then(odsrules::fill_of));
-        if odd > 0 { notes.push(format!("{}: {odd} color rule(s) have no equal here and were left out.", names[i])); }
+        if odd > 0 { notes.push(format!("{}: {} {} no equal here and {} left out.", names[i], crate::words::counted(odd as u64, "color rule"), crate::words::either(odd as u64, "has", "have"), crate::words::either(odd as u64, "was", "were"))); }
         let mut told = Vec::new();
         for c in s.cells {
             let (r, k) = (c.row as i32 + 1, c.column as i32 + 1);
@@ -970,9 +988,10 @@ const SPACES: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:offi
 /// has beside its cells.
 fn write(m: &Model, told: &HashMap<String, Extras>, path: &Path) -> Result<Vec<String>> {
     let e = |e: String| anyhow!("could not write ods: {e}");
-    let mut notes = vec![LIMITS.to_string()];
+    let mut notes = Vec::new();
     let (mut data, mut cells, mut widths, mut heights) = (BTreeMap::new(), BTreeMap::<String, usize>::new(), BTreeMap::<u32, ()>::new(), BTreeMap::<u32, ()>::new());
     let mut by_index: HashMap<i32, String> = HashMap::new();
+    let mut dated: HashMap<i32, bool> = HashMap::new();
     let mut body = String::new();
     let (mut frozen, mut rule_styles) = (Vec::new(), Vec::new());
     let nothing = Extras::default();
@@ -1038,8 +1057,11 @@ fn write(m: &Model, told: &HashMap<String, Extras>, path: &Path) -> Result<Vec<S
                 let mut text = shown.clone();
                 if !covered {
                     match m.get_cell_value_by_index(sheet, *r, *c).map_err(e)? {
-                        // A number is said as one, also a date: its format says how it looks.
-                        CellValue::Number(n) if n.is_finite() => attrs += &format!(r#" office:value-type="float" office:value="{n}""#),
+                        // A number with a format of dates is a date, when the text of one says it exactly.
+                        CellValue::Number(n) if n.is_finite() => match dated.entry(*style).or_insert_with(|| m.get_style_for_cell(sheet, *r, *c).is_ok_and(|s| data_style(&s.num_fmt, "").is_some_and(|d| d.starts_with("<number:date-style")))).then(|| date_text(n)).flatten() {
+                            Some(d) => attrs += &format!(r#" office:value-type="date" office:date-value="{d}""#),
+                            None => attrs += &format!(r#" office:value-type="float" office:value="{n}""#),
+                        },
                         CellValue::Boolean(b) => attrs += &format!(r#" office:value-type="boolean" office:boolean-value="{b}""#),
                         CellValue::String(s) => { attrs += r#" office:value-type="string""#; text = s; }
                         _ => {}
@@ -1096,9 +1118,14 @@ impl Reader {
     /// Export the sheets, and with `tables` every Table as a sheet, as an .ods file. Returns the
     /// notes: what was cut, left out or written as values.
     pub fn export_ods(&self, path: &Path, functions: &[String], tables: bool) -> Result<Vec<String>> {
+        Ok(self.export_ods_report(path, functions, tables)?.notes)
+    }
+
+    /// [`Reader::export_ods`], saying also how much of each table the file holds.
+    pub fn export_ods_report(&self, path: &Path, functions: &[String], tables: bool) -> Result<crate::xlsx::SheetsExport> {
         let dir = tempfile::tempdir()?;
         let xlsx = dir.path().join("sheets.xlsx");
-        let (mut notes, _) = self.export_xlsx_cells(&xlsx, functions, tables)?;
+        let (mut notes, records) = self.export_xlsx_cells(&xlsx, functions, tables)?;
         let m = ironcalc::import::load_from_xlsx_bytes(&std::fs::read(&xlsx)?, "export", "en", "UTC").map_err(|e| anyhow!("could not read the exported sheets back: {e}"))?;
         let mut m = Model::from_workbook(m, "en").map_err(|e| anyhow!(e))?;
         m.evaluate();
@@ -1107,8 +1134,17 @@ impl Reader {
             let rules: crate::SheetRules = self.thing(s.index)?;
             Ok((s.name, Extras { notes: self.cell_notes(s.index)?, outline: self.sheet_outline(s.index)?, colors: rules.colors }))
         }).collect::<Result<HashMap<_, _>>>()?;
+        // An .ods file has no record of its tables: they come back as sheets.
+        for n in &mut notes {
+            if let Some(kept) = n.strip_suffix(crate::xlsx::FORMULA_BACK) {
+                *n = kept.to_string();
+            }
+        }
         notes.extend(write(&m, &told, path)?);
-        Ok(notes)
+        let mut lost = Vec::new();
+        self.left_out_of_ods(&mut lost)?;
+        notes.extend(lost.into_iter().map(|l| format!("not in the file: {l}")));
+        Ok(crate::xlsx::SheetsExport { notes, tables: records.into_iter().map(Into::into).collect() })
     }
 }
 
@@ -1156,6 +1192,14 @@ mod tests {
     fn dates_and_lengths_are_numbers() {
         assert_eq!(date_number("1900-03-01"), Some(61.0));
         assert_eq!(date_number("2026-12-23T12:00:00"), Some(46_379.5));
+        for text in ["2026-12-23", "1900-03-01", "2026-12-23T12:00:00", "2026-12-23T10:11:12.123456", "9999-12-31T23:59:59"] {
+            assert_eq!(date_number(text).and_then(date_text).as_deref().and_then(date_number), date_number(text), "{text}");
+        }
+        for text in ["2025-01-01T08:52:30", "2025-01-01T09:29:30", "2026-12-23T10:11:12.123456"] {
+            assert_eq!(date_number(text).and_then(date_text).as_deref(), Some(text));
+        }
+        assert_eq!(date_text(46_379.5).as_deref(), Some("2026-12-23T12:00:00"));
+        assert_eq!((date_text(60.0), date_text(0.5), date_text(-3.0)), (None, None, None));
         assert_eq!(duration_number("PT36H30M00S"), Some(36.5 / 24.0));
         assert_eq!(pixels("2.54cm"), Some(96.0));
         assert_eq!(pixels("wide"), None);

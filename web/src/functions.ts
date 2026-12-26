@@ -45,11 +45,14 @@ export function exampleCall(f: WorkbookFunction, equals: boolean): string | unde
 
 /** What a formula can name besides functions: the tables, and the one whose rows it is written for. */
 export interface FormulaTables { all(): { name: string; columns: { name: string }[] }[]; own(): { name: string; columns: { name: string }[] } | null }
+/** The text ends inside a `[` that is not closed. */
+const inBracket = (text: string) => { let deep = 0; for (const c of text.replace(/"[^"]*"|'[[\]#@']/g, "")) deep = c === "[" ? deep + 1 : c === "]" ? Math.max(0, deep - 1) : deep; return deep > 0; };
 /** Offered before the others that begin the same. */
 const COMMON = ["SUM", "AVERAGE", "COUNT", "COUNTA", "IF", "MAX", "MIN", "ROUND", "SUMIF", "SUMIFS", "COUNTIF", "COUNTIFS", "AVERAGEIF", "IFERROR", "IFS", "XLOOKUP", "VLOOKUP", "INDEX", "MATCH", "AND", "OR", "NOT", "TODAY", "NOW", "DATE", "YEAR", "MONTH", "TEXT", "TRIM", "LEFT", "RIGHT", "MID", "LEN", "CONCAT", "TEXTJOIN", "FILTER", "SORT", "UNIQUE", "SUMPRODUCT", "SUBTOTAL"];
 const rank = (name: string) => { const i = COMMON.indexOf(name); return i < 0 ? COMMON.length : i; };
 interface Suggestion { insert: string; name: string; rest: string; says: string; example?: string }
 
+let made = 0;
 /** Suggest functions, tables and columns without changing the expression evaluator. */
 export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine: () => FunctionKind, tables: FormulaTables): () => void {
   let functions: WorkbookFunction[] = [];
@@ -57,11 +60,30 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
   let matches: Suggestion[] = [];
   let typed = 0, chosen = 0, moved = false;
   const help = el("div", { class: "function-completion", role: "region", "aria-label": "Function suggestions", hidden: true });
+  const id = `suggestions-${++made}`;
+  const options = el("div", { role: "listbox", id, "aria-label": "Suggestions" });
+  // Read out: how many there are, and the one the arrows are on.
+  const said = el("span", { class: "sr-only", role: "status" });
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-haspopup", "listbox");
+  input.setAttribute("aria-expanded", "false");
+  input.setAttribute("aria-controls", id);
+  const hide = () => { help.hidden = true; reach(); };
+  /** What the field says of its list. */
+  const reach = () => {
+    const open = !help.hidden && matches.length > 0;
+    input.setAttribute("aria-expanded", String(open));
+    if (open) input.setAttribute("aria-activedescendant", `${id}-${chosen}`); else input.removeAttribute("aria-activedescendant");
+    const text = open ? `${matches[chosen].name}, ${chosen + 1} of ${matches.length} suggestions. Tab puts it in.` : "";
+    if (said.textContent !== text) said.textContent = text;
+  };
 
   const line = (s: Suggestion) => [el("span", { class: "function-signature" }, el("strong", {}, s.name), s.rest), s.says ? el("span", { class: "function-says" }, s.says) : null];
   const choose = (i: number) => {
     chosen = i;
-    [...help.querySelectorAll<HTMLElement>("button")].forEach((b, j) => { b.toggleAttribute("data-chosen", i === j); if (i === j && moved) b.scrollIntoView({ block: "nearest" }); });
+    [...options.children].forEach((b, j) => { b.toggleAttribute("data-chosen", i === j); b.setAttribute("aria-selected", String(i === j)); if (i === j && moved) b.scrollIntoView({ block: "nearest" }); });
+    reach();
   };
   const insert = (s: Suggestion) => {
     const end = input.selectionStart ?? input.value.length;
@@ -73,7 +95,8 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
   };
   /** Columns after `sales[`, or after `[` and `[@` where a formula is written for a table's rows. */
   const columns = (text: string): Suggestion[] | null => {
-    const m = /(?:(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))?\[(@?)((?:'.|[^'[\]])*)$/u.exec(text);
+    // After `sales[[#This Row],[` too: what stands in the outer brackets before the column goes.
+    const m = /(?:(?<![\p{L}\p{N}_.])([\p{L}_][\p{L}\p{N}_.]*))?\[(@?)((?:'.|[^'[\]])*)$/u.exec(text.replace(/\[@?(?:\[(?:'.|[^'[\]])*\]\s*[,:]\s*)*\[((?:'.|[^'[\]])*)$/u, "[$1"));
     if (!m) return null;
     const table = m[1] ? tables.all().find((t) => t.name.toLowerCase() === m[1].toLowerCase()) : tables.own();
     if (!table) return null;
@@ -84,7 +107,7 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
   };
   const update = (e?: Event) => {
     // Why the formula was refused is read first; the help comes back with the next change.
-    if (e?.type !== "input" && input.getAttribute("aria-invalid") === "true") { matches = []; help.hidden = true; return; }
+    if (e?.type !== "input" && input.getAttribute("aria-invalid") === "true") { matches = []; hide(); return; }
     const text = input.value.slice(0, input.selectionStart ?? input.value.length);
     moved = false;
     const cell = engine() === "formula";
@@ -100,7 +123,8 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
         if (quote && c === quote) quote = "";
         else if (!quote && (c === '"' || c === "'")) quote = c;
       }
-      if ((cell && !text.startsWith("=")) || quote) { matches = []; help.hidden = true; return; }
+      // Inside `[`, where no table is known, a name is a column's (or a file's) and never a function's.
+      if ((cell && !text.startsWith("=")) || quote || (cell && inBracket(text))) { matches = []; hide(); return; }
       const word = text.match(/([\p{L}_][\p{L}\p{N}_.]*)$/u)?.[1] ?? "", prefix = word.toUpperCase();
       typed = word.length;
       // Cells call functions of every language; a SQL expression calls SQL and Python ones.
@@ -118,10 +142,13 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
       const call = text.match(/([A-Za-z_][A-Za-z_0-9.]*)\([^()]*$/)?.[1]?.toUpperCase();
       current = active.find((f) => f.name === call);
     }
-    help.replaceChildren(...matches.map((s) => el("button", { type: "button", tabindex: "-1", class: "btn", onmousedown: (x: MouseEvent) => x.preventDefault(), onclick: () => insert(s) }, ...line(s))));
+    options.replaceChildren(...matches.map((s, i) => el("button", { type: "button", role: "option", id: `${id}-${i}`, tabindex: "-1", class: "btn", onmousedown: (x: MouseEvent) => x.preventDefault(), onclick: () => insert(s) }, ...line(s), el("kbd", { "aria-hidden": "true" }, "Tab"))));
+    options.hidden = !matches.length;
+    help.replaceChildren(options);
     if (current) help.append(el("p", {}, ...line(current)), ...(current.example ? [el("p", { class: "function-example" }, current.example)] : []));
     if (matches.length) choose(0);
     help.hidden = !matches.length && !current;
+    reach();
     // Argument help alone is not interactive: let clicks reach the grid for reference picking.
     help.classList.toggle("help-only", !matches.length);
     // In a cell the suggestions hang under it, inside the grid.
@@ -133,7 +160,7 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
     }
   };
   const focus = async () => {
-    if (!help.isConnected) input.parentElement!.append(help);
+    if (!help.isConnected) input.parentElement!.append(help, said);
     try { functions = await rpc.call("functions", {}); if (!disposed && document.activeElement === input) update(); }
     catch { /* The workbook already displays connection errors. */ }
   };
@@ -145,13 +172,13 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
       // Enter saves the cell, unless a suggestion was gone to.
       if (e.key === "Tab" || (e.key === "Enter" && moved)) { take(); insert(matches[chosen]); return; }
     }
-    if (e.key === "Escape") { take(); help.hidden = true; }
+    if (e.key === "Escape") { take(); hide(); }
   };
-  const blur = () => { help.hidden = true; };
+  const blur = hide;
   input.addEventListener("focus", focus); input.addEventListener("input", update);
   input.addEventListener("click", update); input.addEventListener("keydown", key, true); input.addEventListener("blur", blur);
   return () => {
-    disposed = true; help.remove(); input.removeEventListener("focus", focus);
+    disposed = true; help.remove(); said.remove(); input.removeEventListener("focus", focus);
     input.removeEventListener("input", update); input.removeEventListener("click", update);
     input.removeEventListener("keydown", key, true); input.removeEventListener("blur", blur);
   };

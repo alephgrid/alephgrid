@@ -125,7 +125,7 @@ test("sheet journey: formulas, undo, crash, reopen", async ({ page }) => {
   const wb = workbookId(page);
 
   // U.03b: a new workbook opens straight into a blank sheet.
-  await expect(page.getByRole("tab", { name: /Sheet 1/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: /Sheet1/ })).toHaveAttribute("aria-selected", "true");
 
   await typeInto(page, 0, 0, "2");
   await typeInto(page, 1, 0, "=A1*21");

@@ -209,7 +209,7 @@ fn xlsx_charts_the_format_cannot_hold_are_named() {
     let path = t.dir.path().join("kinds.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
     assert!(notes.iter().any(|n| n.contains("funnel")), "{notes:?}");
-    assert!(t.wb.reader().unwrap().xlsx_compatibility().unwrap().iter().any(|n| n.contains("funnel")));
+    assert!(export_said(&t.wb.reader().unwrap(), false).iter().any(|n| n.contains("funnel")));
     // On import, a kind that is not known is named, and the other one comes.
     let mut parts = parts_of(&path);
     without_own_words(&mut parts);
@@ -255,7 +255,7 @@ fn xlsx_charts_of_tables_read_the_tables_sheet() {
     let parts = parts_of(&path);
     check_package(&parts);
     assert!(parts.iter().any(|(n, b)| n.starts_with("xl/worksheets/") && String::from_utf8_lossy(b).contains("<v>13</v>")));
-    let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
+    let notes = export_said(&t.wb.reader().unwrap(), false);
     assert!(notes.iter().any(|n| n.contains("unless the file includes tables")), "{notes:?}");
 }
 

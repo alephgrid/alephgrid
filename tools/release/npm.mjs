@@ -32,7 +32,7 @@ const NOTICES = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"];
 const common = {
   version,
   license: "Apache-2.0",
-  homepage: "https://github.com/alephgrid/alephgrid",
+  homepage: "https://alephgrid.dev",
   repository: { type: "git", url: "git+https://github.com/alephgrid/alephgrid.git" },
   bugs: "https://github.com/alephgrid/alephgrid/issues",
 };

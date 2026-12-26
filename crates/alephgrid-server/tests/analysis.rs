@@ -38,3 +38,31 @@ async fn no_code_analysis_and_replacement_work_without_arbitrary_sql() {
     a.close().await;
     server.stop().await;
 }
+
+/// Replacing in what one person selected: the rows of their own view, in the columns that hold
+/// text; the others are named with the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_keeps_to_the_rows_of_a_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Replace").await;
+    assert_eq!(server.upload(&wb, "data.csv", b"name,n,note\nAda,1,Ada\nAda,2,x\nLin,3,Ada\n".to_vec()).await.0, 200);
+    let mut a = server.ws(&wb).await;
+    let mut b = server.ws(&wb).await;
+    let view = a.ok("open_view", json!({"spec":{"table":"data"}})).await["view_id"].clone();
+    let spec = json!({"table":"data","find":"Ada","replacement":"Grace","rows":{"view_id":view,"start":1,"count":2}});
+    let p = a.ok("replace_preview", json!({"spec":spec})).await;
+    assert_eq!(p["matches"], 2);
+    assert_eq!(p["skipped"], json!([{"column":"n","reason":"It holds numbers, and only text is replaced."}]));
+    let e = b.call("replace_preview", json!({"spec":spec})).await.unwrap_err();
+    assert!(e.contains("unknown view"), "{e}");
+    let e = b.call("replace_apply", json!({"spec":spec,"revision":p["sample"]["revision"]})).await.unwrap_err();
+    assert!(e.contains("unknown view"), "{e}");
+    let done = a.ok("replace_apply", json!({"spec":spec,"revision":p["sample"]["revision"]})).await;
+    assert_eq!((&done["rows"], &done["cells"], &done["skipped"]), (&json!(2), &json!(2), &p["skipped"]));
+    let rows = a.ok("query", json!({"sql":"SELECT name, note FROM data ORDER BY n"})).await["rows"].clone();
+    assert_eq!(rows, json!([["Ada","Ada"],["Grace","x"],["Lin","Grace"]]));
+    a.close().await;
+    b.close().await;
+    server.stop().await;
+}

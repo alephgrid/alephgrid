@@ -720,14 +720,9 @@ impl Workbook {
         Ok(true)
     }
 
-    /// Table cells on the sheets now, with their formulas, in sheet order.
+    /// See [`Db::table_cells_in_use`].
     pub(crate) fn table_cells_in_use(&self) -> Result<Vec<(CellRef, String)>> {
-        let cells = storage::table_cells(&self.conn)?;
-        if cells.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placed = self.sheets().slot_cells();
-        Ok(placed.into_iter().filter_map(|p| cells.iter().find(|c| c.slot == p.slot).map(|c| (p.cell, c.formula.clone()))).collect())
+        self.db().table_cells_in_use()
     }
 
     /// Rewrite every table cell's formula with `f` (`Ok(None)`: unchanged), in the caller's

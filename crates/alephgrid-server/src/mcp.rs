@@ -59,7 +59,7 @@ To change a workbook use write_cells, format_range, add_sheet, add_column, set_v
 Give each change a label people read, and a new operation_id; send the same operation_id when you retry, and it never applies twice. \
 A change answers {status: applied, step} or {status: waiting, changeset, reason}. Small changes that can be undone apply at once. Deletions, renames, large overwrites and very large writes wait for a person, \
 and so may changes after reading text written by others; the person opens review_link. The server decides which; when a change waits, tell the person and go on, do not split it or send it another way. \
-undo_step takes back a step you made. Check a waiting change with changeset_status, take it back with withdraw_changeset. list_controls shows the workbook's checks, locks and key figures.";
+undo_step takes back a step you made. Check a waiting change with changeset_status, take it back with withdraw_changeset; list_changesets shows the ones you left waiting, in earlier sessions too. list_controls shows the workbook's checks, locks and key figures.";
 
 /// What `initialize` adds when the server runs with the `governance` feature.
 const PROPOSALS: &str = " This server also takes proposals: propose_sql_change, propose_table_from_query and propose_append_rows \
@@ -2032,7 +2032,7 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
         "changeset_status" => {
             let wb = arg(args, "workbook")?.to_string();
             a.workbook(state, &wb).map_err(|e| tool_err(format!("{e:#}"), "list_workbooks shows what this connection reads"))?;
-            let v = crate::governance::changesets::status(state, &a.conn, &wb, arg(args, "changeset")?).await.map_err(|e| tool_err(format!("{e:#}"), "propose_* returns the changeset id"))?;
+            let v = crate::governance::changesets::status(state, &a.conn, &wb, arg(args, "changeset")?).await.map_err(|e| tool_err(format!("{e:#}"), "list_changesets shows the changes this connection has made and their ids"))?;
             Ok(changesets_for_agent(state, &a, &wb, "changeset_status", v).await)
         }
         "list_changesets" => {
@@ -2637,6 +2637,55 @@ pub async fn activity(State(state): State<Shared>, Extension(p): Extension<Princ
 }
 
 // ------------------------------------------------------------- stdio (M.03)
+
+/// The setting that names the connection of `alephgrid mcp --serve`.
+const SERVE_CONNECTION: &str = "mcp_serve_connection";
+
+/// The agent connection of `alephgrid mcp --serve`: its id and a token that is good for a day.
+/// A data directory keeps one such connection, so that a later session is the same agent to the
+/// server: it sees the changes an earlier one left waiting, and what a person set for it (its
+/// scopes, limits and suspension) stays. A connection that a person revoked is never used again.
+pub fn open_serve_connection(state: &Shared) -> Result<(String, String)> {
+    let store = &state.auth.store;
+    let secret = crate::auth::secret();
+    let (hash, until) = (store.hash(&secret), crate::auth::now_ms() + 86_400_000);
+    if let Some(id) = store.setting(SERVE_CONNECTION)? {
+        let known = store.agent(&id)?.filter(|(c, _)| c.revoked_at.is_none());
+        if let Some((c, _)) = known {
+            if store.space(&c.space_id)?.is_some() {
+                store.renew_agent(&id, &hash, until)?;
+                return Ok((id.clone(), format!("agc_{id}_{secret}")));
+            }
+        }
+    }
+    let space = store.setting("default_space")?.ok_or_else(|| anyhow::anyhow!("the default space is missing"))?;
+    let id = crate::auth::random_id();
+    store.create_agent_scoped(&id, &hash, "agent (mcp --serve)", &space, None, "local", until, &["read", "propose"])?;
+    store.txn(|c| crate::auth::Store::set_setting(c, SERVE_CONNECTION, &id))?;
+    Ok((id.clone(), format!("agc_{id}_{secret}")))
+}
+
+/// End a session of [`open_serve_connection`]: its token stops working, the connection stays.
+pub fn close_serve_connection(state: &Shared, id: &str) -> Result<()> {
+    let store = &state.auth.store;
+    store.renew_agent(id, &store.hash(&crate::auth::secret()), crate::auth::now_ms())
+}
+
+/// What to do when `alephgrid mcp --serve DIR` finds the app open on the same directory.
+pub fn serve_in_use(dir: &std::path::Path) -> String {
+    let address = std::fs::read_to_string(dir.join(".control").join("run").join("address")).map(|a| a.trim().to_string()).ok().filter(|a| !a.is_empty());
+    let (at, url) = match &address {
+        Some(a) => (format!(" at {a}"), a.as_str()),
+        None => (String::new(), "http://127.0.0.1:7878"),
+    };
+    format!(
+        "Alephgrid is already open on {}{at}, and only one program can use a folder at a time. Do one of these:\n  \
+         1. Close Alephgrid, then run this command again.\n  \
+         2. Leave it open and connect to it: on its start page choose \"Agent connections\", make a connection, copy its token, and run\n     \
+         alephgrid mcp --url {url} --token agc_…",
+        dir.display()
+    )
+}
 
 /// `alephgrid mcp`: speak MCP over stdin/stdout for local clients, forwarding each message
 /// to a running server's `/mcp` with the connection token, so stdio and HTTP clients get

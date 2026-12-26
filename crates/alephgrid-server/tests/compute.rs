@@ -189,7 +189,7 @@ async fn concurrent_starts_never_pass_the_space_budgets() {
     let ok = results.iter().filter(|(c, _)| *c == 200).count();
     let refused: Vec<&Value> = results.iter().filter(|(c, _)| *c == 429).map(|(_, b)| b).collect();
     assert_eq!((ok, refused.len()), (3, 3), "{results:?}");
-    assert!(refused.iter().all(|b| b["error"].as_str().unwrap().to_lowercase().contains("workbook(s) open")), "{refused:?}");
+    assert!(refused.iter().all(|b| b["error"].as_str().unwrap().to_lowercase().contains("workbooks open")), "{refused:?}");
     assert_eq!(server.state.controller.space_usage(&space).0, 3);
 
     // Compute budget 2.5 GiB: three large (1 GiB guaranteed each) and three standard
