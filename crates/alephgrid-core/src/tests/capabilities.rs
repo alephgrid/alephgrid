@@ -393,6 +393,20 @@ fn a_reader_left_in_an_aborted_transaction_is_released() {
     assert_eq!(r.run_query("SELECT count(*) FROM t", &[], 10).unwrap().rows, vec![vec![json!(10)]]);
 }
 
+/// Regression (nightly pipeline 240): a second interrupt of a stopped import hit the ROLLBACK. The
+/// workbook stayed inside the aborted transaction, and refused every later change.
+#[test]
+fn a_change_whose_rollback_is_interrupted_is_still_taken_back() {
+    let mut t = setup();
+    let before = fingerprint(&t.wb);
+    faults::fail_next("commit");
+    faults::fail_times("rollback", 2);
+    assert!(t.wb.with_sheets(|s| s.create("Lost")).is_err());
+    assert_eq!(fingerprint(&t.wb), before);
+    t.wb.with_sheets(|s| s.create("Kept")).unwrap();
+    assert_eq!(t.wb.sheets().list().last().unwrap().name, "Kept");
+}
+
 /// A panic inside a read's snapshot, after a statement failed in it, does not leave the
 /// snapshot's transaction open on the connection.
 #[test]
