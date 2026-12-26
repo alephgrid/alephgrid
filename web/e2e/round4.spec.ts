@@ -526,7 +526,7 @@ test("a grid with an open editor holds only what a grid may hold", async ({ page
 });
 
 test("an export that fails says why, and one that works says so", async ({ page }) => {
-  await setUp(page, "Export faults", twoTables);
+  await setUp(page, "Faults", twoTables);
   await hear(page);
   const toast = page.locator(".toast"), why = "This export needs more temporary disk space than the server may use (4 MiB).";
   let refuse = true;
@@ -541,7 +541,7 @@ test("an export that fails says why, and one that works says so", async ({ page 
     await page.getByRole("menuitem", { name: kind }).first().click();
     if (/all sheets/.test(kind)) await page.getByRole("dialog").getByRole("button", { name: "Export" }).click();
   };
-  for (const [kind, file] of [["CSV", "orders.csv"], ["Parquet", "orders.parquet"], ["Excel workbook (.xlsx), all sheets", "Export faults.xlsx"], ["OpenDocument (.ods), all sheets", "Export faults.ods"]]) {
+  for (const [kind, file] of [["CSV", "orders.csv"], ["Parquet", "orders.parquet"], ["Excel workbook (.xlsx), all sheets", "Faults.xlsx"], ["OpenDocument (.ods), all sheets", "Faults.ods"]]) {
     refuse = true;
     await start(kind);
     await expect(toast).toHaveText(/Preparing the file…/);
