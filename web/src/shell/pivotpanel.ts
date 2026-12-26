@@ -68,6 +68,9 @@ export class PivotPanel {
   private find = "";
   private saving: Promise<void> = Promise.resolve();
   private drawn = "";
+  /** How many changes of a pivot are on their way. Its panel is not drawn again before their answers:
+   *  it would show a field that was just ticked without its tick. */
+  private pending = new Map<PlacedPivot["id"], number>();
   /** Opened on purpose: the focus goes to the fields once they are here. */
   private entering = false;
 
@@ -84,7 +87,7 @@ export class PivotPanel {
     }
     this.columns = [];
     this.gone = "";
-    void this.read(p);
+    void this.read(p, true);
   }
 
   /** The pivots were read again: show this one as it is now, or close when it is gone. */
@@ -95,8 +98,8 @@ export class PivotPanel {
     if (JSON.stringify(p) !== this.drawn) void this.read(p);
   }
 
-  private async read(p: PlacedPivot): Promise<void> {
-    this.draw(p);
+  private async read(p: PlacedPivot, entered = false): Promise<void> {
+    if (entered || !this.pending.has(p.id)) this.draw(p);
     let gone = "";
     try { this.columns = await this.host.rpc.call("pivot_columns", { source: p.spec.source }); } catch (e) {
       const { message } = e as Error;
@@ -105,15 +108,17 @@ export class PivotPanel {
     }
     this.gone = gone;
     const now = this.shown === p.id && this.host.find(p.id);
-    if (now) this.draw(now);
+    if (now && !this.pending.has(p.id)) this.draw(now);
   }
 
   /** Change the fields, after the changes already on their way. */
   private change(edit: (s: PivotSpec) => void): Promise<void> {
     const id = this.shown;
+    if (id) this.pending.set(id, (this.pending.get(id) ?? 0) + 1);
+    const done = () => { const n = this.pending.get(id!)! - 1; if (n > 0) this.pending.set(id!, n); else this.pending.delete(id!); return !(n > 0); };
     this.saving = this.saving.then(async () => {
       const p = id && this.host.find(id);
-      if (!p) return;
+      if (!p) { if (id) done(); return; }
       const spec = structuredClone(p.spec);
       // Fields sorted by a value keep that value wherever it goes.
       const sorted = [...spec.rows, ...spec.columns].map((f) => ({ f, by: f.sort?.value === undefined ? undefined : spec.values[f.sort.value] }));
@@ -127,8 +132,8 @@ export class PivotPanel {
         this.problem = "";
         await this.host.changed(next);
       } catch (e) { this.problem = (e as Error).message; }
-      const now = this.shown === id && this.host.find(p.id);
-      if (now) this.draw(now);
+      const last = done(), now = this.shown === id && this.host.find(p.id);
+      if (now && last) this.draw(now);
     });
     return this.saving;
   }
