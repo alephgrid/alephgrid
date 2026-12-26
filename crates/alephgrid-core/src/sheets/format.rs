@@ -491,6 +491,7 @@ impl Sheets {
         let m = self.model_mut()?;
         m.duplicate_sheet(index).map_err(|e| anyhow!(e))?;
         self.record(1);
+        self.moved_from(index + 1);
         let copy = self.list().into_iter().find(|s| !before.contains(&s.name)).ok_or_else(|| anyhow!("the copy did not appear"))?;
         let (from, to) = (self.sheet_id(index)?, self.sheet_id(copy.index)?);
         self.carried.push(crate::sheetlabels::LabelMove::Sheet { from, to });

@@ -2030,7 +2030,7 @@ impl Workbook {
         self.pivots = Default::default();
         {
             let mut now = self.shared.sheets.lock().unwrap_or_else(|e| e.into_inner());
-            sheets.continue_from(&now);
+            sheets.continue_from(&now, self.txn_revision);
             *now = sheets;
         }
         self.save_sheets()

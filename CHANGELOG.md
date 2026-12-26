@@ -367,6 +367,8 @@ review did not cover the whole code.
 - When somebody deletes or hides the sheet you are on, a message names it and says which sheet you are on now.
 - When somebody moves your sheet while entries are being saved, they are saved there. When rows, columns or
   cells were added, deleted or moved meanwhile, each entry is kept in a note with its place.
+- An entry sent just before another window copied a sheet further left, or restored a version, could land
+  in the wrong sheet without a word. Now it is refused, as after a sheet is deleted or moved.
 - The note of an entry that was refused can be reached from the cells with F6, and says so.
 - Quick undos after quick entries in cells with a rule take back all of them. An undo could get ahead of an
   entry.
