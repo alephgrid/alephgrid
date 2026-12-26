@@ -11,8 +11,10 @@ async function shown(page: Page, r: number, c: number): Promise<string> {
   await page.keyboard.press("ControlOrMeta+Home");
   for (let i = 0; i < r; i++) await page.keyboard.press("ArrowDown");
   for (let i = 0; i < c; i++) await page.keyboard.press("ArrowRight");
+  // The accessible cell follows the keys on the next frame: read it once it has this address.
   const id = await page.locator(".grid-host").getAttribute("aria-activedescendant");
-  return (await page.locator(`#${id}`).textContent()) ?? "";
+  const cell = page.locator(`[aria-rowindex="${r + 2}"] > #${id}[aria-colindex="${c + 1}"]`);
+  return (await cell.textContent({ timeout: 500 }).catch(() => null)) ?? "(another cell is active)";
 }
 
 test("a spreadsheet formula column computes over the table and shows errors", async ({ page }) => {
