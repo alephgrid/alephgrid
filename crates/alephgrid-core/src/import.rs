@@ -618,7 +618,7 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
 /// The text with only the names of the files it quotes: where the server keeps them is not told.
 fn without_paths(text: &str) -> String {
     let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
-        Some(name) if i % 2 == 1 && Path::new(part).is_absolute() => name.to_string(),
+        Some(name) if i % 2 == 1 && Path::new(part).has_root() => name.to_string(),
         _ => part.to_string(),
     };
     text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")

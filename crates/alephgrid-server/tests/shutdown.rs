@@ -256,3 +256,60 @@ async fn a_second_signal_exits_at_once_and_committed_changes_survive() {
     p.signal("-TERM");
     assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
 }
+
+/// How many hours the clock of `NOW()` is from UTC in a server started with `extra`. `TODAY()`
+/// must be the day of the same clock.
+async fn clock_of(extra: &[&str]) -> f64 {
+    let dir = tempfile::tempdir().unwrap();
+    let p = spawn(dir.path(), extra).await;
+    let wb = create(&p, "clock").await;
+    let mut ws = Ws::connect(p.addr, &wb).await;
+    ws.ok("sheet_create", json!({ "name": "Days" })).await;
+    let sheet = ws.ok("sheets", json!({})).await.as_array().unwrap().iter().find(|s| s["name"] == "Days").unwrap()["index"].clone();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 0, "value": "=TEXT(NOW(),\"0.00000\")" }, { "row": 0, "column": 1, "value": "=TEXT(TODAY(),\"0\")" }] })).await;
+    let utc = 25_569.0 + std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() / 86_400.0;
+    let rows = ws.ok("sheet_fetch", json!({ "sheet": sheet, "row_start": 0, "row_count": 1, "column_count": 2 })).await["rows"].clone();
+    let cell = |c: usize| rows[0][c][0].as_str().and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| panic!("{rows}"));
+    let (now, today) = (cell(0), cell(1));
+    assert!(today == now.floor() || (now - now.round()).abs() < 0.001, "TODAY {today}, NOW {now}");
+    p.signal("-TERM");
+    assert_eq!(p.exit_code(Duration::from_secs(20)).await, Some(0));
+    (now - utc) * 24.0
+}
+
+/// Kiritimati and the far side of the date line never have the same date.
+#[tokio::test(flavor = "multi_thread")]
+async fn now_and_today_follow_the_zone_that_the_operator_names() {
+    for (zone, hours) in [("Pacific/Kiritimati", 14.0), ("Etc/GMT+12", -12.0), ("UTC", 0.0)] {
+        let got = clock_of(&["--time-zone", zone]).await;
+        assert!((got - hours).abs() < 0.05, "{zone}: {got} hours from UTC");
+    }
+}
+
+/// Without a named zone, local mode takes the one set in Windows. This changes the zone of the
+/// machine, so it runs on CI only, and puts back what was there.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_mode_follows_the_zone_set_in_windows() {
+    if std::env::var_os("CI").is_none() {
+        eprintln!("not run: it changes the time zone of this computer (set CI to run it)");
+        return;
+    }
+    fn tzutil(args: &[&str]) -> String {
+        let out = Command::new("tzutil").args(args).output().unwrap();
+        assert!(out.status.success(), "tzutil {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+    struct Before(String);
+    impl Drop for Before {
+        fn drop(&mut self) {
+            let _ = Command::new("tzutil").args(["/s", &self.0]).status();
+        }
+    }
+    let _before = Before(tzutil(&["/g"]));
+    for (zone, hours) in [("India Standard Time", 5.5), ("Line Islands Standard Time", 14.0), ("Dateline Standard Time", -12.0), ("UTC", 0.0)] {
+        tzutil(&["/s", zone]);
+        let got = clock_of(&[]).await;
+        assert!((got - hours).abs() < 0.05, "{zone}: {got} hours from UTC");
+    }
+}
