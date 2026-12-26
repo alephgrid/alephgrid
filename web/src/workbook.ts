@@ -2432,13 +2432,18 @@ export class WorkbookScreen {
     this.heardTo = Math.max(this.heardTo, revision);
   }
 
+  /** The latest lists of sheets, the newest first, each with its `listedAt`. */
+  private lists: { at: number; sheets: SheetInfo[] }[] = [];
+
   /** How the sheets lay when an entry was typed in row `r` of sheet `id`. */
   private lay(id: number, r: number): Lay | undefined {
     const info = this.sheets.find((s) => s.id === id);
     if (!info) return undefined;
     // The cells on the screen can be older than the list.
     const layout = this.active?.id === id ? Math.min(info.layout, ...this.model.cells.layoutsIn(r, r)) : info.layout;
-    return { layout, at: layout === info.layout ? this.listedAt : layout, order: this.sheets.map((s) => s.id) };
+    // Then the order of the sheets is the one from that time too.
+    const was = layout === info.layout ? undefined : this.lists.find((l) => l.sheets.some((s) => s.id === id && s.layout <= layout));
+    return { layout, at: was?.at ?? (layout === info.layout ? this.listedAt : layout), order: (was?.sheets ?? this.sheets).map((s) => s.id) };
   }
 
   /** Whether the cells of sheet `id` have the same addresses now as when they lay so (`was`), as
@@ -2467,6 +2472,7 @@ export class WorkbookScreen {
   private takeSheets(sheets: SheetInfo[]): void {
     const held = [...new Set([this.formulaOrigin, this.barEdit])].filter((x) => !!x).map((at) => [at, this.idOf(at.index)] as const);
     this.sheets = sheets;
+    this.lists = [{ at: this.listedAt, sheets }, ...this.lists.slice(0, 19)];
     for (const s of sheets) this.sheetNames.set(s.id, s.name);
     for (const [at, id] of held) at.index = this.indexOf(id) ?? -1;
     if (this.formulaOrigin?.index !== -1 && this.barEdit?.index !== -1) return;

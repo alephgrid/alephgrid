@@ -23,23 +23,29 @@ const UNFINISHED = /^Formula not saved: it ends at an open bracket\./;
 
 /** A page on a workbook with the sheets `names`. Once `line.ms` is set, answers of the server come that
  *  much later; `line.out`: what the page sends gets there that much later. `line.before` is done before
- *  the server gets a message with that `op`. */
-type Line = { ms: number; out: number; before?: (op: string) => Promise<void> };
+ *  the server gets a message with that `op`. The answers to `line.hold` wait until `line.release()`.
+ *  `line.done`: how many messages with an `op` were answered. */
+type Line = { ms: number; out: number; before?: (op: string) => Promise<void>; hold?: string; release: () => void; done: Record<string, number> };
 async function start(page: Page, ...names: string[]) {
-  const wb = await server.createWorkbook("Entries"), ws = await server.connect(wb), line: Line = { ms: 0, out: 0 };
+  const wb = await server.createWorkbook("Entries"), ws = await server.connect(wb), line: Line = { ms: 0, out: 0, release: () => {}, done: {} };
   connected.push(ws);
   for (const name of names) await ws.call("sheet_create", { name });
   await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
   await page.routeWebSocket(/\/ws\//, (client) => {
     const srv = client.connectToServer();
     let last = Promise.resolve(), gone = Promise.resolve();
+    const ops = new Map<number, string>(), held: (string | Buffer)[] = [];
+    line.release = () => { line.hold = undefined; for (const m of held.splice(0)) client.send(m); };
     client.onMessage((m) => {
+      const { id, op } = JSON.parse(String(m));
+      ops.set(id, op);
       const wait = line.out ? new Promise((r) => setTimeout(r, line.out)) : null;
       gone = gone.then(async () => { await wait; await line.before?.(String(JSON.parse(String(m)).op)); srv.send(m); });
     });
     srv.onMessage((m) => {
-      const wait = line.ms ? new Promise((r) => setTimeout(r, line.ms)) : null;
-      last = last.then(async () => { await wait; client.send(m); });
+      const wait = line.ms ? new Promise((r) => setTimeout(r, line.ms)) : null, op = ops.get(JSON.parse(String(m)).id);
+      if (op && op === line.hold) { held.push(m); return; }
+      last = last.then(async () => { await wait; client.send(m); if (op) line.done[op] = (line.done[op] ?? 0) + 1; });
     });
   });
   if (process.env.LOGS) page.on("console", (m) => console.log(m.text()));
@@ -600,6 +606,22 @@ for (const ms of DELAYS) {
   });
 }
 
+for (const [hold, what] of [["sheet_fetch", "cells"], ["sheets", "list of sheets"]]) test(`entries typed after another window moved the sheet, before the new ${what} came, are saved in it`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc", "Two", "Three", "Four");
+  line.hold = hold;
+  await reorder(ws, 0, 2);
+  if (hold === "sheet_fetch") await expect(names(page)).toHaveText(["Two", "Three", "Calc", "Four"]);
+  for (const v of ["e1", "e2", "e3"]) { await page.keyboard.type(v); await page.keyboard.press("Enter"); }
+  // Long enough for an entry that would be refused at once.
+  await page.waitForTimeout(500);
+  line.release();
+  await expect(names(page)).toHaveText(["Two", "Three", "Calc", "Four"]);
+  await expect.poll(async () => (await column(ws, "Calc")).slice(0, 4)).toEqual(["e1", "e2", "e3", null]);
+  for (const other of ["Two", "Three", "Four"]) expect(await column(ws, other), other).toEqual([null, null, null, null, null, null]);
+  await expect(note(page)).toBeHidden();
+  await expect(errors(page)).toHaveCount(0);
+});
+
 test("an entry is sent once more after its sheet was moved, and then kept in a note", async ({ page }) => {
   const { ws, line } = await start(page, "Calc", "Two", "Three");
   let sent = 0;
@@ -736,10 +758,13 @@ for (const ms of [0, 300]) for (const kind of ["plain cells", "cells with a rule
     await goToCell(page, "A1");
   }
   line.out = ms;
+  line.done = {};
   for (const v of ["1", "2", "3", "4"]) { await page.keyboard.type(v); await page.keyboard.press("Enter"); }
   for (let i = 0; i < 4; i++) await page.keyboard.press("ControlOrMeta+z");
   line.out = 0;
-  await expect(page.getByText("Saved", { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+  // The sheet ends as it began: only the answers say that all of them are done.
+  await expect.poll(() => [line.done.sheet_set, line.done.step_undo], { timeout: 20_000 }).toEqual([4, 4]);
+  await expect(page.getByText("Saved", { exact: true }).first()).toBeVisible();
   const left = [null, null, null, null, kind === "cells with a rule" ? "9" : null, null];
   await expect.poll(() => column(ws, "Calc"), { timeout: 20_000 }).toEqual(left);
   // And nothing comes after them.
