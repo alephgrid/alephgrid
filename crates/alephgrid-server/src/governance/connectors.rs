@@ -428,7 +428,7 @@ pub fn write_parquet(ndjson: &Path, out: &Path, columns: &[RemoteColumn]) -> Res
     let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch(&format!(
-        "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        "SET async_threads = 0; SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
         alephgrid_core::sql::lit(&dir.to_string_lossy())
     ))?;
     let _ = conn.execute_batch("SET TimeZone = 'UTC';");
@@ -705,9 +705,9 @@ pub async fn refresh(state: &Shared, workbook: &str, link: &SourceLink, conn: &L
         }
     };
     let (lid, f, a) = (link.id.clone(), file.clone(), actor.to_string());
-    let (snap, high, rows) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows);
+    let (snap, high, rows, scheduled) = (read.snapshot.clone(), read.high_water.clone(), read.source_rows, run.scheduled);
     let merged = run.merging(state, workbook, move |wb| {
-        let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: "full", snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows }, &a)?;
+        let out = wb.refresh_source(&lid, &f, RefreshFacts { mode: "full", snapshot: Some(&snap), high_water: high.as_deref(), source_rows: rows, scheduled }, &a)?;
         Ok((out, wb.revision()?))
     })
     .await;

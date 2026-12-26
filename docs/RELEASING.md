@@ -6,7 +6,7 @@ release is 0.5.1.
 
 | Channel | What users run | Built by |
 |---|---|---|
-| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz` (+ `SHA256SUMS`, SBOMs) | `release-linux-*`, `release-macos`, `release-sbom` |
+| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom` |
 | Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
@@ -17,26 +17,34 @@ Every archive, image, npm package and wheel holding the binary carries `LICENSE`
 signatures (for example Sigstore/cosign for the image and the archives) are deferred.
 
 Targets: Linux x86_64 and arm64 (built on Debian 11, so they need glibc 2.31 or newer: Debian
-11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+). Windows: Docker or WSL
-until a native build exists. macOS binaries are not yet signed or notarized: the first run
+11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+), Windows x86_64 (tested
+on Windows Server 2022). macOS binaries are not yet signed or notarized: the first run
 needs right-click → Open (or `xattr -d com.apple.quarantine alephgrid`).
+The Windows program is not code-signed either; what people see is in
+[OPERATIONS.md](OPERATIONS.md#windows).
+
+The Windows program holds the C++ runtime (`-C target-feature=+crt-static`, set in the
+`release-windows` job), because many machines do not have it. `tools/release/pypi.py` refuses a program
+that would need it.
 
 PyPI gets wheels only, no source distribution: building from source needs Rust, Node and
 several minutes of DuckDB compilation, which an installer should not start. Each wheel holds the
 binary as an installed script, so pip, pipx and uv put `alephgrid` on the PATH.
 `tools/release/pypi.py` tags each wheel from its binary, never below the build baseline:
 `manylinux_2_31_x86_64` / `manylinux_2_31_aarch64` (pip 20.3 or newer) and `macosx_11_0_arm64` /
-`macosx_11_0_x86_64`, and refuses a Linux binary that links a library outside the manylinux set.
+`macosx_11_0_x86_64`, `win_amd64`, and refuses a Linux binary that links a library outside the manylinux set.
 PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increase from PyPI first.
 
 ## Once: accounts and secrets
 
 1. **npm:** the packages are unscoped, so no npm organization is needed: `alephgrid` (the
    launcher) and one binary package per platform, `alephgrid-linux-x64`, `alephgrid-linux-arm64`,
-   `alephgrid-darwin-arm64` and `alephgrid-darwin-x64`. They are owned by a maintainer's npm
+   `alephgrid-darwin-arm64`, `alephgrid-darwin-x64` and `alephgrid-win32-x64`. They are owned by a maintainer's npm
    account (two-factor authentication is required to publish) and can be shared with the
    `alephgridhq` organization's teams. The names were claimed on 7 November 2026 with `0.0.0`
-   placeholders. Create a granular access token with read and write on those five packages,
+   placeholders, except `alephgrid-win32-x64`. **Before the first release with a Windows build,**
+   claim that name the same way and add it to the token. Without it `release-npm` stops at that
+   package, before the launcher. Create a granular access token with read and write on those six packages,
    no organization access, and "bypass two-factor authentication" (CI cannot answer a 2FA
    prompt). npm restricts tokens that bypass 2FA: direct publishing with them stops in
    January 2027, so before then the npm job must move to npm trusted publishing or another
@@ -105,9 +113,15 @@ mistakes; it is read from the tag, so it does not replace the settings.
 4. Start the release: `tools/ci.sh release vX.Y.Z`. CircleCI:
    * checks that the tag, `Cargo.toml` and the changelog agree, and that the tagged commit is on
      `main`;
-   * builds the four binaries (about 30 minutes; DuckDB is compiled from source), runs a smoke
+   * builds the five binaries (DuckDB is compiled from source), runs a smoke
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
+   * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
+     last: `release-windows-duckdb` compiles DuckDB, `release-windows` the rest (measured without a
+     cache on 25 December 2026: 40 and 35 minutes);
+   * on Windows, also runs every Rust suite (`windows-compile`, then `windows`) and installs the npm
+     package, the wheel and the zip (with `tools/install.ps1`) from the built files, on another
+     machine (`release-windows-install`);
    * writes CycloneDX SBOMs (`release-sbom`): `alephgrid-VERSION-TARGET.cdx.json` for the Rust
      crates linked into each binary (cargo-cyclonedx, pinned) and `alephgrid-VERSION-web.cdx.json`
      for the web bundle (`npm sbom` production dependencies, none today, plus vite's
@@ -122,16 +136,24 @@ mistakes; it is read from the tag, so it does not replace the settings.
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64, and
    the npm packages are published (the platform packages first; then the job waits, up to 15
    minutes, until npm serves all of them; then `alephgrid`; already published versions are
-   skipped, so the step can be re-run), and the four wheels are
+   skipped, so the step can be re-run), and the five wheels are
    uploaded to PyPI (a wheel already there with the same bytes is skipped; any other file under
    that name stops the job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N`
    becomes `X.Y.ZrcN`.
 7. Check: `npx alephgrid@X.Y.Z --version`, `uvx alephgrid@X.Y.Z --version`,
-   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`.
+   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`. On Windows, also the
+   `tools/install.ps1` line from [OPERATIONS.md](OPERATIONS.md#windows).
 
 If a build fails before approval, fix it on `main`, move the tag only if nothing was published
 (`git tag -d vX.Y.Z && git push --delete origin vX.Y.Z`, then tag again), and re-run step 4: the
 draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
+
+## The Windows part alone
+
+`tools/ci.sh windows-release my-branch` runs the Windows part of a release on a branch: release build,
+smoke tests, zip, SBOM, the artifact check, and installing each package from the built files. It
+publishes nothing and uses no secrets. Run it after a change to the packaging or to the dependencies.
+Unlike a release, it keeps a cache of the build.
 
 ## Locally
 
@@ -140,7 +162,7 @@ The packaging scripts run anywhere, with a binary standing in for a release buil
 ```bash
 tools/release/smoke.sh target/debug/alephgrid 0.5.1
 tools/release/package.sh 0.5.1 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.5.1 dist npm-out      # needs all four archives in dist
-python3 tools/release/pypi.py 0.5.1 dist wheels --target aarch64-apple-darwin   # default: all four
+node tools/release/npm.mjs 0.5.1 dist npm-out      # needs all five archives in dist, or name targets after npm-out
+python3 tools/release/pypi.py 0.5.1 dist wheels --target aarch64-apple-darwin   # default: all five
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```

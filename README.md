@@ -79,7 +79,7 @@ allows more. The server decides, not the agent.
 <!-- mcp-name: dev.alephgrid/alephgrid -->
 ## Quick start
 
-One command, on macOS and Linux (on Windows, use Docker or WSL). Nothing to build.
+One command, on macOS, Linux and Windows. Nothing to build.
 
 ```sh
 npx alephgrid        # or: uvx alephgrid
@@ -90,6 +90,17 @@ It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million row
 ```sh
 docker run -p 7878:7878 -v alephgrid-data:/data ghcr.io/alephgrid/alephgrid
 ```
+
+**Windows without npm or Python.** In PowerShell, with the version you want in place of both `X.Y.Z`
+(see [Releases](https://github.com/alephgrid/alephgrid/releases); versions after 0.5.1 have a Windows build):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/alephgrid/alephgrid/vX.Y.Z/tools/install.ps1))) -Version X.Y.Z
+```
+
+It checks the download's SHA-256 and needs no administrator rights. The Windows program is not
+code-signed yet, so Windows may warn about it: [what you will see, and what is different on
+Windows](docs/OPERATIONS.md#windows).
 
 To let an agent in, open a workbook, choose **Connect agent**, and copy the command it shows. For
 Claude Code it looks like this:

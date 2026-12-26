@@ -138,6 +138,8 @@ fn a_new_table_and_its_sheet_are_one_change() {
     let people = home(&t.wb, "people");
     assert_eq!((people.sheet, people.source.kind, people.source.label.as_str()), (0, TableSourceKind::File, "people.csv"));
     assert!(!t.wb.undo_sheet_step(false).unwrap().changed, "sheet undo cannot take a table's sheet away");
+    let e = t.wb.undo_step(None, false).unwrap_err().to_string();
+    assert_eq!(e, "“import” cannot be undone: it made a table; delete the table instead");
 
     let before = fingerprint(&t.wb);
     faults::fail_next("commit");
@@ -306,4 +308,26 @@ fn an_xlsx_with_tables_does_not_double_their_sheets() {
     other.import_any(&path, None).unwrap();
     assert_eq!(home(&other, "orders").sheet, 1);
     assert_eq!(sheet_names(&other), ["Notes", "orders"]);
+}
+
+/// A table and the sheet that carries its name are renamed as one step, and undone as one.
+#[test]
+fn a_table_and_its_sheet_are_renamed_as_one_step() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("orders", "SELECT i AS id FROM range(3) r(i)").unwrap();
+    t.wb.create_table_from_query("stock", "SELECT i AS id FROM range(3) r(i)").unwrap();
+    let names = |wb: &Workbook| (wb.sheets().list().into_iter().map(|s| s.name).collect::<Vec<_>>(), wb.list_tables().unwrap().into_iter().map(|t| t.name).collect::<Vec<_>>());
+    let before = names(&t.wb);
+    assert_eq!(t.wb.rename_table_and_sheet("orders", "sales").unwrap(), "sales");
+    let after = names(&t.wb);
+    assert!(after.0.contains(&"sales".into()) && after.1.contains(&"sales".into()) && !after.0.contains(&"orders".into()), "{after:?}");
+    t.wb.undo_step(None, false).unwrap().unwrap();
+    assert_eq!(names(&t.wb), before);
+    t.wb.undo_step(None, true).unwrap().unwrap();
+    assert_eq!(names(&t.wb), after);
+    // A sheet that cannot have the name keeps the table's too.
+    t.wb.with_sheets(|s| s.create("taken")).unwrap();
+    let before = names(&t.wb);
+    assert!(t.wb.rename_table_and_sheet("sales", "taken").unwrap_err().to_string().contains("already a sheet"));
+    assert_eq!(names(&t.wb), before);
 }

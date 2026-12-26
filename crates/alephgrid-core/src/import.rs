@@ -177,6 +177,54 @@ pub struct PreviewColumn {
     pub kind: Kind,
     /// What the reader detected, before overrides.
     pub detected: String,
+    /// Values that the chosen type would change without an error: fractions rounded away, a time
+    /// cut off a date, zeros before a number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<TypeChanges>,
+}
+
+/// How many values of a column a chosen type changes, and the first of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct TypeChanges {
+    pub count: u64,
+    /// The rows looked at, when the file has more: the count is of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub of_first: Option<u64>,
+    /// The first changed value, as the file has it and as it would be kept.
+    pub from: String,
+    pub to: String,
+}
+
+/// Rows of a file that [`changed_values`] reads.
+pub const CHECKED_ROWS: u64 = if cfg!(test) { 1_000 } else { 1_000_000 };
+
+/// A query of the values of `column` in `found` (the file as it was detected) that casting to
+/// `target` changes: their count, the first as it is and as it would be, and the rows read.
+/// None when this cast changes nothing, or refuses what it cannot keep.
+pub(crate) fn changed_values(found: &str, column: &str, detected: &str, target: &str) -> Option<String> {
+    let (from, to) = (Kind::from_sql_type(detected), Kind::from_sql_type(target));
+    let v = ident(column);
+    let cast = format!("TRY_CAST({v} AS {target})");
+    let differs = match (from, to) {
+        (_, Kind::Text) => return None,
+        // Text read as numbers: `007` loses its zeros, and `49.5` its fraction.
+        (Kind::Text, Kind::Int | Kind::Number) => format!("regexp_matches(trim({v}), '^[+-]?0[0-9]') OR TRY_CAST({cast} AS DOUBLE) IS DISTINCT FROM TRY_CAST({v} AS DOUBLE)"),
+        (Kind::Text, Kind::Date) => format!("TRY_CAST({cast} AS TIMESTAMP) IS DISTINCT FROM TRY_CAST({v} AS TIMESTAMP)"),
+        (Kind::Text, _) => return None,
+        // The day goes.
+        (Kind::Datetime, Kind::Time) => "TRUE".into(),
+        // Anything else is the same when it comes back the same.
+        _ => format!("TRY_CAST({cast} AS {detected}) IS DISTINCT FROM {v}"),
+    };
+    // What the cast refuses, the import refuses too, and says so.
+    Some(format!(
+        "SELECT count(*) FILTER (hit AND n <= {CHECKED_ROWS}), (min_by(shown, n) FILTER (hit)), (min_by(kept, n) FILTER (hit)), count(*)
+         FROM (SELECT row_number() OVER () AS n, CAST({v} AS VARCHAR) AS shown, CAST({cast} AS VARCHAR) AS kept, ({v} IS NOT NULL AND {cast} IS NOT NULL AND ({differs})) AS hit
+               FROM (SELECT {v} FROM ({found}) LIMIT {}))",
+        CHECKED_ROWS + 1
+    ))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -214,6 +262,22 @@ pub struct ImportProblem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub suggested_type: Option<String>,
+    /// Every value of `column` that its type refuses, not only the first one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub misfits: Option<Misfits>,
+}
+
+/// The values of a column that cannot be read as the type chosen for it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct Misfits {
+    pub count: u64,
+    /// The rows looked at, when the file has more: the count is of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub of_first: Option<u64>,
+    /// Which of the rows of the preview hold one, from 0.
+    pub rows: Vec<u32>,
 }
 
 impl std::fmt::Display for ImportProblem {
@@ -261,25 +325,7 @@ pub(crate) fn reader_select_with(path: &Path, overrides: &[ColumnType], options:
     }
     let file = lit(&path.to_string_lossy());
     Ok(match Format::from_path(path) {
-        Format::Csv => {
-            let types = if overrides.is_empty() {
-                String::new()
-            } else {
-                let pairs: Vec<String> = overrides.iter().map(|o| format!("{}: {}", lit(&o.name), lit(&o.sql_type))).collect();
-                format!(", types = {{{}}}", pairs.join(", "))
-            };
-            // When our own scan settles the delimiter it read the file with standard quoting
-            // (`"…"`, `""` inside), so DuckDB is told the same: its sniffer, left to guess the
-            // quote, can take `'` (from a value like `"'"`) and then misread the header.
-            let delimiter = settled_delimiter(path, options);
-            let decimal = if comma_decimals(path, options) { ", decimal_separator = ','" } else { "" };
-            let delim = delimiter
-                .map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d)))
-                .unwrap_or_default();
-            let header = options.header.map(|h| format!(", header = {h}")).unwrap_or_default();
-            let encoding = options.encoding.as_deref().map(|e| format!(", encoding = {}", lit(e))).unwrap_or_default();
-            format!("SELECT * FROM read_csv({file}, auto_detect = true, sample_size = 100000{delim}{decimal}{header}{encoding}{types})")
-        }
+        Format::Csv => format!("SELECT * FROM read_csv({})", csv_arguments(path, overrides, options)),
         format => {
             let reader = match format {
                 Format::Parquet => format!("read_parquet({file})"),
@@ -295,6 +341,67 @@ pub(crate) fn reader_select_with(path: &Path, overrides: &[ColumnType], options:
             }
         }
     })
+}
+
+/// How a CSV file is read, as the arguments of DuckDB's reader (and of its sniffer).
+fn csv_arguments(path: &Path, overrides: &[ColumnType], options: &ImportOptions) -> String {
+    let types = if overrides.is_empty() {
+        String::new()
+    } else {
+        let pairs: Vec<String> = overrides.iter().map(|o| format!("{}: {}", lit(&o.name), lit(&o.sql_type))).collect();
+        format!(", types = {{{}}}", pairs.join(", "))
+    };
+    // When our own scan settles the delimiter it read the file with standard quoting
+    // (`"…"`, `""` inside), so DuckDB is told the same: its sniffer, left to guess the
+    // quote, can take `'` (from a value like `"'"`) and then misread the header.
+    let delim = settled_delimiter(path, options).map(|d| format!(", delim = {}, quote = '\"', escape = '\"'", lit(&d))).unwrap_or_default();
+    let decimal = if comma_decimals(path, options) { ", decimal_separator = ','" } else { "" };
+    let header = options.header.map(|h| format!(", header = {h}")).unwrap_or_default();
+    let encoding = options.encoding.as_deref().map(|e| format!(", encoding = {}", lit(e))).unwrap_or_default();
+    format!("{}, auto_detect = true, sample_size = 100000{delim}{decimal}{header}{encoding}{types}", lit(&path.to_string_lossy()))
+}
+
+/// Every value of `column` in a CSV file that cannot be read as `target`, where `value` is one the
+/// reader refused. The reader stops at the first, so the column is read as text and each value is
+/// tried. `None` when that cannot be told: nothing is said then, rather than a wrong count.
+pub(crate) fn misfits(conn: &duckdb::Connection, path: &Path, column: &str, target: &str, value: &str, types: &[ColumnType], options: &ImportOptions) -> Option<Misfits> {
+    if Format::from_path(path) != Format::Csv || !valid_override_type(target) {
+        return None;
+    }
+    // The reader settles on one way to write the dates of a file, and takes no other.
+    let kind = Kind::from_sql_type(target);
+    let sniffed = match kind {
+        Kind::Date => Some("DateFormat"),
+        Kind::Datetime => Some("TimestampFormat"),
+        _ => None,
+    };
+    let own_format: Option<String> = match sniffed {
+        Some(f) => {
+            let sql = format!("SELECT CAST({f} AS VARCHAR) FROM sniff_csv({})", csv_arguments(path, types, options));
+            conn.query_row(&sql, [], |r| r.get::<_, Option<String>>(0)).ok()?.filter(|f| !f.is_empty() && !f.starts_with("%Y-%m-%d"))
+        }
+        None => None,
+    };
+    let numbers = matches!(kind, Kind::Int | Kind::Number) && comma_decimals(path, options);
+    let read = |v: &str| match &own_format {
+        Some(f) => format!("try_strptime({v}, {})", lit(f)),
+        None if numbers => format!("CASE WHEN contains({v}, '.') THEN NULL ELSE TRY_CAST(replace({v}, ',', '.') AS {target}) END"),
+        None => format!("TRY_CAST({v} AS {target})"),
+    };
+    let as_text = [ColumnType { name: column.to_string(), sql_type: "VARCHAR".into() }];
+    let sql = format!(
+        "SELECT count(*) FILTER (bad AND n <= {CHECKED_ROWS}), coalesce(string_agg(CAST(n - 1 AS VARCHAR), ',' ORDER BY n) FILTER (bad AND n <= {PREVIEW_ROWS}), ''), count(*), any_value({} IS NULL)
+         FROM (SELECT row_number() OVER () AS n, (v IS NOT NULL AND {} IS NULL) AS bad FROM (SELECT {} AS v FROM ({}) LIMIT {}))",
+        read(&lit(value)),
+        read("v"),
+        ident(column),
+        reader_select_with(path, &as_text, options).ok()?,
+        CHECKED_ROWS + 1
+    );
+    let (count, rows, read, agrees): (i64, String, i64, Option<bool>) = conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).ok()?;
+    // The value that was refused must be refused here too, or this is not how the reader reads.
+    agrees.filter(|a| *a)?;
+    Some(Misfits { count: count as u64, of_first: (read as u64 > CHECKED_ROWS).then_some(CHECKED_ROWS), rows: rows.split(',').filter_map(|n| n.parse().ok()).collect() })
 }
 
 /// Whether a CSV file's numbers have a decimal comma: chosen, or worked out.
@@ -508,6 +615,15 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
     Format::from_path(path).label()
 }
 
+/// The text with only the names of the files it quotes: where the server keeps them is not told.
+fn without_paths(text: &str) -> String {
+    let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
+        Some(name) if i % 2 == 1 && Path::new(part).has_root() => name.to_string(),
+        _ => part.to_string(),
+    };
+    text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
+}
+
 /// Turn a DuckDB import error into a message that says what to change.
 pub fn explain_error(raw: &str) -> ImportProblem {
     let line = raw.split("CSV Error on Line: ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok());
@@ -531,21 +647,24 @@ pub fn explain_error(raw: &str) -> ImportProblem {
             column: Some(column),
             value: Some(value),
             suggested_type: Some("VARCHAR".into()),
+            misfits: None,
         },
         None => {
-            let first = raw.lines().next().unwrap_or(raw).trim();
+            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim());
             let message = if first.starts_with("INTERRUPT") {
                 "Cancelled.".to_string()
             } else if first.contains("No files found") || first.contains("No such file") {
                 "The uploaded file could not be found on the server; upload it again.".to_string()
             } else if raw.contains("Invalid Input Error: No magic bytes found") || raw.contains("is not a Parquet file") {
                 "This file is not a valid Parquet file.".to_string()
+            } else if first.contains("Error when sniffing file") {
+                "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.".to_string()
             } else if raw.contains("Malformed JSON") || raw.contains("JSON") && raw.contains("Invalid Input Error") {
                 format!("The JSON could not be read: {first}")
             } else {
                 first.to_string()
             };
-            ImportProblem { message, line, column: None, value: None, suggested_type: None }
+            ImportProblem { message, line, column: None, value: None, suggested_type: None, misfits: None }
         }
     }
 }
@@ -598,6 +717,14 @@ pub(crate) fn import_error(e: impl std::fmt::Display) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_is_no_table_is_said_without_its_path() {
+        let raw = "Invalid Input Error: Error when sniffing file \"/data/.uploads/2408/image.csv\".\nIt was not possible to detect the dialect";
+        assert_eq!(explain_error(raw).message, "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.");
+        let raw = "IO Error: Could not read \"/data/.uploads/2408/a b.csv\": the value \"x/y\" is odd";
+        assert_eq!(explain_error(raw).message, "IO Error: Could not read \"a b.csv\": the value \"x/y\" is odd");
+    }
 
     #[test]
     fn csv_delimiter_reads_quoted_values_as_data() {

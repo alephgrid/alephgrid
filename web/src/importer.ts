@@ -3,9 +3,11 @@
 // a stop button → errors that say what to fix, retried without uploading again.
 
 import { api, HttpError, stageUpload } from "./api";
-import { formatCount, formatValue } from "./format";
+import { formatCount, formatValue, isNumericKind } from "./format";
+import { decimalsOf, plainFormat, plainText } from "./plainnumbers";
 import { icon } from "./icons";
-import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, UploadCreated } from "./types";
+import { TABLE_NAME_HINT } from "./names";
+import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, PreviewColumn, UploadCreated } from "./types";
 import { el, markInvalid } from "./ui";
 import { selectBox, type Select } from "./shell/dropdown";
 
@@ -20,8 +22,8 @@ export interface PaneFrame {
   /** What the main button does; null while there is nothing to add. */
   primary(run: (() => void) | null, label?: string): void;
   /** Work that must end first: the main button and the list of sources wait for it. `cancel`
-   *  names the Cancel button meanwhile. */
-  working(on: boolean, cancel?: string): void;
+   *  names the Cancel button meanwhile, and `words` are read out. */
+  working(on: boolean, cancel?: string, words?: string): void;
 }
 
 export interface Pane {
@@ -44,6 +46,12 @@ export const TYPE_LABELS: Record<string, string> = {
   TIMESTAMPTZ: "Date and time with zone",
   TIME: "Time",
 };
+
+/** What the chosen type does to the values of a column that it changes. */
+function changeWords(c: PreviewColumn): string {
+  const { count, of_first, from, to } = c.changes!, one = count === 1;
+  return `${formatCount(count)} ${one ? "value" : "values"}${of_first ? ` in the first ${formatCount(of_first)} rows` : ""} would change as “${TYPE_LABELS[c.sql_type] ?? c.sql_type}”: ${from} becomes ${to}. Choose another type to keep ${one ? "it" : "them"}. `;
+}
 
 function kindOf(sqlType: string): Kind {
   const t = sqlType.toUpperCase();
@@ -122,7 +130,11 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     let nameInput: HTMLInputElement | null = null;
     const selects = new Map<string, Select>();
     let current: FilePreview | null = null;
+    /** The first rows with the types the reader found: what the file says. */
+    let asRead: FilePreview | null = null;
     const table = el("div", { class: "gd-preview", tabindex: "0", role: "region", "aria-label": "First rows" });
+    /** What the chosen types would change in the file's values. */
+    const changed = el("p", { class: "import-changes", role: "status" });
     const content: HTMLElement[] = [];
     /** What the reader is told about a CSV file, or which sheets of an Excel file to take. */
     let reading: Pick<ImportRequest, "delimiter" | "header" | "encoding" | "sheets" | "decimal"> = s.encoding ? { encoding: s.encoding } : {};
@@ -151,7 +163,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       const p = preview.preview;
       detail += ` · ${p.format} · ${formatCount(p.columns.length)} column${p.columns.length === 1 ? "" : "s"}`;
       nameInput = el("input", { name: "table", value: p.suggested_name.trim().replace(/[\s-]+/g, "_"), spellcheck: false, autocomplete: "off" }) as HTMLInputElement;
-      content.push(el("label", { class: "field gd-name" }, el("span", {}, "Table name"), nameInput, el("small", {}, "Used in formulas. Spaces and hyphens become _.")), table);
+      content.push(el("label", { class: "field gd-name" }, el("span", {}, "Table name"), nameInput, el("small", {}, TABLE_NAME_HINT)), changed, table);
       nameInput.addEventListener("change", () => { nameInput!.value = nameInput!.value.trim().replace(/[\s-]+/g, "_"); });
       if (p.format === "CSV") content.push(readingOptions());
       renderTable(p);
@@ -182,7 +194,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
           };
           // Read differently, the columns are other columns: their types are worked out again.
           selects.clear();
-          current = null;
+          current = asRead = null;
           invalid = null;
           void repreview();
         } }, ...options.map(([v, t]) => el("option", { value: v }, t))) as Select;
@@ -217,8 +229,16 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       return more;
     }
 
+    /** Nothing was read: no names of columns either, only the one the reader made up. */
+    function emptyFile(p: FilePreview): boolean { return !p.rows.length && p.columns.length === 1 && p.columns[0].name === "column0"; }
+
+    /** Add, while there is something to add. */
+    function offer(): void { frame.primary(current && emptyFile(current) ? null : () => void submit()); }
+
     function renderTable(p: FilePreview): void {
       current = p;
+      offer();
+      asRead ??= p;
       guessed(p);
       const numeric = p.columns.map((c) => !["text", "bool"].includes(kindOf(c.sql_type)));
       const head = p.columns.map((c, i) => {
@@ -234,14 +254,47 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
         }
         return el("th", { scope: "col", class: numeric[i] ? "num" : "" }, el("div", { class: "gd-col" }, c.name), select);
       });
+      // Numbers are written as the table's cells will write them.
+      const columns = p.columns.map((c) => ({ name: c.name, sql_type: c.sql_type, kind: kindOf(c.sql_type) }));
+      const formats = columns.map((c, i) => plainFormat(c, decimalsOf(p.rows.map((r) => r[i]))));
       const rows = p.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: numeric[i] ? "num" : "" },
-        formatValue(v, kindOf(p.columns[i].sql_type))))));
+        v !== null && isNumericKind(columns[i].kind) ? plainText(v, columns[i], formats[i]) : formatValue(v, columns[i].kind)))));
       const focused = (document.activeElement as HTMLElement | null)?.dataset?.column;
       table.replaceChildren(el("table", { class: "result-table" },
-        el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.` : "This file has no rows, only columns."),
+        el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.${rounded(p)}` : emptyFile(p) ? "This file is empty, or it holds no table: there is nothing to add." : "This file has no rows, only columns."),
         el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
+      changed.replaceChildren(...p.columns.filter((c) => c.changes).map((c) => el("span", {}, el("strong", {}, `${c.name}: `), changeWords(c))));
       // The type controls moved into the new header: keep the keyboard where it was.
       if (focused) selects.get(focused)?.focus();
+    }
+
+    /** Whole numbers lose what stands after the decimal mark: said with the first one that does. */
+    function rounded(p: FilePreview): string {
+      for (const [i, c] of p.columns.entries()) {
+        if (!/INT$/.test(c.sql_type) || !asRead || /INT$/.test(asRead.columns[i]?.sql_type ?? "")) continue;
+        const at = asRead.rows.findIndex((r) => r[i] !== null && r[i] !== "" && !Number.isInteger(Number(r[i])));
+        if (at >= 0 && p.rows[at]) return ` ${c.name} is rounded to whole numbers: ${String(asRead.rows[at][i])} becomes ${String(p.rows[at][i])}.`;
+      }
+      return "";
+    }
+
+    /** The rows on screen could not be read with the type that was chosen for a column: they are
+     *  not what will be added, and those that do not fit are marked. */
+    function markMisfits(column: string, misfits?: ImportProblem["misfits"]): void {
+      const i = current?.columns.findIndex((c) => c.name === column) ?? -1, caption = table.querySelector("caption");
+      if (i < 0 || !caption || !current) return;
+      const type = selects.get(column)!.value;
+      // The server tried every value: the same rule as the import's, whatever the type.
+      const rows = new Set(misfits?.rows), wrong = current.rows.map((_, at) => rows.has(at));
+      table.querySelectorAll("tbody tr").forEach((tr, at) => {
+        const cell = tr.children[i];
+        cell.classList.toggle("gd-misfit", wrong[at]);
+        if (wrong[at]) cell.setAttribute("title", `Does not fit ${TYPE_LABELS[type] ?? type}`); else cell.removeAttribute("title");
+      });
+      const n = wrong.filter(Boolean).length, all = misfits?.count ?? 0, of = misfits?.of_first ? ` in the first ${formatCount(misfits.of_first)} rows` : " in the whole file";
+      const said = n ? `${formatCount(n)} of them ${n === 1 ? "does" : "do"} not fit the type chosen for ${column}${all > n ? `, ${formatCount(all)}${of}` : ""}`
+        : all ? `${all === 1 ? "A later value does" : `${formatCount(all)} later values do`} not fit the type chosen for ${column}` : `A value does not fit the type chosen for ${column}`;
+      caption.textContent = `First ${formatCount(current.rows.length)} rows, as they are in the file. ${said}, so nothing can be added yet.`;
     }
 
     function types(): ColumnType[] {
@@ -282,7 +335,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       // The column's type is the refused field: marked, described by the error, focused.
       clearInvalid();
       const select = problem?.column ? selects.get(problem.column) : undefined;
-      if (select) { invalid = select; markInvalid(select, error); }
+      if (select) { invalid = select; markInvalid(select, error); markMisfits(problem!.column!, problem!.misfits); }
     }
 
     async function pollProgress(id: string): Promise<void> {
@@ -308,12 +361,13 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
 
     /** While the import runs nothing about it can be changed. */
     const hold = (on: boolean) => {
+      // Before the field that has the focus is turned off: the button takes it then.
+      frame.working(on, on ? "Stop" : undefined, `Adding ${file.name} to the workbook…`);
       for (const x of selects.values()) x.disabled = on;
       for (const x of settings) x.disabled = on;
       if (nameInput) nameInput.disabled = on;
       other.disabled = on;
       progress.hidden = !on;
-      frame.working(on, on ? "Stop" : undefined);
     };
 
     async function submit(): Promise<void> {
@@ -338,8 +392,8 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     }
 
     frame.body.replaceChildren(el("form", { class: "gd-form", "data-testid": "import-dialog", onsubmit: (e: Event) => { e.preventDefault(); void submit(); } },
-      el("div", { class: "gd-line" }, fileLine(s.filename, detail), other), ...content, error, fixes, progress));
-    frame.primary(() => void submit());
+      el("div", { class: "gd-line" }, fileLine(s.filename, detail), other), ...content, progress, el("div", { class: "gd-refused" }, error, fixes)));
+    offer();
     nameInput?.focus();
     nameInput?.select();
     if (!nameInput) other.focus();

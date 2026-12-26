@@ -129,7 +129,12 @@ links, notes, comments, charts, sparklines, pictures, shapes and page setup go i
 (`GET /api/workbooks/{id}/export.xlsx?tables=1`):
 
 - a header row with the column names, then the rows in the grid's order, up to 500,000 cells per
-  table and 1,500,000 in all; a larger table keeps its first rows, and the notes say how many;
+  table and 1,500,000 in all; a larger table keeps its first rows. The export says how many rows it wrote and how many it
+  left out, and importing the `.xlsx` file says so again (an `.ods` file does not record it). CSV and Parquet exports have no such limit;
+- the table's own sheet holds it. When there are other cells on that sheet, the table goes to a sheet
+  called `orders (table)`, and the export says so;
+- dates, and dates with times, are dates in the file. Days before March 1900, days after 9999 and times
+  of day alone are text; times with a time zone are written in UTC. The export says so;
 - a calculated column written as a spreadsheet formula that reads only its own row
   (`=[@price] * [@qty]`) is a live Excel formula on every row (`=B2*C2`);
 - a hidden sheet `_alephgrid` records which sheets were tables and each calculated column's

@@ -110,9 +110,9 @@ impl DiskReserve {
 /// to make the server give its reserve away.
 pub fn is_disk_full(e: &anyhow::Error) -> bool {
     let io = e.chain().any(|c| {
-        c.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(libc::ENOSPC) || io.kind() == std::io::ErrorKind::StorageFull)
+        c.downcast_ref::<std::io::Error>().is_some_and(|io| (cfg!(not(windows)) && io.raw_os_error() == Some(libc::ENOSPC)) || io.kind() == std::io::ErrorKind::StorageFull)
     });
-    let says = |m: &str| m.starts_with("IO Error") && m.contains("No space left on device");
+    let says = |m: &str| m.starts_with("IO Error") && (m.contains("No space left on device") || (cfg!(windows) && m.contains("not enough space on the disk")));
     let engine = e.chain().filter_map(|c| c.downcast_ref::<duckdb::Error>()).any(|d| says(&d.to_string()));
     io || engine || says(&e.root_cause().to_string())
 }
@@ -144,6 +144,11 @@ fn write_filler(path: &Path, bytes: u64) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    const DISK_FULL: i32 = libc::ENOSPC;
+    #[cfg(windows)]
+    const DISK_FULL: i32 = windows_sys::Win32::Foundation::ERROR_DISK_FULL as i32;
+
     #[test]
     fn the_reserve_is_created_released_and_recreated() {
         let dir = tempfile::tempdir().unwrap();
@@ -154,7 +159,7 @@ mod tests {
         // A disk-full error releases it; another error does not.
         r.note(&anyhow::anyhow!("a parse error"));
         assert!(r.held());
-        r.note(&anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC)));
+        r.note(&anyhow::Error::new(std::io::Error::from_raw_os_error(DISK_FULL)));
         assert!(!r.held());
         assert!(!dir.path().join("reserve").exists());
         assert!(!r.release(), "nothing left to release");
@@ -168,7 +173,7 @@ mod tests {
     #[test]
     fn duckdb_and_io_disk_full_errors_are_recognised() {
         assert!(is_disk_full(&anyhow::anyhow!("IO Error: Could not write file \"x\": No space left on device")));
-        assert!(is_disk_full(&anyhow::Error::new(std::io::Error::from_raw_os_error(libc::ENOSPC)).context("could not record the allocation")));
+        assert!(is_disk_full(&anyhow::Error::new(std::io::Error::from_raw_os_error(DISK_FULL)).context("could not record the allocation")));
         assert!(!is_disk_full(&anyhow::anyhow!("permission denied")));
         // Words a user chose are never a full disk, wherever they appear.
         assert!(!is_disk_full(&anyhow::anyhow!("unknown table \"No space left on device\"")));

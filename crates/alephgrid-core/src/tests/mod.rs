@@ -114,6 +114,11 @@ pub(crate) fn scalar(wb: &Workbook, sql: &str) -> Value {
     p.rows[0][0].clone()
 }
 
+/// Everything said before an export.
+pub(crate) fn export_said(r: &crate::Reader, ods: bool) -> Vec<String> {
+    r.export_notes(ods).unwrap().notes.into_iter().map(|n| n.text).collect()
+}
+
 pub(crate) fn sheet_input(row: u32, column: u32, value: &str) -> SheetInput {
     SheetInput { row, column, value: value.into(), base: None }
 }

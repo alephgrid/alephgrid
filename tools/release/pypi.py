@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Build the PyPI wheels for a release from its tarballs (docs/RELEASING.md):
+"""Build the PyPI wheels for a release from its archives (docs/RELEASING.md):
 
     python3 tools/release/pypi.py VERSION DIST OUT [--target TRIPLE ...]
 
-DIST holds alephgrid-VERSION-<target>.tar.gz (tools/release/package.sh). OUT receives one
-binary-only wheel per target, alephgrid-<pep440 version>-py3-none-<platform>.whl, holding the
-binary as alephgrid-<v>.data/scripts/alephgrid, so `pip install alephgrid`, `pipx install
+DIST holds alephgrid-VERSION-<target>.tar.gz, or .zip for Windows (tools/release/package.sh).
+OUT receives one binary-only wheel per target, alephgrid-<pep440 version>-py3-none-<platform>.whl,
+holding the binary as alephgrid-<v>.data/scripts/alephgrid (alephgrid.exe for Windows), so `pip install alephgrid`, `pipx install
 alephgrid` and `uvx alephgrid` put the same `alephgrid` command on the PATH. No sdist: there is
 nothing to build from source on the installing machine.
 
 The platform tag is read from the binary, never below the release build's baseline: glibc
 2.31 (Debian 11) for Linux, macOS 11.0 (MACOSX_DEPLOYMENT_TARGET) for macOS. A binary that
 needs more (newer glibc symbol versions, a newer minimum macOS) gets the newer tag; a Linux
-binary linking a library outside the manylinux set is refused.
+binary linking a library outside the manylinux set is refused, and so is a Windows binary that
+needs the Visual C++ runtime, which many Windows machines do not have.
 
 Without --target every release target is required. Python 3.9+, standard library only. Zip
 timestamps come from SOURCE_DATE_EPOCH (else 1980-01-01), so a re-run builds identical bytes.
@@ -38,6 +39,7 @@ TARGETS = {
     "aarch64-unknown-linux-gnu": ("elf", "aarch64"),
     "aarch64-apple-darwin": ("macho", "arm64"),
     "x86_64-apple-darwin": ("macho", "x86_64"),
+    "x86_64-pc-windows-msvc": ("pe", "amd64"),
 }
 # The release builds (.circleci/config.yml): Linux on debian:bullseye, macOS with
 # MACOSX_DEPLOYMENT_TARGET=11.0.
@@ -49,6 +51,8 @@ MANYLINUX_LIBS = {
     "libresolv.so.2", "libnsl.so.1", "libcrypt.so.1", "libgcc_s.so.1", "libstdc++.so.6",
     "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1",
 }
+# The Visual C++ runtime, a separate download on Windows.
+VC_RUNTIME = re.compile(r"(vcruntime|msvcp|concrt|vcomp|vccorlib)\d", re.I)
 NOTICES = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 SUMMARY = ("Open-source spreadsheet for data that doesn't fit in a spreadsheet: tens of "
            "millions of rows, Excel formulas, SQL when you want it.")
@@ -59,6 +63,7 @@ CLASSIFIERS = [
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: Science/Research",
     "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Rust",
     "Topic :: Database",
@@ -145,6 +150,39 @@ def macho_info(data):
     return cpu, (minos >> 16, (minos >> 8) & 0xFF)
 
 
+def pe_info(data):
+    """(CPU as in platform tags, the DLLs it loads) of a 64-bit Windows executable."""
+    pe, = struct.unpack_from("<I", data, 0x3C)
+    if data[:2] != b"MZ" or data[pe:pe + 4] != b"PE\0\0":
+        raise ValueError("not a Windows executable")
+    machine, count = struct.unpack_from("<HH", data, pe + 4)
+    optional_size, = struct.unpack_from("<H", data, pe + 20)
+    optional = pe + 24
+    if struct.unpack_from("<H", data, optional)[0] != 0x20B:
+        raise ValueError("not a 64-bit Windows executable")
+    sections = [struct.unpack_from("<IIII", data, optional + optional_size + 40 * i + 8) for i in range(count)]
+
+    def at(rva):
+        for size, start, raw_size, raw in sections:
+            if start <= rva < start + max(size, raw_size):
+                return rva - start + raw
+        raise ValueError(f"no section holds {rva:#x}")
+
+    names = []
+    # The import table, then the table of DLLs loaded at first use: (which, entry size, name's place).
+    for which, size, name in ((1, 20, 12), (13, 32, 4)):
+        table, _ = struct.unpack_from("<II", data, optional + 112 + 8 * which)
+        while table:
+            entry = at(table)
+            rva, = struct.unpack_from("<I", data, entry + name)
+            if not rva:
+                break
+            start = at(rva)
+            names.append(data[start:data.index(b"\0", start)].decode())
+            table += size
+    return {0x8664: "amd64", 0xAA64: "arm64"}.get(machine), sorted(set(names), key=str.lower)
+
+
 def platform_tag(target, data):
     try:
         return _platform_tag(target, data)
@@ -168,6 +206,15 @@ def _platform_tag(target, data):
             tag += f".manylinux2014_{arch}"
         return tag, f"glibc {major}.{minor} (binary needs {'%d.%d' % glibc if glibc else 'none'}); " \
                     f"links {', '.join(needed) or 'nothing'}"
+    if fmt == "pe":
+        machine, dlls = pe_info(data)
+        if machine != arch:
+            raise SystemExit(f"{target}: the binary is for {machine}, not {arch}")
+        extra = [d for d in dlls if VC_RUNTIME.match(d)]
+        if extra:
+            raise SystemExit(f"{target}: needs {', '.join(extra)}, a separate download on Windows; "
+                             "link the C++ runtime statically (docs/RELEASING.md)")
+        return f"win_{arch}", f"no C++ runtime needed; loads {', '.join(dlls)}"
     cpu, minos = macho_info(data)
     if cpu != arch:
         raise SystemExit(f"{target}: the binary is for {cpu}, not {arch}")
@@ -243,10 +290,30 @@ def build_wheel(out, version, tag, files, epoch):
     return path
 
 
+def archive_path(dist, version, target):
+    kind = "zip" if TARGETS[target][0] == "pe" else "tar.gz"
+    return os.path.join(dist, f"{NAME}-{version}-{target}.{kind}")
+
+
+def read_archive(path, folder, names):
+    """{name: bytes} of plain files in the archive's folder."""
+    if path.endswith(".zip"):
+        with zipfile.ZipFile(path) as z:
+            return {name: z.read(f"{folder}/{name}") for name in names}
+    with tarfile.open(path, "r:gz") as tar:
+        out = {}
+        for name in names:
+            member = tar.getmember(f"{folder}/{name}")
+            if not member.isfile():
+                raise SystemExit(f"{path}: {name} is not a regular file")
+            out[name] = tar.extractfile(member).read()
+        return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("version", help="the release version, as in Cargo.toml (X.Y.Z)")
-    parser.add_argument("dist", help="folder with alephgrid-VERSION-TARGET.tar.gz")
+    parser.add_argument("dist", help="folder with alephgrid-VERSION-TARGET.tar.gz (.zip for Windows)")
     parser.add_argument("out", help="folder for the wheels (created)")
     parser.add_argument("--target", action="append", choices=sorted(TARGETS),
                         help="build only these targets (default: all, each required)")
@@ -256,31 +323,24 @@ def main():
     epoch = int(os.environ.get("SOURCE_DATE_EPOCH", "0"))
     targets = args.target or list(TARGETS)
     for target in targets:
-        tarball = os.path.join(args.dist, f"{NAME}-{args.version}-{target}.tar.gz")
-        if not os.path.exists(tarball):
-            raise SystemExit(f"missing {tarball}")
+        archive = archive_path(args.dist, args.version, target)
+        if not os.path.exists(archive):
+            raise SystemExit(f"missing {archive}")
     os.makedirs(args.out, exist_ok=True)
     for old in os.listdir(args.out):  # never upload a wheel left over from another run
         if old.startswith(f"{NAME}-") and old.endswith(".whl"):
             os.remove(os.path.join(args.out, old))
     built = []
     for target in targets:
-        tarball = os.path.join(args.dist, f"{NAME}-{args.version}-{target}.tar.gz")
-        folder = f"{NAME}-{args.version}-{target}"
-        with tarfile.open(tarball, "r:gz") as tar:
-            def read(name):
-                member = tar.getmember(f"{folder}/{name}")
-                if not member.isfile():
-                    raise SystemExit(f"{tarball}: {name} is not a regular file")
-                return tar.extractfile(member).read()
-            binary = read(NAME)
-            notices = {f: read(f) for f in NOTICES}
-            readme = read("README.md").decode()
+        program = f"{NAME}.exe" if TARGETS[target][0] == "pe" else NAME
+        held = read_archive(archive_path(args.dist, args.version, target), f"{NAME}-{args.version}-{target}",
+                            [program, "README.md", *NOTICES])
+        binary, readme = held[program], held["README.md"].decode()
         tag, why = platform_tag(target, binary)
-        files = [(f"{NAME}-{py_version}.data/scripts/{NAME}", binary, True),
+        files = [(f"{NAME}-{py_version}.data/scripts/{program}", binary, True),
                  (f"{NAME}-{py_version}.dist-info/METADATA",
                   metadata(py_version, long_description(readme, f"v{args.version}")), False)]
-        files += [(f"{NAME}-{py_version}.dist-info/licenses/{f}", notices[f], False) for f in NOTICES]
+        files += [(f"{NAME}-{py_version}.dist-info/licenses/{f}", held[f], False) for f in NOTICES]
         path = build_wheel(args.out, py_version, tag, files, epoch)
         built.append(path)
         print(f"{os.path.basename(path)}  ({os.path.getsize(path) / 1e6:.1f} MB; {why})")

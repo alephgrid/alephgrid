@@ -256,12 +256,6 @@ pub(crate) fn workbook(xml: Option<&[u8]>) -> Option<Node> {
     parse(xml?, &[]).ok()
 }
 
-/// What an export cannot say of a sheet's page setup.
-pub(crate) fn left_out(setup: &PageSetup) -> Option<&'static str> {
-    [&setup.header, &setup.footer].iter().any(|t| text_code(t).chars().count() > MAX_TEXT)
-        .then_some("a header or footer is longer than the file holds (255 characters) and is left out")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -202,7 +202,7 @@ pub fn to_parquet(batches: Batches, out: &Path, limit: Option<u64>, wanted: fn(&
     let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch(&format!(
-        "SET threads = 2; SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        "SET threads = 2; SET async_threads = 0; SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
         lit(&dir.to_string_lossy())
     ))?;
     conn.register_table_function_with_extra_info::<FeedFunction, _>("arrow_batches", &feed)?;

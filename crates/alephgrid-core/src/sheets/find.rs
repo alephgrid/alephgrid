@@ -65,6 +65,15 @@ impl Finder<'_> {
         if s.whole { c == t } else { c.contains(&t) }
     }
 
+    /// What a matching cell would hold after a replacement; `None` when it stays as it is.
+    fn changed(&self, input: &str, with: &str) -> Option<String> {
+        // A formula is changed only when formulas were searched; otherwise its value is.
+        if input.starts_with('=') && !self.search.formulas {
+            return None;
+        }
+        Some(self.replace(input, with)).filter(|next| next != input)
+    }
+
     /// The cell's text with what was found replaced.
     fn replace(&self, input: &str, with: &str) -> String {
         let s = self.search;
@@ -122,6 +131,38 @@ pub struct SheetMatches {
     pub matches: u64,
 }
 
+/// What a replacement in sheets would change.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
+pub struct SheetReplacePreview {
+    /// Cells that match.
+    pub matches: u64,
+    /// Those that would change.
+    pub cells: u64,
+    /// Those that stay because their value comes from a formula.
+    pub formulas: u64,
+    /// The first 50 that would change.
+    pub sample: Vec<SheetReplaced>,
+}
+
+/// A cell before and after a replacement (1,000 characters of each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct SheetReplaced {
+    pub sheet: String,
+    pub row: u32,
+    pub column: u32,
+    pub before: String,
+    pub after: String,
+}
+
+/// How many changed cells a preview shows, and how much of each.
+const SAMPLE: usize = 50;
+fn cut(text: String) -> String {
+    match text.char_indices().nth(1_000) {
+        Some((end, _)) => text[..end].to_string(),
+        None => text,
+    }
+}
+
 impl Sheets {
     /// The visible sheets with matching cells, in tab order, with their counts.
     pub fn find_all_sheets(&self, search: &SheetSearch) -> Result<Vec<SheetMatches>> {
@@ -176,10 +217,41 @@ impl Sheets {
         Ok(out)
     }
 
-    /// Matches of `search` from row `from` on (or, `backwards`, up to it): at most two rows
-    /// of hits, and the total count when `count` is set (as [`FindResult`] for tables).
-    pub fn find(&self, index: u32, search: &SheetSearch, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
-        let all = self.matches(index, search)?;
+    /// [`Self::matches`] in the cells of `area` only, when there is one.
+    fn matches_in(&self, index: u32, search: &SheetSearch, area: Option<super::CellArea>) -> Result<Vec<(u32, u32, String)>> {
+        let mut all = self.matches(index, search)?;
+        if let Some(a) = area {
+            all.retain(|(r, c, _)| (a.row..a.row.saturating_add(a.rows)).contains(r) && (a.column..a.column.saturating_add(a.columns)).contains(c));
+        }
+        Ok(all)
+    }
+
+    /// What [`Self::replace_within`] (or, without a sheet, [`Self::replace_all_sheets`]) would do.
+    pub fn replace_preview(&self, index: Option<u32>, search: &SheetSearch, replacement: &str, area: Option<super::CellArea>) -> Result<SheetReplacePreview> {
+        let finder = search.finder()?;
+        let mut out = SheetReplacePreview::default();
+        for s in self.list().into_iter().filter(|s| index.is_none_or(|i| i == s.index)) {
+            for (row, column, before) in self.matches_in(s.index, search, area)? {
+                out.matches += 1;
+                match finder.changed(&before, replacement) {
+                    Some(after) => {
+                        out.cells += 1;
+                        if out.sample.len() < SAMPLE {
+                            out.sample.push(SheetReplaced { sheet: s.name.clone(), row, column, before: cut(before), after: cut(after) });
+                        }
+                    }
+                    None if before.starts_with('=') && !search.formulas => out.formulas += 1,
+                    None => {}
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Matches of `search` from row `from` on (or, `backwards`, up to it), in
+    /// `area` when there is one: at most two rows of hits, and the total count when `count` is set (as [`FindResult`] for tables).
+    pub fn find(&self, index: u32, search: &SheetSearch, from: u64, backwards: bool, count: bool, area: Option<super::CellArea>) -> Result<FindResult> {
+        let all = self.matches_in(index, search, area)?;
         let mut rows: Vec<FindHit> = Vec::new();
         let ordered: Vec<&(u32, u32, String)> = if backwards {
             all.iter().rev().filter(|(r, _, _)| (*r as u64) <= from).collect()
@@ -199,7 +271,7 @@ impl Sheets {
         for h in &mut rows {
             h.columns.sort_unstable();
         }
-        Ok(FindResult { matches: count.then_some(all.len() as u64), hits: rows })
+        Ok(FindResult { matches: count.then_some(all.len() as u64), by_column: None, hits: rows })
     }
 
     /// Replace `search.text` with `replacement` in every matching cell's input (formulas
@@ -213,22 +285,14 @@ impl Sheets {
         if search.text.is_empty() {
             bail!("say what to replace");
         }
-        let mut all = self.matches(index, search)?;
-        if let Some(a) = area {
-            all.retain(|(r, c, _)| (a.row..a.row.saturating_add(a.rows)).contains(r) && (a.column..a.column.saturating_add(a.columns)).contains(c));
-        }
+        let all = self.matches_in(index, search, area)?;
         if all.len() > MAX_BULK_CELLS {
             bail!(crate::limits::TooLarge(format!("{} cells match; at most {MAX_BULK_CELLS} can be replaced at once", all.len())));
         }
         let finder = search.finder()?;
         let mut inputs = Vec::new();
         for (r, c, input) in all {
-            // A formula is changed only when formulas were searched; otherwise its value is.
-            if input.starts_with('=') && !search.formulas {
-                continue;
-            }
-            let next = finder.replace(&input, replacement);
-            if next != input {
+            if let Some(next) = finder.changed(&input, replacement) {
                 inputs.push(SheetInput { row: r, column: c, value: next, base: None });
             }
         }

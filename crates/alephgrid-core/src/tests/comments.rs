@@ -97,7 +97,7 @@ fn sheet_charts_are_kept_and_noted_for_xlsx() {
     t.wb.with_sheets(|s| s.rename(0, "Renamed")).unwrap();
     t.reopen();
     assert_eq!(t.wb.sheet_charts(0).unwrap(), vec![chart.clone()]);
-    let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
+    let notes = export_said(&t.wb.reader().unwrap(), false);
     assert!(!notes.iter().any(|n| n.contains("chart(s) are not in the file")), "the file has it: {notes:?}");
     let bad = |f: fn(&mut SheetChart)| { let mut c = chart.clone(); f(&mut c); c };
     assert!(t.wb.set_sheet_charts(0, vec![bad(|c| c.kind = "map".into())]).is_err());

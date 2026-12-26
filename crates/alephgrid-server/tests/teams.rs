@@ -304,10 +304,10 @@ async fn ids_from_another_space_are_not_found() {
 const VIEWER_OPS: &[&str] = &[
     "calculation", "book_links",
     "sheet_format_preview", "sheet_cell_styles", "sheet_shows",
-    "sort_lists", "sheet_range_colors", "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "comments", "hidden_sheets", "sheet_rules", "sheet_rule_list", "sheet_rule_problems", "sheet_rule_scales", "sheet_locks", "sheet_outline", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "sheet_formula_steps", "sheet_checks", "sheet_special", "count_repeats", "preview_split", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_templates", "chart_cells", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_table_fetch", "view_records", "area_read", "area_stats", "area_edge", "sheet_names", "sheet_cell_detail",
+    "sort_lists", "sheet_range_colors", "tables", "open_view", "update_view", "view_info", "fetch", "stats", "find_in_view", "column_values", "view_sql", "sheet_find", "sheet_find_all", "sheet_replace_preview", "comments", "hidden_sheets", "sheet_rules", "sheet_rule_list", "sheet_rule_problems", "sheet_rule_scales", "sheet_locks", "sheet_outline", "sheet_page_setup", "sheet_links", "goal_seek", "sheet_data_tables", "sheet_scenarios", "solve", "solve_progress", "solve_stop", "sheet_flash_fill", "sheet_images", "sheet_shapes", "sheet_rule_check", "comment_people", "image_data", "sheet_notes", "sheet_sparklines", "sheet_trace", "sheet_formula_steps", "sheet_checks", "sheet_special", "count_repeats", "preview_split", "sheet_charts", "table_buckets", "table_points", "table_boxes", "chart_templates", "chart_cells", "sheet_layout", "sheet_column_texts", "sheet_range_values", "sheet_numbers", "query", "sheets", "sheet_fetch", "sheet_table_fetch", "view_records", "area_read", "area_stats", "area_edge", "sheet_names", "sheet_cell_detail",
     "sheet_check_formula", "sheet_region", "close_view", "history", "schema", "saved_views", "query_versions", "saved_queries", "export_query", "materialized",
-    "analyze", "analyses", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula", "xlsx_compatibility", "drill",
-    "presentation", "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "pivot_columns", "pivot_items", "pivot_rows", "replace_preview", "functions", "function_usage", "test_function", "cancel",
+    "analyze", "analyses", "dashboards", "dashboard", "validations", "preview_transform", "inspect_formula", "export_notes", "drill",
+    "presentation", "table_rule_values", "table_rule_marks", "table_totals", "sheet_slicers", "sheet_pivots", "table_uses", "pivot_columns", "pivot_items", "pivot_rows", "replace_preview", "functions", "function_usage", "test_function", "cancel",
     "workbook_structure",
     "steps", "agent_feed", "record_places", "source_drafts", "assistant_state", "assistant_send", "assistant_stop", "assistant_clear", "assistant_sql",
 ];
@@ -1243,7 +1243,7 @@ async fn space_quotas_limit_storage_workbooks_jobs_and_open_workbooks() {
     assert_eq!(new(&t.owner, &alpha).await.0, 200);
     let (s, v) = new(&t.owner, &alpha).await;
     assert_eq!(s, 507, "{v}");
-    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbook(s)"), "{v}");
+    assert!(v["error"].as_str().unwrap().to_lowercase().contains("holds 2 workbooks,"), "{v}");
     // Owners cannot raise their own limits; organization admins can.
     assert_eq!(t.owner.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 403);
     assert_eq!(t.outsider.send(Method::PUT, &format!("/api/spaces/{alpha}/quota"), Some(json!({ "workbooks": 10 }))).await.0, 404);
@@ -1629,7 +1629,7 @@ async fn auditors_read_and_export_evidence_but_change_nothing() {
     assert!(unzipped.join("changesets").join(format!("{wa}.json")).is_file());
     assert!(!unzipped.join("changesets").join(format!("{wb}.json")).exists(), "nothing of another space");
     // The pack's own Python checker agrees, the receipt log included (v2 leaves, salted ids).
-    if let Ok(out) = std::process::Command::new("python3").arg("verify_receipts.py").current_dir(&unzipped).output() {
+    if let Ok(out) = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" }).arg("verify_receipts.py").current_dir(&unzipped).output() {
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "verify_receipts.py: {text}{}", String::from_utf8_lossy(&out.stderr));
         assert!(text.contains("the log's checkpoint rebuilt from them"), "{text}");

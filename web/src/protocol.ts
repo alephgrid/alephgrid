@@ -260,6 +260,29 @@ stale: boolean,
  */
 problem?: string, refreshed_at: number, };
 
+export type TableUse = { 
+/**
+ * Formulas elsewhere: cells (`Sheet1!A10`) and columns of other tables (`invoices[total]`).
+ * While there are any, the table cannot be deleted.
+ */
+formulas: Array<string>, 
+/**
+ * First cells of the pivot tables, charts and slicers that read it.
+ */
+pivots: Array<string>, charts: Array<string>, slicers: Array<string>, 
+/**
+ * Names of the saved queries that read it.
+ */
+queries: Array<string>, 
+/**
+ * Names of the saved analyses that read it.
+ */
+analyses: Array<string>, 
+/**
+ * Tables made from it by a query, which can no longer be refreshed without it.
+ */
+results: Array<string>, };
+
 export type PivotColumn = { name: string, kind: Kind, };
 
 export type PivotItems = { items: Array<string | null>, 
@@ -314,11 +337,52 @@ export type SavedAnalysis = { id: string, name: string, spec: AnalysisSpec, char
  */
 chart_kind: ChartKind, };
 
-export type ReplaceSpec = { table: string, column: string, find: string, replacement: string, };
+export type ReplaceSpec = { table: string, 
+/**
+ * The one column to replace in. It is refused when its values cannot be replaced.
+ */
+column?: string, 
+/**
+ * The columns to replace in; those that cannot be are skipped, and the reply says why.
+ * Without this and `column`: every column, or with `rows` every column the view shows.
+ */
+columns?: Array<string>, find: string, replacement: string, 
+/**
+ * Whether capital letters count: they do unless this is false.
+ */
+match_case?: boolean, 
+/**
+ * Only the records at these rows of a view; without it, every record of the table.
+ */
+rows?: ReplaceRows, };
 
-export type ReplacePreview = { matches: number, sample: QueryResult, };
+export type ReplaceRows = { view_id: number, start: number, count: number, };
 
-export type ReplaceOutcome = { table: string, rows: number, undo_revision: number, };
+export type SkippedColumn = { column: string, 
+/**
+ * Why, as a sentence for people.
+ */
+reason: string, };
+
+export type ReplacePreview = { 
+/**
+ * Cells that hold the text.
+ */
+matches: number, 
+/**
+ * The first 50 of them: `before`, `after` (1,000 characters of each) and `column`.
+ */
+sample: QueryResult, skipped: Array<SkippedColumn>, };
+
+export type ReplaceOutcome = { table: string, 
+/**
+ * Records it changed.
+ */
+rows: number, 
+/**
+ * Cells it changed. An undo counts records only, and gives their number here too.
+ */
+cells: number, undo_revision: number, skipped: Array<SkippedColumn>, };
 
 export type DisplayKind = "general" | "number" | "percent" | "currency" | "date" | "datetime";
 
@@ -680,7 +744,52 @@ value: string | null, count: number, };
 
 export type FindHit = { row: number, columns: Array<number>, };
 
-export type FindResult = { matches?: number, hits: Array<FindHit>, };
+export type FindResult = { matches?: number, 
+/**
+ * With a count in a table's view: the columns that hold the text, also those that were not
+ * looked in.
+ */
+by_column?: Array<ColumnMatches>, hits: Array<FindHit>, };
+
+export type ColumnMatches = { column: string, matches: number, };
+
+export type ViewRows = { start: number, count: number, };
+
+export type SheetReplacePreview = { 
+/**
+ * Cells that match.
+ */
+matches: number, 
+/**
+ * Those that would change.
+ */
+cells: number, 
+/**
+ * Those that stay because their value comes from a formula.
+ */
+formulas: number, 
+/**
+ * The first 50 that would change.
+ */
+sample: Array<SheetReplaced>, };
+
+export type ExportNotes = { 
+/**
+ * The tables that would get a sheet when tables are included, with the rows that fit.
+ */
+tables: Array<ExportedTable>, notes: Array<ExportNote>, };
+
+export type ExportNote = { text: string, 
+/**
+ * It is not in the file at all; otherwise it is there in another form.
+ */
+lost: boolean, 
+/**
+ * It is so only when the file includes the tables.
+ */
+tables?: boolean, };
+
+export type SheetReplaced = { sheet: string, row: number, column: number, before: string, after: string, };
 
 export type CellStyle = { b?: boolean, i?: boolean, u?: boolean, 
 /**
@@ -1947,6 +2056,38 @@ download: string, file_name: string, rows: number, bytes: number,
  */
 revision: number, };
 
+export type SheetsExported = { 
+/**
+ * Fetch it once, soon, from `/api/workbooks/{id}/downloads/{download}`.
+ */
+download: string, file_name: string, bytes: number, 
+/**
+ * The tables that have a sheet in the file, with the rows written of each.
+ */
+tables: Array<ExportedTable>, 
+/**
+ * Rows of those tables that are not in the file.
+ */
+rows_left_out: number, 
+/**
+ * What was cut, left out or written as values.
+ */
+notes: Array<string>, };
+
+export type ExportedTable = { table: string, 
+/**
+ * Its sheet in the file.
+ */
+sheet: string, 
+/**
+ * Rows the table has.
+ */
+rows: number, 
+/**
+ * Rows the file has: the first ones, in the table's order.
+ */
+written: number, };
+
 export type ExportFormat = "csv" | "csv_excel" | "parquet" | "json" | "arrow";
 
 export type Align = "left" | "right" | "center";
@@ -2967,11 +3108,15 @@ task?: string, sheet?: string, range?: string, } | { "event": "agents_changed", 
  */
 scheduled: boolean, rows?: number, changed?: [number, number, number], error?: string, } | { "event": "assistant", update: AssistantUpdate, } | { "event": "source_changed", link: string, table: string, };
 
-export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "xlsx_compatibility" } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "table_rule_values", table: string, } | { "op": "table_rule_marks", table: string, records: number[], } | { "op": "table_totals", table: string, } | { "op": "sheet_pivots", sheet: number, } | { "op": "pivot_columns", source: PivotSource, } | { "op": "pivot_items", source: PivotSource, column: string, } | { "op": "pivot_rows", sheet: number, pivot: string, row: number, column: number, } | { "op": "pivot_create", sheet?: number, row: number, column: number, spec: PivotSpec, layout?: number, } | { "op": "pivot_set", sheet: number, pivot: string, spec: PivotSpec, } | { "op": "pivot_move", sheet: number, pivot: string, to: number, row: number, column: number, layout?: number, } | { "op": "pivot_refresh", sheet: number, pivot?: string, } | { "op": "pivot_delete", sheet: number, pivot: string, } | { "op": "sheet_slicers", sheet: number, } | { "op": "sheet_slicer_add", sheet: number, table: string, column: string, place: SlicerPlace, } | { "op": "sheet_slicer_set", sheet: number, slicer: string, place?: SlicerPlace, } | { "op": "range_to_table", sheet: number, area: CellArea, name: string, header: boolean, layout?: number, } | { "op": "table_to_range", table: string, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, copied?: { [key in string]: SheetRange }, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "calculated_column", sheet: number, input: SheetInput, layout?: number, } | { "op": "convert_to_values", table: string, name: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count: number, } | { "op": "sheet_table_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "area_read", sheet: number, range: GridRange, } | { "op": "area_stats", sheet: number, range: GridRange, } | { "op": "area_edge", sheet: number, row: number, column: number, direction: EdgeDirection, } | { "op": "area_write", sheet: number, view_id: number, edits: Array<CellEdit>, cells: Array<SheetInput>, 
+export type Op = { "op": "analyze", spec: AnalysisSpec, } | { "op": "analyses" } | { "op": "save_analysis", saved: string | null, name: string, spec: AnalysisSpec, chart: boolean, chart_kind?: ChartKind, } | { "op": "delete_analysis", analysis: string, } | { "op": "dashboards" } | { "op": "dashboard", dashboard: string, } | { "op": "save_dashboard", saved: string | null, name: string, tiles: Array<Tile>, slicers: Array<Slicer>, } | { "op": "delete_dashboard", dashboard: string, } | { "op": "validations", table: string, } | { "op": "set_validations", table: string, rules: Array<Validation>, } | { "op": "preview_transform", table: string, transform: Transform, } | { "op": "apply_transform", table: string, transform: Transform, name: string, } | { "op": "inspect_formula", table: string, column: string, } | { "op": "export_notes", ods?: boolean, } | { "op": "drill", spec: AnalysisSpec, row: CellValue[], } | { "op": "materialize_analysis", name: string, spec: AnalysisSpec, } | { "op": "replace_preview", spec: ReplaceSpec, } | { "op": "replace_apply", spec: ReplaceSpec, revision: number, } | { "op": "replace_undo", revision: number, } | { "op": "presentation", table: string, } | { "op": "save_presentation", table: string, presentation: Presentation, } | { "op": "table_rule_values", table: string, } | { "op": "table_rule_marks", table: string, records: number[], } | { "op": "table_totals", table: string, } | { "op": "sheet_pivots", sheet: number, } | { "op": "table_uses", table: string, } | { "op": "pivot_columns", source: PivotSource, } | { "op": "pivot_items", source: PivotSource, column: string, } | { "op": "pivot_rows", sheet: number, pivot: string, row: number, column: number, } | { "op": "pivot_create", sheet?: number, row: number, column: number, spec: PivotSpec, layout?: number, } | { "op": "pivot_set", sheet: number, pivot: string, spec: PivotSpec, } | { "op": "pivot_move", sheet: number, pivot: string, to: number, row: number, column: number, layout?: number, } | { "op": "pivot_refresh", sheet: number, pivot?: string, } | { "op": "pivot_delete", sheet: number, pivot: string, } | { "op": "sheet_slicers", sheet: number, } | { "op": "sheet_slicer_add", sheet: number, table: string, column: string, place: SlicerPlace, } | { "op": "sheet_slicer_set", sheet: number, slicer: string, place?: SlicerPlace, } | { "op": "range_to_table", sheet: number, area: CellArea, name: string, header: boolean, layout?: number, } | { "op": "table_to_range", table: string, } | { "op": "functions" } | { "op": "function_usage", name: string, } | { "op": "test_function", definition: FunctionDefinition, } | { "op": "publish_function", definition: FunctionDefinition, } | { "op": "pin_functions", pins: { [key in string]: number }, } | { "op": "delete_function", name: string, } | { "op": "rename_function", name: string, new_name: string, } | { "op": "refresh_functions" } | { "op": "tables" } | { "op": "open_view", spec: ViewSpec, } | { "op": "update_view", view_id: number, spec: ViewSpec, } | { "op": "view_info", view_id: number, } | { "op": "close_view", view_id: number, } | { "op": "fetch", view_id: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "edit", view_id: number, edits: Array<CellEdit>, copied?: { [key in string]: SheetRange }, generation?: number, view_rev?: number, } | { "op": "insert_rows", view_id: number, at: number, count: number, generation?: number, view_rev?: number, } | { "op": "delete_rows", view_id: number, start: number, count: number, records?: number[], generation?: number, view_rev?: number, } | { "op": "table_fill", view_id: number, column: string, source: number[], target: number[], up?: boolean, series?: boolean, } | { "op": "view_records", view_id: number, start: number, count: number, } | { "op": "record_places", table: string, records: Array<number>, } | { "op": "source_drafts", table: string, } | { "op": "source_drafts_resolve", table: string, items?: Array<DraftAt>, keep_mine: boolean, } | { "op": "steps", limit?: number, } | { "op": "step_undo", step?: number, } | { "op": "step_redo", step?: number, } | { "op": "agent_feed", limit?: number, } | { "op": "agent_writing_set", writing: AgentWriting, } | { "op": "agent_stop", connection: string, } | { "op": "agent_resume", connection: string, } | { "op": "assistant_state" } | { "op": "assistant_send", text: string, look?: AssistantLook, } | { "op": "assistant_stop" } | { "op": "assistant_clear" } | { "op": "assistant_set", on: boolean, } | { "op": "assistant_sql", question: string, } | { "op": "undo", revision?: number, redo?: boolean, } | { "op": "stats", view_id: number, column: string, start: number, end: number, } | { "op": "find_in_view", view_id: number, text: string, match_case?: boolean, from?: number, backwards?: boolean, count?: boolean, 
+/**
+ * Look only in these columns, and only in these rows of the view.
+ */
+columns?: Array<string>, rows?: ViewRows, } | { "op": "column_values", spec: ViewSpec, column: string, search?: string, limit?: number, } | { "op": "view_sql", spec: ViewSpec, } | { "op": "add_column", table: string, name: string, sql_type: string, } | { "op": "add_formula_column", table: string, name: string, formula: string, language?: FormulaLanguage, } | { "op": "update_formula", table: string, name: string, formula: string, } | { "op": "calculated_column", sheet: number, input: SheetInput, layout?: number, } | { "op": "convert_to_values", table: string, name: string, } | { "op": "drop_column", table: string, name: string, } | { "op": "rename_column", table: string, name: string, new_name: string, } | { "op": "query", sql: string, params?: Array<QueryParam>, limit?: number, } | { "op": "create_table_from_query", name: string, sql: string, params?: Array<QueryParam>, saved?: string, version?: number, } | { "op": "create_demo_table", rows?: number, } | { "op": "drop_table", table: string, } | { "op": "rename_table", table: string, new_name: string, sheet?: boolean, } | { "op": "sheets" } | { "op": "sheet_create", name?: string, } | { "op": "sheet_rename", sheet: number, name: string, layout?: number, } | { "op": "sheet_delete", sheet: number, layout?: number, } | { "op": "sheet_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count: number, } | { "op": "sheet_table_fetch", sheet: number, row_start: number, row_count: number, column_start?: number, column_count?: number, } | { "op": "area_read", sheet: number, range: GridRange, } | { "op": "area_stats", sheet: number, range: GridRange, } | { "op": "area_edge", sheet: number, row: number, column: number, direction: EdgeDirection, } | { "op": "area_write", sheet: number, view_id: number, edits: Array<CellEdit>, cells: Array<SheetInput>, 
 /**
  * As in `edit`, and `reads` as in `sheet_set`.
  */
-copied?: { [key in string]: SheetRange }, reads?: Array<SheetRange>, layout?: number, generation?: number, view_rev?: number, } | { "op": "table_view_set", table: string, sort: Array<SortKey>, filters: Array<Filter>, base_view_rev: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, reads?: Array<SheetRange>, heights?: Array<RowHeights>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_shift_cells", sheet: number, area: CellArea, how: CellShift, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_format_cells", sheet: number, area: CellArea, format: CellFormat, layout?: number, } | { "op": "sheet_format_preview", sheet: number, row: number, column: number, code: string, } | { "op": "sheet_cell_styles" } | { "op": "sheet_cell_style", sheet: number, area: CellArea, name: string, layout?: number, } | { "op": "sheet_cell_style_save", name: string, sheet: number, row: number, column: number, } | { "op": "sheet_cell_style_delete", name: string, } | { "op": "sheet_shows", sheet: number, } | { "op": "sheet_shows_set", sheet: number, gridlines?: boolean, headings?: boolean, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, area?: CellArea, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, 
+copied?: { [key in string]: SheetRange }, reads?: Array<SheetRange>, layout?: number, generation?: number, view_rev?: number, } | { "op": "table_view_set", table: string, sort: Array<SortKey>, filters: Array<Filter>, base_view_rev: number, } | { "op": "sheet_set", sheet: number, inputs: Array<SheetInput>, reads?: Array<SheetRange>, heights?: Array<RowHeights>, layout?: number, } | { "op": "sheet_undo" } | { "op": "sheet_redo" } | { "op": "sheet_insert_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_rows", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_insert_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_delete_columns", sheet: number, at: number, count: number, layout?: number, } | { "op": "sheet_shift_cells", sheet: number, area: CellArea, how: CellShift, layout?: number, } | { "op": "sheet_names" } | { "op": "sheet_define_name", name: string, scope?: number, refers_to: string, } | { "op": "sheet_update_name", name: string, scope?: number, new_name: string, new_scope?: number, refers_to: string, } | { "op": "sheet_delete_name", name: string, scope?: number, } | { "op": "sheet_cell_detail", sheet: number, row: number, column: number, } | { "op": "sheet_region", sheet: number, row: number, column: number, } | { "op": "sheet_check_formula", sheet: number, row: number, column: number, formula: string, } | { "op": "sheet_fill", sheet: number, area: CellArea, direction: FillDirection, layout?: number, } | { "op": "sheet_drag_fill", sheet: number, source: CellArea, target: CellArea, layout?: number, } | { "op": "sheet_style", sheet: number, area: CellArea, style: StylePatch, layout?: number, } | { "op": "sheet_format_cells", sheet: number, area: CellArea, format: CellFormat, layout?: number, } | { "op": "sheet_format_preview", sheet: number, row: number, column: number, code: string, } | { "op": "sheet_cell_styles" } | { "op": "sheet_cell_style", sheet: number, area: CellArea, name: string, layout?: number, } | { "op": "sheet_cell_style_save", name: string, sheet: number, row: number, column: number, } | { "op": "sheet_cell_style_delete", name: string, } | { "op": "sheet_shows", sheet: number, } | { "op": "sheet_shows_set", sheet: number, gridlines?: boolean, headings?: boolean, } | { "op": "sheet_find", sheet: number, search: SheetSearch, from?: number, backwards?: boolean, count?: boolean, area?: CellArea, } | { "op": "sheet_replace", sheet: number, search: SheetSearch, replacement: string, area?: CellArea, } | { "op": "sheet_find_all", search: SheetSearch, } | { "op": "sheet_replace_all", search: SheetSearch, replacement: string, } | { "op": "sheet_replace_preview", sheet?: number, search: SheetSearch, replacement: string, area?: CellArea, } | { "op": "comments", sheet: number, } | { "op": "add_comment", sheet: number, row: number, column: number, text: string, parent?: string, 
 /**
  * People the text names, from `comment_people`.
  */
@@ -3029,7 +3174,22 @@ sql_type: string, kind: Kind,
 /**
  * What the reader detected, before overrides.
  */
-detected: string, };
+detected: string, 
+/**
+ * Values that the chosen type would change without an error: fractions rounded away, a time
+ * cut off a date, zeros before a number.
+ */
+changes?: TypeChanges, };
+
+export type TypeChanges = { count: number, 
+/**
+ * The rows looked at, when the file has more: the count is of these.
+ */
+of_first?: number, 
+/**
+ * The first changed value, as the file has it and as it would be kept.
+ */
+from: string, to: string, };
 
 export type FilePreview = { 
 /**
@@ -3056,7 +3216,21 @@ export type ImportProblem = { message: string, line?: number, column?: string, v
 /**
  * A type that would accept the failing value (always Text for conversion errors).
  */
-suggested_type?: string, };
+suggested_type?: string, 
+/**
+ * Every value of `column` that its type refuses, not only the first one.
+ */
+misfits?: Misfits, };
+
+export type Misfits = { count: number, 
+/**
+ * The rows looked at, when the file has more: the count is of these.
+ */
+of_first?: number, 
+/**
+ * Which of the rows of the preview hold one, from 0.
+ */
+rows: Array<number>, };
 
 export type UploadCreated = { upload_id: string, filename: string, size_bytes: number, preview: UploadPreview, 
 /**
@@ -4657,7 +4831,7 @@ export interface Results {
   preview_transform: TransformPreview;
   apply_transform: TableInfo;
   inspect_formula: FormulaInspection;
-  xlsx_compatibility: string[];
+  export_notes: ExportNotes;
   drill: ViewSpec;
   materialize_analysis: TableInfo;
   replace_preview: ReplacePreview;
@@ -4669,6 +4843,7 @@ export interface Results {
   table_rule_marks: ColumnRuleMarks[];
   table_totals: ColumnTotal[];
   sheet_pivots: PlacedPivot[];
+  table_uses: TableUse;
   pivot_columns: PivotColumn[];
   pivot_items: PivotItems;
   pivot_rows: PivotRows;
@@ -4775,6 +4950,7 @@ export interface Results {
   sheet_replace: number;
   sheet_find_all: SheetMatches[];
   sheet_replace_all: number;
+  sheet_replace_preview: SheetReplacePreview;
   comments: CellComment[];
   add_comment: CellComment;
   comment_people: Person[];

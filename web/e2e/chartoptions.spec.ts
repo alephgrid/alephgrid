@@ -29,9 +29,15 @@ async function setUp(page: Page, kind: string, rows = months, options?: Record<s
     return page.locator(".right-panel");
   };
   const menu = async (item: string) => {
-    await box.click({ position: { x: 60, y: 12 } });
-    await page.getByRole("button", { name: "More chart actions" }).click();
-    await page.getByRole("menuitem", { name: item }).click();
+    // The menu has these items once the server has said what it keeps with a chart.
+    const wanted = page.getByRole("menuitem", { name: item });
+    await expect(async () => {
+      await page.keyboard.press("Escape");
+      await box.click({ position: { x: 60, y: 12 } });
+      await page.getByRole("button", { name: "More chart actions" }).click();
+      await expect(wanted).toBeVisible({ timeout: 1000 });
+    }).toPass();
+    await wanted.click();
   };
   return { ws, box, edit, menu };
 }

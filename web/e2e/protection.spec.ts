@@ -39,7 +39,7 @@ test.describe("on a server for one person", () => {
 
   const shot = async (page: Page, name: string) => { if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/${name}.png` }); };
   const typeAt = async (page: Page, cell: string, text: string) => { await goToCell(page, cell); await page.keyboard.type(text); await page.keyboard.press("Enter"); };
-  const value = (page: Page) => page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const value = (page: Page) => page.getByRole("combobox", { name: "Cell value or formula", exact: true });
 
   test("everything is locked but the cells left open for typing", async ({ page }) => {
     await fromTemplate(page, "Monthly budget");
@@ -167,7 +167,7 @@ test.describe("on a server for one person", () => {
     await expect(page.getByText("Restored “As planned”")).toBeVisible();
     await shot(page, "restored");
     await goToCell(page, "A4");
-    await expect(page.getByRole("textbox", { name: "Cell value or formula", exact: true })).toHaveValue("Rent");
+    await expect(page.getByRole("combobox", { name: "Cell value or formula", exact: true })).toHaveValue("Rent");
     // The chart beside the cells reads them again too.
     await expect(page.getByRole("img", { name: /^Planned and actual/ })).toHaveAccessibleName(/highest 1,400 at Rent/);
   });
@@ -245,7 +245,7 @@ test.describe("on a server with accounts", () => {
     await page.keyboard.type("4321");
     await page.keyboard.press("Enter");
     await goToCell(page, "B4");
-    await expect(page.getByRole("textbox", { name: "Cell value or formula", exact: true })).toHaveValue("4321");
+    await expect(page.getByRole("combobox", { name: "Cell value or formula", exact: true })).toHaveValue("4321");
   });
 
   test("a part of cells that are open to everyone cannot be kept for some, nor the other way", async ({ page }) => {

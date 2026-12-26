@@ -1,8 +1,9 @@
-// Build the npm packages for a release from its tarballs (docs/RELEASING.md):
+// Build the npm packages for a release from its archives (docs/RELEASING.md):
 //
-//   node tools/release/npm.mjs VERSION DIST OUT
+//   node tools/release/npm.mjs VERSION DIST OUT [TARGET...]
 //
-// DIST holds alephgrid-VERSION-<target>.tar.gz; OUT receives one folder per package:
+// With TARGETs only those platform packages are built, for a test; a release needs them all.
+// DIST holds alephgrid-VERSION-<target>.tar.gz (.zip for Windows, which needs unzip); OUT receives one folder per package:
 //   cli-<platform>-<arch>/  alephgrid-<platform>-<arch>: the binary, for that os/cpu only
 //                           (unscoped: no npm organization is needed)
 //   alephgrid/              alephgrid: the `alephgrid` command, depending on all of them as
@@ -15,9 +16,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const [version, dist, out] = process.argv.slice(2);
+const [version, dist, out, ...only] = process.argv.slice(2);
 if (!version || !dist || !out) {
-  console.error("usage: node tools/release/npm.mjs VERSION DIST OUT");
+  console.error("usage: node tools/release/npm.mjs VERSION DIST OUT [TARGET...]");
   process.exit(2);
 }
 const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -26,13 +27,15 @@ const PLATFORMS = [
   { target: "aarch64-unknown-linux-gnu", os: "linux", cpu: "arm64", libc: "glibc" },
   { target: "aarch64-apple-darwin", os: "darwin", cpu: "arm64" },
   { target: "x86_64-apple-darwin", os: "darwin", cpu: "x64" },
+  { target: "x86_64-pc-windows-msvc", os: "win32", cpu: "x64" },
 ];
+for (const t of only) if (!PLATFORMS.some((p) => p.target === t)) throw new Error(`no release target ${t}`);
 // Shipped with every package that holds the binary (tools/licenses.py writes the notices).
 const NOTICES = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"];
 const common = {
   version,
   license: "Apache-2.0",
-  homepage: "https://github.com/alephgrid/alephgrid",
+  homepage: "https://alephgrid.dev",
   repository: { type: "git", url: "git+https://github.com/alephgrid/alephgrid.git" },
   bugs: "https://github.com/alephgrid/alephgrid/issues",
 };
@@ -41,15 +44,20 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 const optional = {};
 for (const p of PLATFORMS) {
-  const tarball = join(dist, `alephgrid-${version}-${p.target}.tar.gz`);
-  if (!existsSync(tarball)) throw new Error(`missing ${tarball}`);
   const name = `alephgrid-${p.os}-${p.cpu}`;
+  optional[name] = version;
+  if (only.length > 0 && !only.includes(p.target)) continue;
+  const windows = p.os === "win32";
+  const exe = windows ? "alephgrid.exe" : "alephgrid";
+  const archive = join(dist, `alephgrid-${version}-${p.target}.${windows ? "zip" : "tar.gz"}`);
+  if (!existsSync(archive)) throw new Error(`missing ${archive}`);
   const dir = join(out, `cli-${p.os}-${p.cpu}`);
   mkdirSync(join(dir, "bin"), { recursive: true });
   const tmp = mkdtempSync(join(tmpdir(), "alephgrid-npm-"));
-  execFileSync("tar", ["-xzf", tarball, "-C", tmp]);
-  copyFileSync(join(tmp, `alephgrid-${version}-${p.target}`, "alephgrid"), join(dir, "bin", "alephgrid"));
-  chmodSync(join(dir, "bin", "alephgrid"), 0o755);
+  if (windows) execFileSync("unzip", ["-q", archive, "-d", tmp]);
+  else execFileSync("tar", ["-xzf", archive, "-C", tmp]);
+  copyFileSync(join(tmp, `alephgrid-${version}-${p.target}`, exe), join(dir, "bin", exe));
+  chmodSync(join(dir, "bin", exe), 0o755);
   rmSync(tmp, { recursive: true, force: true });
   for (const f of NOTICES) copyFileSync(join(root, f), join(dir, f));
   writeFileSync(join(dir, "README.md"), `# ${name}\n\nThe Alephgrid ${version} binary for ${p.os}-${p.cpu}. Install \`alephgrid\` instead; it picks this package for you.\n`);
@@ -57,10 +65,9 @@ for (const p of PLATFORMS) {
     name, ...common,
     description: `Alephgrid binary for ${p.os}-${p.cpu}`,
     os: [p.os], cpu: [p.cpu], ...(p.libc ? { libc: [p.libc] } : {}),
-    files: ["bin/alephgrid", ...NOTICES, "README.md"],
+    files: [`bin/${exe}`, ...NOTICES, "README.md"],
     preferUnplugged: true,
   }, null, 2) + "\n");
-  optional[name] = version;
 }
 
 const main = join(out, "alephgrid");
