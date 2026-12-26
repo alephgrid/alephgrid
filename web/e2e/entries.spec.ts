@@ -331,6 +331,28 @@ test("a press on something else does not let the next key replace the entry", as
   await expect.poll(() => column(ws, "Calc", 1)).toEqual([null, "first", null, null, null, null]);
 });
 
+test("an entry begun before a table's rows were there is kept, not sent, when a row was deleted meanwhile", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  await ws.call("create_table_from_query", { name: "trips", sql: "SELECT i::INTEGER AS id, 'old' || i AS city FROM range(1, 9) r(i) ORDER BY i" });
+  await tab(page, "trips").click();
+  await goToCell(page, "B3");
+  await expect(bar(page)).toHaveValue("old2");
+  await tab(page, "Calc").click();
+  await expect(open(page)).toHaveText("Calc");
+  line.hold = "sheet_table_fetch";
+  await tab(page, "trips").click();
+  await page.keyboard.type("mine");
+  const view = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+  await ws.call("delete_rows", { view_id: view.view_id, start: 0, count: 1 });
+  line.release();
+  // The rows are here, as they stand now.
+  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /old3/);
+  await page.keyboard.press("Enter");
+  await expect(note(page)).toContainText("“mine”");
+  const { rows } = await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 10, column_start: 1, column_count: 1 });
+  expect(rows.map((x) => x[0])).not.toContain("mine");
+});
+
 test("a tab is dragged to its new place while something is typed, and a double click still renames", async ({ page }) => {
   const { ws } = await start(page, "One", "Two", "Three");
   await goToCell(page, "B2");
@@ -539,6 +561,47 @@ for (const ms of DELAYS) {
     line.ms = 0;
     await expect(at(page)).toHaveText("A2");
     await expect(errors(page)).toHaveCount(0);
+  });
+
+  for (const way of ["F2", "a double click", "a click in the bar", "a click in the bar and End", "typing over"]) test(`${way} in a table straight after its sheet is opened is for that cell (answers ${ms} ms late)`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc");
+    await ws.call("create_table_from_query", { name: "trips", sql: "SELECT i::INTEGER AS id, 'old' || i AS city FROM range(1, 9) r(i) ORDER BY i" });
+    const view = await ws.call("open_view", { spec: { table: "trips", sort: [], filters: [] } });
+    const cities = async () => (await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 10, column_start: 1, column_count: 1 })).rows.map((x) => x[0]);
+    await tab(page, "trips").click();
+    await goToCell(page, "B2");
+    await expect(bar(page)).toHaveValue("old1");
+    await page.keyboard.press("F2");
+    const cell = (await editor(page).boundingBox())!;
+    await page.keyboard.press("Escape");
+    const field = way.includes("bar") ? bar(page) : editor(page), typed = way === "typing over";
+    // Once with a look at the field before Enter, once without.
+    for (const [i, text] of (typed ? ["new", "newer"] : ["x", "y"]).entries()) {
+      line.ms = 0;
+      await tab(page, "Calc").click();
+      await expect(open(page)).toHaveText("Calc");
+      line.ms = ms;
+      await tab(page, "trips").click();
+      if (way === "F2") await page.keyboard.press("F2");
+      else if (way === "a double click") await page.mouse.dblclick(cell.x + 20, cell.y + 10);
+      else if (!typed) await bar(page).click();
+      if (way.endsWith("End")) await page.keyboard.press("End");
+      await page.keyboard.type(text, { delay: 60 });
+      const now = typed ? text : i ? "old1xy" : "old1x";
+      if (!i) {
+        await expect(field).toHaveValue(now, { timeout: 20_000 });
+        await expect(field).toBeFocused();
+      }
+      await page.keyboard.press("Enter");
+      await expect.poll(async () => (await cities())[0], { timeout: 30_000 }).toBe(now);
+      line.ms = 0;
+      await expect(at(page)).toHaveText("B3");
+      await page.keyboard.press("ArrowUp");
+      await expect(bar(page)).toHaveValue(now);
+    }
+    expect((await cities()).slice(1)).toEqual([2, 3, 4, 5, 6, 7, 8].map((n) => `old${n}`));
+    await expect(errors(page)).toHaveCount(0);
+    await expect(note(page)).toBeHidden();
   });
 
   test(`letters typed right after New sheet or Duplicate sheet are all in the new sheet (answers ${ms} ms late)`, async ({ page }) => {

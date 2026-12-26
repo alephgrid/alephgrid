@@ -121,6 +121,9 @@ export class TableArea {
   /** Its first and last sheet column. */
   get c0(): number { return this.info.column_start; }
   get c1(): number { return this.info.column_start + this.info.columns.length - 1; }
+  /** Changes when its rows are known to stand in another order, or to be more or fewer: all that
+   *  can be told before the first of them are read and `generation` is known. */
+  get order(): string { return `${this.info.view_rev}:${this.info.row_count}`; }
   /** The sheet row of its last record (0 when no record is shown). */
   get lastRow(): number { return this.info.row_count + (this.drafts?.all.inserts.length ?? 0); }
   get filtered(): boolean { return this.info.view.filters.length > 0; }

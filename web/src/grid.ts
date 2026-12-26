@@ -146,10 +146,11 @@ export type GridEdit = { r: number; c: number; value: string | null; base?: Cell
 /** A row that entries of ours add to a Table: its record, once it was added, and the row it follows. */
 export interface NewRow { record?: number; refused?: boolean; after?: NewRow }
 /** Where an edit stood when it began: rows and columns can move while the person types. `lay`: the
- *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row. */
+ *  stamp of the sheet's rows and columns, and the revision known to be in it. In a Table its column, and its record or new row;
+ *  `order` until its first rows are read: what is known of their order (`TableArea.order`). */
 export interface Began {
   lay?: { layout: number; at: number };
-  table?: string; column?: string; record?: number; generation?: number; added?: NewRow;
+  table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
 }
 
 export interface GridHandlers {

@@ -3816,7 +3816,7 @@ export class WorkbookScreen {
     if (!area) return { lay };
     const record = area.isRecord(r) ? area.record(r - 1) : undefined;
     const added = r > area.lastRow ? this.newRows(area).find((e) => e.r === r)?.added ?? {} : undefined;
-    return { lay, table: area.name, column: area.column(c)?.name, record, generation: area.generation, added };
+    return { lay, table: area.name, column: area.column(c)?.name, record, generation: area.generation, order: area.order, added };
   }
   /** An edit, in the place its cell has now; null when that cannot be told. For ordinary cells the
    *  layout tells later whether they moved. */
@@ -3829,7 +3829,7 @@ export class WorkbookScreen {
     const c = area.c0 + j, { added } = began, record = began.record ?? added?.record;
     if (e.r === 0) return { ...e, c };
     if (record !== undefined) { const r = this.rowOf(area, record, e.r); return r === undefined ? null : { ...e, r, c, record }; }
-    if (!added) return began.generation === area.generation ? { ...e, c } : null;
+    if (!added) return (began.generation === undefined ? began.order === area.order : began.generation === area.generation) ? { ...e, c } : null;
     if (added.refused || !area.canAppend) return null;
     return { ...e, c, added, r: this.newRows(area).find((x) => x.added === added)?.r ?? this.rowsEnd(area) + 1 };
   }
