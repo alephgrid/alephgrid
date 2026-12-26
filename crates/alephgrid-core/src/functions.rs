@@ -1121,13 +1121,13 @@ impl Workbook {
         let stored = match crate::external::store(&self.conn, function, version, results) {
             Ok(n) => {
                 if let Err(e) = self.conn.execute_batch("COMMIT;") {
-                    let _ = self.conn.execute_batch("ROLLBACK;");
+                    crate::workbook::take_back_change(&self.conn);
                     return Err(e.into());
                 }
                 n
             }
             Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
+                crate::workbook::take_back_change(&self.conn);
                 return Err(e);
             }
         };

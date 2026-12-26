@@ -370,6 +370,8 @@ review did not cover the whole code.
   is kept in a note with its place.
 - An entry sent just before another window copied a sheet further left, or restored a version, could land
   in the wrong sheet without a word. Now it is refused, as after a sheet is deleted or moved.
+- After an import was stopped, the workbook could refuse every later change with "Current transaction is
+  aborted" until it was closed on the server and opened again. Now a stopped change is always taken back.
 - The note of an entry that was refused can be reached from the cells with F6, and says so.
 - A second entry in a cell, made while the first is still being saved, no longer replaces what somebody else
   entered there in between. When the first is refused, the second is kept in the note as well.

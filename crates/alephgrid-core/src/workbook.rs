@@ -427,7 +427,7 @@ impl Workbook {
             Ok(r) => r + 1,
             Err(e) => {
                 self.txn_depth = 0;
-                let _ = self.conn.execute_batch("ROLLBACK;");
+                take_back_change(&self.conn);
                 return Err(e);
             }
         };
@@ -482,7 +482,7 @@ impl Workbook {
                 Ok(out)
             }
             Err(e) => {
-                let _ = self.conn.execute_batch("ROLLBACK;");
+                take_back_change(&self.conn);
                 self.after_commit.clear();
                 self.routed = None;
                 self.searched = None;
@@ -2497,16 +2497,7 @@ impl Reader {
     /// operation failed or panicked: a reader left inside an aborted transaction fails
     /// every later read with "Current transaction is aborted".
     pub fn release(&self) -> bool {
-        // Outside a transaction ROLLBACK fails with "no transaction is active". A stray
-        // interrupt can stop it too, so it is tried again.
-        for _ in 0..5 {
-            match self.conn.execute_batch("ROLLBACK;") {
-                Ok(()) => return true,
-                Err(e) if e.to_string().contains("no transaction is active") => return false,
-                Err(_) => {}
-            }
-        }
-        false
+        take_back(&self.conn).unwrap_or(false)
     }
 
     pub fn progress_handle(&self) -> duckdb::progress::ProgressHandle {
@@ -2517,6 +2508,34 @@ impl Reader {
     /// while the writer keeps working. Returns the revision the copy holds.
     pub fn backup_to(&self, path: &Path) -> Result<u64> {
         backup_to(&self.conn, path)
+    }
+}
+
+/// End the transaction open on `conn` and take back what it did; false when none was open.
+///
+/// A stop is sent again and again until its job has ended, so an interrupt can hit the ROLLBACK as
+/// well. It is a statement like any other: stopped before it did anything, it leaves the
+/// transaction open, and every later statement fails with "Current transaction is aborted". So it
+/// is tried again. Outside a transaction it fails with "no transaction is active".
+pub(crate) fn take_back(conn: &Connection) -> Result<bool> {
+    let mut tries = 0;
+    loop {
+        let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else { return Ok(true) };
+        if e.to_string().contains("no transaction is active") {
+            return Ok(false);
+        }
+        tries += 1;
+        if tries == 20 {
+            return Err(e);
+        }
+    }
+}
+
+/// [`take_back`] after a failed change on the writer's connection. Its own error goes to the log:
+/// the caller reports why the change failed.
+pub(crate) fn take_back_change(conn: &Connection) {
+    if let Err(e) = take_back(conn) {
+        eprintln!("alephgrid-core: could not take back a failed change; the workbook takes no changes until it is opened again: {e:#}");
     }
 }
 
