@@ -86,13 +86,15 @@ test("a field keeps its tick while the change is on its way, and the panel is re
   // The panel asks for the fields again after the first change.
   await expect.poll(() => held.get("pivot_columns")!.length).toBeGreaterThan(0);
   await expect(page.locator('[data-place="values"] .pivot-chip')).toHaveCount(1);
-  held.set("pivot_set", []);
+  // Nor does the page hear of the change in another way.
+  held.set("pivot_set", []); held.set("sheet_pivots", []);
   await year.check();
   await expect.poll(async () => (await pivot()).spec.values.length).toBe(2);
   go("pivot_columns");
   await page.waitForTimeout(300);
   await expect(year).toBeChecked();
   await year.uncheck();
+  go("sheet_pivots");
   go("pivot_set");
   await expect.poll(async () => (await pivot()).spec.values.length).toBe(1);
   await expect(year).not.toBeChecked();
