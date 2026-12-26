@@ -355,20 +355,19 @@ test("an entry begun before a table's rows were there is kept, not sent, when a 
 
 test("an entry still being saved is edited before the rows of its table are there", async ({ page }) => {
   const { line, cities } = await trips(page);
-  const go = gate(line, ["edit"]);
+  // Late answers: neither the entry nor the rows are answered when F2 is pressed, and both are at Enter.
+  line.ms = 800;
   await page.keyboard.type("new");
   await tab(page, "Calc").click();
-  await expect(open(page)).toHaveText("Calc");
-  line.hold = "sheet_table_fetch";
   await tab(page, "trips").click();
   await expect(bar(page)).toHaveValue("new");
   await page.keyboard.press("F2");
   await page.keyboard.type("er");
-  line.release();
-  // The rows are here before the entry ends.
-  await page.waitForTimeout(300);
+  const read = line.done.sheet_table_fetch;
+  await expect.poll(() => line.done.sheet_table_fetch).toBeGreaterThan(read);
+  await page.waitForTimeout(100);
   await page.keyboard.press("Enter");
-  go();
+  line.ms = 0;
   await expect.poll(cities).toEqual(["newer", "x"]);
   await expect(errors(page)).toHaveCount(0);
   await expect(note(page)).toBeHidden();
