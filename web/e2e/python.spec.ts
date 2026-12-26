@@ -33,7 +33,7 @@ async function select(page: Page, row: number, column: number): Promise<void> {
 
 async function enter(page: Page, row: number, column: number, text: string): Promise<void> {
   await select(page, row, column);
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill(text);
   await editor.press("Enter");
 }

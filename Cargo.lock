@@ -136,6 +136,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hmac 0.12.1",
+ "iana-time-zone",
  "jsonwebtoken",
  "libc",
  "mime_guess",

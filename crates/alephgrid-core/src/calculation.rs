@@ -87,7 +87,7 @@ impl Workbook {
         // Not named as a recalculation of Table results (`recalc::OP`), which is no revision.
         self.mutating("calculate_sheets", None, |wb| {
             wb.with_sheets(|s| s.calculate(sheet))?;
-            wb.block_step("calculating changes no input");
+            wb.block_step(crate::steps::CALCULATED);
             Ok(wb.sheets().calculation())
         })
     }

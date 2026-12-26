@@ -10,8 +10,10 @@ async function shown(page: Page, r: number, c: number): Promise<string> {
   await page.keyboard.press("ControlOrMeta+Home");
   for (let i = 0; i < r; i++) await page.keyboard.press("ArrowDown");
   for (let i = 0; i < c; i++) await page.keyboard.press("ArrowRight");
+  // The accessible cell follows the keys on the next frame: read it once it has this address.
   const id = await page.locator(".grid-host").getAttribute("aria-activedescendant");
-  return (await page.locator(`#${id}`).textContent()) ?? "";
+  const cell = page.locator(`[aria-rowindex="${r + 2}"] > #${id}[aria-colindex="${c + 1}"]`);
+  return (await cell.textContent({ timeout: 500 }).catch(() => null)) ?? "(another cell is active)";
 }
 
 async function addColumn(page: Page, name: string, formula: string) {
@@ -91,8 +93,8 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   // A sheet that reads the tables, kept across reopening.
   await page.getByRole("button", { name: "New sheet", exact: true }).click();
   await page.getByRole("menuitem", { name: /^New sheet/ }).click();
-  await expect(page.getByRole("grid", { name: /^Sheet Sheet \d+$/ })).toBeVisible();
-  const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  await expect(page.getByRole("grid", { name: /^Sheet Sheet\d+$/ })).toBeVisible();
+  const bar = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
   await bar.fill('=SUMIFS(orders[amount],orders[region],"West")');
@@ -106,9 +108,9 @@ test("F.15: the analyst workflow runs end to end without SQL", async ({ page }) 
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
   const dialog = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
   await expect(dialog.getByLabel("Include")).toHaveText("Sheets and tables (each table as a sheet)");
-  const notes = dialog.getByRole("list", { name: "Left out of this file" });
+  const notes = dialog.getByRole("list", { name: "Changed in Excel" });
   await expect(notes).toContainText('the table formula =SUMIFS(orders[amount],orders[region],"West") is exported as its value "125"');
-  await expect(notes).toContainText("2 table(s) are in the file only when you include tables");
+  await expect(notes).toContainText("2 tables become a sheet each");
   const download = page.waitForEvent("download");
   await dialog.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/\.xlsx$/);

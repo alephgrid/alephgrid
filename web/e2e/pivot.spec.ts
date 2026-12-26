@@ -69,6 +69,39 @@ test("a tick puts a field in and takes it out, and the rows behind a number lead
   ws.close();
 });
 
+test("a field keeps its tick while the change is on its way, and the panel is read again", async ({ page }) => {
+  // Answers of these operations are held, and let go by hand.
+  const held = new Map<string, (() => void)[]>();
+  const go = (op: string) => { const all = held.get(op) ?? []; held.delete(op); for (const send of all) send(); };
+  await page.routeWebSocket(/\/ws\//, (client) => {
+    const srv = client.connectToServer(), ops = new Map<number, string>();
+    client.onMessage((m) => { const { id, op } = JSON.parse(String(m)); ops.set(id, op); srv.send(m); });
+    srv.onMessage((m) => { const op = ops.get(JSON.parse(String(m)).id), wait = op ? held.get(op) : undefined; if (wait) wait.push(() => client.send(m)); else client.send(m); });
+  });
+  const { ws, pivot } = await setUp(page), year = page.getByRole("checkbox", { name: "Use year" });
+  await expect(year).toBeEnabled();
+  held.set("pivot_columns", []);
+  await page.getByRole("checkbox", { name: "Use amount" }).check();
+  await expect.poll(async () => (await pivot()).spec.values.length).toBe(1);
+  // The panel asks for the fields again after the first change.
+  await expect.poll(() => held.get("pivot_columns")!.length).toBeGreaterThan(0);
+  await expect(page.locator('[data-place="values"] .pivot-chip')).toHaveCount(1);
+  // Nor does the page hear of the change in another way.
+  held.set("pivot_set", []); held.set("sheet_pivots", []);
+  await year.check();
+  await expect.poll(async () => (await pivot()).spec.values.length).toBe(2);
+  go("pivot_columns");
+  await page.waitForTimeout(300);
+  await expect(year).toBeChecked();
+  await year.uncheck();
+  go("sheet_pivots");
+  go("pivot_set");
+  await expect.poll(async () => (await pivot()).spec.values.length).toBe(1);
+  await expect(year).not.toBeChecked();
+  await expect(page.locator('[data-place="values"] .pivot-chip')).toHaveCount(1);
+  ws.close();
+});
+
 test("its cells refuse typing, follow the table, and show their rows", async ({ page }) => {
   const { ws, cell, pivot } = await setUp(page);
   await add(page, "region", "Rows");

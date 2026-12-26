@@ -271,7 +271,7 @@ test("S.10: a validation rule refuses a value; a colour rule fills matching cell
   await page.addInitScript(() => { try { localStorage.setItem("alephgrid-welcome-done", "1"); } catch { /* */ } });
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /^S/ }).click();
-  const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const bar = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowRight");

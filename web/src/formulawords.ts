@@ -24,6 +24,26 @@ export function refusedFormula(text: string, position: number, message: string):
   return `Formula not saved: ${what()}. Correct it, or press Escape to discard it.`;
 }
 
+/** The formula with the brackets that are still open at its end closed, or as it is when none is.
+ *  Brackets in texts, in quoted sheet names and in column names do not count. */
+export function closeBrackets(formula: string): string {
+  if (!formula.trimStart().startsWith("=")) return formula;
+  let open = "", quote = "";
+  for (let i = 0; i < formula.length; i++) {
+    const c = formula[i], inside = open.slice(-1);
+    if (quote) { if (c === quote) quote = ""; continue; }
+    if (inside === "]") {
+      // A column's name: only brackets mean something, and an apostrophe takes the next one as text.
+      if (c === "'") i++; else if (c === "[") open += "]"; else if (c === "]") open = open.slice(0, -1);
+    } else if (c === '"' || c === "'") quote = c;
+    else if (c === "(") open += ")";
+    else if (c === "[") open += "]";
+    // One too many, or the wrong one: that is another fault.
+    else if (c === ")" || c === "]") { if (inside !== c) return formula; open = open.slice(0, -1); }
+  }
+  return quote ? formula : formula + [...open].reverse().join("");
+}
+
 /** The function a wrong name was meant for: one letter more, less, other or swapped. */
 function meant(name: string): string | undefined {
   const near = (a: string, b: string) => {

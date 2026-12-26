@@ -36,6 +36,9 @@ export class UndoLog {
     }, SETTLE_MS);
   }
 
+  /** The step an Undo takes back; null when there is none, undefined while it is not known. */
+  next(): number | null | undefined { return this.undo && this.undo.step; }
+
   stop(): void { window.clearTimeout(this.timer); }
 
   /** "Undo sort", or "Undo" while nothing is known. */

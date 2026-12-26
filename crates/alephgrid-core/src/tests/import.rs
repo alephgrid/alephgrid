@@ -258,3 +258,55 @@ fn a_decimal_comma_with_grouped_thousands_is_a_number() {
     let point = crate::ImportOptions { decimal: Some(".".into()), ..Default::default() };
     assert_eq!(ty(&wb.preview_file_as(&path, &[], &point).unwrap(), "total"), "VARCHAR");
 }
+
+/// A type that rounds, cuts or loses something is told before the import, with how often and an example.
+#[test]
+fn a_type_that_changes_values_is_told_in_the_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "orders.csv", "code,amount,at,n\n007,20.00,2024-01-01 00:00:00,1\nA1,49.50,2024-01-02 10:30:00,2\n012,7.25,2024-01-03 00:00:00,3\n");
+    let wb = Workbook::open_in_memory().unwrap();
+    let changes = |types: &[ColumnType]| wb.preview_file(&path, types).unwrap().columns.into_iter().filter_map(|c| Some((c.name, c.changes?))).collect::<Vec<_>>();
+    assert_eq!(changes(&[]), []);
+    let told = |count: u64, from: &str, to: &str| crate::TypeChanges { count, of_first: None, from: from.into(), to: to.into() };
+    assert_eq!(changes(&types(&[("amount", "BIGINT"), ("at", "DATE")])), [("amount".to_string(), told(2, "49.5", "50")), ("at".to_string(), told(1, "2024-01-02 10:30:00", "2024-01-02"))]);
+    // Nothing is lost here.
+    assert_eq!(changes(&types(&[("amount", "DECIMAL(18,2)"), ("code", "VARCHAR"), ("n", "DOUBLE")])), []);
+    // Only the first rows of a long file are looked at, and that is said.
+    let long = write(&dir, "long.csv", &format!("x\n{}", "1.5\n".repeat(1_500)));
+    let c = wb.preview_file(&long, &types(&[("x", "BIGINT")])).unwrap().columns.remove(0).changes.unwrap();
+    assert_eq!((c.count, c.of_first), (1_000, Some(1_000)));
+    let zips = write(&dir, "zips.csv", "zip\n00123\n04500\nnone\n");
+    let c = wb.preview_file(&zips, &types(&[("zip", "BIGINT")]));
+    assert!(c.is_err() || c.unwrap().columns[0].changes.as_ref().is_some_and(|c| c.from == "00123" && c.to == "123"));
+}
+
+/// The reader stops at the first value it cannot read; the refusal names every one of them.
+#[test]
+fn a_refused_type_counts_every_value_that_does_not_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let mut check = |name: &str, values: &[&str], ty: &str, rows: &[u32]| {
+        let text: String = values.iter().enumerate().map(|(i, v)| format!("{i};\"{v}\"\n")).collect();
+        let path = write(&dir, name, &format!("id;v\n{text}"));
+        for error in [wb.preview_file(&path, &types(&[("v", ty)])).err(), wb.import_file_with(&path, None, &types(&[("v", ty)])).err()] {
+            let error = error.unwrap_or_else(|| panic!("{name}: {ty} was taken"));
+            let problem = error.downcast_ref::<ImportProblem>().unwrap();
+            let found = problem.misfits.as_ref().unwrap_or_else(|| panic!("{name}: nothing said"));
+            assert_eq!((found.count, found.of_first, found.rows.as_slice()), (rows.len() as u64, None, rows), "{name}");
+        }
+    };
+    check("notes.csv", &["Call first", "", "Gift", "Call first", "2026-12-25", "Fragile", ""], "DATE", &[0, 2, 3, 5]);
+    // The file's own way to write dates counts, as it does for the reader.
+    check("days.csv", &["24/12/2026", "25/12/2026", "26/12/2026", "soon", "later"], "DATE", &[3, 4]);
+    check("flags.csv", &["yes", "no", "maybe", "true", "?"], "BOOLEAN", &[2, 4]);
+    check("whole.csv", &["1", "1.5", "x", "99999999999999999999", "y"], "BIGINT", &[2, 3, 4]);
+    // With a decimal comma, `12,5` is a number.
+    check("comma.csv", &["12,5", "7,25", "none", "3", "n/a"], "DOUBLE", &[2, 4]);
+
+    // More rows than the preview shows: all are counted, and those of the preview are named.
+    let many: String = (0..500).map(|i| if i % 2 == 0 { format!("{i},text {i}\n") } else { format!("{i},{i}\n") }).collect();
+    let path = write(&dir, "many.csv", &format!("id,v\n{many}"));
+    let error = wb.import_file_with(&path, None, &types(&[("v", "BIGINT")])).unwrap_err();
+    let found = error.downcast_ref::<ImportProblem>().unwrap().misfits.clone().unwrap();
+    assert_eq!((found.count, found.rows), (250, (0..20).step_by(2).collect::<Vec<u32>>()));
+}

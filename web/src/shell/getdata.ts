@@ -222,6 +222,9 @@ const THIS_COMPUTER = /^(localhost|127(\.\d+){3}|::1)$/i;
 export function getData(o: GetDataOptions): () => void {
   const queue = [...(o.files ?? [])];
   let pane: Pane | null = null;
+  /** The chosen file, with its preview and its settings. It stays while another source is looked
+   *  at, and goes when the dialog closes or another file is chosen. */
+  let held: { pane: Pane; view: HTMLElement; note: string; run: (() => void) | null; label: string } | null = null;
   let run: (() => void) | null = null;
   let busy = false;
   let closed = false;
@@ -238,7 +241,9 @@ export function getData(o: GetDataOptions): () => void {
 
   const body = el("div", { class: "gd-pane", role: "tabpanel", id: "gd-pane", tabindex: "-1" });
   const note = el("span", { class: "gd-note", role: "status" });
-  const primary = el("button", { class: "btn btn-primary", type: "button", onclick: () => run?.() }, "Add to workbook");
+  /** Read out when work starts; what comes of it is said by a message or an error. */
+  const said = el("span", { class: "sr-only", role: "status" });
+  const primary = el("button", { class: "btn btn-primary", type: "button", onclick: () => { if (!busy) run?.(); } }, "Add to workbook");
   const cancel = el("button", { class: "btn", type: "button", onclick: () => stop() }, o.setup ? "Close" : "Cancel");
   const list = el("div", { class: "gd-sources", role: "tablist", "aria-label": "Sources", "aria-orientation": "vertical" });
   const picker = el("input", { type: "file", hidden: true, multiple: true, accept: IMPORT_ACCEPT, onchange: () => {
@@ -249,16 +254,20 @@ export function getData(o: GetDataOptions): () => void {
     el("header", { class: "gd-head" }, el("h2", {}, "Get data"), el("p", {}, o.setup ? "Sources this server can read once they are set up." : "Tables open on a sheet of their own."),
       el("button", { class: "icon-btn", type: "button", "aria-label": "Close", title: "Close (Esc)", onclick: () => shut() }, icon("x"))),
     el("div", { class: "gd-main" }, edges(moreBelow(list)), body),
-    el("footer", { class: "gd-foot" }, note, cancel, primary), picker);
+    el("footer", { class: "gd-foot" }, note, said, cancel, primary), picker);
 
   const frame: PaneFrame = {
     body,
     note: (text) => { note.textContent = text; },
-    primary: (f, label = "Add to workbook") => { run = f; primary.textContent = label; primary.disabled = !f || busy; },
-    working: (on, label = "Cancel") => {
+    primary: (f, label = "Add to workbook") => { run = f; primary.textContent = label; primary.disabled = !f; },
+    working: (on, label = "Cancel", words = "Reading…") => {
       busy = on;
-      primary.disabled = on || !run;
-      if (on) primary.setAttribute("aria-busy", "true"); else primary.removeAttribute("aria-busy");
+      primary.disabled = !run;
+      // Not `disabled`: that would drop the focus to the page. It says that it cannot be pressed.
+      for (const name of ["aria-busy", "aria-disabled"]) if (on) primary.setAttribute(name, "true"); else primary.removeAttribute(name);
+      // The field that Enter was pressed in is turned off while this runs.
+      if (on && body.contains(document.activeElement)) (run ? primary : cancel).focus();
+      said.textContent = on ? words : "";
       cancel.textContent = on ? label : "Cancel";
       for (const b of list.querySelectorAll("button")) b.disabled = on;
     },
@@ -283,17 +292,24 @@ export function getData(o: GetDataOptions): () => void {
       "aria-label": off ? `${s.label}, needs setup` : false, "aria-selected": s.id === chosen ? "true" : "false", tabindex: s.id === chosen ? "0" : "-1", disabled: busy, onclick: () => show(s.id) }, icon(s.icon), el("span", {}, s.label));
     const off = [...waiting()].map(([id, s]) => tab({ id, label: s.label, icon: s.icon }, true));
     list.replaceChildren(...sources().map((s) => tab(s)), ...(off.length ? [el("div", { class: "gd-group", "aria-hidden": "true" }, "Needs setup"), ...off] : []));
+    // The sides are looked at again: these are other tabs.
+    edges(list);
     body.setAttribute("aria-labelledby", `gd-tab-${chosen}`);
     const on = list.querySelector<HTMLElement>('[aria-selected="true"]');
     if (at) on?.focus();
     // On a narrow window the sources are one line that scrolls: the open one is in view.
     if (on && list.scrollWidth > list.clientWidth) list.scrollLeft = on.offsetLeft - list.offsetLeft - (list.clientWidth - on.offsetWidth) / 2;
   }
+  // A line of sources in a narrow window, a column beside the pane otherwise.
+  const narrow = matchMedia("(max-width: 720px)");
+  const turn = () => list.setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
+  narrow.addEventListener("change", turn);
+  turn();
   // Arrows move between sources; Enter or Space shows one, so nothing connects on the way past.
   list.addEventListener("keydown", (e) => {
     const all = [...list.querySelectorAll<HTMLElement>("button")];
-    const i = all.indexOf(document.activeElement as HTMLElement);
-    const to = e.key === "ArrowDown" ? i + 1 : e.key === "ArrowUp" ? i - 1 : e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : null;
+    const i = all.indexOf(document.activeElement as HTMLElement), across = list.getAttribute("aria-orientation") === "horizontal";
+    const to = e.key === "ArrowDown" || (across && e.key === "ArrowRight") ? i + 1 : e.key === "ArrowUp" || (across && e.key === "ArrowLeft") ? i - 1 : e.key === "Home" ? 0 : e.key === "End" ? all.length - 1 : null;
     if (to === null || i < 0) return;
     e.preventDefault();
     all[(to + all.length) % all.length].focus();
@@ -312,7 +328,7 @@ export function getData(o: GetDataOptions): () => void {
   }
 
   function show(id: string): void {
-    pane?.leave();
+    if (pane !== held?.pane) pane?.leave();
     pane = null;
     chosen = id;
     drawSources();
@@ -321,6 +337,7 @@ export function getData(o: GetDataOptions): () => void {
     const setup = waiting().get(id);
     primary.hidden = !!setup;
     if (setup) setupPane(setup);
+    else if (id === "file" && held) showHeld();
     else if (id === "file") choosePane();
     else if (id === "paste") pastePane();
     else if (id === "sql") sqlPane();
@@ -337,20 +354,51 @@ export function getData(o: GetDataOptions): () => void {
     next();
   }
 
+  /** Leave the file that is held, if one is. */
+  function dropHeld(): void {
+    const h = held;
+    held = null;
+    if (!h) return;
+    h.pane.leave();
+    if (pane === h.pane) pane = null;
+  }
+
+  /** Show the file that was chosen before, as it was left. */
+  function showHeld(): void {
+    pane = held!.pane;
+    body.replaceChildren(held!.view);
+    frame.note(held!.note);
+    frame.primary(held!.run, held!.label);
+  }
+
   /** Show the next waiting file, or close when there is none. */
   function next(): void {
     const file = queue.shift();
     if (!file) { shut(); return; }
+    dropHeld();
     pane?.leave();
     chosen = "file";
     primary.hidden = false;
     drawSources();
     body.scrollTop = 0;
-    pane = filePane(o.workbook, file, frame, (imported) => {
-      pane = null;
+    // The file draws in a box of its own, so that it can go on reading while another source shows.
+    const view = el("div", { class: "gd-held" });
+    const mine: Omit<NonNullable<typeof held>, "pane"> = { view, note: "", run: null, label: "" };
+    const now = () => (held?.view === view ? held : mine);
+    const shown = () => view.isConnected;
+    body.replaceChildren(view);
+    const own = filePane(o.workbook, file, {
+      body: view,
+      note: (text) => { now().note = text; if (shown()) frame.note(text); },
+      primary: (f, label = "Add to workbook") => { now().run = f; now().label = label; if (shown()) frame.primary(f, label); },
+      working: frame.working,
+    }, (imported) => {
+      held = pane = null;
       void o.added({ from: file.name, imported });
       next();
-    }, () => show("file"));
+    }, () => { dropHeld(); show("file"); });
+    pane = own;
+    held = { ...mine, pane: own };
   }
 
   function choosePane(): void {
@@ -505,7 +553,7 @@ export function getData(o: GetDataOptions): () => void {
           markInvalid(inputs.get("port")!.field, error);
           return;
         }
-        frame.working(true);
+        frame.working(true, undefined, "Connecting…");
         connect.disabled = true;
         hint.textContent = "Connecting…";
         const typed = { config, ...(Object.keys(secret).length ? { secret } : {}) };
@@ -746,6 +794,7 @@ export function getData(o: GetDataOptions): () => void {
   function shut(): void {
     if (closed) return;
     closed = true;
+    dropHeld();
     pane?.leave();
     modal.close();
     o.closed?.();

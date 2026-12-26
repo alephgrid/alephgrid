@@ -221,8 +221,13 @@ fn a_new_or_deleted_table_leaves_the_other_steps() {
     let made = t.wb.steps(1).unwrap().steps.remove(0);
     assert!(made.blocked.is_some());
     assert!(t.wb.undo_step(Some(made.step), false).unwrap_err().to_string().contains("cannot be undone"));
+    // Undo says so too, and does not take back the cell before it.
+    let e = t.wb.undo_step(None, false).unwrap_err().to_string();
+    assert!(e.contains("cannot be undone: it made a table; delete the table instead"), "{e}");
+    assert_eq!(cell_text(&t.wb, sheet, 0, 0).as_deref(), Some("kept"));
     // The new table's sheet did not clear the history of the others.
-    t.wb.undo_step(None, false).unwrap().unwrap();
+    let kept = t.wb.steps(2).unwrap().steps[1].step;
+    t.wb.undo_step(Some(kept), false).unwrap().unwrap();
     assert_eq!(cell_text(&t.wb, sheet, 0, 0), None);
     t.wb.undo_step(None, true).unwrap().unwrap();
     // Nor does removing it; steps of the deleted table itself are over.
@@ -232,8 +237,83 @@ fn a_new_or_deleted_table_leaves_the_other_steps() {
     t.wb.drop_table("u").unwrap();
     let e = t.wb.undo_step(Some(edited), false).unwrap_err().to_string();
     assert!(e.contains("was deleted"), "{e}");
-    t.wb.undo_step(None, false).unwrap().unwrap();
+    let e = t.wb.undo_step(None, false).unwrap_err().to_string();
+    assert_eq!(e, "“delete table” cannot be undone: a deleted table cannot be brought back");
+    t.wb.undo_step(Some(kept), false).unwrap().unwrap();
     assert_eq!(cell_text(&t.wb, sheet, 0, 0), None);
+}
+
+/// A change too large to keep is what Undo is about until something newer is done: Undo says why
+/// it cannot go, and never takes back an older change in its place.
+#[test]
+fn undo_stops_at_a_change_that_cannot_be_undone() {
+    let (mut t, sheet) = workbook();
+    t.wb.create_table_from_query("big", "SELECT i FROM range(1000002) r(i)").unwrap();
+    let small = shared(&t.wb);
+    t.wb.edit(small, &[edit(0, "n", "77")]).unwrap();
+    let edited = t.wb.revision().unwrap();
+    t.wb.set_sheet_cells(sheet, &[sheet_input(0, 0, "older")]).unwrap();
+    let older = t.wb.revision().unwrap();
+    let view = t.wb.shared.table_view("big").id;
+    t.wb.delete_rows(view, 0, 1_000_001).unwrap();
+    let deleted = t.wb.revision().unwrap();
+    let said = "“delete rows” cannot be undone: it changed more than 1,000,000 rows of \"big\"";
+    let before = fingerprint(&t.wb);
+    let next = t.wb.steps(1).unwrap().undo.unwrap();
+    assert_eq!((next.step, next.blocked.is_some()), (deleted, true), "the list names what Undo is about");
+    for _ in 0..2 {
+        assert_eq!(t.wb.undo_step(None, false).unwrap_err().to_string(), said);
+        assert_eq!(t.wb.undo_change(None, false).unwrap_err().to_string(), said, "the undo of table changes");
+        assert_eq!(fingerprint(&t.wb), before);
+    }
+    assert!(t.wb.undo_step(None, true).unwrap().is_none(), "nothing was undone, so nothing is redone");
+    // Older steps go by name, and Redo puts back what was undone.
+    t.wb.undo_step(Some(edited), false).unwrap().unwrap();
+    assert_eq!(scalar(&t.wb, "SELECT min(n) FROM t"), json!(0));
+    t.wb.undo_step(Some(older), false).unwrap().unwrap();
+    assert_eq!(cell_text(&t.wb, sheet, 0, 0), None);
+    assert_eq!(t.wb.undo_step(None, false).unwrap_err().to_string(), said);
+    assert_eq!(t.wb.undo_step(None, true).unwrap().unwrap().step, older);
+    assert_eq!(t.wb.undo_step(None, true).unwrap().unwrap().step, edited);
+    // What is done after it can be undone, and then it is its turn again.
+    t.wb.set_sheet_cells(sheet, &[sheet_input(1, 0, "newer")]).unwrap();
+    t.wb.undo_step(None, false).unwrap().unwrap();
+    assert_eq!(cell_text(&t.wb, sheet, 1, 0), None);
+    // The two redone steps are later than the delete; past them it stands.
+    assert_eq!(t.wb.undo_step(None, false).unwrap().unwrap().step, edited);
+    assert_eq!(t.wb.undo_step(None, false).unwrap().unwrap().step, older);
+    assert_eq!(t.wb.undo_step(None, false).unwrap_err().to_string(), said);
+    assert_eq!(scalar(&t.wb, "SELECT count(*) FROM big"), json!(1));
+}
+
+/// The same when an agent made the change for the person, and for a change that was written to a
+/// source. Somebody else's stays out of it, and so does a calculation, which changes nothing.
+#[test]
+fn undo_stops_only_at_the_callers_own_changes() {
+    let (mut t, sheet) = workbook();
+    let set = |t: &mut TempWb, who: &str, row: u32| {
+        t.wb.acting_as(who, |wb| wb.set_sheet_cells(sheet, &[sheet_input(row, 0, "x")])).unwrap();
+        t.wb.revision().unwrap()
+    };
+    let undo = |t: &mut TempWb, who: &str| t.wb.acting_as(who, |wb| wb.undo_step(None, false));
+    set(&mut t, "user:a", 0);
+    set(&mut t, "user:b", 1);
+    t.wb.acting_as("user:a", |wb| wb.by_agent("agent:bot", None, |wb| wb.create_table_from_query("made", "SELECT 1 AS a"))).unwrap();
+    let e = undo(&mut t, "user:a").unwrap_err().to_string();
+    assert!(e.contains("it made a table"), "{e}");
+    assert_eq!(cell_text(&t.wb, sheet, 0, 0).as_deref(), Some("x"));
+    undo(&mut t, "user:b").unwrap().unwrap();
+    assert_eq!(cell_text(&t.wb, sheet, 1, 0), None);
+
+    let last = set(&mut t, "user:a", 2);
+    t.wb.acting_as("user:a", |wb| wb.calculate(None)).unwrap();
+    assert_eq!(undo(&mut t, "user:a").unwrap().unwrap().step, last);
+
+    let sent = set(&mut t, "user:a", 3);
+    t.wb.conn.execute_batch(&format!("UPDATE _rf_steps SET actor = 'sent:' || actor WHERE step = {sent}")).unwrap();
+    let e = undo(&mut t, "user:a").unwrap_err().to_string();
+    assert_eq!(e, "“edit” cannot be undone: it was written to the table's source; revert it in Review instead");
+    assert_eq!(cell_text(&t.wb, sheet, 3, 0).as_deref(), Some("x"));
 }
 
 #[test]

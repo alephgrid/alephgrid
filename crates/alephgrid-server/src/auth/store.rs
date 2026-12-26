@@ -1970,6 +1970,15 @@ impl Store {
         })
     }
 
+    /// Give a connection another secret and end date; the rest of it stays. A revoked one stays
+    /// revoked.
+    pub fn renew_agent(&self, id: &str, hash: &str, expires_at: u64) -> Result<()> {
+        self.txn(|c| {
+            c.execute("UPDATE agent_connections SET hash = ?, expires_at = ? WHERE realm_id = 'default' AND id = ? AND revoked_at IS NULL", params![hash, expires_at as i64, id])?;
+            Ok(())
+        })
+    }
+
     pub fn revoke_agent(&self, id: &str) -> Result<()> {
         self.txn(|c| {
             c.execute("UPDATE agent_connections SET revoked_at = ? WHERE realm_id = 'default' AND id = ? AND revoked_at IS NULL", params![super::now_ms() as i64, id])?;

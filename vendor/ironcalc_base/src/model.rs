@@ -241,6 +241,9 @@ pub struct Model<'a> {
     /// empty here, so a reference that `INDIRECT` or `OFFSET` works out may not read them
     /// (Alephgrid patch).
     pub(crate) guarded_columns: Vec<(u32, i32, i32)>,
+    /// The highest id a sheet had that may be gone: new sheets get higher ones. Not saved: the
+    /// host keeps it (Alephgrid patch, see `sheet_ids.rs`).
+    pub(crate) sheet_ids_used: u32,
     /// Set while only the place of a reference is asked for (`ROW`, `COLUMNS`, …).
     pub(crate) place_only: bool,
 }
@@ -2084,6 +2087,7 @@ impl<'a> Model<'a> {
             pivots: None,
             hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
+            sheet_ids_used: 0,
             place_only: false,
             shared_strings,
             parsed_defined_names: HashMap::new(),

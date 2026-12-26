@@ -251,7 +251,7 @@ function markerDialog(source: string, ddl: string, make: () => Promise<unknown>)
       try { await make(); end(true); } catch (e) { error.textContent = plainSourceError(e); run.disabled = false; }
     } }, "Create it for me");
     const box = el("div", { class: "dialog wide sheet-dialog" }, ...dialogParts("One small table is needed first", [
-      el("p", {}, `Alephgrid notes each send in the table alephgrid.applied, so that nothing is ever written twice. Create it in ${source} with these statements, or let Alephgrid run them with the user that writes.`),
+      el("p", { "data-describes": true }, `Alephgrid notes each send in the table alephgrid.applied, so that nothing is ever written twice. Create it in ${source} with these statements, or let Alephgrid run them with the user that writes.`),
       el("div", { class: "send-ddl-box" }, el("pre", { class: "send-ddl", tabindex: "0", "aria-label": "SQL statements" }, text), copy), error,
     ], [el("button", { class: "btn", type: "button", onclick: () => end(false) }, "Cancel"),
       el("button", { class: "btn", type: "button", onclick: () => end(true) }, "I created it"), run], () => end(false)));

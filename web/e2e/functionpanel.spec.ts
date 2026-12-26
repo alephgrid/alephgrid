@@ -249,7 +249,7 @@ test("cell autocomplete shows a published function's signature, help and example
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   await page.getByRole("tab", { name: /Sheet1/ }).click();
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill("=MAR");
   const help = page.getByRole("region", { name: "Function suggestions" });
   await expect(help).toContainText("MARGIN(revenue, cost)");

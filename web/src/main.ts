@@ -12,7 +12,7 @@ import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
 import { api, isRuntimeFailure, localSecret, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
 import { importFile } from "./shell/getdata";
-import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
+import { bytes, counted, formatCompact, shortDay, shortStamp } from "./format";
 import type { WorkbookListing } from "./types";
 import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, toastRoom, type MenuItem } from "./ui";
 import { WorkbookScreen } from "./workbook";
@@ -36,7 +36,7 @@ import { selectBox, type Select } from "./shell/dropdown";
 import { defineTour } from "./toursteps";
 import { applyFeatures, features } from "./features";
 import { localHome } from "./localhome";
-import { dropUnused, keepWorkbook, sweepUnused, unusedWorkbook } from "./newworkbook";
+import { dropUnused, keepWorkbook, sweepUnused, untitledName, unusedWorkbook } from "./newworkbook";
 import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
 import { store, stored } from "./storage";
 
@@ -45,11 +45,19 @@ let current: WorkbookScreen | null = null;
 
 /** U.02: leaving a workbook with changes the server has not acknowledged asks first; they
  *  are kept and resent while the workbook stays open, and would be lost by leaving. */
-async function mayLeave(): Promise<boolean> {
+function mayLeave(): Promise<boolean> {
+  const screen = current;
+  return screen ? screen.goingAway(() => leaveNow(screen)) : Promise.resolve(true);
+}
+
+async function leaveNow(screen: WorkbookScreen): Promise<boolean> {
+  if (!await screen.leave()) return false;
   // What is on its way over an open connection lands in a moment (a new workbook's first sheet,
   // which nobody typed, among it): only what stays behind is worth a question.
-  for (let i = 0; i < 20 && current?.saving(); i++) await new Promise((r) => setTimeout(r, 50));
-  if (!current?.hasUnsaved()) return true;
+  for (let i = 0; i < 20 && screen.saving(); i++) await new Promise((r) => setTimeout(r, 50));
+  // The answer may have been a refusal: then there is something to correct.
+  if (!(await screen.leave(0) && await screen.givesUp())) return false;
+  if (!screen.hasUnsaved()) return true;
   return confirmDialog("Leave with unsaved changes?",
     "Some changes have not reached the server yet. Stay and they are sent when the connection is back; leave and they are lost.", "Leave anyway");
 }
@@ -64,7 +72,7 @@ function navigate(path: string): void {
 
 let shownPath = location.pathname + location.search;
 window.addEventListener("popstate", () => {
-  if (current?.hasUnsaved()) {
+  if (current?.hasUnsaved() || current?.typed()) {
     // Stay on the workbook (put its address back), then ask.
     const target = location.pathname + location.search;
     history.pushState(null, "", shownPath);
@@ -74,7 +82,8 @@ window.addEventListener("popstate", () => {
   route();
 });
 window.addEventListener("beforeunload", (e) => {
-  if (current?.hasUnsaved()) { e.preventDefault(); e.returnValue = ""; }
+  // So does what is typed and not sent yet, or was refused: another page has no place for it.
+  if (current?.hasUnsaved() || current?.typed()) { e.preventDefault(); e.returnValue = ""; }
 });
 
 let config: Awaited<ReturnType<typeof api.config>> | null = null;
@@ -284,8 +293,8 @@ function describeContents(w: WorkbookListing): string {
   const s = w.summary;
   if (!s || (!s.tables && !s.sheets)) return "Empty";
   const parts: string[] = [];
-  if (s.tables) parts.push(`${s.tables} table${s.tables === 1 ? "" : "s"}`);
-  if (s.sheets) parts.push(`${s.sheets} sheet${s.sheets === 1 ? "" : "s"}`);
+  if (s.tables) parts.push(counted(s.tables, "table"));
+  if (s.sheets) parts.push(counted(s.sheets, "sheet"));
   if (s.rows) parts.push(`${formatCompact(s.rows)} rows`);
   return parts.join(" · ");
 }
@@ -616,8 +625,9 @@ function setScope(scope: Scope): void {
 async function newWorkbook(): Promise<void> {
   const spaces = writableSpaces();
   let created = "";
+  const name = await untitledName();
   const v = await formDialog("New workbook", [
-    { name: "name", label: "Name", value: "Untitled workbook" },
+    { name: "name", label: "Name", value: name },
     ...(spaces.length > 1 ? [{ name: "space", label: "Space", type: "select" as const, value: targetSpace() ?? spaces[0].id,
       options: spaces.map((s) => ({ value: s.id, label: s.name })) }] : []),
   ], "Create",
@@ -652,7 +662,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
         (x) => refusal(() => api.renameSpace(sp.id, x.name)));
       if (v) await reloadHome();
     } },
-    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
+    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create(await untitledName(), sp.id)).id)}?start=sheet`) },
     { label: "Library…", action: () => libraryDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name, role: w.role ?? undefined })),
       home.me ?? { kind: "local", instance_admin: true, orgs: [] }) },
   ];
@@ -764,8 +774,8 @@ async function openFile(file: File): Promise<void> {
   }
   keepWorkbook(id);
   toast(result.kind === "table"
-    ? `${formatCount(result.table.row_count)} rows imported`
-    : `${result.sheets.length} sheet(s) imported`, "success");
+    ? `${counted(result.table.row_count, "row")} imported`
+    : `${counted(result.sheets.length, "sheet")} imported`, "success");
   navigate(`/w/${seg(id)}`);
 }
 

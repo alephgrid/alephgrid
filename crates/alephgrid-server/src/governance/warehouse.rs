@@ -66,7 +66,7 @@ fn write_parquet(out: &std::path::Path, columns: &[(String, String)], rows: &[Ve
     }
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch(&format!(
-        "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        "SET async_threads = 0; SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
         alephgrid_core::sql::lit(&dir.to_string_lossy())
     ))?;
     let schema = columns.iter().enumerate().map(|(i, _)| format!("c{i}: 'VARCHAR'")).collect::<Vec<_>>().join(", ");

@@ -374,7 +374,7 @@ impl Workbook {
                 let mut values = Vec::with_capacity(rows.len());
                 for (i, row) in rows.iter().enumerate() {
                     if row.len() != columns.len() {
-                        bail!("row {} has {} value(s) for {} column(s)", i + 1, row.len(), columns.len());
+                        bail!("row {} has {} for {}", i + 1, crate::words::counted(row.len() as u64, "value"), crate::words::counted(columns.len() as u64, "column"));
                     }
                     let cells: Vec<String> = row
                         .iter()

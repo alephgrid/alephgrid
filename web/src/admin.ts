@@ -3,7 +3,7 @@
 // space, and the audit log. Standalone use stays simple: one dialog, opened from the hub.
 
 import { downloadFile, http, seg } from "./api";
-import { bytes, shortDay, shortStamp } from "./format";
+import { bytes, counted, shortDay, shortStamp } from "./format";
 import type { AuditEvent, BackupListing, BackupStatus, CheckpointRow, ControlsReport, Outcome, ResourceUsage, SpaceUsage, Verified } from "./protocol";
 import { confirmDialog, el, formDialog, openModal, toast, toastError } from "./ui";
 
@@ -42,10 +42,10 @@ function logSection(s: LogStatus, verify: () => Promise<void>): HTMLElement[] {
       el("dt", {}, "Log"), el("dd", { class: "mono" }, s.origin),
       el("dt", {}, "Receipts in the log"), el("dd", {}, s.size.toLocaleString()),
       el("dt", {}, "Newest checkpoint"), el("dd", {}, s.latest ? `${s.latest.size.toLocaleString()} receipts, ${shortStamp(s.latest.at_ms)}${s.latest.sealed ? ", sealed" : ""}` : "none yet"),
-      el("dt", {}, "Published"), el("dd", {}, s.published_size === null ? (s.witness_quorum ? `none yet: waiting for ${s.witness_quorum} witness cosignature(s)` : "none yet") : `${s.published_size.toLocaleString()} receipts${s.witness_quorum ? `, cosigned by at least ${s.witness_quorum} witness(es)` : ""}`),
+      el("dt", {}, "Published"), el("dd", {}, s.published_size === null ? (s.witness_quorum ? `none yet: waiting for ${counted(s.witness_quorum, "witness cosignature")}` : "none yet") : `${counted(s.published_size, "receipt")}${s.witness_quorum ? `, cosigned by at least ${counted(s.witness_quorum, "witness", "witnesses")}` : ""}`),
       el("dt", {}, "Sealed"), el("dd", {}, s.sealed ? `${s.sealed.size.toLocaleString()} receipts, ${shortStamp(s.sealed.at_ms)} (every ${s.seal_minutes} min: ML-DSA-65 and SLH-DSA too)` : "none yet"),
       el("dt", {}, "Self-verification"), el("dd", {}, chip(s.verification.health), " ",
-        v ? `${v.full ? "full" : "since the last run"}, ${shortStamp(v.at_ms)}: ${v.receipts.toLocaleString()} receipt(s), ${v.checkpoints} checkpoint(s), ${v.signatures} signature(s), ${v.anchors} anchor(s)` : s.verification.every_seconds ? "not run yet" : "off (--verify-every)"),
+        v ? `${v.full ? "full" : "since the last run"}, ${shortStamp(v.at_ms)}: ${counted(v.receipts, "receipt")}, ${counted(v.checkpoints, "checkpoint")}, ${counted(v.signatures, "signature")}, ${counted(v.anchors, "anchor")}` : s.verification.every_seconds ? "not run yet" : "off (--verify-every)"),
       el("dt", {}, "Log key"), el("dd", { class: "mono", title: "Give this to witnesses and auditors (also at /.well-known/alephgrid/log.pub)" }, s.keys.verifier_key),
       el("dt", {}, "Signing keys"), el("dd", { class: "mono" }, `receipts ${s.keys.receipts} · checkpoints ${s.keys.checkpoints} · evidence ${s.keys.evidence} · root ${s.keys.root}`)),
     v && (v.problems.length || v.warnings.length) ? el("div", { class: v.problems.length ? "dialog-error" : "muted", role: v.problems.length ? "alert" : "status" },
@@ -278,7 +278,7 @@ async function render(section: Section, body: HTMLElement): Promise<void> {
       body.replaceChildren(...logSection(s, async () => {
         try {
           const o = await http<Outcome>("POST", "/api/admin/log/verify");
-          toast(o.ok ? "Everything checks out" : `${o.problems.length} problem(s) found`, o.ok ? "success" : "error");
+          toast(o.ok ? "Everything checks out" : `${counted(o.problems.length, "problem")} found`, o.ok ? "success" : "error");
           await render(section, body);
         } catch (e) { toastError(e, body); }
       }));

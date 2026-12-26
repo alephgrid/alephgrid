@@ -71,6 +71,8 @@ test("keyboard focus is visible and Tab can leave the grid", async ({ page }) =>
   await expect(page.locator(".status-dot.status-open")).toBeVisible();
   // Reach the grid with the keyboard from the formula bar.
   await expect(page.getByRole("grid", { name: "Sheet people" })).toHaveAttribute("aria-colcount", "26");
+  // Before the bar has the text of the cell, a Tab in it ends the wait for that.
+  await expect(page.locator(".formula-input")).not.toHaveValue("");
   await page.locator(".formula-input").focus();
   const grid = page.locator(".grid-host");
   // The selection is where the focus shows (DESIGN.md): two pixels of the focus colour, grey while

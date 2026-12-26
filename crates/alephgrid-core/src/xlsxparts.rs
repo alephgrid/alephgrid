@@ -1101,7 +1101,7 @@ impl Reader {
         let mut people = threads::People::default();
         for (at, (name, part)) in package.sheets()?.into_iter().enumerate() {
             // The colour rules of the Table whose records are here.
-            let of_table = |dxfs: &mut Vec<String>| tables.iter().find(|t| t.sheet == name).and_then(|t| Some(crate::xlsxtables::write_rules(t.look.as_ref()?, &t.columns, t.kept, dxfs))).unwrap_or_default();
+            let of_table = |dxfs: &mut Vec<String>| tables.iter().find(|t| t.sheet == name).and_then(|t| Some(crate::xlsxtables::write_rules(t.look.as_ref()?, &t.columns, &t.dates, t.kept, dxfs))).unwrap_or_default();
             let Some(info) = sheets.iter().find(|s| s.name == name) else {
                 let added = of_table(&mut dxfs);
                 if let Some(xml) = package.get(&part).filter(|_| !added.is_empty()) {
@@ -1150,7 +1150,14 @@ impl Reader {
             done.push((part, xml));
         }
         put_sheets(&mut package, done, &dxfs, known.len())?;
+        let mut errors = crate::xlsxerrors::Errors::default();
+        for (_, part) in package.sheets()? {
+            let mended = package.get(&part).and_then(|xml| errors.mend(std::str::from_utf8(xml).ok()?));
+            if let Some(xml) = mended { package.put(&part, xml.into_bytes()); }
+        }
+        notes.extend(errors.notes());
         people.write(&mut package);
+        notes.extend(helper.note());
         helper.write(&mut package)?;
         if let Some(styles) = package.get("xl/styles.xml") {
             let styles = crate::xlsxstyles::write(std::str::from_utf8(styles)?, &self.sheets().border_table());
@@ -1177,15 +1184,6 @@ struct LaterSheet {
     charts: Vec<charts::Filed>,
     threads: Vec<crate::comments::FiledThread>,
     locks: SheetLocks,
-}
-
-impl Reader {
-    /// What an export says about the charts of a sheet, when the file does not hold the tables.
-    pub(crate) fn chart_notes(&self, sheet: u32, name: &str) -> Result<Vec<String>> {
-        let mut notes = Vec::new();
-        self.chart_parts(sheet, name, &[], &mut helper::Helper::new(&[]), &mut notes)?;
-        Ok(notes.into_iter().map(|n| n.replace(", which is not in the file: it shows", ": unless the file includes tables, it shows")).collect())
-    }
 }
 
 impl Workbook {
@@ -1320,7 +1318,7 @@ impl Workbook {
                 }
             }
             if others > 0 {
-                notes.push(format!("{name}: {others} shape(s) of a kind that is not drawn here, or in a group, were left out"));
+                notes.push(format!("{name}: {} of a kind that is not drawn here, or in a group, {} left out", crate::words::counted(others as u64, "shape"), crate::words::either(others as u64, "was", "were")));
             }
             let (threads, more) = threads::read(&package, &part, &people);
             if more { notes.push(format!("{name}: the sheet has more comments than are kept; the first ones were imported")); }
@@ -1349,7 +1347,7 @@ impl Workbook {
         }
         let charts = package.parts.iter().filter(|(n, _)| n.starts_with("xl/charts/chart") && n.ends_with(".xml")).count();
         if charts > seen {
-            notes.push(format!("{} chart(s) of the file stand on no sheet that was read and were left out.", charts - seen));
+            notes.push(format!("{} of the file {} on no sheet that was read and {} left out.", crate::words::counted((charts - seen) as u64, "chart"), crate::words::either((charts - seen) as u64, "stands", "stand"), crate::words::either((charts - seen) as u64, "was", "were")));
         }
         Ok((notes, later))
     }

@@ -65,19 +65,24 @@ export class ChartPanel {
   /** Brings the open panel up to date with the selected chart. */
   private show: (() => void) | null = null;
 
+  /** It closes because its chart is out of view, with the focus elsewhere. */
+  private gone = false;
+
   constructor(private host: ChartPanelHost) {}
 
   open(): void {
     const { right, layer } = this.host;
     if (!layer.selected) return;
-    if (right.openId !== ID) right.open(ID, { title: "Chart", onClose: () => { this.show = null; layer.focus(); } }, (body) => this.render(body));
+    if (right.openId !== ID) right.open(ID, { title: "Chart", onClose: () => { this.show = null; if (!this.gone) layer.focus(); } }, (body) => this.render(body));
     right.el.querySelector<HTMLElement>(".chart-type[aria-checked=true]")?.focus({ preventScroll: true });
   }
 
   /** The selected chart changed, or none is selected any more. */
   sync(): void {
-    if (!this.host.layer.selected) this.host.right.close(ID);
-    else this.show?.();
+    if (this.host.layer.selected) { this.show?.(); return; }
+    // The focus moves only when it was in the panel.
+    this.gone = !this.host.right.el.contains(document.activeElement);
+    try { this.host.right.close(ID); } finally { this.gone = false; }
   }
 
   private render(body: HTMLElement): void {

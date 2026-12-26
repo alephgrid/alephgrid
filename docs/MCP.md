@@ -444,6 +444,11 @@ it.
 ## Getting started and remote clients
 
 - Local, one command: `alephgrid mcp --serve ./data` (stdio; the review page is printed to stderr).
+  The folder keeps one connection for this command. A later session is the same agent: it sees the
+  changes an earlier session left waiting (`list_changesets`). Its token ends with the session. If
+  you revoke the connection, the next session gets a new one, which does not see them. Only one
+  program can use a folder at a time: while the app is open on it, make a connection under
+  *Agent connections* and use `alephgrid mcp --url … --token …`.
 - Remote clients (claude.ai, ChatGPT, others): run with `--public-url https://…`; the server is
   its own OAuth 2.1 authorization server (client ID metadata documents, PKCE, consent page,
   refresh rotation). Metadata: `/.well-known/oauth-authorization-server` and

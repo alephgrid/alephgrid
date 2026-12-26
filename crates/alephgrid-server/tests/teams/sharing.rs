@@ -227,7 +227,10 @@ async fn a_link_opens_one_workbook_as_far_as_it_says() {
         for event in ["share_link_created", "share_link_opened", "share_link_stopped"] {
             assert!(audit.contains(event), "{event}");
         }
-        assert!(!audit.contains(path.rsplit('_').next().unwrap()));
+        // The key may hold underscores itself: the first one ends the id of the link.
+        let key = path.split_once('_').unwrap().1;
+        assert!(key.len() >= 40, "the whole key: {}", key.len());
+        assert!(!audit.contains(key));
         c.close().await;
         e.close().await;
         t.server.stop().await;

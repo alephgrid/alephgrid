@@ -3,7 +3,7 @@
 // the shell, so every control has the same height, icons and surface.
 
 import { icon, type IconName } from "../icons";
-import { closeMenu, el, showMenu, type MenuItem } from "../ui";
+import { carriedOut, closeMenu, el, showMenu, type MenuItem } from "../ui";
 
 interface DropdownOptions {
   /** The control's name; a value button is named "label: value". */
@@ -147,7 +147,7 @@ export function swatchField(o: { label: string; color: string }): SwatchField {
 function swatchPopover(anchor: HTMLButtonElement, o: Omit<SwatchOptions, "icon">, closed: () => void): void {
   closeMenu();
   const now = o.current()?.toUpperCase();
-  const choose = (color: string) => { close(true); o.pick(color); };
+  const choose = (color: string) => { close(true); o.pick(color); carriedOut(anchor); };
   const cells = (o.colors?.map((c) => [c.label, c.value, c.shown]) ?? SWATCHES).map(([name, color, shown = color]) => el("button", { class: "swatch", type: "button", "aria-label": name, title: name,
     "aria-pressed": color.toUpperCase() === now ? "true" : "false", style: `--swatch:${shown}`, onclick: () => choose(color) }));
   const none = o.none === undefined ? null : el("button", { class: "menu-item swatch-none", type: "button", onclick: () => choose("") }, el("span", {}, o.none));

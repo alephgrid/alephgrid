@@ -565,9 +565,9 @@ impl Workbook {
 
     /// Give a table made by the change in progress its sheet.
     pub(crate) fn place_new_table(&mut self, table: &str, source: &TableSource) -> Result<()> {
-        self.place_table_on_new_sheet(table, source)?;
+        // First: in a workbook without sheets, making one gives a reason that helps less.
         self.block_step("it made a table; delete the table instead");
-        Ok(())
+        self.place_table_on_new_sheet(table, source)
     }
 
     /// The same for a step that can take the table back (`tablekeep.rs`).

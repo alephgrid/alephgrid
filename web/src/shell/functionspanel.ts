@@ -151,7 +151,22 @@ export function functionPanel(host: FunctionPanelHost): FunctionPanel {
   };
   const signature = (name: string, args: string[]) => el("span", { class: "fn-sig" }, el("b", {}, name), `(${args.join(", ")})`);
 
+  // A button that is drawn again while it is pressed never gets its click: the list waits.
+  let pressed = false, old = false, over = 0;
+  listView.addEventListener("pointerdown", () => {
+    clearTimeout(over);
+    pressed = true;
+    const free = () => {
+      for (const end of ["pointerup", "pointercancel"]) window.removeEventListener(end, free, true);
+      // The click comes right after the pointer goes up.
+      over = window.setTimeout(() => { pressed = false; if (old) redraw(); });
+    };
+    for (const end of ["pointerup", "pointercancel"]) window.addEventListener(end, free, true);
+  });
+
   const drawList = () => {
+    old = pressed;
+    if (pressed) return;
     const why = blocked();
     const create = el("button", { class: "btn btn-small", type: "button", onclick: () => edit("", drafts.get("") ?? EMPTY) }, icon("plus"), "New function");
     disabledFor(create, viewOnly && VIEW_ONLY, "");

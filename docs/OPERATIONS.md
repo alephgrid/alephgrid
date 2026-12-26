@@ -376,6 +376,16 @@ On the same host or a clean one:
 table and a sheet; back up elsewhere, lose the original, restore into an empty directory, sign
 in and read everything back).
 
+## The time zone of TODAY and NOW
+
+`TODAY()` and `NOW()` are worked out on the server, in one time zone for all its workbooks:
+
+- `--auth local` on your own computer: the zone of the computer. It is read when the server starts.
+- Any other server: UTC. `--time-zone Asia/Kolkata` (or `ALEPHGRID_TIME_ZONE`) sets another one.
+
+The zone is not kept with a workbook. A workbook that moves to another server says the date there. SQL and
+table formulas do not use this zone.
+
 ## Upgrades
 
 1. Make a backup and copy it off the host.
@@ -820,6 +830,10 @@ and BigQuery) needs it too: it is the issuer the source trusts.
   database; it does not spread one workbook over servers.
 - Memory and threads follow `--memory-limit` and `--threads`. Beyond memory, DuckDB spills to
   temporary files on disk.
+- `--temp-budget` (64 GiB by default) bounds those files. Half of it is for uploads; the open
+  workbooks share the other half. Exporting or sorting a very large table can need more: an export of
+  1 billion rows ran out of the default 32 GiB. The message then says so. Start the server with a
+  larger `--temp-budget`, if the disk has the room, or export fewer rows.
 - Memory limits how many workbooks are open at once, not threads. See
   [How many workbooks can be open](#how-many-workbooks-can-be-open).
 - Sheet grids hold up to Excel's size (1,048,576 × 16,384). Tables are bounded by disk.

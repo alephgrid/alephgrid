@@ -37,8 +37,11 @@ test("F.12: a list rule becomes a dropdown and refuses other values; dedupe make
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowRight"); await page.keyboard.press("ArrowRight");
   // Alt+Down lists the allowed values; another one typed is refused.
-  await page.keyboard.press("Alt+ArrowDown");
-  await expect(page.getByRole("option")).toHaveText(["gold", "silver"]);
+  // The rule is read after the sheet is shown; until then the keys open the column's filter.
+  await expect(async () => {
+    await page.keyboard.press("Alt+ArrowDown");
+    try { await expect(page.getByRole("option")).toHaveText(["gold", "silver"], { timeout: 1000 }); } catch (e) { await page.keyboard.press("Escape"); throw e; }
+  }).toPass();
   await page.keyboard.press("Escape");
   await page.keyboard.type("platinum");
   await page.keyboard.press("Enter");
@@ -56,11 +59,13 @@ test("F.13: an XLSX download first says what it leaves out", async ({ page }) =>
   await moreTool(page, "Export");
   await page.getByRole("menuitem", { name: /xlsx/i }).first().click();
   const d = page.getByRole("dialog", { name: "Export Excel workbook (.xlsx)" });
-  const notes = d.getByRole("list", { name: "Left out of this file" });
+  const notes = d.getByRole("list", { name: "Changed in Excel" });
   await expect(notes).toContainText("Report!A1: the table formula =SUM(orders[amount]) is exported as its value \"100\"");
-  await expect(notes).toContainText("1 table(s) are in the file only when you include tables");
+  await expect(notes).toContainText("1 table becomes a sheet of its own");
   // Sheets only: the table stays out of the file.
   await choose(d.getByLabel("Include"), "Sheets only");
+  await expect(d.getByRole("list", { name: "Left out" })).toContainText("1 table: orders");
+  await expect(notes).not.toContainText("becomes a sheet");
   const download = page.waitForEvent("download");
   await d.getByRole("button", { name: "Export", exact: true }).click();
   expect((await download).suggestedFilename()).toBe("Compat.xlsx");
