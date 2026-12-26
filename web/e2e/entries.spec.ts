@@ -360,14 +360,18 @@ for (const where of ["an ordinary sheet", "a table"]) test(`Escape leaves the me
   }
 });
 
-test("an entry begun before a table's rows were there is kept, not sent, when a row was deleted meanwhile", async ({ page }) => {
+for (const seen of [false, true]) test(`an entry begun before a table's rows were there, when a row was deleted meanwhile, is ${seen ? "in the record that was shown there before" : "kept, not sent, in a sheet never shown before"}`, async ({ page }) => {
   const { ws, line } = await start(page, "Calc");
-  await ws.call("create_table_from_query", { name: "trips", sql: "SELECT i::INTEGER AS id, 'old' || i AS city FROM range(1, 9) r(i) ORDER BY i" });
-  await tab(page, "trips").click();
-  await goToCell(page, "B3");
-  await expect(bar(page)).toHaveValue("old2");
-  await tab(page, "Calc").click();
-  await expect(open(page)).toHaveText("Calc");
+  await ws.call("create_table_from_query", { name: "trips", sql: "SELECT 'old' || i AS city FROM range(1, 9) r(i) ORDER BY i" });
+  await expect(tab(page, "trips")).toBeVisible();
+  if (seen) {
+    await tab(page, "trips").click();
+    await expect(bar(page)).toHaveValue("old1");
+    await page.keyboard.press("ArrowDown");
+    await expect(bar(page)).toHaveValue("old2");
+    await tab(page, "Calc").click();
+    await expect(open(page)).toHaveText("Calc");
+  }
   line.hold = "sheet_table_fetch";
   await tab(page, "trips").click();
   await page.keyboard.type("mine");
@@ -375,11 +379,75 @@ test("an entry begun before a table's rows were there is kept, not sent, when a 
   await ws.call("delete_rows", { view_id: view.view_id, start: 0, count: 1 });
   line.release();
   // The rows are here, as they stand now.
-  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /old3/);
+  await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", seen ? /old3/ : /old2/);
   await page.keyboard.press("Enter");
-  await expect(note(page)).toContainText("“mine”");
-  const { rows } = await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 10, column_start: 1, column_count: 1 });
-  expect(rows.map((x) => x[0])).not.toContain("mine");
+  const cities = async () => (await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 10, column_start: 0, column_count: 1 })).rows.map((x) => x[0]);
+  if (seen) await expect.poll(async () => (await cities()).slice(0, 3)).toEqual(["mine", "old3", "old4"]);
+  else {
+    await expect(note(page)).toContainText("“mine”");
+    expect(await cities()).not.toContain("mine");
+  }
+});
+
+for (const ms of [0, 300]) for (const when of ["before the sheet is opened again", "just after"]) for (const what of ["changes the cell", "deletes the row above"]) {
+  test(`a word typed over a table's cell before its rows are read never goes over the change of somebody who ${what} ${when} (answers ${ms} ms late)`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc");
+    await ws.call("create_table_from_query", { name: "towns", sql: "SELECT * FROM (VALUES (1, 'oslo'), (2, 'rome'), (3, 'bern')) t(id, city) ORDER BY id" });
+    const view = await ws.call("open_view", { spec: { table: "towns", sort: [], filters: [] } });
+    const byId = async () => (await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 5, column_start: 0, column_count: 2 })).rows.map((x) => x.join(" "));
+    await tab(page, "towns").click();
+    await goToCell(page, "B3");
+    await expect(bar(page)).toHaveValue("rome");
+    await tab(page, "Calc").click();
+    await expect(open(page)).toHaveText("Calc");
+    line.ms = ms;
+    // The rows stay away until the word is typed.
+    line.hold = "sheet_table_fetch";
+    const theirs = () => what === "changes the cell" ? ws.call("edit", { view_id: view.view_id, edits: [{ row: 1, column: "city", value: "theirs" }] }) : ws.call("delete_rows", { view_id: view.view_id, start: 0, count: 1 });
+    if (when !== "just after") await theirs();
+    await tab(page, "towns").click();
+    if (when === "just after") await theirs();
+    await page.keyboard.type("new", { delay: 40 });
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(500);
+    line.release();
+    line.ms = 0;
+    if (what === "changes the cell") {
+      await expect(errors(page)).toContainText("omeone else changed");
+      expect(await byId()).toEqual(["1 oslo", "2 theirs", "3 bern"]);
+    } else {
+      // In the record it was typed over, or kept and told; never in the next one.
+      await expect.poll(async () => (await byId()).includes("2 new") || await note(page).isVisible()).toBe(true);
+      expect(await byId()).toContain("3 bern");
+      expect(await byId()).toHaveLength(2);
+    }
+  });
+}
+
+test("a word typed over a cell that nobody else changed is saved, though the sheet was left and its rows are not read", async ({ page }) => {
+  const { line, cities } = await trips(page);
+  // One's own entry, saved before the sheet is left, and an undo in between.
+  await page.keyboard.type("mine");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(cities).toEqual(["mine", "x"]);
+  for (const [i, word] of ["one", "two"].entries()) {
+    await tab(page, "Calc").click();
+    await expect(open(page)).toHaveText("Calc");
+    if (!i) { await page.keyboard.press("ControlOrMeta+z"); await expect.poll(cities).toEqual(["old", "x"]); }
+    line.hold = "sheet_table_fetch";
+    await tab(page, "trips").click();
+    await page.keyboard.type(word);
+    await page.keyboard.press("Enter");
+    await page.waitForTimeout(200);
+    line.release();
+    await expect.poll(cities).toEqual([word, "x"]);
+    await expect(at(page)).toHaveText("B3");
+    await page.keyboard.press("ArrowUp");
+    await expect(bar(page)).toHaveValue(word);
+  }
+  await expect(errors(page)).toHaveCount(0);
+  await expect(note(page)).toBeHidden();
 });
 
 test("an entry still being saved is edited before the rows of its table are there", async ({ page }) => {

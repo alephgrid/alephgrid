@@ -128,6 +128,8 @@ const SHEET_NAME_MAX = 31;
 const MAX_COPY_CELLS = 100_000;
 const ROWS_MOVED = "The rows changed while you were working; they are being refreshed. Try again in a moment.";
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
+/** Cells of a table by row and column name, with the record each one belongs to. */
+type ShownCells = Map<string, { record: number; value: CellValue }>;
 const KEEPING = "What you type is entered when the rows are there…";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
 const ROW_LOST = "the row typed above it was not saved.";
@@ -3098,13 +3100,37 @@ export class WorkbookScreen {
   /** Where the person was in each sheet, by its id, while the workbook is open. */
   private sheetPlaces = new Map<number, GridPlace>();
 
+  /** The cells of tables around the selected one as a sheet showed them when it was left: by sheet and
+   *  table. Until the rows of the sheet are read again, what is typed over one of them is for that
+   *  record and that value; a change by somebody else in between is a conflict. */
+  private leftShown = new Map<number, Map<string, ShownCells>>();
+  private shownBefore = new WeakMap<TableArea, ShownCells>();
+  private remember(id: number): void {
+    const { r, c } = this.grid.active, all = new Map<string, ShownCells>();
+    for (const area of this.model.tables) {
+      if (area.generation === undefined) { const before = this.shownBefore.get(area); if (before) all.set(area.name, before); continue; }
+      const cells: ShownCells = new Map();
+      for (let i = Math.max(1, r - 1); i <= Math.min(area.lastRow, r + 20); i++) for (let j = Math.max(area.c0, c - 5); j <= Math.min(area.c1, c + 5); j++) {
+        const record = area.record(i - 1), value = area.value(i, j);
+        // An entry of ours that is not read back is written in another way than the server has it.
+        if (record !== undefined && value !== undefined && !this.model.last(i, j)) cells.set(`${i} ${area.column(j)!.name}`, { record, value });
+      }
+      all.set(area.name, cells);
+    }
+    this.leftShown.set(id, all);
+  }
+  /** What a cell of a table showed before its sheet was opened again, while its rows are not read. */
+  private before(area: TableArea, r: number, c: number): { record: number; value: CellValue } | undefined {
+    return area.generation === undefined && area.record(r - 1) === undefined ? this.shownBefore.get(area)?.get(`${r} ${area.column(c)?.name}`) : undefined;
+  }
+
   private showSheet(index: number): boolean {
     const info = this.sheets.find((s) => s.index === index);
     if (!info) return false;
     // Keys that wait for a cell of this sheet (after Mod+arrow) are not for the next one.
     const late = this.grid.stopWaiting();
     if (late) toast(`“${late}” was not entered: another sheet was opened before its cell was found.`, "error", 15_000);
-    if (this.active) this.sheetPlaces.set(this.active.id, this.grid.place());
+    if (this.active) { this.sheetPlaces.set(this.active.id, this.grid.place()); this.remember(this.active.id); }
     this.gridWrap.querySelector(".empty")?.remove();
     closeFilterPopup();
     this.look.leave();
@@ -3121,6 +3147,7 @@ export class WorkbookScreen {
     this.checks?.soon(0);
     this.commentCells.clear();
     this.applySheet(info, true);
+    for (const area of this.model.tables) { const left = this.leftShown.get(info.id)?.get(area.name); if (left) this.shownBefore.set(area, left); }
     this.renderTabs();
     this.showAgentMarks();
     if (this.painter.on) this.painter.show();
@@ -3737,7 +3764,11 @@ export class WorkbookScreen {
 
   /** What an edit of the cell that begins now is checked against; undefined while that is not known
    *  (see `GridEdit.over`): then it is settled when the edit is sent. */
-  private baseOf(r: number, c: number): CellValue | undefined { return this.overWhat(r, c) ? undefined : this.model.base(r, c); }
+  private baseOf(r: number, c: number): CellValue | undefined {
+    if (this.overWhat(r, c)) return undefined;
+    const area = this.model.at(c), base = this.model.base(r, c);
+    return base === undefined && area ? this.before(area, r, c)?.value : base;
+  }
   /** The latest change of ours in the cell that is still on its way. */
   private overWhat(r: number, c: number): GridEdit["over"] {
     const last = [this.model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
@@ -3858,7 +3889,7 @@ export class WorkbookScreen {
   private began(r: number, c: number): Began {
     const area = this.model.at(c), lay = this.lay(this.active!.id, r);
     if (!area) return { lay };
-    const record = area.isRecord(r) ? area.record(r - 1) : undefined;
+    const record = area.isRecord(r) ? area.record(r - 1) ?? (this.overWhat(r, c) ? undefined : this.before(area, r, c)?.record) : undefined;
     const added = r > area.lastRow ? this.newRows(area).find((e) => e.r === r)?.added ?? {} : undefined;
     return { lay, table: area.name, column: area.column(c)?.name, record, generation: area.generation, order: area.order, added };
   }
@@ -3872,7 +3903,12 @@ export class WorkbookScreen {
     if (!area || j < 0) return null;
     const c = area.c0 + j, { added } = began, record = began.record ?? added?.record;
     if (e.r === 0) return { ...e, c };
-    if (record !== undefined) { const r = this.rowOf(area, record, e.r); return r === undefined ? null : { ...e, r, c, record }; }
+    if (record !== undefined) {
+      const r = this.rowOf(area, record, e.r);
+      if (r !== undefined) return { ...e, r, c, record };
+      // It was shown before the sheet was opened, and the rows are still not read: the record is named.
+      return area.record(e.r - 1) === undefined && began.generation === undefined && began.order === area.order ? { ...e, c, record } : null;
+    }
     if (!added) return (began.generation === undefined ? began.order === area.order : began.generation === area.generation) ? { ...e, c } : null;
     if (added.refused || !area.canAppend) return null;
     return { ...e, c, added, r: this.newRows(area).find((x) => x.added === added)?.r ?? this.rowsEnd(area) + 1 };
@@ -4243,6 +4279,8 @@ export class WorkbookScreen {
     const which = this.flipped = ++this.flips;
     this.flippedAt = nextTurn();
     this.ourTurn = Infinity;
+    // It can change a sheet that is not open.
+    this.leftShown.clear();
     // After any edit still being sent, whichever kind it is. It can bring back or take away rows.
     await this.rearranging(async () => { await this.inTableOrder(() => this.inSheetOrder(async () => {
       try {
