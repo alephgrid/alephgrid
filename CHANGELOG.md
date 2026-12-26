@@ -384,6 +384,14 @@ review did not cover the whole code.
   cell. The button kept the keyboard: the text was lost, and Enter pressed the button again. With the
   keys you stay on the toolbar, and Escape still leads from a menu back to its button.
 - A word typed right after a sort or a filter chosen at a column's name no longer renames the column.
+- What you type right after you insert, delete, hide, sort, filter or group rows or columns, or undo, waits
+  until the rows are there. Then it goes into the cell that is selected. Before, it could replace a value in
+  the old row, get lost under the next word, or be refused as changed by somebody else.
+- A sort of ordinary cells leaves your selection as it was. The whole block was selected, and the next word
+  replaced its first cell.
+- What you type over a cell of a table right after you open its sheet no longer replaces a change that somebody
+  else just made, and does not go into the next record.
+- A field that you tick in the panel of a pivot table keeps its tick while the change is being made.
 - *Correct* in the note of an entry whose rows or columns moved shows the cell first and changes nothing. You
   select the right cell, and put the text there.
 - Rows typed quickly under the last row of a table are all added, in order. The second and third were lost.
