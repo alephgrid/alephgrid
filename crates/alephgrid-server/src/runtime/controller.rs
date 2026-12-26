@@ -336,8 +336,8 @@ impl Controller {
         if let Some(max) = adm.open_workbooks {
             if live.len() as u64 >= max {
                 return Err(quota(format!(
-                    "this space already has {} workbook(s) open, its limit; close one (it closes by itself when idle) or ask an admin to raise it",
-                    live.len()
+                    "this space already has {} open, its limit; close one (it closes by itself when idle) or ask an admin to raise it",
+                    alephgrid_core::words::counted(live.len() as u64, "workbook")
                 )));
             }
         }

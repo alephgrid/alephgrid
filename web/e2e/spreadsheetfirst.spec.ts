@@ -50,7 +50,7 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
   await page.goto(server.url);
   await page.getByRole("button", { name: "New workbook" }).click();
   await page.getByRole("dialog", { name: "New workbook" }).getByRole("button", { name: "Create" }).click();
-  await expect(page.getByRole("tab", { name: /Sheet 1/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: /Sheet1/ })).toHaveAttribute("aria-selected", "true");
   await noSql(page);
   const wb = new URL(page.url()).pathname.split("/")[2];
 
@@ -63,7 +63,7 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
   await noSql(page);
 
   // Back to the sheet: customer ids typed in, lookup and total typed into cells.
-  await page.getByRole("tab", { name: /Sheet 1/ }).click();
+  await page.getByRole("tab", { name: /Sheet1/ }).click();
   await typeAt(page, "A1", "Customer");
   await typeAt(page, "B1", "Region");
   await typeAt(page, "C1", "Total");
@@ -109,7 +109,7 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
 
   const ws = await server.connect(wb);
   const sheets = await ws.call("sheets", {});
-  const sheet = sheets.find((s: { name: string }) => s.name === "Sheet 1").index;
+  const sheet = sheets.find((s: { name: string }) => s.name === "Sheet1").index;
   {
     // Copy A1:C4 and paste at E1 with the keyboard: formulas follow (=SUMIFS(…,E2)). The
     // paste is a script-made paste event whose data rides on its `clipboardData` property
@@ -143,7 +143,7 @@ test("U.T07: a business user works in a sheet with SQL closed, without formula d
 
   // Everything is still there after a reload.
   await page.reload();
-  await page.getByRole("tab", { name: /Sheet 1/ }).click();
+  await page.getByRole("tab", { name: /Sheet1/ }).click();
   await expect.poll(() => cellText(page, "C2")).toContain("125");
   await expect.poll(() => cellText(page, "B3")).toContain("East");
   await expect.poll(() => cellText(page, "G4")).toContain("10");

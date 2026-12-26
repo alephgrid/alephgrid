@@ -69,7 +69,7 @@ test("a stale edit of the same cell is refused and can be overwritten; other cel
   // B starts editing "a"; A saves another value there first.
   await goTo(b, 1, 1);
   await b.keyboard.press("Enter");
-  await expect(b.getByRole("textbox", { name: "Edit cell" })).toHaveValue("a");
+  await expect(b.getByRole("combobox", { name: "Edit cell" })).toHaveValue("a");
   await typeInto(a, 1, 1, "from A");
   await expect.poll(() => stored(wb, 1)).toBe("from A");
   // B finishes (the editor's text is selected, so typing replaces it): refused, and B now

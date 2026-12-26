@@ -121,7 +121,7 @@ test("a new sheet does not open over the tab that was pressed while it was made"
   await page.getByRole("tab", { name: "pets", exact: true }).click();
   answers.release();
   await page.waitForTimeout(500);
-  await expect(page.getByRole("tab", { name: "Sheet 3", exact: true })).toBeVisible();
+  await expect(page.getByRole("tab", { name: "Sheet1", exact: true })).toBeVisible();
   await expect(page.getByRole("tab", { name: "pets", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.locator(".footer .row-count-text")).toHaveText("2 rows");
   ws.close();
@@ -145,6 +145,21 @@ test("a summary beside a table is not written on the sheet opened while it was c
   expect(answers.sent).not.toContain("sheet_place_summary");
   const notes = await ws.call("sheet_fetch", { sheet: 1, row_start: 0, row_count: 10, column_count: 20 });
   expect(notes.rows.flat().filter((c: unknown[] | null) => c?.[0])).toEqual([]);
+  ws.close();
+});
+
+test("a tab held down opens, also when the tabs change before it is let go", async ({ page }) => {
+  const wb = await server.createWorkbook("Held"), ws = await server.connect(wb);
+  for (const name of ["people", "pets"]) await ws.call("create_table_from_query", { name, sql: "SELECT 1 AS a" });
+  await page.goto(`${server.url}/w/${wb}`);
+  const pets = page.getByRole("tab", { name: "pets", exact: true });
+  await pets.hover();
+  await page.mouse.down();
+  await ws.call("sheet_create", { name: "Late" });
+  await page.waitForTimeout(700);
+  await page.mouse.up();
+  await expect(pets).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("tab", { name: "Late", exact: true })).toBeVisible();
   ws.close();
 });
 

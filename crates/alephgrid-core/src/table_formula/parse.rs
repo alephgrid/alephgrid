@@ -867,7 +867,7 @@ impl Parser<'_> {
                     self.advance()?;
                     return Ok(Expr { kind: ExprKind::Call { name: name.to_uppercase(), args }, span: Span { start: name_span.start, end } });
                 }
-                Tok::End => return err(format!("{name}( has no closing )"), name_span.start, self.span.start),
+                Tok::End => return err(format!("{name}( has no closing )"), self.span.start, self.span.end),
                 _ => return err("expected , or )", self.span.start, self.span.end),
             }
         }
@@ -1075,6 +1075,7 @@ mod tests {
         assert!(e("=SUM(1;2)").message.contains("commas"));
         assert!(e("=").message.contains("empty"));
         assert!(e("=SUM(1,2").message.contains("no closing )"));
+        assert_eq!(e("=SUM(1,2").span.start, 8, "where the bracket belongs");
         assert_eq!(e("=(1+2").span.start, 5);
         assert_eq!(e("=#BOGUS").span.start, 1);
     }

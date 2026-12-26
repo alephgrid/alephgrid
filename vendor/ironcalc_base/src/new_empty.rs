@@ -59,8 +59,10 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// An id no sheet has or had (Alephgrid patch): the id of a deleted sheet is not given
+    /// again, as the host keeps things by it.
     pub fn get_new_sheet_id(&self) -> u32 {
-        let mut index = 1;
+        let mut index = self.sheet_ids_used.max(1);
         let worksheets = &self.workbook.worksheets;
         for worksheet in worksheets {
             index = index.max(worksheet.sheet_id);
@@ -524,7 +526,8 @@ impl<'a> Model<'a> {
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
         };
-        self.workbook.worksheets.remove(sheet_index as usize);
+        let removed = self.workbook.worksheets.remove(sheet_index as usize);
+        self.sheet_ids_used = self.sheet_ids_used.max(removed.sheet_id);
         self.reset_parsed_structures();
         Ok(())
     }
@@ -661,6 +664,7 @@ impl<'a> Model<'a> {
             pivots: None,
             hidden_formulas: Vec::new(),
             guarded_columns: Vec::new(),
+            sheet_ids_used: 0,
             place_only: false,
             parsed_defined_names: HashMap::new(),
             parser,

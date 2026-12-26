@@ -23,6 +23,26 @@ fn test_general() {
     assert_eq!(format_number(7.0, "General", locale).text, "7");
 }
 
+/// Alephgrid patch: a number without a format shows at most ten digits.
+#[test]
+fn general_shows_at_most_ten_digits() {
+    let locale = get_default_locale();
+    for (value, want) in [
+        (62_666_510.429_999_69, "62666510.43"),
+        (-62_666_510.429_999_69, "-62666510.43"),
+        (0.1 + 0.2, "0.3"),
+        (1.0 / 3.0, "0.333333333"),
+        (100.0 / 3.0, "33.33333333"),
+        (1_234_567.891_234, "1234567.891"),
+        (12_345_678_900.0, "12345678900"),
+        (12_345_678_900.6, "12345678901"),
+        (100.0, "100"),
+        (99_999_999.999_9, "100000000"),
+    ] {
+        assert_eq!(format_number(value, "General", locale).text, want);
+    }
+}
+
 #[test]
 fn simple_test_comma() {
     let locale = get_default_locale();

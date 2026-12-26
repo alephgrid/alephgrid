@@ -15,7 +15,7 @@ async function setUp(page: Page) {
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".grid-host")).toBeVisible();
   await goToCell(page, "B1");
-  const bar = page.getByRole("textbox", { name: "Cell value or formula" });
+  const bar = page.getByRole("combobox", { name: "Cell value or formula" });
   await expect(bar).toHaveValue("=A1*10");
   return { ws, sheet, bar, shown: async (row: number, column: number) => (await ws.call("sheet_fetch", { sheet, row_start: row, row_count: 1, column_count: column + 1 })).rows[0][column]?.[0] };
 }

@@ -5,6 +5,7 @@
 
 import type { Rpc } from "./api";
 import { busy, el, isBusy, markInvalid, toast } from "./ui";
+import { counted } from "./format";
 import { icon } from "./icons";
 import { drawChart, resultTable } from "./analysis";
 import type {
@@ -412,7 +413,7 @@ export class AnalyzePane {
       : undefined;
     const chartEl = el("div", { class: "analysis-chart", role: "figure", "aria-label": "Analysis chart" });
     if (this.chart && (spec.kind === "summary" || spec.kind === "report")) drawChart(chartEl, spec, data, this.chartKind);
-    const summary = `${data.result.rows.length} rows · revision ${data.result.revision}${data.result.truncated ? " · more results exist" : ""}`;
+    const summary = `${counted(data.result.rows.length, "row")} · revision ${data.result.revision}${data.result.truncated ? " · more results exist" : ""}`;
     this.resultsEl.replaceChildren(
       el("h2", {}, this.name || "Analysis"),
       el("p", { class: "analyze-status" }, summary),

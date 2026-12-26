@@ -2,7 +2,7 @@
 // status row says that results may be out of date. The options are the workbook's: everyone has them.
 import type { Rpc } from "./api";
 import type { BookLinks, CalculationState } from "./protocol";
-import { columnLetter } from "./format";
+import { columnLetter, formatCount } from "./format";
 import { dialogParts, el, formErrors, openModal, toast, toastError, type MenuItem } from "./ui";
 
 export interface CalculationHost {
@@ -153,7 +153,7 @@ export class CalculationControl {
       error.textContent = "";
       try {
         const n = await this.host.rpc.call("book_links_break", book === undefined ? {} : { book });
-        toast(`${n === 1 ? "1 cell is" : `${n} cells are`} now an ordinary value. Undo brings the link back.`, "success");
+        toast(`${n === 1 ? "1 cell is" : `${formatCount(n)} cells are`} now an ordinary value. Undo brings the link back.`, "success");
         found = await read();
         paint();
         close.focus();
@@ -167,7 +167,7 @@ export class CalculationControl {
         ...books.map((book) => {
           const cells = found.links.filter((l) => l.books.includes(book));
           return el("section", { class: "book-link", "aria-label": book },
-            el("header", {}, el("h3", {}, book), el("span", {}, cells.length === 1 ? "1 cell" : `${cells.length} cells`),
+            el("header", {}, el("h3", {}, book), el("span", {}, cells.length === 1 ? "1 cell" : `${formatCount(cells.length)} cells`),
               locked ? null : el("button", { class: "btn btn-small", type: "button", onclick: () => void drop(book) }, "Break links")),
             el("div", { class: "book-link-cells", role: "table", "aria-label": `Cells that read ${book}` },
               ...cells.slice(0, 200).map((l) => el("div", { role: "row" },
@@ -175,7 +175,7 @@ export class CalculationControl {
                 el("code", { role: "cell", title: l.formula }, l.formula), el("span", { role: "cell", class: "book-link-value", title: l.value }, l.value || "Empty"))),
               cells.length > 200 ? el("p", { class: "dialog-note" }, `And ${cells.length - 200} more.`) : null));
         }),
-        found.count > found.links.length ? el("p", { class: "dialog-note" }, `${found.count} cells in all; the first ${found.links.length} are listed.`) : null,
+        found.count > found.links.length ? el("p", { class: "dialog-note" }, `${formatCount(found.count)} cells in all; the first ${formatCount(found.links.length)} are listed.`) : null,
       ].filter((n) => n !== null) : [el("p", { class: "dialog-note" }, "No cell has a value from another workbook. When an imported file reads other workbooks, those cells are listed here.")]));
     };
     const dialog = el("div", { class: "dialog sheet-dialog book-links-dialog" }, ...dialogParts("Links to other workbooks", [body, error], [all, close], () => modal.close()));

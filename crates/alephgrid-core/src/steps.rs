@@ -1477,7 +1477,11 @@ impl Workbook {
                     |r| r.get(0),
                 )?;
                 if lost > 0 {
-                    bail!(Conflict::values(format!("{what}: {lost} row(s) that had a value in {name:?} were deleted since; undo that first")));
+                    bail!(Conflict::values(format!(
+                        "{what}: {} that had a value in {name:?} {} deleted since; undo that first",
+                        crate::words::counted(lost as u64, "row"),
+                        crate::words::either(lost as u64, "was", "were")
+                    )));
                 }
                 self.conn.execute_batch(&format!("UPDATE main.{t} SET {c} = k.v FROM main.{copy} k WHERE k.{ID} = main.{t}.{ID};"))?;
             }

@@ -213,7 +213,8 @@ const label = (l: string) => l.replace(/^✓ /, "").replace(/^Freeze (columns|ro
 CHANGES.add("Freeze columns").add("Freeze rows");
 
 test("U.T05: every visible menu and toolbar command works or says why; tools leave the workbook unchanged", async ({ page }) => {
-  test.setTimeout(240_000);
+  // It runs some 150 commands and waits after each one: 3 to 4 minutes, more on a slow machine.
+  test.setTimeout(480_000);
   const wb = await server.createWorkbook("Inventory"), ws = await server.connect(wb);
   await ws.call("create_table_from_query", { name: "t", sql: "SELECT * FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) v(x, y)" });
   await ws.call("sheet_create", { name: "S" });

@@ -18,6 +18,8 @@ interface PivotPanelHost {
   /** The pivot as the server has it now. */
   changed(p: PlacedPivot): Promise<void>;
   refresh(p: PlacedPivot): Promise<void>;
+  /** Let a person choose what the pivot reads instead of a source that is gone. */
+  source(p: PlacedPivot): Promise<void>;
   move(p: PlacedPivot): Promise<void>;
   remove(p: PlacedPivot): Promise<void>;
   leave(): void;
@@ -52,9 +54,15 @@ type Entry = PivotField | PivotValue;
 export class PivotPanel {
   /** The pivot whose fields are open. */
   shown: string | null = null;
+  /** The pivots whose fields a person closed: selecting a cell of one does not open them again. */
+  readonly dismissed = new Set<string>();
+  /** The panel closes because its pivot is gone, or another sheet is open. */
+  private leaving = false;
   private columns: PivotColumn[] = [];
   private body: HTMLElement | null = null;
   private problem = "";
+  /** Why nothing can be read from the source any more: it was deleted. */
+  private gone = "";
   private find = "";
   private saving: Promise<void> = Promise.resolve();
   private drawn = "";
@@ -67,11 +75,13 @@ export class PivotPanel {
     const { right } = this.host;
     this.entering = enter;
     this.shown = p.id;
+    this.dismissed.delete(p.id);
     this.problem = "";
     if (right.openId !== ID) {
-      right.open(ID, { title: "Pivot table fields", onClose: (replaced) => { this.shown = null; this.body = null; if (!replaced) this.host.leave(); } }, (body) => { this.body = body; });
+      right.open(ID, { title: "Pivot table fields", onClose: (replaced) => { if (this.shown && !replaced && !this.leaving) this.dismissed.add(this.shown); this.shown = null; this.body = null; if (!replaced) this.host.leave(); } }, (body) => { this.body = body; });
     }
     this.columns = [];
+    this.gone = "";
     void this.read(p);
   }
 
@@ -79,13 +89,19 @@ export class PivotPanel {
   sync(): void {
     if (!this.shown) return;
     const p = this.host.find(this.shown);
-    if (!p) { this.host.right.close(ID); return; }
+    if (!p) { this.leaving = true; try { this.host.right.close(ID); } finally { this.leaving = false; } return; }
     if (JSON.stringify(p) !== this.drawn) void this.read(p);
   }
 
   private async read(p: PlacedPivot): Promise<void> {
     this.draw(p);
-    try { this.columns = await this.host.rpc.call("pivot_columns", { source: p.spec.source }); } catch (e) { this.columns = []; this.problem = (e as Error).message; }
+    let gone = "";
+    try { this.columns = await this.host.rpc.call("pivot_columns", { source: p.spec.source }); } catch (e) {
+      const { message } = e as Error;
+      this.columns = [];
+      if (/ (was|were) deleted$/.test(message)) gone = message; else this.problem = message;
+    }
+    this.gone = gone;
     const now = this.shown === p.id && this.host.find(p.id);
     if (now) this.draw(now);
   }
@@ -147,6 +163,8 @@ export class PivotPanel {
     const off = !this.host.canEdit(), spec = p.spec;
     const focused = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>("[data-key]"), key = focused && body.contains(focused) ? focused.dataset.key : undefined, scroll = body.scrollTop, listed = body.querySelector(".pivot-fields")?.scrollTop ?? 0;
     const uses = (name: string) => PLACES.filter(({ place }) => (spec[place] as { column?: string }[]).some((f) => f.column === name));
+
+    if (this.gone) { this.drawGone(body, p, off); return; }
 
     const status = el("div", { class: "side-status", role: "status" });
     const trouble = this.problem || (p.problem ? `This is an earlier result: ${p.problem}` : "");
@@ -212,6 +230,18 @@ export class PivotPanel {
     if (key) body.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
     else if (this.entering && this.columns.length) (search ?? body.querySelector<HTMLElement>(".pivot-field"))?.focus({ preventScroll: true });
     if (this.columns.length) this.entering = false;
+  }
+
+  /** The source is gone: the numbers stay, and there are two ways on. */
+  private drawGone(body: HTMLElement, p: PlacedPivot, off: boolean): void {
+    const act = (label: string, cls: string, run: () => Promise<void>) => el("button", { class: cls, type: "button", disabled: off, "data-key": label, onclick: () => void run() }, label);
+    const { source } = p.spec;
+    body.classList.add("side-form");
+    body.replaceChildren(el("div", { class: "side-status", role: "status" }, el("div", { class: "pivot-stale" }, icon("clock"),
+      el("p", {}, el("strong", {}, source.from === "table" ? `The table “${source.table}” was deleted` : "The cells it reads were deleted"), "The pivot table shows its last numbers and cannot be refreshed."),
+      act("Choose another source…", "btn btn-primary", () => this.host.source(p)), act("Delete pivot table…", "btn", () => this.host.remove(p)))));
+    if (this.entering) body.querySelector<HTMLElement>("button")?.focus({ preventScroll: true });
+    this.entering = false;
   }
 
   private refreshButton(p: PlacedPivot, cls: string, key: string): HTMLButtonElement {
