@@ -53,6 +53,8 @@ export interface CellToolsHost {
   /** Why this person cannot change the workbook, or false. */
   locked(): false | string;
   refresh(): Promise<void>;
+  /** Do what moves rows or columns: what is typed meanwhile waits for it. */
+  rearranging<T>(work: () => Promise<T>): Promise<T>;
   conflict(e: unknown): Promise<void>;
   kept(): MaterializedTable[];
   /** What is being done, in the status row; null when it is over. */
@@ -141,7 +143,7 @@ export class CellTools {
         if ((e as { code?: string }).code === "conflict") { await host.conflict(e); return null; }
         return (e as Error).message;
       }
-      await host.refresh();
+      void host.rearranging(() => host.refresh());
       host.focus();
       return null;
     };
@@ -203,7 +205,7 @@ export class CellTools {
         if (layout === null) return "The sheet changed meanwhile. Look at it and try again.";
         try { await host.rpc.call("sheet_sort", { sheet, area, by, header, layout }); } catch (e) { return (e as Error).message; }
         this.last = { sheet, key, by, header };
-        await host.refresh();
+        void host.rearranging(() => host.refresh());
         host.focus();
         return null;
       },
@@ -221,10 +223,10 @@ export class CellTools {
       sort: async (last) => {
         const layout = host.layout(at.sheet, at.area.row, at.area.row + at.area.rows - 1);
         if (layout === null) return;
-        try {
+        await host.rearranging(async () => { try {
           await host.rpc.call("sheet_sort", { sheet: at.sheet, area: at.area, header: at.header, layout, by: [{ column: at.column - at.area.column, on, desc: last, ...(color ? { color } : {}) }] });
           await host.refresh();
-        } catch (e) { await host.conflict(e); }
+        } catch (e) { await host.conflict(e); } });
       },
     });
     return [...found.fill.map(choice("fill")), ...found.text.map(choice("text"))];

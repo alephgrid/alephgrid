@@ -153,7 +153,14 @@ export interface Began {
   table?: string; column?: string; record?: number; generation?: number; order?: string; added?: NewRow;
 }
 
+/** A key that writes a character. With AltGr some are written while Ctrl counts as down. */
+const prints = (e: KeyboardEvent) => e.key.length === 1 && ((!e.metaKey && !e.ctrlKey) || e.getModifierState("AltGraph"));
+
 export interface GridHandlers {
+  /** Typed keys wait for rows that are being moved, or do not any more (see `holdKeys`). */
+  keeping?(on: boolean): void;
+  /** What was typed meanwhile is entered nowhere. */
+  notEntered?(text: string): void;
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
   follow?(cell: Cell): boolean;
   referencePick?(range: Range, phase: "start" | "move" | "end"): boolean;
@@ -438,7 +445,8 @@ export class Grid {
         e.preventDefault();
         // A jump or a select-all under way moves the active cell first.
         const paste = () => this.handlers.paste(this.active, text, html || undefined);
-        if (this.waiting()) void this.jumping!.then((landed) => { if (landed) paste(); }); else paste();
+        if (this.holds.size) this.hold(() => { if (this.editing) this.typeOn(text); else paste(); });
+        else if (this.waiting()) void this.jumping!.then((landed) => { if (landed) paste(); }); else paste();
       }
     }, { signal });
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
@@ -464,6 +472,7 @@ export class Grid {
     this.themeObserver.disconnect();
     cancelAnimationFrame(this.frame);
     clearTimeout(this.announceTimer);
+    clearTimeout(this.keptTimer);
     this.announcer.remove();
     this.editing = null;
     this.host.remove();
@@ -1464,6 +1473,8 @@ export class Grid {
     // Let clicks on the native scrollbar through.
     if (e.offsetX > this.scroller.clientWidth || e.offsetY > this.scroller.clientHeight) return;
     e.preventDefault();
+    // What waits was typed for the cell that was selected, not for the one that is pressed now.
+    this.dropKept();
     this.referencePicked = false;
     const { x, y } = this.point(e);
     const pickColumn = this.colAt(x), pickRow = this.rowAt(y);
@@ -1772,14 +1783,81 @@ export class Grid {
     const typed = this.waiting() ? this.held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("") : "";
     this.jumping = this.selectingFrom = null;
     this.held = [];
-    return typed;
+    this.holds.clear();
+    return typed + this.takeKept();
   }
 
-  private replay(keys: KeyboardEvent[]): void {
-    for (const e of keys) {
-      if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
-      else this.onKey(e);
+  private replay(keys: KeyboardEvent[]): void { for (const e of keys) this.press(e); }
+
+  /** A key that was pressed before, for the cell or for the editor that is open now. */
+  private press(e: KeyboardEvent): void {
+    if (!this.editing) this.onKey(e);
+    else if (prints(e)) this.typeOn(e.key);
+    else if (e.key === "Backspace") { this.editor.value = [...this.editor.value].slice(0, -1).join(""); this.editor.dispatchEvent(new Event("input", { bubbles: true })); }
+    else this.onEditorKey(e);
+  }
+
+  /** Commands of the person under way that move rows or columns: a key that changes a cell waits for
+   *  the rows as they will be, and is then for the cell that is selected. */
+  private holds = new Set<object>();
+  private kept: (KeyboardEvent | (() => void))[] = [];
+  private keptTimer = 0;
+
+  /** Do `work`, which moves rows or columns, and keep what is typed until it is done. */
+  async holdKeys<T>(work: () => Promise<T>): Promise<T> {
+    const on = {};
+    this.holds.add(on);
+    try { return await work(); } finally {
+      // Not when another sheet was opened meanwhile (see `stopWaiting`).
+      if (this.holds.delete(on) && !this.holds.size && !this.disposed) this.letGo();
     }
+  }
+
+  /** Something typed waits for the rows. */
+  get keeping(): boolean { return !!this.kept.length; }
+
+  private hold(what: KeyboardEvent | (() => void)): void {
+    if (!this.kept.length) {
+      this.handlers.keeping?.(true);
+      this.keptTimer = window.setTimeout(() => this.dropKept(), 30_000);
+    }
+    this.kept.push(what);
+  }
+
+  /** Whether a key waits. Moving the selection does not, nor a command, unless something typed waits before it. */
+  private keeps(e: KeyboardEvent): boolean {
+    if (!this.holds.size || this.editing || ["Shift", "Control", "Meta", "Alt", "AltGraph", "CapsLock"].includes(e.key)) return false;
+    if (prints(e)) return true;
+    const mod = e.metaKey || e.ctrlKey;
+    // Pasting has an event of its own; the others are the browser's.
+    return this.kept.length ? !(mod && !e.shiftKey && /^[vrtwnql]$/i.test(e.key)) : !mod && !e.altKey && ["Enter", "F2", "Delete", "Backspace"].includes(e.key);
+  }
+
+  private letGo(): void {
+    if (!this.kept.length) return;
+    // The person writes somewhere else by now: the keys must not take the keyboard from there.
+    const away = () => { const on = document.activeElement; return !!on && on !== document.body && !this.host.contains(on); };
+    if (away()) { this.dropKept(); return; }
+    clearTimeout(this.keptTimer);
+    this.handlers.keeping?.(false);
+    // One of them can be a command that moves rows again: the rest waits for that.
+    while (this.kept.length && !this.holds.size) { const next = this.kept.shift()!; if (typeof next === "function") next(); else this.press(next); if (away()) { this.dropKept(); return; } }
+    const rest = this.kept.splice(0);
+    for (const x of rest) this.hold(x);
+  }
+
+  /** What waits is given up, and that is said. */
+  private dropKept(): void {
+    if (this.kept.length) this.handlers.notEntered?.(this.takeKept());
+  }
+
+  /** Forget what waits; the text in it. */
+  private takeKept(): string {
+    const text = this.kept.map((e) => (typeof e === "function" ? "" : prints(e) ? e.key : e.key === "Enter" || e.key === "Tab" ? " " : "")).join("").trim();
+    if (this.kept.length) this.handlers.keeping?.(false);
+    this.kept = [];
+    clearTimeout(this.keptTimer);
+    return text;
   }
 
   /** Ctrl/Cmd and an arrow: to the edge of the filled cells (`extend`: the selection's
@@ -1814,6 +1892,7 @@ export class Grid {
   /** A key for the cells. */
   onKey(e: KeyboardEvent): void {
     if (this.pointing?.left && Date.now() - this.pointing.since < 2000) { e.preventDefault(); return; }
+    if (this.keeps(e)) { this.hold(e); e.preventDefault(); return; }
     if (this.waiting() && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
       // The browser's paste event waits by itself (see the listener).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v" && !e.shiftKey) return;

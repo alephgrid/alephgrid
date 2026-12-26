@@ -3,7 +3,7 @@
 // it or go to the wrong sheet, however slow the server answers.
 
 import { expect, test, type Page } from "@playwright/test";
-import { Server, goToCell, menuCommand, type WsClient } from "./server";
+import { Server, goToCell, menuCommand, menuItem, type WsClient } from "./server";
 
 const server = new Server();
 test.beforeAll(async () => server.start());
@@ -432,6 +432,143 @@ test("rows inserted in a table, and a sort from the toolbar, give the keyboard b
   await expect(cells(page)).toBeFocused();
 });
 
+/** Choose an item of the menu that is open now, however it is marked: with a key, as a pointer on its
+ *  way over the menu can close the submenu that it is in. */
+const pick = async (page: Page, name: RegExp) => (await menuItem(page, name)).first().press("Enter");
+
+// Typed before the command is answered: the answer is held until the words are typed, or comes at once.
+for (const how of ["before the answer", "at once"]) {
+  const during = async (page: Page, line: Line, op: string, press: () => Promise<void>, ...words: string[]) => {
+    const go = how === "at once" ? () => {} : gate(line, [op]);
+    await press();
+    for (const word of words) { await page.keyboard.type(word); await page.keyboard.press("Enter"); }
+    if (how !== "at once") await page.waitForTimeout(300);
+    go();
+  };
+  const quiet = async (page: Page) => { await expect(errors(page)).toHaveCount(0); await expect(note(page)).toBeHidden(); };
+
+  for (const [way, press] of [
+    ["the Edit menu", (page) => menuCommand(page, "Edit", "Insert table rows above")],
+    ["the menu of the record", async (page) => { await page.keyboard.press("Shift+F10"); await pick(page, /^Insert row above/); }],
+  ] as [string, (page: Page) => Promise<void>][]) test(`words typed ${how} after rows are inserted in a table from ${way} are in the new row and the next one`, async ({ page }) => {
+    const { line, cities } = await trips(page);
+    await during(page, line, "insert_rows", () => press(page), "word");
+    await expect.poll(cities).toEqual(["word", "old", "x"]);
+    await expect(at(page)).toHaveText("B3");
+    await quiet(page);
+  });
+
+  for (const [way, press] of [
+    ["the Edit menu", (page) => menuCommand(page, "Edit", "Delete table rows")],
+    ["the menu of the record", async (page) => { await page.keyboard.press("Shift+F10"); await pick(page, /^Delete row/); }],
+  ] as [string, (page: Page) => Promise<void>][]) test(`a word typed ${how} after a record is deleted from ${way} is in the one that is selected then`, async ({ page }) => {
+    const { line, cities } = await trips(page);
+    await during(page, line, "delete_rows", () => press(page), "word");
+    await expect.poll(cities).toEqual(["word"]);
+    await quiet(page);
+  });
+
+  test(`both words typed ${how} after a sort of a table are in the first two rows of the new order`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc");
+    await ws.call("create_table_from_query", { name: "towns", sql: "SELECT * FROM (VALUES (1, 'oslo'), (2, 'rome'), (3, 'bern')) t(id, city) ORDER BY id" });
+    const view = await ws.call("open_view", { spec: { table: "towns", sort: [], filters: [] } });
+    const byId = async () => (await ws.call("fetch", { view_id: view.view_id, row_start: 0, row_count: 5, column_start: 0, column_count: 2 })).rows.map((x) => x.join(" ")).sort();
+    await tab(page, "towns").click();
+    await goToCell(page, "B2");
+    await expect(bar(page)).toHaveValue("oslo");
+    await tool(page, "Sort").click();
+    await during(page, line, "table_view_set", () => pick(page, /^city: .*Z.*A/), "aaa", "bbb");
+    // Rome, oslo, bern: the first two are typed over.
+    await expect.poll(byId).toEqual(["1 bbb", "2 aaa", "3 bern"]);
+    await quiet(page);
+  });
+
+  for (const [way, undo] of [["the Edit menu", (page) => menuCommand(page, "Edit", /^Undo/)], ["the keys", (page) => page.keyboard.press("ControlOrMeta+z")]] as [string, (page: Page) => Promise<void>][]) {
+    test(`a word typed ${how} after inserted rows of a table are undone from ${way} is in the record that is there then`, async ({ page }) => {
+      const { line, cities } = await trips(page);
+      await menuCommand(page, "Edit", "Insert table rows above");
+      await expect.poll(cities).toEqual([null, "old", "x"]);
+      await expect(page.locator("[role=gridcell][aria-selected=true]")).toHaveAttribute("aria-label", /empty/);
+      await during(page, line, "step_undo", () => undo(page), "word");
+      await expect.poll(cities).toEqual(["word", "x"]);
+      await quiet(page);
+    });
+
+    test(`a word typed ${how} after an inserted row of a sheet is undone from ${way} is in the selected cell`, async ({ page }) => {
+      const { ws, line } = await start(page, "Calc");
+      await put(ws, 0, 1, 1, "old");
+      await put(ws, 0, 2, 1, "next");
+      await goToCell(page, "B2");
+      await expect(bar(page)).toHaveValue("old");
+      await menuCommand(page, "Insert", /[Rr]ow.* above/);
+      await expect(bar(page)).toHaveValue("");
+      await expect.poll(() => column(ws, "Calc", 1)).toEqual([null, null, "old", "next", null, null]);
+      await during(page, line, "step_undo", () => undo(page), "word");
+      await expect.poll(() => column(ws, "Calc", 1)).toEqual([null, "word", "next", null, null, null]);
+      await quiet(page);
+    });
+  }
+
+  for (const [what, op, press, after] of [
+    ["a row is inserted above", "sheet_insert_rows", (page) => menuCommand(page, "Insert", /[Rr]ow.* above/), [[null, null, null], [null, "word", null], [null, "old", "side"]]],
+    ["a column is inserted at the left", "sheet_insert_columns", (page) => menuCommand(page, "Insert", /[Cc]olumn.* left/), [[null, null, null], [null, "word", "old"], [null, null, null]]],
+    ["a row is inserted above from its own menu", "sheet_insert_rows", async (page) => { await page.keyboard.press("Shift+F10"); await pick(page, /^Insert row above/); }, [[null, null, null], [null, "word", null], [null, "old", "side"]]],
+    ["the row is deleted", "sheet_delete_rows", async (page) => { await page.keyboard.press("Shift+F10"); await pick(page, /^Delete row/); }, [[null, null, null], [null, "word", null], [null, null, null]]],
+  ] as [string, string, (page: Page) => Promise<void>, (string | null)[][]][]) test(`a word typed ${how} after ${what} on a sheet is in the selected cell, and nobody is blamed`, async ({ page }) => {
+    const { ws, line } = await start(page, "Calc");
+    await put(ws, 0, 1, 1, "old");
+    await put(ws, 0, 1, 2, "side");
+    await goToCell(page, "B2");
+    await expect(bar(page)).toHaveValue("old");
+    await during(page, line, op, () => press(page), "word");
+    await expect.poll(async () => { const c = await Promise.all([0, 1, 2].map((i) => column(ws, "Calc", i))); return [0, 1, 2].map((r) => c.map((x) => x[r])); }).toEqual(after);
+    await quiet(page);
+  });
+}
+
+test("keys that wait for inserted rows are corrected, given up at a press on another cell, and told when another sheet is opened", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc", "Other");
+  await goToCell(page, "B2");
+  let go = gate(line, ["sheet_insert_rows"]);
+  await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  await page.keyboard.type("wos");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("rd");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("two");
+  await expect(page.locator(".busy")).toHaveText("What you type is entered when the rows are there…");
+  go();
+  await expect(editor(page)).toHaveValue("two");
+  await expect(at(page)).toHaveText("C2");
+  await expect(page.locator(".busy")).toBeHidden();
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => [(await column(ws, "Calc", 1))[1], (await column(ws, "Calc", 2))[1]]).toEqual(["word", "two"]);
+  await expect(errors(page)).toHaveCount(0);
+  // Not for the cell that is pressed.
+  await goToCell(page, "B2");
+  await expect(bar(page)).toHaveValue("word");
+  const box = (await cells(page).boundingBox())!;
+  go = gate(line, ["sheet_insert_rows"]);
+  await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  await page.keyboard.type("lost");
+  await page.mouse.click(box.x + 400, box.y + 200);
+  await expect(errors(page)).toContainText("“lost” was not entered");
+  go();
+  await expect.poll(async () => (await column(ws, "Calc", 1))[2]).toBe("word");
+  await expect(editor(page)).toBeHidden();
+  // Nor for another sheet.
+  await goToCell(page, "B2");
+  go = gate(line, ["sheet_insert_rows"]);
+  await menuCommand(page, "Insert", /[Rr]ow.* above/);
+  await page.keyboard.type("gone");
+  await tab(page, "Other").click();
+  await expect(errors(page).filter({ hasText: "“gone” was not entered" })).toHaveCount(1);
+  go();
+  await page.keyboard.type("here");
+  await page.keyboard.press("Enter");
+  await expect.poll(async () => (await column(ws, "Other")).filter(Boolean).length + (await column(ws, "Other", 1)).filter(Boolean).length).toBe(1);
+});
+
 test("keys on the toolbar stay on it, and Escape leaves a menu for its button", async ({ page }) => {
   await start(page, "Calc");
   await tool(page, "Bold").focus();
@@ -467,8 +604,8 @@ for (const ms of [0, 300]) test(`a word typed right after a sort chosen at a col
   await page.keyboard.type("word");
   await page.keyboard.press("Enter");
   go();
-  // The word is in the record that was shown first when it was typed.
-  await expect.poll(async () => [...await cities()].sort()).toEqual(["word", "x"]);
+  // The word is in the record that is first in the new order: X was.
+  await expect.poll(async () => [...await cities()].sort()).toEqual(["old", "word"]);
   const { tables } = (await ws.call("sheets")).find((s) => s.name === "trips")!;
   expect(tables![0].columns.map((c) => c.name)).toEqual(["id", "city"]);
   await expect(errors(page)).toHaveCount(0);
