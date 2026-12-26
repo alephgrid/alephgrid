@@ -130,6 +130,7 @@ const ROWS_MOVED = "The rows changed while you were working; they are being refr
 const MOVED = "rows, columns or cells of the sheet were added, deleted or moved before it was saved.";
 const SHIFTED = "rows or columns were added, deleted or moved while you were typing.";
 const ROW_LOST = "the row typed above it was not saved.";
+const ROW_SAME = "the entry made just before it in the same new row was not saved.";
 const NO_TABLE = "Select a cell in a table first";
 /** A formula that ends at an open bracket: closed there, it would be saved as an error. */
 const unfinished = (value: string | null): boolean => !!value?.trimStart().startsWith("=") && /\(\s*$/.test(value);
@@ -1662,6 +1663,8 @@ export class WorkbookScreen {
     this.formulaInput.addEventListener("focus", () => {
       const { r, c } = this.grid.active;
       if (this.active && !this.formulaOrigin && !this.barEdit && !this.grid.editField() && !this.known(r, c)) { void this.openWhenKnown(true); return; }
+      // The bar may not have heard yet that the cell was cleared or filled just now.
+      if (this.active && !this.formulaOrigin && !this.barEdit && !this.grid.editField() && this.formulaInput.value !== this.barText(r, c)) this.refreshFormulaValue();
       this.markFormulaOrigin(); this.point.begin(!this.formulaInput.value); });
     this.formulaInput.addEventListener("input", () => { this.showProblem(null); this.hideCellNote(); this.markFormulaOrigin(); this.markBarEdit(); this.updateReferenceHints(); });
     this.formulaInput.addEventListener("focus", () => this.updateReferenceHints());
@@ -2258,7 +2261,7 @@ export class WorkbookScreen {
   private personEdited(cells: { r: number; c: number }[] | CellArea, sheet = this.active?.name): void {
     // What was refused there is out of date once something else is saved in its cell.
     if (this.refusedEntries.length && Array.isArray(cells)) {
-      const id = this.sheets.find((s) => s.name === sheet)?.id, left = this.refusedEntries.filter((x) => x.sheet !== id || !cells.some((e) => e.r === x.r && e.c === x.c));
+      const id = this.sheets.find((s) => s.name === sheet)?.id, left = this.refusedEntries.filter((x) => x.moved || x.sheet !== id || !cells.some((e) => e.r === x.r && e.c === x.c));
       if (left.length < this.refusedEntries.length) { this.refusedEntries = left; this.showRefused(); }
     }
     if (!sheet || !this.agents.marks.length) return;
@@ -3899,17 +3902,18 @@ export class WorkbookScreen {
   }
 
   /** The same for one whose cell may have another address now, or whose sheet is gone: it is said in
-   *  a note, with its place, and not put back into a cell. */
-  private lost(sheet: number, edits: GridEdit[], why: string): boolean {
+   *  a note, with its place, and not put back into a cell. `moved`: the cell at that address may be
+   *  another one now. */
+  private lost(sheet: number, edits: GridEdit[], why: string, moved = true): boolean {
     const [e] = edits;
     if (edits.length !== 1 || !e.typed || e.value === null) return false;
-    this.keepDraft({ sheet, r: e.r, c: e.c }, e.value, e.value.length, `Not saved: ${why}`, false, true);
+    this.keepDraft({ sheet, r: e.r, c: e.c }, e.value, e.value.length, `Not saved: ${why}`, false, moved ? "moved" : true);
     return true;
   }
 
   /** An entry whose cell is not known any more is not saved. */
   private strayed(sheet: number, e: GridEdit): false {
-    const why = e.began?.added?.refused ? ROW_LOST : SHIFTED;
+    const why = e.began?.added?.refused ? ROW_SAME : SHIFTED;
     if (!this.lost(sheet, [e], why)) this.refuse(`Not saved: ${why}`);
     this.grid.invalidate();
     return false;
@@ -4015,11 +4019,11 @@ export class WorkbookScreen {
     const last = area.lastRow, home = this.sheets.find((s) => s.tables?.some((t) => t.name === area.name)), sheet = home?.id;
     const { view_id, view_rev } = area.info;
     const away = () => sheet !== undefined && this.active?.id !== sheet;
-    const now = bad ? ROW_LOST : force ? edits : await this.checkedRows(area, edits);
+    const now = bad ? rows.some((x) => x.refused) ? ROW_SAME : ROW_LOST : force ? edits : await this.checkedRows(area, edits);
     if (typeof now === "string") {
       this.rowsSettled(area, edits, false);
       this.grid.invalidate();
-      if (whole || sheet === undefined || !this.lost(sheet, edits, now)) this.refuse(`${whole || "Not saved:"} ${now}`);
+      if (whole || sheet === undefined || !this.lost(sheet, edits, now, bad)) this.refuse(`${whole || "Not saved:"} ${now}`);
       return false;
     }
     const own = await this.tableEdits(area, now, force);
@@ -4094,7 +4098,7 @@ export class WorkbookScreen {
     if (typeof now === "string") {
       settle(false);
       this.grid.invalidate();
-      if (!this.lost(id, edits, now)) this.refuse(`Not saved: ${now}`);
+      if (!this.lost(id, edits, now, false)) this.refuse(`Not saved: ${now}`);
       return false;
     }
     for (let turn = 0; ; turn++) {
@@ -4152,7 +4156,7 @@ export class WorkbookScreen {
     e = { ...e, value: input };
     return this.inTableOrder(() => this.inSheetOrder(async () => {
       const now = force || !beside ? [e] : await this.checkedCells(id, [e]);
-      if (typeof now === "string") { settle(false); this.lost(id, [{ ...e, value: typed }], now); return false; }
+      if (typeof now === "string") { settle(false); this.lost(id, [{ ...e, value: typed }], now, false); return false; }
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
       const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force || !beside, this.sheets.find((s) => s.id === id)?.layout);
       if (sheet === undefined || !own) { settle(false); this.lost(id, [{ ...e, value: typed }], MOVED); return false; }
@@ -4442,7 +4446,7 @@ export class WorkbookScreen {
 
   /** What was refused goes on being typed, with the caret at `position` of its characters and `why`
    *  beside it: back in its cell, or in the formula bar if it was typed there. */
-  private keepDraft(origin: Place, value: string, position: number, why: string, inBar = false, note = false): void {
+  private keepDraft(origin: Place, value: string, position: number, why: string, inBar = false, note: boolean | "moved" = false): void {
     const formula = value.trimStart().startsWith("="), shown = formula ? this.look.shown(value, origin.r, origin.c) : value;
     const at = formula ? this.look.shown([...value].slice(0, position).join(""), origin.r, origin.c).length : shown.length;
     const fromBar = inBar || [...this.barSaving].some((b) => b.sheet === origin.sheet && b.r === origin.r && b.c === origin.c);
@@ -4455,7 +4459,7 @@ export class WorkbookScreen {
     if (note || away || busy || this.typing() || (this.gap && !this.gap.page) || document.querySelector("[aria-modal=true]")) {
       const { sheet } = origin;
       this.refusedEntries = [...this.refusedEntries.filter((x) => x.sheet !== sheet || x.r !== origin.r || x.c !== origin.c || x.shown !== shown),
-        { sheet, r: origin.r, c: origin.c, shown, at, why, inBar: fromBar }];
+        { sheet, r: origin.r, c: origin.c, shown, at, why, inBar: fromBar, moved: note === "moved" }];
       this.showRefused();
       return;
     }
@@ -4463,8 +4467,9 @@ export class WorkbookScreen {
   }
 
   /** Entries that were refused once the person was elsewhere. Each is said, with its place and its
-   *  text, until it is corrected or given up. */
-  private refusedEntries: { sheet: number; r: number; c: number; shown: string; at: number; why: string; inBar: boolean }[] = [];
+   *  text, until it is corrected or given up. `moved`: another cell can have its address by now, so
+   *  that one is shown first (`seen`), and the person says into which cell the text goes. */
+  private refusedEntries: { sheet: number; r: number; c: number; shown: string; at: number; why: string; inBar: boolean; moved: boolean; seen?: boolean }[] = [];
   private refusedNote = el("div", { class: "over-note entry-refused", role: "alert", hidden: true });
 
   private placeOf(e: Place): string {
@@ -4478,14 +4483,25 @@ export class WorkbookScreen {
     if (!e) { this.refusedNote.replaceChildren(); return; }
     const place = this.placeOf(e), drop = () => { this.refusedEntries = this.refusedEntries.filter((x) => x !== e); this.showRefused(); };
     this.refusedNote.replaceChildren(icon("warning"),
-      el("span", {}, el("strong", {}, place), `, “${e.shown.length > 80 ? `${e.shown.slice(0, 80)}…` : e.shown}”. ${e.why.replace(/ Correct it, or press Escape to discard it\.$/, "")}${more ? ` And ${more} more.` : ""}`),
+      el("span", {}, el("strong", {}, place), `, “${e.shown.length > 80 ? `${e.shown.slice(0, 80)}…` : e.shown}”. ${e.why.replace(/ Correct it, or press Escape to discard it\.$/, "")}${e.seen ? ` ${columnLetter(e.c)}${e.r + 1} may be another cell now. Select the right one.` : ""}${more ? ` And ${more} more.` : ""}`),
       el("button", { class: "btn btn-small", type: "button", onclick: () => {
-        if (this.indexOf(e.sheet) === undefined) { this.refuse("The sheet of this entry is hidden or gone."); return; }
+        if (!e.seen && this.indexOf(e.sheet) === undefined) { this.refuse("The sheet of this entry is hidden or gone."); return; }
         if (!this.leaveTyped()) return;
         this.choose();
+        if (e.moved && !e.seen) {
+          e.seen = true;
+          if (this.active?.id !== e.sheet) this.showSheet(this.indexOf(e.sheet)!);
+          this.grid.select({ r: e.r, c: e.c });
+          this.showRefused();
+          this.toCells();
+          return;
+        }
+        const to = e.seen ? { sheet: this.active!.id, r: this.grid.active.r, c: this.grid.active.c } : e;
+        if (e.seen && !this.known(to.r, to.c)) { this.refuse("The selected cell is still being loaded. Try again in a moment."); return; }
+        if (e.seen && !this.beforeEdit(to)) return;
         drop();
-        this.takeUp(e, e.shown, e.at, e.why, e.inBar);
-      } }, `Correct ${place}`),
+        this.takeUp(to, e.shown, e.at, e.why, e.inBar);
+      } }, e.seen ? "Put it in the selected cell" : `Correct ${place}`),
       el("button", { class: "btn btn-small", type: "button", onclick: () => { drop(); this.toCells(); } }, "Discard"),
       el("span", { class: "entry-key" }, el("kbd", {}, "F6"), " goes here"));
   }

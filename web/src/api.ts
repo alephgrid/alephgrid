@@ -711,7 +711,8 @@ export class Rpc {
       this.keep(p);
       return;
     }
-    const err = new RpcError(msg.error, msg.code);
+    // The sheet is named by its place, where another one can stand by now (a copy put before it).
+    const err = new RpcError(msg.error.replace(/^(rows, columns or cells of )sheet ".*"( were inserted, deleted or moved)/, "$1the sheet$2"), msg.code);
     err.moved = !!msg.moved;
     p.reject(err);
   }
