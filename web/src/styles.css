@@ -385,7 +385,7 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outlin
 .tab-stale { color: var(--danger); }
 
 .toasts-behind { z-index: 35 !important; }
-.toasts { position: fixed; left: 50%; bottom: 48px; translate: -50% 0; z-index: 60; width: max-content; max-width: min(480px, calc(100vw - 32px)); }
+.toasts { position: fixed; left: 50%; bottom: max(48px, var(--over-notes, 0px)); translate: -50% 0; z-index: 60; width: max-content; max-width: min(480px, calc(100vw - 32px)); }
 .toast { display: flex; align-items: center; gap: 10px; background: var(--float); color: var(--text); border: 1px solid var(--float-line); padding: 8px 12px; min-height: 40px; border-radius: var(--radius-lg); box-shadow: var(--shadow); font-size: 13px; font-weight: 500; animation: rise-in var(--dur-enter) var(--ease); }
 .toast > .icon { flex: none; color: var(--text-2); }
 .toast-success > .icon { color: var(--accent); }

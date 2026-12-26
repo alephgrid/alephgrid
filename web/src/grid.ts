@@ -3,7 +3,7 @@
 
 import type { Chip } from "./chips";
 import { HEADER_ROOM } from "./sheetmodel";
-import { MAX_SHEET_ROWS } from "./cache";
+import { MAX_SHEET_ROWS, type Write } from "./cache";
 import { isLight, readable } from "./contrast";
 import { EdgeScroll, edgeStep } from "./edgescroll";
 import { placeInk } from "./formulaink";
@@ -134,9 +134,11 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
   typed?: boolean;
-  /** The value it is checked against is not `base`: the cell showed an entry of ours that was
-   *  still being saved, an Undo was not on screen yet, or a paste of ours was on its way. */
-  over?: "entry" | "undo" | "paste" };
+  /** The value it is checked against is not `base`: it was made over a change of ours that was still
+   *  on its way, or before an Undo was on screen. */
+  over?: Write | "undo";
+  /** This edit itself, for the ones made over it. */
+  write?: Write };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */

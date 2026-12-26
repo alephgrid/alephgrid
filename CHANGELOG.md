@@ -368,6 +368,11 @@ review did not cover the whole code.
 - When somebody moves your sheet while entries are being saved, they are saved there. When rows, columns or
   cells were added, deleted or moved meanwhile, each entry is kept in a note with its place.
 - The note of an entry that was refused can be reached from the cells with F6, and says so.
+- A second entry in a cell, made while the first is still being saved, no longer replaces what somebody else
+  entered there in between. When the first is refused, the second is kept in the note as well.
+- F2, a double click and a click in the formula bar right after a paste, a fill, a clear, an Undo or a Redo
+  wait for what that leaves in the cell. The edit started from the old text and replaced the new one.
+- F6 goes on from the note of a refused entry, and Shift+F6 back. A message no longer covers the note.
 - Quick undos after quick entries in cells with a rule take back all of them. An undo could get ahead of an
   entry.
 - Typing over cells you just pasted no longer says that someone else changed them.

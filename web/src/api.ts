@@ -409,6 +409,9 @@ export class Rpc {
   session = 0;
   /** The revision of the latest change this page made: the number of its step to undo. */
   made = 0;
+  /** The revision of the change answered last, and those of the latest changes of this page. */
+  savedAt = 0;
+  readonly ours = new Set<number>();
   /** Revisions announced so far; a skip makes the client refresh (see `RevisionTracker`). */
   readonly revisions = new RevisionTracker();
   /** The revision the workbook was at when this connection began. */
@@ -674,7 +677,15 @@ export class Rpc {
     if (!p) return;
     this.pending.delete(msg.id);
     if (msg.ok) {
-      if (p.mutation) { this.lostChange = false; if (typeof msg.revision === "number") this.made = Math.max(this.made, msg.revision); }
+      if (p.mutation) {
+        this.lostChange = false;
+        if (typeof msg.revision === "number") {
+          this.made = Math.max(this.made, msg.revision);
+          this.savedAt = msg.revision;
+          this.ours.add(msg.revision);
+          if (this.ours.size > 2000) for (const old of this.ours) { this.ours.delete(old); break; }
+        }
+      }
       p.resolve(msg.result);
       this.notifySave();
       return;

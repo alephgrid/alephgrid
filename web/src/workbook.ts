@@ -42,7 +42,7 @@ import { historyDialog } from "./history";
 import { controlsDialog } from "./controls";
 import { computeDialog, pausedText, profileLabel, waitForCompute } from "./compute";
 
-import { cellKey, MAX_SHEET_ROWS } from "./cache";
+import { cellKey, MAX_SHEET_ROWS, nextTurn, type Write } from "./cache";
 import { NAMES_SOMETHING } from "./plainnumbers";
 import { COLUMN_WIDTH, HEADER_ROW_HEIGHT, SheetModel, type TableArea } from "./sheetmodel";
 import { describeFilter, TableColumns } from "./tablecolumns";
@@ -77,7 +77,7 @@ import { lockPopover, type LockReason } from "./shell/lockpopover";
 import { groupAt, OutlineStrips, type LineAxis } from "./outline";
 import { areaContains, areaOf, rangeOf } from "./sheetarea";
 import { Grid, sameRange, type AgentOutline, type Cell, type GridEdit, type GridPlace, type Range } from "./grid";
-import type { RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
+import type { HistoryEntry, RowHeights, RuleAnswer, SheetRange, SheetShows } from "./protocol";
 import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
@@ -818,7 +818,8 @@ export class WorkbookScreen {
       undoStep: () => this.undoLog.next(),
       undo: async (step) => {
         this.flipped = ++this.flips;
-        try { await this.rpc.call("step_undo", { step }); await this.refreshSheet(true); } finally { void this.afterUndo(); }
+        this.flippedAt = nextTurn();
+        try { await this.rpc.call("step_undo", { step }); await this.refreshSheet(true); } finally { this.flippedTo = this.flips; void this.afterUndo(); }
       },
     }, `alephgrid-replace-${meta.id}`);
     this.undoLog = new UndoLog(this.rpc, () => { this.showUndo(); this.findBar.undoKnown(); }, (step) => this.agents.words(step));
@@ -928,7 +929,7 @@ export class WorkbookScreen {
         },
         beforeEdit: (cell, typed) => {
           const may = self.beforeEdit(cell, typed);
-          if (may && typed === undefined && !model.known(cell.r, cell.c)) { void self.openWhenKnown(false); return false; }
+          if (may && typed === undefined && !self.known(cell.r, cell.c)) { void self.openWhenKnown(false); return false; }
           if (may) self.point.begin(typed !== undefined);
           return may;
         },
@@ -959,7 +960,7 @@ export class WorkbookScreen {
         dragFill: (source, target) => void self.dragFill(source, target),
         copyCancelled: () => { self.clip = null; },
         region: (at) => self.sheetRegion(at),
-        paste: (at, text, html) => self.paste(at, text, html),
+        paste: (at, text, html) => self.somewhere(() => self.paste(at, text, html)),
         columnResized: (c, w) => self.columnResized(c, w),
         rowResized: (r, h) => void self.resizeLines("rows", r, 1, h),
         autoFit: (c) => self.autoFitSheetColumn(c),
@@ -1165,7 +1166,7 @@ export class WorkbookScreen {
       back: () => this.back(),
     });
     this.commands.register(...this.printing.commands());
-    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.failureEl, this.findBar.el, el("div", { class: "over-notes" }, this.refusedNote, this.elsewhere));
+    this.gridWrap.append(this.outline.columns, this.outline.rows, this.grid.host, this.totals.el, this.imagesLayer.el, this.shapesLayer.el, this.slicersLayer.el, this.chartsLayer.el, this.printing.breaks.el, this.busyEl, this.failureEl, this.findBar.el, this.overNotes = el("div", { class: "over-notes" }, this.refusedNote, this.elsewhere));
     this.root = this.render();
     this.titleEl.textContent = meta.name;
     this.rpc.onSaveState = () => this.renderStatus();
@@ -1507,6 +1508,8 @@ export class WorkbookScreen {
     this.totals?.dispose();
     this.widthObserver?.disconnect();
     this.tabsObserver?.disconnect();
+    this.notesObserver?.disconnect();
+    document.documentElement.style.removeProperty("--over-notes");
     unwatch(this.tabsEl);
     this.forgetSession();
     document.removeEventListener("keydown", this.searchKey);
@@ -1651,7 +1654,7 @@ export class WorkbookScreen {
     // An empty cell starts a new formula: its arrows pick cells.
     this.formulaInput.addEventListener("focus", () => {
       const { r, c } = this.grid.active;
-      if (this.active && !this.formulaOrigin && !this.barEdit && !this.grid.editField() && !this.model.known(r, c)) { void this.openWhenKnown(true); return; }
+      if (this.active && !this.formulaOrigin && !this.barEdit && !this.grid.editField() && !this.known(r, c)) { void this.openWhenKnown(true); return; }
       this.markFormulaOrigin(); this.point.begin(!this.formulaInput.value); });
     this.formulaInput.addEventListener("input", () => { this.showProblem(null); this.hideCellNote(); this.markFormulaOrigin(); this.markBarEdit(); this.updateReferenceHints(); });
     this.formulaInput.addEventListener("focus", () => this.updateReferenceHints());
@@ -1979,6 +1982,12 @@ export class WorkbookScreen {
     this.widthObserver = new ResizeObserver(() => { this.roomForTab(); this.fitStats(); this.showTab(); });
     this.widthObserver.observe(this.gridWrap);
     // The totals beside the tabs take room from them when they arrive.
+    // Messages stand above the notes: neither hides the other.
+    this.notesObserver = new ResizeObserver(() => {
+      const { top, height } = this.overNotes!.getBoundingClientRect();
+      document.documentElement.style.setProperty("--over-notes", `${height ? innerHeight - top + 8 : 0}px`);
+    });
+    this.notesObserver.observe(this.overNotes!);
     this.tabsObserver = new ResizeObserver(() => this.showTab());
     this.tabsObserver.observe(this.tabsEl);
     this.tabsEl.addEventListener("pointerdown", () => this.holdTabs());
@@ -2343,6 +2352,8 @@ export class WorkbookScreen {
   private toolbarFit: ToolbarOverflow | null = null;
   private widthObserver: ResizeObserver | null = null;
   private tabsObserver: ResizeObserver | null = null;
+  private notesObserver: ResizeObserver | null = null;
+  private overNotes: HTMLElement | null = null;
 
   private needsSql<T extends HTMLElement>(e: T): T {
     this.sqlOnly.push(e);
@@ -3020,8 +3031,8 @@ export class WorkbookScreen {
       return true;
     } }, async () => {
       const end = Date.now() + 30_000;
-      while (here() && !this.model.known(r, c) && Date.now() < end) await new Promise((ok) => setTimeout(ok, 10));
-      return here() && this.model.known(r, c);
+      while (here() && !this.known(r, c) && Date.now() < end) await new Promise((ok) => setTimeout(ok, 10));
+      return here() && this.known(r, c);
     });
     this.grid.host.removeEventListener("pointerdown", elsewhere, true);
   }
@@ -3643,7 +3654,9 @@ export class WorkbookScreen {
     if (stop) { if (whole || !this.keepTyped(id, edits, stop)) this.refuse(whole ? `${whole} ${stop}` : stop); return false; }
     let ok = true;
     if (area && list && plain.length) {
-      ok = await this.inTableOrder(() => this.inSheetOrder(() => this.commitAcross(id, area, list, plain, force, whole)));
+      const over = (list: GridEdit[]) => list.map((e): GridEdit => { const over = this.overWhat(e.r, e.c); return over && over !== "undo" ? { ...e, over, base: undefined } : e; });
+      const [records, cells] = [over(list), over(plain)];
+      ok = await this.inTableOrder(() => this.inSheetOrder(() => this.commitAcross(id, area, records, cells, force, whole)));
     } else if (area && list) {
       const held = this.showRows(area, list);
       ok = await this.inTableOrder(() => this.commitTableEdits(area, held, force, whole));
@@ -3655,7 +3668,7 @@ export class WorkbookScreen {
       ok = await this.inSheetOrder(async () => {
         const value = edits.length === 1 && !force && !await this.ruleAllows(id, only) ? null
           : formula === null ? only.value ?? "" : await this.formulaParses({ sheet: id, r: only.r, c: only.c }, formula);
-        if (value === null) { this.cellsSettled(id, plain, false); this.grid.invalidate(); return false; }
+        if (value === null) { this.cellsSettled(id, held, false, false); this.grid.invalidate(); return false; }
         if (formula !== null) held[0] = { ...held[0], value };
         return this.commitSheetEdits(id, held, force, lay);
       });
@@ -3667,9 +3680,59 @@ export class WorkbookScreen {
   /** What an edit of the cell that begins now is checked against; undefined while that is not known
    *  (see `GridEdit.over`): then it is settled when the edit is sent. */
   private baseOf(r: number, c: number): CellValue | undefined { return this.overWhat(r, c) ? undefined : this.model.base(r, c); }
+  /** The latest change of ours in the cell that is still on its way. */
   private overWhat(r: number, c: number): GridEdit["over"] {
-    if ([...this.pasting].some((p) => p.id === this.active?.id && areaContains(p.area, r, c))) return "paste";
-    return this.model.pending(r, c) ? "entry" : this.flipped && !this.model.at(c) ? "undo" : undefined;
+    const last = [this.model.last(r, c), ...[...this.filling].filter((p) => p.id === this.active?.id && p.area && areaContains(p.area, r, c)).map((p) => p.write)]
+      .reduce((a, b) => (b && (!a || b.turn > a.turn) ? b : a), undefined);
+    return this.flipped && !this.model.at(c) && !(last && last.turn > this.flippedAt) ? "undo" : last;
+  }
+  /** Whether what an edit of the cell starts from is known: it was read, or typed here, and no other
+   *  change of ours that can cover it is on its way. */
+  private known(r: number, c: number): boolean {
+    return !this.flipped && ![...this.filling].some((p) => p.id === this.active?.id && (!p.area || areaContains(p.area, r, c))) && this.model.known(r, c);
+  }
+
+  /** Edits made over changes of ours that are answered now, with what each is checked against: never
+   *  against nothing. A text says why they cannot be sent. `read`: what the server has in the cell of
+   *  one, `spares`: whether a change of somebody else left that cell alone. */
+  private async checked(edits: GridEdit[], read: (e: GridEdit) => Promise<CellValue | undefined>, spares: (e: GridEdit, h: HistoryEntry) => boolean): Promise<GridEdit[] | string> {
+    const lost = "the cell may have been changed elsewhere while the entry made in it just before was being saved.";
+    const unsure: { e: GridEdit; at: number }[] = [], out: GridEdit[] = [];
+    for (const e of edits) {
+      let w = e.over;
+      if (!w || w === "undo") { out.push(e); continue; }
+      // What was never sent left the cell as it was.
+      while (w.over && w.state === "unsent") w = w.over;
+      const base = w.state === "saved" ? told(w.text) : w.base, now: GridEdit = { ...e, over: undefined, base };
+      if (w.state === "refused") return w.text === undefined ? "the paste or fill made over this cell just before was refused." : "the entry made in this cell just before was refused.";
+      if (!w.state || (w.state === "unsent" && base === undefined)) return lost;
+      if (w.state === "saved" && base === undefined) unsure.push({ e: now, at: w.at ?? 0 });
+      out.push(now);
+    }
+    if (!unsure.length) return out;
+    // An amount or a date is written in another way there. It is read, and that is our own result
+    // when nobody else changed the cell since.
+    if (unsure.length > 50) return lost;
+    try {
+      for (const { e } of unsure) if ((e.base = await read(e)) === undefined) return lost;
+      const since = await this.rpc.call("history", { after: Math.min(...unsure.map((u) => u.at)), limit: 1000 });
+      return since.length < 1000 && unsure.every(({ e, at }) => since.every((h) => h.revision <= at || this.rpc.ours.has(h.revision) || spares(e, h))) ? out : lost;
+    } catch { return lost; }
+  }
+  private readonly checkedCells = (id: number, edits: GridEdit[]) => this.checked(edits, async (e) => {
+    const sheet = this.indexOf(id);
+    if (sheet === undefined) return undefined;
+    const cell = (await this.rpc.call("sheet_fetch", { sheet, row_start: e.r, row_count: 1, column_start: e.c, column_count: 1 })).rows[0]?.[0];
+    return cell ? cell[2] ?? cell[0] : "";
+  }, (e, h) => h.op === "edit" || (h.op === "sheet_set" && /^Changed cell [A-Z]+\d+$/.test(h.summary) && h.summary !== `Changed cell ${columnLetter(e.c)}${e.r + 1}`));
+  private readonly checkedRows = (area: TableArea, edits: GridEdit[]) => this.checked(edits, async (e) => {
+    const record = area.record(e.r - 1);
+    const got = await this.rpc.call("fetch", { view_id: area.info.view_id, row_start: e.r - 1, row_count: 1, column_start: e.c - area.c0, column_count: 1 });
+    return got.rows.length && (record === undefined || got.ids[0] === record) ? got.rows[0][0] : undefined;
+  }, (_, h) => h.op === "sheet_set");
+  /** The answer to changes of ours: the ones made over them are checked by it. */
+  private wrote(writes: (Write | undefined)[], state: Write["state"]): void {
+    for (const w of writes) if (w && !w.state) { w.state = state; if (state === "saved") { w.at = this.rpc.savedAt; w.over = undefined; } }
   }
 
   /** Show edits of ordinary cells of the open sheet before the server confirms them. */
@@ -3677,19 +3740,24 @@ export class WorkbookScreen {
     const { cells } = this.model;
     const held = edits.map((e): GridEdit => {
       const over = this.overWhat(e.r, e.c), base = over ? undefined : e.base !== undefined ? e.base : this.model.base(e.r, e.c);
-      cells.patch(e.r, e.c, e.value ?? "", base === undefined ? undefined : String(base ?? ""));
-      return { ...e, base, over };
+      const write: Write = { turn: nextTurn(), text: e.value ?? "", base, ...(over && over !== "undo" ? { over } : {}) };
+      cells.patch(e.r, e.c, e.value ?? "", base === undefined ? undefined : String(base ?? ""), write);
+      return { ...e, base, over, write };
     });
     this.grid.invalidate();
     return held;
   }
-  private cellsSettled(id: number, edits: GridEdit[], ok: boolean): void { this.model.cells.settled(id, edits.map((e) => cellKey(e.r, e.c)), ok); }
+  private cellsSettled(id: number, edits: GridEdit[], ok: boolean, sent = true): void {
+    this.wrote(edits.map((e) => e.write), ok ? "saved" : sent ? "refused" : "unsent");
+    this.model.cells.settled(id, edits.map((e) => cellKey(e.r, e.c)), ok);
+  }
 
   /** The same for records of a Table. Its sheet can be left and opened again meanwhile. */
   private showRows(area: TableArea, edits: GridEdit[]): GridEdit[] {
     const held = edits.map((e): GridEdit => {
-      const over = area.cache.pending(e.r - 1, e.c - area.c0) ? "entry" as const : undefined;
-      return { ...e, over, base: over ? undefined : e.base !== undefined ? e.base : (area.isRecord(e.r) ? area.value(e.r, e.c) : undefined) };
+      const over = area.cache.last(e.r - 1, e.c - area.c0);
+      const base = over ? undefined : e.base !== undefined ? e.base : (area.isRecord(e.r) ? area.value(e.r, e.c) : undefined);
+      return { ...e, over, base, write: { turn: nextTurn(), text: e.value, base, ...(over ? { over } : {}) } };
     });
     this.patchRecords(area, held);
     this.rowEntries.add({ table: area.name, edits: held });
@@ -3700,6 +3768,7 @@ export class WorkbookScreen {
   private rowEntries = new Set<{ table: string; edits: GridEdit[] }>();
   private rowsSettled(area: TableArea, edits: GridEdit[], ok: boolean): void {
     for (const x of this.rowEntries) if (x.edits === edits) this.rowEntries.delete(x);
+    this.wrote(edits.map((e) => e.write), ok ? "saved" : "refused");
     const keys = edits.map((e) => cellKey(e.r - 1, e.c - area.c0)), shown = this.model.named(area.name);
     area.cache.settled(keys, ok);
     if (!shown || shown === area) return;
@@ -3753,7 +3822,7 @@ export class WorkbookScreen {
       const id = area.record(r - 1);
       if (id === undefined) unknown.push(r); else ids.set(r, id);
     }
-    const seen = edits.map((e) => (force || e.r > last ? undefined : e.over ? told(area.cache.truth(e.r - 1, e.c - area.c0)) : e.base));
+    const seen = edits.map((e) => (force || e.r > last ? undefined : e.base));
     const names = edits.map((e) => area.column(e.c)!.name);
     const generation = edits.some((e) => e.r > last) ? area.generation : undefined;
     if (unknown.length) {
@@ -3775,7 +3844,7 @@ export class WorkbookScreen {
       const kind = area.column(e.c)!.kind;
       const num = e.value !== null && isNumericKind(kind) ? Number(e.value) : NaN;
       const shown = kind === "bool" && /^(true|false)$/i.test(e.value ?? "") ? e.value!.toLowerCase() === "true" : Number.isFinite(num) ? num : e.value;
-      area.cache.patch(e.r - 1, e.c - area.c0, shown);
+      area.cache.patch(e.r - 1, e.c - area.c0, shown, e.base, e.write);
     }
   }
 
@@ -3802,26 +3871,29 @@ export class WorkbookScreen {
     const last = area.lastRow;
     const { view_id, view_rev } = area.info, sheet = this.indexOf(id);
     if (sheet === undefined) { this.refuse(`${whole || "Not saved."} The sheet is gone.`); return false; }
-    const beside = this.sheetInputs(sheet, cells, force);
-    const own = beside && await this.tableEdits(area, edits, force);
+    const [records, plain] = force ? [edits, cells] : [await this.checkedRows(area, edits), await this.checkedCells(id, cells)];
+    if (typeof records === "string" || typeof plain === "string") { this.refuse(`${whole || "Not saved:"} ${typeof records === "string" ? records : plain as string}`); return false; }
+    const beside = this.sheetInputs(sheet, plain, force);
+    const own = beside && await this.tableEdits(area, records, force);
     if (!beside || !own) return false;
     const reads = [...new Set(cells.flatMap((e) => e.from ?? []))], copied = copiedInto(area, edits);
     const params = { sheet, view_id, edits: own.cellEdits, cells: beside.inputs, view_rev, ...(reads.length ? { reads } : {}), ...(copied ? { copied } : {}),
       ...(beside.layout !== null ? { layout: beside.layout } : {}), ...(own.generation !== undefined ? { generation: own.generation } : {}) };
     if (!this.fits(edits.length + cells.length, { op: "area_write", ...params })) return false;
     const rows = this.showRows(area, edits);
-    if (this.active?.id === id) this.showCells(cells);
+    const shown = this.active?.id === id ? this.showCells(cells) : [];
     try {
       const out = await this.rpc.request("area_write", params, { label: editLabel([...edits, ...cells], whole) });
+      this.wrote([...rows, ...shown].map((e) => e.write), "saved");
       await this.recordsSaved(area, last, out.edit);
       this.rowsSettled(area, rows, true);
       this.sheetReplied(out.sheet);
       this.personEdited([...edits, ...cells]);
-      this.cellsSettled(id, cells, true);
+      this.cellsSettled(id, shown, true);
       return true;
     } catch (e) {
       this.rowsSettled(area, rows, false);
-      this.cellsSettled(id, cells, false);
+      this.cellsSettled(id, shown, false);
       await this.refreshSheet(true);
       this.reportConflict(e, () => void this.overwrite(area.name, [...edits, ...cells], whole), whole);
       return false;
@@ -3832,14 +3904,23 @@ export class WorkbookScreen {
     const last = area.lastRow, home = this.sheets.find((s) => s.tables?.some((t) => t.name === area.name)), sheet = home?.id;
     const { view_id, view_rev } = area.info;
     const away = () => sheet !== undefined && this.active?.id !== sheet;
-    const own = await this.tableEdits(area, edits, force);
+    const now = force ? edits : await this.checkedRows(area, edits);
+    if (typeof now === "string") {
+      this.rowsSettled(area, edits, false);
+      this.grid.invalidate();
+      if (whole || sheet === undefined || !this.lost(sheet, edits, now)) this.refuse(`${whole || "Not saved:"} ${now}`);
+      return false;
+    }
+    const own = await this.tableEdits(area, now, force);
     if (!own) { this.rowsSettled(area, edits, false); if (sheet !== undefined) this.lost(sheet, edits, "the rows of the table changed meanwhile."); return false; }
     const { cellEdits, generation } = own;
     const copied = copiedInto(area, edits);
     const params = { view_id, edits: cellEdits, view_rev, ...(copied ? { copied } : {}), ...(generation !== undefined ? { generation } : {}) };
     if (!this.fits(cellEdits.length, { op: "edit", ...params })) { this.rowsSettled(area, edits, false); return false; }
     try {
-      await this.recordsSaved(area, last, await this.rpc.request("edit", params, { label: editLabel(edits, whole) }));
+      const saved = await this.rpc.request("edit", params, { label: editLabel(edits, whole) });
+      this.wrote(edits.map((e) => e.write), "saved");
+      await this.recordsSaved(area, last, saved);
       this.rowsSettled(area, edits, true);
       const shown = this.model.named(area.name);
       if (shown && shown !== area && area.lastRow > last) await this.refreshSheet(true);
@@ -3879,9 +3960,9 @@ export class WorkbookScreen {
    *  edit or inserted row is not overwritten. Null while the layout on screen is out of date. */
   private sheetInputs(sheet: number, edits: GridEdit[], force: boolean, layout?: number): { inputs: SheetInput[]; layout: number | null } | null {
     // Only the open sheet's values are known: a formula can be saved while another one shows.
-    const { cells } = this.model, open = this.active?.index === sheet, id = this.idOf(sheet);
+    const { cells } = this.model, open = this.active?.index === sheet;
     const inputs = edits.map((e): SheetInput => {
-      const base = force || e.over === "paste" ? undefined : e.over === "entry" ? told(cells.truth(id, e.r, e.c)) : e.base !== undefined ? e.base : (open ? cells.loaded(e.r, e.c) : undefined);
+      const base = force ? undefined : e.base !== undefined ? e.base : (open ? cells.loaded(e.r, e.c) : undefined);
       return { row: e.r, column: e.c, value: e.value ?? "", ...(base !== undefined ? { base: String(base ?? "") } : {}) };
     });
     const shown = layout ?? this.shownLayout(sheet, edits.reduce((a, e) => Math.min(a, e.r), Infinity), edits.reduce((a, e) => Math.max(a, e.r), 0));
@@ -3894,10 +3975,17 @@ export class WorkbookScreen {
     const settle = (ok: boolean) => this.cellsSettled(id, edits, ok);
     const reads = [...new Set(edits.flatMap((e) => e.from ?? []))];
     await this.afterUndo();
+    const now = force ? edits : await this.checkedCells(id, edits);
+    if (typeof now === "string") {
+      settle(false);
+      this.grid.invalidate();
+      if (!this.lost(id, edits, now)) this.refuse(`Not saved: ${now}`);
+      return false;
+    }
     for (let turn = 0; ; turn++) {
       // Its place now: sheets may have moved since it was typed.
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
-      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, edits, force, lay && this.sheets.find((s) => s.id === id)?.layout);
+      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force, lay && this.sheets.find((s) => s.id === id)?.layout);
       if (sheet === undefined || !own) {
         settle(false);
         this.grid.invalidate();
@@ -3919,9 +4007,9 @@ export class WorkbookScreen {
         const { code, moved } = e as RpcError;
         if (moved && lay && !turn) {
           await this.refreshSheet();
-          const now = this.sheets.find((s) => s.id === id)?.layout;
+          const lies = this.sheets.find((s) => s.id === id)?.layout;
           // Only the sheets have other places: once more, to its new one.
-          if (now !== undefined && now !== layout && await this.sameCells(id, lay)) continue;
+          if (lies !== undefined && lies !== layout && await this.sameCells(id, lay)) continue;
         }
         settle(false);
         await this.refreshSheet();
@@ -3945,11 +4033,13 @@ export class WorkbookScreen {
     if (beside) [e] = this.showCells([e]);
     // `[@column]` has a meaning only for a column; anything else is checked as in any cell.
     const input = beside && !typed.includes("[") ? await this.formulaParses({ sheet: id, r: e.r, c: e.c }, typed) : closeBrackets(typed);
-    if (input === null) { settle(false); this.grid.invalidate(); return false; }
+    if (input === null) { if (beside) this.cellsSettled(id, [e], false, false); this.grid.invalidate(); return false; }
     e = { ...e, value: input };
     return this.inTableOrder(() => this.inSheetOrder(async () => {
+      const now = force || !beside ? [e] : await this.checkedCells(id, [e]);
+      if (typeof now === "string") { settle(false); this.lost(id, [{ ...e, value: typed }], now); return false; }
       const sheet = this.indexOf(id), same = !lay || await this.sameCells(id, lay);
-      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, [e], force || !beside, this.sheets.find((s) => s.id === id)?.layout);
+      const own = sheet === undefined || !same ? null : this.sheetInputs(sheet, now, force || !beside, this.sheets.find((s) => s.id === id)?.layout);
       if (sheet === undefined || !own) { settle(false); this.lost(id, [{ ...e, value: typed }], MOVED); return false; }
       try {
         if (to && this.active?.id === id) await this.makeRoom(to, 1);
@@ -3999,20 +4089,26 @@ export class WorkbookScreen {
   /** The Undo (or Redo) whose result is not on screen yet, counted from 1; 0 when there is none. */
   private flipped = 0;
   private flips = 0;
+  /** The latest one that was answered. */
+  private flippedTo = 0;
+  /** The turn of the latest one, see `Write`. */
+  private flippedAt = 0;
   /** The cells on screen are read again after an Undo: an edit based on the ones before it would be
    *  refused as if somebody else had changed them. */
   private async afterUndo(): Promise<void> {
     const which = this.flipped;
-    if (!which) return;
-    const end = Date.now() + 3000;
-    while (this.active && !this.disposed && !this.model.cells.current && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+    // One that is still to be sent comes after whoever asks.
+    if (!which || which > this.flippedTo) return;
+    const end = Date.now() + 10_000, current = () => this.model.cells.current && this.model.tables.every((a) => a.cache.current);
+    while (this.active && !this.disposed && !current() && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
     if (this.flipped === which) this.flipped = 0;
   }
 
   /** The same for one `step`: why the server refused it, or null. */
   private async flip(redo: boolean, step?: number): Promise<string | null> {
     let refused: string | null = null;
-    this.flipped = ++this.flips;
+    const which = this.flipped = ++this.flips;
+    this.flippedAt = nextTurn();
     this.ourTurn = Infinity;
     // After any edit still being sent, whichever kind it is.
     await this.inTableOrder(() => this.inSheetOrder(async () => {
@@ -4028,7 +4124,7 @@ export class WorkbookScreen {
         refused = (e as Error).message;
         if (step === undefined) this.reportConflict(e);
         if ((e as RpcError).code === "conflict") await this.refreshSheet(true);
-      }
+      } finally { this.flippedTo = which; }
     }));
     this.ourTurn = Date.now() + 2000;
     void this.afterUndo();
@@ -4241,7 +4337,7 @@ export class WorkbookScreen {
     if (this.indexOf(origin.sheet) === undefined) why = "Not saved: the sheet is hidden or gone.";
     if (note || away || busy || this.typing() || (this.gap && !this.gap.page) || document.querySelector("[aria-modal=true]")) {
       const { sheet } = origin;
-      this.refusedEntries = [...this.refusedEntries.filter((x) => x.sheet !== sheet || x.r !== origin.r || x.c !== origin.c),
+      this.refusedEntries = [...this.refusedEntries.filter((x) => x.sheet !== sheet || x.r !== origin.r || x.c !== origin.c || x.shown !== shown),
         { sheet, r: origin.r, c: origin.c, shown, at, why, inBar: fromBar }];
       this.showRefused();
       return;
@@ -4732,7 +4828,7 @@ export class WorkbookScreen {
     const params = { sheet, row: at.r, column: at.c, cells, mode, layout, ...(reads.length ? { reads } : {}), ...(shape.merged?.length || shape.borders?.length || shape.widths?.some((w) => w) ? { shape } : {}) };
     if (!this.fitsMessage(rows * columns, { op: "sheet_paste_cells", ...params })) return;
     try {
-      const area = await this.pasted(sheet, { row: at.r, column: at.c, rows, columns }, () => this.rpc.call("sheet_paste_cells", params));
+      const area = await this.filled(sheet, { row: at.r, column: at.c, rows, columns }, () => this.rpc.call("sheet_paste_cells", params));
       this.selectPasted(before, sheet, area);
       this.personEdited(area, this.sheets.find((s) => s.index === sheet)?.name);
       const styled = formats && (mode === "all" || mode === "formats") && cells.some((r) => r.some((c) => c.style));
@@ -4744,18 +4840,25 @@ export class WorkbookScreen {
     }
   }
 
-  /** Cells that a paste of ours is about to fill: what is typed there meanwhile goes over it. */
-  private pasting = new Set<{ id: number; area: CellArea }>();
-  private async pasted(sheet: number, area: CellArea, work: () => Promise<CellArea>): Promise<CellArea> {
-    const on = { id: this.idOf(sheet), area };
-    this.pasting.add(on);
-    let over = Promise.resolve();
+  /** Cells that a paste or a fill of ours is about to change: what is typed there meanwhile goes over
+   *  it. Without an area it is not known yet which cells those are. */
+  private filling = new Set<{ id: number; area?: CellArea; write: Write }>();
+  private async filled<T>(sheet: number, area: CellArea, work: () => Promise<T>): Promise<T> {
+    const on = { id: this.idOf(sheet), area, write: { turn: nextTurn() } as Write };
+    this.filling.add(on);
+    let read = Promise.resolve();
     try {
-      const filled = await this.inSheetOrder(work);
+      const out = await this.inSheetOrder(async () => { const out = await work(); this.wrote([on.write], "saved"); return out; });
       await this.refreshSheet();
-      over = this.cellsRead();
-      return filled;
-    } finally { void over.then(() => this.pasting.delete(on)); }
+      read = this.cellsRead();
+      return out;
+    } finally { this.wrote([on.write], "refused"); void read.then(() => this.filling.delete(on)); }
+  }
+  /** While `work` finds out which cells it changes, any of the sheet may be one. */
+  private async somewhere<T>(work: () => Promise<T>): Promise<T> {
+    const on = { id: this.active?.id ?? -1, write: { turn: nextTurn() } };
+    this.filling.add(on);
+    try { return await work(); } finally { this.filling.delete(on); }
   }
 
   /** The cells on the screen are as they were at the last refresh, or later. */
@@ -4800,7 +4903,7 @@ export class WorkbookScreen {
           ? await this.pasteLayout(sheet, at.r, at.r + source.rows - 1)
           : await this.pasteLayout(sheet, Math.min(source.row, at.r), Math.max(source.row, at.r) + source.rows - 1);
         if (layout === null) return;
-        area = await this.pasted(sheet, { ...source, row: at.r, column: at.c }, () => this.rpc.call("sheet_move", {
+        area = await this.filled(sheet, { ...source, row: at.r, column: at.c }, () => this.rpc.call("sheet_move", {
           sheet, source, row: at.r, column: at.c, layout,
           ...(other ? { from_sheet: clip.sheet, ...(clip.layout !== undefined ? { source_layout: clip.layout } : {}) } : {}),
         }));
@@ -4809,7 +4912,7 @@ export class WorkbookScreen {
       } else {
         const layout = await this.pasteLayout(sheet, at.r, at.r + (transpose ? source.columns : source.rows) - 1);
         if (layout === null) return;
-        area = await this.pasted(sheet, { row: at.r, column: at.c, rows: transpose ? source.columns : source.rows, columns: transpose ? source.rows : source.columns }, () => this.rpc.call("sheet_paste", {
+        area = await this.filled(sheet, { row: at.r, column: at.c, rows: transpose ? source.columns : source.rows, columns: transpose ? source.rows : source.columns }, () => this.rpc.call("sheet_paste", {
           from_sheet: clip.sheet, source, sheet, row: at.r, column: at.c, mode, transpose, layout, ...(widths ? { widths } : {}),
           ...(clip.layout !== undefined ? { source_layout: clip.layout } : {}),
         }));
@@ -4914,7 +5017,7 @@ export class WorkbookScreen {
       cells.expect({ r0: area.row, r1: area.row + area.rows - 1, c0: area.column, c1: area.column + area.columns - 1,
         from: (r, c) => !!(direction === "down" ? cells.cell(area.row, c) : cells.cell(r, area.column)) });
       this.grid.invalidate();
-      const info = await this.inSheetOrder(() => this.rpc.call("sheet_fill", { sheet, area, direction, layout }));
+      const info = await this.filled(sheet, area, () => this.rpc.call("sheet_fill", { sheet, area, direction, layout }));
       this.sheetReplied(info);
       this.personEdited(area);
       cells.filled();
@@ -4976,7 +5079,7 @@ export class WorkbookScreen {
       const sheet = this.active.index;
       const layout = this.shownLayout(sheet, target.r0, target.r1);
       if (layout === null) { back(); return; }
-      const info = await this.inSheetOrder(() => this.rpc.call("sheet_drag_fill", { sheet, source: areaOf(source), target: t, layout }));
+      const info = await this.filled(sheet, t, () => this.rpc.call("sheet_drag_fill", { sheet, source: areaOf(source), target: t, layout }));
       this.sheetReplied(info);
     } catch (e) {
       back();

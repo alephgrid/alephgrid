@@ -15,7 +15,9 @@ export function regionKeys(regions: () => Region[]): () => void {
     if (!all.length) return;
     e.preventDefault();
     e.stopPropagation();
-    const at = all.findIndex((r) => r.el.contains(document.activeElement)), step = e.shiftKey ? -1 : 1;
+    // A part can stand within another one: the innermost is where the focus is.
+    const within = all.filter((r) => r.el.contains(document.activeElement));
+    const at = all.findIndex((r) => within.includes(r) && !within.some((x) => x !== r && r.el.contains(x.el))), step = e.shiftKey ? -1 : 1;
     const to = all[at < 0 ? (e.shiftKey ? all.length - 1 : 0) : (at + step + all.length) % all.length];
     if (to.focus) to.focus(); else first(to.el)?.focus();
   };

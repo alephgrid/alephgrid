@@ -4,7 +4,7 @@
 // one; `ensure` splits what is on screen between them.
 
 import type { Rpc } from "./api";
-import { MAX_SHEET_ROWS, RowCache, SheetCache, type FetchRpc, type Region } from "./cache";
+import { MAX_SHEET_ROWS, RowCache, SheetCache, type FetchRpc, type Region, type Write } from "./cache";
 import { columnLetter, isNumericKind, rawText } from "./format";
 import type { Cell, GridCell, GridTable, Pending } from "./grid";
 import { decimalsOf, plainFormat, plainText, type Decimals } from "./plainnumbers";
@@ -406,6 +406,12 @@ export class SheetModel {
   pending(r: number, c: number): boolean {
     const area = this.at(c);
     return area ? area.cache.pending(r - 1, c - area.c0) : this.cells.pending(r, c);
+  }
+
+  /** The latest entry of this client in the cell that is still being saved. */
+  last(r: number, c: number): Write | undefined {
+    const area = this.at(c);
+    return area ? area.cache.last(r - 1, c - area.c0) : this.cells.last(r, c);
   }
 
   /** Whether what the cell holds is known: it was read, or this client wrote it. */
