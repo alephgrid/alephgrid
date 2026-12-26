@@ -45,10 +45,17 @@ let current: WorkbookScreen | null = null;
 
 /** U.02: leaving a workbook with changes the server has not acknowledged asks first; they
  *  are kept and resent while the workbook stays open, and would be lost by leaving. */
-async function mayLeave(): Promise<boolean> {
+function mayLeave(): Promise<boolean> {
+  return current ? current.goingAway(leaveNow) : Promise.resolve(true);
+}
+
+async function leaveNow(): Promise<boolean> {
+  if (current && !await current.leave()) return false;
   // What is on its way over an open connection lands in a moment (a new workbook's first sheet,
   // which nobody typed, among it): only what stays behind is worth a question.
   for (let i = 0; i < 20 && current?.saving(); i++) await new Promise((r) => setTimeout(r, 50));
+  // The answer may have been a refusal: then there is something to correct.
+  if (current && !(await current.leave() && await current.givesUp())) return false;
   if (!current?.hasUnsaved()) return true;
   return confirmDialog("Leave with unsaved changes?",
     "Some changes have not reached the server yet. Stay and they are sent when the connection is back; leave and they are lost.", "Leave anyway");
@@ -64,7 +71,7 @@ function navigate(path: string): void {
 
 let shownPath = location.pathname + location.search;
 window.addEventListener("popstate", () => {
-  if (current?.hasUnsaved()) {
+  if (current?.hasUnsaved() || current?.typed()) {
     // Stay on the workbook (put its address back), then ask.
     const target = location.pathname + location.search;
     history.pushState(null, "", shownPath);

@@ -349,6 +349,15 @@ review did not cover the whole code.
 - What is typed in a cell or in the formula bar is saved when you click a sheet tab, or go to another sheet
   through the list of sheets or a menu. A refused entry keeps you where you are, with the text and the reason.
   The text was lost, and a message said that someone else had changed the cell.
+- What you type after you choose another sheet goes to that sheet, also while the last entry is still being
+  saved. When that entry is refused later, a note at the grid names the cell and keeps the text to correct.
+- The tab of a formula's own sheet leads back to it, and the formula goes on. It was saved as it was, and
+  what you typed next replaced it.
+- A formula left at an open bracket is not saved as an error when you click elsewhere.
+- *All workbooks* waits until what you typed is saved, and stays when it is refused.
+- After *Duplicate sheet*, *Move sheet* and *Hide sheet* the cells have the keyboard.
+- After Tab, Shift+Tab or a click the formula bar shows the next cell at once. Until the entry was saved it
+  held the last text, and what was typed quickly in the bar was added to it.
 - An export to CSV, Parquet, Arrow or JSON that fails says why. It said nothing. One that works says so too.
 - Each sheet keeps its selection and scroll position while the workbook is open.
 - `TODAY()` and `NOW()` use the time zone of the computer when Alephgrid runs there for you alone. They used
@@ -357,8 +366,8 @@ review did not cover the whole code.
 - *Rename table* renames the table and its sheet as one step, and refuses `TRUE`, `2024` and `R1C1`.
 - A file that is not a table is refused in plain words. The message showed a path on the server.
 - The note of an error names no internal sheet, and *Go to source* is there only when it leads somewhere.
-- The chart button says what it needs, as the menu does. After a rename that is given up the cells have the
-  keyboard.
+- The chart button says what it needs, also to the keyboard, and offers Summarize.
+- After a rename that is given up the cells have the keyboard.
 - F6 stops at the find bar while it is open. The arrow keys stay in the sheet tabs when they leave a pivot
   table. The active row in the list of sheets and in the command search has a mark that is easy to see.
 

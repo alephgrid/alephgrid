@@ -133,7 +133,9 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 /** `from`: the cells of this workbook that the value was copied from. */
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
-  typed?: boolean };
+  typed?: boolean;
+  /** The editor closed because the focus went elsewhere. */
+  left?: boolean };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -1724,6 +1726,70 @@ export class Grid {
     return !!this.jumping && (!this.selectingFrom || sameRange(this.selectingFrom, this.selection()));
   }
 
+  private lost: ((typed: string) => void) | null = null;
+
+  /** Another sheet is on its way: what is typed until `work` is done is for the cells shown then,
+   *  wherever the focus is. When it does not come (false), `lost` is given what was typed. With
+   *  `page` another page comes, and nothing typed is for these cells. */
+  hold(work: Promise<boolean>, lost: (typed: string) => void, page = false): void {
+    // What waits for a jump on this sheet is not for the next one either.
+    if (this.jumping) this.lost ??= lost;
+    this.release();
+    this.held = [];
+    const listener = new AbortController(), on = { capture: true, signal: listener.signal };
+    let stays = false, quiet = 0;
+    const end = () => { clearTimeout(quiet); listener.abort(); if (this.jumping === run) this.release(); };
+    // It did not come: a person who types on without looking up must not add to what was refused.
+    // What is typed goes nowhere until there is a pause, another key or the pointer.
+    const pause = () => { clearTimeout(quiet); quiet = window.setTimeout(end, 600); };
+    const run: Promise<boolean> = work.catch(() => false).then(async (came) => {
+      // First whoever asked for the sheet goes to a cell of it. No timer: a press of the pointer
+      // that ends the wait must find the keys where they belong.
+      for (let i = 0; i < 30; i++) await null;
+      if (this.jumping !== run || this.disposed) { end(); return false; }
+      if (!came) {
+        stays = true;
+        for (const type of ["pointerdown", "input"]) window.addEventListener(type, end, on);
+        pause();
+        return false;
+      }
+      listener.abort();
+      this.jumping = this.lost = null;
+      const keys = this.held;
+      this.held = [];
+      if (page) return false;
+      this.replay(keys);
+      return true;
+    });
+    this.jumping = run;
+    this.selectingFrom = null;
+    this.lost = lost;
+    window.addEventListener("keydown", (e) => {
+      if (this.jumping !== run) return;
+      if (stays) {
+        if (["Shift", "Control", "Meta", "Alt"].includes(e.key) || (e.target as Element | null)?.closest?.("[aria-modal=true]")) return;
+        if (e.metaKey || e.ctrlKey || (e.key.length > 1 && e.key !== "Enter" && e.key !== "Tab")) { end(); return; }
+        e.stopPropagation();
+        e.preventDefault();
+        this.held.push(e);
+        pause();
+        return;
+      }
+      if ((e.target as Element | null)?.closest?.("input, textarea, select, [contenteditable], [aria-modal=true], .right-panel")) return;
+      e.stopPropagation();
+      this.onKey(e);
+    }, on);
+  }
+
+  /** Something else was chosen: what was typed for the sheet that was on its way has no cell. */
+  release(): void {
+    if (!this.lost) return;
+    const { lost, held } = this, typed = held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("");
+    this.jumping = this.lost = null;
+    this.held = [];
+    if (typed && !this.disposed) lost(typed);
+  }
+
   private replay(keys: KeyboardEvent[]): void {
     for (const e of keys) {
       if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
@@ -1743,7 +1809,8 @@ export class Grid {
     if (!this.handlers.jump) { land(this.model.edge(from, dr, dc)); return; }
     // A lost connection must not hold the keyboard.
     const late = new Promise<null>((done) => window.setTimeout(done, 1500, null));
-    this.jumping = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
+    const run: Promise<boolean> = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
+      if (this.jumping !== run) return false; // another sheet was asked for meanwhile
       this.jumping = null;
       if (this.disposed) return false;
       // Not when the user selected something else meanwhile.
@@ -1753,6 +1820,7 @@ export class Grid {
       this.replay(keys);
       return true;
     });
+    this.jumping = run;
     // Keys left from a select-all that was given up are not for this jump.
     this.held = [];
     this.selectingFrom = null;
@@ -1986,7 +2054,7 @@ export class Grid {
       if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
     if (value === before) return true;
-    return this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
+    return this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true, left: !dr && !dc }]);
   }
 
   // --------------------------------------------------------------- drawing

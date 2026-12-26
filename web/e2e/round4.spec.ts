@@ -169,6 +169,38 @@ test("a refused entry is corrected or given up, and then the tab opens", async (
   await expect(bar(page)).toHaveValue("9.0");
 });
 
+test("the formula bar speaks of the next cell while the last entry is still being saved", async ({ page }) => {
+  const wb = await server.createWorkbook("Fast typist"), ws = await server.connect(wb);
+  connected.push(ws);
+  await sheets("One")(ws);
+  let hold = false;
+  const held: (() => void)[] = [];
+  await page.routeWebSocket(/\/ws\//, (client) => {
+    const srv = client.connectToServer();
+    client.onMessage((m) => srv.send(m));
+    srv.onMessage((m) => { if (hold) held.push(() => client.send(m)); else client.send(m); });
+  });
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(at(page)).toHaveText("A1");
+  const next = [["B1", () => page.keyboard.press("Tab")], ["A1", () => page.keyboard.press("Shift+Tab")], ["B3", () => page.getByRole("grid", { name: "Sheet One" }).click({ position: { x: 200, y: 80 } })]] as const;
+  for (const [i, [to, leave]] of next.entries()) {
+    await bar(page).click();
+    await bar(page).press("ControlOrMeta+a");
+    await page.keyboard.type(`first ${i}`);
+    hold = true;
+    await leave();
+    await expect(at(page)).toHaveText(to);
+    // The answer has not come: what is typed next begins with what is in that cell, not with the last text.
+    await bar(page).click();
+    expect(await bar(page).inputValue()).not.toContain(`first ${i}`);
+    await page.keyboard.press("Escape");
+    hold = false;
+    for (const send of held.splice(0)) send();
+    await expect(page.getByText("Saved", { exact: true })).toBeVisible();
+  }
+  expect([await cell(ws, 0, 0, 0), await cell(ws, 0, 0, 1)]).toEqual(["first 2", "first 1"]);
+});
+
 test("another sheet opens after a moment when the answer to an entry does not come", async ({ page }) => {
   const wb = await server.createWorkbook("Slow answer"), ws = await server.connect(wb);
   connected.push(ws);
@@ -188,10 +220,211 @@ test("another sheet opens after a moment when the answer to an entry does not co
   hold = true;
   await tab(page, "Calc").click();
   await expect(grid(page, "Calc")).toBeFocused();
+  // The person writes here by now.
+  await page.keyboard.type("here");
   hold = false;
   for (const send of held.splice(0)) send();
-  // It was refused after all: back to its cell.
+  // It was refused after all: that is said with its place and its text, and nobody is taken away.
+  const note = page.getByRole("alert").filter({ hasText: "orders!A4" });
+  await expect(note).toContainText(/orders!A4, “abc”\. Not saved: .*"abc" is not one/);
+  await page.keyboard.type(" too");
+  await expect(editor(page)).toHaveValue("here too");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => cell(ws, 1, 0, 0)).toBe("here too");
+  await note.getByRole("button", { name: "Correct orders!A4" }).click();
   await kept(page, "orders", "A4", "abc", VALUE);
+  await expect(note).toBeHidden();
+  await editor(page).fill("5");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => server.exportCsv(wb, { table: "orders" })).toContain("5,");
+});
+
+/** Answers of the server that come `ms` later, as over a slow line. */
+async function slowLine(page: Page, ms: number): Promise<{ on: boolean }> {
+  const line = { on: false };
+  await page.routeWebSocket(/\/ws\//, (client) => {
+    const srv = client.connectToServer();
+    let last = Promise.resolve();
+    client.onMessage((m) => srv.send(m));
+    srv.onMessage((m) => {
+      const wait = line.on ? new Promise((r) => setTimeout(r, ms)) : null;
+      last = last.then(async () => { await wait; client.send(m); });
+    });
+  });
+  return line;
+}
+
+/** Ways to another sheet. */
+const LEAVE: [string, (page: Page) => Promise<void>][] = [
+  ["its tab", (page) => tab(page, "Other").click()],
+  ["the list of sheets", async (page) => {
+    await page.getByRole("button", { name: "All sheets" }).click();
+    await page.getByRole("dialog", { name: "All sheets" }).getByText("Other", { exact: true }).click();
+  }],
+  ["New sheet", async (page) => {
+    await page.getByRole("button", { name: "New sheet", exact: true }).click();
+    await page.getByRole("menuitem", { name: /New sheet/ }).click();
+  }],
+  ["Duplicate sheet", (page) => menuCommand(page, "Sheet", "Duplicate sheet")],
+];
+
+const open = (page: Page) => page.locator('.tab[aria-selected="true"] .tab-name');
+
+for (const ms of [300, 1000]) for (const [way, go] of LEAVE) for (const field of ["cell", "bar"]) {
+  test(`what is typed after ${way} is for that sheet, while the ${field} is saved ${ms} ms later`, async ({ page }) => {
+    const wb = await server.createWorkbook("Slow line"), ws = await server.connect(wb);
+    connected.push(ws);
+    await sheets("Calc", "Other")(ws);
+    const line = await slowLine(page, ms);
+    await page.goto(`${server.url}/w/${wb}`);
+    await expect(at(page)).toHaveText("A1");
+    for (const [i, pause] of [0, 50, 200].entries()) {
+      await tab(page, "Calc").click();
+      await expect(open(page)).toHaveText("Calc");
+      await goToCell(page, `B${i + 2}`);
+      await expect(at(page)).toHaveText(`B${i + 2}`);
+      if (field === "bar") await bar(page).click();
+      await page.keyboard.type(`first ${i}`);
+      line.on = true;
+      await go(page);
+      await page.waitForTimeout(pause);
+      await page.keyboard.type(`second ${i}`);
+      await page.keyboard.press("Enter");
+      await expect(open(page)).not.toHaveText("Calc");
+      const name = await open(page).textContent();
+      const second = async () => {
+        const index = (await ws.call("sheets")).find((x) => x.name === name)!.index;
+        return Promise.all([0, 1, 2].map((r) => cell(ws, index, r, 0)));
+      };
+      await expect.poll(second).toContain(`second ${i}`);
+      line.on = false;
+      expect(await cell(ws, 0, i + 1, 1)).toBe(`first ${i}`);
+    }
+    await expect(page.locator(".toast-error")).toHaveCount(0);
+  });
+}
+
+test("an entry that somebody else was faster with is said with its place, and is not lost", async ({ page }) => {
+  const wb = await server.createWorkbook("Two people"), ws = await server.connect(wb);
+  connected.push(ws);
+  await sheets("Calc", "Other")(ws);
+  const line = await slowLine(page, 1000);
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(at(page)).toHaveText("A1");
+  await goToCell(page, "B2");
+  await page.keyboard.type("mine");
+  line.on = true;
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 1, column: 1, value: "theirs" }] });
+  await tab(page, "Other").click();
+  await page.keyboard.type("second");
+  const note = page.getByRole("alert").filter({ hasText: "Calc!B2" });
+  await expect(note).toContainText("Calc!B2, “mine”. Not saved:");
+  await expect(editor(page)).toHaveValue("second");
+  await expect(open(page)).toHaveText("Other");
+  await page.keyboard.press("Enter");
+  line.on = false;
+  await expect.poll(() => cell(ws, 1, 0, 0)).toBe("second");
+  expect(await cell(ws, 0, 1, 1)).toBe("theirs");
+  await note.getByRole("button", { name: "Correct Calc!B2" }).click();
+  await expect(open(page)).toHaveText("Calc");
+  await expect(editor(page)).toHaveValue("mine");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => cell(ws, 0, 1, 1)).toBe("mine");
+});
+
+for (const [text, address, why] of [["abc", "A4", VALUE], ["=SUM(1,2)", "C4", FORMULA]] as const) {
+  test(`what is typed for another sheet does not go on in the ${text} that was refused`, async ({ page }) => {
+    await setUp(page, "Stayed", twoTables);
+    await hear(page);
+    for (const pause of [0, 50, 200]) {
+      await goToCell(page, address);
+      await page.keyboard.type(text);
+      await tab(page, "Calc").click();
+      await page.waitForTimeout(pause);
+      await page.keyboard.type("next");
+      await page.keyboard.press("Enter");
+      await kept(page, "orders", address, text, why);
+      await expect(page.locator(".toast")).toContainText("“next” was not entered: the sheet it was typed for did not open.");
+      await page.keyboard.press("Escape");
+      await expect(problem(page)).toBeHidden();
+    }
+  });
+}
+
+test("a press of the pointer opens the sheet that waits, and the keys before it stay in their cell", async ({ page }) => {
+  const wb = await server.createWorkbook("Quick hand"), ws = await server.connect(wb);
+  connected.push(ws);
+  await sheets("Calc", "Other")(ws);
+  const line = await slowLine(page, 1000);
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(at(page)).toHaveText("A1");
+  await goToCell(page, "B2");
+  await page.keyboard.type("first");
+  line.on = true;
+  await tab(page, "Other").click();
+  await page.keyboard.type("second");
+  await page.locator(".grid-scroller").click({ position: { x: 200, y: 160 } });
+  await page.keyboard.type("third");
+  await page.keyboard.press("Enter");
+  line.on = false;
+  await expect.poll(async () => (await Promise.all([0, 1, 2, 3, 4, 5, 6, 7].map((r) => cell(ws, 1, r, 1)))).filter(Boolean)).toEqual(["third"]);
+  expect([await cell(ws, 1, 0, 0), await cell(ws, 0, 1, 1)]).toEqual(["second", "first"]);
+});
+
+test("the list of workbooks opens once a formula is saved, and not over one that is refused", async ({ page }) => {
+  const wb = await server.createWorkbook("Left"), ws = await server.connect(wb);
+  connected.push(ws);
+  await sheets("Calc")(ws);
+  const line = await slowLine(page, 300);
+  await page.goto(`${server.url}/w/${wb}`);
+  await expect(at(page)).toHaveText("A1");
+  await goToCell(page, "B2");
+  await page.keyboard.type("=1+");
+  line.on = true;
+  await menuCommand(page, "File", "All workbooks");
+  await expect(problem(page)).toBeVisible();
+  await expect(editor(page)).toHaveValue("=1+");
+  expect(page.url()).toContain(`/w/${wb}`);
+  await editor(page).fill("=1+1");
+  await menuCommand(page, "File", "All workbooks");
+  await page.keyboard.type("x");
+  await page.waitForURL((u) => !u.pathname.startsWith("/w/"));
+  expect(await cell(ws, 0, 1, 1)).toBe("2");
+});
+
+for (const typed of ["=", "=2*", "=SUM("]) {
+  test(`the tab of a formula's own sheet leads back to it, and ${typed} goes on`, async ({ page }) => {
+    const ws = await setUp(page, "Own tab", async (w) => {
+      await sheets("Calc", "Other")(w);
+      await w.call("sheet_set", { sheet: 1, inputs: [{ row: 0, column: 0, value: "7" }] });
+    });
+    await goToCell(page, "B2");
+    await page.keyboard.type(typed);
+    await tab(page, "Other").click();
+    await expect(open(page)).toHaveText("Other");
+    await grid(page, "Other").click({ position: { x: 80, y: 35 } });
+    await expect(bar(page)).toHaveValue(`${typed}Other!A1`);
+    await tab(page, "Calc").click();
+    await expect(open(page)).toHaveText("Calc");
+    await expect(bar(page)).toBeFocused();
+    await page.keyboard.type(typed === "=SUM(" ? ")*10" : "*10");
+    await expect(bar(page)).toHaveValue(`${typed}Other!A1${typed === "=SUM(" ? ")" : ""}*10`);
+    await page.keyboard.press("Enter");
+    await expect.poll(() => cell(ws, 0, 1, 1)).toBe(typed === "=2*" ? "140" : "70");
+  });
+}
+
+test("a formula left at an open bracket is not saved as an error", async ({ page }) => {
+  const ws = await setUp(page, "Open bracket", sheets("Calc", "Other"));
+  await goToCell(page, "B2");
+  await page.keyboard.type("=SUM(");
+  await tab(page, "Other").click();
+  await expect(open(page)).toHaveText("Other");
+  await page.getByRole("button", { name: "All sheets" }).click();
+  await expect(problem(page)).toHaveText(/^Formula not saved: it ends at an open bracket\./);
+  await expect(open(page)).toHaveText("Calc");
+  await expect(bar(page)).toHaveValue("=SUM(");
+  expect(await cell(ws, 0, 1, 1)).toBeNull();
 });
 
 test("the active row of the list of sheets and of the command search has a mark that is seen", async ({ page }) => {
@@ -446,8 +679,14 @@ test("the chart button says what it needs, as the menu does", async ({ page }) =
   await setUp(page, "Chart button", orders);
   const button = page.getByRole("button", { name: "Insert chart" });
   await goToCell(page, "B2:B5");
-  await expect(button).toBeDisabled();
-  await expect(button).toHaveAttribute("title", /Choose a column of numbers, or use Summarize/);
+  await expect(button).toHaveAttribute("aria-disabled", "true");
+  await expect(button).toHaveAccessibleDescription("Choose a column of numbers, or use Summarize.");
+  // The keyboard reaches it, and pressed it offers what it speaks of.
+  await button.focus();
+  await expect(button).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".toast")).toContainText("Choose a column of numbers, or use Summarize.");
+  await expect(page.locator(".toast").getByRole("button", { name: "Summarize" })).toBeVisible();
   await goToCell(page, "C2:C5");
   await expect(button).toBeEnabled();
 });
