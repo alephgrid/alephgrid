@@ -22,7 +22,7 @@ mod format;
 mod layout;
 pub(crate) mod series;
 pub use layout::{Axis, ColorFilter, ColorOf, RangeColors, LineSize, MergeMode, SheetLayout, GRID_COLUMN_WIDTH, GRID_ROW_HEIGHT, MAX_LAYOUT_ROWS};
-pub use find::{SheetMatches, SheetSearch, SortBy, SortOn};
+pub use find::{SheetMatches, SheetReplacePreview, SheetReplaced, SheetSearch, SortBy, SortOn};
 pub(crate) use find::MAX_LIST;
 mod links;
 mod pivots;
@@ -173,6 +173,9 @@ pub struct Sheets {
     layouts_at_begin: Vec<u64>,
     /// The sheets' stable ids then.
     ids_at_begin: Vec<u32>,
+    /// The highest stable id a sheet of this workbook ever had, also while there is no model:
+    /// ids are never given twice, as pivots, rules, comments and undo steps are kept by them.
+    ids_used: u32,
     /// The change in progress made or dropped the model as a whole: no step describes that.
     replaced: bool,
     /// The revision of the change in progress.
@@ -236,6 +239,31 @@ impl Drop for HiddenToo {
     }
 }
 
+/// The most characters a sheet's name can have, as in the files it is exported to.
+const MAX_NAME: usize = 31;
+
+/// Why `name` cannot name a sheet: the rule the sheet engine keeps, in words.
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("a sheet needs a name");
+    }
+    let mut odd: Vec<char> = Vec::new();
+    for c in name.chars().filter(|c| "\\/*?:[]".contains(*c)) {
+        if !odd.contains(&c) {
+            odd.push(c);
+        }
+    }
+    if !odd.is_empty() {
+        let said: Vec<String> = odd.iter().map(char::to_string).collect();
+        bail!("sheet names cannot contain {}", said.join(" or "));
+    }
+    let length = name.chars().count();
+    if length > MAX_NAME {
+        bail!("sheet names can have up to {MAX_NAME} characters; this one has {length}");
+    }
+    Ok(())
+}
+
 impl Sheets {
     pub fn from_bytes(bytes: Option<Vec<u8>>) -> Result<Sheets> {
         let model = match bytes {
@@ -257,6 +285,7 @@ impl Sheets {
             table_names: Vec::new(),
             layouts_at_begin: vec![],
             ids_at_begin: vec![],
+            ids_used: 0,
             replaced: false,
             stamp: 0,
             layouts: vec![],
@@ -293,6 +322,7 @@ impl Sheets {
 
     pub(crate) fn attach(&mut self) {
         if let Some(m) = self.model.as_mut() {
+            m.keep_sheet_ids(self.ids_used);
             m.set_external_functions(self.external.clone());
             m.set_pivots(self.pivots.clone());
             m.set_hidden_formulas(self.hidden_formulas.clone());
@@ -575,6 +605,17 @@ impl Sheets {
         self.every_sheet().into_iter().map(|(id, _)| id).collect()
     }
 
+    /// The highest stable id a sheet has or had.
+    pub(crate) fn ids_used(&self) -> u32 {
+        self.model.as_ref().map_or(0, |m| m.sheet_ids_used()).max(self.ids_used)
+    }
+
+    /// Give new sheets ids above `used`.
+    pub(crate) fn keep_ids(&mut self, used: u32) {
+        self.ids_used = self.ids_used.max(used);
+        self.attach();
+    }
+
     /// Take the place of `earlier`: whoever waits for a change to commit sees that there is one.
     pub(crate) fn continue_from(&mut self, earlier: &Sheets) {
         self.changes = earlier.changes + 1;
@@ -702,11 +743,16 @@ impl Sheets {
 
     pub fn create(&mut self, name: &str) -> Result<SheetInfo> {
         let name = name.trim();
+        if !name.is_empty() {
+            check_name(name)?;
+        }
         let mut entries = 0;
         self.changes += 1;
         let index = match &mut self.model {
             None => {
-                self.model = Some(UserModel::new_empty("workbook", "en", "UTC", LANG).map_err(|e| anyhow!(e))?);
+                let mut model = ironcalc::base::Model::new_empty("workbook", "en", "UTC", LANG).map_err(|e| anyhow!(e))?;
+                model.number_sheets_after(self.ids_used);
+                self.model = Some(UserModel::from_model(model));
                 self.attach();
                 self.replaced = true;
                 self.undo_groups.clear();
@@ -763,8 +809,9 @@ impl Sheets {
     pub fn rename(&mut self, index: u32, name: &str) -> Result<()> {
         self.check_index(index)?;
         let name = name.trim();
-        if name.is_empty() {
-            bail!("sheet name cannot be empty");
+        check_name(name)?;
+        if self.unique_name(name, index) != name {
+            bail!("there is already a sheet named “{name}”");
         }
         let n = self.rename_raw(index, name)?;
         self.record(n);
@@ -780,6 +827,7 @@ impl Sheets {
             }
             // IronCalc needs at least one worksheet; drop the whole model instead.
             self.changes += 1;
+            self.ids_used = self.ids_used();
             self.model = None;
             self.replaced = true;
             self.undo_groups.clear();
@@ -1148,6 +1196,8 @@ impl Sheets {
         if let Some(only) = only {
             warnings.extend(keep_sheets(&mut imported, only)?);
         }
+        // The file's own ids say nothing here, and may be ids that sheets of this workbook had.
+        imported.number_sheets_after(self.ids_used());
         let mut imported = UserModel::from_model(imported);
         imported.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, self.cancel.clone());
         // Calculated once whatever the file says: not every program writes results.
@@ -1220,7 +1270,13 @@ impl Sheets {
 
     /// The sheets an .xlsx file would add, and its compatibility notes, without importing.
     pub fn preview_xlsx(path: &std::path::Path) -> Result<(Vec<SheetInfo>, Vec<String>)> {
-        unless_it_stops(|| Sheets::from_bytes(None)?.import_xlsx(path))
+        unless_it_stops(|| {
+            let mut read = Sheets::from_bytes(None)?;
+            let (sheets, mut warnings) = read.import_xlsx(path)?;
+            // Rows an export left out are nowhere in the file: say so before it is taken in.
+            warnings.splice(0..0, crate::xlsx::cut_tables(&read));
+            Ok((sheets, warnings))
+        })
     }
 
     /// Without the internal link sheet. Table cells (F.09), which other spreadsheets cannot
@@ -1414,14 +1470,10 @@ impl Sheets {
         Ok(notes)
     }
 
-    /// What an XLSX export of the sheets cannot keep (F.13), one note per finding, without
-    /// writing a file the user sees: table cells exported as values, dynamic arrays that need
+    /// The formulas of the sheets that Excel reads in another way: dynamic arrays that need
     /// Excel 365/2021 to spill, and functions Excel does not have.
-    pub fn xlsx_compatibility(&self) -> Result<Vec<String>> {
-        let path = std::env::temp_dir().join(format!("alephgrid-compat-{}-{}.xlsx", std::process::id(), crate::storage::now_ms()));
-        let notes = self.export_xlsx(&path);
-        let _ = std::fs::remove_file(&path);
-        let mut notes = notes?;
+    pub(crate) fn formulas_for_excel(&self) -> Result<Vec<String>> {
+        let mut notes = Vec::new();
         let m = self.model()?;
         for info in self.list() {
             let Ok(ws) = m.get_model().workbook.worksheet(info.index) else { continue };

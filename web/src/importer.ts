@@ -3,7 +3,8 @@
 // a stop button → errors that say what to fix, retried without uploading again.
 
 import { api, HttpError, stageUpload } from "./api";
-import { formatCount, formatValue } from "./format";
+import { formatCount, formatValue, isNumericKind } from "./format";
+import { decimalsOf, plainFormat, plainText } from "./plainnumbers";
 import { icon } from "./icons";
 import type { ColumnType, FilePreview, Imported, ImportProblem, ImportRequest, Kind, UploadCreated } from "./types";
 import { el, markInvalid } from "./ui";
@@ -122,6 +123,8 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     let nameInput: HTMLInputElement | null = null;
     const selects = new Map<string, Select>();
     let current: FilePreview | null = null;
+    /** The first rows with the types the reader found: what the file says. */
+    let asRead: FilePreview | null = null;
     const table = el("div", { class: "gd-preview", tabindex: "0", role: "region", "aria-label": "First rows" });
     const content: HTMLElement[] = [];
     /** What the reader is told about a CSV file, or which sheets of an Excel file to take. */
@@ -182,7 +185,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
           };
           // Read differently, the columns are other columns: their types are worked out again.
           selects.clear();
-          current = null;
+          current = asRead = null;
           invalid = null;
           void repreview();
         } }, ...options.map(([v, t]) => el("option", { value: v }, t))) as Select;
@@ -219,6 +222,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
 
     function renderTable(p: FilePreview): void {
       current = p;
+      asRead ??= p;
       guessed(p);
       const numeric = p.columns.map((c) => !["text", "bool"].includes(kindOf(c.sql_type)));
       const head = p.columns.map((c, i) => {
@@ -234,14 +238,43 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
         }
         return el("th", { scope: "col", class: numeric[i] ? "num" : "" }, el("div", { class: "gd-col" }, c.name), select);
       });
+      // Numbers are written as the table's cells will write them.
+      const columns = p.columns.map((c) => ({ name: c.name, sql_type: c.sql_type, kind: kindOf(c.sql_type) }));
+      const formats = columns.map((c, i) => plainFormat(c, decimalsOf(p.rows.map((r) => r[i]))));
       const rows = p.rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { class: numeric[i] ? "num" : "" },
-        formatValue(v, kindOf(p.columns[i].sql_type))))));
+        v !== null && isNumericKind(columns[i].kind) ? plainText(v, columns[i], formats[i]) : formatValue(v, columns[i].kind)))));
       const focused = (document.activeElement as HTMLElement | null)?.dataset?.column;
       table.replaceChildren(el("table", { class: "result-table" },
-        el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.` : "This file has no rows, only columns."),
+        el("caption", {}, p.rows.length ? `First ${formatCount(p.rows.length)} rows, as they will be added. Change a type if it was read wrong.${rounded(p)}` : "This file has no rows, only columns."),
         el("thead", {}, el("tr", {}, ...head)), el("tbody", {}, ...rows)));
       // The type controls moved into the new header: keep the keyboard where it was.
       if (focused) selects.get(focused)?.focus();
+    }
+
+    /** Whole numbers lose what stands after the decimal mark: said with the first one that does. */
+    function rounded(p: FilePreview): string {
+      for (const [i, c] of p.columns.entries()) {
+        if (!/INT$/.test(c.sql_type) || !asRead || /INT$/.test(asRead.columns[i]?.sql_type ?? "")) continue;
+        const at = asRead.rows.findIndex((r) => r[i] !== null && r[i] !== "" && !Number.isInteger(Number(r[i])));
+        if (at >= 0 && p.rows[at]) return ` ${c.name} is rounded to whole numbers: ${String(asRead.rows[at][i])} becomes ${String(p.rows[at][i])}.`;
+      }
+      return "";
+    }
+
+    /** The rows on screen could not be read with the type that was chosen for a column: they are
+     *  not what will be added, and those that do not fit are marked. */
+    function markMisfits(column: string, value?: string): void {
+      const i = current?.columns.findIndex((c) => c.name === column) ?? -1, caption = table.querySelector("caption");
+      if (i < 0 || !caption || !current) return;
+      const type = selects.get(column)!.value, number = isNumericKind(kindOf(type));
+      const wrong = current.rows.map((r) => r[i] !== null && (String(r[i]) === value || (number && Number.isNaN(Number(r[i])))));
+      table.querySelectorAll("tbody tr").forEach((tr, at) => {
+        const cell = tr.children[i];
+        cell.classList.toggle("gd-misfit", wrong[at]);
+        if (wrong[at]) cell.setAttribute("title", `Does not fit ${TYPE_LABELS[type] ?? type}`); else cell.removeAttribute("title");
+      });
+      const n = wrong.filter(Boolean).length;
+      caption.textContent = `First ${formatCount(current.rows.length)} rows, as they are in the file. ${n ? `${formatCount(n)} of them ${n === 1 ? "does" : "do"} not fit` : "A later row does not fit"} the type chosen for ${column}, so nothing can be added yet.`;
     }
 
     function types(): ColumnType[] {
@@ -282,7 +315,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
       // The column's type is the refused field: marked, described by the error, focused.
       clearInvalid();
       const select = problem?.column ? selects.get(problem.column) : undefined;
-      if (select) { invalid = select; markInvalid(select, error); }
+      if (select) { invalid = select; markInvalid(select, error); markMisfits(problem!.column!, problem!.value); }
     }
 
     async function pollProgress(id: string): Promise<void> {
@@ -338,7 +371,7 @@ export function filePane(workbookId: string, file: File, frame: PaneFrame, done:
     }
 
     frame.body.replaceChildren(el("form", { class: "gd-form", "data-testid": "import-dialog", onsubmit: (e: Event) => { e.preventDefault(); void submit(); } },
-      el("div", { class: "gd-line" }, fileLine(s.filename, detail), other), ...content, error, fixes, progress));
+      el("div", { class: "gd-line" }, fileLine(s.filename, detail), other), ...content, progress, el("div", { class: "gd-refused" }, error, fixes)));
     frame.primary(() => void submit());
     nameInput?.focus();
     nameInput?.select();

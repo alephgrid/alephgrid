@@ -161,7 +161,7 @@
 .footer { display: flex; align-items: center; gap: 2px; flex: none; height: var(--bar-h); min-width: 0; padding: 1px 8px 0; border-top: 1px solid var(--line); background: var(--surface); }
 .tab-add { display: inline-flex; align-items: center; justify-content: center; flex: none; width: var(--control-h); height: var(--control-h); border: 0; border-radius: var(--radius); background: transparent; color: var(--text-2); cursor: pointer; }
 .tab-add:hover, .tab-add[aria-expanded="true"] { background: var(--hover); color: var(--text); }
-.tabs { display: flex; align-self: stretch; flex: 0 2 auto; min-width: 96px; margin: 0 12px 0 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
+.tabs { display: flex; align-self: stretch; flex: 0 2 auto; min-width: max(96px, min(var(--tab-open, 96px), 50vw)); margin: 0 12px 0 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 /* Tabs scroll whole, and fade at a side with more of them. */
 .tabs { scroll-snap-type: x proximity; }
@@ -170,6 +170,8 @@
 [data-more="left"] { mask-image: linear-gradient(to left, #000 calc(100% - 24px), transparent); }
 [data-more="left right"] { mask-image: linear-gradient(to right, transparent, #000 24px calc(100% - 24px), transparent); }
 .tab { position: relative; display: inline-flex; align-items: center; gap: 6px; flex: none; height: 100%; padding: 0 12px; border: 0; border-radius: 0; background: transparent; color: var(--text-2); font-size: var(--text-md); white-space: nowrap; cursor: pointer; }
+/* A long name ends in "…"; the tab's title has all of it. */
+.tab-name { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
 .tab:hover { background: var(--hover); color: var(--text); }
 .tab.active { color: var(--text); font-weight: 600; }
 .tab.active::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; background: var(--accent); }
@@ -226,8 +228,15 @@
 .menu-more .icon { transform: rotate(-90deg); }
 .menu-item[aria-expanded="true"] { background: var(--hover); }
 .menu-side { z-index: 51; }
+/* With no room beside the menu it opens under its item, in the menu itself. */
+.menu-under { position: static; min-width: 0; max-height: none; margin: 0 0 4px 16px; padding: 0 0 0 4px; border-width: 0 0 0 1px; border-radius: 0; background: none; box-shadow: none; overflow: visible; animation: none; }
+.menu-item[aria-expanded="true"]:has(+ .menu-under) .menu-more .icon { transform: none; }
 /* Longer than the room under its button: it scrolls, and its end fades. */
 .menu-hang { overscroll-behavior: contain; }
+/* The items fade, not the menu: what is behind it does not show through. */
+.menu-hang[data-below] { mask-image: none; }
+.menu-hang[data-below]::after { content: ""; position: sticky; bottom: -4px; display: block; height: 32px; margin-top: -32px; background: linear-gradient(to top, var(--float), transparent); pointer-events: none; }
+.menu-under .menu-item { white-space: normal; }
 .menu-sep { height: 1px; margin: 4px 6px; background: var(--float-line); }
 .menu-note { padding: 0 10px 6px; color: var(--text-3); font-size: var(--text-sm); line-height: 16px; }
 .menu-lead .menu-note { padding-left: 34px; }
@@ -276,12 +285,12 @@
 }
 @media (max-width: 760px) {
   /* Everything stands on one line; what is not sent, and the painter's hint, get one more. */
-  .footer { flex-wrap: wrap; height: auto; min-height: var(--bar-h); }
+  .footer:has(> :is(.paint-hint, .draft-legend, .status-chip:not(.status-problems)):not([hidden])) { flex-wrap: wrap; height: auto; min-height: var(--bar-h); }
   .tabs { height: calc(var(--bar-h) - 2px); flex: 1 1 0; }
   /* The tabs take the room that is left, so the rows and the zoom stay on the first line. */
   .footer > .spacer, .footer > .stats:empty { display: none; }
   .paint-hint:not([hidden]) { order: 9; flex: 1 0 100%; margin: 0; padding: 2px 4px 6px; }
-  .stats:not(:empty) { flex: 0 1 auto; max-width: 60%; margin: 0 6px; text-overflow: ellipsis; }
+  .stats:not(:empty) { flex: 0 1 auto; min-width: 0; max-width: 60%; margin: 0 6px; text-overflow: ellipsis; }
   .agent-legend { display: none; }
 }
 @media (max-width: 1000px) { .agent-legend > span { display: none; }  }
@@ -326,7 +335,7 @@
   .toolbar > .tool-more { order: 1; margin-left: auto; }
   .toolbar > .table-group:not([hidden]) { order: 0; }
   .toolbar > .table-group:not([hidden]) ~ .tool-more, .toolbar:has(.table-group:not([hidden])) > .tool-more { margin-left: 0; }
-  .tabs { min-width: 72px; margin-right: 4px; }
+  .tabs { min-width: max(72px, min(var(--tab-open, 72px), 50vw)); margin-right: 4px; }
 }
 /* The open sheet's tab shows its menu. */
 .tab-menu { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 20px; margin: 0 -8px 0 4px; border-radius: 4px; color: var(--text-3); }

@@ -255,6 +255,52 @@ review did not cover the whole code.
 - An error in a dialog stands at the field to correct and goes when you change the field. Keyboard
   focus is kept after an action finishes or is refused.
 - Plain phone numbers that start with `+` can be written back to online workbooks.
+- A new sheet no longer takes over the pivot table of a deleted sheet, which refused edits under it.
+- A number without a format shows at most ten digits everywhere: in the cell, to screen readers, to
+  agents, in OpenDocument files and in find. `62666510.429999687` is shown as `62666510.43`. The value
+  does not change.
+- An XLSX or OpenDocument export says how many rows of a large table it wrote and how many it left
+  out. The preview of such an XLSX file says so too.
+- Importing a file that holds only tables counts their sheets. It said that none were imported.
+- *Replace all* in a Table is no longer limited to 10,000 matches. It takes up to 1,000,000 records at
+  once.
+- `alephgrid mcp --serve` says what to do when the app is open on the same folder. A later session sees
+  the changes that an earlier one left waiting. For this, a folder keeps one agent connection for the
+  command: give each change a new `operation_id`, in later sessions too.
+- Messages say "1 sheet" and "3 sheets", and write large numbers with separators.
+- Find and Replace keep to the selected cells, on tables and on sheets, also when rows are selected by
+  their numbers or columns by their letters. The bar names the selection and the grid outlines it.
+- Find and Replace count the same cells: with the replace row open, the number of matches is the number
+  of cells that *Replace all* changes. The bar says which matches it leaves as they are, and why.
+- Capital letters follow one rule in Find, Replace and *Replace all*. They do not count unless *Match
+  case* is on. *Replace all* on a table followed another rule.
+- *Preview* lists the first changes, before and after. *Undo replace* goes away once the replacement is
+  undone, and Undo (Ctrl+Z) works from the find bar. Rows that a filter hides are not replaced.
+- Replace all in ordinary cells takes up to 1,000,000 cells. The window stopped at 10,000.
+- The fields of a pivot table open again when you select it after the workbook was closed.
+- In a narrow window a submenu opens under its item and no longer covers the menu.
+- Get data keeps the chosen file while you look at another source. Its list of sources is not cut at
+  720 px, a list of types stays inside the window, and numbers look as they will in the table.
+- New sheets are named Sheet1, Sheet2 and so on. A second untitled workbook is "Untitled workbook 2".
+- A cell keeps its earlier value until the result of a new formula is there. The formula showed first.
+- Inside the brackets of a table formula, columns are suggested and functions are not.
+- The footer stays on one line in a narrow window, and the name of the open sheet is not cut.
+- An export says first how many rows will not fit, and names only what your workbook has. It listed
+  things that are in the file. The message after the export stays until you close it.
+- From Enter until its result, a formula stays in the formula bar, its cell shows "…" or a paler
+  earlier value, and the workbook says "Saving…". It could say "Saved" too early.
+- A sheet name that is refused says the rule. A table whose name is refused keeps its old name.
+- Get data marks the values that do not fit a type you chose, says when decimals are rounded away, and
+  shows the reason beside the button.
+- Replace changes the match it was pressed on, also when the selection moves before the server answers.
+- A value or an AutoSum entered right after an Undo is saved. It could be refused as "someone else
+  changed" the cell. AutoSum does not write over a formula that is still being worked out.
+- A sheet tab opens when it is pressed while the row of tabs changes. In Firefox the open tab keeps its
+  whole name when the totals arrive. The Solve button works at the first press in Safari.
+- Screen readers hear the formula suggestions, and why a button in the find bar is not available.
+- A tall menu no longer lets the page show through its last items.
+- Space ticks new checkboxes as soon as the message says that they were added.
+- More counts in messages have thousands separators and the right plural.
 
 ### Known limits
 
@@ -284,8 +330,6 @@ review did not cover the whole code.
   workbooks of others. They open again when used. Limit who may create spaces.
 - Every edit still recalculates and saves all sheets of a workbook. Edits slow as its sheets grow past
   some hundred thousand cells.
-- Find and replace in a selection covers ordinary cells, not Tables. It still reads the whole sheet,
-  so its count can stop at "More than" on a very large sheet.
 - A mention notice does not quote the comment. It names the writer only to people who may see them.
 - The speed figures above were measured on one laptop.
 - `alephgrid extensions install` got "not found" for its download when last tried. A new S3, Iceberg or

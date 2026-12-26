@@ -1425,6 +1425,11 @@ impl Downloads {
     }
 }
 
+/// A data directory that another running server holds.
+#[derive(Debug, thiserror::Error)]
+#[error("another Alephgrid server is using {}; stop it first (one server per data directory)", .0.display())]
+pub struct DirInUse(pub PathBuf);
+
 pub struct AppState {
     pub config: Config,
     /// Requests per client to the public receipt page's data (governance/verify.rs).
@@ -1579,10 +1584,7 @@ impl AppState {
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                Err(std::fs::TryLockError::WouldBlock) => bail!(
-                    "another Alephgrid server is using {}; stop it first (one server per data directory)",
-                    config.data_dir.display()
-                ),
+                Err(std::fs::TryLockError::WouldBlock) => return Err(DirInUse(config.data_dir.clone()).into()),
                 Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
@@ -1647,7 +1649,7 @@ impl AppState {
             );
         }
         if !fixed.is_empty() {
-            tracing::info!("marked {} allocation(s) from a previous run as lost", fixed.len());
+            tracing::info!("marked {} from a previous run as lost", alephgrid_core::words::counted(fixed.len() as u64, "allocation"));
         }
         let store = match &config.control_db {
             Some(url) => crate::auth::Store::open_shared(url, config.control_schema.as_deref(), &control, Some(&config.data_dir.join("extensions")), &config.auth.master_key)?,
@@ -1669,7 +1671,7 @@ impl AppState {
         // The receipt log covers every receipt, including those written before it existed.
         let covered = crate::governance::tlog::catch_up(&auth.store)?;
         if covered > 0 {
-            tracing::info!("the receipt log now covers {covered} earlier receipt(s)");
+            tracing::info!("the receipt log now covers {}", alephgrid_core::words::counted(covered as u64, "earlier receipt"));
         }
         // Cover receipts written before post-quantum signatures existed (EA.14.7).
         if let Some(r) = ledger.anchor_history(&auth.store)? {
@@ -2362,7 +2364,8 @@ impl AppState {
         let trashed = self.trash()?.into_iter().filter(|w| w.meta.space == id).count();
         if live + trashed > 0 {
             return Err(crate::auth::bad_request(format!(
-                "this space still holds {live} workbook(s) and {trashed} in the trash; move or delete them first"
+                "this space still holds {} and {trashed} in the trash; move or delete them first",
+                alephgrid_core::words::counted(live as u64, "workbook")
             )));
         }
         // Their own templates that people saved from its workbooks go with it.
@@ -2458,10 +2461,10 @@ pub fn migrate_to_spaces(data_dir: &Path, store: &crate::auth::Store) -> Result<
     if legacy_path.exists() {
         std::fs::rename(&legacy_path, data_dir.join(".control").join("workspaces.json.migrated"))?;
         alephgrid_core::storage::sync_dir(data_dir);
-        tracing::info!("migrated {} workspace(s) to spaces", legacy.len());
+        tracing::info!("migrated {} to spaces", alephgrid_core::words::counted(legacy.len() as u64, "workspace"));
     }
     if moved > 0 {
-        tracing::info!("placed {moved} workbook(s) into spaces");
+        tracing::info!("placed {} into spaces", alephgrid_core::words::counted(moved as u64, "workbook"));
     }
     Ok(())
 }
@@ -2482,7 +2485,7 @@ pub fn start_janitor(state: &Shared) -> tokio::task::JoinHandle<()> {
             let _ = tokio::task::spawn_blocking(move || {
                 let evicted = s.controller.evict_idle();
                 if !evicted.is_empty() {
-                    tracing::info!("closed {} idle workbook(s)", evicted.len());
+                    tracing::info!("closed {}", alephgrid_core::words::counted(evicted.len() as u64, "idle workbook"));
                 }
                 s.controller.expire_views(ttl);
                 s.controller.disk_reserve.ensure();

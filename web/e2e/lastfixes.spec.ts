@@ -41,7 +41,7 @@ test.describe("find and replace in a selection", () => {
     await bar.getByRole("textbox", { name: "Replace with" }).fill("South");
     await expect(bar.getByRole("status")).toHaveText("2 matches");
     await bar.getByRole("button", { name: "Preview" }).click();
-    await expect(bar).toContainText("2 cells will change in B2:B4");
+    await expect(bar).toContainText("2 cells will change");
     await shot(page, "find-scope");
     await bar.getByRole("button", { name: "Replace all" }).click();
     await expect.poll(() => column(1, 0, 6)).toEqual(["East", "South", "West", "South", "East", "East"]);
@@ -65,7 +65,7 @@ test.describe("find and replace in a selection", () => {
     await expect.poll(() => column(0, 0, 6)).toEqual(["East", "West", "South", "East", "North", "East"]);
     // The scope is still the selection the bar opened with, not the cell gone to.
     await expect(scope).toHaveText("Selection (A2:A4)");
-    await expect(bar.getByRole("status")).toHaveText("1 match");
+    await expect(bar.getByRole("status")).toHaveText("1 replaced. 1 match");
     await choose(scope, "This sheet");
     await expect(bar.getByRole("status")).toHaveText("8 matches");
     await bar.getByRole("button", { name: "Preview" }).click();

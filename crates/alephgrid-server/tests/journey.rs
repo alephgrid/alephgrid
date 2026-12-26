@@ -197,3 +197,28 @@ async fn sheet_journey_survives_restart_and_xlsx_roundtrip() {
 async fn read(ws: &mut Ws) -> Value {
     ws.ok("sheet_fetch", json!({ "sheet": 0, "row_start": 0, "row_count": 4, "column_count": 2 })).await["rows"].clone()
 }
+
+/// An export says what it wrote: with the file as a header, or first, with the file to fetch.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_says_how_many_rows_it_wrote() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Orders").await;
+    assert_eq!(server.upload(&wb, "orders.csv", b"id,n\n1,10\n2,20\n".to_vec()).await.0, 200);
+    for ext in ["xlsx", "ods"] {
+        let at = format!("/api/workbooks/{wb}/export.{ext}?tables=1");
+        let (status, headers, _) = server.download(&at).await;
+        assert_eq!((status, headers["x-alephgrid-rows-left-out"].to_str().unwrap()), (200, "0"));
+        let (status, made) = server.send(Method::GET, &format!("{at}&prepare=1"), None).await;
+        assert_eq!(status, 200, "{made}");
+        let made: alephgrid_server::http::SheetsExported = serde_json::from_value(made).unwrap();
+        assert_eq!((made.file_name.as_str(), made.rows_left_out), (format!("Orders.{ext}").as_str(), 0));
+        assert_eq!(made.tables.iter().map(|t| (t.table.as_str(), t.rows, t.written)).collect::<Vec<_>>(), [("orders", 2, 2)]);
+        let file = format!("/api/workbooks/{wb}/downloads/{}", made.download);
+        let (status, headers, bytes) = server.download(&file).await;
+        assert_eq!((status, bytes.len() as u64, &bytes[..2]), (200, made.bytes, &b"PK"[..]));
+        assert!(headers["content-disposition"].to_str().unwrap().contains(&made.file_name));
+        assert_eq!(server.download(&file).await.0, 404, "a file is fetched once");
+    }
+    server.stop().await;
+}

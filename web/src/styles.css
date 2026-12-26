@@ -182,6 +182,12 @@ input[type="checkbox"]:focus-visible, input[type="radio"]:focus-visible { outlin
 .dialog.sheet-dialog :is(input, textarea):focus { box-shadow: none; }
 .dialog .dialog-note { min-height: 20px; color: var(--text); line-height: 20px; }
 .dialog .dialog-note:empty { display: none; }
+/* Rows that a file cannot hold: before anything else about it. */
+.export-cut { display: flex; gap: 10px; padding: 10px 12px; border: 1px solid var(--warn); border-radius: var(--radius); background: var(--surface); color: var(--text); }
+.export-cut[hidden] { display: none; }
+.export-cut .icon { flex: none; margin-top: 2px; color: var(--warn); }
+.dialog .export-cut p { margin: 2px 0 0; font-size: var(--text-sm); line-height: 18px; }
+.export-notes { display: flex; flex-direction: column; gap: 16px; }
 /* What a file leaves out: a list to read. */
 .dialog-lost h3 { margin: 0 0 6px; }
 .dialog-lost ul { max-height: 160px; margin: 0; padding: 0 8px 0 18px; overflow-y: auto; scrollbar-width: thin; color: var(--text-2); font-size: var(--text-sm); line-height: 20px; }
@@ -533,7 +539,12 @@ dialog progress, .dialog progress { width: 100%; }
 .fn-state[data-state="published"] { border-color: transparent; background: var(--accent-soft); color: var(--accent-strong); }
 .function-completion { position: absolute; z-index: 12; top: calc(100% + var(--line-below, 0px)); left: 100px; width: max-content; max-width: min(420px, 80vw); max-height: 300px; overflow: auto; padding: 4px; font-size: 13px; background: var(--float); color: var(--text); border: 1px solid var(--float-line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
 .function-completion .btn { display: block; width: 100%; height: auto; min-height: 28px; margin: 0; padding: 5px 10px; border: 0; border-radius: var(--radius); background: transparent; text-align: left; white-space: normal; line-height: 18px; }
-.function-completion .btn:hover, .function-completion .btn[data-chosen] { background: var(--hover); }
+.function-completion .btn { position: relative; }
+.function-completion .btn:hover { background: var(--hover); }
+/* The one that Tab puts in: a bar and its key, not a shade alone. */
+.function-completion .btn[data-chosen] { padding-right: 48px; background: var(--accent-tint); box-shadow: inset 3px 0 0 var(--accent); }
+.function-completion kbd { display: none; position: absolute; top: 6px; right: 8px; padding: 0 5px; border: 1px solid var(--line-strong); border-radius: 4px; color: var(--text-2); font: 500 11px/16px var(--font-ui); }
+.function-completion .btn[data-chosen] kbd { display: block; }
 .function-signature { font-weight: 400; color: var(--text-2); overflow-wrap: anywhere; }
 .function-signature strong { font-weight: 500; color: var(--text); }
 .function-says { display: block; font-size: 12px; line-height: 16px; font-weight: 400; color: var(--text-2); }
@@ -786,33 +797,58 @@ textarea.inked { color: transparent !important; caret-color: var(--text); }
 .fp-spacer { flex: 1; }
 
 /* U.17 find bar */
-.find-bar { position: absolute; top: 8px; right: 16px; z-index: 30; display: flex; flex-direction: column; gap: 8px; padding: 8px; background: var(--float); border: 1px solid var(--float-line); border-radius: var(--radius-lg); box-shadow: var(--shadow); max-width: calc(100% - 32px); }
+.find-bar { position: absolute; top: 8px; right: 16px; z-index: 30; display: flex; flex-direction: column; gap: 8px; width: 740px; max-width: calc(100% - 32px); padding: 8px; background: var(--float); border: 1px solid var(--float-line); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
 .find-bar[hidden] { display: none; }
 .find-main, .find-replace { display: flex; align-items: center; gap: 4px; }
-.find-bar { width: 740px; }
 .find-bar .icon-btn { width: 28px; height: 28px; min-width: 0; min-height: 0; }
 .find-options, .find-steps, .find-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 .find-actions { gap: 6px; margin-left: auto; }
 .find-actions .btn { height: var(--control-h); min-height: 0; padding: 1px 10px 0; }
+.find-actions .btn[aria-disabled="true"] { opacity: .5; cursor: default; }
 .find-steps { padding-left: 4px; }
-.find-replace[hidden], .find-error[hidden], .find-note[hidden] { display: none; }
+.find-replace[hidden], .find-error[hidden] { display: none; }
 /* Both fields start after the button that opens the second. */
-.find-replace, .find-error, .find-note { margin: 0 0 0 32px; }
+.find-replace, .find-error, .find-note, .find-scope, .find-changes { margin: 0 0 0 32px; }
 .find-bar input { flex: none; width: 220px; height: var(--control-h); padding: 1px 8px 0; }
 .find-bar input[aria-invalid="true"] { border-color: var(--danger); }
 .find-replace .select { width: 150px; margin-left: 4px; }
 .find-error, .find-note { font-size: var(--text-sm); line-height: 18px; }
-.find-scope { display: flex; align-items: center; gap: 8px; margin: 0 0 0 32px; color: var(--text-2); font-size: var(--text-sm); }
+/* It is always there for a screen reader, and takes no room while it is empty. */
+.find-note:empty { margin-top: -8px; }
+.find-scope { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: var(--text-sm); }
 .find-scope[hidden] { display: none; }
 .find-scope .select { width: 220px; }
 .find-error { color: var(--danger); }
 .find-note { color: var(--text-2); }
+.find-changes { font-size: var(--text-sm); line-height: 18px; }
+.find-changes[hidden] { display: none; }
+.find-changes p { margin: 0 0 4px; color: var(--text-2); }
+.find-changes ul { max-height: 124px; margin: 0; padding: 4px 0; overflow: auto; list-style: none; border: 1px solid var(--border); border-radius: var(--radius); }
+.find-changes li { display: grid; grid-template-columns: minmax(48px, 96px) minmax(0, 1fr) 14px minmax(0, 1fr); gap: 8px; padding: 2px 8px; }
+.find-changes li > span:not(.sr-only) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.find-at, .find-before { color: var(--text-2); }
+.find-after { font-weight: 600; }
 .find-pattern { font: 600 var(--text-sm)/1 var(--font-mono); }
 .find-count { flex: 1; min-width: 0; padding: 0 4px; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .find-case[aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
 .find-prev svg { transform: rotate(180deg); }
-@media (max-width: 760px) { .find-main, .find-replace { flex-wrap: wrap; } .find-actions { margin-left: 0; } }
-@media (max-width: 600px) { .find-bar input { width: 160px; } }
+@media (max-width: 900px) {
+  /* The field with its arrows and Close, then what was found with the ways of searching. */
+  .find-main, .find-replace { flex-wrap: wrap; }
+  .find-main .find-input { flex: 1 1 120px; width: 0; }
+  .find-steps { order: 1; }
+  .find-count { order: 2; flex: 1 1 calc(100% - 200px); white-space: normal; }
+  .find-options { order: 3; }
+  .find-replace input, .find-replace .select { flex: 1 1 130px; width: 0; margin: 0; }
+  .find-actions { flex: 1 1 100%; flex-wrap: wrap; justify-content: flex-end; }
+}
+@media (max-width: 460px) {
+  .find-bar { right: 8px; max-width: calc(100% - 16px); }
+  .find-replace, .find-error, .find-note, .find-scope, .find-changes { margin-left: 0; }
+  .find-count { flex-basis: calc(100% - 160px); }
+  .find-scope .select { flex: 1; width: 0; }
+  .find-changes li { grid-template-columns: 52px minmax(0, 1fr) 14px minmax(0, 1fr); gap: 4px; }
+}
 
 /* Charts (charts.ts): an SVG laid out at its own size, in the theme's inks. */
 .chart-box { width: 100%; }

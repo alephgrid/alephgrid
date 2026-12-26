@@ -451,6 +451,80 @@ async fn stdio_bridge_forwards_to_the_server() {
     server.stop().await;
 }
 
+/// One `alephgrid mcp --serve` session: the messages go in, the answers come out by id.
+async fn serve_session(dir: &std::path::Path, calls: &[(&str, Value)]) -> (Vec<Value>, String, bool) {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_alephgrid"))
+        .args(["mcp", "--serve"])
+        .arg(dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    for (i, (tool, args)) in calls.iter().enumerate() {
+        let m = json!({ "jsonrpc": "2.0", "id": i, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+        // A program that refused to start reads nothing.
+        let _ = stdin.write_all(format!("{m}\n").as_bytes()).await;
+    }
+    drop(stdin);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output()).await.expect("the session ends with its input").unwrap();
+    let answers = String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["result"].clone()).collect();
+    (answers, String::from_utf8_lossy(&out.stderr).into_owned(), out.status.success())
+}
+
+/// `alephgrid mcp --serve`: a later session on the same folder sees and takes back what an earlier
+/// one left waiting, but not through a connection that a person revoked; with the app open on
+/// the folder, the message says what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_sessions_share_what_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let base = format!("http://{}", server.addr);
+    server.state.auth.local.as_ref().unwrap().record_address(&base).unwrap();
+    let wb = server.create_workbook("Sales").await;
+    assert_eq!(server.upload(&wb, "orders.csv", b"id,n\n1,10\n2,20\n3,30\n".to_vec()).await.0, 200);
+    let (answers, told, worked) = serve_session(dir.path(), &[("list_workbooks", json!({}))]).await;
+    assert!(!worked && answers.is_empty(), "{answers:?}");
+    for part in ["is already open on", "Close Alephgrid", "Agent connections", &format!("alephgrid mcp --url {base} --token agc_")] {
+        assert!(told.contains(part), "missing {part:?}: {told}");
+    }
+    server.stop().await;
+
+    let delete = json!({ "workbook": wb, "table": "orders", "rows": "2:3", "label": "Remove two", "operation_id": "first" });
+    let (first, told, worked) = serve_session(dir.path(), &[("delete_rows", delete)]).await;
+    assert!(worked, "{told}");
+    assert_eq!(first[0]["structuredContent"]["status"], "waiting", "{first:?}");
+    let id = first[0]["structuredContent"]["changeset"].as_str().unwrap().to_string();
+
+    let (second, told, _) = serve_session(
+        dir.path(),
+        &[
+            ("list_changesets", json!({ "workbook": wb })),
+            ("changeset_status", json!({ "workbook": wb, "changeset": id })),
+            ("changeset_status", json!({ "workbook": wb, "changeset": "nothing" })),
+        ],
+    )
+    .await;
+    assert!(second[0]["isError"] == false && second[0]["structuredContent"].to_string().contains(&id), "{second:?} {told}");
+    assert_eq!(second[1]["structuredContent"]["state"], "pending", "{second:?}");
+    let hint = second[2]["structuredContent"]["hint"].as_str().unwrap();
+    assert!(hint.contains("list_changesets") && !hint.contains("propose_"), "{hint}");
+
+    // A person ends the connection: the next session is another agent, which sees none of it.
+    let server = TestServer::start(dir.path()).await;
+    let agents = server.state.auth.store.agents().unwrap();
+    assert_eq!(agents.len(), 1, "one connection for both sessions: {agents:?}");
+    assert!(agents[0].revoked_at.is_none() && agents[0].expires_at <= alephgrid_server::auth::now_ms(), "it ended with the session: {agents:?}");
+    server.state.auth.store.revoke_agent(&agents[0].id).unwrap();
+    server.stop().await;
+    let (third, told, _) = serve_session(dir.path(), &[("list_changesets", json!({ "workbook": wb })), ("changeset_status", json!({ "workbook": wb, "changeset": id }))]).await;
+    assert!(third[0]["isError"] == false && !third[0]["structuredContent"].to_string().contains(&id), "{third:?} {told}");
+    assert_eq!(third[1]["isError"], true, "{third:?}");
+}
+
 
 /// M.09 gate (local scope): an agent discovers a workbook, analyzes it, and leaves an
 /// inspectable saved query, which a person approves; nothing is written before approval,

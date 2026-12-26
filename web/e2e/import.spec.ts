@@ -149,6 +149,7 @@ test("xlsx import lists sheets and compatibility notes before importing", async 
   // Wait until the server has evaluated and saved it.
   await page.keyboard.press("ArrowUp");
   await expect(page.locator(".formula-input")).toHaveValue(/^=notreal\(1\)$/i);
+  await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   const xlsx = Buffer.from(await (await fetch(`${server.url}/api/workbooks/${src.id}/export.xlsx`)).arrayBuffer());
 
   await newWorkbook(page, "Excel");

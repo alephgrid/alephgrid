@@ -156,8 +156,15 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             // We should have different codepaths for general formatting and errors
             let value_abs = value.abs();
             if (1.0e-8..1.0e+11).contains(&value_abs) {
-                let mut text = format!("{value:.9}");
-                text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                // Alephgrid patch: at most ten digits, and nine after the point. With nine after
+                // the point whatever stood before it, 62666510.43 as a sum of many numbers showed
+                // the digits a sum gets wrong: 62666510.429999687.
+                let before = (value_abs.trunc() as u64).to_string().len();
+                let decimals = 10_usize.saturating_sub(before).min(9);
+                let mut text = format!("{value:.decimals$}");
+                if text.contains('.') {
+                    text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+                }
                 if locale.numbers.symbols.decimal != "." {
                     text = text.replace('.', &locale.numbers.symbols.decimal.to_string());
                 }

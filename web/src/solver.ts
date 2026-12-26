@@ -58,7 +58,11 @@ export function solverDialog(host: SheetHost): void {
     const none = state === "answer" && !answer?.cells.length;
     solve.hidden = state !== "ask" && !none; cancel.hidden = state !== "ask"; stop.hidden = state !== "run"; stopped();
     // Without values to keep, what is left is to change the model and try again.
-    solve.textContent = none ? "Solve again" : "Solve"; restore.textContent = none ? "Close" : "Keep original values";
+    // Pressing the button leaves a field, which comes here: Safari drops the press when the text
+    // under the pointer is replaced, even by the same one.
+    const ask = none ? "Solve again" : "Solve";
+    if (solve.textContent !== ask) solve.textContent = ask;
+    restore.textContent = none ? "Close" : "Keep original values";
     keep.hidden = state !== "answer" || none; restore.hidden = state !== "answer";
     asks.hidden = !(folded.hidden = state === "ask" || none); change.hidden = state === "run";
     found.hidden = state !== "answer" || none;

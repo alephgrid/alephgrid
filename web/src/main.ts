@@ -12,7 +12,7 @@ import "./theme";
 import { accountButton, invitePage, isOrgAdmin, isUnauthenticated, libraryDialog, loginPage, loginUrl, membersDialog, setupPage, tokensDialog, usageDialog } from "./account";
 import { api, isRuntimeFailure, localSecret, redeemLaunch, seg, type Me, type SpaceListing } from "./api";
 import { importFile } from "./shell/getdata";
-import { bytes, formatCompact, formatCount, shortDay, shortStamp } from "./format";
+import { bytes, counted, formatCompact, shortDay, shortStamp } from "./format";
 import type { WorkbookListing } from "./types";
 import { confirmDialog, el, formDialog, refusal, showMenu, toast, toastError, toastRoom, type MenuItem } from "./ui";
 import { WorkbookScreen } from "./workbook";
@@ -36,7 +36,7 @@ import { selectBox, type Select } from "./shell/dropdown";
 import { defineTour } from "./toursteps";
 import { applyFeatures, features } from "./features";
 import { localHome } from "./localhome";
-import { dropUnused, keepWorkbook, sweepUnused, unusedWorkbook } from "./newworkbook";
+import { dropUnused, keepWorkbook, sweepUnused, untitledName, unusedWorkbook } from "./newworkbook";
 import { SAMPLE_ABOUT, SAMPLE_LABEL, SAMPLE_NAME, SAMPLE_ROWS } from "./sample";
 import { store, stored } from "./storage";
 
@@ -284,8 +284,8 @@ function describeContents(w: WorkbookListing): string {
   const s = w.summary;
   if (!s || (!s.tables && !s.sheets)) return "Empty";
   const parts: string[] = [];
-  if (s.tables) parts.push(`${s.tables} table${s.tables === 1 ? "" : "s"}`);
-  if (s.sheets) parts.push(`${s.sheets} sheet${s.sheets === 1 ? "" : "s"}`);
+  if (s.tables) parts.push(counted(s.tables, "table"));
+  if (s.sheets) parts.push(counted(s.sheets, "sheet"));
   if (s.rows) parts.push(`${formatCompact(s.rows)} rows`);
   return parts.join(" · ");
 }
@@ -616,8 +616,9 @@ function setScope(scope: Scope): void {
 async function newWorkbook(): Promise<void> {
   const spaces = writableSpaces();
   let created = "";
+  const name = await untitledName();
   const v = await formDialog("New workbook", [
-    { name: "name", label: "Name", value: "Untitled workbook" },
+    { name: "name", label: "Name", value: name },
     ...(spaces.length > 1 ? [{ name: "space", label: "Space", type: "select" as const, value: targetSpace() ?? spaces[0].id,
       options: spaces.map((s) => ({ value: s.id, label: s.name })) }] : []),
   ], "Create",
@@ -652,7 +653,7 @@ function spaceMenu(sp: SpaceListing, x: number, y: number): void {
         (x) => refusal(() => api.renameSpace(sp.id, x.name)));
       if (v) await reloadHome();
     } },
-    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create("Untitled workbook", sp.id)).id)}?start=sheet`) },
+    { label: "New workbook here", disabled: readOnly(sp.role) && "Viewers and auditors cannot add workbooks", action: async () => navigate(`/w/${seg((await api.create(await untitledName(), sp.id)).id)}?start=sheet`) },
     { label: "Library…", action: () => libraryDialog(sp, home.workbooks.filter((w) => w.space === sp.id).map((w) => ({ id: w.id, name: w.name, role: w.role ?? undefined })),
       home.me ?? { kind: "local", instance_admin: true, orgs: [] }) },
   ];
@@ -764,8 +765,8 @@ async function openFile(file: File): Promise<void> {
   }
   keepWorkbook(id);
   toast(result.kind === "table"
-    ? `${formatCount(result.table.row_count)} rows imported`
-    : `${result.sheets.length} sheet(s) imported`, "success");
+    ? `${counted(result.table.row_count, "row")} imported`
+    : `${counted(result.sheets.length, "sheet")} imported`, "success");
   navigate(`/w/${seg(id)}`);
 }
 

@@ -266,7 +266,7 @@ integer column, more decimals than a DECIMAL's scale, or a value out of range.
 | PUT | `/api/assistant/model` | choose the model |
 | GET | `/api/workbooks/{id}/thumbnail` | the first cells of the first sheet, for the home screen, or `null`; it never opens the workbook |
 | POST | `/api/workbooks/{id}/duplicate` | copies tables, formulas and sheets |
-| GET | `/api/workbooks/{id}/export.xlsx` | all sheets as one Excel file |
+| GET | `/api/workbooks/{id}/export.xlsx[?tables=1][&values=python][&prepare=1]` (also `export.ods`) | all sheets as one file; with `tables=1` every table as a sheet too, up to the export's limits. The header `x-alephgrid-rows-left-out` says how many rows of the tables are not in the file. With `prepare=1` the reply is `SheetsExported {download, file_name, bytes, tables: [{table, sheet, rows, written}], rows_left_out, notes}`, and the file is fetched once from `/api/workbooks/{id}/downloads/{download}`, within an hour |
 | POST | `/api/workbooks/{id}/import?filename=x.parquet[&table=name]` | raw body, streamed to a private scratch directory (limited by `--max-upload` and the temp budget); returns `{kind: "table", table}` or `{kind: "sheets", sheets}` for .xlsx. A failed or interrupted upload leaves no file and no table |
 | GET | `/api/workbooks/{id}/export?spec=<json ViewSpec>&format=csv\|csv_excel\|parquet\|json\|arrow` | honours sort, filters and hidden columns |
 | POST | `/api/workbooks/{id}/uploads?filename=x.csv` | raw body; stages the file and returns `UploadCreated {upload_id, filename, size_bytes, preview, encoding?}` (`encoding` when a CSV file was not UTF-8; send it back with the import). Nothing is imported yet. Unclaimed uploads expire after an hour |
@@ -341,8 +341,12 @@ for input semantics, limits, supported built-ins and export limitations.
 | `save_analysis` | `saved: string \| null`, `name`, `spec`, `chart: boolean` | `SavedAnalysis` |
 | `delete_analysis` | `analysis: string` | `null` |
 | `materialize_analysis` | `name`, `spec` | `TableInfo` |
-| `replace_preview` | `spec: ReplaceSpec` | `ReplacePreview` |
-| `replace_apply` | `spec`, `revision` from preview | `ReplaceOutcome` |
+| `replace_preview` | `spec: ReplaceSpec {table, column? or columns?, find, replacement, match_case?, rows?: {view_id, start, count}}`; capital letters count unless `match_case` is false; without `column` and `columns`, every column (with `rows`, every column the view shows) | `ReplacePreview {matches, sample, skipped: [{column, reason}]}`: the cells that hold the text, the first 50 of them (`before`, `after`, `column`), and the columns left alone |
+| `find_in_view` | `view_id`, `text`, `match_case?`, `from?`, `backwards?`, `count?`, `columns?`, `rows?: {start, count}` | `FindResult {hits, matches?, by_column?}`; `by_column` counts the matches of every column in those rows, also of those not in `columns` |
+| `sheet_find` | `sheet`, `search: SheetSearch`, `from?`, `backwards?`, `count?`, `area?` | `FindResult` |
+| `sheet_replace_preview` | `sheet?` (all sheets without it), `search`, `replacement`, `area?` | `SheetReplacePreview {matches, cells, formulas, sample}`; `cells` would change, `formulas` stay because a formula gives their value |
+| `export_notes` | `ods?` | `ExportNotes {tables, notes}`: the rows of each table that fit in an `.xlsx` or `.ods` file, and what the file leaves out (`lost`) or holds in another form |
+| `replace_apply` | `spec`, `revision` from `sample.revision` of the preview | `ReplaceOutcome {table, rows, cells, undo_revision, skipped}`; at most 1,000,000 records |
 | `replace_undo` | `revision` from `undo_revision` | `ReplaceOutcome` |
 | `presentation` | `table` | `Presentation` |
 | `save_presentation` | `table`, `presentation` | `Presentation` |
