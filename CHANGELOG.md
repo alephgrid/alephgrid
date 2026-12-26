@@ -346,18 +346,26 @@ review did not cover the whole code.
 - XLSX files keep to the format in two more places: `#CIRC!` and `#ERROR!` are written as `#VALUE!` or as
   text, and number formats of your own no longer use reserved numbers. The export notes say so, and
   name the hidden sheets `_alephgrid` and `_alephgrid_data`.
-- What is typed in a cell or in the formula bar is saved when you click a sheet tab, or go to another sheet
-  through the list of sheets or a menu. A refused entry keeps you where you are, with the text and the reason.
-  The text was lost, and a message said that someone else had changed the cell.
-- What you type after you choose another sheet goes to that sheet, also while the last entry is still being
-  saved. When that entry is refused later, a note at the grid names the cell and keeps the text to correct.
+- What is typed in a cell or in the formula bar is saved in that cell when you click a sheet tab, or go to
+  another sheet through the list of sheets or a menu. The text was lost, and a message said that someone
+  else had changed the cell. The other sheet opens at once, with the press on its tab, and all that you
+  type next is for it, however slow the server is.
+- An entry that is refused after you went on is not lost: a note names its sheet and cell, and leads back
+  to it. One that is refused without asking the server keeps you where you are, with the text and the reason.
+- Enter in the formula bar goes to the cell below, as in a cell, and Shift+Enter goes up. After Enter, Tab,
+  Shift+Tab or a click the bar shows the next cell at once. Until the entry was saved it held the last
+  text, and what was typed quickly in the bar was added to it.
+- A slow save of your own no longer says that someone else changed the cell.
+- What you type before a new sheet, a copy of a sheet or a new table is there is entered nowhere, and a
+  message says what it was.
+- Hiding the open sheet opens the one beside it. Its cells stayed on the screen, and nothing could be typed.
 - The tab of a formula's own sheet leads back to it, and the formula goes on. It was saved as it was, and
   what you typed next replaced it.
-- A formula left at an open bracket is not saved as an error when you click elsewhere.
-- *All workbooks* waits until what you typed is saved, and stays when it is refused.
+- A formula left at an open bracket is not saved as an error, with Enter, with Tab or when you click elsewhere.
+- One Escape gives up a formula while another sheet is shown for it.
+- *All workbooks* waits until what you typed is saved, and stays when it is refused. A reload of the page
+  asks first when something is typed or was refused.
 - After *Duplicate sheet*, *Move sheet* and *Hide sheet* the cells have the keyboard.
-- After Tab, Shift+Tab or a click the formula bar shows the next cell at once. Until the entry was saved it
-  held the last text, and what was typed quickly in the bar was added to it.
 - An export to CSV, Parquet, Arrow or JSON that fails says why. It said nothing. One that works says so too.
 - Each sheet keeps its selection and scroll position while the workbook is open.
 - `TODAY()` and `NOW()` use the time zone of the computer when Alephgrid runs there for you alone. They used

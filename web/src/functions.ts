@@ -44,7 +44,7 @@ export function exampleCall(f: WorkbookFunction, equals: boolean): string | unde
 }
 
 /** What a formula can name besides functions: the tables, and the one whose rows it is written for. */
-export interface FormulaTables { all(): { name: string; columns: { name: string }[] }[]; own(): { name: string; columns: { name: string }[] } | null }
+export interface FormulaTables { /** Another sheet than the formula's is shown. */ elsewhere?(): boolean; all(): { name: string; columns: { name: string }[] }[]; own(): { name: string; columns: { name: string }[] } | null }
 /** The text ends inside a `[` that is not closed. */
 const inBracket = (text: string) => { let deep = 0; for (const c of text.replace(/"[^"]*"|'[[\]#@']/g, "")) deep = c === "[" ? deep + 1 : c === "]" ? Math.max(0, deep - 1) : deep; return deep > 0; };
 /** Offered before the others that begin the same. */
@@ -173,7 +173,8 @@ export function functionCompletion(input: HTMLTextAreaElement, rpc: Rpc, engine:
       // Enter saves the cell, unless a suggestion was gone to.
       if (e.key === "Tab" || (e.key === "Enter" && moved)) { take(); insert(matches[chosen]); return; }
     }
-    if (e.key === "Escape") { take(); hide(); }
+    // The help goes first, and then what is typed; both at once while another sheet is shown.
+    if (e.key === "Escape") { if (matches.length || !tables.elsewhere?.()) take(); hide(); }
   };
   const blur = hide;
   input.addEventListener("focus", focus); input.addEventListener("input", update);

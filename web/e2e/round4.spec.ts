@@ -59,6 +59,16 @@ async function kept(page: Page, sheet: string, address: string, text: string, wh
   expect((await heard(page)).filter((t) => /someone else|Overwrite/i.test(t))).toEqual([]);
 }
 
+/** The server refused it once the other sheet was open: that is said with its place, and `Correct` leads back to it. */
+async function saidAndKept(page: Page, sheet: string, open: string, address: string, text: string, why: RegExp, field = editor(page)) {
+  await expect(tab(page, open)).toHaveAttribute("aria-selected", "true");
+  const note = page.getByRole("alert").filter({ hasText: `${sheet}!${address}` });
+  await expect(note).toContainText(`${sheet}!${address}, “${text}”. Not saved:`);
+  await note.getByRole("button", { name: `Correct ${sheet}!${address}` }).click();
+  await kept(page, sheet, address, text, why, field);
+  await expect(note).toBeHidden();
+}
+
 /** The ways to another sheet with the pointer. */
 const WAYS: [string, (page: Page, name: string) => Promise<void>][] = [
   ["its tab", async (page, name) => { await tab(page, name).click(); }],
@@ -100,7 +110,7 @@ for (const [way, go] of WAYS) {
     await goToCell(page, "A4");
     await page.keyboard.type("abc");
     await go(page, "Calc");
-    await kept(page, "orders", "A4", "abc", VALUE);
+    await saidAndKept(page, "orders", "Calc", "A4", "abc", VALUE);
   });
 
   test(`what is typed in a cell or in the bar is saved when another sheet is opened by ${way}`, async ({ page }) => {
@@ -140,7 +150,7 @@ test("what is refused in the formula bar is kept there when another tab is click
   await goToCell(page, "A4");
   await bar(page).fill("abc");
   await tab(page, "stock").click();
-  await kept(page, "orders", "A4", "abc", VALUE, bar(page));
+  await saidAndKept(page, "orders", "stock", "A4", "abc", VALUE, bar(page));
 });
 
 test("a reason after a colon begins with a small letter", async ({ page }) => {
@@ -201,7 +211,7 @@ test("the formula bar speaks of the next cell while the last entry is still bein
   expect([await cell(ws, 0, 0, 0), await cell(ws, 0, 0, 1)]).toEqual(["first 2", "first 1"]);
 });
 
-test("another sheet opens after a moment when the answer to an entry does not come", async ({ page }) => {
+test("another sheet opens at once when the answer to an entry does not come", async ({ page }) => {
   const wb = await server.createWorkbook("Slow answer"), ws = await server.connect(wb);
   connected.push(ws);
   await twoTables(ws);
@@ -254,23 +264,23 @@ async function slowLine(page: Page, ms: number): Promise<{ on: boolean }> {
   return line;
 }
 
-/** Ways to another sheet. */
+/** Ways to another sheet that is there. A new one: see entries.spec.ts. */
 const LEAVE: [string, (page: Page) => Promise<void>][] = [
   ["its tab", (page) => tab(page, "Other").click()],
   ["the list of sheets", async (page) => {
     await page.getByRole("button", { name: "All sheets" }).click();
     await page.getByRole("dialog", { name: "All sheets" }).getByText("Other", { exact: true }).click();
   }],
-  ["New sheet", async (page) => {
-    await page.getByRole("button", { name: "New sheet", exact: true }).click();
-    await page.getByRole("menuitem", { name: /New sheet/ }).click();
+  ["the arrows between the tabs", async (page) => {
+    await tab(page, "Calc").focus();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Enter");
   }],
-  ["Duplicate sheet", (page) => menuCommand(page, "Sheet", "Duplicate sheet")],
 ];
 
 const open = (page: Page) => page.locator('.tab[aria-selected="true"] .tab-name');
 
-for (const ms of [300, 1000]) for (const [way, go] of LEAVE) for (const field of ["cell", "bar"]) {
+for (const ms of [0, 300, 3000]) for (const [way, go] of LEAVE) for (const field of ["cell", "bar"]) {
   test(`what is typed after ${way} is for that sheet, while the ${field} is saved ${ms} ms later`, async ({ page }) => {
     const wb = await server.createWorkbook("Slow line"), ws = await server.connect(wb);
     connected.push(ws);
@@ -290,14 +300,9 @@ for (const ms of [300, 1000]) for (const [way, go] of LEAVE) for (const field of
       await page.waitForTimeout(pause);
       await page.keyboard.type(`second ${i}`);
       await page.keyboard.press("Enter");
-      await expect(open(page)).not.toHaveText("Calc");
-      const name = await open(page).textContent();
-      const second = async () => {
-        const index = (await ws.call("sheets")).find((x) => x.name === name)!.index;
-        return Promise.all([0, 1, 2].map((r) => cell(ws, index, r, 0)));
-      };
-      await expect.poll(second).toContain(`second ${i}`);
+      await expect(open(page)).toHaveText("Other");
       line.on = false;
+      await expect.poll(() => Promise.all([0, 1, 2].map((r) => cell(ws, 1, r, 0)))).toContain(`second ${i}`);
       expect(await cell(ws, 0, i + 1, 1)).toBe(`first ${i}`);
     }
     await expect(page.locator(".toast-error")).toHaveCount(0);
@@ -332,26 +337,7 @@ test("an entry that somebody else was faster with is said with its place, and is
   await expect.poll(() => cell(ws, 0, 1, 1)).toBe("mine");
 });
 
-for (const [text, address, why] of [["abc", "A4", VALUE], ["=SUM(1,2)", "C4", FORMULA]] as const) {
-  test(`what is typed for another sheet does not go on in the ${text} that was refused`, async ({ page }) => {
-    await setUp(page, "Stayed", twoTables);
-    await hear(page);
-    for (const pause of [0, 50, 200]) {
-      await goToCell(page, address);
-      await page.keyboard.type(text);
-      await tab(page, "Calc").click();
-      await page.waitForTimeout(pause);
-      await page.keyboard.type("next");
-      await page.keyboard.press("Enter");
-      await kept(page, "orders", address, text, why);
-      await expect(page.locator(".toast")).toContainText("“next” was not entered: the sheet it was typed for did not open.");
-      await page.keyboard.press("Escape");
-      await expect(problem(page)).toBeHidden();
-    }
-  });
-}
-
-test("a press of the pointer opens the sheet that waits, and the keys before it stay in their cell", async ({ page }) => {
+test("a press of the pointer on the sheet just opened leaves the keys before it in their cell", async ({ page }) => {
   const wb = await server.createWorkbook("Quick hand"), ws = await server.connect(wb);
   connected.push(ws);
   await sheets("Calc", "Other")(ws);

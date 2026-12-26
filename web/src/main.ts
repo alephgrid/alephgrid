@@ -46,17 +46,18 @@ let current: WorkbookScreen | null = null;
 /** U.02: leaving a workbook with changes the server has not acknowledged asks first; they
  *  are kept and resent while the workbook stays open, and would be lost by leaving. */
 function mayLeave(): Promise<boolean> {
-  return current ? current.goingAway(leaveNow) : Promise.resolve(true);
+  const screen = current;
+  return screen ? screen.goingAway(() => leaveNow(screen)) : Promise.resolve(true);
 }
 
-async function leaveNow(): Promise<boolean> {
-  if (current && !await current.leave()) return false;
+async function leaveNow(screen: WorkbookScreen): Promise<boolean> {
+  if (!await screen.leave()) return false;
   // What is on its way over an open connection lands in a moment (a new workbook's first sheet,
   // which nobody typed, among it): only what stays behind is worth a question.
-  for (let i = 0; i < 20 && current?.saving(); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 20 && screen.saving(); i++) await new Promise((r) => setTimeout(r, 50));
   // The answer may have been a refusal: then there is something to correct.
-  if (current && !(await current.leave() && await current.givesUp())) return false;
-  if (!current?.hasUnsaved()) return true;
+  if (!(await screen.leave(0) && await screen.givesUp())) return false;
+  if (!screen.hasUnsaved()) return true;
   return confirmDialog("Leave with unsaved changes?",
     "Some changes have not reached the server yet. Stay and they are sent when the connection is back; leave and they are lost.", "Leave anyway");
 }
@@ -81,7 +82,8 @@ window.addEventListener("popstate", () => {
   route();
 });
 window.addEventListener("beforeunload", (e) => {
-  if (current?.hasUnsaved()) { e.preventDefault(); e.returnValue = ""; }
+  // So does what is typed and not sent yet, or was refused: another page has no place for it.
+  if (current?.hasUnsaved() || current?.typed()) { e.preventDefault(); e.returnValue = ""; }
 });
 
 let config: Awaited<ReturnType<typeof api.config>> | null = null;

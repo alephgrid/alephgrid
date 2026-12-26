@@ -117,7 +117,9 @@ test("a formula that does not parse is kept as a draft with its error location",
   await input.fill("=SUM(1,2"); await input.press("Enter");
   await expect.poll(async () => (await cell(0))?.[0]).toBe("3");
   // A formula refused in its cell stays in that cell, with the reason beside it.
-  await page.locator(".grid-host").focus(); await page.keyboard.press("ArrowDown"); await page.keyboard.press("F2");
+  // Enter in the bar went on to the cell below.
+  await expect(page.locator(".grid-host")).toBeFocused();
+  await page.keyboard.press("F2");
   const inline = page.getByRole("combobox", { name: "Edit cell", exact: true });
   await inline.fill("=1 2"); await inline.press("Enter");
   await expect(problem).toContainText("Formula not saved");
@@ -165,7 +167,7 @@ test("errors show where they come from, and references can be picked on another 
   await expect(input).toHaveValue("=SUM('Q1 data'!B1:B3");
   await input.press("End"); await input.pressSequentially(")"); await input.press("Enter");
   await expect(page.getByRole("tab", { name: /Calc/ })).toHaveAttribute("aria-selected", "true");
-  await expect(page.locator(".cell-ref")).toHaveText("C1");
+  await expect(page.locator(".cell-ref")).toHaveText("C2");
   const c1 = async () => (await ws.call("sheet_fetch", { sheet: 0, row_start: 0, row_count: 1, column_count: 3 })).rows[0]?.[2];
   await expect.poll(async () => (await c1())?.[0]).toBe("60");
   expect((await c1())?.[2]).toBe("=SUM('Q1 data'!B1:B3)");

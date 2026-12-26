@@ -26,19 +26,27 @@ export interface FetchRpc {
  * cell would be checked against it and refused as if someone else had changed the cell.
  */
 class OwnWrites<V> {
-  private map = new Map<string, { value: V; until: number }>();
+  private map = new Map<string, { value: V; until: number; sent: number }>();
   write(key: string, value: V): void {
-    this.map.set(key, { value, until: Infinity });
+    // An earlier write of the cell may still be on its way: its answer is not this one's.
+    this.map.set(key, { value, until: Infinity, sent: (this.map.get(key)?.sent ?? 0) + 1 });
+  }
+  waits(key: string): boolean { return !!this.map.get(key)?.sent; }
+  /** One write of the cell was answered: whether that was the last one on its way. */
+  private answered(key: string): boolean {
+    const e = this.map.get(key);
+    if (e && e.sent > 0) e.sent--;
+    return !e?.sent;
   }
   /** The writes committed: blocks whose load started at `generation` or later show them. */
   committed(keys: string[], generation: number): void {
     for (const k of keys) {
-      const e = this.map.get(k);
-      if (e) e.until = Math.min(e.until, generation);
+      const last = this.answered(k), e = this.map.get(k);
+      if (e && last) e.until = Math.min(e.until, generation);
     }
   }
   drop(keys: string[]): void {
-    for (const k of keys) this.map.delete(k);
+    for (const k of keys) if (this.answered(k)) this.map.delete(k);
   }
   clear(): void {
     this.map.clear();
@@ -328,6 +336,7 @@ export class RowCache extends BlockCache<RowsBlock> {
     if (ok) this.own.committed(cells, this.generation);
     else this.own.drop(cells);
     for (const k of cells) {
+      if (this.own.waits(k)) continue;
       const was = this.replaced.get(k);
       this.replaced.delete(k);
       // Refused: what was there is shown at once, and is what the next edit starts from.
@@ -518,6 +527,7 @@ export class SheetCache extends BlockCache<CellsBlock> {
     if (ok) this.own.committed(cells, this.generation);
     else this.own.drop(cells);
     for (const k of cells) {
+      if (this.own.waits(k)) continue;
       const was = this.replaced.get(k);
       this.replaced.delete(k);
       // Refused: what was there is shown at once, and is what the next edit starts from.

@@ -133,9 +133,7 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 /** `from`: the cells of this workbook that the value was copied from. */
 export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
   /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
-  typed?: boolean;
-  /** The editor closed because the focus went elsewhere. */
-  left?: boolean };
+  typed?: boolean };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -423,7 +421,13 @@ export class Grid {
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
     this.editor.addEventListener("mousedown", () => this.handlers.editorPressed?.(), { signal });
     this.editor.addEventListener("input", () => { this.placeEditor(); this.handlers.editing?.(this.editor.value); }, { signal });
-    this.editor.addEventListener("blur", () => void this.leaveEditor(), { signal });
+    this.editor.addEventListener("blur", (e) => {
+      // The pointer went down on something else, and is not up yet: see `pointing`.
+      if (this.editing && this.pointing && e.relatedTarget !== this.host) this.pointing.left = true;
+      void this.leaveEditor();
+    }, { signal });
+    window.addEventListener("pointerdown", (e) => { this.pointing = e.button ? null : { since: Date.now(), left: false }; }, { signal, capture: true });
+    for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => { this.pointing = null; }, { signal, capture: true });
   }
 
   /** Detach everything: listeners, the resize observer and any pending frame. */
@@ -619,6 +623,10 @@ export class Grid {
   focus(): void {
     this.host.focus({ preventScroll: true });
   }
+
+  /** The pointer is down. When that ended an entry (`left`), the cell is still selected: a key now
+   *  would write over what was just typed in it, so it does nothing until the pointer is up. */
+  private pointing: { since: number; left: boolean } | null = null;
 
   /** Something over the grid (a chart) is selected: the cells show no selection of their own. */
   setQuiet(on: boolean): void {
@@ -1726,68 +1734,12 @@ export class Grid {
     return !!this.jumping && (!this.selectingFrom || sameRange(this.selectingFrom, this.selection()));
   }
 
-  private lost: ((typed: string) => void) | null = null;
-
-  /** Another sheet is on its way: what is typed until `work` is done is for the cells shown then,
-   *  wherever the focus is. When it does not come (false), `lost` is given what was typed. With
-   *  `page` another page comes, and nothing typed is for these cells. */
-  hold(work: Promise<boolean>, lost: (typed: string) => void, page = false): void {
-    // What waits for a jump on this sheet is not for the next one either.
-    if (this.jumping) this.lost ??= lost;
-    this.release();
+  /** Another sheet is shown: what waits for a cell of this one has none any more. Returns what was typed. */
+  stopWaiting(): string {
+    const typed = this.waiting() ? this.held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("") : "";
+    this.jumping = this.selectingFrom = null;
     this.held = [];
-    const listener = new AbortController(), on = { capture: true, signal: listener.signal };
-    let stays = false, quiet = 0;
-    const end = () => { clearTimeout(quiet); listener.abort(); if (this.jumping === run) this.release(); };
-    // It did not come: a person who types on without looking up must not add to what was refused.
-    // What is typed goes nowhere until there is a pause, another key or the pointer.
-    const pause = () => { clearTimeout(quiet); quiet = window.setTimeout(end, 600); };
-    const run: Promise<boolean> = work.catch(() => false).then(async (came) => {
-      // First whoever asked for the sheet goes to a cell of it. No timer: a press of the pointer
-      // that ends the wait must find the keys where they belong.
-      for (let i = 0; i < 30; i++) await null;
-      if (this.jumping !== run || this.disposed) { end(); return false; }
-      if (!came) {
-        stays = true;
-        for (const type of ["pointerdown", "input"]) window.addEventListener(type, end, on);
-        pause();
-        return false;
-      }
-      listener.abort();
-      this.jumping = this.lost = null;
-      const keys = this.held;
-      this.held = [];
-      if (page) return false;
-      this.replay(keys);
-      return true;
-    });
-    this.jumping = run;
-    this.selectingFrom = null;
-    this.lost = lost;
-    window.addEventListener("keydown", (e) => {
-      if (this.jumping !== run) return;
-      if (stays) {
-        if (["Shift", "Control", "Meta", "Alt"].includes(e.key) || (e.target as Element | null)?.closest?.("[aria-modal=true]")) return;
-        if (e.metaKey || e.ctrlKey || (e.key.length > 1 && e.key !== "Enter" && e.key !== "Tab")) { end(); return; }
-        e.stopPropagation();
-        e.preventDefault();
-        this.held.push(e);
-        pause();
-        return;
-      }
-      if ((e.target as Element | null)?.closest?.("input, textarea, select, [contenteditable], [aria-modal=true], .right-panel")) return;
-      e.stopPropagation();
-      this.onKey(e);
-    }, on);
-  }
-
-  /** Something else was chosen: what was typed for the sheet that was on its way has no cell. */
-  release(): void {
-    if (!this.lost) return;
-    const { lost, held } = this, typed = held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("");
-    this.jumping = this.lost = null;
-    this.held = [];
-    if (typed && !this.disposed) lost(typed);
+    return typed;
   }
 
   private replay(keys: KeyboardEvent[]): void {
@@ -1826,7 +1778,9 @@ export class Grid {
     this.selectingFrom = null;
   }
 
-  private onKey(e: KeyboardEvent): void {
+  /** A key for the cells. */
+  onKey(e: KeyboardEvent): void {
+    if (this.pointing?.left && Date.now() - this.pointing.since < 2000) { e.preventDefault(); return; }
     if (this.waiting() && !["Shift", "Control", "Meta", "Alt"].includes(e.key)) {
       // The browser's paste event waits by itself (see the listener).
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "v" && !e.shiftKey) return;
@@ -1964,6 +1918,8 @@ export class Grid {
     if (this.handlers.editorKey?.(e, this.editor)) e.stopPropagation();
     else if (e.key === "F4" && !e.isComposing) { e.preventDefault(); e.stopPropagation(); applyReferenceLock(this.editor); }
     else if (isLineBreak(e)) { e.preventDefault(); e.stopPropagation(); insertLineBreak(this.editor); }
+    // While a word is composed, Enter takes the word.
+    else if (e.isComposing) e.stopPropagation();
     else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); this.commitEditor(e.shiftKey ? -1 : 1, 0); }
     else if (e.key === "Tab") { e.preventDefault(); e.stopPropagation(); this.commitEditor(0, e.shiftKey ? -1 : 1); }
     else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); this.cancelEditor(); }
@@ -2021,40 +1977,33 @@ export class Grid {
     this.handlers.editing?.(null);
   }
 
-  /** Whether something is typed in a cell, or its saving is under way since the focus went elsewhere. */
-  get typing(): boolean { return !!this.editing || !!this.left; }
-  private left: Promise<boolean> | null = null;
+  /** Whether the text in the open editor is another one than the cell has. */
+  get changed(): boolean { return !!this.editing && this.editor.value !== this.currentText(this.editing).replace(/\r\n?/g, "\n"); }
 
-  /** The editor closes because the person goes elsewhere: true once what it held is saved, false when
-   *  it was refused. */
-  leaveEditor(): Promise<boolean> {
-    if (this.editing) {
-      const left: Promise<boolean> = this.commitEditor(0, 0).finally(() => { if (this.left === left) this.left = null; });
-      this.left = left;
-    }
-    return this.left ?? Promise.resolve(true);
+  /** The editor closes because the person goes elsewhere, and what it held is saved. */
+  leaveEditor(): void { this.commitEditor(0, 0); }
+
+  /** An entry in `cell` is over: Enter or Tab goes on from there. */
+  moveOn(cell: Cell, dr: number, dc: number, changed: boolean): void {
+    const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
+    this.select(next, next);
+    if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || changed };
   }
 
-  private async commitEditor(dr: number, dc: number): Promise<boolean> {
+  /** The entry ends here and now: its text and its cell are taken, the keyboard goes on, and only
+   *  then is it sent. The answer is for whoever sends it. */
+  private commitEditor(dr: number, dc: number): void {
     const cell = this.editing;
-    if (!cell) return true;
+    if (!cell) return;
+    // The editor writes every line break as \n.
+    const { changed } = this, { value } = this.editor;
     this.editing = null;
     this.editorRow.hidden = true;
     this.editor.style.display = "none";
-    const value = this.editor.value;
-    // The editor writes every line break as \n.
-    const before = this.currentText(cell).replace(/\r\n?/g, "\n");
     this.focus();
     this.handlers.editing?.(null);
-    // Move first: keys pressed while the server confirms must not be overridden by a late
-    // jump. A rejected value is reported by the handler and its cell is refreshed.
-    if (dr || dc) {
-      const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
-      this.select(next, next);
-      if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
-    }
-    if (value === before) return true;
-    return this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true, left: !dr && !dc }]);
+    if (dr || dc) this.moveOn(cell, dr, dc, changed);
+    if (changed) void this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true }]);
   }
 
   // --------------------------------------------------------------- drawing
