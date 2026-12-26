@@ -81,6 +81,13 @@ impl Limit {
             use std::io::Write;
             let _ = writeln!(std::io::stderr(), "\nHANG: not finished within {within:?}: {}\nthe test's last panic: {:?}", now.lock().unwrap(), panic.lock().unwrap());
             let _ = writeln!(std::io::stderr(), "{}", stacks());
+            // On Windows `abort` can open a window that waits for somebody to close it.
+            // SAFETY: `_exit` only ends the process.
+            #[cfg(windows)]
+            unsafe {
+                libc::_exit(134);
+            }
+            #[cfg(not(windows))]
             std::process::abort();
         });
         Limit { doing, _done: tx }
@@ -95,6 +102,9 @@ impl Limit {
 /// The stacks of this program's threads, from gdb (on CI, where sudo asks nothing) or macOS's
 /// `sample`; or why there are none.
 fn stacks() -> String {
+    if cfg!(windows) {
+        return "no stacks: this is not done on Windows; what the test was doing is above".into();
+    }
     let pid = std::process::id().to_string();
     let mut cmd = if cfg!(target_os = "macos") {
         let mut c = std::process::Command::new("sample");
