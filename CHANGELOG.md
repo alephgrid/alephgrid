@@ -380,6 +380,12 @@ review did not cover the whole code.
 - F6 goes on from the note of a refused entry, and Shift+F6 back. A message no longer covers the note.
 - What you type is not saved in another row or column when somebody adds or deletes rows or columns before you
   press Enter. In a table it goes to its own record. Elsewhere it is kept in the note.
+- After a command of the menu bar, or a toolbar button pressed with the pointer, what you type goes into the
+  cell. The button kept the keyboard: the text was lost, and Enter pressed the button again. With the
+  keys you stay on the toolbar, and Escape still leads from a menu back to its button.
+- A word typed right after a sort or a filter chosen at a column's name no longer renames the column.
+- *Correct* in the note of an entry whose rows or columns moved shows the cell first and changes nothing. You
+  select the right cell, and put the text there.
 - Rows typed quickly under the last row of a table are all added, in order. The second and third were lost.
   When a row is refused, the ones typed under it are kept in the note.
 - A paste right after a copy waits for the copy. It pasted what the clipboard held before.
