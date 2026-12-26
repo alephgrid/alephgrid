@@ -826,7 +826,7 @@ fn write_parquet(ndjson: &Path, out: &Path, columns: &[PgColumn]) -> Result<()> 
     let dir = out.parent().ok_or_else(|| anyhow!("no directory"))?;
     let conn = duckdb::Connection::open_in_memory()?;
     conn.execute_batch(&format!(
-        "SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+        "SET async_threads = 0; SET allowed_directories = [{}]; SET enable_external_access = false; SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
         alephgrid_core::sql::lit(&dir.to_string_lossy())
     ))?;
     let _ = conn.execute_batch("SET TimeZone = 'UTC';");

@@ -328,6 +328,8 @@ async fn every_open_workbook_is_locked_down_but_application_files_still_work() {
     let settings = h.with_reader(|r| Ok((r.setting("enable_external_access")?, r.setting("allowed_directories")?, r.setting("autoload_known_extensions")?))).unwrap();
     assert_eq!(settings.0, "false");
     assert_eq!(settings.2, "false");
+    // Or an export that fails or is cancelled can hang for good (`storage::Lockdown`).
+    assert_eq!(h.with_reader(|r| r.setting("async_threads")).unwrap(), "0");
     let allowed = settings.1;
     assert!(allowed.contains(&format!(".uploads/{wb}/")) && allowed.contains(&format!(".exports/{wb}/")), "{allowed}");
     assert!(!allowed.contains(".backups") && !allowed.contains(".trash"), "{allowed}");

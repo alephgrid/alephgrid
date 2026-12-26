@@ -254,6 +254,9 @@ review did not cover the whole code.
   import or a deleted table, Undo took back an older change instead, without a word. Now it says why
   the latest change cannot be undone, and changes nothing. Older changes can still be undone from
   Change history.
+- An export that failed or was cancelled could, on Linux, wait forever: no answer came, its place in
+  the queue stayed taken, and the server could not stop cleanly. The cause is a fault of the database
+  engine when it writes files on threads of its own; Alephgrid no longer uses them.
 - An export, sort or query that needs more temporary disk space than `--temp-budget` allows says so,
   and what to do. It showed an error of the database.
 - *Undo* in a message takes back that change only. It could take back a later one.
