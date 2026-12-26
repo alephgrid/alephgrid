@@ -1482,6 +1482,9 @@ export class WorkbookScreen {
   dispose(): void {
     this.disposed = true;
     this.root.ownerDocument.removeEventListener("keydown", this.keyOnTab, true);
+    this.root.ownerDocument.removeEventListener("keydown", this.keyOnTool, true);
+    this.root.ownerDocument.removeEventListener("click", this.toolClicked);
+    this.root.ownerDocument.removeEventListener("carriedout", this.commandDone);
     this.look.keep(); this.look.dispose(); this.calculation.dispose();
     this.closeGetData?.();
     this.agents.dispose();
@@ -1996,6 +1999,9 @@ export class WorkbookScreen {
     this.tabsObserver.observe(this.tabsEl);
     this.tabsEl.addEventListener("pointerdown", () => this.holdTabs());
     root.ownerDocument.addEventListener("keydown", this.keyOnTab, true);
+    root.ownerDocument.addEventListener("keydown", this.keyOnTool, true);
+    root.ownerDocument.addEventListener("click", this.toolClicked);
+    root.ownerDocument.addEventListener("carriedout", this.commandDone);
     root.addEventListener("dragover", (e) => { e.preventDefault(); root.classList.add("dropping"); });
     root.addEventListener("dragleave", (e) => { if (e.target === root) root.classList.remove("dropping"); });
     root.addEventListener("drop", (e) => {
@@ -2765,6 +2771,24 @@ export class WorkbookScreen {
     this.grid.onKey(e);
   };
 
+  /** The toolbar button that the pointer pressed last. A key on the toolbar walks along it, and stays. */
+  private toolPressed: Element | null = null;
+  private keyOnTool = (e: KeyboardEvent): void => { if ((e.target as Element).closest?.(".toolbar")) this.toolPressed = null; };
+  /** A toolbar button was pressed with the pointer and is done: what is typed next is for the cells,
+   *  unless something opened that has the keyboard. The panel of "More tools" stays as it is. */
+  private toolClicked = (e: MouseEvent): void => {
+    const tool = (e.target as Element).closest?.(".toolbar button");
+    if (!tool) return;
+    this.toolPressed = e.detail > 0 ? tool : null;
+    const on = document.activeElement;
+    if (this.toolPressed && (on === tool || !on || on === document.body) && !this.barEdit) this.toCells();
+  };
+  /** So it is after a command of the menu bar, or of a menu that a pressed toolbar button opened. */
+  private commandDone = (e: Event): void => {
+    const opener = e.target as Element;
+    if ((opener === this.toolPressed || opener.closest(".menubar")) && !this.barEdit) this.toCells();
+  };
+
   /** A click on a sheet's tab, or a key on it; the second click of a double click renames the sheet.
    *  The tabs are drawn again when a sheet opens, so the event of a double click may never come:
    *  presses are counted. */
@@ -3290,6 +3314,9 @@ export class WorkbookScreen {
     if (readOnly(this.role)) { this.refuse("Only an editor can sort or filter: everyone sees the same view."); return; }
     const old = area.info.view;
     const label = JSON.stringify(old.sort) !== JSON.stringify(view.sort) ? "Sorting…" : "Filtering…";
+    // Asked for at a column's name: the cells below it are what comes next. A word typed before the
+    // answer is not a new name for the column.
+    if (this.grid.active.r === 0 && this.here() === area) this.grid.select({ r: 1, c: this.grid.active.c });
     const before = this.grid.selection();
     this.busy(label);
     try {
@@ -3300,7 +3327,7 @@ export class WorkbookScreen {
       // type while it was worked out: the reply then must not pull the selection back.
       if (this.model.named(area.name) && sameRange(before, this.grid.selection()) && !this.grid.editField()) {
         this.grid.scrollToTop();
-        this.grid.select({ r: Math.min(1, this.model.named(area.name)!.lastRow), c: this.model.at(this.grid.active.c)?.name === area.name ? this.grid.active.c : area.c0 });
+        this.grid.select({ r: 1, c: this.model.at(this.grid.active.c)?.name === area.name ? this.grid.active.c : area.c0 });
       }
     } catch (e) {
       if ((e as RpcError).code === "conflict") {

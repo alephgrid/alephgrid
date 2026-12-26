@@ -345,6 +345,12 @@ export function closeMenu(): void {
   menuOpener = null;
 }
 
+/** What was chosen in a menu or a picker is carried out, and the focus is back on the button that
+ *  opened it: a `carriedout` event there says so, for those that send the keyboard on. */
+export function carriedOut(opener: HTMLElement | null): void {
+  if (opener && document.activeElement === opener && !openMenu) opener.dispatchEvent(new CustomEvent("carriedout", { bubbles: true }));
+}
+
 interface MenuOptions {
   /** ArrowLeft / ArrowRight in the menu: move to the neighbouring menu of a menu bar. */
   onArrow?: (direction: -1 | 1) => void;
@@ -499,7 +505,13 @@ const SIDE_MIN = 228;
 export function showMenu(items: MenuItem[], x: number, y: number, opts: MenuOptions = {}): void {
   closeMenu();
   menuOpener = currentOpener();
-  const act = (item: Exclude<MenuItem, "sep">) => { closeMenu(); intoPanel(item.action); };
+  const act = (item: Exclude<MenuItem, "sep">) => {
+    const opener = menuOpener;
+    closeMenu();
+    intoPanel(item.action);
+    // "…" says that a question comes first.
+    if (!item.label.endsWith("…")) carriedOut(opener);
+  };
   let open: { box: HTMLElement; button: HTMLButtonElement; top: number; under: boolean } | null = null, resting = 0;
   const closeSub = (refocus: boolean) => {
     clearTimeout(resting);
