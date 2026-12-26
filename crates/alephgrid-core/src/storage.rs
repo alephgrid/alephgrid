@@ -216,7 +216,12 @@ impl Lockdown {
         let mut c = duckdb::Config::default()
             .enable_autoload_extension(false)?
             .with("autoinstall_known_extensions", "false")?
-            .with("allow_community_extensions", "false")?;
+            .with("allow_community_extensions", "false")?
+            // Files are written on the threads of the statement. With threads of its own for
+            // that, DuckDB before 2.0.1 can wait forever when a COPY fails or is interrupted:
+            // it holds a lock while it waits for a write that needs the same lock
+            // (duckdb/duckdb#27398). Remove this with an engine of 2.0.1 or later.
+            .with("async_threads", "0")?;
         for (k, v) in &self.settings {
             c = c.with(k, v)?;
         }
@@ -295,12 +300,38 @@ fn backup_path(path: &Path, version: u32) -> PathBuf {
 pub fn copy_durably(from: &Path, to: &Path) -> Result<()> {
     let tmp = to.with_extension("partial");
     std::fs::copy(from, &tmp).with_context(|| format!("copying {} to {}", from.display(), tmp.display()))?;
-    std::fs::File::open(&tmp)?.sync_all()?;
+    open_to_sync(&tmp)?.sync_all()?;
     std::fs::rename(&tmp, to)?;
     if let Some(dir) = to.parent() {
         sync_dir(dir);
     }
     Ok(())
+}
+
+/// `path`, opened so that it can be synced: Windows syncs only files open for writing.
+pub fn open_to_sync(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(windows)]
+    return std::fs::OpenOptions::new().write(true).open(path);
+    #[cfg(not(windows))]
+    std::fs::File::open(path)
+}
+
+/// Sync the database file `path` once the engine has let go of it. The engine opens a database
+/// so that nobody else can on Windows, and a change that runs meanwhile can keep a detached one
+/// open for a moment: wait for it, so that the file is on disk and can be opened after this.
+#[cfg(windows)]
+pub fn sync_when_closed(path: &Path) -> Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match open_to_sync(path) {
+            Ok(f) => return f.sync_all().with_context(|| format!("syncing {}", path.display())),
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e).with_context(|| format!("syncing {}", path.display())),
+        }
+    }
 }
 
 /// Make a rename or new file in `dir` durable. Best effort: not every platform can

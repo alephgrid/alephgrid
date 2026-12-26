@@ -5,7 +5,7 @@
 import type { Rpc } from "./api";
 import { columnLetter, formatCount } from "./format";
 import { parseAddress, quoteSheet } from "./names";
-import type { CellArea, PivotSource, PivotSpec, PlacedPivot, SheetInfo, ViewSpec } from "./protocol";
+import type { CellArea, PivotField, PivotSource, PivotSpec, PlacedPivot, SheetInfo, ViewSpec } from "./protocol";
 import { icon } from "./icons";
 import { areaContains } from "./sheetarea";
 import { PivotPanel } from "./shell/pivotpanel";
@@ -56,7 +56,7 @@ export class Pivots {
       rpc: host.rpc, right: host.right, canEdit: () => host.canEdit(),
       find: (id) => this.list.find((p) => p.id === id),
       changed: async (p) => { this.put(p); await host.refresh(); },
-      refresh: (p) => this.refresh(p), move: (p) => this.move(p), remove: (p) => this.remove(p),
+      refresh: (p) => this.refresh(p), source: (p) => this.chooseSource(p), move: (p) => this.move(p), remove: (p) => this.remove(p),
       leave: () => host.leave(),
     });
   }
@@ -84,15 +84,21 @@ export class Pivots {
     } catch { return; /* the cells are there; the next change asks again */ }
     this.showChip();
     this.panel.sync();
+    // The cell that was selected while they were read may be in one.
+    const { r, c } = this.host.active();
+    this.selected(r, c);
   }
 
   at(r: number, c: number): PlacedPivot | undefined { return this.list.find((p) => areaContains(p.area, r, c)); }
 
-  /** The selection moved: an open panel shows the pivot it is in now. */
+  /** The selection moved: the panel shows the fields of the pivot it is in now. It opens by itself
+   *  for a person who can change them and did not close them, when no other panel is open and it
+   *  does not lie over the cells (shell.css, 900 px). The focus stays in the cells. */
   selected(r: number, c: number): void {
     this.showChip();
     const p = this.at(r, c);
-    if (p && this.panel.shown && this.panel.shown !== p.id) this.panel.open(p);
+    if (!p || this.panel.shown === p.id) return;
+    if (this.panel.shown || (this.host.canEdit() && !this.host.right.openId && !this.panel.dismissed.has(p.id) && innerWidth > 900)) this.panel.open(p);
   }
 
   /** Why the cell takes no typing, or null. */
@@ -244,13 +250,10 @@ export class Pivots {
     const { r, c } = this.host.active();
     if (this.at(r, c)) { this.panel.open(this.at(r, c)!); return; }
     const table = this.host.table(), area = table ? null : await this.host.area();
-    const tables = this.host.sheets().flatMap((s) => (s.tables ?? []).map((t) => t.name));
     const range = area && area.rows > 1 ? `${quoteSheet(sheet.name)}!${areaName(area)}` : "";
-    const sources = [...(range ? [{ value: "range", label: range }] : []), ...tables.map((t) => ({ value: `table:${t}`, label: `Table ${t}` })), ...(range ? [] : [{ value: "range", label: "A range of cells" }])];
     let made: PlacedPivot | null = null;
     const v = await formDialog("Insert pivot table", [
-      { name: "source", label: "Data range", type: "select", value: table ? `table:${table}` : range ? "range" : sources[0].value, options: sources },
-      { name: "range", label: "Cells", value: range, placeholder: `${quoteSheet(sheet.name)}!A1:D20`, hint: "The first row names the columns.", when: (x) => x.source === "range", pick: this.host.pick("Cells") },
+      ...this.sourceFields(sheet, table, range),
       ...this.placeFields(sheet, "A1", true),
     ], "Insert", async (v) => {
       const source = this.source(v, sheet), to = this.target(v);
@@ -266,6 +269,47 @@ export class Pivots {
       return null;
     }, { parts: [] });
     if (v && made) await this.arrive(made, true);
+  }
+
+  /** What a pivot reads: a Table, or cells. */
+  private sourceFields(sheet: SheetInfo, table: string | null, range: string) {
+    const tables = this.host.sheets().flatMap((s) => (s.tables ?? []).map((t) => t.name));
+    const sources = [...(range ? [{ value: "range", label: range }] : []), ...tables.map((t) => ({ value: `table:${t}`, label: `Table ${t}` })), ...(range ? [] : [{ value: "range", label: "A range of cells" }])];
+    return [
+      { name: "source", label: "Data range", type: "select" as const, value: table ? `table:${table}` : range ? "range" : sources[0].value, options: sources },
+      { name: "range", label: "Cells", value: range, placeholder: `${quoteSheet(sheet.name)}!A1:D20`, hint: "The first row names the columns.", when: (x: Record<string, string>) => x.source === "range", pick: this.host.pick("Cells") },
+    ];
+  }
+
+  /** Another source for a pivot whose own is gone. Fields that the new one lacks are taken out, and said. */
+  private async chooseSource(p: PlacedPivot): Promise<void> {
+    const sheet = this.host.sheet();
+    if (!sheet) return;
+    let next: PlacedPivot | null = null, lost: string[] = [];
+    await formDialog("Choose another source", this.sourceFields(sheet, null, ""), "Use this source", async (v) => {
+      const source = this.source(v, sheet);
+      if ("field" in source) return source;
+      const field = v.source === "range" ? "range" : "source";
+      try {
+        const names = new Set((await this.host.rpc.call("pivot_columns", { source })).map((c) => c.name));
+        const old = p.spec, has = (f: { column?: string }) => f.column === undefined || names.has(f.column);
+        lost = [...new Set([...old.rows, ...old.columns, ...old.values, ...old.filters].filter((f) => !has(f)).map((f) => f.column!))];
+        const values = old.values.filter(has);
+        // A field sorted by a value that goes is sorted by its own names again.
+        const kept = (list: PivotField[]) => list.filter(has).map((f) => {
+          if (f.sort?.value === undefined) return f;
+          const value = values.indexOf(old.values[f.sort.value]);
+          return { ...f, sort: value < 0 ? { descending: false } : { ...f.sort, value } };
+        });
+        next = await this.host.rpc.call("pivot_set", { sheet: p.sheet, pivot: p.id, spec: { ...old, source, values, rows: kept(old.rows), columns: kept(old.columns), filters: kept(old.filters) } });
+      } catch (e) { return wrong(field, (e as Error).message); }
+      return null;
+    }, { parts: [] });
+    if (!next) return;
+    if (lost.length) toast(`The new source has no column ${lost.map((x) => `“${x}”`).join(", ")}: ${lost.length === 1 ? "it was" : "they were"} taken out of the pivot table.`, "info", 10_000);
+    this.put(next);
+    this.panel.open(next, true);
+    await this.host.refresh();
   }
 
   private source(v: Record<string, string>, sheet: SheetInfo): PivotSource | FieldRefusal {

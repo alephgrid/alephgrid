@@ -11,6 +11,26 @@ export function quoteSheet(name: string): string {
   return /^[A-Za-z_][A-Za-z0-9_.]*$/.test(name) && !/^[A-Za-z]{1,3}[0-9]+$/.test(name) ? name : `'${name.replace(/'/g, "''")}'`;
 }
 
+export const TABLE_NAME_HINT = "Used in formulas. Spaces and hyphens become _.";
+
+/** The name a Table gets for what was typed; throws with the reason when it cannot have it. `taken`
+ *  are the names of the other Tables. */
+export function tableName(typed: string, taken: string[]): string {
+  const name = typed.trim().replace(/[\s-]+/g, "_");
+  if (!name) throw new Error("A table needs a name.");
+  const odd = [...new Set([...name].filter((c) => !/[\p{L}\p{N}_]/u.test(c)))];
+  if (odd.length) throw new Error(`Table names can have letters, digits and _, and not ${odd.join(" or ")}.`);
+  if (!/[\p{L}\p{N}]/u.test(name)) throw new Error("A table name needs a letter or a digit.");
+  if (parseAddress(name)) throw new Error(`“${name}” is the address of a cell, so a formula could not tell the two apart. Choose another name.`);
+  // The rest of what a formula reads as something else: a table formula could not name the table.
+  const reads = /^\d/.test(name) ? "starts with a digit, so a formula would read a number"
+    : /^(true|false)$/i.test(name) ? "is a value in formulas, so a formula could not tell the two apart"
+    : /^r\d*(c\d*)?$|^c\d*$/i.test(name) ? "is a way to write the address of a cell, so a formula could not tell the two apart" : "";
+  if (reads) throw new Error(`“${name}” ${reads}. Choose another name.`);
+  if (taken.some((t) => t.toLowerCase() === name.toLowerCase())) throw new Error(`There is already a table named “${name}”.`);
+  return name;
+}
+
 /** `A1`, `$B$2:C9`, `Sheet1!A1`, `'Q1 sales'!A1:B4`; null for anything else (including names).
  *  `maxRows`: the rows of the longest sheet, when a Table goes past the ordinary limit. */
 export function parseAddress(text: string, maxRows = 1_048_576): Address | null {

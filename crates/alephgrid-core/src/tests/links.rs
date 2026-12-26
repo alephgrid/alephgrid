@@ -151,6 +151,8 @@ fn value_types_and_formula_changes_keep_links_exact() {
         t.wb.drop_column("orders", c).unwrap();
     }
     assert_eq!(links(&t.wb), "0");
+    // A restart ends the readers too; Windows opens the file only then.
+    drop(reader);
     t.reopen();
     assert_eq!(links(&t.wb), "0");
     // The anchors are gone too: exporting shows only the user's sheet.

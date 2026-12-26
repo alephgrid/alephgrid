@@ -33,7 +33,7 @@ test("write, try, save, complete, call, change, go back and reopen a formula fun
   await expect(panel).toHaveCount(0);
 
   await page.getByRole("tab", { name: /Sheet1/ }).click();
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill("=MAR");
   const help = page.getByRole("region", { name: "Function suggestions" });
   await expect(help).toContainText("MARGIN(revenue, cost)");

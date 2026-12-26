@@ -265,6 +265,16 @@ fn in_order(columns: &[Column], order: &[String]) -> bool {
     columns.iter().map(|c| order.iter().position(|o| *o == c.name).unwrap_or(order.len())).is_sorted()
 }
 
+/// Whether the text `expr` holds `text`, as SQL. Find and Replace all ask the same question, so
+/// the count of one is what the other changes.
+pub(crate) fn holds_text(expr: &str, text: &str, match_case: bool) -> String {
+    if match_case {
+        format!("contains({expr}, {})", lit(text))
+    } else {
+        format!("regexp_matches({expr}, {}, 'i')", lit(&regex::escape(text)))
+    }
+}
+
 impl Db<'_> {
     /// Run `f` in one snapshot (a read transaction), or in the caller's transaction.
     pub fn snapshot<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -1205,41 +1215,49 @@ impl Db<'_> {
 
     /// Find `text` in the visible cells of view `id` as text (U.17), from view row `from`
     /// (inclusive) forwards or, `backwards`, down to it. Returns up to two rows with
-    /// matches and, when `count` is set, how many cells match in the whole view.
-    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool) -> Result<FindResult> {
+    /// matches and, when `count` is set, how many cells match. `within` keeps it to some
+    /// columns and rows of the view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn find_in_view(&self, id: u64, text: &str, match_case: bool, from: u64, backwards: bool, count: bool, within: &FindWithin) -> Result<FindResult> {
         if text.is_empty() {
-            return Ok(FindResult { matches: count.then_some(0), hits: vec![] });
+            return Ok(FindResult { matches: count.then_some(0), ..Default::default() });
         }
         self.with_view(id, |m| {
+            if let Some(unknown) = within.columns.iter().flatten().find(|n| !m.columns.iter().any(|c| c.name == **n)) {
+                bail!("the view shows no column {unknown:?}");
+            }
             let base = self.view_base(m, false)?;
             let cols: Vec<String> = m.columns.iter().map(|c| format!("b.{}", ident(&c.name))).collect();
             let src = match &m.perm {
                 None => format!("SELECT row_number() OVER (ORDER BY b.{ORD}) - 1 AS _p, {} FROM ({base}) b", cols.join(", ")),
                 Some(p) => format!("SELECT p._rf_pos AS _p, {} FROM ({base}) b JOIN {} p USING ({ID})", cols.join(", "), p.qualified()),
             };
-            let needle = if match_case { lit(text) } else { format!("lower({})", lit(text)) };
-            let tests: Vec<String> = m
-                .columns
-                .iter()
-                .map(|c| {
-                    let v = format!("CAST(s.{} AS VARCHAR)", ident(&c.name));
-                    let v = if match_case { v } else { format!("lower({v})") };
-                    format!("coalesce(contains({v}, {needle}), false)")
-                })
-                .collect();
+            let test = |c: &Column| format!("coalesce({}, false)", holds_text(&format!("CAST(s.{} AS VARCHAR)", ident(&c.name)), text, match_case));
+            let looked = |c: &Column| within.columns.as_ref().is_none_or(|names| names.contains(&c.name));
+            // A column that is not looked in keeps its place: hits are numbered by the view's columns.
+            let tests: Vec<String> = m.columns.iter().map(|c| if looked(c) { test(c) } else { "false".into() }).collect();
             if tests.is_empty() {
                 return Ok(FindResult::default());
             }
-            let matches = if count {
-                let sum = tests.iter().map(|t| format!("({t})::BIGINT")).collect::<Vec<_>>().join(" + ");
-                let n: Option<i64> = self.conn.query_row(&format!("SELECT sum({sum}) FROM ({src}) s"), [], |r| r.get(0))?;
-                Some(n.unwrap_or(0) as u64)
+            let rows = match &within.rows {
+                Some(r) => format!("s._p >= {} AND s._p < {}", r.start, r.start.saturating_add(r.count)),
+                None => "true".into(),
+            };
+            let (matches, by_column) = if count {
+                // Of every column, so that a person sees where the text is when it is not in these.
+                let sums = m.columns.iter().map(|c| format!("coalesce(sum(({})::BIGINT), 0)::BIGINT", test(c))).collect::<Vec<_>>().join(", ");
+                let counts: Vec<u64> = self.conn.query_row(&format!("SELECT {sums} FROM ({src}) s WHERE {rows}"), [], |r| {
+                    (0..m.columns.len()).map(|i| Ok(r.get::<_, i64>(i)? as u64)).collect()
+                })?;
+                let total = m.columns.iter().zip(&counts).filter(|(c, _)| looked(c)).map(|(_, n)| n).sum();
+                let found = m.columns.iter().zip(counts).filter(|(_, n)| *n > 0);
+                (Some(total), Some(found.map(|(c, matches)| ColumnMatches { column: c.name.clone(), matches }).collect()))
             } else {
-                None
+                (None, None)
             };
             let (cmp, order) = if backwards { ("<=", "DESC") } else { (">=", "ASC") };
             let sql = format!(
-                "SELECT s._p, {} FROM ({src}) s WHERE ({}) AND s._p {cmp} {from} ORDER BY s._p {order} LIMIT 2",
+                "SELECT s._p, {} FROM ({src}) s WHERE ({}) AND ({rows}) AND s._p {cmp} {from} ORDER BY s._p {order} LIMIT 2",
                 tests.join(", "),
                 tests.join(" OR ")
             );
@@ -1257,7 +1275,7 @@ impl Db<'_> {
                     Ok(FindHit { row: row as u64, columns })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(FindResult { matches, hits })
+            Ok(FindResult { matches, by_column, hits })
         })
     }
 

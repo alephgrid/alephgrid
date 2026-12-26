@@ -33,6 +33,8 @@ export interface CellToolsHost {
   isText(r: number, c: number): boolean;
   /** Open the editor of the active cell with this in it, and select `from` to `to` of it. */
   edit(text: string, from: number, to: number): void;
+  /** What was typed or undone last is in the cells. */
+  settled(): Promise<void>;
   commit(edits: { r: number; c: number; value: string }[]): Promise<boolean>;
   /** The layout the rows are shown in; null when it is out of date (and that was said). */
   layout(sheet: number, r0: number, r1: number): number | null;
@@ -88,6 +90,9 @@ export class CellTools {
       return;
     }
     if (s.r1 - s.r0 > 100_000 || s.c1 - s.c0 > 500) { host.refuse("Select fewer cells, or one cell under the numbers."); return; }
+    const sheet = host.sheet();
+    await host.settled();
+    if (host.sheet() !== sheet) return;
     const totals = totalsOf(s, host.sums);
     if (!totals.length) { host.refuse("The selected cells hold nothing to add up."); return; }
     if (totals.some((t) => host.over(t.at.c, t.at.c))) { host.refuse("The totals would go into a Table. Leave an empty column in the selection for them."); return; }
@@ -250,16 +255,18 @@ export class CellTools {
     const all: Refreshable[] = [], skipped: string[] = [];
     try {
       // Tables first: the results and pivots after them read the new rows.
-      for (const t of await sourcesApi.list(host.workbook)) all.push({ name: t.link.table, run: async () => { await sourcesApi.refresh(host.workbook, t.link.id, true); return true; } });
+      for (const t of await sourcesApi.list(host.workbook)) all.push({ name: t.link.table, run: async () => { await sourcesApi.refresh(host.workbook, t.link.id, true); return null; } });
     } catch { /* A server without sources, or a person who may not see them. */ }
     for (const m of host.kept()) {
       if (m.edited) skipped.push(m.table);
-      else all.push({ name: m.table, run: async () => { await host.rpc.call("refresh_materialized", { table: m.table }); return true; } });
+      else all.push({ name: m.table, run: async () => { await host.rpc.call("refresh_materialized", { table: m.table }); return null; } });
     }
     for (const s of host.sheets()) {
       try {
         const pivots = await host.rpc.call("sheet_pivots", { sheet: s.index });
-        if (pivots.length) all.push({ name: pivots.length === 1 ? `the pivot table on ${s.name}` : `the pivot tables on ${s.name}`, run: async () => { await host.rpc.call("pivot_refresh", { sheet: s.index }); return true; } });
+        for (const p of pivots) all.push({ name: pivots.length === 1 ? `the pivot table on ${s.name}` : `the pivot table at ${s.name}!${columnLetter(p.column)}${p.row + 1}`,
+          // One that cannot be made again keeps its last numbers, and the answer says why.
+          run: async () => (await host.rpc.call("pivot_refresh", { sheet: s.index, pivot: p.id })).find((x) => x.id === p.id)?.problem ?? null });
       } catch (e) { toastError(e); }
     }
     await refreshAll(all, skipped, (text) => host.busy(text));

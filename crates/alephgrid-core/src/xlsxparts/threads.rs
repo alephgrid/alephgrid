@@ -77,7 +77,7 @@ pub(super) fn write(package: &mut Package, part: &str, xml: &mut String, on: &st
         }
     }
     if joined > 0 {
-        told.push(format!("sheet {on}: a cell has one comment thread in the file; {joined} further thread(s) were joined to the first one of their cell"));
+        told.push(format!("sheet {on}: a cell has one comment thread in the file; {} joined to the first one of the cell", if joined == 1 { "1 further thread was".to_string() } else { format!("{} were", crate::words::counted(joined as u64, "further thread")) }));
     }
     let mut authors = String::from("<author></author>");
     // Cell, author, id and words of each old comment.
@@ -106,7 +106,7 @@ pub(super) fn write(package: &mut Package, part: &str, xml: &mut String, on: &st
         old.push((*at, n + 1, root, words));
     }
     if covered > 0 {
-        told.push(format!("sheet {on}: a cell has a note or a comment in the file, not both; {covered} note(s) were written as the last reply of the cell's comment"));
+        told.push(format!("sheet {on}: a cell has a note or a comment in the file, not both; {} written as the last reply of the cell's comment", if covered == 1 { "1 note was".to_string() } else { format!("{} were", crate::words::counted(covered as u64, "note")) }));
     }
     old.extend(notes.iter().filter(|n| !cells.iter().any(|(at, _)| *at == (n.row, n.column))).map(|n| ((n.row, n.column), 0, String::new(), n.text.clone())));
     old.sort_by_key(|(at, ..)| *at);

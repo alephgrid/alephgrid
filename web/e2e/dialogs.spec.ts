@@ -105,7 +105,7 @@ test("a pivot table without room says so at its first cell, a link at its addres
 test("a broken formula is tied to the formula bar until it changes", async ({ page }) => {
   await open(page, "Broken formula");
   await goToCell(page, "F1");
-  const bar = page.getByRole("textbox", { name: "Cell value or formula" });
+  const bar = page.getByRole("combobox", { name: "Cell value or formula" });
   await bar.click();
   await bar.fill("=SUM(B1");
   await bar.fill("=SUM(B1:)+");

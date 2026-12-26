@@ -84,7 +84,9 @@ async fn queries_bind_parameters_and_explain_refusals_with_codes() {
     let id = ws.send("query", json!({ "sql": format!("SELECT * FROM '{}'", secret.display()) })).await;
     let r = reply_code(&mut ws, id).await;
     let msg = r["error"].as_str().unwrap();
-    assert!(!msg.contains(&dir.path().to_string_lossy().to_string()) && msg.contains("<data>/secret.csv"), "{msg}");
+    // The name is quoted, which doubles the backslashes of a Windows path.
+    let (hidden, shown) = if cfg!(windows) { (dir.path().to_string_lossy().replace('\\', r"\\"), r"<data>\\secret.csv") } else { (dir.path().to_string_lossy().to_string(), "<data>/secret.csv") };
+    assert!(!msg.contains(&dir.path().to_string_lossy().to_string()) && !msg.contains(&hidden) && msg.contains(shown), "{msg}");
     // Errors point into the user's text.
     let err = ws.call("query", json!({ "sql": "SELECT id,\n  nope\nFROM people" })).await.unwrap_err();
     assert!(err.contains("nope") && err.contains("LINE 2:"), "{err}");
@@ -141,8 +143,18 @@ async fn cancel_hits_one_query_and_interactive_reads_are_not_starved() {
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
+/// It hung on CI until the job was killed, 40 minutes later, without saying where. It takes
+/// seconds. The limit is outside the runtime, which waits for its threads when it is dropped.
+#[test]
+fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
+    let limit = Limit::new(Duration::from_secs(420), "downloads");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(exports(&limit));
+    limit.at("ending the runtime");
+    drop(runtime);
+}
+
+async fn exports(limit: &Limit) {
     let dir = tempfile::tempdir().unwrap();
     let server = TestServer::start(dir.path()).await;
     let wb = server.create_workbook("export").await;
@@ -183,12 +195,15 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
     assert!(export_files(&server, &wb).is_empty());
 
     // A cancelled export, a failing export and a disconnect during an export leave no file.
+    limit.at("cancelling a running export");
     let id = ws.send("export_query", json!({ "sql": SLOW_SQL, "format": "csv" })).await;
     until_load(&server, &wb, 1).await;
     ws.ok("cancel", json!({ "request": id })).await;
     assert_eq!(reply_code(&mut ws, id).await["code"], "cancelled");
+    limit.at("an export that fails");
     let err = ws.call("export_query", json!({ "sql": "SELECT CASE WHEN i = 100000 THEN error('boom') ELSE i END FROM big", "format": "csv" })).await.unwrap_err();
     assert!(err.contains("boom"), "{err}");
+    limit.at("a client that leaves during its export");
     let mut gone = server.ws(&wb).await;
     gone.send("export_query", json!({ "sql": SLOW_SQL, "format": "csv" })).await;
     until_load(&server, &wb, 1).await;
@@ -199,7 +214,8 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
     assert!(export_files(&server, &wb).is_empty(), "{:?}", export_files(&server, &wb));
     assert!(server.state.downloads.is_empty());
     // Cancel racing completion: either a usable download or a cancellation with no file.
-    for _ in 0..20 {
+    for round in 0..20 {
+        limit.at(format!("a cancel racing its export, round {round}"));
         let id = ws.send("export_query", json!({ "sql": "SELECT * FROM big LIMIT 1000", "format": "csv" })).await;
         let cancelled = ws.ok("cancel", json!({ "request": id })).await;
         let r = reply_code(&mut ws, id).await;
@@ -212,6 +228,7 @@ async fn exports_hold_every_row_download_once_and_leave_nothing_behind() {
         }
         assert!(export_files(&server, &wb).is_empty());
     }
+    limit.at("stopping");
     ws.close().await;
     server.stop().await;
 }
@@ -313,6 +330,8 @@ async fn every_open_workbook_is_locked_down_but_application_files_still_work() {
     let settings = h.with_reader(|r| Ok((r.setting("enable_external_access")?, r.setting("allowed_directories")?, r.setting("autoload_known_extensions")?))).unwrap();
     assert_eq!(settings.0, "false");
     assert_eq!(settings.2, "false");
+    // Or an export that fails or is cancelled can hang for good (`storage::Lockdown`).
+    assert_eq!(h.with_reader(|r| r.setting("async_threads")).unwrap(), "0");
     let allowed = settings.1;
     assert!(allowed.contains(&format!(".uploads/{wb}/")) && allowed.contains(&format!(".exports/{wb}/")), "{allowed}");
     assert!(!allowed.contains(".backups") && !allowed.contains(".trash"), "{allowed}");

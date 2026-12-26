@@ -776,7 +776,7 @@ export class SqlWorkspace {
     this.noticeEl.hidden = true;
     this.freshEl.hidden = true;
     this.shown = null;
-    this.results.replaceChildren(el("pre", { class: "sql-error" }, message));
+    this.results.replaceChildren(el("pre", { class: "sql-error", role: "alert" }, message));
   }
 
   // -------------------------------------------------------------------- run

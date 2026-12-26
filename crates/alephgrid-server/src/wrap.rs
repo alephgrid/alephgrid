@@ -549,8 +549,25 @@ impl Relay {
     }
 }
 
+/// The program to start. Windows itself finds only `.exe` files by a bare name, while npx, uvx
+/// and the like are `.cmd` files: look for those where a console would.
+fn program(name: &str) -> std::ffi::OsString {
+    #[cfg(windows)]
+    if std::path::Path::new(name).components().count() == 1 && std::path::Path::new(name).extension().is_none() {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            for ext in ["exe", "cmd", "bat"] {
+                let p = dir.join(format!("{name}.{ext}"));
+                if p.is_file() {
+                    return p.into();
+                }
+            }
+        }
+    }
+    name.into()
+}
+
 fn spawn_child(cli: &WrapCli) -> Result<tokio::process::Child> {
-    tokio::process::Command::new(&cli.command[0])
+    tokio::process::Command::new(program(&cli.command[0]))
         .args(&cli.command[1..])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -664,6 +681,18 @@ async fn terminated() {
         if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
             tokio::select! {
                 _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows::{ctrl_break, ctrl_close};
+        if let (Ok(mut brk), Ok(mut close)) = (ctrl_break(), ctrl_close()) {
+            tokio::select! {
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
             return;

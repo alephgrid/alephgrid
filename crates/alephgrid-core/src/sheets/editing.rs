@@ -17,6 +17,7 @@ use ts_rs::TS;
 
 use super::series::{Series, SeriesCell};
 use crate::sheetlabels::Along;
+use super::links::{LINK_SHEET, SPILL_PREFIX};
 use super::{SheetInput, Sheets, MAX_BULK_CELLS, MAX_COLUMNS, MAX_ROWS};
 
 /// A named cell or range. `scope` is the sheet index of a sheet-level name, `null` for a
@@ -346,6 +347,10 @@ impl Sheets {
             (Some(e), Some(message)) => Some(CellError { origin: String::new(), message, ..e }),
             (e, _) => e,
         };
+        // The sheets that hold what table cells work out are not ones to go to, or to name.
+        let ours = |text: &str| text.contains(LINK_SHEET) || text.contains(SPILL_PREFIX);
+        let told = |text: String| if ours(&text) { String::new() } else { text };
+        let error = error.map(|e| CellError { origin: told(e.origin), message: told(e.message), ..e });
         Ok(CellDetail { input, display, error })
     }
 

@@ -154,7 +154,7 @@ fn xlsx_charts_are_real_parts_and_come_back() {
     t.wb.set_sheet_charts(1, vec![SheetChart { data_sheet: Some(id), ..chart("z", "column", 1, None) }]).unwrap();
     let path = t.dir.path().join("charts.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
-    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(notes, ["A hidden sheet, _alephgrid_data, holds values that charts and lists in the file read"]);
     let parts = parts_of(&path);
     check_package(&parts);
     if let Ok(keep) = std::env::var("KEEP_XLSX") { std::fs::copy(&path, keep).unwrap(); }
@@ -209,7 +209,7 @@ fn xlsx_charts_the_format_cannot_hold_are_named() {
     let path = t.dir.path().join("kinds.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
     assert!(notes.iter().any(|n| n.contains("funnel")), "{notes:?}");
-    assert!(t.wb.reader().unwrap().xlsx_compatibility().unwrap().iter().any(|n| n.contains("funnel")));
+    assert!(export_said(&t.wb.reader().unwrap(), false).iter().any(|n| n.contains("funnel")));
     // On import, a kind that is not known is named, and the other one comes.
     let mut parts = parts_of(&path);
     without_own_words(&mut parts);
@@ -255,7 +255,7 @@ fn xlsx_charts_of_tables_read_the_tables_sheet() {
     let parts = parts_of(&path);
     check_package(&parts);
     assert!(parts.iter().any(|(n, b)| n.starts_with("xl/worksheets/") && String::from_utf8_lossy(b).contains("<v>13</v>")));
-    let notes = t.wb.reader().unwrap().xlsx_compatibility().unwrap();
+    let notes = export_said(&t.wb.reader().unwrap(), false);
     assert!(notes.iter().any(|n| n.contains("unless the file includes tables")), "{notes:?}");
 }
 
@@ -355,6 +355,7 @@ fn xlsx_long_lists_go_to_a_hidden_sheet() {
     let path = t.dir.path().join("lists.xlsx");
     let notes = t.wb.reader().unwrap().export_xlsx_round_trip(&path, &[], false).unwrap();
     assert!(!notes.iter().any(|n| n.contains("list of allowed values")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("A hidden sheet, _alephgrid_data, holds")), "{notes:?}");
     let parts = parts_of(&path);
     check_package(&parts);
     assert!(text(&parts, "xl/workbook.xml").contains(r#"name="_alephgrid_data""#));
@@ -495,4 +496,58 @@ fn xlsx_tables_keep_their_look_and_totals() {
     let table = back.list_tables().unwrap();
     assert_eq!((table[0].name.as_str(), table[0].row_count), ("orders", 3), "{notes:?}");
     assert_eq!(serde_json::to_value(back.presentation("orders").unwrap()).unwrap(), serde_json::to_value(look).unwrap(), "{notes:?}");
+}
+
+/// The format keeps the ids of number formats below 164 for itself, and knows seven errors. A file
+/// with other ones may open with a question about repairing it.
+#[test]
+fn xlsx_files_use_only_format_ids_and_errors_of_the_format() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("trips", "SELECT DATE '2026-12-25' + i::INTEGER AS day, TIMESTAMP '2026-12-25 10:11:12' + i * INTERVAL 1 HOUR AS seen, i AS n FROM range(3) r(i)").unwrap();
+    let s = t.wb.with_sheets(|s| {
+        let i = s.create("Errors")?.index;
+        s.set(i, &[sheet_input(0, 0, "=A1+1"), sheet_input(1, 0, "=SUM()"), sheet_input(2, 0, "=1/0"), sheet_input(3, 0, "25 Dec 2026"), sheet_input(4, 0, "=NA()")])?;
+        Ok(i)
+    }).unwrap();
+    let shown: Vec<String> = (0..3).map(|r| t.wb.sheets().shown_text(s, r, 0).unwrap()).collect();
+    assert_eq!(shown, ["#CIRC!", "#ERROR!", "#DIV/0!"]);
+    let path = t.dir.path().join("valid.xlsx");
+    let reader = t.wb.reader().unwrap();
+    let notes = reader.export_xlsx_round_trip(&path, &[], true).unwrap();
+    let parts = parts_of(&path);
+    check_package(&parts);
+
+    let styles = parse(text(&parts, "xl/styles.xml").as_bytes(), &[]).unwrap();
+    let formats: Vec<(u32, &str)> = styles.child("numFmts").unwrap().all("numFmt").map(|f| (f.attr("numFmtId").unwrap().parse().unwrap(), f.attr("formatCode").unwrap())).collect();
+    assert!(formats.iter().all(|(id, _)| *id >= 164), "{formats:?}");
+    let known = |id: u32| id <= 22 || (37..=49).contains(&id) || formats.iter().any(|(own, _)| *own == id);
+    let used: Vec<u32> = styles.child("cellXfs").unwrap().all("xf").map(|x| x.attr("numFmtId").unwrap().parse().unwrap()).collect();
+    assert!(used.iter().all(|id| known(*id)), "{used:?} {formats:?}");
+    for code in ["yyyy-mm-dd", "yyyy-mm-dd hh:mm:ss"] {
+        let id = formats.iter().find(|(_, c)| *c == code).unwrap_or_else(|| panic!("no {code} in {formats:?}")).0;
+        assert!(used.contains(&id), "no cell uses {code}");
+    }
+
+    let mut errors = Vec::new();
+    for (name, _) in parts.iter().filter(|(n, _)| n.starts_with("xl/worksheets/sheet")) {
+        let sheet = parse(text(&parts, name).as_bytes(), &[]).unwrap();
+        for c in sheet.child("sheetData").unwrap().all("row").flat_map(|r| r.all("c")).filter(|c| c.attr("t") == Some("e")) {
+            errors.push(c.child("v").unwrap().text.clone());
+        }
+    }
+    assert_eq!(errors, ["#VALUE!", "#DIV/0!", "#N/A"]);
+    assert!(text(&parts, "xl/worksheets/sheet2.xml").contains("=SUM()</t>") || text(&parts, "xl/worksheets/sheet1.xml").contains("=SUM()</t>"));
+    let said = |want: &str| assert!(notes.iter().any(|n| n.contains(want)), "{want}: {notes:?}");
+    said("1 cell shows #CIRC!, which other programs do not know: written as #VALUE!");
+    said("1 formula that cannot be read (#ERROR!): written as text");
+    said("a hidden sheet, _alephgrid,");
+    // The same before the file is made.
+    let before: Vec<String> = reader.export_notes(false).unwrap().notes.into_iter().map(|n| n.text).collect();
+    for want in ["1 cell shows #CIRC!", "1 formula that cannot be read", "A hidden sheet, _alephgrid,"] {
+        assert!(before.iter().any(|n| n.contains(want)), "{want}: {before:?}");
+    }
+    // The dates and the table come back.
+    let mut back = Workbook::open_in_memory().unwrap();
+    back.import_any(&path, None).unwrap();
+    assert_eq!(scalar(&back, "SELECT max(day)::VARCHAR || ' ' || count(*)::VARCHAR FROM trips"), serde_json::json!("2026-12-27 3"));
 }

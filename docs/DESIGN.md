@@ -184,8 +184,10 @@ formulas…", the selection's statistics, the row count (a pill; tinted with a C
 filtered) and zoom (50% to 200%).
 
 **Narrow windows.** At 1240 px command search becomes an icon; at 1040 px so does Connect agent.
-At 900 px the menus take their own row and a panel lies over the grid. At 760 px the statistics
-take a second line. At 520 px Connect agent, Share and theme move into More. The page does not
+At 900 px the menus take their own row and a panel lies over the grid. At 760 px the footer
+stays on one line: it shows the statistics that fit, and the name of the open sheet is never cut. It
+takes a second line only for a hint or a status that needs one. With no room beside a menu, a submenu
+opens under its item. At 520 px Connect agent, Share and theme move into More. The page does not
 scroll sideways; the grid does.
 
 The **explorer** (closed at first) lists sheets with their Tables, saved queries and custom

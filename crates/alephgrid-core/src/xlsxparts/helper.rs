@@ -60,6 +60,11 @@ impl Helper {
         absolute(&self.name, a)
     }
 
+    /// What to tell the person who finds the sheet in the file; none when nothing is in it.
+    pub fn note(&self) -> Option<String> {
+        (!self.cells.is_empty()).then(|| format!("A hidden sheet, {}, holds values that charts and lists in the file read", self.name))
+    }
+
     /// Add the sheet to the package, when it holds anything.
     pub fn write(self, package: &mut Package) -> Result<()> {
         if self.cells.is_empty() {

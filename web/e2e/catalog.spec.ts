@@ -59,7 +59,7 @@ test("built-in completion inserts a real sheet formula without suggesting inside
   await page.keyboard.press("ControlOrMeta+Home");
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("ArrowRight");
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   const suggestions = page.getByRole("region", { name: "Function suggestions" });
   for (const text of ['SUM', '="SUM', '="a""SUM', "='SUM"]) {
     await editor.fill(text);
@@ -89,7 +89,7 @@ test("a formula offers the tables of the workbook and their columns", async ({ p
   await ws.call("sheet_create", { name: "Calc" });
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /Calc/ }).click();
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   const suggestions = page.getByRole("region", { name: "Function suggestions" });
   await editor.fill("=SUM(sal");
   await expect(suggestions).toContainText("sales");
@@ -110,7 +110,7 @@ test("sheet built-ins are not offered as DuckDB column formulas", async ({ page 
   await server.api(`/api/workbooks/${wb}/import?filename=data.csv`, { method: "POST", body: "id,value\n1,10\n" });
   await page.goto(`${server.url}/w/${wb}`);
   await expect(page.locator(".footer")).toContainText("1 row");
-  const editor = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const editor = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   await editor.fill("=XLO");
   await expect(page.getByRole("region", { name: "Function suggestions" })).toBeHidden();
 });

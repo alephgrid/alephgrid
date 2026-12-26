@@ -20,6 +20,8 @@ import { drawLine } from "./cellborders";
 import { editorLines, insertLineBreak, isLineBreak } from "./textlines";
 
 export interface Cell { r: number; c: number }
+/** The selection of a sheet and how far it is scrolled, in pixels. */
+export interface GridPlace { active: Cell; anchor: Cell; x: number; y: number }
 export interface Range { r0: number; c0: number; r1: number; c1: number }
 
 /** What to draw in a cell. */
@@ -129,7 +131,11 @@ const within = (s: Range, r: number, c: number): boolean => r >= s.r0 && r <= s.
 
 /** One cell edit; `base` is the cell's value when the user started editing it. */
 /** `from`: the cells of this workbook that the value was copied from. */
-export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[] };
+export type GridEdit = { r: number; c: number; value: string | null; base?: CellValue; from?: SheetRange[];
+  /** Typed into this one cell: when it is refused, the text is kept to be corrected. */
+  typed?: boolean;
+  /** The editor closed because the focus went elsewhere. */
+  left?: boolean };
 
 export interface GridHandlers {
   /** A cell was pressed with ⌘ or Ctrl: open its link. False when it has none. */
@@ -314,6 +320,7 @@ export class Grid {
   private disposed = false;
   /** Screen-reader view of the canvas: the active cell and a polite announcer. */
   private a11yRow: HTMLDivElement;
+  private editorRow: HTMLDivElement;
   private a11yCell: HTMLDivElement;
   private announcer: HTMLDivElement;
   private announced = "";
@@ -329,6 +336,10 @@ export class Grid {
     this.ctx = this.canvas.getContext("2d")!;
     this.scroller = document.createElement("div");
     this.scroller.className = "grid-scroller";
+    // It only holds the scroll bars: the keyboard scrolls by moving in the cells.
+    this.scroller.tabIndex = -1;
+    this.scroller.setAttribute("role", "rowgroup");
+    this.scroller.setAttribute("aria-label", "Cells");
     this.spacer = document.createElement("div");
     this.spacer.className = "grid-spacer";
     this.scroller.appendChild(this.spacer);
@@ -343,6 +354,7 @@ export class Grid {
     const cellId = `grid-active-${Grid.nextId++}`;
     this.a11yRow = document.createElement("div");
     this.a11yRow.className = "sr-only";
+    this.a11yRow.id = `${cellId}-row`;
     this.a11yRow.setAttribute("role", "row");
     this.a11yCell = document.createElement("div");
     this.a11yCell.id = cellId;
@@ -354,7 +366,16 @@ export class Grid {
     this.announcer.className = "sr-only";
     this.announcer.setAttribute("aria-live", "polite");
     this.announcer.setAttribute("aria-atomic", "true");
-    this.host.append(this.canvas, this.scroller, this.editor, this.a11yRow);
+    this.scroller.setAttribute("aria-owns", this.a11yRow.id);
+    // A grid holds only rows and their cells: the editor stands in one of its own, there while it is open.
+    this.editorRow = document.createElement("div");
+    this.editorRow.setAttribute("role", "row");
+    this.editorRow.hidden = true;
+    const editorCell = document.createElement("div");
+    editorCell.setAttribute("role", "gridcell");
+    editorCell.append(this.editor);
+    this.editorRow.append(editorCell);
+    this.host.append(this.canvas, this.scroller, this.editorRow, this.a11yRow);
     this.bars = new SplitBars(this.host, {
       move: (axis, to) => this.moveSplit(axis, to / this.zoom - (axis === "x" ? this.rowHeaderWidth() : HEADER_H)),
       step: (axis, by) => { if (this.split) this.moveSplit(axis, this.split[axis] + by); },
@@ -402,7 +423,7 @@ export class Grid {
     this.editor.addEventListener("keydown", (e) => this.onEditorKey(e), { signal });
     this.editor.addEventListener("mousedown", () => this.handlers.editorPressed?.(), { signal });
     this.editor.addEventListener("input", () => { this.placeEditor(); this.handlers.editing?.(this.editor.value); }, { signal });
-    this.editor.addEventListener("blur", () => this.editing && this.commitEditor(0, 0), { signal });
+    this.editor.addEventListener("blur", () => void this.leaveEditor(), { signal });
   }
 
   /** Detach everything: listeners, the resize observer and any pending frame. */
@@ -575,6 +596,7 @@ export class Grid {
   }
 
   select(active: Cell, anchor: Cell = active, scroll = true): void {
+    this.run = null;
     const maxR = Math.max(0, this.displayRows() - 1);
     const maxC = Math.max(0, this.widths.length - 1);
     const clamp = (p: Cell): Cell => ({ r: Math.max(0, Math.min(maxR, p.r)), c: Math.max(0, Math.min(maxC, p.c)) });
@@ -589,6 +611,10 @@ export class Grid {
     this.handlers.selectionChanged(this.selection(), this.active);
     this.invalidate();
   }
+
+  /** Entering cells with Tab: the column it began in, where Enter goes on in the next row, and
+   *  whether anything was typed. Any other move of the selection ends it. */
+  private run: { c: number; typed: boolean } | null = null;
 
   focus(): void {
     this.host.focus({ preventScroll: true });
@@ -735,8 +761,39 @@ export class Grid {
     return s.r0 === 0 && s.r1 >= this.displayRows() - 1 ? "columns" : null;
   }
 
+  /** Whether all cells are selected. */
+  everything(): boolean {
+    const s = this.selection();
+    return s.c0 === 0 && s.c1 >= this.widths.length - 1 && s.r0 === 0 && s.r1 >= this.displayRows() - 1;
+  }
+
   scrollToTop(): void {
+    this.placed = null;
     this.scrollY = 0;
+    this.syncScroller();
+    this.invalidate();
+  }
+
+  /** Where the person is in the sheet: what is selected, and how far it is scrolled. */
+  place(): GridPlace { return { active: { ...this.active }, anchor: { ...this.anchor }, x: this.scrollX, y: this.scrollY }; }
+
+  /** Go back to a place. The sizes of the lines come later than the sheet: `settle` then puts the
+   *  scroll right, unless the person scrolled in the meantime. */
+  setPlace(place: GridPlace): void {
+    this.select(place.active, place.anchor, false);
+    this.scrollTo(place);
+    this.placed = { place, x: this.scrollX, y: this.scrollY };
+  }
+  settle(): void {
+    const p = this.placed;
+    this.placed = null;
+    if (p && Math.abs(p.x - this.scrollX) < 2 && Math.abs(p.y - this.scrollY) < 2) this.scrollTo(p.place);
+  }
+  private placed: { place: GridPlace; x: number; y: number } | null = null;
+
+  private scrollTo({ x, y }: GridPlace): void {
+    this.scrollX = Math.max(0, x);
+    this.scrollY = Math.max(0, Math.min(this.maxScrollY(), y));
     this.syncScroller();
     this.invalidate();
   }
@@ -748,6 +805,7 @@ export class Grid {
     this.editingBase = this.model.base(this.active.r, this.active.c);
     this.editor.value = initial ?? this.currentText(this.active);
     this.placeEditor();
+    this.editorRow.hidden = false;
     this.editor.style.display = "block";
     this.editor.style.textAlign = cell?.owned && cell.align === "right" && initial === undefined ? "right" : "left";
     this.editor.focus();
@@ -1668,6 +1726,70 @@ export class Grid {
     return !!this.jumping && (!this.selectingFrom || sameRange(this.selectingFrom, this.selection()));
   }
 
+  private lost: ((typed: string) => void) | null = null;
+
+  /** Another sheet is on its way: what is typed until `work` is done is for the cells shown then,
+   *  wherever the focus is. When it does not come (false), `lost` is given what was typed. With
+   *  `page` another page comes, and nothing typed is for these cells. */
+  hold(work: Promise<boolean>, lost: (typed: string) => void, page = false): void {
+    // What waits for a jump on this sheet is not for the next one either.
+    if (this.jumping) this.lost ??= lost;
+    this.release();
+    this.held = [];
+    const listener = new AbortController(), on = { capture: true, signal: listener.signal };
+    let stays = false, quiet = 0;
+    const end = () => { clearTimeout(quiet); listener.abort(); if (this.jumping === run) this.release(); };
+    // It did not come: a person who types on without looking up must not add to what was refused.
+    // What is typed goes nowhere until there is a pause, another key or the pointer.
+    const pause = () => { clearTimeout(quiet); quiet = window.setTimeout(end, 600); };
+    const run: Promise<boolean> = work.catch(() => false).then(async (came) => {
+      // First whoever asked for the sheet goes to a cell of it. No timer: a press of the pointer
+      // that ends the wait must find the keys where they belong.
+      for (let i = 0; i < 30; i++) await null;
+      if (this.jumping !== run || this.disposed) { end(); return false; }
+      if (!came) {
+        stays = true;
+        for (const type of ["pointerdown", "input"]) window.addEventListener(type, end, on);
+        pause();
+        return false;
+      }
+      listener.abort();
+      this.jumping = this.lost = null;
+      const keys = this.held;
+      this.held = [];
+      if (page) return false;
+      this.replay(keys);
+      return true;
+    });
+    this.jumping = run;
+    this.selectingFrom = null;
+    this.lost = lost;
+    window.addEventListener("keydown", (e) => {
+      if (this.jumping !== run) return;
+      if (stays) {
+        if (["Shift", "Control", "Meta", "Alt"].includes(e.key) || (e.target as Element | null)?.closest?.("[aria-modal=true]")) return;
+        if (e.metaKey || e.ctrlKey || (e.key.length > 1 && e.key !== "Enter" && e.key !== "Tab")) { end(); return; }
+        e.stopPropagation();
+        e.preventDefault();
+        this.held.push(e);
+        pause();
+        return;
+      }
+      if ((e.target as Element | null)?.closest?.("input, textarea, select, [contenteditable], [aria-modal=true], .right-panel")) return;
+      e.stopPropagation();
+      this.onKey(e);
+    }, on);
+  }
+
+  /** Something else was chosen: what was typed for the sheet that was on its way has no cell. */
+  release(): void {
+    if (!this.lost) return;
+    const { lost, held } = this, typed = held.map((e) => (e.key.length === 1 && !e.metaKey && !e.ctrlKey ? e.key : "")).join("");
+    this.jumping = this.lost = null;
+    this.held = [];
+    if (typed && !this.disposed) lost(typed);
+  }
+
   private replay(keys: KeyboardEvent[]): void {
     for (const e of keys) {
       if (this.editing) { if (e.key.length === 1 && !e.metaKey && !e.ctrlKey) { this.editor.value += e.key; this.editor.dispatchEvent(new Event("input")); } else this.onEditorKey(e); }
@@ -1687,7 +1809,8 @@ export class Grid {
     if (!this.handlers.jump) { land(this.model.edge(from, dr, dc)); return; }
     // A lost connection must not hold the keyboard.
     const late = new Promise<null>((done) => window.setTimeout(done, 1500, null));
-    this.jumping = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
+    const run: Promise<boolean> = Promise.race([this.handlers.jump(from, dr, dc).catch(() => null), late]).then((to) => {
+      if (this.jumping !== run) return false; // another sheet was asked for meanwhile
       this.jumping = null;
       if (this.disposed) return false;
       // Not when the user selected something else meanwhile.
@@ -1697,6 +1820,7 @@ export class Grid {
       this.replay(keys);
       return true;
     });
+    this.jumping = run;
     // Keys left from a select-all that was given up are not for this jump.
     this.held = [];
     this.selectingFrom = null;
@@ -1762,9 +1886,17 @@ export class Grid {
       case "Tab":
         // At the grid's edge Tab leaves the grid, so keyboard users are never trapped.
         if (e.shiftKey ? this.active.c === 0 : this.active.c >= lastCol) return;
-        move(0, e.shiftKey ? -1 : 1);
+        {
+          const run = this.run ?? { c: this.active.c, typed: false };
+          const c = this.shownLine(this.active.c + (e.shiftKey ? -1 : 1), e.shiftKey ? -1 : 1, lastCol, (i) => this.widths[i] === 0);
+          if (e.shiftKey) this.select({ r: this.active.r, c }); else move(0, 1);
+          this.run = run;
+        }
         break;
-      case "Enter": case "F2": this.startEdit(); break;
+      case "Enter": case "F2":
+        if (e.key === "Enter" && this.run?.typed) this.select(this.next({ r: this.active.r, c: this.run.c }, e.shiftKey ? -1 : 1, 0));
+        else this.startEdit();
+        break;
       case "Escape":
         if (this.copied) { this.copied = null; this.handlers.copyCancelled?.(); }
         else this.handlers.escaped?.();
@@ -1852,6 +1984,7 @@ export class Grid {
     if (!this.editing) return null;
     const { value, selectionStart, selectionEnd } = this.editor, cell = this.editing;
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     return { cell, text: value, start: selectionStart ?? value.length, end: selectionEnd ?? value.length };
   }
@@ -1872,17 +2005,41 @@ export class Grid {
     this.invalidate();
   }
 
+  private scope: Range | null = null;
+  /** Outline the cells that Find is kept to. */
+  setScope(range: Range | null): void {
+    if (!range && !this.scope) return;
+    this.scope = range;
+    this.invalidate();
+  }
+
   private cancelEditor(): void {
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     this.focus();
     this.handlers.editing?.(null);
   }
 
-  private async commitEditor(dr: number, dc: number): Promise<void> {
+  /** Whether something is typed in a cell, or its saving is under way since the focus went elsewhere. */
+  get typing(): boolean { return !!this.editing || !!this.left; }
+  private left: Promise<boolean> | null = null;
+
+  /** The editor closes because the person goes elsewhere: true once what it held is saved, false when
+   *  it was refused. */
+  leaveEditor(): Promise<boolean> {
+    if (this.editing) {
+      const left: Promise<boolean> = this.commitEditor(0, 0).finally(() => { if (this.left === left) this.left = null; });
+      this.left = left;
+    }
+    return this.left ?? Promise.resolve(true);
+  }
+
+  private async commitEditor(dr: number, dc: number): Promise<boolean> {
     const cell = this.editing;
-    if (!cell) return;
+    if (!cell) return true;
     this.editing = null;
+    this.editorRow.hidden = true;
     this.editor.style.display = "none";
     const value = this.editor.value;
     // The editor writes every line break as \n.
@@ -1892,12 +2049,12 @@ export class Grid {
     // Move first: keys pressed while the server confirms must not be overridden by a late
     // jump. A rejected value is reported by the handler and its cell is refreshed.
     if (dr || dc) {
-      const next = { r: Math.max(0, cell.r + dr), c: Math.max(0, cell.c + dc) };
+      const run = this.run, next = { r: Math.max(0, cell.r + dr), c: dr && run ? run.c : Math.max(0, cell.c + dc) };
       this.select(next, next);
+      if (dc) this.run = { c: run?.c ?? cell.c, typed: run?.typed || value !== before };
     }
-    if (value !== before) {
-      await this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase }]);
-    }
+    if (value === before) return true;
+    return this.handlers.commitEdits([{ r: cell.r, c: cell.c, value: value === "" ? null : value, base: this.editingBase, typed: true, left: !dr && !dc }]);
   }
 
   // --------------------------------------------------------------- drawing
@@ -2417,6 +2574,15 @@ export class Grid {
         const a = this.cellRect({ r: Math.max(x.r0, Math.min(x.r1, Math.max(0, first - 50))), c: Math.min(x.c0, cols.length - 1) }), b = this.cellRect({ r: Math.min(x.r1, last + 50), c: Math.min(x.c1, cols.length - 1) });
         ctx.strokeRect(a.x + 0.5, a.y + 0.5, b.x + b.w - a.x - 1, b.y + b.h - a.y - 1);
       }
+      ctx.restore();
+    }
+
+    if (this.scope && this.scope.r1 >= first && this.scope.r0 <= last && this.scope.c0 < cols.length) {
+      ctx.save(); ctx.beginPath(); ctx.rect(rhw, HEADER_H, W - rhw, H - HEADER_H); ctx.clip();
+      // Only as far as the screen: a dashed line down a million rows takes seconds to draw.
+      const a = this.cellRect({ r: Math.max(this.scope.r0, first - 1), c: this.scope.c0 }), b = this.cellRect({ r: Math.min(this.scope.r1, last + 1), c: Math.min(this.scope.c1, cols.length - 1) });
+      ctx.strokeStyle = colors.accent; ctx.lineWidth = 1.5; ctx.setLineDash([5, 3]);
+      ctx.strokeRect(a.x + 1, a.y + 1, b.x + b.w - a.x - 2, b.y + b.h - a.y - 2);
       ctx.restore();
     }
 

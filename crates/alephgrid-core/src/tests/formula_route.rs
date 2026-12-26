@@ -216,12 +216,28 @@ fn a_function_without_a_query_gets_values_or_says_why_not() {
     let column = crate::sheets::column_name(home.column);
     let formula = format!("=SUMPRODUCT({column}2:{column}{},{column}2:{column}{})", rows + 1, rows + 1);
     let e = t.wb.set_sheet_cells(home.sheet, &[sheet_input(0, home.column + 3, &formula)]).unwrap_err().to_string();
-    assert!(e.contains("SUMPRODUCT would read 100,000 cells of big at once") && e.contains("Use a shorter range"), "{e}");
+    assert!(e.contains("this formula would read at least 200,000 cells at once in its ranges, more than the 100,000 it can") && e.contains("Use a shorter range"), "{e}");
     let e = t.wb.set_sheet_cells(s, &[sheet_input(0, 8, "=INDIRECT(\"B2\")+1")]).unwrap_err().to_string();
     assert!(e.contains("INDIRECT cannot point into a Table"), "{e}");
     // The same formula as an aggregate has no limit.
     t.wb.set_sheet_cells(home.sheet, &[sheet_input(0, home.column + 3, &format!("=SUM({column}:{column})"))]).unwrap();
     assert_eq!(value(&t.wb, home.sheet, 0, home.column + 3), (rows * (rows - 1) / 2).to_string());
+}
+
+/// The number in the refusal is the one that is over the limit, never one below it.
+#[test]
+fn a_refused_formula_gives_the_number_that_is_over_the_limit() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("big_orders", "SELECT i, if(i % 2 = 0, 'South', 'North') AS region, i AS amount FROM range(60000) t(i)").unwrap();
+    let home = t.wb.sheet_table("big_orders").unwrap().unwrap();
+    for (formula, number) in [
+        ("=SUMPRODUCT((big_orders[region]=\"South\")*(big_orders[amount]))", "at least 120,000 cells at once"),
+        ("=SUMPRODUCT(big_orders[i],big_orders[amount])", "at least 120,000 cells at once"),
+        ("=SUMPRODUCT(big_orders)", "SUMPRODUCT would read 180,000 cells of big_orders at once"),
+    ] {
+        let e = t.wb.set_sheet_cells(home.sheet, &[sheet_input(0, home.column + 5, formula)]).unwrap_err().to_string();
+        assert!(e.contains(number) && e.contains("more than the 100,000 it can") && !e.contains("60,000"), "{formula}: {e}");
+    }
 }
 
 /// A formula that grows past the limit later shows an error with its reason, never a number.

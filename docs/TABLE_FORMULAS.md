@@ -579,7 +579,7 @@ references, before and after reopening.
 ## XLSX compatibility
 
 An XLSX file holds sheets, not Alephgrid tables, so before downloading one the workbook lists
-everything the file leaves out or changes (`xlsx_compatibility`), and the download asks for
+everything the file leaves out or changes (`export_notes`), and the download asks for
 confirmation when there is anything to say. Nothing is replaced silently:
 
 * a **table cell** (a sheet cell reading tables) is written as its current value, or a spilled

@@ -24,6 +24,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Why a Windows server refuses a Python runtime.
+pub const NOT_ON_WINDOWS: &str = "Python functions are not available on Windows yet: their workers have no sandbox there. Run Alephgrid on macOS, Linux, WSL or Docker to use them";
+
 pub const MANIFEST: &str = "runtime.json";
 const RUNNER: &str = include_str!("runner.py");
 
@@ -178,6 +181,7 @@ pub struct PythonRuntime {
 /// opens the files it reads (a running import's, of any workbook) without that mark, and a
 /// worker must not get them. Marked, not closed: the parent learns of a failed exec through one.
 /// Only async-signal-safe calls.
+#[cfg(unix)]
 unsafe fn keep_only_stdio() {
     // One call for all of them (Linux 5.11).
     #[cfg(target_os = "linux")]
@@ -204,6 +208,9 @@ impl PythonRuntime {
     /// Load the runtime in `dir`, with `isolation` (None: the host's sandbox), and check
     /// that a worker starts and reports the manifest's Python version.
     pub fn load(dir: &Path, isolation: Option<Isolation>, limits: Limits, scratch: &Path) -> Result<PythonRuntime> {
+        if cfg!(windows) {
+            bail!(NOT_ON_WINDOWS);
+        }
         let manifest = Manifest::load(dir)?;
         let isolation = match isolation {
             Some(i) => i,
@@ -290,8 +297,10 @@ impl PythonRuntime {
             }
         };
         cmd.env_clear().current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
         let limits = self.limits;
         // SAFETY: only async-signal-safe calls (setsid, setrlimit) between fork and exec.
+        #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(move || {
@@ -464,10 +473,13 @@ impl FunctionRuntime for PythonRuntime {
 
 /// A new directory only this process can enter.
 fn private_dir(root: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = root.join(format!("w{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    alephgrid_auth::private::create_dir(&b, &dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(std::fs::canonicalize(&dir)?)
 }
 
@@ -557,9 +569,11 @@ fn seatbelt_profile(m: &Manifest, work: &Path) -> String {
 /// can outlive it (it was found still running, and holding the output pipe open, until its CPU
 /// limit 30 s later), which delayed a cancelled call's reply by as long.
 fn kill_worker(child: &mut std::process::Child) {
+    #[cfg(unix)]
     let pid = child.id() as libc::pid_t;
     // SAFETY: signals the worker's own process group; `pid` leads it, and it has not been
     // waited for yet, so the id cannot have been reused.
+    #[cfg(unix)]
     unsafe {
         libc::kill(-pid, libc::SIGKILL);
     }
@@ -568,12 +582,18 @@ fn kill_worker(child: &mut std::process::Child) {
 
 /// Whether the worker was stopped by its CPU-time limit: SIGXCPU directly, or through the
 /// sandbox wrapper, which exits with 128 + the signal number.
+#[cfg(unix)]
 fn cpu_limit_hit(s: &std::process::ExitStatus) -> bool {
     use std::os::unix::process::ExitStatusExt;
     s.signal() == Some(libc::SIGXCPU) || s.code() == Some(128 + libc::SIGXCPU)
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+fn cpu_limit_hit(_: &std::process::ExitStatus) -> bool {
+    false
+}
+
+#[cfg(all(test, unix))]
 mod cpu_limit_tests {
     #[test]
     fn the_cpu_limit_is_recognised_directly_and_through_the_sandbox() {
@@ -586,7 +606,19 @@ mod cpu_limit_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
+mod windows_tests {
+    #[test]
+    fn a_python_runtime_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for isolation in [None, Some(super::Isolation::None)] {
+            let e = super::PythonRuntime::load(dir.path(), isolation, super::Limits::default(), dir.path()).err().unwrap();
+            assert_eq!(e.to_string(), super::NOT_ON_WINDOWS);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
 mod descriptor_tests {
     /// A worker gets no file the server has open, however it was opened. Without
     /// `keep_only_stdio` the shell below reads the file.

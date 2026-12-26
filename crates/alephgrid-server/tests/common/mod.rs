@@ -34,8 +34,90 @@ impl Drop for TestServer {
             if let Some(j) = self.janitor.take() {
                 j.abort();
             }
+            // A job that no interrupt ends would hold this for good.
+            let _limit = Limit::new(Duration::from_secs(120), "stopping the server of a failed test");
             self.state.checkpoint_all();
         }
+    }
+}
+
+thread_local! {
+    /// What the last panic of this thread said. A test that hangs after it never prints it.
+    static PANIC: std::sync::Arc<std::sync::Mutex<String>> = Default::default();
+}
+
+fn keep_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = PANIC.try_with(|p| *p.lock().unwrap() = info.to_string());
+            before(info);
+        }));
+    });
+}
+
+/// A limit for work that nothing else can end: a thread that waits on a lock or in the
+/// database engine cannot be stopped, and the runtime waits for it when the test ends. If this
+/// is not dropped in time, the test program says what it was doing, prints the stacks of its
+/// threads where a debugger is installed, and ends.
+pub struct Limit {
+    doing: std::sync::Arc<std::sync::Mutex<String>>,
+    _done: std::sync::mpsc::Sender<()>,
+}
+
+impl Limit {
+    pub fn new(within: Duration, doing: &str) -> Limit {
+        keep_panics();
+        let doing = std::sync::Arc::new(std::sync::Mutex::new(doing.to_string()));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (now, panic) = (doing.clone(), PANIC.with(|p| p.clone()));
+        std::thread::spawn(move || {
+            if rx.recv_timeout(within) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            // Straight to stderr: the test harness keeps what `eprintln!` writes, and shows it
+            // only when the test ends.
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "\nHANG: not finished within {within:?}: {}\nthe test's last panic: {:?}", now.lock().unwrap(), panic.lock().unwrap());
+            let _ = writeln!(std::io::stderr(), "{}", stacks());
+            // On Windows `abort` can open a window that waits for somebody to close it.
+            // SAFETY: `_exit` only ends the process.
+            #[cfg(windows)]
+            unsafe {
+                libc::_exit(134);
+            }
+            #[cfg(not(windows))]
+            std::process::abort();
+        });
+        Limit { doing, _done: tx }
+    }
+
+    /// What is being done now, for the message.
+    pub fn at(&self, doing: impl Into<String>) {
+        *self.doing.lock().unwrap() = doing.into();
+    }
+}
+
+/// The stacks of this program's threads, from gdb (on CI, where sudo asks nothing) or macOS's
+/// `sample`; or why there are none.
+fn stacks() -> String {
+    if cfg!(windows) {
+        return "no stacks: this is not done on Windows; what the test was doing is above".into();
+    }
+    let pid = std::process::id().to_string();
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("sample");
+        c.args([&pid, "1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sudo");
+        c.args(["-n", "timeout", "-k", "10", "900", "gdb", "-p", &pid, "-batch", "-ex", "set print frame-arguments none", "-ex", "thread apply all -s bt 24"]);
+        c
+    };
+    match cmd.output() {
+        Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+        Err(e) => format!("no stacks: {e}"),
     }
 }
 
@@ -45,6 +127,7 @@ impl TestServer {
     }
 
     pub async fn start_with(data_dir: &Path, configure: impl FnOnce(&mut Config)) -> TestServer {
+        keep_panics();
         // Reader processes are the program itself, which these tests are not.
         let _ = alephgrid_server::governance::lake::READER_PROGRAM.set(env!("CARGO_BIN_EXE_alephgrid").into());
         let mut config = Config::new(data_dir);
@@ -526,6 +609,7 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("sheet_find", json!({ "sheet": 0, "search": { "text": "1" }, "count": true })),
         ("sheet_replace", json!({ "sheet": 0, "search": { "text": "zzz-none" }, "replacement": "y" })),
         ("sheet_find_all", json!({ "search": { "text": "a" } })),
+        ("sheet_replace_preview", json!({ "search": { "text": "a" }, "replacement": "b" })),
         ("sheet_replace_all", json!({ "search": { "text": "zzz-none" }, "replacement": "y" })),
         ("add_comment", json!({ "sheet": 0, "row": 0, "column": 0, "text": "Check this" })),
         ("comments", json!({ "sheet": 0 })),
@@ -592,7 +676,7 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("apply_transform", json!({"table":"t","transform":{"kind":"trim","column":"s"},"name":"t_trimmed"})),
         ("set_validations", json!({"table":"t","rules":[]})),
         ("inspect_formula", json!({"table":"t","column":"twice"})),
-        ("xlsx_compatibility", json!({})),
+        ("export_notes", json!({})),
         ("drill", json!({"spec":{"kind":"summary","table":"t","groups":["s"],"aggregate":"count","value":null,"pivot":null},"row":["x",1]})),
         ("delete_dashboard", json!({"dashboard":"DASHBOARD"})),
         ("delete_analysis", json!({"analysis":"ANALYSIS"})),
@@ -603,6 +687,7 @@ pub fn operation_script() -> Vec<(&'static str, Value)> {
         ("table_totals", json!({"table":"t"})),
         ("pivot_create", json!({"sheet":0,"row":1,"column":80,"spec":{"source":{"from":"table","table":"t"},"rows":[{"column":"s"}],"values":[{"aggregate":"count"}]}})),
         ("sheet_pivots", json!({"sheet":0})),
+        ("table_uses", json!({"table":"t"})),
         ("pivot_columns", json!({"source":{"from":"table","table":"t"}})),
         ("pivot_items", json!({"source":{"from":"table","table":"t"},"column":"s"})),
         ("pivot_rows", json!({"sheet":0,"pivot":"p1","row":2,"column":81})),

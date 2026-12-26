@@ -486,7 +486,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)?;
+    alephgrid_auth::private::create_dir(&b, dir)?;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
@@ -494,7 +494,7 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let mut f = o.open(path)?;
+    let mut f = alephgrid_auth::private::open_new(&o, path)?;
     f.write_all(bytes)?;
     f.sync_all()?;
     Ok(())
@@ -509,7 +509,7 @@ fn create_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir)?;
+    alephgrid_auth::private::create_dir(&b, dir)?;
     let mut seed = Zeroizing::new([0u8; 32]);
     getrandom::fill(&mut seed[..]).map_err(|e| anyhow!("random source: {e}"))?;
     let mut o = std::fs::OpenOptions::new();
@@ -519,7 +519,7 @@ fn create_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
         use std::os::unix::fs::OpenOptionsExt;
         o.mode(0o600);
     }
-    let mut f = o.open(path).with_context(|| format!("creating {}", path.display()))?;
+    let mut f = alephgrid_auth::private::open_new(&o, path).with_context(|| format!("creating {}", path.display()))?;
     f.write_all(&seed[..])?;
     f.sync_all()?;
     Ok(seed)

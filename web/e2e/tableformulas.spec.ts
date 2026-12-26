@@ -79,7 +79,7 @@ test("a sheet cell reads a table and follows its edits", async ({ page }) => {
   await page.goto(`${server.url}/w/${wb}`);
   await page.getByRole("tab", { name: /Report/ }).click();
   await expect(page.getByRole("grid", { name: /^Sheet / })).toHaveAttribute("aria-colcount", /\d+/);
-  const bar = page.getByRole("textbox", { name: "Cell value or formula", exact: true });
+  const bar = page.getByRole("combobox", { name: "Cell value or formula", exact: true });
   // B1: typed in the formula bar, reading the criterion in A1.
   await page.locator(".grid-host").focus();
   await page.keyboard.press("ControlOrMeta+Home");
