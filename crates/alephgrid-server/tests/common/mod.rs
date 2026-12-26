@@ -102,7 +102,7 @@ fn stacks() -> String {
         c
     } else {
         let mut c = std::process::Command::new("sudo");
-        c.args(["-n", "timeout", "-k", "10", "300", "gdb", "-p", &pid, "-batch", "-ex", "thread apply all bt 40"]);
+        c.args(["-n", "timeout", "-k", "10", "900", "gdb", "-p", &pid, "-batch", "-ex", "set print frame-arguments none", "-ex", "thread apply all -s bt 24"]);
         c
     };
     match cmd.output() {
