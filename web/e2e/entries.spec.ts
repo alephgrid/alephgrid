@@ -40,7 +40,7 @@ async function start(page: Page, ...names: string[]) {
       const sent = JSON.parse(String(m)), { id, op } = sent;
       ops.set(id, op);
       const wait = line.out ? new Promise((r) => setTimeout(r, line.out)) : null;
-      gone = gone.then(async () => { await wait; await line.before?.(op, sent); srv.send(m); });
+      gone = gone.then(async () => { await wait; await line.before?.(op, sent); srv.send(JSON.stringify(sent)); });
     });
     srv.onMessage((m) => {
       const wait = line.ms ? new Promise((r) => setTimeout(r, line.ms)) : null, op = ops.get(JSON.parse(String(m)).id);
@@ -976,4 +976,42 @@ test("F6 goes through the note of a refused entry and on, both ways", async ({ p
   expect(await where()).toBe("cells");
   await page.keyboard.press("Shift+F6");
   expect(await where()).toBe("bar");
+});
+
+for (const what of ["refused", "full of changes"]) test(`an entry that cannot be checked is kept, not sent: the history is ${what}`, async ({ page }) => {
+  const { ws, line } = await start(page, "Calc");
+  let sets = 0;
+  line.before = async (op, m) => {
+    if (op === "sheet_set") sets++;
+    if (op !== "history" || m.after === undefined) return;
+    if (what === "refused") Object.assign(m, { op: "sheet_fetch", sheet: 99, row_start: 0, row_count: 1 });
+    else await put(ws, 0, 0, 0, "theirs");
+  };
+  await page.keyboard.type("$5");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.type("two");
+  await page.keyboard.press("Enter");
+  await expect(note(page)).toContainText("Calc!A1, “two”");
+  await page.waitForTimeout(300);
+  expect(sets).toBe(1);
+  expect((await column(ws, "Calc"))[0]).not.toBe("two");
+});
+
+test("an entry over a paste that was refused is kept, not sent", async ({ page }) => {
+  const { ws, line } = await start(page, "Calc", "Other");
+  await put(ws, 0, 0, 0, "old");
+  await expect(bar(page)).toHaveValue("old");
+  const go = gate(line, ["sheet_paste_cells"], async () => { await put(ws, 0, 0, 0, "theirs"); });
+  const before = line.before!;
+  line.before = async (op, m) => { await before(op, m); if (op === "sheet_paste_cells") m.sheet = 99; };
+  await paste(page, "p1");
+  await page.waitForTimeout(100);
+  await page.keyboard.type("two");
+  await page.keyboard.press("Enter");
+  await tab(page, "Other").click();
+  go();
+  await expect(note(page)).toContainText("Calc!A1, “two”");
+  await page.waitForTimeout(300);
+  expect((await column(ws, "Calc"))[0]).toBe("theirs");
 });
