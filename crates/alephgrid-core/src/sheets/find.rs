@@ -240,37 +240,66 @@ impl Sheets {
         Ok(all)
     }
 
-    /// What to enter for `after`, which replaces `before` in the cell of `hit`, and what the preview
-    /// shows for it. A date or time is entered as its number, and only when the cell then shows
-    /// exactly `after`; `None` leaves the cell as it is.
-    fn entered(&self, index: u32, hit: &Hit, after: String, formulas: bool) -> Result<Option<(String, String)>> {
+    /// What to enter for `after`, which replaces the text of `hit`, and what the preview shows for
+    /// it when that is known without entering it. A part of a date or time that is replaced gives
+    /// another one, entered as its number, and only when the cell then shows exactly `after`;
+    /// `None` leaves the cell as it is. A whole cell is entered as a person would type it.
+    fn entered(&self, index: u32, hit: &Hit, after: String, search: &SheetSearch) -> Result<Option<(String, Option<String>)>> {
         if !hit.date {
-            return Ok(Some((after.clone(), after)));
+            return Ok(Some((after.clone(), Some(after))));
+        }
+        if search.whole {
+            let shown = (after.is_empty() || after.starts_with('=')).then(|| after.clone());
+            return Ok(Some((after, shown)));
         }
         let super::whatif::Held::Number(old) = self.held(index, hit.row, hit.column)? else { return Ok(None) };
         let code = self.number_format(index, hit.row, hit.column)?;
-        let new = if formulas && hit.text != self.shown_text(index, hit.row, hit.column)? {
+        let new = if search.formulas && hit.text != self.shown_text(index, hit.row, hit.column)? {
             // The text of the editor was searched, and it is `yyyy-mm-dd`: the result must be one too.
             let full = after.len() >= 10 && after.bytes().take(5).enumerate().all(|(i, b)| if i < 4 { b.is_ascii_digit() } else { b == b'-' });
-            super::times::date_in(&after, &code).filter(|_| full)
+            super::times::date_in(&after, &code).filter(|_| full).map(|n| (n, after))
         } else {
-            super::times::replaced(old, &hit.text, &after, &code)
+            super::times::replaced(old, &hit.text, &after, &code, !search.match_case)
         };
-        Ok(new.map(|n| (n.to_string(), after)))
+        Ok(new.map(|(n, shown)| (n.to_string(), Some(shown))))
+    }
+
+    /// What a cell of the number format `code` shows after `typed` is entered in it.
+    fn shown_when_typed(code: &str, typed: &str) -> Result<String> {
+        let mut trial = Sheets::from_bytes(None)?;
+        let index = trial.create("Sheet1")?.index;
+        trial.follow_dates(index, vec![(0, 0, code.to_string())])?;
+        trial.set(index, &[SheetInput { row: 0, column: 0, value: typed.to_string(), base: None }])?;
+        trial.shown_text(index, 0, 0)
     }
 
     /// What [`Self::replace_within`] (or, without a sheet, [`Self::replace_all_sheets`]) would do.
     pub fn replace_preview(&self, index: Option<u32>, search: &SheetSearch, replacement: &str, area: Option<super::CellArea>) -> Result<SheetReplacePreview> {
         let finder = search.finder()?;
         let mut out = SheetReplacePreview::default();
+        let mut typed: std::collections::HashMap<(String, String), String> = Default::default();
         for s in self.list().into_iter().filter(|s| index.is_none_or(|i| i == s.index)) {
             for hit in self.matches_in(s.index, search, area)? {
                 out.matches += 1;
                 match finder.changed(&hit.text, replacement) {
                     Some(after) => {
-                        let Some((_, after)) = self.entered(s.index, &hit, after, search.formulas)? else { continue };
+                        let Some((value, after)) = self.entered(s.index, &hit, after, search)? else { continue };
                         out.cells += 1;
                         if out.sample.len() < SAMPLE {
+                            let after = match after {
+                                Some(after) => after,
+                                None => {
+                                    let key = (self.number_format(s.index, hit.row, hit.column)?, value);
+                                    match typed.get(&key) {
+                                        Some(shown) => shown.clone(),
+                                        None => {
+                                            let shown = Self::shown_when_typed(&key.0, &key.1)?;
+                                            typed.insert(key, shown.clone());
+                                            shown
+                                        }
+                                    }
+                                }
+                            };
                             out.sample.push(SheetReplaced { sheet: s.name.clone(), row: hit.row, column: hit.column, before: cut(hit.text), after: cut(after) });
                         }
                     }
@@ -327,7 +356,7 @@ impl Sheets {
         let mut inputs = Vec::new();
         for hit in all {
             if let Some(next) = finder.changed(&hit.text, replacement) {
-                if let Some((value, _)) = self.entered(index, &hit, next, search.formulas)? {
+                if let Some((value, _)) = self.entered(index, &hit, next, search)? {
                     inputs.push(SheetInput { row: hit.row, column: hit.column, value, base: None });
                 }
             }

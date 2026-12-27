@@ -122,6 +122,12 @@ fn a_file_with_a_very_long_format_opens() {
     let words = "é".repeat(984);
     assert_eq!(open(format!("dd/mm/yyyy&quot;{words}&quot;")), (format!("04/01/2027{words}"), false));
     assert_eq!(open(format!("{}dd/mm/yyyy", "[$-1]".repeat(200_000))), ("46391".into(), true));
+    // A person cannot give a cell one that other programs may refuse.
+    let give = |code: String| Workbook::open_in_memory().unwrap().with_sheets(|s| {
+        s.create("S")?;
+        s.set_style(0, one(0, 0), &StylePatch { num_fmt: Some(code), ..Default::default() })
+    });
+    assert!(give(format!("0\"{}\"", "é".repeat(252))).is_ok() && give(format!("0\"{}\"", "e".repeat(253))).is_err());
 }
 
 #[test]
@@ -244,16 +250,62 @@ fn replacing_in_a_date_gives_the_date_of_the_preview() {
     ]);
 }
 
+/// Of the years that end in the two digits, the nearest to the old one.
 #[test]
-fn replacing_a_year_of_two_digits_keeps_the_century() {
+fn replacing_a_year_of_two_digits_gives_the_nearest_year() {
     replacements(&[
+        ("d/m/yy", "36164", "99", "05", "4/1/05", "#38356"),
+        ("d/m/yy", "36164", "99", "00", "4/1/00", "#36529"),
+        ("d/m/yy", "36529", "00", "99", "4/1/99", "#36164"),
         ("d/m/yy", "49313", "35", "36", "4/1/36", "#49678"),
         ("d/m/yy", "49313", "35", "28", "4/1/28", "#46756"),
         ("d/m/yy", "9866", "27", "35", "4/1/35", "#12788"),
-        ("d/m/yy", "72689", "99", "00", "4/1/00", "#36529"),
+        ("d/m/yy", "72689", "99", "00", "4/1/00", "#73054"),
+        ("mmm-yy", "36164", "99", "01", "Jan-01", "#36895"),
+        // As far to 1950 as to 2050: the later.
+        ("d/m/yy", "36529", "00", "50", "4/1/50", "#54792"),
         ("d/m/yy", "49313", "4/", "5/", "5/1/35", "#49314"),
         ("d/m/yy", "9866", "4/", "5/", "5/1/27", "#9867"),
     ]);
+}
+
+#[test]
+fn a_whole_date_is_replaced_as_if_it_was_typed() {
+    let all = ["", "n/a", "=1+1", "5/2/28", "4/1/2036", "2027-02-01", "14:30", "7", "TRUE", "'007", "5%"];
+    for (formulas, code, held) in [
+        (false, "d/m/yy", "46391"), (false, "d/m/yy", "36164"), (false, "d mmm yyyy", "46391"), (false, "dd/mm/yyyy", "1"),
+        (false, "hh:mm", "0"), (false, "yyyy-mm-dd hh:mm", "46391.5"), (true, "d mmm yyyy", "46391"),
+    ] {
+        // A row for each: typed in one workbook, and replaced in the other.
+        let start = || sheet(&all.map(|_| (code, held)));
+        let (mut typed, mut wb) = (start(), start());
+        let text = if formulas { opens(&wb, 0, 0) } else { shows(&wb, 0, 0, 0) };
+        let search = SheetSearch { whole: true, formulas, ..find(&text) };
+        for (row, with) in (0..).zip(all) {
+            typed.with_sheets(|s| s.set(0, &[sheet_input(row, 0, with)])).unwrap();
+            let shown = shows(&typed, 0, row, 0);
+            let p = wb.sheets().replace_preview(Some(0), &search, with, Some(one(row, 0))).unwrap();
+            assert_eq!(p.sample[0].after, if with.starts_with('=') { with } else { &shown }, "{code} {held}: {text} to {with}");
+            wb.with_sheets(|s| s.replace_within(0, &search, with, Some(one(row, 0)))).unwrap();
+            assert_eq!((shows(&wb, 0, row, 0), holds(&wb, 0, row, 0)), (shown, holds(&typed, 0, row, 0)), "{code} {held}: {text} to {with}");
+        }
+    }
+    let whole = |text: &str| SheetSearch { whole: true, ..find(text) };
+    assert_eq!(replace("d mmm yyyy", "46391", whole("4 Jan 2027"), "5/1/27").2, "#46392", "day first, as the cell");
+    assert_eq!(replace("d/m/yy", "36164", whole("4/1/99"), "4/1/27").2, "#46391");
+}
+
+#[test]
+fn replacing_in_a_date_takes_the_case_of_the_search() {
+    replacements(&[
+        ("d mmm yyyy", "46391", "jan", "feb", "4 Feb 2027", "#46422"),
+        ("d mmm yyyy", "46391", "Jan", "FEB", "4 Feb 2027", "#46422"),
+        ("h:mm AM/PM", "46391.5", "pm", "am", "12:00 AM", "#46391"),
+        ("\"Due\" d/m/yy", "46391", "due 4", "due 5", "Due 5/1/27", "#46392"),
+    ]);
+    let exact = |text: &str| SheetSearch { match_case: true, ..find(text) };
+    assert_eq!(replace("d mmm yyyy", "46391", exact("Jan"), "FEB"), (None, "4 Jan 2027".into(), "#46391".into()));
+    assert_eq!(replace("d mmm yyyy", "46391", exact("Jan"), "Feb").2, "#46422");
 }
 
 #[test]
@@ -275,6 +327,8 @@ fn replacing_in_a_date_keeps_what_the_format_hides() {
 #[test]
 fn a_replacement_that_a_date_cannot_show_changes_nothing() {
     let wrong: Vec<String> = [
+        // 1899 is the nearest year that ends in 99, and no date.
+        ("d/m/yy", "370", "01", "99"),
         ("d/m/yy", "49313", "4/1/35", "4/1/2036"),
         ("d/m/yy", "49313", "4/1/35", "2027-02-01"),
         ("m/d/yy", "49313", "35", "2036"),
@@ -311,8 +365,8 @@ fn replacing_in_the_editor_text_of_a_date() {
     assert_eq!(replace("d mmm yyyy", "46391", find("01-04"), "02-05"), (Some("2027-02-05".into()), "5 Feb 2027".into(), "#46423".into()));
     assert_eq!(replace("d mmm yyyy", "46391", find("01-04"), "x"), same("4 Jan 2027"));
     assert_eq!(replace("d mmm yyyy", "46391", find("2027-01-04"), "4/1/36"), same("4 Jan 2027"));
-    // Where that is what the cell shows, the century stays too.
-    assert_eq!(replace("d/m/yy", "36164", find("99"), "05"), (Some("4/1/05".into()), "4/1/05".into(), "#1831".into()));
+    // Where that is what the cell shows, it is the nearest year too.
+    assert_eq!(replace("d/m/yy", "36164", find("99"), "05"), (Some("4/1/05".into()), "4/1/05".into(), "#38356".into()));
 }
 
 #[test]
@@ -354,6 +408,8 @@ fn a_pasted_date_is_read_by_the_format_that_came_with_it() {
         ("1/4/27", "m/d/yy", "d/m/yy", PasteMode::Values, "#46391", "4/1/27"),
         ("04/01/2027", "dd/mm/yyyy", "", PasteMode::All, "#46391", "04/01/2027"),
         ("04/01/2027", "dd/mm/yyyy", "", PasteMode::Values, "#46391", "04/01/2027"),
+        // A cell for text takes the text.
+        ("04/01/2027", "dd/mm/yyyy", "@", PasteMode::Values, "04/01/2027", "04/01/2027"),
         // A number format that a person set stays.
         ("04/01/2027", "dd/mm/yyyy", "0.00", PasteMode::Values, "#46391", "46391.00"),
         ("04/01/2027 12:00", "dd/mm/yyyy hh:mm", "m/d/yy", PasteMode::All, "#46391.5", "04/01/2027 12:00"),

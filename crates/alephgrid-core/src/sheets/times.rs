@@ -103,13 +103,17 @@ struct Shown {
 
 impl Shown {
     /// The parts in `text`, which has the shape of the date format `code`; `None` when it has not.
-    fn read(text: &str, code: &str) -> Option<Shown> {
+    /// With `any_case`, `jan` is `Jan`.
+    fn read(text: &str, code: &str, any_case: bool) -> Option<Shown> {
+        let fold = |t: &str| if any_case { t.to_lowercase() } else { t.to_string() };
         let mut parser = Parser::new(code);
         parser.parse();
         let Some(ParsePart::Date(format)) = parser.parts.first() else { return None };
         let names = &ironcalc::base::locale::get_locale("en").ok()?.dates;
         let mut out = Shown::default();
-        let mut rest = text;
+        let text = fold(text);
+        let mut rest = text.as_str();
+        let name = |rest: &mut &str, names: &[String]| name(rest, &names.iter().map(|n| fold(n)).collect::<Vec<_>>());
         for token in &format.tokens {
             let mut number = |least: usize, most: usize| -> Option<u32> {
                 let digits = rest.bytes().take(most).take_while(u8::is_ascii_digit).count();
@@ -144,8 +148,8 @@ impl Shown {
                     out.pm = Some(half.eq_ignore_ascii_case("pm"));
                     rest = &rest[2..];
                 }
-                TextToken::Literal(c) => rest = rest.strip_prefix(*c)?,
-                TextToken::Text(t) => rest = rest.strip_prefix(t.as_str())?,
+                TextToken::Literal(c) => rest = rest.strip_prefix(fold(&c.to_string()).as_str())?,
+                TextToken::Text(t) => rest = rest.strip_prefix(fold(t).as_str())?,
                 TextToken::Ghost(_) | TextToken::Spacer(_) => rest = rest.strip_prefix(' ')?,
                 TextToken::Digit(_) | TextToken::Period => {}
                 _ => return None,
@@ -163,14 +167,15 @@ fn name(rest: &mut &str, names: &[String]) -> Option<u32> {
 }
 
 /// The date or time that a cell of the format `code` shows as exactly `after`, when it holds `old`
-/// and shows `before`; `None` when there is none. What the format does not show stays as it is in
-/// `old`: the day, month or year, the century of a year with two digits, the time, the seconds.
-pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Option<f64> {
+/// and shows `before`, and how it shows it; `None` when there is none. With `any_case` the two may
+/// differ in case. What the format does not show stays as it is in `old`: the day, month or year,
+/// the time, the seconds. A year of two digits is the nearest one to the old year.
+pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str, any_case: bool) -> Option<(f64, String)> {
     if old < 0.0 {
         return None;
     }
     let locale = ironcalc::base::locale::get_locale("en").ok()?;
-    let (was, new) = (Shown::read(before, code)?, Shown::read(after, code)?);
+    let (was, new) = (Shown::read(before, code, any_case)?, Shown::read(after, code, any_case)?);
     // To a millisecond, as times are shown.
     let whole = |days: f64| (days * 86_400_000.0).round() / 1000.0;
     let value = if new.elapsed != was.elapsed || new.elapsed.is_some() && (new.minute, new.second) != (was.minute, was.second) {
@@ -189,8 +194,11 @@ pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Optio
             let mut held = text.split('-').map(|p| p.parse::<u32>().ok());
             let (year, month, day) = (held.next()??, held.next()??, held.next()??);
             let year = match new.year {
-                // The century is not shown, so it stays: `99` to `00` in 2099 is 2000, not 2100.
-                Some((y, true)) => year / 100 * 100 + y,
+                // `99` to `00` is 2000 from 1999, and 2100 from 2099. Of two as near, the later.
+                Some((y, true)) => {
+                    let same = year / 100 * 100 + y;
+                    [same + 100, same, same.saturating_sub(100)].into_iter().min_by_key(|c| c.abs_diff(year))?
+                }
                 Some((y, false)) => y,
                 None => year,
             };
@@ -216,7 +224,9 @@ pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Optio
         };
         day + time
     };
-    (format::format_number(value, code, locale).text == after).then_some(value)
+    let shown = format::format_number(value, code, locale).text;
+    let same = shown == after || any_case && shown.to_lowercase() == after.to_lowercase();
+    same.then_some((value, shown))
 }
 
 #[cfg(test)]

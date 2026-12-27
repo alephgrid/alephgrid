@@ -12,6 +12,10 @@ use ts_rs::TS;
 
 use super::{CellArea, MergeMode, Sheets};
 
+/// The longest number format that a person can give a cell, in characters: other programs may not
+/// open a file with a longer one. A file may bring longer ones (`xlsxstyles::MAX_FORMAT`).
+const MAX_TYPED_FORMAT: usize = 255;
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -358,7 +362,7 @@ impl StylePatch {
         }
         if let Some(w) = self.wrap { out.push(("alignment.wrap_text", flag(w))); }
         if let Some(f) = &self.num_fmt {
-            if f.chars().count() > crate::xlsxstyles::MAX_FORMAT { bail!("a number format is at most 1,000 characters"); }
+            if f.chars().count() > MAX_TYPED_FORMAT { bail!("a number format is at most 255 characters"); }
             out.push(("num_fmt", if f.is_empty() { "general".into() } else { f.clone() }));
         }
         if let Some(u) = &self.underline {
@@ -410,7 +414,7 @@ impl Sheets {
     /// What the number in a cell looks like under `code`; an empty cell and text show a sample.
     pub fn preview_format(&self, index: u32, row: u32, column: u32, code: &str) -> Result<FormatPreview> {
         self.check_index(index)?;
-        if code.chars().count() > crate::xlsxstyles::MAX_FORMAT { bail!("a number format is at most 1,000 characters"); }
+        if code.chars().count() > MAX_TYPED_FORMAT { bail!("a number format is at most 255 characters"); }
         let number = match self.model()?.get_model().get_cell_value_by_index(index, row as i32 + 1, column as i32 + 1) {
             Ok(ironcalc::base::cell::CellValue::Number(n)) => Some(n),
             _ => None,

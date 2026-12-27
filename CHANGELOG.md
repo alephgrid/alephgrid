@@ -264,7 +264,8 @@ review did not cover the whole code.
 - *Remove repeats* took 4 January and 1 April for the same date when both showed `4/1/27`.
 - *Replace* in a date works on the text that the cell shows. The cell stays a date, and what it does not
   show, such as the time or the year, stays too. If the cell could not show the new text as a date, it is
-  left as it is, and the preview does not count it.
+  left as it is, and the preview does not count it. With *Whole cell* the new text is entered as if a
+  person typed it.
 - A date pasted from another app is read by the format that came with it.
 - A very long number format in a file could stop the app. A format of more than 1,000 characters is now
   left out, and the import says so.

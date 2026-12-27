@@ -793,6 +793,8 @@ impl Sheets {
                 }
                 let (value, text) = match (cell, formula) {
                     (_, Some(f)) => (f, false),
+                    // A cell for text takes the date as the text it was.
+                    (Some(p), None) if date.is_some() && !formats && self.number_format(index, r, c)? == "@" => (super::literal_text(&p.value), true),
                     (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
                     (Some(p), None) if p.text => (super::literal_text(&p.value), true),
                     (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),
