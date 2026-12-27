@@ -215,7 +215,7 @@ fn replacing_in_a_date_gives_the_date_of_the_preview() {
 #[test]
 fn numbers_go_into_cells_of_text_and_of_other_formats_as_they_are() {
     // The last two: a time with seconds that are not shown, and more hours than a day has.
-    for (code, value) in [("d/m/yy", 46391.6), ("dd/mm/yyyy hh:mm", 46391.6), ("hh:mm", 0.604_340_277_777_777_8), ("[h]:mm", 1.1), ("d/m/yy", 46391.999_999)] {
+    for (code, value) in [("d/m/yy", 46391.6), ("dd/mm/yyyy hh:mm", 46391.6), ("hh:mm", 0.604_340_277_777_777_8), ("[h]:mm", 1.1), ("d/m/yy", 46_391.999_999)] {
         for to in ["@", "", "m/d/yy"] {
             let start = || sheet(&[(code, &value.to_string()), (to, "")]);
             let held = format!("#{value}");
@@ -265,7 +265,7 @@ fn a_pasted_date_is_read_by_the_format_that_came_with_it() {
 fn the_editor_text_of_a_date_is_read_back() {
     for code in ["[$-409]mmmm d, yyyy", "[$-409]mmm-yy", "[$-409]m/d/yy", "m/d/yy h:mm AM/PM", "dd/mm/yyyy hh:mm", "yyyy-dd-mm", "yyyy/m/d", "yyyy"] {
         // 1927, 2027 and 14:30:15 on a day of 2027.
-        for value in [9866.0, DAY, 46391.604_340_277_78] {
+        for value in [9866.0, DAY, 46_391.604_340_277_78] {
             let mut wb = sheet(&[(code, &value.to_string())]);
             let text = opens(&wb, 0, 0);
             wb.with_sheets(|s| s.set(0, &[sheet_input(0, 0, &text)])).unwrap();
