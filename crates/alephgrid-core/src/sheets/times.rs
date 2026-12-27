@@ -1,8 +1,9 @@
 //! Times of day typed into a cell: `14:30` becomes a number that is shown as a time, as a typed
 //! date does. The engine reads dates by itself; times are read here.
 
-use ironcalc::base::formatter::dates::from_excel_date;
+use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
+use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
 
 /// The number a typed time makes, and the format it is shown in: `14:30`, `2:30 pm`,
 /// `14:30:15`, and each of them after a date. Everything else is not a time. `day_first`: the
@@ -85,19 +86,137 @@ pub(crate) fn date_in(text: &str, code: &str) -> Option<f64> {
     (value.fract() == 0.0 && value >= 1.0).then_some(value)
 }
 
-/// `new` moved by the centuries that lie between `read`, which the shown text of a date gives, and
-/// `old`, which the cell holds: `4/1/35` may stand for 2035 and is read as 1935.
-pub(crate) fn same_century(new: f64, read: f64, old: f64) -> f64 {
-    let parts = |n: f64| {
-        let text = from_excel_date(n.floor() as i64).ok()?.format("%Y-%m-%d").to_string();
-        let mut parts = text.split('-').map(|p| p.parse::<i64>().ok());
-        Some((parts.next()??, parts.next()?? as u32, parts.next()?? as u32))
-    };
-    let (Some((a, ..)), Some((b, ..)), Some((y, m, d))) = (parts(read), parts(old), parts(new)) else { return new };
-    match (b - a) / 100 * 100 {
-        0 => new,
-        moved => super::series::serial_from_civil(y + moved, m, d) as f64 + new.fract(),
+/// The parts of a date or time that a cell shows, as its format has them.
+#[derive(Default, PartialEq)]
+struct Shown {
+    /// With two digits only: true.
+    year: Option<(u32, bool)>,
+    month: Option<u32>,
+    day: Option<u32>,
+    hour: Option<u32>,
+    minute: Option<u32>,
+    second: Option<u32>,
+    pm: Option<bool>,
+    /// `[h]`, `[m]` or `[s]`: how many, and the seconds of one.
+    elapsed: Option<(u32, u32)>,
+}
+
+impl Shown {
+    /// The parts in `text`, which has the shape of the date format `code`; `None` when it has not.
+    fn read(text: &str, code: &str) -> Option<Shown> {
+        let mut parser = Parser::new(code);
+        parser.parse();
+        let Some(ParsePart::Date(format)) = parser.parts.first() else { return None };
+        let names = &ironcalc::base::locale::get_locale("en").ok()?.dates;
+        let mut out = Shown::default();
+        let mut rest = text;
+        for token in &format.tokens {
+            let mut number = |least: usize, most: usize| -> Option<u32> {
+                let digits = rest.bytes().take(most).take_while(u8::is_ascii_digit).count();
+                let (n, after) = rest.split_at(digits);
+                rest = after;
+                if digits < least { None } else { n.parse().ok() }
+            };
+            match token {
+                TextToken::Day => out.day = Some(number(1, 2)?),
+                TextToken::DayPadded => out.day = Some(number(2, 2)?),
+                TextToken::Month => out.month = Some(number(1, 2)?),
+                TextToken::MonthPadded => out.month = Some(number(2, 2)?),
+                TextToken::YearShort => out.year = Some((number(2, 2)?, true)),
+                TextToken::Year => out.year = Some((number(4, 4)?, false)),
+                TextToken::Hour => out.hour = Some(number(1, 2)?),
+                TextToken::HourPadded => out.hour = Some(number(2, 2)?),
+                TextToken::Minute => out.minute = Some(number(1, 2)?),
+                TextToken::MinutePadded => out.minute = Some(number(2, 2)?),
+                TextToken::Second => out.second = Some(number(1, 2)?),
+                TextToken::SecondPadded => out.second = Some(number(2, 2)?),
+                TextToken::ElapsedHour | TextToken::ElapsedHourPadded => out.elapsed = Some((number(1, 9)?, 3600)),
+                TextToken::ElapsedMinute | TextToken::ElapsedMinutePadded => out.elapsed = Some((number(1, 9)?, 60)),
+                TextToken::ElapsedSecond | TextToken::ElapsedSecondPadded => out.elapsed = Some((number(1, 9)?, 1)),
+                TextToken::MonthName => out.month = Some(name(&mut rest, &names.months)?),
+                TextToken::MonthNameShort => out.month = Some(name(&mut rest, &names.months_short)?),
+                // These do not tell which day or month it is; the result is compared as a whole.
+                TextToken::MonthLetter => { name(&mut rest, &names.months_letter)?; }
+                TextToken::DayName => { name(&mut rest, &names.day_names)?; }
+                TextToken::DayNameShort => { name(&mut rest, &names.day_names_short)?; }
+                TextToken::AMPM => {
+                    let half = rest.get(..2)?;
+                    out.pm = Some(half.eq_ignore_ascii_case("pm"));
+                    rest = &rest[2..];
+                }
+                TextToken::Literal(c) => rest = rest.strip_prefix(*c)?,
+                TextToken::Text(t) => rest = rest.strip_prefix(t.as_str())?,
+                TextToken::Ghost(_) | TextToken::Spacer(_) => rest = rest.strip_prefix(' ')?,
+                TextToken::Digit(_) | TextToken::Period => {}
+                _ => return None,
+            }
+        }
+        rest.is_empty().then_some(out)
     }
+}
+
+/// Takes the name that `rest` begins with, and gives its place in the list, from 1.
+fn name(rest: &mut &str, names: &[String]) -> Option<u32> {
+    let (i, found) = names.iter().enumerate().filter(|(_, n)| rest.starts_with(n.as_str())).max_by_key(|(_, n)| n.len())?;
+    *rest = &rest[found.len()..];
+    u32::try_from(i + 1).ok()
+}
+
+/// The date or time that a cell of the format `code` shows as exactly `after`, when it holds `old`
+/// and shows `before`; `None` when there is none. What the format does not show stays as it is in
+/// `old`: the day, month or year, the time, the seconds. A year of two digits keeps its century
+/// when it does not change, and is read as a typed one when it does.
+pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Option<f64> {
+    if old < 0.0 {
+        return None;
+    }
+    let locale = ironcalc::base::locale::get_locale("en").ok()?;
+    let (was, new) = (Shown::read(before, code)?, Shown::read(after, code)?);
+    // To a millisecond, as times are shown.
+    let whole = |days: f64| (days * 86_400_000.0).round() / 1000.0;
+    let value = if new.elapsed != was.elapsed || new.elapsed.is_some() && (new.minute, new.second) != (was.minute, was.second) {
+        let (count, unit) = new.elapsed?;
+        let left = whole(old) % f64::from(unit);
+        let (minute, second) = ((left / 60.0).floor(), left % 60.0);
+        if new.minute.is_some_and(|m| m > 59) || new.second.is_some_and(|s| s > 59) {
+            return None;
+        }
+        (f64::from(count) * f64::from(unit) + new.minute.map_or(minute, f64::from) * 60.0 + new.second.map_or(second, f64::from)) / 86_400.0
+    } else {
+        let day = if (new.year, new.month, new.day) == (was.year, was.month, was.day) {
+            old.floor()
+        } else {
+            let text = from_excel_date(old.floor() as i64).ok()?.format("%Y-%m-%d").to_string();
+            let mut held = text.split('-').map(|p| p.parse::<u32>().ok());
+            let (year, month, day) = (held.next()??, held.next()??, held.next()??);
+            let year = match new.year {
+                Some((y, true)) if new.year != was.year => y + if y < 30 { 2000 } else { 1900 },
+                Some((y, false)) => y,
+                _ => year,
+            };
+            f64::from(date_to_serial_number(new.day.unwrap_or(day), new.month.unwrap_or(month), i32::try_from(year).ok()?).ok()?)
+        };
+        let time = if (new.hour, new.minute, new.second, new.pm) == (was.hour, was.minute, was.second, was.pm) {
+            old.fract()
+        } else {
+            let held = whole(old.fract());
+            let (hour, minute, second) = ((held / 3600.0).floor(), (held % 3600.0 / 60.0).floor(), held % 60.0);
+            let hour = match (new.hour, new.pm) {
+                (Some(h), Some(pm)) if (1..=12).contains(&h) => f64::from(h % 12 + if pm { 12 } else { 0 }),
+                (Some(_), Some(_)) => return None,
+                (Some(h), None) => f64::from(h),
+                (None, Some(pm)) => hour % 12.0 + if pm { 12.0 } else { 0.0 },
+                (None, None) => hour,
+            };
+            let (minute, second) = (new.minute.map_or(minute, f64::from), new.second.map_or(second, f64::from));
+            if hour > 23.0 || minute > 59.0 || second >= 60.0 {
+                return None;
+            }
+            (hour * 3600.0 + minute * 60.0 + second) / 86_400.0
+        };
+        day + time
+    };
+    (format::format_number(value, code, locale).text == after).then_some(value)
 }
 
 #[cfg(test)]

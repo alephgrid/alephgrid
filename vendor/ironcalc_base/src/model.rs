@@ -3358,10 +3358,22 @@ impl<'a> Model<'a> {
         let content = self.get_localized_cell_content(sheet, row, column)?;
         let cell = self.workbook.worksheet(sheet)?.cell(row, column);
         Ok(match cell.as_deref() {
-            Some(Cell::NumberCell { v, .. }) => {
+            Some(
+                Cell::NumberCell { v, .. }
+                | Cell::SpillCell {
+                    v: SpillValue::Number(v),
+                    ..
+                },
+            ) => {
                 (format!("{v}").replace('.', &self.locale.numbers.symbols.decimal), false)
             }
-            Some(cell @ Cell::SharedString { .. }) => {
+            Some(
+                cell @ (Cell::SharedString { .. }
+                | Cell::SpillCell {
+                    v: SpillValue::Text(_),
+                    ..
+                }),
+            ) => {
                 let quoted = self.workbook.styles.style_is_quote_prefix(cell.get_style());
                 // Else the first quote mark would be taken for the mark of a text
                 let own_mark = !quoted && content.starts_with('\'');

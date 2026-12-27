@@ -104,15 +104,24 @@ fn a_file_brings_its_dates_and_texts_into_a_workbook_with_sheets() {
 fn a_file_with_a_very_long_format_opens() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.xlsx");
-    sheet(&[("dd/mm/yyyy", "46391")]).sheets().export_xlsx(&path).unwrap();
-    let long = changed(&std::fs::read(&path).unwrap(), "xl/styles.xml", |s| {
-        assert!(s.contains("dd/mm/yyyy"), "{s}");
-        s.replace("dd/mm/yyyy", &format!("{}dd/mm/yyyy", "[$-1]".repeat(200_000)))
-    });
-    std::fs::write(&path, long).unwrap();
-    let mut wb = Workbook::open_in_memory().unwrap();
-    wb.import_any(&path, None).unwrap();
-    assert_eq!((holds(&wb, 0, 0, 0), shows(&wb, 0, 0, 0)), ("#46391".into(), "46391".into()), "a format over 255 characters is left out");
+    let plain = dir.path().join("plain.xlsx");
+    sheet(&[("dd/mm/yyyy", "46391")]).sheets().export_xlsx(&plain).unwrap();
+    let open = |format: String| {
+        let long = changed(&std::fs::read(&plain).unwrap(), "xl/styles.xml", |s| {
+            assert!(s.contains("dd/mm/yyyy"), "{s}");
+            s.replace("dd/mm/yyyy", &format)
+        });
+        std::fs::write(&path, long).unwrap();
+        let mut wb = Workbook::open_in_memory().unwrap();
+        let Imported::Sheets { warnings, .. } = wb.import_any(&path, None).unwrap() else { panic!() };
+        assert_eq!(holds(&wb, 0, 0, 0), "#46391");
+        (shows(&wb, 0, 0, 0), warnings.iter().any(|w| w.starts_with("1 number format longer than 1,000 characters")))
+    };
+    // Each language in front is passed over. Characters are counted, not bytes: 996 of them here.
+    assert_eq!(open(format!("{}dd/mm/yyyy", "[$-1]".repeat(190))), ("04/01/2027".into(), false));
+    let words = "é".repeat(984);
+    assert_eq!(open(format!("dd/mm/yyyy&quot;{words}&quot;")), (format!("04/01/2027{words}"), false));
+    assert_eq!(open(format!("{}dd/mm/yyyy", "[$-1]".repeat(200_000))), ("46391".into(), true));
 }
 
 #[test]
@@ -183,33 +192,77 @@ fn dates_are_split_by_what_they_show() {
     let split = |code: &str, value: &str| {
         let mut wb = sheet(&[(code, value)]);
         wb.split_column(&SplitPlace::Cells { sheet: 0, area: one(0, 0), header: false }, &SplitBy::Delimiter { text: " ".into(), merge: false }, false, None).unwrap();
-        (0..3).map(|c| shows(&wb, 0, 0, c)).collect::<Vec<_>>()
+        (0..3).map(|c| (shows(&wb, 0, 0, c), holds(&wb, 0, 0, c))).collect::<Vec<_>>()
     };
-    assert_eq!(split("d mmm yyyy", "46391")[1..], ["Jan", "2027"]);
-    assert_eq!(split("dd/mm/yyyy hh:mm", "46391.5")[..2], ["04/01/2027 00:00", "12:00"]);
+    let of = |cells: &[(&str, &str)]| cells.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+    assert_eq!(split("d mmm yyyy", "46391"), of(&[("4", "#4"), ("Jan", "Jan"), ("2027", "#2027")]));
+    assert_eq!(split("dd/mm/yyyy hh:mm", "46391.5"), of(&[("04/01/2027 00:00", "#46391"), ("12:00", "#0.5"), ("", "")]));
+    // The day is the same one in a cell without a format, and in its own century.
+    assert_eq!(split("dddd d/m/yy", "49313"), of(&[("Thursday", "Thursday"), ("2035-01-04", "#49313"), ("", "")]));
+    assert_eq!(split("hh:mm yyyy", "46391.5"), of(&[("12:00", "#0.5"), ("2027", "#2027"), ("", "")]));
 }
 
 #[test]
 fn replacing_in_a_date_gives_the_date_of_the_preview() {
-    let find = |text: &str, whole| SheetSearch { text: text.into(), whole, ..Default::default() };
-    for (code, held, text, with, whole, shown, holds_now) in [
-        ("d mmm yyyy", "46388", "1", "2", false, "2 Jan 2027", "2 Jan 2027"),
-        ("d mmm yyyy", "46388", "Jan", "Feb", false, "1 Feb 2027", "1 Feb 2027"),
-        ("d mmm yyyy", "46388", "1 Jan 2027", "2027-02-01", true, "1 Feb 2027", "#46419"),
-        ("d/m/yy", "46391", "4/1", "5/1", false, "5/1/27", "#46392"),
-        ("d/m/yy", "46391.5", "4/1", "5/1", false, "5/1/27", "#46392.5"),
-        ("d/m/yy", "49313", "4/", "5/", false, "5/1/35", "#49314"),
-        ("m/d/yy", "46391", "/27", "/28", false, "1/4/28", "#46756"),
-        ("hh:mm", "46391.5", "12:", "18:", false, "18:00", "#46391.75"),
-    ] {
+    let run = |code: &str, held: &str, text: &str, with: &str, whole, formulas| {
         let mut wb = sheet(&[(code, held)]);
-        let search = find(text, whole);
+        let search = SheetSearch { text: text.into(), whole, formulas, ..Default::default() };
         let p = wb.sheets().replace_preview(Some(0), &search, with, None).unwrap();
-        assert_eq!((p.matches, p.cells), (1, 1), "{code}: {text} to {with}");
-        assert_eq!(p.sample[0].after, shown, "{code}: {text} to {with}");
-        wb.with_sheets(|s| { assert_eq!(s.replace_all(0, &search, with)?, 1); Ok(()) }).unwrap();
-        assert_eq!((shows(&wb, 0, 0, 0).as_str(), holds(&wb, 0, 0, 0).as_str()), (shown, holds_now), "{code}: {text} to {with}");
+        assert_eq!(p.matches, 1, "{code}: {text} to {with}");
+        let n = wb.with_sheets(|s| s.replace_all(0, &search, with)).unwrap();
+        assert_eq!((n as u64, p.sample.len()), (p.cells, n), "{code}: {text} to {with}: the preview counts the same");
+        (p.sample.first().map(|s| s.after.clone()), shows(&wb, 0, 0, 0), holds(&wb, 0, 0, 0))
+    };
+    for (code, held, text, with, shown, holds_now) in [
+        ("d mmm yyyy", "46388", "1", "2", "2 Jan 2027", "#46389"),
+        ("d mmm yyyy", "46388", "Jan", "Feb", "1 Feb 2027", "#46419"),
+        ("mmmm d, yyyy", "46391.5", "January", "February", "February 4, 2027", "#46422.5"),
+        ("d/m/yy", "46391", "4/1", "5/1", "5/1/27", "#46392"),
+        ("d/m/yy", "46391.5", "4/1", "5/1", "5/1/27", "#46392.5"),
+        ("m/d/yy", "46391", "/27", "/28", "1/4/28", "#46756"),
+        // The century stays with the year, and a new year is read as a typed one.
+        ("d/m/yy", "49313", "4/", "5/", "5/1/35", "#49314"),
+        ("d/m/yy", "49313", "35", "28", "4/1/28", "#46756"),
+        ("d/m/yy", "9866", "4/", "5/", "5/1/27", "#9867"),
+        ("d/m/yy", "9866", "27", "35", "4/1/35", "#12788"),
+        ("dd/mm/yyyy", "46391", "2027", "2136", "04/01/2136", "#86202"),
+        // What the format does not show stays.
+        ("yyyy", "46391.5", "2027", "2028", "2028", "#46756.5"),
+        ("d", "46391", "4", "5", "5", "#46392"),
+        ("mmm-yy", "46391", "27", "28", "Jan-28", "#46756"),
+        ("mmm-yy", "46391", "Jan", "Feb", "Feb-27", "#46422"),
+        ("d mmm", "46391", "4", "5", "5 Jan", "#46392"),
+        ("dddd, d mmmm yyyy", "46391", "Monday, 4", "Tuesday, 5", "Tuesday, 5 January 2027", "#46392"),
+        ("hh:mm", "46391.5", "12:", "18:", "18:00", "#46391.75"),
+        ("h:mm AM/PM", "46391.5", "PM", "AM", "12:00 AM", "#46391"),
+        ("[h]:mm", "1.125", "27", "30", "30:00", "#1.25"),
+    ] {
+        assert_eq!(run(code, held, text, with, false, false), (Some(shown.into()), shown.into(), holds_now.into()), "{code}: {text} to {with}");
     }
+    // Not what the cell would show, or no date: it is left alone, and never text or a bare number.
+    for (code, held, text, with, whole) in [
+        ("d/m/yy", "49313", "4/1/35", "4/1/2036", true),
+        ("d/m/yy", "49313", "4/1/35", "2027-02-01", true),
+        ("m/d/yy", "49313", "35", "2036", false),
+        ("d mmm yyyy", "46391", "4", "31 Feb", false),
+        ("d mmm yyyy", "46391", "Jan", "soon", false),
+        ("dddd, d mmmm yyyy", "46391", "4", "5", false),
+        ("mmm-yy", "46417", "Jan", "Feb", false),
+        ("yyyy", "46391", "2027", "0001", false),
+        ("hh:mm", "46391.5", "12:", "25:", false),
+    ] {
+        let before = shows(&sheet(&[(code, held)]), 0, 0, 0);
+        assert_eq!(run(code, held, text, with, whole, false), (None, before, format!("#{held}")), "{code}: {text} to {with}");
+    }
+    // Other cells are typed, as they were: the preview shows what is entered.
+    for (code, with) in [("", "14:30"), ("", "4/1/27"), ("0.00", "14:30"), ("0.00", "4/1/27")] {
+        let mut typed = sheet(&[(code, "5")]);
+        typed.with_sheets(|s| s.set(0, &[sheet_input(0, 0, with)])).unwrap();
+        assert_eq!(run(code, "5", "5", with, false, false), (Some(with.into()), shows(&typed, 0, 0, 0), holds(&typed, 0, 0, 0)), "{code}: {with}");
+    }
+    // Searched as it is typed, a date is read as a typed one.
+    assert_eq!(run("d mmm yyyy", "46391", "01-04", "02-05", false, true), (Some("2027-02-05".into()), "5 Feb 2027".into(), "#46423".into()));
+    assert_eq!(run("d mmm yyyy", "46391", "01-04", "x", false, true), (None, "4 Jan 2027".into(), "#46391".into()));
 }
 
 #[test]
@@ -219,12 +272,12 @@ fn numbers_go_into_cells_of_text_and_of_other_formats_as_they_are() {
         for to in ["@", "", "m/d/yy"] {
             let start = || sheet(&[(code, &value.to_string()), (to, "")]);
             let held = format!("#{value}");
-            for mode in [PasteMode::All, PasteMode::Formulas] {
+            for mode in [PasteMode::All, PasteMode::Formulas, PasteMode::Values] {
                 let mut wb = start();
                 let before = shows(&wb, 0, 0, 0);
                 wb.with_sheets(|s| s.paste(0, one(0, 0), 0, (1, 0), mode, false).map(|_| ())).unwrap();
                 assert_eq!(holds(&wb, 0, 1, 0), held, "{code} to {to:?}, {mode:?}");
-                if to != "m/d/yy" {
+                if mode == PasteMode::All || mode == PasteMode::Formulas && to.is_empty() {
                     assert_eq!(shows(&wb, 0, 1, 0), before, "{code} to {to:?}, {mode:?}");
                 }
             }
@@ -251,6 +304,8 @@ fn a_pasted_date_is_read_by_the_format_that_came_with_it() {
         ("1/4/27", "m/d/yy", "d/m/yy", PasteMode::Values, "#46391", "4/1/27"),
         ("04/01/2027", "dd/mm/yyyy", "", PasteMode::All, "#46391", "04/01/2027"),
         ("04/01/2027", "dd/mm/yyyy", "", PasteMode::Values, "#46391", "04/01/2027"),
+        // A number format that a person set stays.
+        ("04/01/2027", "dd/mm/yyyy", "0.00", PasteMode::Values, "#46391", "46391.00"),
         ("04/01/2027 12:00", "dd/mm/yyyy hh:mm", "m/d/yy", PasteMode::All, "#46391.5", "04/01/2027 12:00"),
         ("2027-01-04 12:00:00", "m/d/yy", "d/m/yy", PasteMode::All, "#46391.5", "1/4/27"),
     ] {
@@ -300,4 +355,32 @@ fn flash_fill_reads_dates_as_the_examples_do() {
     wb.with_sheets(|s| s.set(0, &cells)).unwrap();
     // 5 February and 6 March, though those cells have no format.
     assert_eq!((holds(&wb, 0, 1, 1), holds(&wb, 0, 2, 1)), ("#46423".into(), "#46452".into()));
+}
+
+#[test]
+fn a_number_format_stays_when_a_date_is_pasted_as_a_formula() {
+    for (to, shown) in [("0.00", "46391.00"), ("@", "46391"), ("m/d/yy", "1/4/27"), ("", "4/1/27")] {
+        let mut wb = sheet(&[("d/m/yy", "46391"), (to, "")]);
+        wb.with_sheets(|s| s.paste(0, one(0, 0), 0, (1, 0), PasteMode::Formulas, false).map(|_| ())).unwrap();
+        assert_eq!((holds(&wb, 0, 1, 0).as_str(), shows(&wb, 0, 1, 0).as_str()), ("#46391", shown), "{to:?}");
+    }
+}
+
+#[test]
+fn text_that_a_formula_spills_stays_text_when_it_is_sorted() {
+    let mut wb = sheet(&[]);
+    wb.with_sheets(|s| {
+        for row in 0..3 {
+            style(s, 0, row, 0, "m/d/yy");
+        }
+        s.set(0, &[sheet_input(0, 0, "={\"9/9/27\";\"1/4/27\";\"00123\"}")])
+    })
+    .unwrap();
+    assert_eq!(holds(&wb, 0, 1, 0), "1/4/27");
+    let carried = [1, 2].map(|r| wb.sheets().model().unwrap().get_cell_content_to_carry(0, r + 1, 1).unwrap());
+    assert_eq!(carried, [("1/4/27".to_string(), true), ("00123".to_string(), true)]);
+    wb.with_sheets(|s| s.sort_range(0, CellArea { row: 1, rows: 2, ..one(0, 0) }, &[SortBy { column: 0, desc: true, ..Default::default() }], false)).unwrap();
+    let mut now = [1, 2].map(|r| holds(&wb, 0, r, 0));
+    now.sort();
+    assert_eq!(now, ["00123", "1/4/27"]);
 }

@@ -13,8 +13,9 @@ use crate::sheets::is_font_name;
 use crate::xlsxparts::{parse, part_of, Node};
 use crate::SheetShows;
 
-/// The longest number format, in bytes. A longer one in a file is left out.
-pub(crate) const MAX_FORMAT: usize = 255;
+/// The longest number format, in characters. Real ones are far shorter; each number that is shown
+/// reads its format again. A longer one in a file is left out, and the import says so.
+pub(crate) const MAX_FORMAT: usize = 1_000;
 
 const LINES: [(&str, BorderStyle); 13] = [
     ("thin", BorderStyle::Thin), ("medium", BorderStyle::Medium), ("thick", BorderStyle::Thick), ("double", BorderStyle::Double),
@@ -66,7 +67,7 @@ pub(crate) fn complete(xml: Option<&[u8]>) -> Option<String> {
 
 /// Point nothing at a style that is not there: the engine takes each of these numbers for a
 /// place in a list. What does so gets the plain style.
-pub(crate) fn mend(book: &mut Workbook) {
+pub(crate) fn mend(book: &mut Workbook) -> usize {
     let s = &mut book.styles;
     if s.fonts.is_empty() { s.fonts.push(Default::default()); }
     if s.fills.is_empty() { s.fills.push(Default::default()); }
@@ -86,8 +87,11 @@ pub(crate) fn mend(book: &mut Workbook) {
         fit(&mut x.border_id, borders);
         fit(&mut x.xf_id, named);
     }
-    // As long as a format may be: each number is shown by reading its format again.
-    s.num_fmts.iter_mut().filter(|f| f.format_code.len() > MAX_FORMAT).for_each(|f| f.format_code = "general".into());
+    let mut left_out = 0;
+    for f in s.num_fmts.iter_mut().filter(|f| f.format_code.chars().count() > MAX_FORMAT) {
+        f.format_code = "general".into();
+        left_out += 1;
+    }
     s.cell_styles.iter_mut().for_each(|c| fit(&mut c.xf_id, named));
     for sheet in &mut book.worksheets {
         sheet.rows.iter_mut().for_each(|r| fit(&mut r.s, plain));
@@ -98,6 +102,7 @@ pub(crate) fn mend(book: &mut Workbook) {
             let _ = sheet.set_cell_style(row, column, 0);
         }
     }
+    left_out
 }
 
 /// Add to the styles read from a file what the reader left out.

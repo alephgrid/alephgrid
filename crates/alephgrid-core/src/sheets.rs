@@ -1093,11 +1093,11 @@ impl Sheets {
         Ok(())
     }
 
-    /// Give cells that took a date as its number the format it was shown in, unless they have a
-    /// date format of their own. Cells below each other with one format are done together.
+    /// Give cells that took a date as its number the format it was shown in. A format
+    /// that a person gave a cell stays. Cells below each other with one format are done together.
     pub(crate) fn follow_dates(&mut self, index: u32, mut dates: Vec<(u32, u32, String)>) -> Result<()> {
         let m = self.model_mut()?;
-        dates.retain(|(r, c, _)| m.get_cell_style(index, *r as i32 + 1, *c as i32 + 1).is_ok_and(|s| !is_likely_date_number_format(&s.num_fmt)));
+        dates.retain(|(r, c, _)| m.get_cell_style(index, *r as i32 + 1, *c as i32 + 1).is_ok_and(|s| s.num_fmt.eq_ignore_ascii_case("general")));
         dates.sort_unstable_by_key(|(r, c, _)| (*c, *r));
         let mut entries = 0;
         for run in dates.chunk_by(|a, b| a.1 == b.1 && a.0 + 1 == b.0 && a.2 == b.2) {
@@ -1215,13 +1215,16 @@ impl Sheets {
         let mut warnings = xlsx_part_warnings(&bytes);
         let (books, calculation) = crate::xlsxparts::outside_and_calculation(&bytes);
         let bytes = crate::xlsxparts::without_comments(&bytes)?.unwrap_or(bytes);
-        let mut workbook = unless_it_stops(|| {
+        let (mut workbook, left_out) = unless_it_stops(|| {
             let mut workbook = ironcalc::import::load_from_xlsx_bytes(&bytes, &name, "en", crate::clock::zone())
                 .map_err(|e| anyhow!("could not read xlsx: {e}"))?;
-            crate::xlsxstyles::mend(&mut workbook);
+            let left_out = crate::xlsxstyles::mend(&mut workbook);
             crate::xlsxstyles::read(&bytes, &mut workbook.styles);
-            Ok(workbook)
+            Ok((workbook, left_out))
         })?;
+        if left_out > 0 {
+            warnings.push(format!("{left_out} number format{} longer than 1,000 characters {} left out: the cells show plain numbers.", if left_out == 1 { "" } else { "s" }, if left_out == 1 { "was" } else { "were" }));
+        }
         drop(bytes);
         weblinks::drop_script_links(&mut workbook);
         // The page setup of each sheet keeps these (`xlsxpage.rs`); they are no names of cells.

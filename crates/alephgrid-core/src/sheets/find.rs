@@ -163,6 +163,16 @@ fn cut(text: String) -> String {
     }
 }
 
+/// A cell that matches a search.
+struct Hit {
+    row: u32,
+    column: u32,
+    /// What a replacement changes: the text of the editor, or what a date shows.
+    text: String,
+    /// The cell holds a date or time.
+    date: bool,
+}
+
 impl Sheets {
     /// The visible sheets with matching cells, in tab order, with their counts.
     pub fn find_all_sheets(&self, search: &SheetSearch) -> Result<Vec<SheetMatches>> {
@@ -200,7 +210,7 @@ impl Sheets {
     }
 
     /// Every matching cell of a sheet, in row then column order (0-based).
-    fn matches(&self, index: u32, search: &SheetSearch) -> Result<Vec<(u32, u32, String)>> {
+    fn matches(&self, index: u32, search: &SheetSearch) -> Result<Vec<Hit>> {
         self.check_index(index)?;
         let finder = search.finder()?;
         let m = self.model()?;
@@ -212,37 +222,40 @@ impl Sheets {
             let probe = if search.formulas { &input } else { &shown };
             if finder.hits(probe) {
                 // A date is searched as it is shown, so its shown text is what is replaced.
-                let date = matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. }) && !search.formulas
+                let date = matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. })
                     && ironcalc::base::formatter::lexer::is_likely_date_number_format(&m.get_cell_style(index, row, col).map_err(|e| anyhow!(e))?.num_fmt);
-                out.push(((row - 1) as u32, (col - 1) as u32, if date { shown } else { input }));
+                out.push(Hit { row: (row - 1) as u32, column: (col - 1) as u32, text: if date && !search.formulas { shown } else { input }, date });
             }
         }
-        out.sort_by_key(|(r, c, _)| (*r, *c));
+        out.sort_by_key(|h| (h.row, h.column));
         Ok(out)
     }
 
     /// [`Self::matches`] in the cells of `area` only, when there is one.
-    fn matches_in(&self, index: u32, search: &SheetSearch, area: Option<super::CellArea>) -> Result<Vec<(u32, u32, String)>> {
+    fn matches_in(&self, index: u32, search: &SheetSearch, area: Option<super::CellArea>) -> Result<Vec<Hit>> {
         let mut all = self.matches(index, search)?;
         if let Some(a) = area {
-            all.retain(|(r, c, _)| (a.row..a.row.saturating_add(a.rows)).contains(r) && (a.column..a.column.saturating_add(a.columns)).contains(c));
+            all.retain(|h| (a.row..a.row.saturating_add(a.rows)).contains(&h.row) && (a.column..a.column.saturating_add(a.columns)).contains(&h.column));
         }
         Ok(all)
     }
 
-    /// What to enter for `after`, which replaces `before` in a cell, and what the cell then shows.
-    /// They differ for a date: it is entered as its number, so it cannot become another day.
-    fn entered(&self, index: u32, row: u32, column: u32, before: &str, after: String) -> Result<(String, String)> {
-        let super::whatif::Held::Number(old) = self.held(index, row, column)? else { return Ok((after.clone(), after)) };
-        let code = self.number_format(index, row, column)?;
-        let Some(new) = super::times::date_in(&after, &code) else { return Ok((after.clone(), after)) };
-        let locale = ironcalc::base::locale::get_locale("en").map_err(|e| anyhow!(e))?;
-        let shows = |n: f64| ironcalc::base::formatter::format::format_number(n, &code, locale).text;
-        // What the format hides stays: the century, the time of a date, the day of a time.
-        let new = super::times::date_in(before, &code).map_or(new, |read| super::times::same_century(new, read, old));
-        let hidden = if new.fract() == 0.0 { old.fract() } else if new < 1.0 { old.floor() } else { 0.0 };
-        let new = if shows(new) == shows(new + hidden) { new + hidden } else { new };
-        Ok((new.to_string(), shows(new)))
+    /// What to enter for `after`, which replaces `before` in the cell of `hit`, and what the preview
+    /// shows for it. A date or time is entered as its number, and only when the cell then shows
+    /// exactly `after`; `None` leaves the cell as it is.
+    fn entered(&self, index: u32, hit: &Hit, after: String, formulas: bool) -> Result<Option<(String, String)>> {
+        if !hit.date {
+            return Ok(Some((after.clone(), after)));
+        }
+        let super::whatif::Held::Number(old) = self.held(index, hit.row, hit.column)? else { return Ok(None) };
+        let code = self.number_format(index, hit.row, hit.column)?;
+        let new = if formulas {
+            // The text of the editor was searched, which holds the date in full, but no day with a time.
+            super::times::date_in(&after, &code).map(|n| if n < 1.0 { old.floor() + n } else { n })
+        } else {
+            super::times::replaced(old, &hit.text, &after, &code)
+        };
+        Ok(new.map(|n| (n.to_string(), after)))
     }
 
     /// What [`Self::replace_within`] (or, without a sheet, [`Self::replace_all_sheets`]) would do.
@@ -250,17 +263,17 @@ impl Sheets {
         let finder = search.finder()?;
         let mut out = SheetReplacePreview::default();
         for s in self.list().into_iter().filter(|s| index.is_none_or(|i| i == s.index)) {
-            for (row, column, before) in self.matches_in(s.index, search, area)? {
+            for hit in self.matches_in(s.index, search, area)? {
                 out.matches += 1;
-                match finder.changed(&before, replacement) {
+                match finder.changed(&hit.text, replacement) {
                     Some(after) => {
-                        let after = self.entered(s.index, row, column, &before, after)?.1;
+                        let Some((_, after)) = self.entered(s.index, &hit, after, search.formulas)? else { continue };
                         out.cells += 1;
                         if out.sample.len() < SAMPLE {
-                            out.sample.push(SheetReplaced { sheet: s.name.clone(), row, column, before: cut(before), after: cut(after) });
+                            out.sample.push(SheetReplaced { sheet: s.name.clone(), row: hit.row, column: hit.column, before: cut(hit.text), after: cut(after) });
                         }
                     }
-                    None if before.starts_with('=') && !search.formulas => out.formulas += 1,
+                    None if hit.text.starts_with('=') && !search.formulas => out.formulas += 1,
                     None => {}
                 }
             }
@@ -273,19 +286,19 @@ impl Sheets {
     pub fn find(&self, index: u32, search: &SheetSearch, from: u64, backwards: bool, count: bool, area: Option<super::CellArea>) -> Result<FindResult> {
         let all = self.matches_in(index, search, area)?;
         let mut rows: Vec<FindHit> = Vec::new();
-        let ordered: Vec<&(u32, u32, String)> = if backwards {
-            all.iter().rev().filter(|(r, _, _)| (*r as u64) <= from).collect()
+        let ordered: Vec<&Hit> = if backwards {
+            all.iter().rev().filter(|h| (h.row as u64) <= from).collect()
         } else {
-            all.iter().filter(|(r, _, _)| (*r as u64) >= from).collect()
+            all.iter().filter(|h| (h.row as u64) >= from).collect()
         };
-        for (r, c, _) in ordered {
-            let row = *r as u64;
+        for hit in ordered {
+            let (row, column) = (hit.row as u64, hit.column);
             if rows.last().is_some_and(|h| h.row == row) {
-                rows.last_mut().unwrap().columns.push(*c);
+                rows.last_mut().unwrap().columns.push(column);
             } else if rows.len() == 2 {
                 break;
             } else {
-                rows.push(FindHit { row, columns: vec![*c] });
+                rows.push(FindHit { row, columns: vec![column] });
             }
         }
         for h in &mut rows {
@@ -311,10 +324,11 @@ impl Sheets {
         }
         let finder = search.finder()?;
         let mut inputs = Vec::new();
-        for (r, c, input) in all {
-            if let Some(next) = finder.changed(&input, replacement) {
-                let next = self.entered(index, r, c, &input, next)?.0;
-                inputs.push(SheetInput { row: r, column: c, value: next, base: None });
+        for hit in all {
+            if let Some(next) = finder.changed(&hit.text, replacement) {
+                if let Some((value, _)) = self.entered(index, &hit, next, search.formulas)? {
+                    inputs.push(SheetInput { row: hit.row, column: hit.column, value, base: None });
+                }
             }
         }
         let n = inputs.len();

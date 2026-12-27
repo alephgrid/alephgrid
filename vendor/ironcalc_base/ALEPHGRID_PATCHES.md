@@ -412,7 +412,8 @@ Regression: alephgrid-core `clock::tests`.
 - `get_cell_content_to_carry` gives what a cell holds, for another cell: a number in full, a formula, or a text
   with a flag that says so. Cut and paste, the redo of a merge and moved rows and columns no longer type the
   shown text again. In the steps for undo a text has the mark `'`, so a redo keeps it text; the step for the
-  style that follows takes the mark away.
+  style that follows takes the mark away. Nothing in Alephgrid calls `move_rows_action` or
+  `move_columns_action` yet.
 - `user_model/steps.rs`: the marks of cells use the shown text, as before.
 - `formatter/lexer.rs`: a language alone in brackets (`[$-809]`) shows nothing. It was an error. Any number of
   them is passed over in a loop.
@@ -424,7 +425,7 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 
 ## The engine's own suite (25 December 2026)
 
-Rerun with every patch above: 2786 pass, none fails, 8 ignored (as upstream).
+Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

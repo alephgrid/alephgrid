@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::{
+    cell::CellValue,
     formatter::format::{
         format_number, is_day_first_date_format, iso_date_text, number_typed, number_typed_day_first,
         typed_text_gives,
     },
     locale::get_locale,
+    test::util::new_empty_model,
 };
 
 // 4 January 2027 and 1 April 2027
@@ -133,5 +135,18 @@ fn text_that_gives_the_same_number() {
         ("January 4, 2027", JANUARY, false, false),
     ] {
         assert_eq!(typed_text_gives(text, n, day_first, en), gives, "{text}");
+    }
+}
+
+#[test]
+fn moved_rows_and_columns_keep_text() {
+    let mut model = new_empty_model();
+    model._set("A1", "13/1/27");
+    model._set("A2", "'00123");
+    model.move_rows_action(0, 1, 1, 1).unwrap();
+    model.move_columns_action(0, 1, 1, 1).unwrap();
+    for (row, text) in [(2, "13/1/27"), (1, "00123")] {
+        let value = model.get_cell_value_by_index(0, row, 2);
+        assert_eq!(value, Ok(CellValue::String(text.to_string())));
     }
 }

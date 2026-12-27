@@ -430,13 +430,37 @@ impl Workbook {
                     // A date that is not split stays what it is.
                     let whole: Vec<bool> = rows.iter().zip(area.row..).map(|(r, row)| r.len() == 1 && s.day_in(*sheet, row, area.column).is_some() && !s.typed_in(*sheet, row, area.column).starts_with('=')).collect();
                     let whole = &whole;
+                    // What a date was split into: a part that is its day stays that day, and a part that
+                    // is no date, such as the `4` of `4 Jan 2027`, does not show as one of 1900.
+                    let groups = s.undo_groups.len();
+                    let mut dates: std::collections::HashMap<u32, (String, String)> = Default::default();
+                    for (r, row) in rows.iter().zip(area.row..).filter(|(r, _)| r.len() > 1) {
+                        if s.day_in(*sheet, row, area.column).is_none() {
+                            continue;
+                        }
+                        let code = s.number_format(*sheet, row, area.column)?;
+                        if crate::sheets::times::date_in(&r[0], &code).is_none_or(|n| n < 1.0) {
+                            let plain = crate::StylePatch { num_fmt: Some("general".into()), ..Default::default() };
+                            s.set_style(*sheet, CellArea { row, column: area.column, rows: 1, columns: 1 }, &plain)?;
+                        }
+                        let day = s.held(*sheet, row, area.column)?.number().and_then(|n| ironcalc::base::formatter::dates::from_excel_date(n as i64).ok());
+                        if let Some(day) = day {
+                            dates.insert(row, (code, day.format("%Y-%m-%d").to_string()));
+                        }
+                    }
+                    let dates = &dates;
                     let inputs: Vec<SheetInput> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).flat_map(|(i, r)| (whole[i] as usize..parts).map(move |j| {
                         let v = r.get(j).cloned().unwrap_or_default();
+                        let v = match dates.get(&(area.row + i as u32)) {
+                            Some((code, day)) if !v.contains(':') && crate::sheets::times::date_in(&v, code).is_some() => day.clone(),
+                            _ => v,
+                        };
                         // A part is a value, never a formula.
                         let value = if v.starts_with('=') || v.starts_with('\'') { format!("'{v}") } else { v };
                         SheetInput { row: area.row + i as u32, column: area.column + j as u32, value, base: None }
                     })).collect();
                     s.set(*sheet, &inputs)?;
+                    s.merge_groups_since(groups);
                     s.carry_values(*sheet, *area, CellArea { columns: parts as u32, ..*area }, Along::Columns)
                 })?;
                 wb.carry_label(label, *sheet, &CellArea { columns: preview.parts, ..*area }, "split from worked-out cells") })?;

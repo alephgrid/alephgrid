@@ -262,9 +262,13 @@ review did not cover the whole code.
 - **An XLSX or ODS file that is added to a workbook with sheets keeps its dates.** `4/1/27` could come in as
   1 April, and other dates as text. The date formats now come along too; other formats still do not.
 - *Remove repeats* took 4 January and 1 April for the same date when both showed `4/1/27`.
-- *Replace* in a date works on the text that the cell shows, and the preview shows what the cell will show.
+- *Replace* in a date works on the text that the cell shows. The cell stays a date, and what it does not
+  show, such as the time or the year, stays too. If the cell could not show the new text as a date, it is
+  left as it is, and the preview does not count it.
 - A date pasted from another app is read by the format that came with it.
-- A number format of more than 255 characters in a file is left out. A very long one could stop the app.
+- A very long number format in a file could stop the app. A format of more than 1,000 characters is now
+  left out, and the import says so.
+- *Split text to columns* of a date such as `4 Jan 2027`: the `4` is a plain number, and not a date of 1900.
 - Date formats that begin with a language, such as `[$-809]dd/mm/yyyy`, show the date and no error.
 - *Replace all* could use an earlier preview. It now uses what the fields say.
 - **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an
