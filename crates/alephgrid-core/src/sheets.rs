@@ -975,7 +975,27 @@ impl Sheets {
                 debug_assert!(!self.reads_table_area(&name, &i.value), "an unrouted formula reached the sheet engine: {}", i.value);
             }
         }
+        let inputs = self.kept_as_text(index, inputs);
+        self.set_inputs(index, &inputs, &[], true)
+    }
+
+    /// [`Sheets::set`] for values that a tool worked out: a number is one in a cell for text too.
+    pub(crate) fn set_results(&mut self, index: u32, inputs: &[SheetInput]) -> Result<()> {
         self.set_inputs(index, inputs, &[], true)
+    }
+
+    /// `inputs`, where those for cells whose format is Text are text as they were typed: `007`,
+    /// `15%`, `4/1/27`, `TRUE`. Only `=` begins a formula there.
+    fn kept_as_text<'a>(&self, index: u32, inputs: &'a [SheetInput]) -> std::borrow::Cow<'a, [SheetInput]> {
+        let mut out = std::borrow::Cow::Borrowed(inputs);
+        for (k, i) in inputs.iter().enumerate() {
+            let v = i.value.as_str();
+            let other = v.starts_with(['+', '-', '#']) || reads_as_value(v) || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") || times::typed_time(v, false).is_some();
+            if other && !v.starts_with(['=', '\'']) && self.number_format(index, i.row, i.column).is_ok_and(|f| times::is_text_format(&f)) {
+                out.to_mut()[k].value = format!("'{v}");
+            }
+        }
+        out
     }
 
     /// [`Sheets::set`], except that inputs flagged in `never_formula` that IronCalc stores as
@@ -1011,7 +1031,7 @@ impl Sheets {
                 let now = if time { m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt } else { String::new() };
                 if let Some((value, format)) = time.then(|| times::typed_time(&i.value, ironcalc::base::formatter::format::is_day_first_date_format(&now))).flatten() {
                     // In a cell of text it stays text.
-                    if now != "@" {
+                    if !times::is_text_format(&now) {
                         m.set_user_input(index, row, column, &format!("{value}")).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
                         entries += 1;
                         if !ironcalc::base::formatter::lexer::is_likely_date_number_format(&now) {

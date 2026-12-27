@@ -312,7 +312,7 @@ impl Workbook {
         let inputs: Vec<SheetInput> = lines.enumerate().flat_map(|(r, line)| columns.iter().enumerate().map(move |(c, from)| input(to.row + r as u32, to.column + c as u32, line[*from].input()))).collect();
         self.mutating("sheet_advanced_filter", None, |wb| {
             wb.with_sheets(|s| {
-                s.set(to.sheet, &inputs)?;
+                s.set_results(to.sheet, &inputs)?;
                 for (c, f) in formats.iter().enumerate().filter(|(_, f)| passed > 0 && !f.is_empty() && *f != "general") {
                     s.set_style(to.sheet, CellArea { row: to.row + 1, column: to.column + c as u32, rows: passed, columns: 1 }, &StylePatch { num_fmt: Some(f.clone()), ..Default::default() })?;
                 }

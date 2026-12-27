@@ -866,7 +866,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         for f in &spec.filters {
             let col = by_name.get(f.column.as_str()).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filter_sql(col, f)?;
+            self.filter_sql(&spec.table, col, f)?;
         }
         for k in &spec.sort {
             if !by_name.contains_key(k.column.as_str()) {
@@ -885,7 +885,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let columns: Vec<String> = all.iter().filter(|c| !spec.hidden.contains(&c.name)).map(|c| ident(&c.name)).collect();
         let mut sql = format!("SELECT {}\nFROM {}", columns.join(", "), ident(&spec.table));
-        let conditions = spec.filters.iter().map(|f| filter_sql(by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
+        let conditions = spec.filters.iter().map(|f| self.filter_sql(&spec.table, by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
         if !conditions.is_empty() {
             sql.push_str(&format!("\nWHERE {}", conditions.join("\n  AND ")));
         }
@@ -946,7 +946,7 @@ impl Db<'_> {
             let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
             let mut conditions = Vec::new();
             for f in &spec.filters {
-                conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+                conditions.push(self.filter_sql(&spec.table, by_name[f.column.as_str()], f)?);
             }
             let mut order: Vec<String> = spec
                 .sort
@@ -1182,7 +1182,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let mut conditions = Vec::new();
         for f in spec.filters.iter().filter(|f| f.column != column) {
-            conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+            conditions.push(self.filter_sql(&spec.table, by_name[f.column.as_str()], f)?);
         }
         let limit = limit.clamp(1, crate::limits::MAX_COLUMN_VALUES);
         let c = ident(column);
@@ -1735,6 +1735,24 @@ pub(crate) fn value_text(col: &Column) -> String {
     }
 }
 
+impl Db<'_> {
+    /// The condition of a filter on a column of `table`. A date in it is read as one typed into
+    /// the column.
+    pub(crate) fn filter_sql(&self, table: &str, col: &Column, f: &Filter) -> Result<String> {
+        if let (Kind::Date | Kind::Datetime, Value::String(text)) = (col.kind, &f.value) {
+            let compares = matches!(f.op, FilterOp::Eq | FilterOp::Neq | FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte);
+            if compares && !text.is_empty() && !crate::sheets::times::year_first(text) {
+                let day_first = crate::analysis::shows_day_first(self.conn, table, &col.name)?;
+                // No date: nothing is equal to it, or before or after it.
+                let value = crate::sheets::times::table_date(text, day_first, true).map_or(Value::Null, Value::String);
+                return filter_sql(col, &Filter { value, ..f.clone() });
+            }
+        }
+        filter_sql(col, f)
+    }
+}
+
+/// [`Db::filter_sql`] for a list of values, which has no dates to read.
 pub(crate) fn filter_sql(col: &Column, f: &Filter) -> Result<String> {
     let c = ident(&col.name);
     let text = || match &f.value {

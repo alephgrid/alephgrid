@@ -253,8 +253,19 @@ review did not cover the whole code.
   format `d/m/yy`, `4/1/27` is now 4 January 2027. It was read as 1 April. `1/13/27` is no date there
   and stays text. When a cell with a date is opened, its text is what it shows, or `yyyy-mm-dd` if that
   would not be read back as the same date. A list rule reads its dates as the cell does. Cells with
-  another format, or none, still read month first, and there is no region setting yet. Dates in
-  formulas, such as `=DATEVALUE("4/1/27")`, are read as before.
+  another format, or none, still read month first, and there is no region setting yet. One thing is new
+  there: a date with a time after it, such as `4/1/2027 14:30`, is now a date and time. It stayed text
+  before. Dates in formulas, such as `=DATEVALUE("4/1/27")`, are read as before.
+- **A date typed or pasted into a Table is the date that was meant** (#117). `4/1/27` in a column of dates
+  was saved as a day in the year 4, and nothing said so. It is now read as in a cell: 1 April 2027, or
+  4 January if the language of the column shows the day first. `2027-01-04` is the same date everywhere.
+  Text that is no date there, such as `13/1/27`, is refused, as `abc` is in a column of numbers. The same
+  goes for dates with a time, and for changes by agents. A date typed into a filter is read the same way.
+  Dates that were saved wrong before are not changed: look for years below 100.
+- **A cell with the format Text keeps what is typed or pasted.** `007` became 7, `15%` became 0.15,
+  `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
+  phone numbers that begin with `+`. Text that begins with `=` is still a formula. A number that was in
+  the cell before it got the format stays a number until someone types in the cell.
 - **A value that goes to another cell stays what it is.** Dates and times could become another day, lose
   their seconds or become text when they were copied, cut, filled, sorted or moved to a cell with
   another format. Text such as `13/1/27` or `00123` could become a date or a number. This is also fixed

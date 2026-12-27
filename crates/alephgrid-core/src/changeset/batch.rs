@@ -757,6 +757,7 @@ impl Workbook {
                 base: None,
             })
             .collect();
+        let edits = self.typed_dates(&table, &self.columns(&table)?, &edits)?.into_owned();
         for e in edits.iter().take(SAMPLES) {
             let before: Option<String> = match e.record {
                 Some(id) if self.columns_of(&table)?.iter().any(|c| c.starts_with(&format!("{}: ", e.column))) => {

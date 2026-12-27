@@ -48,6 +48,7 @@ mod table_formulas;
 mod insertthings;
 mod labelfollow;
 mod carried;
+mod typed;
 mod carrylabels;
 mod tablekeep;
 mod everyday;

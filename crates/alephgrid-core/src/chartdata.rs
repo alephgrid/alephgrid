@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::reads::{filter_sql, Db};
+use crate::reads::Db;
 use crate::sql::ident;
 use crate::{Filter, Reader};
 
@@ -74,11 +74,11 @@ pub(crate) fn check_source(db: &Db, kind: &str, s: &crate::ChartSource) -> Resul
     }
 }
 
-fn conditions(all: &[crate::Column], table: &str, filters: &[Filter]) -> Result<Vec<String>> {
+fn conditions(db: &Db, all: &[crate::Column], table: &str, filters: &[Filter]) -> Result<Vec<String>> {
     if filters.len() > crate::reports::MAX_FILTERS {
         bail!("at most {} filters", crate::reports::MAX_FILTERS);
     }
-    filters.iter().map(|f| filter_sql(find(all, table, &f.column)?, f)).collect()
+    filters.iter().map(|f| db.filter_sql(table, find(all, table, &f.column)?, f)).collect()
 }
 
 fn find<'a>(all: &'a [crate::Column], table: &str, name: &str) -> Result<&'a crate::Column> {
@@ -108,7 +108,7 @@ fn points_sql(db: &Db, table: &str, columns: &[String], filters: &[Filter]) -> R
         "SELECT * FROM (SELECT _rf_id AS id, {} FROM ({}) t{}) WHERE {}",
         picked.join(", "),
         db.relation(table)?,
-        rows_where(conditions(&all, table, filters)?),
+        rows_where(conditions(db, &all, table, filters)?),
         whole.join(" AND ")
     ))
 }
@@ -124,7 +124,7 @@ fn values_sql(db: &Db, table: &str, value: &str, by: Option<&str>, filters: &[Fi
         "SELECT * FROM (SELECT {group} AS g, {} AS v FROM ({}) t{}) WHERE v IS NOT NULL AND isfinite(v)",
         numeric(find(&all, table, value)?)?,
         db.relation(table)?,
-        rows_where(conditions(&all, table, filters)?)
+        rows_where(conditions(db, &all, table, filters)?)
     ))
 }
 

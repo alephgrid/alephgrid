@@ -86,6 +86,41 @@ pub(crate) fn date_in(text: &str, code: &str) -> Option<f64> {
     (value.fract() == 0.0 && value >= 1.0).then_some(value)
 }
 
+/// Whether text begins with a year of four digits or more, as `2027-01-04` does. The database
+/// reads such text; it also has a word for the days before and after all others.
+pub(crate) fn year_first(text: &str) -> bool {
+    let text = text.trim();
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    digits >= 4 && text[digits..].starts_with(['-', '/']) || ["infinity", "-infinity"].iter().any(|w| text.eq_ignore_ascii_case(w))
+}
+
+/// A date typed into a Table's column, as the database reads it: `2027-04-01`, or
+/// `2027-04-01 14:30:00` where the column holds times too (`time`). It is read as in a cell of a
+/// sheet. `None` when it is no date there, or has a time that the column cannot hold.
+pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<String> {
+    if year_first(text) {
+        return Some(text.to_string());
+    }
+    let value = date_in(text.trim(), if day_first { "d/m/yyyy" } else { "general" }).filter(|n| *n >= 1.0)?;
+    let seconds = (value * 86_400.0).round() as i64;
+    let day = from_excel_date(seconds.div_euclid(86_400)).ok()?.format("%Y-%m-%d");
+    match seconds.rem_euclid(86_400) {
+        0 => Some(day.to_string()),
+        s if time => Some(format!("{day} {:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)),
+        _ => None,
+    }
+}
+
+/// Whether a number format is for text: `@`, also with a colour, a condition or words.
+pub(crate) fn is_text_format(code: &str) -> bool {
+    if !code.contains('@') {
+        return false;
+    }
+    let mut parser = Parser::new(code);
+    parser.parse();
+    matches!(parser.parts.first(), Some(ParsePart::Number(p)) if p.tokens.iter().any(|t| matches!(t, TextToken::Raw)) && !p.tokens.iter().any(|t| matches!(t, TextToken::Digit(_))))
+}
+
 /// The parts of a date or time that a cell shows, as its format has them.
 #[derive(Default, PartialEq)]
 struct Shown {

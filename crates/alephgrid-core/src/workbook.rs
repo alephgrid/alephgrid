@@ -10,6 +10,7 @@
 //! the next revision and its history entry. Reads can run on [`Reader`] connections at
 //! the same time as a change, each in its own snapshot.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, MutexGuard};
@@ -25,7 +26,7 @@ use crate::import::{self, ColumnType, FilePreview, PreviewColumn};
 use crate::limits;
 use crate::model::*;
 use crate::reads::{is_internal, Db};
-use crate::sheets::{SheetInfo, SheetInput, Sheets};
+use crate::sheets::{times, SheetInfo, SheetInput, Sheets};
 use crate::sheettables::TableSource;
 use crate::sql::{formula_to_sql, id_list, ident, lit, sanitize_table_name};
 use crate::sqlpolicy::{self, QueryParam};
@@ -1386,6 +1387,31 @@ impl Workbook {
         self.mutating("edit", Some(id), |wb| wb.edit_in_txn(id, edits))
     }
 
+    /// `edits` with the dates that were typed (`4/1/27`) as the database reads them. What is no
+    /// date stays as it is, and is refused with the other values.
+    pub(crate) fn typed_dates<'a>(&self, table: &str, columns: &[Column], edits: &'a [CellEdit]) -> Result<Cow<'a, [CellEdit]>> {
+        let mut day_first: HashMap<&str, Option<(bool, bool)>> = HashMap::new();
+        let mut out = Cow::Borrowed(edits);
+        for (i, e) in edits.iter().enumerate() {
+            let Some(text) = e.value.as_deref().filter(|v| !v.is_empty() && !times::year_first(v)) else { continue };
+            let read = match day_first.get(e.column.as_str()) {
+                Some(r) => *r,
+                None => {
+                    let r = match columns.iter().find(|c| c.name == e.column).filter(|c| matches!(c.kind, Kind::Date | Kind::Datetime)) {
+                        Some(c) => Some((crate::analysis::shows_day_first(&self.conn, table, &c.name)?, c.kind == Kind::Datetime)),
+                        None => None,
+                    };
+                    day_first.insert(&e.column, r);
+                    r
+                }
+            };
+            if let Some(date) = read.and_then(|(day_first, time)| times::table_date(text, day_first, time)) {
+                out.to_mut()[i].value = Some(date);
+            }
+        }
+        Ok(out)
+    }
+
     fn edit_in_txn(&mut self, id: u64, edits: &[CellEdit]) -> Result<EditOutcome> {
         let entry = self.shared.view(id)?;
         let m = self.db().materialize(&entry)?;
@@ -1399,6 +1425,7 @@ impl Workbook {
                 bail!("{:?} is a formula column; edit its formula instead", col.name);
             }
         }
+        let edits = &*self.typed_dates(&table, &m.columns, edits)?;
         // Where each cell goes: an existing record, or an appended row (by position).
         #[derive(Clone, Copy, PartialEq, Eq, Hash)]
         enum Target {
@@ -1459,6 +1486,10 @@ impl Workbook {
             }
             for value in values.iter().filter_map(|(_, v)| *v) {
                 crate::wire::check_exact_input(col, value).map_err(|e| anyhow!(e))?;
+                // The database would read `13/1/27` as a day of the year 13.
+                if matches!(col.kind, Kind::Date | Kind::Datetime) && !times::year_first(value) {
+                    bail!("{value:?} is not {}, which {:?} holds", crate::wire::type_words(&col.sql_type), col.name);
+                }
             }
             let texts: Vec<String> = values.iter().filter_map(|(_, v)| v.map(lit)).collect();
             if texts.is_empty() {

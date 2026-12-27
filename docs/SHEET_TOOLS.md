@@ -71,6 +71,10 @@ calculate with, shown the way you typed it. To keep the text, start with an apos
 
 A date such as `4/1/27` is read month first, as 1 April 2027. In a cell whose date format has the day
 first, such as `d/m/yy`, it is read day first, as 4 January. `2027-01-04` is the same date everywhere.
+A Table's column of dates reads them the same way: day first if the language of the column (*Column
+formats*) shows them so. It refuses text that is no date.
+
+In a cell with the format Text, what you type stays text: `007`, `15%`, `4/1/27`. Only `=` begins a formula.
 
 ## Insert and delete cells
 

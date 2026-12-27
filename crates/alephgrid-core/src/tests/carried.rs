@@ -392,7 +392,8 @@ fn numbers_go_into_cells_of_text_and_of_other_formats_as_they_are() {
             wb.with_sheets(|s| s.move_cells(0, one(0, 0), 0, (1, 0)).map(|_| ())).unwrap();
             assert_eq!(holds(&wb, 0, 1, 0), held, "{code} cut to {to:?}");
             let mut wb = start();
-            wb.with_sheets(|s| { s.set(0, &[sheet_input(1, 0, "0.1")])?; s.sort_range(0, CellArea { rows: 2, ..one(0, 0) }, &[SortBy { column: 0, ..Default::default() }], false) }).unwrap();
+            // A number, also in the cell for text: it was there before the format.
+            wb.with_sheets(|s| { s.set_results(0, &[sheet_input(1, 0, "0.1")])?; s.sort_range(0, CellArea { rows: 2, ..one(0, 0) }, &[SortBy { column: 0, ..Default::default() }], false) }).unwrap();
             assert_eq!(holds(&wb, 0, 1, 0), held, "{code} sorted with {to:?}");
             let mut wb = start();
             wb.shift_sheet_cells(0, one(0, 0), crate::CellShift::Down).unwrap();

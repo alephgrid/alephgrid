@@ -355,7 +355,7 @@ impl Workbook {
                 bail!("this data table takes too long to work out; use fewer values");
             };
             // A lock on the cells stands against making the table, not against its results later.
-            wb.with_sheets(|s| s.set(sheet, &inputs_of(&table, &values)))?;
+            wb.with_sheets(|s| s.set_results(sheet, &inputs_of(&table, &values)))?;
             table.mark = wb.data_table_mark(sheet, &table)?;
             all.tables.push(table);
             wb.put_thing(sheet, &all)
@@ -374,7 +374,7 @@ impl Workbook {
             wb.put_thing(sheet, &all)?;
             if clear {
                 let none = vec![vec![Held::Empty; area.columns as usize - 1]; area.rows as usize - 1];
-                wb.with_sheets(|s| s.set(sheet, &inputs_of(&gone, &none)))?;
+                wb.with_sheets(|s| s.set_results(sheet, &inputs_of(&gone, &none)))?;
             }
             Ok(())
         })?;
@@ -389,7 +389,7 @@ impl Workbook {
                 let Some(values) = wb.data_table_values(sheet, t, ASKED_TIME)? else {
                     bail!("the data table {} takes too long to work out; use fewer values", crate::xlsxparts::area_ref(&t.area));
                 };
-                wb.derive(|wb| wb.with_sheets(|s| s.set(sheet, &inputs_of(t, &values))))?;
+                wb.derive(|wb| wb.with_sheets(|s| s.set_results(sheet, &inputs_of(t, &values))))?;
                 t.mark = wb.data_table_mark(sheet, t)?;
                 t.stale = false;
             }
@@ -454,7 +454,7 @@ impl Workbook {
                             let inputs = { let s = self.sheets(); changed_inputs(&s, info.index, t, &values)? };
                             if !inputs.is_empty() {
                                 changed = true;
-                                self.derive(|wb| wb.with_sheets(|s| s.set(info.index, &inputs)))?;
+                                self.derive(|wb| wb.with_sheets(|s| s.set_results(info.index, &inputs)))?;
                             }
                         }
                         None => t.stale = true,

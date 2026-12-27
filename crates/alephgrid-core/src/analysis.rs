@@ -207,6 +207,13 @@ pub struct Presentation {
     #[ts(optional, as = "Option<bool>")]
     pub bold_first: bool,
 }
+/// Whether a Table's column shows its dates with the day before the month: its language does.
+pub(crate) fn shows_day_first(conn: &duckdb::Connection, table: &str, column: &str) -> Result<bool> {
+    let all: BTreeMap<String, Presentation> = read_meta(conn, PRESENTATIONS)?;
+    Ok(all.get(table).and_then(|p| p.formats.get(column)).is_some_and(|f| {
+        matches!(f.kind, DisplayKind::Date | DisplayKind::Datetime) && ["en-GB", "de-DE", "fr-FR", "hi-IN"].contains(&f.locale.as_str())
+    }))
+}
 pub(crate) fn read_meta<T: serde::de::DeserializeOwned + Default>(conn: &duckdb::Connection, key: &str) -> Result<T> {
     match storage::meta_get(conn, key)? {
         Some(s) => Ok(serde_json::from_str(&s)?),

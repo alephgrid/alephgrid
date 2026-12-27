@@ -1217,7 +1217,7 @@ impl Workbook {
                 let db = self.db();
                 expect_there(&db, table)?;
                 let (mut relation, columns) = (db.relation(table)?, db.columns(table)?);
-                let kept = self.sliced(spec)?.iter().map(|f| filter_sql(find(&columns, &f.column)?, f)).collect::<Result<Vec<_>>>()?;
+                let kept = self.sliced(spec)?.iter().map(|f| db.filter_sql(table, find(&columns, &f.column)?, f)).collect::<Result<Vec<_>>>()?;
                 if !kept.is_empty() { relation = format!("SELECT * FROM ({relation}) WHERE {}", kept.join(" AND ")); }
                 summed(&self.conn, &relation, &columns, spec)?
             }

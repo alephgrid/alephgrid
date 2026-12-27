@@ -791,10 +791,16 @@ impl Sheets {
                 if let (Some((_, f)), None, false) = (date, &formula, formats) {
                     dates.push((r, c, f.to_string()));
                 }
+                // The format the cell has after this.
+                let for_text = if formats {
+                    cell.and_then(|p| p.style.as_ref()?.num_fmt.as_deref()).is_some_and(super::times::is_text_format)
+                } else {
+                    super::times::is_text_format(&self.number_format(index, r, c)?)
+                };
                 let (value, text) = match (cell, formula) {
                     (_, Some(f)) => (f, false),
-                    // A cell for text takes the date as the text it was.
-                    (Some(p), None) if date.is_some() && !formats && self.number_format(index, r, c)? == "@" => (super::literal_text(&p.value), true),
+                    // A cell for text takes a number or a date as the text it was.
+                    (Some(p), None) if for_text && !p.value.is_empty() && !p.value.starts_with('=') => (super::literal_text(&p.value), true),
                     (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
                     (Some(p), None) if p.text => (super::literal_text(&p.value), true),
                     (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),

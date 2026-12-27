@@ -137,7 +137,7 @@ impl Sheets {
             self.model_mut()?.evaluate();
             return Ok(());
         }
-        self.set(index, inputs)
+        self.set_results(index, inputs)
     }
 
     /// Delete these rows (as they are now, in order) and work the sheets out once.

@@ -169,7 +169,7 @@ impl Workbook {
         let label = self.label_of_reads(&plan.sources)?;
         self.mutating("sheet_consolidate", None, |wb| {
             wb.with_sheets(|s| {
-                s.set(plan.to.sheet, &inputs)?;
+                s.set_results(plan.to.sheet, &inputs)?;
                 if !matches!(plan.combine, Combine::Count | Combine::Numbers) {
                     for (c, f) in formats.iter().filter(|(_, f)| !f.is_empty() && *f != "general") {
                         let area = CellArea { row: out.row + top, column: out.column + left + *c as u32, rows: rows as u32, columns: 1 };
