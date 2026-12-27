@@ -340,11 +340,15 @@ enum Held {
     Text,
 }
 
-fn typed_number(text: &str) -> Option<f64> {
-    if let Some((time, _)) = crate::sheets::times::typed_time(text) {
+/// The number that `text` makes when it is typed; `day_first` as the cell's date format has it.
+fn typed_number(text: &str, day_first: bool) -> Option<f64> {
+    if let Some((time, _)) = crate::sheets::times::typed_time(text, day_first) {
         return Some(time);
     }
     let locale = ironcalc::base::locale::get_locale("en").ok()?;
+    if day_first {
+        return ironcalc::base::formatter::format::number_typed_day_first(text, locale);
+    }
     ironcalc::base::formatter::format::number_typed(text, locale)
 }
 
@@ -383,7 +387,7 @@ impl SheetValidation {
 
     /// Why typed text is refused, if it is; `list` holds the allowed values of a list rule.
     /// Formulas and empty cells are not checked, and rules by formula are not looked at here.
-    fn refuses(&self, typed: &str, list: &[String]) -> Option<String> {
+    fn refuses(&self, typed: &str, list: &[String], day_first: bool) -> Option<String> {
         if typed.is_empty() || typed.starts_with('=') {
             return None;
         }
@@ -391,7 +395,7 @@ impl SheetValidation {
         if let Some(text) = typed.strip_prefix('\'') {
             return self.breaks(&Held::Text, text, list);
         }
-        match typed_number(typed) {
+        match typed_number(typed, day_first) {
             Some(n) => self.breaks(&Held::Number(n), typed, list),
             None => self.breaks(&Held::Text, typed, list),
         }
@@ -423,7 +427,7 @@ impl SheetValidation {
             (RuleKind::Time, _) => "a time of day, such as 14:30".into(),
             (RuleKind::List, _) if self.several && shown.split(',').all(|one| list.iter().any(|v| v == one.trim())) => return None,
             (RuleKind::List, _) => {
-                let same = |v: &String| v == shown || matches!(held, Held::Number(n) if typed_number(v) == Some(*n));
+                let same = |v: &String| v == shown || matches!(held, Held::Number(n) if typed_number(v, false) == Some(*n));
                 if list.iter().any(same) {
                     return None;
                 }
@@ -636,6 +640,12 @@ type Lists = Vec<Vec<String>>;
 type Unmet = std::collections::HashSet<(usize, u32, u32)>;
 
 impl Sheets {
+    /// Whether the date format of a cell has the day before the month, so typed dates are read so.
+    fn day_first(&self, sheet: u32, row: u32, column: u32) -> bool {
+        let style = self.model().ok().and_then(|m| m.get_cell_style(sheet, row as i32 + 1, column as i32 + 1).ok());
+        style.is_some_and(|s| ironcalc::base::formatter::format::is_day_first_date_format(&s.num_fmt))
+    }
+
     /// Which cells break the rules by formula. `typed` are values not entered yet: they are put
     /// in a copy, and the formulas read them there. Other formulas give the results they have.
     fn unmet(&self, index: u32, rules: &[SheetValidation], cells: &[(u32, u32)], typed: &[&SheetInput]) -> Result<Unmet> {
@@ -873,7 +883,7 @@ impl Workbook {
                 bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(&i.value));
             }
             for (v, list) in rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, i.row, i.column)) {
-                if let Some(why) = v.refuses(&i.value, list) {
+                if let Some(why) = v.refuses(&i.value, list, self.sheets().day_first(sheet, i.row, i.column)) {
                     bail!("{}{}: {why}", column_name(i.column), i.row + 1);
                 }
             }
@@ -903,7 +913,7 @@ impl Reader {
         let input = SheetInput { row, column, value: value.to_string(), base: None };
         let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[&input])?;
         Ok(rules.iter().zip(&lists).enumerate().find_map(|(n, (v, list))| {
-            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(value, list)? };
+            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(value, list, self.sheets().day_first(sheet, row, column))? };
             // A rule that only marks says nothing when a value is entered.
             let alert = match (v.alert, v.warn) { (Some(a), _) => a, (None, false) => AlertStyle::Stop, (None, true) => return None };
             Some(RuleAnswer { alert, why, title: v.title.clone().filter(|t| !t.trim().is_empty()) })

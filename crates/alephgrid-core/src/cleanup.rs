@@ -194,7 +194,7 @@ impl Sheets {
                     Some(from) if *from == i => continue,
                     Some(from) => {
                         let v = &rows[*from][j];
-                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else { v.clone() }
+                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else { self.model()?.get_cell_content_to_carry(sheet, (area.row + *from as u32) as i32 + 1, column as i32 + 1).unwrap_or_default() }
                     }
                 };
                 if value != *had {

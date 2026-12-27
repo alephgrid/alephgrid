@@ -70,6 +70,24 @@ fn sheet_validation_refuses_bad_inputs() {
     assert!(t.wb.set_sheet_rules(0, bad).is_err());
 }
 
+/// #117: a rule reads a date as the cell will: day first in a day-first date format.
+#[test]
+fn sheet_validation_reads_dates_as_the_cell_does() {
+    use crate::sheets::{CellArea, StylePatch};
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| {
+        s.create("S")?;
+        s.set_style(0, CellArea { row: 0, column: 0, rows: 1, columns: 1 }, &StylePatch { num_fmt: Some("d/m/yy".into()), ..Default::default() })
+    }).unwrap();
+    // January 2027 only.
+    let area = CellArea { row: 0, column: 0, rows: 2, columns: 1 };
+    let rule = serde_json::from_value(serde_json::json!({ "area": area, "kind": "date", "min": 46388, "max": 46418 })).unwrap();
+    t.wb.set_sheet_rules(0, crate::sheetrules::SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+    let ok = |row, text: &str| t.wb.check_sheet_inputs(0, &[sheet_input(row, 0, text)]).is_ok();
+    assert!(ok(0, "4/1/27") && ok(0, "31/1/27") && !ok(0, "1/4/27") && !ok(0, "1/13/27"), "day first");
+    assert!(!ok(1, "4/1/27") && ok(1, "1/4/27") && ok(1, "1/13/27"), "month first");
+}
+
 /// S.11: adding a comment is a change in the workbook's history.
 #[test]
 fn comments_are_in_the_history() {

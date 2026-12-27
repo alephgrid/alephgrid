@@ -1,0 +1,113 @@
+#![allow(clippy::unwrap_used)]
+
+use crate::{
+    formatter::format::{
+        format_number, is_day_first_date_format, iso_date_text, number_typed, number_typed_day_first,
+    },
+    locale::get_locale,
+};
+
+// 4 January 2027 and 1 April 2027
+const JANUARY: f64 = 46391.0;
+const APRIL: f64 = 46478.0;
+
+#[test]
+fn formats_with_the_day_before_the_month() {
+    for format in [
+        "d/m/yy",
+        "dd/mm/yyyy",
+        "DD/MM/YYYY",
+        "dd\\/mm\\/yyyy",
+        "d.m.yyyy",
+        "dd-mm-yy",
+        "dd-mmm-yy",
+        "d mmmm yyyy",
+        "d mmm",
+        "[$-809]dd/mm/yyyy",
+        "[$-809]dddd, d mmmm yyyy",
+        "[Red]d/m/yy",
+        "\"on \"d/m/yy",
+        "\"mm \"d/m/yy",
+        "dd/mm/yyyy hh:mm",
+        "d/m/yy h:mm AM/PM",
+        "d/m/yy;@",
+    ] {
+        assert!(is_day_first_date_format(format), "{format}");
+    }
+}
+
+#[test]
+fn other_formats() {
+    for format in [
+        "general",
+        "General",
+        "",
+        "@",
+        "0.00",
+        "#,##0",
+        "m/d/yy",
+        "mm/dd/yyyy",
+        "mmm d, yyyy",
+        "dddd, mmmm d, yyyy",
+        "\"d \"m/d/yy",
+        "[$-409]m/d/yy h:mm AM/PM",
+        "yyyy-mm-dd",
+        "yyyy/m/d",
+        "yyyy-mm-dd hh:mm",
+        "d",
+        "dd",
+        "dddd",
+        "ddd mmm",
+        "mmm yyyy",
+        "mmmm",
+        "yyyy",
+        "hh:mm",
+        "d hh:mm",
+        "[h]:mm:ss",
+    ] {
+        assert!(!is_day_first_date_format(format), "{format}");
+    }
+}
+
+#[test]
+fn typed_dates_with_the_day_first() {
+    let en = get_locale("en").unwrap();
+    let day_first = |text: &str| number_typed_day_first(text, en);
+    for text in [
+        "4/1/27", "04/01/2027", "4-1-2027", "04.01.2027", "2027-01-04", "2027/1/4", "2027-1-4",
+        "4-Jan-2027", "Jan-4-2027",
+    ] {
+        assert_eq!(day_first(text), Some(JANUARY), "{text}");
+    }
+    assert_eq!(day_first("13/1/27"), Some(JANUARY + 9.0));
+    for text in ["1/13/27", "31/2/27", "4/1", "4/1/277", "Jan 4, 2027", "4 Jan 2027", "a/b/c"] {
+        assert_eq!(day_first(text), None, "{text}");
+    }
+    // What is no date is read as before.
+    for text in ["12", "-1E-5", "1,234.5", "$5", "12%"] {
+        assert!(day_first(text).is_some(), "{text}");
+        assert_eq!(day_first(text), number_typed(text, en), "{text}");
+    }
+    assert_eq!(number_typed("4/1/27", en), Some(APRIL));
+    assert_eq!(number_typed("04.01.2027", en), Some(APRIL));
+    assert_eq!(number_typed("13/1/27", en), None);
+}
+
+#[test]
+fn dates_as_iso_text() {
+    assert_eq!(iso_date_text(JANUARY).unwrap(), "2027-01-04");
+    assert_eq!(iso_date_text(JANUARY + 0.5).unwrap(), "2027-01-04 12:00");
+    let almost = JANUARY + 0.999_999_99;
+    assert_eq!(iso_date_text(almost).unwrap(), "2027-01-05");
+    assert_eq!(iso_date_text(-3.0), None);
+}
+
+#[test]
+fn a_language_in_brackets_shows_nothing() {
+    let en = get_locale("en").unwrap();
+    let shown = |format: &str| format_number(JANUARY, format, en).text;
+    assert_eq!(shown("[$-809]dd/mm/yyyy"), "04/01/2027");
+    assert_eq!(shown("[$-en-GB]d mmm yyyy"), "4 Jan 2027");
+    assert_eq!(shown("[$€-407]0"), "€46391");
+    assert_eq!(shown("[$-809"), "#VALUE!");
+}

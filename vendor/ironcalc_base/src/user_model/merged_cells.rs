@@ -130,7 +130,7 @@ impl UserModel<'_> {
         if !anchor_had_content && anchor_has_content {
             let new_value =
                 self.model
-                    .get_localized_cell_content(sheet, range.row, range.column)?;
+                    .cell_content(sheet, range.row, range.column, crate::model::DateText::Serial)?;
             diff_list.push(Diff::SetCellValue {
                 sheet,
                 row: range.row,

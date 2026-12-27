@@ -815,6 +815,17 @@ fn parse_year(year_str: &str) -> Result<(i32, String), String> {
 // NOTE 2: In some engines "2/3" is implemented ad "2/March of the present year"
 // NOTE 3: I did not implement the "short date"
 pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), String> {
+    let day_first = locale.dates.date_formats.short.starts_with('d');
+    parse_date_in_order(value, locale, day_first)
+}
+
+/// [`parse_date`] with the order of day and month given. The year may always stand first, and a
+/// month written as a name is the month wherever it stands.
+fn parse_date_in_order(
+    value: &str,
+    locale: &Locale,
+    day_first: bool,
+) -> Result<(i32, String), String> {
     let separator = if value.contains('/') {
         '/'
     } else if value.contains('-') {
@@ -827,7 +838,11 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
 
     let parts: Vec<&str> = value.split(separator).collect();
     let mut is_iso_date = false;
-    let mut day_first = true;
+    let day_first = day_first
+        && !value
+            .split(separator)
+            .next()
+            .is_some_and(|p| p.starts_with(char::is_alphabetic));
     let (day_str, month_str, year_str) = if parts.len() == 3 {
         if parts[0].len() == 4 {
             // ISO date  yyyy-mm-dd
@@ -841,11 +856,9 @@ pub(crate) fn parse_date(value: &str, locale: &Locale) -> Result<(i32, String), 
             (parts[2], parts[1], parts[0])
         } else {
             //  localized date dd-mm-yyyy or mm-dd-yyyy
-            // TODO: A bit hacky, but works for now
-            if locale.dates.date_formats.short.starts_with('d') {
+            if day_first {
                 (parts[0], parts[1], parts[2])
             } else {
-                day_first = false;
                 (parts[1], parts[0], parts[2])
             }
         }
@@ -891,6 +904,88 @@ pub fn number_typed(text: &str, locale: &Locale) -> Option<f64> {
         currencies.push(own);
     }
     parse_formatted_number(text, &currencies, locale).ok().map(|(v, _)| v)
+}
+
+/// The number that text typed into a cell of a day-first date format makes, if it makes one:
+/// see [`is_day_first_date_format`].
+pub fn number_typed_day_first(text: &str, locale: &Locale) -> Option<f64> {
+    match day_first_date(text, locale) {
+        Some(date) => Some(date),
+        // Month first it would be a date, so here it is none.
+        None if parse_date(text, locale).is_ok() => None,
+        None => number_typed(text, locale),
+    }
+}
+
+/// The date `text` is when the day is read before the month.
+pub(crate) fn day_first_date(text: &str, locale: &Locale) -> Option<f64> {
+    parse_date_in_order(text, locale, true).ok().map(|(n, _)| f64::from(n))
+}
+
+/// Whether text has three parts, as a date has. Only such text depends on the order of day and month.
+pub(crate) fn three_parts(text: &str) -> bool {
+    ['/', '-', '.'].iter().any(|s| text.split(*s).count() == 3)
+}
+
+/// Whether a number format is a date with the day of the month before the month, such as
+/// `d/m/yy`, `dd.mm.yyyy hh:mm` or `[$-809]dddd, d mmmm yyyy`. The section for positive numbers
+/// decides. The name of a weekday is no day of the month, and `mm` after an hour is minutes.
+pub fn is_day_first_date_format(format: &str) -> bool {
+    let mut parser = Parser::new(format);
+    parser.parse();
+    let Some(ParsePart::Date(date)) = parser.parts.first() else {
+        return false;
+    };
+    let at = |is: fn(&TextToken) -> bool| date.tokens.iter().position(is);
+    let day = at(|t| matches!(t, TextToken::Day | TextToken::DayPadded));
+    let month = at(|t| {
+        matches!(
+            t,
+            TextToken::Month
+                | TextToken::MonthPadded
+                | TextToken::MonthNameShort
+                | TextToken::MonthName
+                | TextToken::MonthLetter
+        )
+    });
+    matches!((day, month), (Some(d), Some(m)) if d < m)
+}
+
+/// Whether a number format shows a day, a month or a year, and not only a time.
+pub(crate) fn shows_a_day(format: &str) -> bool {
+    let mut parser = Parser::new(format);
+    parser.parse();
+    parser.parts.iter().any(|part| {
+        matches!(part, ParsePart::Date(date) if date.tokens.iter().any(|t| matches!(
+            t,
+            TextToken::Day
+                | TextToken::DayPadded
+                | TextToken::DayName
+                | TextToken::DayNameShort
+                | TextToken::Month
+                | TextToken::MonthPadded
+                | TextToken::MonthNameShort
+                | TextToken::MonthName
+                | TextToken::MonthLetter
+                | TextToken::YearShort
+                | TextToken::Year
+        )))
+    })
+}
+
+/// A date as `yyyy-mm-dd`, with its time after it when it has one: read the same in every cell.
+pub(crate) fn iso_date_text(value: f64) -> Option<String> {
+    let seconds = (value * 86_400.0).round() as i64;
+    let day = from_excel_date(seconds.div_euclid(86_400)).ok()?.format("%Y-%m-%d");
+    let (h, m, s) = match seconds.rem_euclid(86_400) {
+        0 => return Some(day.to_string()),
+        t => (t / 3600, t / 60 % 60, t % 60),
+    };
+    Some(if s == 0 {
+        format!("{day} {h:02}:{m:02}")
+    } else {
+        format!("{day} {h:02}:{m:02}:{s:02}")
+    })
 }
 
 pub(crate) fn parse_formatted_number(

@@ -249,6 +249,14 @@ review did not cover the whole code.
 - XLSX files without some style lists open. A file that cannot be read is refused in words.
 - XLSX files with very many cell formats no longer take long to open.
 - Times that a formula works out, such as `=TIME(0,13,0)`, no longer show one minute early.
+- **A date typed into a cell with a day-first date format is read day first** (#117). In a cell with the
+  format `d/m/yy`, `4/1/27` is now 4 January 2027. It was read as 1 April. `1/13/27` is no date there
+  and stays text. Copying, sorting, filling and moving keep the date when the cells have different date
+  formats. When such a cell is opened, its text is what it shows, or `yyyy-mm-dd` if that would not be
+  read back as the same date. Cells with another format, or none, still read month first, and there is
+  no region setting yet. Dates in formulas, such as `=DATEVALUE("4/1/27")`, and in imported files are
+  read as before.
+- Date formats that begin with a language, such as `[$-809]dd/mm/yyyy`, show the date and no error.
 - *Replace all* could use an earlier preview. It now uses what the fields say.
 - **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an
   import or a deleted table, Undo took back an older change instead, without a word. Now it says why

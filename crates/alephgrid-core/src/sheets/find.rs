@@ -479,7 +479,7 @@ impl Sheets {
                     .map(|dc| {
                         let column = (body.column + dc) as i32 + 1;
                         let text = matches!(m.get_cell_type(index, row, column), Ok(CellType::Text));
-                        let input = m.get_cell_content(index, row, column).unwrap_or_default();
+                        let input = m.get_cell_content_to_carry(index, row, column).unwrap_or_default();
                         let text = text && !input.is_empty() && !input.starts_with('=');
                         (input, text)
                     })

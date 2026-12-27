@@ -358,7 +358,17 @@ impl Lexer {
                             //  * hex LCID (old format)
                             //      Like [$$-409] (=1033 for en-US) or
                             //           [$$-40C] (=1036 for fr-FR)
+                            //  * a locale alone, like [$-409] or [$-en-GB]: nothing to show
                             self.read_next_char();
+                            if self.peek_char() == Some('-') {
+                                while let Some(c) = self.read_next_char() {
+                                    if c == ']' {
+                                        return self.next_token();
+                                    }
+                                }
+                                self.set_error("Failed to parse locale");
+                                return Token::ILLEGAL;
+                            }
                             if let Some(currency) = self.read_next_char() {
                                 // ignore the locale part for now, just check if it ends with ']'
                                 if Some('-') == self.peek_char() {

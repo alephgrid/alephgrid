@@ -116,3 +116,30 @@ test("gridlines and headings are hidden for the sheet, and stay so", async ({ pa
   await expect.poll(() => ws.call("sheet_shows", { sheet })).toEqual({ gridlines: false, headings: true });
   ws.close();
 });
+
+test("a date typed into a day-first cell is read day first, and stays when it is entered again", async ({ page }) => {
+  const { ws, sheet } = await setUp(page);
+  await ws.call("sheet_style", { sheet, area: { row: 2, column: 0, rows: 1, columns: 1 }, style: { num_fmt: "d/m/yy" } });
+  await ws.call("sheet_set", { sheet, inputs: [{ row: 2, column: 1, value: "=TEXT(A3,\"yyyy-mm-dd\")" }] });
+  const cells = async () => ((await ws.call("sheet_fetch", { sheet, row_start: 2, row_count: 1, column_count: 2 })).rows[0] ?? []).map((c: [string] | null) => c?.[0]);
+  await goToCell(page, "A3");
+  await page.keyboard.type("4/1/27");
+  await page.keyboard.press("Enter");
+  await expect.poll(cells).toEqual(["4/1/27", "2027-01-04"]);
+  await goToCell(page, "A3");
+  await expect(page.getByRole("gridcell", { name: "A3: 4/1/27" })).toBeVisible();
+  await page.keyboard.press("F2");
+  await expect(page.locator(".grid-editor")).toHaveValue("4/1/27");
+  // Changed and changed back, so that the text is sent.
+  await page.keyboard.type("8");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("Enter");
+  await goToCell(page, "A3");
+  await page.keyboard.press("F2");
+  await page.keyboard.press("End");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.type("8");
+  await page.keyboard.press("Enter");
+  await expect.poll(cells).toEqual(["4/1/28", "2028-01-04"]);
+  ws.close();
+});

@@ -510,7 +510,7 @@ impl<'a> UserModel<'a> {
                     None | Some(Cell::EmptyCell { .. }) => String::new(),
                     // What a formula beside it put there is not the cell's own content.
                     Some(Cell::SpillCell { .. }) => String::new(),
-                    Some(_) => same(self.get_cell_content(sheet, cell.row, cell.column).unwrap_or_default()),
+                    Some(_) => same(self.model.cell_content(sheet, cell.row, cell.column, crate::model::DateText::Shown).unwrap_or_default()),
                 };
                 fnv(&[&style.to_le_bytes(), text.as_bytes()])
             })

@@ -27,7 +27,10 @@ use crate::{
         utils::{self, is_valid_column_number, is_valid_identifier, is_valid_row},
     },
     formatter::{
-        format::{format_number, parse_formatted_number},
+        format::{
+            day_first_date, format_number, is_day_first_date_format, iso_date_text, parse_date,
+            parse_formatted_number, shows_a_day, three_parts,
+        },
         lexer::is_likely_date_number_format,
     },
     implicit_intersection::implicit_intersection,
@@ -69,6 +72,19 @@ pub fn get_milliseconds_since_epoch() -> i64 {
 pub fn get_milliseconds_since_epoch() -> i64 {
     use js_sys::Date;
     Date::now() as i64
+}
+
+/// How [`Model::cell_content`] writes the number of a cell that is shown as a date
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DateText {
+    /// As the cell shows it
+    Shown,
+    /// As the cell shows it, if the same cell reads that back; `yyyy-mm-dd` if not
+    Typed,
+    /// As `yyyy-mm-dd`, which every cell reads the same way
+    Iso,
+    /// As the plain number, for a cell that gets the format too
+    Serial,
 }
 
 // The structure of a cell.
@@ -2806,6 +2822,24 @@ impl<'a> Model<'a> {
                     currencies.push(currency);
                 }
 
+                // In a cell whose date format has the day before the month, so has the text
+                if three_parts(&value)
+                    && is_day_first_date_format(
+                        &self.workbook.styles.get_style(new_style_index)?.num_fmt,
+                    )
+                {
+                    if let Some(v) = day_first_date(&value, self.locale) {
+                        let worksheet = self.workbook.worksheet_mut(sheet)?;
+                        worksheet.set_cell_with_number(row, column, v, new_style_index)?;
+                        return Ok(());
+                    }
+                    // Month first it would be a date. Here it is none, and stays text
+                    if parse_date(&value, self.locale).is_ok() {
+                        self.set_cell_with_string(sheet, row, column, &value, new_style_index)?;
+                        return Ok(());
+                    }
+                }
+
                 //  We try to parse as number
                 if let Ok((v, number_format)) =
                     parse_formatted_number(&value, &currencies, self.locale)
@@ -3304,11 +3338,35 @@ impl<'a> Model<'a> {
     /// Returns an error if there is no worksheet
     /// If the cell has quote prefix style it adds a ' at the beginning of the value
     /// If the cell is date formatted it tries to format it as date
+    ///
+    /// Entered again in the same cell, the text gives the same date: a cell whose format has the
+    /// day before the month gives `yyyy-mm-dd` when what it shows would not be read back.
     pub fn get_localized_cell_content(
         &self,
         sheet: u32,
         row: i32,
         column: i32,
+    ) -> Result<String, String> {
+        self.cell_content(sheet, row, column, DateText::Typed)
+    }
+
+    /// The content of a cell, to be entered in another one: a date is `yyyy-mm-dd`, with its
+    /// time if it has one, because the formats of the two cells may read `4/1/27` differently.
+    pub fn get_cell_content_to_carry(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<String, String> {
+        self.cell_content(sheet, row, column, DateText::Iso)
+    }
+
+    pub(crate) fn cell_content(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        dates: DateText,
     ) -> Result<String, String> {
         let worksheet = self.workbook.worksheet(sheet)?;
         let cell = match worksheet.cell(row, column) {
@@ -3346,6 +3404,24 @@ impl<'a> Model<'a> {
                         let value = cell.value(&self.workbook.shared_strings, self.language);
                         if let CellValue::Number(n) = value {
                             let formatted = format_number(n, &style.num_fmt, self.locale);
+                            let other = match dates {
+                                DateText::Shown => false,
+                                DateText::Typed => {
+                                    is_day_first_date_format(&style.num_fmt)
+                                        && day_first_date(&formatted.text, self.locale) != Some(n)
+                                }
+                                DateText::Iso | DateText::Serial => shows_a_day(&style.num_fmt),
+                            };
+                            if other {
+                                let iso = (dates != DateText::Serial).then(|| iso_date_text(n));
+                                return Ok(iso.flatten().unwrap_or_else(|| {
+                                    cell.get_localized_text(
+                                        &self.workbook.shared_strings,
+                                        self.locale,
+                                        self.language,
+                                    )
+                                }));
+                            }
                             if formatted.error.is_none() {
                                 return Ok(formatted.text);
                             }

@@ -396,7 +396,7 @@ impl Sheets {
                     // Spilled values belong to their anchor formula, which is copied instead.
                     Some(Cell::SpillCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false },
                     Some(cell) => {
-                        let input = m.get_cell_content(index, r, c).map_err(|e| anyhow!(e))?;
+                        let input = m.get_cell_content_to_carry(index, r, c).map_err(|e| anyhow!(e))?;
                         let is_text = matches!(cell, Cell::SharedString { .. });
                         let value = m.get_model().get_cell_value_by_index(index, r, c).map_err(|e| anyhow!(e))?;
                         let (value, value_is_text) = match value {

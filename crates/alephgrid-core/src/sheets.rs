@@ -1007,8 +1007,9 @@ impl Sheets {
         let result = (|| -> Result<()> {
             for (k, i) in inputs.iter().enumerate() {
                 let (row, column) = (i.row as i32 + 1, i.column as i32 + 1);
-                if let Some((value, format)) = (typed || never_formula.get(k) == Some(&true)).then(|| times::typed_time(&i.value)).flatten() {
-                    let now = m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt;
+                let time = (typed || never_formula.get(k) == Some(&true)) && i.value.contains(':');
+                let now = if time { m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt } else { String::new() };
+                if let Some((value, format)) = time.then(|| times::typed_time(&i.value, ironcalc::base::formatter::format::is_day_first_date_format(&now))).flatten() {
                     // In a cell of text it stays text.
                     if now != "@" {
                         m.set_user_input(index, row, column, &format!("{value}")).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
