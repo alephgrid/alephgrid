@@ -1,6 +1,7 @@
 use chrono::Datelike;
 
 use crate::{
+    formula_rule::typed_time,
     locale::Locale,
     number_format::{parse_finite_number, to_precision},
 };
@@ -929,7 +930,8 @@ pub(crate) fn three_parts(text: &str) -> bool {
 
 /// Whether a number format is a date with the day of the month before the month, such as
 /// `d/m/yy`, `dd.mm.yyyy hh:mm` or `[$-809]dddd, d mmmm yyyy`. The section for positive numbers
-/// decides. The name of a weekday is no day of the month, and `mm` after an hour is minutes.
+/// decides. The name of a weekday is no day of the month, `mm` after an hour is minutes, and a
+/// format that begins with the year (`yyyy-dd-mm`) is none of these.
 pub fn is_day_first_date_format(format: &str) -> bool {
     let mut parser = Parser::new(format);
     parser.parse();
@@ -948,7 +950,8 @@ pub fn is_day_first_date_format(format: &str) -> bool {
                 | TextToken::MonthLetter
         )
     });
-    matches!((day, month), (Some(d), Some(m)) if d < m)
+    let year = at(|t| matches!(t, TextToken::Year | TextToken::YearShort));
+    matches!((day, month), (Some(d), Some(m)) if d < m && year.is_none_or(|y| d < y))
 }
 
 /// Whether a number format shows a day, a month or a year, and not only a time.
@@ -971,6 +974,28 @@ pub(crate) fn shows_a_day(format: &str) -> bool {
                 | TextToken::Year
         )))
     })
+}
+
+/// Whether `text`, typed into a cell of a date format, gives the number `n`: a date, or a date and a
+/// time of day.
+pub(crate) fn typed_text_gives(text: &str, n: f64, day_first: bool, locale: &Locale) -> bool {
+    let (date, time) = match text.split_once(' ') {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let day = if day_first {
+        day_first_date(date, locale)
+    } else {
+        parse_date(date, locale).ok().map(|(n, _)| f64::from(n))
+    };
+    let of_day = match time {
+        None => Some(0.0),
+        // With points, a date before a time is read day first only
+        Some(_) if !day_first && !date.contains(['-', '/']) => None,
+        Some(t) if t.contains(':') && !t.contains('.') => typed_time(t),
+        Some(_) => None,
+    };
+    matches!((day, of_day), (Some(d), Some(t)) if (d + t - n).abs() < 1e-9)
 }
 
 /// A date as `yyyy-mm-dd`, with its time after it when it has one: read the same in every cell.

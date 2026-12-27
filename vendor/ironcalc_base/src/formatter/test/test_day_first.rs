@@ -3,6 +3,7 @@
 use crate::{
     formatter::format::{
         format_number, is_day_first_date_format, iso_date_text, number_typed, number_typed_day_first,
+        typed_text_gives,
     },
     locale::get_locale,
 };
@@ -54,6 +55,8 @@ fn other_formats() {
         "yyyy-mm-dd",
         "yyyy/m/d",
         "yyyy-mm-dd hh:mm",
+        "yyyy-dd-mm",
+        "yy/d/m",
         "d",
         "dd",
         "dddd",
@@ -110,4 +113,25 @@ fn a_language_in_brackets_shows_nothing() {
     assert_eq!(shown("[$-en-GB]d mmm yyyy"), "4 Jan 2027");
     assert_eq!(shown("[$€-407]0"), "€46391");
     assert_eq!(shown("[$-809"), "#VALUE!");
+    // As many as a file may hold: they are passed over one after the other
+    let many = format!("{}dd/mm/yyyy", "[$-1]".repeat(200_000));
+    assert_eq!(shown(&many), "04/01/2027");
+    assert!(is_day_first_date_format(&many));
+}
+
+#[test]
+fn text_that_gives_the_same_number() {
+    let en = get_locale("en").unwrap();
+    for (text, n, day_first, gives) in [
+        ("4/1/27", JANUARY, true, true),
+        ("4/1/27", JANUARY, false, false),
+        ("1/4/27", JANUARY, false, true),
+        ("1/4/27", JANUARY + 0.5, false, false),
+        ("1/4/27 12:00 PM", JANUARY + 0.5, false, true),
+        ("04.01.2027 12:00", JANUARY + 0.5, true, true),
+        ("01.04.2027 12:00", JANUARY + 0.5, false, false),
+        ("January 4, 2027", JANUARY, false, false),
+    ] {
+        assert_eq!(typed_text_gives(text, n, day_first, en), gives, "{text}");
+    }
 }

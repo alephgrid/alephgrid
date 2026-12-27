@@ -206,11 +206,15 @@ impl Sheets {
         let m = self.model()?;
         let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         let mut out = Vec::new();
-        for (row, col, _) in ws.sheet_data.cells() {
+        for (row, col, cell) in ws.sheet_data.cells() {
             let input = self.seen_content(index, row, col);
-            let probe = if search.formulas { input.clone() } else { m.get_formatted_cell_value(index, row, col).unwrap_or_default() };
-            if finder.hits(&probe) {
-                out.push(((row - 1) as u32, (col - 1) as u32, input));
+            let shown = m.get_formatted_cell_value(index, row, col).unwrap_or_default();
+            let probe = if search.formulas { &input } else { &shown };
+            if finder.hits(probe) {
+                // A date is searched as it is shown, so its shown text is what is replaced.
+                let date = matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. }) && !search.formulas
+                    && ironcalc::base::formatter::lexer::is_likely_date_number_format(&m.get_cell_style(index, row, col).map_err(|e| anyhow!(e))?.num_fmt);
+                out.push(((row - 1) as u32, (col - 1) as u32, if date { shown } else { input }));
             }
         }
         out.sort_by_key(|(r, c, _)| (*r, *c));
@@ -226,6 +230,21 @@ impl Sheets {
         Ok(all)
     }
 
+    /// What to enter for `after`, which replaces `before` in a cell, and what the cell then shows.
+    /// They differ for a date: it is entered as its number, so it cannot become another day.
+    fn entered(&self, index: u32, row: u32, column: u32, before: &str, after: String) -> Result<(String, String)> {
+        let super::whatif::Held::Number(old) = self.held(index, row, column)? else { return Ok((after.clone(), after)) };
+        let code = self.number_format(index, row, column)?;
+        let Some(new) = super::times::date_in(&after, &code) else { return Ok((after.clone(), after)) };
+        let locale = ironcalc::base::locale::get_locale("en").map_err(|e| anyhow!(e))?;
+        let shows = |n: f64| ironcalc::base::formatter::format::format_number(n, &code, locale).text;
+        // What the format hides stays: the century, the time of a date, the day of a time.
+        let new = super::times::date_in(before, &code).map_or(new, |read| super::times::same_century(new, read, old));
+        let hidden = if new.fract() == 0.0 { old.fract() } else if new < 1.0 { old.floor() } else { 0.0 };
+        let new = if shows(new) == shows(new + hidden) { new + hidden } else { new };
+        Ok((new.to_string(), shows(new)))
+    }
+
     /// What [`Self::replace_within`] (or, without a sheet, [`Self::replace_all_sheets`]) would do.
     pub fn replace_preview(&self, index: Option<u32>, search: &SheetSearch, replacement: &str, area: Option<super::CellArea>) -> Result<SheetReplacePreview> {
         let finder = search.finder()?;
@@ -235,6 +254,7 @@ impl Sheets {
                 out.matches += 1;
                 match finder.changed(&before, replacement) {
                     Some(after) => {
+                        let after = self.entered(s.index, row, column, &before, after)?.1;
                         out.cells += 1;
                         if out.sample.len() < SAMPLE {
                             out.sample.push(SheetReplaced { sheet: s.name.clone(), row, column, before: cut(before), after: cut(after) });
@@ -293,6 +313,7 @@ impl Sheets {
         let mut inputs = Vec::new();
         for (r, c, input) in all {
             if let Some(next) = finder.changed(&input, replacement) {
+                let next = self.entered(index, r, c, &input, next)?.0;
                 inputs.push(SheetInput { row: r, column: c, value: next, base: None });
             }
         }
@@ -478,10 +499,7 @@ impl Sheets {
                 let inputs = (0..body.columns)
                     .map(|dc| {
                         let column = (body.column + dc) as i32 + 1;
-                        let text = matches!(m.get_cell_type(index, row, column), Ok(CellType::Text));
-                        let input = m.get_cell_content_to_carry(index, row, column).unwrap_or_default();
-                        let text = text && !input.is_empty() && !input.starts_with('=');
-                        (input, text)
+                        m.get_cell_content_to_carry(index, row, column).unwrap_or_default()
                     })
                     .collect();
                 let seen = keys

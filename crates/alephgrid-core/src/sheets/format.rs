@@ -358,7 +358,7 @@ impl StylePatch {
         }
         if let Some(w) = self.wrap { out.push(("alignment.wrap_text", flag(w))); }
         if let Some(f) = &self.num_fmt {
-            if f.len() > 255 { bail!("a number format is at most 255 characters"); }
+            if f.len() > crate::xlsxstyles::MAX_FORMAT { bail!("a number format is at most 255 characters"); }
             out.push(("num_fmt", if f.is_empty() { "general".into() } else { f.clone() }));
         }
         if let Some(u) = &self.underline {

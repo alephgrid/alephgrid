@@ -251,11 +251,20 @@ review did not cover the whole code.
 - Times that a formula works out, such as `=TIME(0,13,0)`, no longer show one minute early.
 - **A date typed into a cell with a day-first date format is read day first** (#117). In a cell with the
   format `d/m/yy`, `4/1/27` is now 4 January 2027. It was read as 1 April. `1/13/27` is no date there
-  and stays text. Copying, sorting, filling and moving keep the date when the cells have different date
-  formats. When such a cell is opened, its text is what it shows, or `yyyy-mm-dd` if that would not be
-  read back as the same date. Cells with another format, or none, still read month first, and there is
-  no region setting yet. Dates in formulas, such as `=DATEVALUE("4/1/27")`, and in imported files are
-  read as before.
+  and stays text. When a cell with a date is opened, its text is what it shows, or `yyyy-mm-dd` if that
+  would not be read back as the same date. A list rule reads its dates as the cell does. Cells with
+  another format, or none, still read month first, and there is no region setting yet. Dates in
+  formulas, such as `=DATEVALUE("4/1/27")`, are read as before.
+- **A value that goes to another cell stays what it is.** Dates and times could become another day, lose
+  their seconds or become text when they were copied, cut, filled, sorted or moved to a cell with
+  another format. Text such as `13/1/27` or `00123` could become a date or a number. This is also fixed
+  for *Remove repeats* and for the redo of a merge.
+- **An XLSX or ODS file that is added to a workbook with sheets keeps its dates.** `4/1/27` could come in as
+  1 April, and other dates as text. The date formats now come along too; other formats still do not.
+- *Remove repeats* took 4 January and 1 April for the same date when both showed `4/1/27`.
+- *Replace* in a date works on the text that the cell shows, and the preview shows what the cell will show.
+- A date pasted from another app is read by the format that came with it.
+- A number format of more than 255 characters in a file is left out. A very long one could stop the app.
 - Date formats that begin with a language, such as `[$-809]dd/mm/yyyy`, show the date and no error.
 - *Replace all* could use an earlier preview. It now uses what the fields say.
 - **Undo never skips a change that cannot be undone.** After a delete of more than 1,000,000 rows, an

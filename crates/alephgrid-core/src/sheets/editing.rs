@@ -166,6 +166,8 @@ struct Source {
     is_text: bool,
     value: Option<String>,
     value_is_text: bool,
+    /// The format of a date or time.
+    date: Option<String>,
 }
 
 impl CellArea {
@@ -392,12 +394,15 @@ impl Sheets {
                 let (r, c) = ((area.row + dr) as i32 + 1, (area.column + dc) as i32 + 1);
                 let cell = ws.cell(r, c).map(|c| c.into_owned());
                 let source = match cell {
-                    None | Some(Cell::EmptyCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false },
+                    None | Some(Cell::EmptyCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false, date: None },
                     // Spilled values belong to their anchor formula, which is copied instead.
-                    Some(Cell::SpillCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false },
+                    Some(Cell::SpillCell { .. }) => Source { input: None, is_text: false, value: None, value_is_text: false, date: None },
                     Some(cell) => {
-                        let input = m.get_cell_content_to_carry(index, r, c).map_err(|e| anyhow!(e))?;
-                        let is_text = matches!(cell, Cell::SharedString { .. });
+                        let (input, is_text) = m.get_cell_content_to_carry(index, r, c).map_err(|e| anyhow!(e))?;
+                        let date = match cell {
+                            Cell::NumberCell { .. } => Some(m.get_cell_style(index, r, c).map_err(|e| anyhow!(e))?.num_fmt),
+                            _ => None,
+                        }.filter(|f| ironcalc::base::formatter::lexer::is_likely_date_number_format(f));
                         let value = m.get_model().get_cell_value_by_index(index, r, c).map_err(|e| anyhow!(e))?;
                         let (value, value_is_text) = match value {
                             ironcalc::base::cell::CellValue::None => (None, false),
@@ -409,7 +414,7 @@ impl Sheets {
                             ironcalc::base::cell::CellValue::Number(n) => (Some(format!("{n}")), false),
                             ironcalc::base::cell::CellValue::Boolean(b) => (Some(if b { "TRUE" } else { "FALSE" }.to_string()), false),
                         };
-                        Source { input: Some(input), is_text, value, value_is_text }
+                        Source { input: Some(input), is_text, value, value_is_text, date }
                     }
                 };
                 row.push(source);
@@ -471,7 +476,7 @@ impl Sheets {
     }
 
     /// Fold the undo groups recorded since `len` into one user step.
-    pub(super) fn merge_groups_since(&mut self, len: usize) {
+    pub(crate) fn merge_groups_since(&mut self, len: usize) {
         if self.undo_groups.len() > len + 1 {
             let total: u32 = self.undo_groups.drain(len..).sum();
             self.undo_groups.push(total);
@@ -666,6 +671,7 @@ impl Sheets {
         let sources = self.read_area(from, &source)?;
         let source_styles = if matches!(mode, PasteMode::All | PasteMode::Formats) { Some(self.style_grid(from, &source)?) } else { None };
         let mut inputs = Vec::new();
+        let mut dates = Vec::new();
         let mut styles = vec![vec![ironcalc::base::types::Style::default(); target.columns as usize]; target.rows as usize];
         for tr in 0..target.rows {
             for tc in 0..target.columns {
@@ -686,11 +692,18 @@ impl Sheets {
                         None => (String::new(), false),
                     },
                 };
+                if let (PasteMode::Formulas, Some(code)) = (mode, &s.date) {
+                    dates.push((row, column, code.clone()));
+                }
                 inputs.push((SheetInput { row, column, value, base: None }, text));
             }
         }
         let styles = source_styles.map(|_| (target, styles));
+        let groups = self.undo_groups.len();
         self.write(index, inputs, styles)?;
+        // A date without its format would be a number that nobody knows.
+        self.follow_dates(index, dates)?;
+        self.merge_groups_since(groups);
         Ok(target)
     }
 
@@ -757,6 +770,7 @@ impl Sheets {
             }
         }
         let mut patches = Vec::new();
+        let mut dates = Vec::new();
         let mut inputs = Vec::with_capacity(if values { target.cells() as usize } else { 0 });
         for (dr, row) in cells.iter().enumerate() {
             for dc in 0..columns {
@@ -771,8 +785,15 @@ impl Sheets {
                     continue;
                 }
                 let formula = cell.and_then(|p| p.formula.as_deref()).filter(|_| formulas).and_then(|f| self.pasted_formula(index, r, c, f));
+                // A date was written by its own format, and is read by it.
+                let code = cell.filter(|p| !p.text).and_then(|p| p.style.as_ref()?.num_fmt.as_deref()).filter(|f| ironcalc::base::formatter::lexer::is_likely_date_number_format(f));
+                let date = code.and_then(|f| Some((super::times::date_in(cell?.value.trim(), f)?, f)));
+                if let (Some((_, f)), None, false) = (date, &formula, formats) {
+                    dates.push((r, c, f.to_string()));
+                }
                 let (value, text) = match (cell, formula) {
                     (_, Some(f)) => (f, false),
+                    (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
                     (Some(p), None) if p.text => (super::literal_text(&p.value), true),
                     (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),
                     (None, None) => (String::new(), false),
@@ -789,6 +810,7 @@ impl Sheets {
             }
             if values {
                 self.set_values(index, &inputs)?;
+                self.follow_dates(index, dates)?;
             }
             let m = self.model_mut()?;
             let mut entries = 0;

@@ -1,6 +1,7 @@
 //! Times of day typed into a cell: `14:30` becomes a number that is shown as a time, as a typed
 //! date does. The engine reads dates by itself; times are read here.
 
+use ironcalc::base::formatter::dates::from_excel_date;
 use ironcalc::base::formatter::format;
 
 /// The number a typed time makes, and the format it is shown in: `14:30`, `2:30 pm`,
@@ -66,6 +67,37 @@ pub(crate) fn typed_time(text: &str, day_first: bool) -> Option<(f64, String)> {
         value = value.next_up();
     }
     Some((value, shown))
+}
+
+/// The date, or date and time, that `text` makes in a cell of the number format `code`; `None` when
+/// it makes none there.
+pub(crate) fn date_in(text: &str, code: &str) -> Option<f64> {
+    let day_first = format::is_day_first_date_format(code);
+    if let Some((value, _)) = typed_time(text, day_first) {
+        return Some(value);
+    }
+    if !['/', '-', '.'].iter().any(|s| text.split(*s).count() == 3) {
+        return None;
+    }
+    let locale = ironcalc::base::locale::get_locale("en").ok()?;
+    let value = if day_first { format::number_typed_day_first(text, locale) } else { format::number_typed(text, locale) }?;
+    // Three parts, but a number: `-1E-5`.
+    (value.fract() == 0.0 && value >= 1.0).then_some(value)
+}
+
+/// `new` moved by the centuries that lie between `read`, which the shown text of a date gives, and
+/// `old`, which the cell holds: `4/1/35` may stand for 2035 and is read as 1935.
+pub(crate) fn same_century(new: f64, read: f64, old: f64) -> f64 {
+    let parts = |n: f64| {
+        let text = from_excel_date(n.floor() as i64).ok()?.format("%Y-%m-%d").to_string();
+        let mut parts = text.split('-').map(|p| p.parse::<i64>().ok());
+        Some((parts.next()??, parts.next()?? as u32, parts.next()?? as u32))
+    };
+    let (Some((a, ..)), Some((b, ..)), Some((y, m, d))) = (parts(read), parts(old), parts(new)) else { return new };
+    match (b - a) / 100 * 100 {
+        0 => new,
+        moved => super::series::serial_from_civil(y + moved, m, d) as f64 + new.fract(),
+    }
 }
 
 #[cfg(test)]
@@ -212,7 +244,7 @@ mod tests {
             put(&mut s, row, 0, "46391");
         }
         let texts: Vec<String> = (0..formats.len() as u32).map(|r| typed(&s, r, 0)).collect();
-        assert_eq!(texts, ["4/1/27", "04/01/2027", "4.1.2027", "04-Jan-27", "2027-01-04", "2027-01-04", "2027-01-04", "2027-01-04", "2027-01-04", "2027-01-04", "1/4/27"]);
+        assert_eq!(texts, ["4/1/27", "04/01/2027", "4.1.2027", "04-Jan-27", "2027-01-04", "2027-01-04", "2027-01-04", "04/01/2027 00:00", "4/1/27 12:00 AM", "2027-01-04", "1/4/27"]);
     }
 
     #[test]

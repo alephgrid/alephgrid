@@ -625,14 +625,14 @@ impl<'a> UserModel<'a> {
         self.model.get_localized_cell_content(sheet, row, column)
     }
 
-    /// The content of a cell, to be entered in another one: see
+    /// What a cell holds, to be entered in another one, and whether it is text: see
     /// [Model::get_cell_content_to_carry]
     pub fn get_cell_content_to_carry(
         &self,
         sheet: u32,
         row: i32,
         column: i32,
-    ) -> Result<String, String> {
+    ) -> Result<(String, bool), String> {
         self.model.get_cell_content_to_carry(sheet, row, column)
     }
 

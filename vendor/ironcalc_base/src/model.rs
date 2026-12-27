@@ -29,7 +29,7 @@ use crate::{
     formatter::{
         format::{
             day_first_date, format_number, is_day_first_date_format, iso_date_text, parse_date,
-            parse_formatted_number, shows_a_day, three_parts,
+            parse_formatted_number, shows_a_day, three_parts, typed_text_gives,
         },
         lexer::is_likely_date_number_format,
     },
@@ -81,10 +81,6 @@ pub(crate) enum DateText {
     Shown,
     /// As the cell shows it, if the same cell reads that back; `yyyy-mm-dd` if not
     Typed,
-    /// As `yyyy-mm-dd`, which every cell reads the same way
-    Iso,
-    /// As the plain number, for a cell that gets the format too
-    Serial,
 }
 
 // The structure of a cell.
@@ -3339,8 +3335,8 @@ impl<'a> Model<'a> {
     /// If the cell has quote prefix style it adds a ' at the beginning of the value
     /// If the cell is date formatted it tries to format it as date
     ///
-    /// Entered again in the same cell, the text gives the same date: a cell whose format has the
-    /// day before the month gives `yyyy-mm-dd` when what it shows would not be read back.
+    /// Entered again in the same cell, the text gives the same date, to the second: a date is
+    /// `yyyy-mm-dd`, with its time, when what the cell shows would not be read back.
     pub fn get_localized_cell_content(
         &self,
         sheet: u32,
@@ -3350,15 +3346,54 @@ impl<'a> Model<'a> {
         self.cell_content(sheet, row, column, DateText::Typed)
     }
 
-    /// The content of a cell, to be entered in another one: a date is `yyyy-mm-dd`, with its
-    /// time if it has one, because the formats of the two cells may read `4/1/27` differently.
+    /// What a cell holds, to be entered in another one, and whether it is text, which must stay
+    /// text however it reads there. A number is the number itself: the formats of the two cells
+    /// may show and read a date differently.
     pub fn get_cell_content_to_carry(
         &self,
         sheet: u32,
         row: i32,
         column: i32,
+    ) -> Result<(String, bool), String> {
+        let content = self.get_localized_cell_content(sheet, row, column)?;
+        let cell = self.workbook.worksheet(sheet)?.cell(row, column);
+        Ok(match cell.as_deref() {
+            Some(Cell::NumberCell { v, .. }) => {
+                (format!("{v}").replace('.', &self.locale.numbers.symbols.decimal), false)
+            }
+            Some(cell @ Cell::SharedString { .. }) => {
+                let quoted = self.workbook.styles.style_is_quote_prefix(cell.get_style());
+                // Else the first quote mark would be taken for the mark of a text
+                let own_mark = !quoted && content.starts_with('\'');
+                (if own_mark { format!("'{content}") } else { content }, true)
+            }
+            _ => (content, false),
+        })
+    }
+
+    /// [`Model::get_cell_content_to_carry`] with text marked as such by a quote mark, for a cell
+    /// that gets its style afterwards: the mark is part of the style.
+    pub(crate) fn marked_content(
+        &self,
+        sheet: u32,
+        row: i32,
+        column: i32,
     ) -> Result<String, String> {
-        self.cell_content(sheet, row, column, DateText::Iso)
+        let (content, text) = self.get_cell_content_to_carry(sheet, row, column)?;
+        let mark = text && !content.starts_with('\'');
+        Ok(if mark { format!("'{content}") } else { content })
+    }
+
+    /// Puts a cell without a formula in another place, as it is
+    pub(crate) fn place_cell(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+        cell: Cell,
+    ) -> Result<(), String> {
+        self.prepare_cell_for_user_input(sheet, row, column)?;
+        self.workbook.worksheet_mut(sheet)?.update_cell(row, column, cell)
     }
 
     pub(crate) fn cell_content(
@@ -3404,23 +3439,17 @@ impl<'a> Model<'a> {
                         let value = cell.value(&self.workbook.shared_strings, self.language);
                         if let CellValue::Number(n) = value {
                             let formatted = format_number(n, &style.num_fmt, self.locale);
-                            let other = match dates {
-                                DateText::Shown => false,
-                                DateText::Typed => {
-                                    is_day_first_date_format(&style.num_fmt)
-                                        && day_first_date(&formatted.text, self.locale) != Some(n)
+                            if dates == DateText::Typed && shows_a_day(&style.num_fmt) {
+                                let day_first = is_day_first_date_format(&style.num_fmt);
+                                if !typed_text_gives(&formatted.text, n, day_first, self.locale) {
+                                    return Ok(iso_date_text(n).unwrap_or_else(|| {
+                                        cell.get_localized_text(
+                                            &self.workbook.shared_strings,
+                                            self.locale,
+                                            self.language,
+                                        )
+                                    }));
                                 }
-                                DateText::Iso | DateText::Serial => shows_a_day(&style.num_fmt),
-                            };
-                            if other {
-                                let iso = (dates != DateText::Serial).then(|| iso_date_text(n));
-                                return Ok(iso.flatten().unwrap_or_else(|| {
-                                    cell.get_localized_text(
-                                        &self.workbook.shared_strings,
-                                        self.locale,
-                                        self.language,
-                                    )
-                                }));
                             }
                             if formatted.error.is_none() {
                                 return Ok(formatted.text);

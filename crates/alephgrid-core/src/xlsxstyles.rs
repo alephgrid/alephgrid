@@ -13,6 +13,9 @@ use crate::sheets::is_font_name;
 use crate::xlsxparts::{parse, part_of, Node};
 use crate::SheetShows;
 
+/// The longest number format, in bytes. A longer one in a file is left out.
+pub(crate) const MAX_FORMAT: usize = 255;
+
 const LINES: [(&str, BorderStyle); 13] = [
     ("thin", BorderStyle::Thin), ("medium", BorderStyle::Medium), ("thick", BorderStyle::Thick), ("double", BorderStyle::Double),
     ("dotted", BorderStyle::Dotted), ("dashed", BorderStyle::Dashed), ("hair", BorderStyle::Hair), ("dashDot", BorderStyle::DashDot),
@@ -83,6 +86,8 @@ pub(crate) fn mend(book: &mut Workbook) {
         fit(&mut x.border_id, borders);
         fit(&mut x.xf_id, named);
     }
+    // As long as a format may be: each number is shown by reading its format again.
+    s.num_fmts.iter_mut().filter(|f| f.format_code.len() > MAX_FORMAT).for_each(|f| f.format_code = "general".into());
     s.cell_styles.iter_mut().for_each(|c| fit(&mut c.xf_id, named));
     for sheet in &mut book.worksheets {
         sheet.rows.iter_mut().for_each(|r| fit(&mut r.s, plain));

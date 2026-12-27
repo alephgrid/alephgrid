@@ -393,16 +393,16 @@ impl SheetValidation {
         }
         // A leading quote keeps what follows as text.
         if let Some(text) = typed.strip_prefix('\'') {
-            return self.breaks(&Held::Text, text, list);
+            return self.breaks(&Held::Text, text, list, day_first);
         }
         match typed_number(typed, day_first) {
-            Some(n) => self.breaks(&Held::Number(n), typed, list),
-            None => self.breaks(&Held::Text, typed, list),
+            Some(n) => self.breaks(&Held::Number(n), typed, list, day_first),
+            None => self.breaks(&Held::Text, typed, list, day_first),
         }
     }
 
     /// Why a cell that holds this, shown as `shown`, breaks the rule.
-    fn breaks(&self, held: &Held, shown: &str, list: &[String]) -> Option<String> {
+    fn breaks(&self, held: &Held, shown: &str, list: &[String], day_first: bool) -> Option<String> {
         let between = |n: f64, write: &dyn Fn(f64) -> String| {
             if self.min.is_none_or(|m| n >= m) && self.max.is_none_or(|m| n <= m) {
                 return None;
@@ -427,7 +427,7 @@ impl SheetValidation {
             (RuleKind::Time, _) => "a time of day, such as 14:30".into(),
             (RuleKind::List, _) if self.several && shown.split(',').all(|one| list.iter().any(|v| v == one.trim())) => return None,
             (RuleKind::List, _) => {
-                let same = |v: &String| v == shown || matches!(held, Held::Number(n) if typed_number(v, false) == Some(*n));
+                let same = |v: &String| v == shown || matches!(held, Held::Number(n) if typed_number(v, day_first) == Some(*n));
                 if list.iter().any(same) {
                     return None;
                 }
@@ -935,12 +935,13 @@ impl Reader {
             }
         }
         let unmet = self.sheets().unmet(sheet, &rules, &cells, &[])?;
-        self.sheets().held_in(sheet, &area, |row, column, held, shown| {
+        let sheets = self.sheets();
+        sheets.held_in(sheet, &area, |row, column, held, shown| {
             if out.len() >= MAX_PROBLEMS {
                 return;
             }
             let why = rules.iter().zip(&lists).enumerate().filter(|(_, (v, _))| inside(&v.area, row, column)).find_map(|(n, (v, list))| {
-                if unmet.contains(&(n, row, column)) { Some(v.breaks_formula(shown)) } else { v.breaks(&held, shown, list) }
+                if unmet.contains(&(n, row, column)) { Some(v.breaks_formula(shown)) } else { v.breaks(&held, shown, list, sheets.day_first(sheet, row, column)) }
             });
             out.extend(why.map(|why| RuleProblem { row, column, why }));
         })?;

@@ -128,9 +128,7 @@ impl UserModel<'_> {
         let anchor_had_content = !matches!(&anchor_old_value, None | Some(Cell::EmptyCell { .. }));
         let anchor_has_content = !matches!(&anchor_new_value, None | Some(Cell::EmptyCell { .. }));
         if !anchor_had_content && anchor_has_content {
-            let new_value =
-                self.model
-                    .cell_content(sheet, range.row, range.column, crate::model::DateText::Serial)?;
+            let new_value = self.model.marked_content(sheet, range.row, range.column)?;
             diff_list.push(Diff::SetCellValue {
                 sheet,
                 row: range.row,
@@ -139,6 +137,9 @@ impl UserModel<'_> {
                 old_value: Box::new(anchor_old_value),
             });
         }
+        // The mark of a text goes with the style, which must then be replayed too
+        let anchor_gained_text = !anchor_had_content
+            && matches!(&anchor_new_value, Some(Cell::SharedString { .. }));
         let anchor_new_link = worksheet.links.get(&(range.row, range.column)).cloned();
         if anchor_new_link != anchor_old_link {
             diff_list.push(Diff::SetCellLink {
@@ -152,7 +153,8 @@ impl UserModel<'_> {
 
         for (row, column, old_style) in old_styles {
             let new_style = self.model.get_cell_style_or_none(sheet, row, column)?;
-            if new_style != old_style {
+            let anchor = (row, column) == (range.row, range.column);
+            if new_style != old_style || anchor && anchor_gained_text {
                 if let Some(new_style) = new_style {
                     diff_list.push(Diff::SetCellStyle {
                         sheet,

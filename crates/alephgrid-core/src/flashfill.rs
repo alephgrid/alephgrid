@@ -581,12 +581,17 @@ impl Reader {
         let Some((pattern, examples)) = found else {
             bail!("no pattern gives all results typed in this column. Correct them, or type one or two more");
         };
+        let code = s.number_format(sheet, region.row + typed[typed.len() - 1].0 as u32, column)?;
         let mut out = FlashFill { cells: vec![], shown: vec![], pattern: String::new(), examples: examples as u32, left_out: 0, reads: vec![] };
         for i in empty {
             match write(&pattern, &rows[i]).filter(|t| !t.trim().is_empty()) {
                 Some(t) => {
                     // As the examples: a text stays one, whatever it looks like.
                     let formula = t.starts_with(['=', '+', '-', '@']) && number_in(&t).is_none();
+                    // A date reads as in the examples: day first if their format has the day first.
+                    let day = crate::sheets::times::date_in(&t, &code).filter(|n| crate::sheets::times::date_in(&t, &s.number_format(sheet, region.row + i as u32, column).unwrap_or_default()) != Some(*n));
+                    let day = day.and_then(|n| ironcalc::base::formatter::dates::from_excel_date(n as i64).ok().filter(|_| n.fract() == 0.0 && !as_text));
+                    let t = day.map_or(t, |d| d.format("%Y-%m-%d").to_string());
                     let value = if formula || (as_text && looks_typed(&t)) { format!("'{t}") } else { literal_text(&t) };
                     out.cells.push(SheetInput { row: region.row + i as u32, column, value, base: Some(String::new()) });
                     out.shown.push(t);

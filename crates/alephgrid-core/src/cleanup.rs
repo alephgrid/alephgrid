@@ -136,6 +136,23 @@ impl Sheets {
         Ok((area.row..area.row + used).map(|r| (area.column..area.column + area.columns).map(|c| m.get_cell_content(sheet, r as i32 + 1, c as i32 + 1).unwrap_or_default()).collect()).collect())
     }
 
+    /// What a cell holds, and whether it is text.
+    fn carried(&self, sheet: u32, row: u32, column: u32) -> (String, bool) {
+        self.model().ok().and_then(|m| m.get_cell_content_to_carry(sheet, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
+    }
+
+    /// The day and time in a cell that shows one. To a tenth of a millisecond:
+    /// a time that was worked out is not another one.
+    fn day_in(&self, sheet: u32, row: u32, column: u32) -> Option<String> {
+        let m = self.model().ok()?;
+        let (r, c) = (row as i32 + 1, column as i32 + 1);
+        let code = m.get_cell_style(sheet, r, c).ok()?.num_fmt;
+        match m.get_model().get_cell_value_by_index(sheet, r, c) {
+            Ok(ironcalc::base::cell::CellValue::Number(n)) if ironcalc::base::formatter::lexer::is_likely_date_number_format(&code) => Some(format!("\0{n:.9}")),
+            _ => None,
+        }
+    }
+
     fn shown(&self, sheet: u32, row: u32, column: u32) -> String {
         self.model().ok().and_then(|m| m.get_formatted_cell_value(sheet, row as i32 + 1, column as i32 + 1).ok()).unwrap_or_default()
     }
@@ -170,6 +187,10 @@ impl Sheets {
             // A formula counts by what it shows.
             let key: Vec<String> = columns.iter().map(|c| {
                 let v = &row[*c as usize];
+                // `4/1/27` is not the same day in every format.
+                if let Some(day) = self.day_in(sheet, area.row + i as u32, area.column + c) {
+                    return day;
+                }
                 if v.starts_with('=') { self.result_of(sheet, area.row + i as u32, area.column + c) } else { v.clone() }
             }).collect();
             match seen.entry(key) {
@@ -184,26 +205,41 @@ impl Sheets {
         let (rows, repeated) = self.repeats(sheet, area, columns, header)?;
         let kept: Vec<usize> = (0..rows.len()).filter(|i| repeated[*i].is_none()).collect();
         let gone = (rows.len() - kept.len()) as u64;
+        let mut dates = Vec::new();
         let mut inputs = Vec::new();
         for (i, old) in rows.iter().enumerate() {
             let to = area.row + i as u32;
             for (j, had) in old.iter().enumerate() {
                 let column = area.column + j as u32;
+                let (mut text, mut moved) = (false, false);
                 let value = match kept.get(i) {
                     None => String::new(),
                     Some(from) if *from == i => continue,
                     Some(from) => {
                         let v = &rows[*from][j];
-                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else { self.model()?.get_cell_content_to_carry(sheet, (area.row + *from as u32) as i32 + 1, column as i32 + 1).unwrap_or_default() }
+                        if v.starts_with('=') { self.translate(v, (area.row + *from as u32, column), (sheet, to, column))? } else {
+                            let (held, is_text) = self.carried(sheet, area.row + *from as u32, column);
+                            if (held.clone(), is_text) == self.carried(sheet, to, column) {
+                                continue;
+                            }
+                            if self.day_in(sheet, area.row + *from as u32, column).is_some() {
+                                dates.push((to, column, self.number_format(sheet, area.row + *from as u32, column)?));
+                            }
+                            (text, moved) = (is_text, true);
+                            held
+                        }
                     }
                 };
-                if value != *had {
-                    inputs.push(SheetInput { row: to, column, value, base: None });
+                if moved || value != *had {
+                    inputs.push((SheetInput { row: to, column, value, base: None }, text));
                 }
             }
         }
         if !inputs.is_empty() {
-            self.set(sheet, &inputs)?;
+            let groups = self.undo_groups.len();
+            self.set_values(sheet, &inputs)?;
+            self.follow_dates(sheet, dates)?;
+            self.merge_groups_since(groups);
             self.carry_values(sheet, *area, *area, Along::Rows)?;
         }
         Ok(gone)
@@ -215,8 +251,8 @@ impl Sheets {
             bail!("select cells of one column to split");
         }
         let rows: Vec<Vec<String>> = self.rows_of(sheet, area)?.iter().enumerate().map(|(i, r)| {
-            // A formula is split by what it shows; a text's leading quote mark is not part of it.
-            let text = if r[0].starts_with('=') { self.shown(sheet, area.row + i as u32, area.column) } else { r[0].strip_prefix('\'').unwrap_or(&r[0]).to_string() };
+            // A formula and a date are split by what they show; a text's leading quote mark is not part of it.
+            let text = if r[0].starts_with('=') || self.day_in(sheet, area.row + i as u32, area.column).is_some() { self.shown(sheet, area.row + i as u32, area.column) } else { r[0].strip_prefix('\'').unwrap_or(&r[0]).to_string() };
             if text.is_empty() || (header && i == 0) { Vec::new() } else { by.split(&text) }
         }).collect();
         let parts = rows.iter().map(Vec::len).max().unwrap_or(0);
@@ -391,7 +427,10 @@ impl Workbook {
                     if let (true, Some(first)) = (*header && !preview.names.is_empty(), rows.first_mut()) {
                         first.clone_from(&preview.names);
                     }
-                    let inputs: Vec<SheetInput> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).flat_map(|(i, r)| (0..parts).map(move |j| {
+                    // A date that is not split stays what it is.
+                    let whole: Vec<bool> = rows.iter().zip(area.row..).map(|(r, row)| r.len() == 1 && s.day_in(*sheet, row, area.column).is_some() && !s.typed_in(*sheet, row, area.column).starts_with('=')).collect();
+                    let whole = &whole;
+                    let inputs: Vec<SheetInput> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).flat_map(|(i, r)| (whole[i] as usize..parts).map(move |j| {
                         let v = r.get(j).cloned().unwrap_or_default();
                         // A part is a value, never a formula.
                         let value = if v.starts_with('=') || v.starts_with('\'') { format!("'{v}") } else { v };

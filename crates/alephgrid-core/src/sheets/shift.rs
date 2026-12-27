@@ -148,10 +148,9 @@ impl Sheets {
                 }
                 let to = if inside { block.cell_after(r, c) } else { Some((r, c)) };
                 let Some((to_row, to_column)) = to else { continue };
-                let input = m.get_cell_content_to_carry(s, row, column).map_err(|e| anyhow!(e))?;
+                let (input, text) = m.get_cell_content_to_carry(s, row, column).map_err(|e| anyhow!(e))?;
                 let after = if formula { formula_after(&input, &home, &sheet_name, block) } else { None };
                 if inside {
-                    let text = matches!(cell.as_ref(), Cell::SharedString { .. });
                     moved.push((SheetInput { row: to_row, column: to_column, value: after.unwrap_or(input), base: None }, text));
                 } else if let Some(after) = after {
                     if matches!(cell.as_ref(), Cell::ArrayFormula { kind: ArrayKind::Cse, .. }) {

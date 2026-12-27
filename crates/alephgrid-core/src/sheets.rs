@@ -147,7 +147,7 @@ pub struct Sheets {
     /// IronCalc keeps one history entry per primitive change; these group them into
     /// user-level steps so one paste is one undo. They cover the change in progress: once it
     /// is made, the workbook takes its entries into the undo log (see `steps.rs`).
-    undo_groups: Vec<u32>,
+    pub(crate) undo_groups: Vec<u32>,
     redo_groups: Vec<u32>,
     /// Bumped whenever the model is about to change (after validation), so a caller can
     /// tell a rejected request from a failure part-way through a change.
@@ -1061,7 +1061,7 @@ impl Sheets {
         let plain: Vec<SheetInput> = inputs
             .iter()
             .map(|(i, text)| {
-                if *text && i.value.starts_with(['=', '+', '-']) {
+                if *text && (i.value.starts_with(['=', '+', '-']) || reads_as_value(&i.value)) {
                     SheetInput { value: format!("'{}", i.value), ..i.clone() }
                 } else {
                     i.clone()
@@ -1089,6 +1089,25 @@ impl Sheets {
             if let Some(first) = self.undo_groups.last_mut() {
                 *first += second;
             }
+        }
+        Ok(())
+    }
+
+    /// Give cells that took a date as its number the format it was shown in, unless they have a
+    /// date format of their own. Cells below each other with one format are done together.
+    pub(crate) fn follow_dates(&mut self, index: u32, mut dates: Vec<(u32, u32, String)>) -> Result<()> {
+        let m = self.model_mut()?;
+        dates.retain(|(r, c, _)| m.get_cell_style(index, *r as i32 + 1, *c as i32 + 1).is_ok_and(|s| !is_likely_date_number_format(&s.num_fmt)));
+        dates.sort_unstable_by_key(|(r, c, _)| (*c, *r));
+        let mut entries = 0;
+        for run in dates.chunk_by(|a, b| a.1 == b.1 && a.0 + 1 == b.0 && a.2 == b.2) {
+            let (row, column, code) = &run[0];
+            let area = ironcalc::base::expressions::types::Area { sheet: index, row: *row as i32 + 1, column: *column as i32 + 1, width: 1, height: run.len() as i32 };
+            m.update_range_style(&area, "num_fmt", code).map_err(|e| anyhow!(e))?;
+            entries += 1;
+        }
+        if entries > 0 {
+            self.record(entries);
         }
         Ok(())
     }
@@ -1271,21 +1290,30 @@ impl Sheets {
         let mut created = Vec::new();
         for (i, target) in targets.into_iter().enumerate() {
             let ws = imported.get_model().workbook.worksheet(i as u32).map_err(|e| anyhow!(e))?;
-            let mut inputs = Vec::new();
-            for (row, col, _) in ws.sheet_data.cells() {
-                if let Ok(content) = imported.get_cell_content(i as u32, row, col) {
-                    if !content.is_empty() {
-                        inputs.push(SheetInput { row: row as u32 - 1, column: col as u32 - 1, value: content, base: None });
+            let (mut inputs, mut dates) = (Vec::new(), Vec::new());
+            for (row, col, cell) in ws.sheet_data.cells() {
+                // What the cell holds, and not what it shows: `4/1/27` may be read as another day here.
+                let Ok((value, text)) = imported.get_cell_content_to_carry(i as u32, row, col) else { continue };
+                if value.is_empty() {
+                    continue;
+                }
+                let (row, column) = (row as u32 - 1, col as u32 - 1);
+                if matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. }) {
+                    let code = imported.get_cell_style(i as u32, row as i32 + 1, col).map_err(|e| anyhow!(e))?.num_fmt;
+                    if is_likely_date_number_format(&code) {
+                        dates.push((row, column, code));
                     }
                 }
+                inputs.push((SheetInput { row, column, value, base: None }, text));
             }
-            self.set_inputs(target, &inputs, &[], false)?;
+            self.set_values(target, &inputs)?;
+            self.follow_dates(target, dates)?;
             created.push(self.info(target)?);
         }
         // The whole import is one undo step.
         let total: u32 = self.undo_groups.drain(groups_before..).sum();
         self.record(total);
-        warnings.push("Cell values and formulas were copied into new sheets; formatting is kept only when importing into a workbook without sheets.".into());
+        warnings.push("Cell values and formulas were copied into new sheets; only the date formats of the formatting are kept. All of it is kept when importing into a workbook without sheets.".into());
         Ok((created, warnings))
     }
 
@@ -1932,6 +1960,12 @@ const NOT_IN_EXCEL: &[&str] = &[
 ];
 
 /// `A`, `Z`, `AA`, … for a 0-based column index.
+/// Whether text would be a number or a date if it were typed, which also gives the cell a format.
+fn reads_as_value(text: &str) -> bool {
+    text.bytes().any(|b| b.is_ascii_digit())
+        && ironcalc::base::locale::get_locale("en").is_ok_and(|en| ironcalc::base::formatter::format::number_typed(text, en).is_some())
+}
+
 /// Literal text as a cell input that keeps it text: a leading apostrophe would otherwise be
 /// read as the quote prefix and dropped (`'90s` would show as `90s`), so it gets one more.
 pub fn literal_text(text: &str) -> String {

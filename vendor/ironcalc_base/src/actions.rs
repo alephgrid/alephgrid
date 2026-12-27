@@ -353,6 +353,18 @@ fn displace_cf_rule_formulas(
     }
 }
 
+/// Whether a cell holds a value of its own. Such a cell is moved as it is: its text entered again
+/// could be read as something else, such as `00123` or a date.
+fn is_plain(cell: &Cell) -> bool {
+    matches!(
+        cell,
+        Cell::BooleanCell { .. }
+            | Cell::NumberCell { .. }
+            | Cell::ErrorCell { .. }
+            | Cell::SharedString { .. }
+    )
+}
+
 impl<'a> Model<'a> {
     fn shift_cell_formula(
         &mut self,
@@ -1311,7 +1323,7 @@ impl<'a> Model<'a> {
                 }
             }
 
-            original_cells.push((r.row, formula_or_value, style_idx, array));
+            original_cells.push((r.row, formula_or_value, style_idx, array, cell));
             let ws = self.workbook.worksheet_mut(sheet)?;
             ws.remove_cell(r.row, column)?;
         }
@@ -1348,9 +1360,11 @@ impl<'a> Model<'a> {
                     .set_column_width_and_style(c + 1, w, h, s)?;
             }
         }
-        for (r, value, style_idx, array) in original_cells {
+        for (r, value, style_idx, array, cell) in original_cells {
             if let Some(a) = array {
                 self.set_user_array_formula(sheet, r, target_column, a.0, a.1, &value)?;
+            } else if is_plain(&cell) {
+                self.place_cell(sheet, r, target_column, cell)?;
             } else {
                 self.set_user_input(sheet, r, target_column, value)?;
             }
@@ -1456,7 +1470,7 @@ impl<'a> Model<'a> {
                     array = Some(*r);
                 }
             }
-            original_cells.push((*c, formula_or_value, style_idx, array));
+            original_cells.push((*c, formula_or_value, style_idx, array, cell));
             let ws = self.workbook.worksheet_mut(sheet)?;
             ws.remove_cell(row, *c)?;
         }
@@ -1475,7 +1489,7 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        for (c, value, style_idx, array) in original_cells {
+        for (c, value, style_idx, array, cell) in original_cells {
             if let Some(array_range) = array {
                 self.set_user_array_formula(
                     sheet,
@@ -1485,6 +1499,8 @@ impl<'a> Model<'a> {
                     array_range.1,
                     &value,
                 )?;
+            } else if is_plain(&cell) {
+                self.place_cell(sheet, target_row, c, cell)?;
             } else {
                 self.set_user_input(sheet, target_row, c, value)?;
             }

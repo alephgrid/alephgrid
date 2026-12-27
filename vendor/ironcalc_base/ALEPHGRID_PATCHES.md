@@ -407,19 +407,24 @@ Regression: alephgrid-core `clock::tests`.
 - `model.rs`: `set_user_input` reads a date day first in a cell with such a format. A text that is a date only
   month first stays text there. `get_localized_cell_content` gives what such a cell shows if that is read back
   as the same number, and `yyyy-mm-dd` (with the time) if not.
-- `get_cell_content_to_carry` gives every date as `yyyy-mm-dd`, for content entered in another cell. The
-  clipboard and the redo of a merge carry the number, as the format follows.
+  This holds for every date format, not only those with the day first. A format that begins with the year
+  (`yyyy-dd-mm`) is not day first.
+- `get_cell_content_to_carry` gives what a cell holds, for another cell: a number in full, a formula, or a text
+  with a flag that says so. Cut and paste, the redo of a merge and moved rows and columns no longer type the
+  shown text again. In the steps for undo a text has the mark `'`, so a redo keeps it text; the step for the
+  style that follows takes the mark away.
 - `user_model/steps.rs`: the marks of cells use the shown text, as before.
-- `formatter/lexer.rs`: a language alone in brackets (`[$-809]`) shows nothing. It was an error.
+- `formatter/lexer.rs`: a language alone in brackets (`[$-809]`) shows nothing. It was an error. Any number of
+  them is passed over in a loop.
 
 Not changed: `auto_fill_rows` and `auto_fill_columns` of the engine still detect a series of dates by the
 order of the locale. Alephgrid does not use them.
 
-Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules).
+Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules), `tests::carried`.
 
 ## The engine's own suite (25 December 2026)
 
-Rerun with every patch above: 2785 pass, none fails, 8 ignored (as upstream).
+Rerun with every patch above: 2786 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

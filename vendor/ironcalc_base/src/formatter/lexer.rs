@@ -326,7 +326,19 @@ impl Lexer {
         token
     }
 
+    /// Passes over locales without a currency, like `[$-409]` or `[$-en-GB]`: they show nothing.
+    /// One that does not end is left for `next_token`, where it is an error.
+    fn skip_locales(&mut self) {
+        while self.chars[self.position..].starts_with(&['[', '$', '-']) {
+            match self.chars[self.position..].iter().position(|c| *c == ']') {
+                Some(end) => self.position += end + 1,
+                None => return,
+            }
+        }
+    }
+
     pub fn next_token(&mut self) -> Token {
+        self.skip_locales();
         let ch = self.read_next_char();
         match ch {
             Some(x) => match x {
@@ -358,17 +370,8 @@ impl Lexer {
                             //  * hex LCID (old format)
                             //      Like [$$-409] (=1033 for en-US) or
                             //           [$$-40C] (=1036 for fr-FR)
-                            //  * a locale alone, like [$-409] or [$-en-GB]: nothing to show
+                            // A locale alone, like [$-409], is left out before this
                             self.read_next_char();
-                            if self.peek_char() == Some('-') {
-                                while let Some(c) = self.read_next_char() {
-                                    if c == ']' {
-                                        return self.next_token();
-                                    }
-                                }
-                                self.set_error("Failed to parse locale");
-                                return Token::ILLEGAL;
-                            }
                             if let Some(currency) = self.read_next_char() {
                                 // ignore the locale part for now, just check if it ends with ']'
                                 if Some('-') == self.peek_char() {
