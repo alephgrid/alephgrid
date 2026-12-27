@@ -249,9 +249,10 @@ impl Sheets {
         }
         let super::whatif::Held::Number(old) = self.held(index, hit.row, hit.column)? else { return Ok(None) };
         let code = self.number_format(index, hit.row, hit.column)?;
-        let new = if formulas {
-            // The text of the editor was searched, which holds the date in full, but no day with a time.
-            super::times::date_in(&after, &code).map(|n| if n < 1.0 { old.floor() + n } else { n })
+        let new = if formulas && hit.text != self.shown_text(index, hit.row, hit.column)? {
+            // The text of the editor was searched, and it is `yyyy-mm-dd`: the result must be one too.
+            let full = after.len() >= 10 && after.bytes().take(5).enumerate().all(|(i, b)| if i < 4 { b.is_ascii_digit() } else { b == b'-' });
+            super::times::date_in(&after, &code).filter(|_| full)
         } else {
             super::times::replaced(old, &hit.text, &after, &code)
         };

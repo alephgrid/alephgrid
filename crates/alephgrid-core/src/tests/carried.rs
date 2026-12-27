@@ -202,31 +202,63 @@ fn dates_are_split_by_what_they_show() {
     assert_eq!(split("hh:mm yyyy", "46391.5"), of(&[("12:00", "#0.5"), ("2027", "#2027"), ("", "")]));
 }
 
+/// What a replacement in a cell of this format and number shows in the preview, and what the cell
+/// then shows and holds.
+type Replaced = (Option<String>, String, String);
+fn replace(code: &str, held: &str, search: SheetSearch, with: &str) -> Replaced {
+    let mut wb = sheet(&[(code, held)]);
+    let p = wb.sheets().replace_preview(Some(0), &search, with, None).unwrap();
+    assert_eq!(p.matches, 1, "{code}: {} to {with}", search.text);
+    let n = wb.with_sheets(|s| s.replace_all(0, &search, with)).unwrap();
+    assert_eq!((n as u64, p.sample.len()), (p.cells, n), "{code}: {} to {with}: the preview counts the same", search.text);
+    (p.sample.first().map(|s| s.after.clone()), shows(&wb, 0, 0, 0), holds(&wb, 0, 0, 0))
+}
+
+fn find(text: &str) -> SheetSearch {
+    SheetSearch { text: text.into(), ..Default::default() }
+}
+
+/// Each case: format, number, what to replace and with what, what the cell then shows and holds.
+/// All that are wrong are named, and not only the first.
+fn replacements(cases: &[(&str, &str, &str, &str, &str, &str)]) {
+    let wrong: Vec<String> = cases
+        .iter()
+        .filter_map(|(code, held, text, with, shown, holds)| {
+            let got = replace(code, held, find(text), with);
+            (got != (Some(shown.to_string()), shown.to_string(), holds.to_string())).then(|| format!("{code} {held}: {text} to {with} gives {got:?}, not {shown} {holds}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn replacing_in_a_date_gives_the_date_of_the_preview() {
-    let run = |code: &str, held: &str, text: &str, with: &str, whole, formulas| {
-        let mut wb = sheet(&[(code, held)]);
-        let search = SheetSearch { text: text.into(), whole, formulas, ..Default::default() };
-        let p = wb.sheets().replace_preview(Some(0), &search, with, None).unwrap();
-        assert_eq!(p.matches, 1, "{code}: {text} to {with}");
-        let n = wb.with_sheets(|s| s.replace_all(0, &search, with)).unwrap();
-        assert_eq!((n as u64, p.sample.len()), (p.cells, n), "{code}: {text} to {with}: the preview counts the same");
-        (p.sample.first().map(|s| s.after.clone()), shows(&wb, 0, 0, 0), holds(&wb, 0, 0, 0))
-    };
-    for (code, held, text, with, shown, holds_now) in [
+    replacements(&[
         ("d mmm yyyy", "46388", "1", "2", "2 Jan 2027", "#46389"),
         ("d mmm yyyy", "46388", "Jan", "Feb", "1 Feb 2027", "#46419"),
         ("mmmm d, yyyy", "46391.5", "January", "February", "February 4, 2027", "#46422.5"),
         ("d/m/yy", "46391", "4/1", "5/1", "5/1/27", "#46392"),
         ("d/m/yy", "46391.5", "4/1", "5/1", "5/1/27", "#46392.5"),
         ("m/d/yy", "46391", "/27", "/28", "1/4/28", "#46756"),
-        // The century stays with the year, and a new year is read as a typed one.
-        ("d/m/yy", "49313", "4/", "5/", "5/1/35", "#49314"),
-        ("d/m/yy", "49313", "35", "28", "4/1/28", "#46756"),
-        ("d/m/yy", "9866", "4/", "5/", "5/1/27", "#9867"),
-        ("d/m/yy", "9866", "27", "35", "4/1/35", "#12788"),
         ("dd/mm/yyyy", "46391", "2027", "2136", "04/01/2136", "#86202"),
-        // What the format does not show stays.
+    ]);
+}
+
+#[test]
+fn replacing_a_year_of_two_digits_keeps_the_century() {
+    replacements(&[
+        ("d/m/yy", "49313", "35", "36", "4/1/36", "#49678"),
+        ("d/m/yy", "49313", "35", "28", "4/1/28", "#46756"),
+        ("d/m/yy", "9866", "27", "35", "4/1/35", "#12788"),
+        ("d/m/yy", "72689", "99", "00", "4/1/00", "#36529"),
+        ("d/m/yy", "49313", "4/", "5/", "5/1/35", "#49314"),
+        ("d/m/yy", "9866", "4/", "5/", "5/1/27", "#9867"),
+    ]);
+}
+
+#[test]
+fn replacing_in_a_date_keeps_what_the_format_hides() {
+    replacements(&[
         ("yyyy", "46391.5", "2027", "2028", "2028", "#46756.5"),
         ("d", "46391", "4", "5", "5", "#46392"),
         ("mmm-yy", "46391", "27", "28", "Jan-28", "#46756"),
@@ -236,33 +268,51 @@ fn replacing_in_a_date_gives_the_date_of_the_preview() {
         ("hh:mm", "46391.5", "12:", "18:", "18:00", "#46391.75"),
         ("h:mm AM/PM", "46391.5", "PM", "AM", "12:00 AM", "#46391"),
         ("[h]:mm", "1.125", "27", "30", "30:00", "#1.25"),
-    ] {
-        assert_eq!(run(code, held, text, with, false, false), (Some(shown.into()), shown.into(), holds_now.into()), "{code}: {text} to {with}");
-    }
-    // Not what the cell would show, or no date: it is left alone, and never text or a bare number.
-    for (code, held, text, with, whole) in [
-        ("d/m/yy", "49313", "4/1/35", "4/1/2036", true),
-        ("d/m/yy", "49313", "4/1/35", "2027-02-01", true),
-        ("m/d/yy", "49313", "35", "2036", false),
-        ("d mmm yyyy", "46391", "4", "31 Feb", false),
-        ("d mmm yyyy", "46391", "Jan", "soon", false),
-        ("dddd, d mmmm yyyy", "46391", "4", "5", false),
-        ("mmm-yy", "46417", "Jan", "Feb", false),
-        ("yyyy", "46391", "2027", "0001", false),
-        ("hh:mm", "46391.5", "12:", "25:", false),
-    ] {
+    ]);
+}
+
+/// It is not what the cell would show, or no date: never text, and never a bare number.
+#[test]
+fn a_replacement_that_a_date_cannot_show_changes_nothing() {
+    let wrong: Vec<String> = [
+        ("d/m/yy", "49313", "4/1/35", "4/1/2036"),
+        ("d/m/yy", "49313", "4/1/35", "2027-02-01"),
+        ("m/d/yy", "49313", "35", "2036"),
+        ("d mmm yyyy", "46391", "4", "31 Feb"),
+        ("d mmm yyyy", "46391", "Jan", "soon"),
+        ("dddd, d mmmm yyyy", "46391", "4", "5"),
+        ("mmm-yy", "46417", "Jan", "Feb"),
+        ("yyyy", "46391", "2027", "0001"),
+        ("hh:mm", "46391.5", "12:", "25:"),
+    ]
+    .into_iter()
+    .filter_map(|(code, held, text, with)| {
         let before = shows(&sheet(&[(code, held)]), 0, 0, 0);
-        assert_eq!(run(code, held, text, with, whole, false), (None, before, format!("#{held}")), "{code}: {text} to {with}");
-    }
-    // Other cells are typed, as they were: the preview shows what is entered.
+        let got = replace(code, held, find(text), with);
+        (got != (None, before, format!("#{held}"))).then(|| format!("{code} {held}: {text} to {with} gives {got:?}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn replacing_in_a_plain_number_is_typing() {
     for (code, with) in [("", "14:30"), ("", "4/1/27"), ("0.00", "14:30"), ("0.00", "4/1/27")] {
         let mut typed = sheet(&[(code, "5")]);
         typed.with_sheets(|s| s.set(0, &[sheet_input(0, 0, with)])).unwrap();
-        assert_eq!(run(code, "5", "5", with, false, false), (Some(with.into()), shows(&typed, 0, 0, 0), holds(&typed, 0, 0, 0)), "{code}: {with}");
+        assert_eq!(replace(code, "5", find("5"), with), (Some(with.into()), shows(&typed, 0, 0, 0), holds(&typed, 0, 0, 0)), "{code}: {with}");
     }
-    // Searched as it is typed, a date is read as a typed one.
-    assert_eq!(run("d mmm yyyy", "46391", "01-04", "02-05", false, true), (Some("2027-02-05".into()), "5 Feb 2027".into(), "#46423".into()));
-    assert_eq!(run("d mmm yyyy", "46391", "01-04", "x", false, true), (None, "4 Jan 2027".into(), "#46391".into()));
+}
+
+#[test]
+fn replacing_in_the_editor_text_of_a_date() {
+    let find = |text: &str| SheetSearch { formulas: true, ..find(text) };
+    let same = |a: &str| (None, a.to_string(), "#46391".to_string());
+    assert_eq!(replace("d mmm yyyy", "46391", find("01-04"), "02-05"), (Some("2027-02-05".into()), "5 Feb 2027".into(), "#46423".into()));
+    assert_eq!(replace("d mmm yyyy", "46391", find("01-04"), "x"), same("4 Jan 2027"));
+    assert_eq!(replace("d mmm yyyy", "46391", find("2027-01-04"), "4/1/36"), same("4 Jan 2027"));
+    // Where that is what the cell shows, the century stays too.
+    assert_eq!(replace("d/m/yy", "36164", find("99"), "05"), (Some("4/1/05".into()), "4/1/05".into(), "#1831".into()));
 }
 
 #[test]

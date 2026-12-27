@@ -164,8 +164,7 @@ fn name(rest: &mut &str, names: &[String]) -> Option<u32> {
 
 /// The date or time that a cell of the format `code` shows as exactly `after`, when it holds `old`
 /// and shows `before`; `None` when there is none. What the format does not show stays as it is in
-/// `old`: the day, month or year, the time, the seconds. A year of two digits keeps its century
-/// when it does not change, and is read as a typed one when it does.
+/// `old`: the day, month or year, the century of a year with two digits, the time, the seconds.
 pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Option<f64> {
     if old < 0.0 {
         return None;
@@ -190,9 +189,10 @@ pub(crate) fn replaced(old: f64, before: &str, after: &str, code: &str) -> Optio
             let mut held = text.split('-').map(|p| p.parse::<u32>().ok());
             let (year, month, day) = (held.next()??, held.next()??, held.next()??);
             let year = match new.year {
-                Some((y, true)) if new.year != was.year => y + if y < 30 { 2000 } else { 1900 },
+                // The century is not shown, so it stays: `99` to `00` in 2099 is 2000, not 2100.
+                Some((y, true)) => year / 100 * 100 + y,
                 Some((y, false)) => y,
-                _ => year,
+                None => year,
             };
             f64::from(date_to_serial_number(new.day.unwrap_or(day), new.month.unwrap_or(month), i32::try_from(year).ok()?).ok()?)
         };
