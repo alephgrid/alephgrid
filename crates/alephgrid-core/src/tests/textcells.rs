@@ -211,3 +211,46 @@ fn a_rule_on_a_text_cell_does_not_mark_what_it_took() {
         }
     }
 }
+
+// Beside the report: the ways in that go through the workbook.
+
+#[test]
+fn a_checkbox_in_a_text_cell_takes_a_pasted_true() {
+    let mut wb = sheet(&["@", "@"]);
+    type_in(&mut wb, 0, 1, "=IF(A1,1,2)");
+    wb.set_checkboxes(0, one(0), true).unwrap();
+    let cells: Vec<Vec<PastedCell>> = (0..2).map(|_| vec![PastedCell { value: "TRUE".into(), text: false, style: None, formula: None }]).collect();
+    wb.check_pasted_cells(0, (0, 0), &cells, PasteMode::Values).unwrap();
+    wb.paste_cells(0, (0, 0), &cells, PasteMode::Values, &Default::default()).unwrap();
+    assert_eq!((holds(&wb, 0), holds(&wb, 1), held(&wb, 0, 0, 1)), ("true".into(), "text:TRUE".into(), "#1".into()));
+}
+
+/// A rule does not take a pasted number that the paste makes a text, and takes one that it does not.
+#[test]
+fn a_rule_reads_a_pasted_value_as_the_paste_writes_it() {
+    for (code, style, mode, taken) in [("@", None, PasteMode::Values, false), ("general", Some("@"), PasteMode::All, false), ("@", None, PasteMode::All, true), ("general", None, PasteMode::Values, true)] {
+        let mut wb = sheet(&[code]);
+        let rule = serde_json::from_value(serde_json::json!({ "area": one(0), "kind": "number", "min": 1.0 })).unwrap();
+        wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+        let style = style.map(|c: &str| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
+        let cells = vec![vec![PastedCell { value: "7".into(), text: false, style, formula: None }]];
+        assert_eq!(wb.check_pasted_cells(0, (0, 0), &cells, mode).is_ok(), taken, "{code}, {mode:?}");
+        wb.paste_cells(0, (0, 0), &cells, mode, &Default::default()).unwrap();
+        assert_eq!(wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap().is_empty(), taken, "{code}, {mode:?}");
+    }
+}
+
+/// What a tool worked out is a number in a cell for text too, and its rule reads it so.
+#[test]
+fn what_a_tool_worked_out_stays_a_number_in_a_text_cell() {
+    let mut wb = numbers_in_text_cells();
+    let rule = serde_json::from_value(serde_json::json!({ "area": one(0), "kind": "number", "min": 1.0 })).unwrap();
+    wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+    let input = [sheet_input(0, 0, "12")];
+    wb.check_sheet_results(0, &input).unwrap();
+    wb.set_sheet_cells_from(0, &input, &[], &[]).unwrap();
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("#12".into(), "#15".into()));
+    // The question before typing, and typing, take it as the text it would be.
+    assert!(wb.reader().unwrap().sheet_rule_check(0, 0, 0, "12").unwrap().is_some());
+    assert!(wb.check_sheet_inputs(0, &input).is_err());
+}

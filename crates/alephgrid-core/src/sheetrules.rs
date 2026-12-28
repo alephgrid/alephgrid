@@ -4,6 +4,8 @@
 //! pasted from outside or written by an agent is applied. Results of formulas, and values that
 //! were there before the rule, are not refused: `sheet_rule_problems` finds them.
 
+use std::borrow::Cow;
+
 use anyhow::{anyhow, bail, Result};
 use ironcalc::base::cell::CellValue;
 use ironcalc::base::{LineChange, StepLines};
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::sheetfollow::{area_after, follow_areas, line_after, SheetThing};
-use crate::sheets::{column_name, CellArea, SheetInput, Sheets};
+use crate::sheets::{column_name, is_truth_value, CellArea, PasteMode, PasteShape, PastedCell, SheetInput, Sheets};
 use crate::sql::ident;
 use crate::workbook::Workbook;
 use crate::Reader;
@@ -755,6 +757,26 @@ macro_rules! list_reads {
                 self.sheets().shown_values(index, &from.area)
             }
 
+            /// `inputs` as a person enters them: in a cell with the format Text they stay text, but
+            /// a checkbox there takes TRUE and FALSE.
+            pub(crate) fn as_typed<'a>(&self, sheet: u32, inputs: &'a [SheetInput]) -> Result<Cow<'a, [SheetInput]>> {
+                let mut out = self.sheets().kept_as_text(sheet, inputs);
+                if let Cow::Owned(kept) = &mut out {
+                    let boxes = self.checkbox_areas(sheet)?;
+                    for (k, i) in kept.iter_mut().zip(inputs) {
+                        if is_truth_value(&i.value) && boxes.iter().any(|a| inside(a, i.row, i.column)) {
+                            k.value.clone_from(&i.value);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+
+            /// Where the checkboxes of a sheet are.
+            fn checkbox_areas(&self, sheet: u32) -> Result<Vec<CellArea>> {
+                Ok(self.sheet_rules(sheet)?.validations.into_iter().filter(|v| v.is() == RuleKind::Checkbox).map(|v| v.area).collect())
+            }
+
             /// The colour and validation rules of a sheet.
             pub fn sheet_rules(&self, sheet: u32) -> Result<SheetRules> {
                 self.thing(sheet)
@@ -867,8 +889,32 @@ impl Workbook {
         })
     }
 
-    /// Refuse cell inputs the sheet's validation rules do not allow (before writing them).
+    /// Refuse cell inputs the sheet's validation rules do not allow (before writing them with
+    /// [`Self::set_sheet_cells`]).
     pub fn check_sheet_inputs(&self, sheet: u32, inputs: &[SheetInput]) -> Result<()> {
+        self.check_sheet_results(sheet, &self.as_typed(sheet, inputs)?)
+    }
+
+    /// [`Self::check_sheet_inputs`] for pasted cells, before [`Self::paste_cells`] writes them.
+    pub fn check_pasted_cells(&self, sheet: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode) -> Result<()> {
+        // Formats alone write nothing.
+        if mode == PasteMode::Formats {
+            return Ok(());
+        }
+        let boxes = self.checkbox_areas(sheet)?;
+        let inputs = self.sheets().pasted_inputs(sheet, at, cells, mode, &boxes)?;
+        self.check_sheet_results(sheet, &inputs)
+    }
+
+    /// [`Sheets::paste_shaped`], where a checkbox takes TRUE and FALSE whatever its format is.
+    pub fn paste_cells(&mut self, sheet: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, shape: &PasteShape) -> Result<CellArea> {
+        let boxes = self.checkbox_areas(sheet)?;
+        self.with_sheets(|s| s.paste_beside(sheet, at, cells, mode, shape, &boxes))
+    }
+
+    /// [`Self::check_sheet_inputs`] for values that are entered as they are, also in cells with
+    /// the format Text.
+    pub fn check_sheet_results(&self, sheet: u32, inputs: &[SheetInput]) -> Result<()> {
         let mut rules = self.sheet_rules(sheet)?.validations;
         rules.retain(|v| !v.warn && inputs.iter().any(|i| inside(&v.area, i.row, i.column)));
         if rules.is_empty() {
@@ -880,7 +926,7 @@ impl Workbook {
         let unmet = self.sheets().unmet(sheet, &rules, &cells, &typed)?;
         for i in inputs {
             if let Some(v) = rules.iter().enumerate().find(|(n, _)| unmet.contains(&(*n, i.row, i.column))).map(|(_, v)| v) {
-                bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(&i.value));
+                bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(i.value.strip_prefix('\'').unwrap_or(&i.value)));
             }
             for (v, list) in rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, i.row, i.column)) {
                 if let Some(why) = v.refuses(&i.value, list, self.sheets().day_first(sheet, i.row, i.column)) {
@@ -911,9 +957,10 @@ impl Reader {
         }
         let lists = self.rule_lists(&rules)?;
         let input = SheetInput { row, column, value: value.to_string(), base: None };
-        let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[&input])?;
+        let input = &self.as_typed(sheet, std::slice::from_ref(&input))?[0];
+        let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[input])?;
         Ok(rules.iter().zip(&lists).enumerate().find_map(|(n, (v, list))| {
-            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(value, list, self.sheets().day_first(sheet, row, column))? };
+            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(&input.value, list, self.sheets().day_first(sheet, row, column))? };
             // A rule that only marks says nothing when a value is entered.
             let alert = match (v.alert, v.warn) { (Some(a), _) => a, (None, false) => AlertStyle::Stop, (None, true) => return None };
             Some(RuleAnswer { alert, why, title: v.title.clone().filter(|t| !t.trim().is_empty()) })

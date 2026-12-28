@@ -4,6 +4,16 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Fixed
+
+- **A cell with the format Text keeps what is typed or pasted** (#145). `007` became 7, `15%` became 0.15,
+  `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
+  phone numbers that begin with `+`. Text that begins with `=` is still a formula, and a checkbox is still
+  TRUE or FALSE. A number that was in the cell before it got the format stays a number until someone
+  types in the cell. A rule for numbers or dates now refuses what is typed there, because it would be text.
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if

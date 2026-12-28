@@ -565,7 +565,10 @@ impl Sheets {
                 let cells: Vec<SeriesCell> = (0..n as usize)
                     .map(|k| {
                         let s = cell(line, k);
-                        SeriesCell { text: s.input.as_deref().filter(|_| s.is_text), number: plain_number(s) }
+                        let text = s.input.as_deref().filter(|_| s.is_text);
+                        // The mark of text before the digits in a cell for text is no word that they count on.
+                        let digits = text.and_then(|t| t.strip_prefix('\'')).filter(|t| style(line, k).num_fmt == super::TEXT_FORMAT && t.bytes().all(|b| b.is_ascii_digit()));
+                        SeriesCell { text: digits.or(text), number: plain_number(s) }
                     })
                     .collect();
                 let dates = (0..n as usize).all(|k| ironcalc::base::formatter::lexer::is_likely_date_number_format(&style(line, k).num_fmt));
@@ -737,6 +740,38 @@ impl Sheets {
     /// [`Self::paste_cells`] with merges, borders and column widths. Merges come with `all`,
     /// borders with every mode that takes formats, widths whenever they are given.
     pub fn paste_shaped(&mut self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, shape: &PasteShape) -> Result<CellArea> {
+        self.paste_beside(index, at, cells, mode, shape, &[])
+    }
+
+    /// Whether a pasted cell stays the text it is, because the cell has the format Text after the
+    /// paste. The checkboxes in `boxes` take TRUE and FALSE.
+    fn pasted_as_text(&self, index: u32, row: u32, column: u32, cell: &PastedCell, mode: PasteMode, boxes: &[CellArea]) -> bool {
+        if cell.value.is_empty() || super::is_truth_value(&cell.value) && boxes.iter().any(|a| crate::sheetrules::inside(a, row, column)) {
+            return false;
+        }
+        if mode == PasteMode::All {
+            return cell.style.as_ref().and_then(|s| s.num_fmt.as_deref()) == Some(super::TEXT_FORMAT);
+        }
+        self.number_format(index, row, column).is_ok_and(|f| f == super::TEXT_FORMAT)
+    }
+
+    /// The pasted values as cell inputs, for a check before they are written.
+    pub(crate) fn pasted_inputs(&self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, boxes: &[CellArea]) -> Result<Vec<SheetInput>> {
+        self.check_index(index)?;
+        let mut out = Vec::new();
+        for (dr, line) in cells.iter().enumerate() {
+            for (dc, p) in line.iter().enumerate() {
+                let (row, column) = (at.0.saturating_add(dr as u32), at.1.saturating_add(dc as u32));
+                let formula = || p.formula.as_deref().filter(|_| mode != PasteMode::Values).and_then(|f| self.pasted_formula(index, row, column, f)).is_some();
+                let text = !p.value.starts_with('=') && self.pasted_as_text(index, row, column, p, mode, boxes) && !formula();
+                out.push(SheetInput { row, column, value: if text { format!("'{}", p.value) } else { p.value.clone() }, base: None });
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Self::paste_shaped`] on a sheet with checkboxes in `boxes`.
+    pub(crate) fn paste_beside(&mut self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, shape: &PasteShape, boxes: &[CellArea]) -> Result<CellArea> {
         self.check_index(index)?;
         let columns = cells.iter().map(|r| r.len()).max().unwrap_or(0);
         if columns == 0 {
@@ -793,8 +828,8 @@ impl Sheets {
                 }
                 let (value, text) = match (cell, formula) {
                     (_, Some(f)) => (f, false),
-                    // A cell for text takes the date as the text it was.
-                    (Some(p), None) if date.is_some() && !formats && self.number_format(index, r, c)? == "@" => (super::literal_text(&p.value), true),
+                    // A cell for text takes a number or a date as the text it was.
+                    (Some(p), None) if self.pasted_as_text(index, r, c, p, mode, boxes) => (super::literal_text(&p.value), true),
                     (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
                     (Some(p), None) if p.text => (super::literal_text(&p.value), true),
                     (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),

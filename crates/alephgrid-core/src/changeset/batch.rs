@@ -979,7 +979,7 @@ impl Workbook {
         let at: Vec<(u32, u32)> = (row..row + height).flat_map(|r| (column..column + width).map(move |c| (r, c))).collect();
         let before = self.cells_now(index, &at)?;
         let inputs: Vec<SheetInput> = cells.iter().enumerate().flat_map(|(r, line)| line.iter().enumerate().map(move |(c, p)| SheetInput { row: row + r as u32, column: column + c as u32, value: p.value.clone(), base: None })).collect();
-        self.check_sheet_inputs(index, &inputs)?;
+        self.check_sheet_results(index, &inputs)?;
         let formulas = self.summary_formulas(source, &table, &body, total, &area)?;
         let has_total = total.is_some();
         self.with_sheets(|s| {

@@ -453,6 +453,13 @@ impl Workbook {
 
     /// [`Self::set_sheet_cells`], with the rows that grow so that text of several lines shows.
     pub fn set_sheet_cells_with(&mut self, sheet: u32, inputs: &[crate::sheets::SheetInput], heights: &[crate::sheets::RowHeights]) -> Result<()> {
+        let inputs = self.as_typed(sheet, inputs)?;
+        self.set_sheet_results(sheet, &inputs, heights)
+    }
+
+    /// [`Self::set_sheet_cells_with`] for values that nobody typed (a scenario, what a tool worked
+    /// out): a number is one in a cell with the format Text too, so that sums go on counting it.
+    pub(crate) fn set_sheet_results(&mut self, sheet: u32, inputs: &[crate::sheets::SheetInput], heights: &[crate::sheets::RowHeights]) -> Result<()> {
         self.refuse_cells_under_tables(sheet, inputs)?;
         let mut inputs = inputs.to_vec();
         let new = self.table_formulas_of(sheet, &inputs)?;

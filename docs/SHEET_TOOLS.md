@@ -74,6 +74,8 @@ first, such as `d/m/yy`, it is read day first, as 4 January. `2027-01-04` is the
 A Table's column of dates reads them the same way: day first if the language of the column (*Column
 formats*) shows them so. It refuses text that is no date.
 
+In a cell with the format Text, what you type stays text: `007`, `15%`, `4/1/27`. Only `=` begins a formula.
+
 ## Insert and delete cells
 
 - **Where:** *Edit → Insert cells…* and *Delete cells…*, the cell menu, Ctrl+Shift+= and Ctrl+-.
