@@ -33,6 +33,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   for a while or the workbook was opened again, and the totals still counted it. Now such rows stay while
   the workbook is open. After it is opened again they are gone, and formulas that read the shown rows of a
   filtered or sorted Table by address are marked as waiting until they are worked out again.
+- One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
+  as waiting, and are worked out in the background.
 
 ## 0.6.0 - 2026-12-27
 

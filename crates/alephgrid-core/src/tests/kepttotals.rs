@@ -1321,3 +1321,12 @@ fn issue_287_opening_without_a_filter_makes_nothing_wait() {
     b.t.reopen();
     assert_eq!(b.t.wb.waiting_cells(), 0);
 }
+
+/// An edit adjusts about a thousand totals itself; the others wait rather than hold it up.
+#[test]
+fn an_edit_adjusts_a_bounded_number_of_totals() {
+    let (mut t, _) = totals_above(1500);
+    set_in(&mut t, "sales", 59, "amount", "5000");
+    let waiting = t.wb.waiting_cells();
+    assert!((400..=600).contains(&waiting), "{waiting} wait");
+}

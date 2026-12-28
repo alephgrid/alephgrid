@@ -319,7 +319,8 @@ impl Workbook {
                 let place = |slot: u32| at.get(&slot).copied();
                 if carried.adjusts() {
                     // What the stale cells need is what formulas use of the earlier values.
-                    let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>())?;
+                    // Those left out are not known, so their cells wait, as they do for a scan.
+                    let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>(), later || fresh_later)?;
                     carried.adjust(&db, &used)?;
                     router.know(&carried);
                 }

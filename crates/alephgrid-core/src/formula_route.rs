@@ -47,6 +47,9 @@ const MAX_ASKED: usize = 300;
 /// Most totals moved in one statement by the difference an edit made, and most that are moved
 /// though no formula uses them now.
 const MAX_MOVED: usize = 150;
+/// Most values looked up for formulas in use within a change whose other results are put off:
+/// about a second's work is too long for everyone who waits to write.
+const MAX_MOVED_AT_ONCE: usize = 1000;
 /// Most sets of rows (views) whose unused totals are moved: each takes a statement.
 const MAX_MOVED_VIEWS: usize = 4;
 /// Results kept between changes, until the Table or its view changes.
@@ -1013,9 +1016,13 @@ impl<'a, 'b> Router<'a, 'b> {
         *self.stands.borrow_mut() = carried.stands.clone();
     }
 
-    /// The keys of the values these formulas need that are not known yet.
-    pub(crate) fn needs(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<BTreeSet<String>> {
+    /// The keys of the values these formulas need that are not known yet. When `brief`, those of
+    /// the first formulas, up to about [`MAX_MOVED_AT_ONCE`].
+    pub(crate) fn needs(&self, formulas: &[(&str, Option<&CellRef>)], brief: bool) -> Result<BTreeSet<String>> {
         for (f, at) in formulas {
+            if brief && self.asked.borrow().values().map(BTreeSet::len).sum::<usize>() >= MAX_MOVED_AT_ONCE {
+                break;
+            }
             self.collect(f, *at)?;
         }
         self.points.borrow_mut().clear();
