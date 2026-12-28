@@ -1298,3 +1298,26 @@ fn a_large_number_among_several_changed_records() {
     let want: f64 = all_rows(&b.t.wb, b.whole).iter().filter_map(|r| number(&r[1])).sum();
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "three amounts in one step");
 }
+
+/// An idle grid gives its rows up, but not while others would be shown in their place.
+#[test]
+fn issue_287_only_rows_that_could_differ_are_kept_for_an_idle_grid() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.t.wb.view_info(b.grid()).unwrap();
+    b.set(1, "amount", "121");
+    b.t.wb.shared().expire_views(0);
+    assert!(b.t.wb.shared().table_view("sales").mat.lock().unwrap().is_none(), "an amount moves no row");
+    b.t.wb.view_info(b.grid()).unwrap();
+    b.set(1, "kind", "c");
+    b.t.wb.shared().expire_views(0);
+    assert!(b.t.wb.shared().table_view("sales").mat.lock().unwrap().as_ref().is_some_and(|m| m.perm.is_some()), "the row that left the filter stays shown");
+}
+
+/// Opening a workbook leaves results alone when no grid can show other rows.
+#[test]
+fn issue_287_opening_without_a_filter_makes_nothing_wait() {
+    let mut b = Book::with_formulas(ROWS);
+    b.t.reopen();
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+}

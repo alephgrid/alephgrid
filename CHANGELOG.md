@@ -28,6 +28,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A total of a column that looks up another Table follows a change in that Table and back** (#286). When
   a Table's column looks up a Table whose own columns read the first one, directly or through more Tables,
   an edit could leave the total at its earlier value.
+- **Totals go by the rows the grid shows, also when the grid is built again** (#287). A row that left the
+  filter stays in the grid until the filter is set again, but it also went when the Table was not looked at
+  for a while or the workbook was opened again, and the totals still counted it. Now such rows stay while
+  the workbook is open. After it is opened again they are gone, and formulas that read the shown rows of a
+  filtered or sorted Table by address are marked as waiting until they are worked out again.
 
 ## 0.6.0 - 2026-12-27
 

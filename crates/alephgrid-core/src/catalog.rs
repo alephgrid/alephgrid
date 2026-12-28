@@ -70,6 +70,8 @@ pub struct Shared {
     /// sheet change that may still be taken back.
     sheets_base: AtomicU64,
     sheets_settled: Condvar,
+    /// The revision that last changed each Table's data since the workbook was opened.
+    data_at: Mutex<HashMap<String, u64>>,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -235,6 +237,7 @@ impl Shared {
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),
             sheets_settled: Condvar::new(),
+            data_at: Mutex::default(),
         }
     }
 
@@ -336,14 +339,35 @@ impl Shared {
         self.catalog().views.values().cloned().collect()
     }
 
+    /// Revision `revision` changed the data of `tables`. Said before it commits: too early keeps
+    /// rows a little longer (see [`Shared::expire_views`]), too late could drop them.
+    pub(crate) fn data_changed(&self, tables: impl Iterator<Item = String>, revision: u64) {
+        self.data_at.lock().unwrap_or_else(|e| e.into_inner()).extend(tables.map(|t| (t, revision)));
+    }
+
+    /// Whether the rows built for a Table's own view may be others than its filters and sort
+    /// give now.
+    fn may_differ(&self, m: &Materialized) -> bool {
+        match m.rows_at.load(Ordering::SeqCst) {
+            // By a calculated column, which can change with other Tables.
+            0 => true,
+            at => self.data_at.lock().unwrap_or_else(|e| e.into_inner()).get(&m.spec.table).is_some_and(|r| *r > at),
+        }
+    }
+
     /// Drop the materializations of views not used for `idle_ms`; they are rebuilt from
-    /// their spec on next use. Returns how many were dropped.
+    /// their spec on next use. Returns how many were dropped. A Table's own view stays while
+    /// building it again could show other rows: formulas on the sheets count the rows shown,
+    /// and nothing would tell them.
     pub fn expire_views(&self, idle_ms: u64) -> usize {
         let now = storage::now_ms();
         let mut n = 0;
         for v in self.views() {
             if now.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) >= idle_ms {
                 if let Ok(mut m) = v.mat.try_lock() {
+                    if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.may_differ(m)) {
+                        continue;
+                    }
                     if m.take().is_some() {
                         n += 1;
                     }

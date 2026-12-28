@@ -223,6 +223,34 @@ impl Workbook {
         self.show_waiting(waiting);
     }
 
+    /// As the workbook is opened: formulas that read the rows shown of a filtered or sorted Table
+    /// wait for a new result. The grid builds those rows anew, without the ones that had left the
+    /// filter but were still shown, and the file does not say whether there were any.
+    pub(crate) fn doubt_shown_rows(&mut self) -> Result<()> {
+        let cells = storage::table_cells(&self.conn)?;
+        if cells.iter().all(|c| c.value.is_none()) {
+            return Ok(());
+        }
+        let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
+        // Places that cannot be worked out must not keep the workbook from opening.
+        let places = Places::load(&self.db()).ok();
+        let arranged: Option<BTreeSet<String>> = places.as_ref().map(|p| p.tables.iter().filter(|t| !t.view.sort.is_empty() || !t.view.filters.is_empty()).map(|t| t.table.to_lowercase()).collect());
+        let doubtful = |formula: &str| match (&places, &arranged) {
+            (Some(p), Some(arranged)) if !arranged.is_empty() => {
+                let r = p.reads(formula, None);
+                r.addressed && r.tables.iter().any(|t| arranged.contains(t))
+            }
+            (Some(_), _) => false,
+            _ => true,
+        };
+        let now = storage::revision(&self.conn)?;
+        let mut waiting = self.waiting.clone();
+        for c in cells.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot) && doubtful(&c.formula)) {
+            waiting.entry(c.slot).or_insert(now);
+        }
+        self.set_waiting(waiting)
+    }
+
     fn show_waiting(&mut self, waiting: Waiting) {
         self.sheets().set_waiting(waiting.keys().copied().collect());
         self.waiting = waiting;

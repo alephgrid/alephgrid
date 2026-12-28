@@ -219,6 +219,7 @@ impl Workbook {
         wb.set_function_runtime(None, None)?;
         wb.sheets().follow_clock(crate::clock::zone())?;
         wb.load_waiting();
+        wb.doubt_shown_rows()?;
         Ok(wb)
     }
 
@@ -464,6 +465,8 @@ impl Workbook {
             }
             let encoded = encode(&out);
             let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
+            let changed = storage::data_revisions(&self.conn)?;
+            self.shared.data_changed(changed.into_iter().filter(|(_, r)| *r == rev).map(|(t, _)| t), rev);
             faults::check("commit")?;
             if let Some(stop) = &self.stop {
                 stop.check_commit()?;
