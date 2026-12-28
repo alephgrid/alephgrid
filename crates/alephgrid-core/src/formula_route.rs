@@ -23,11 +23,12 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
-use crate::catalog::Scratch;
+use crate::catalog::{Materialized, Scratch};
 use crate::reads::{filter_sql, Db, ERROR_PREFIX};
 use crate::sheets::MAX_ROWS;
 use crate::sheettables::PlacedTable;
@@ -483,6 +484,9 @@ struct Rows {
     digest: String,
     sort: Vec<SortKey>,
     filters: Vec<Filter>,
+    /// The scratch table of the rows the grid shows, when those may be others than the filters
+    /// and sort give now: a row edited out of a filter stays shown until the view is built again.
+    shown: Option<String>,
 }
 
 /// What a value was read with, to tell whether a change of the Table reaches it.
@@ -510,6 +514,9 @@ impl RouteCache {
         for c in &carried.values {
             self.put(c.key.clone(), Kept { revisions: vec![(carried.table.clone(), revision)], ..c.kept.clone() });
         }
+        if let Some(m) = &carried.stands {
+            m.rows_at.store(revision, Ordering::SeqCst);
+        }
     }
 }
 
@@ -524,6 +531,8 @@ pub(crate) struct Carried {
     moving: Vec<Moving>,
     /// The copies of the changed rows before and after the change.
     copies: (String, String),
+    /// The rows the grid shows, when they are still those of its filters and sort.
+    stands: Option<Arc<Materialized>>,
     /// What the change reached, when it only set cells of one Table's records.
     reached: Option<Reached>,
 }
@@ -672,13 +681,25 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let goes_by = |sort: &[SortKey], filters: &[Filter]| sort.iter().map(|k| &k.column).chain(filters.iter().map(|f| &f.column)).any(|c| reached.contains(c));
     // The shown rows, or their order, may be others now.
     let moved = places.tables.iter().find(|t| t.table == *table).is_some_and(|t| goes_by(&t.view.sort, &t.view.filters));
+    let grid = db.shared.table_view(table).mat.try_lock().ok().and_then(|m| m.clone());
+    let gen = storage::table_meta(db.conn, table)?.gen;
+    let grid = grid.filter(|m| m.gen == gen && m.perm.is_some());
+    let stands = grid.clone().filter(|m| m.rows_at.load(Ordering::SeqCst) == change.revision && !goes_by(&m.spec.sort, &m.spec.filters));
     let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
     let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), reached: Some(followed), ..Default::default() };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), stands, reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }
     let judge = |rows: &Rows| -> Result<Change> {
+        if let Some(name) = &rows.shown {
+            // The grid's rows stay as they are, whatever the change did.
+            let Some(p) = grid.as_ref().and_then(|m| m.perm.as_ref()).filter(|p| p.name == *name) else { return Ok(Change::Moved) };
+            return Ok(match db.scratch_visible(p)? {
+                true => Change::Same { among: Some(format!("{ID} IN (SELECT {ID} FROM {})", p.qualified())), told: true },
+                false => Change::Moved,
+            });
+        }
         if goes_by(&rows.sort, &rows.filters) {
             return Ok(Change::Moved);
         }
@@ -858,6 +879,8 @@ struct ViewSql {
     order: Vec<String>,
     filters: Vec<String>,
     rows: Arc<Rows>,
+    /// The rows as already built for the grid, and how many they are.
+    shown: Option<(Arc<Scratch>, u64)>,
 }
 
 /// Computes slot formulas for one round: ask for everything with [`Router::collect`], then
@@ -879,6 +902,8 @@ pub(crate) struct Router<'a, 'b> {
     counts: RefCell<HashMap<Source, u64>>,
     /// Views by table, and whether every record is asked for.
     views: RefCell<HashMap<(String, bool), Rc<ViewSql>>>,
+    /// See [`Carried::stands`].
+    stands: RefCell<Option<Arc<Materialized>>>,
     generations: RefCell<HashMap<String, String>>,
     /// Block labels by first column, those on the hidden sheet and new ones, with widths.
     layout: RefCell<BTreeMap<u32, (String, u32)>>,
@@ -902,7 +927,7 @@ impl<'a, 'b> Router<'a, 'b> {
             collecting: Cell::new(false),
             cheap: Cell::new(false),
             shared_only: Cell::new(false),
-            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), generations: Default::default(),
+            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), stands: Default::default(), generations: Default::default(),
             layout: RefCell::new(layout), made: Default::default(), scans: Cell::new(0), links: Default::default(), checks: crate::reads::Build::new(),
         }
     }
@@ -927,6 +952,7 @@ impl<'a, 'b> Router<'a, 'b> {
     /// Start from values known already (see [`carry`]).
     pub(crate) fn know(&self, carried: &Carried) {
         self.memo.borrow_mut().extend(carried.values.iter().map(|c| (c.key.clone(), c.kept.found.clone())));
+        *self.stands.borrow_mut() = carried.stands.clone();
     }
 
     /// The keys of the values these formulas need that are not known yet.
@@ -1938,7 +1964,8 @@ impl<'a, 'b> Router<'a, 'b> {
         Ok(ColumnSql { x, error, ty })
     }
 
-    /// The sort order, the filters and the rows of a source's view.
+    /// The sort order, the filters and the rows of a source's view, decided once: keys name the
+    /// rows that are read, so both must go by the same.
     fn view(&self, s: &Source) -> Result<Rc<ViewSql>> {
         let key = (s.table.clone(), s.all);
         if let Some(v) = self.views.borrow().get(&key) {
@@ -1951,7 +1978,7 @@ impl<'a, 'b> Router<'a, 'b> {
 
     fn read_view(&self, s: &Source) -> Result<ViewSql> {
         let Some(t) = self.places.tables.iter().find(|t| t.table == s.table && !s.all && !t.view.is_identity()) else {
-            return Ok(ViewSql { order: vec![], filters: vec![], rows: Default::default() });
+            return Ok(ViewSql { order: vec![], filters: vec![], rows: Default::default(), shown: None });
         };
         let columns = self.db.columns(&s.table)?;
         let mut filters = Vec::new();
@@ -1960,21 +1987,30 @@ impl<'a, 'b> Router<'a, 'b> {
             filters.push(filter_sql(c, f)?);
         }
         let order = t.view.sort.iter().map(|k| format!("{} {} NULLS LAST", ident(&k.column), if k.desc { "DESC" } else { "ASC" })).collect();
-        let digest = serde_json::to_string(&(&t.view.sort, &t.view.filters))?;
-        Ok(ViewSql { order, filters, rows: Arc::new(Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone() }) })
+        let mut digest = serde_json::to_string(&(&t.view.sort, &t.view.filters))?;
+        let grid = self.shown_order(t)?;
+        let other = grid.as_ref().filter(|(.., same)| !same).map(|(p, ..)| p.name.clone());
+        if let Some(name) = &other {
+            digest.push_str(&format!("|{name}"));
+        }
+        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), shown: other };
+        Ok(ViewSql { order, filters, rows: Arc::new(rows), shown: grid.map(|(p, n, _)| (p, n)) })
     }
 
     /// The Table's shown order as already built for the grid, when it is current and this
-    /// connection can see it.
-    fn shown_order(&self, table: &str) -> Result<Option<(std::sync::Arc<Scratch>, u64)>> {
-        let Some(t) = self.places.tables.iter().find(|t| t.table == table) else { return Ok(None) };
-        let entry = self.db.shared.table_view(table);
+    /// connection can see it: its rows, how many, and whether they are the ones the filters
+    /// and sort give now.
+    fn shown_order(&self, t: &PlacedTable) -> Result<Option<(Arc<Scratch>, u64, bool)>> {
+        let entry = self.db.shared.table_view(&t.table);
         let Some(m) = entry.mat.try_lock().ok().and_then(|m| m.clone()) else { return Ok(None) };
-        let gen = storage::table_meta(self.db.conn, table)?.gen;
+        let gen = storage::table_meta(self.db.conn, &t.table)?.gen;
         match &m.perm {
             Some(p) if m.gen == gen && m.spec == t.view && self.db.scratch_visible(p)? => {
                 self.db.keep.borrow_mut().push(p.clone());
-                Ok(Some((p.clone(), m.row_count)))
+                // Revision 0 is a table this very change is writing.
+                let now = storage::data_revisions(self.db.conn)?.get(&t.table).copied().filter(|r| *r > 0);
+                let same = now == Some(m.rows_at.load(Ordering::SeqCst)) || self.stands.borrow().as_ref().is_some_and(|s| Arc::ptr_eq(s, &m));
+                Ok(Some((p.clone(), m.row_count, same)))
             }
             _ => Ok(None),
         }
@@ -1999,7 +2035,7 @@ impl<'a, 'b> Router<'a, 'b> {
             Some(e) => format!("{c} >= {} AND {c} < {e}", s.start),
             None => format!("{c} >= {}", s.start),
         };
-        if let Some((p, _)) = self.shown_order(&s.table)? {
+        if let Some((p, _)) = &view.shown {
             return Ok(format!("SELECT b.* EXCLUDE ({ORD}), p._rf_pos AS {ORD} FROM ({base}) b JOIN {} p USING ({ID}) WHERE {}", p.qualified(), bounds("p._rf_pos")));
         }
         let kept = if filters.is_empty() { base.clone() } else { format!("SELECT * FROM ({base}) WHERE {}", filters.join(" AND ")) };
@@ -2019,8 +2055,8 @@ impl<'a, 'b> Router<'a, 'b> {
         let filters = &view.filters;
         let total = if filters.is_empty() {
             self.db.count_rows(&s.table)?
-        } else if let Some((_, n)) = self.shown_order(&s.table)? {
-            n
+        } else if let Some((_, n)) = &view.shown {
+            *n
         } else {
             self.scan()?;
             let base = &self.info(&s.table)?.base;

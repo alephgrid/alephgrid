@@ -705,6 +705,50 @@ fn totals_of_a_table_with_capitals_in_its_name_are_adjusted() {
     }
 }
 
+/// 100 totals by address over 6,000 records: an edit under a filter reads nothing again, not for
+/// that filter and not while a row that left it is still shown.
+#[test]
+fn an_edit_under_a_filter_reads_nothing_again() {
+    let mut b = Book::new("SELECT ['a', 'b', 'c'][1 + i % 3] AS kind, i::DOUBLE AS amount, (i % 100)::INTEGER AS qty, 'n' AS note FROM range(6000) r(i)");
+    b.t.wb.put_off_results(Some(0));
+    b.show(kind("a"));
+    let formulas: Vec<String> = (0..100).map(|q| format!("=SUMIFS(B2:B7000,C2:C7000,{q})")).collect();
+    b.enter(&formulas.iter().map(String::as_str).collect::<Vec<_>>());
+    let check = |b: &Book, when: &str| {
+        let shown = all_rows(&b.t.wb, b.grid());
+        for q in 0..100 {
+            let want: f64 = shown.iter().filter(|r| number(&r[2]) == Some(q as f64)).filter_map(|r| number(&r[1])).sum();
+            assert_eq!(b.text(q).parse::<f64>().ok(), Some(want), "{when}: quantity {q}");
+        }
+    };
+    b.show(kind("b"));
+    b.show(kind("a"));
+    let set = |b: &mut Book, record: i64, column: &str, value: &str| {
+        let one = CellEdit { row: 0, column: column.into(), value: Some(value.into()), record: Some(record), base: None };
+        b.t.wb.edit(b.whole, &[one]).unwrap();
+        b.t.wb.waiting_cells()
+    };
+    // Record 0 is of kind a, record 1 of kind b.
+    assert_eq!(set(&mut b, 0, "amount", "5000"), 0, "a shown record");
+    check(&b, "a shown record");
+    assert_eq!(set(&mut b, 1, "amount", "77"), 0, "a hidden record");
+    check(&b, "a hidden record");
+    b.show(kind("b"));
+    check(&b, "the filter that was on before");
+    // Record 1 leaves filter b and stays shown. That is read once, and moved after that.
+    set(&mut b, 1, "kind", "c");
+    settle(&mut b.t);
+    check(&b, "a record left the filter");
+    b.enter(&formulas.iter().map(String::as_str).collect::<Vec<_>>());
+    for value in ["78", "79"] {
+        assert_eq!(set(&mut b, 1, "amount", value), 0, "a record still shown");
+        check(&b, "a record still shown");
+    }
+    b.show(kind("b"));
+    b.show(kind("c"));
+    check(&b, "where the record went");
+}
+
 /// A few totals kept for other filters are moved as well: going back to one reads nothing.
 #[test]
 fn totals_of_other_filters_are_adjusted_too() {
@@ -723,5 +767,59 @@ fn totals_of_other_filters_are_adjusted_too() {
         b.t.wb.set_table_view("sales", view).unwrap();
         assert_eq!(b.t.wb.waiting_cells(), 0, "nothing is read again");
         assert_eq!(now(&b), (want.0.into(), want.1.into()));
+    }
+}
+
+/// As the 200 mixed changes above, with other seeds, results put off, a sort by the edited
+/// column, and changes of a cell and the view in one step.
+#[test]
+fn every_formula_is_right_through_changes_of_cells_and_views_at_once() {
+    let by_amount = ViewSpec { sort: largest_first().sort, ..where_is("qty", FilterOp::Lte, json!(4)) };
+    let views = [kind("a"), by_amount, where_is("amount", FilterOp::Gt, json!(300)), all_of()];
+    for seed in 1..=4u64 {
+        let mut b = Book::with_formulas(
+            "SELECT ['a', 'b', 'c'][1 + i % 3] AS kind, (i * 70)::DOUBLE AS amount, (i % 5 + 1)::INTEGER AS qty,
+                    CASE WHEN i % 4 = 0 THEN NULL ELSE ['x', 'y'][1 + i % 2] END AS note FROM range(12) r(i)",
+        );
+        b.t.wb.put_off_results((seed % 2 == 0).then_some(0));
+        b.check_each(&views, "before");
+        let mut state = seed;
+        let mut pick = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for step in 0..80 {
+            let name = ["amount", "amount", "qty", "note", "kind"][pick(5) as usize];
+            let value = match name {
+                "kind" => ["a", "b", "c"][pick(3) as usize].to_string(),
+                "amount" => pick(700).to_string(),
+                "qty" => pick(8).to_string(),
+                _ => ["x", "y", ""][pick(3) as usize].to_string(),
+            };
+            let next = views[pick(4) as usize].clone();
+            let did = match pick(8) {
+                0..=3 => {
+                    let record = pick(12) as i64;
+                    b.set(record, name, &value);
+                    format!("{name} of {record} = {value:?}")
+                }
+                4 | 5 => {
+                    b.show(next.clone());
+                    format!("{next:?}")
+                }
+                6 => {
+                    let record = pick(12) as i64;
+                    let view_first = pick(2) == 0;
+                    set_and_show(&mut b, (record, name, &value), &next, view_first);
+                    format!("{name} of {record} = {value:?} and {next:?}, view first {view_first}")
+                }
+                _ => {
+                    b.enter(&FORMULAS);
+                    "typed again".to_string()
+                }
+            };
+            b.check(&format!("seed {seed}, change {step}, {did}"));
+        }
+        b.check_each(&views, &format!("seed {seed}, at the end"));
     }
 }

@@ -180,6 +180,10 @@ pub struct Materialized {
     /// The stored formula results the permutation was built from; its pages read them too,
     /// so order and values agree (flagged when stale).
     pub results: Option<Arc<crate::results::StoredResults>>,
+    /// The Table's data revision at which `perm` holds the rows, in the order, that its filters
+    /// and sort give. Later the two can differ: a row edited out of a filter stays shown. 0 when
+    /// that is not known.
+    pub(crate) rows_at: AtomicU64,
 }
 
 /// A scratch table, dropped (by [`Shared::sweep`]) when its last reference goes.

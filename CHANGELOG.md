@@ -19,6 +19,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   that took about two seconds after every edit.
 - The same holds for Tables with capital letters in their names. Their totals were read again after every
   edit.
+- **Totals follow a row that left the filter but is still shown.** Such a row stays in the grid until the
+  filter is set again. A change of its amount did not reach the totals, and after the filter was set
+  again a total could still count the row.
 
 ## 0.6.0 - 2026-12-27
 

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -928,7 +929,7 @@ impl Db<'_> {
             }
             // Only the order of the columns changed: the rows keep their places.
             let columns = ordered(m.columns.clone(), &order);
-            let m = Arc::new(Materialized { gen, spec, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
+            let m = Arc::new(Materialized { gen, spec, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone(), rows_at: m.rows_at.load(Ordering::SeqCst).into() });
             if !self.in_txn {
                 *slot = Some(m.clone());
             }
@@ -938,7 +939,7 @@ impl Db<'_> {
         let columns = ordered(all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect(), &order);
         let built = if spec.is_identity() {
             let row_count = self.count_rows(&spec.table)?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: None, results: None }
+            Materialized { gen, spec: spec.clone(), columns, row_count, perm: None, results: None, rows_at: 0.into() }
         } else {
             if self.in_txn {
                 bail!("view {} changed during this operation; try again", entry.id);
@@ -964,8 +965,10 @@ impl Db<'_> {
             let results = if stored_only { None } else { self.results_for_view(&spec.table)? };
             let perm = self.shared.new_scratch(&format!("v{}", entry.id));
             // Build from one snapshot and stamp it with that snapshot's generation.
-            let (row_count, gen) = self.snapshot(|| {
+            let (row_count, gen, rows_at) = self.snapshot(|| {
                 let gen = storage::table_meta(self.conn, &spec.table)?.gen;
+                // Formula columns may come from older results, or change with other tables.
+                let rows_at = if stored_only { storage::data_revisions(self.conn)?.get(&spec.table).copied().unwrap_or(0) } else { 0 };
                 let source = match &results {
                     _ if stored_only => format!("SELECT * FROM main.{}", ident(&spec.table)),
                     // Fresh results holding every column used: the table itself is not read.
@@ -981,9 +984,9 @@ impl Db<'_> {
                     order.join(", ")
                 ))?;
                 let n: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {}", perm.qualified()), [], |r| r.get(0))?;
-                Ok((n as u64, gen))
+                Ok((n as u64, gen, rows_at))
             })?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r) }
+            Materialized { gen, spec: spec.clone(), columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r), rows_at: rows_at.into() }
         };
         let built = Arc::new(built);
         if !self.in_txn {
