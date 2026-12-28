@@ -1517,3 +1517,43 @@ fn a_grid_that_cannot_be_replaced_keeps_its_rows() {
     let want = b.shown_sum();
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "asked again");
 }
+
+/// Totals of a few changed rows are moved without the optimizer. The next statements of the
+/// workbook have it again, also after a change that failed on the way.
+#[test]
+fn moving_totals_leaves_the_optimizer_on() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("t", "SELECT i::DOUBLE AS n FROM range(10) r(i)").unwrap();
+    let s = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "=SUM(t[n])")]).unwrap();
+    let total = |t: &TempWb| t.wb.sheets().cell_value(&crate::table_formula::CellRef { sheet: "Report".into(), row: 1, column: 1 });
+    let view = t.wb.shared().table_view("t").id;
+    // Without the optimizer the filter that is never true stays in the plan.
+    let optimizes = |t: &TempWb| {
+        let plan: String = t.wb.conn.query_row("EXPLAIN SELECT n FROM main.t WHERE 1 = 2", [], |r| r.get(1)).unwrap();
+        plan.contains("Empty Result")
+    };
+    assert!(optimizes(&t));
+    t.wb.edit(view, &[edit(0, "n", "5")]).unwrap();
+    assert_eq!(total(&t), Some(crate::table_formula::CellValue::Number(50.0)));
+    assert!(optimizes(&t), "after a change");
+    crate::faults::fail_next("move_totals");
+    assert!(t.wb.edit(view, &[edit(0, "n", "6")]).is_err());
+    crate::faults::reset();
+    assert!(optimizes(&t), "after a change that failed");
+    assert_eq!(total(&t), Some(crate::table_formula::CellValue::Number(50.0)));
+}
+
+/// A change parses each formula once; nothing is kept when it is over.
+#[test]
+fn formulas_are_remembered_for_one_change() {
+    use crate::table_formula::{parsed, Remember};
+    let same = || std::rc::Rc::ptr_eq(&parsed("SUM(t[n])").unwrap(), &parsed("SUM(t[n])").unwrap());
+    assert!(!same());
+    let outer = Remember::formulas();
+    assert!(same());
+    drop(Remember::formulas());
+    assert!(same(), "the one that began ends it");
+    drop(outer);
+    assert!(!same());
+}

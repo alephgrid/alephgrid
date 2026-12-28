@@ -37,7 +37,7 @@ use crate::storage::{self, ID, ORD};
 use crate::table_formula::{
     column_type, compile_ast, constant_match, exact_match, parse_cell, CellRef, CellValue, ErrorCode, Expr, ExprKind, FormulaError, RangeForm, RangeRef, Reference, Relation, Relations, Span, Ty,
 };
-use crate::table_formula::{BinaryOp, UnaryOp, THIS_ROW, TOTALS};
+use crate::table_formula::{parsed, BinaryOp, UnaryOp, THIS_ROW, TOTALS};
 use crate::{Filter, SortKey, TotalKind};
 
 /// Most Table cells one formula may hand to the sheet engine as values.
@@ -52,6 +52,10 @@ const MAX_MOVED: usize = 150;
 const MAX_MOVED_AT_ONCE: usize = 1000;
 /// Most sets of rows (views) whose unused totals are moved: each takes a statement.
 const MAX_MOVED_VIEWS: usize = 4;
+/// Most changed rows whose sums are planned without the optimizer.
+const PLAINLY_ADDED: i64 = 100;
+/// What a connection does as a rule.
+pub(crate) const OPTIMIZE: &str = "PRAGMA enable_optimizer";
 /// Results kept between changes, until the Table or its view changes.
 const MAX_CACHED: usize = 20_000;
 
@@ -283,7 +287,7 @@ fn of_this_row(formula: &str) -> bool {
             _ => false,
         }
     }
-    (formula.contains('@') || formula.to_uppercase().contains("#THIS ROW")) && parse_cell(formula, None).is_ok_and(|e| walk(&e))
+    (formula.contains('@') || formula.to_uppercase().contains("#THIS ROW")) && parsed(formula).is_ok_and(|p| walk(&p.ast))
 }
 
 /// See [`Places::reads`].
@@ -613,21 +617,32 @@ impl Carried {
         if lists.is_empty() {
             return Ok(());
         }
-        let rough = self.roughness(db)?;
+        let (before, _) = &self.copies;
+        let rows = storage::one::<i64>(db.conn, &format!("SELECT count(*) FROM main.{}", ident(before)), [], |r| r.get(0))?;
+        let rough = if rows > 1 { self.roughness(db)? } else { 0.0 };
+        // Improving the plan of so many sums takes longer than adding up a few rows.
+        let plain = rows <= PLAINLY_ADDED;
+        if plain {
+            db.conn.execute_batch("PRAGMA disable_optimizer")?;
+        }
         for list in lists.into_values() {
             let mut list = list.into_iter().peekable();
             while list.peek().is_some() {
                 self.move_some(db, list.by_ref().take(MAX_MOVED).collect(), rough)?;
             }
         }
+        if plain {
+            // After a failure, taking back the change does this (see `workbook::take_back`).
+            db.conn.execute_batch(OPTIMIZE)?;
+        }
         Ok(())
     }
 
-    /// How much is added up for the parts of totals that changed: 0 when one row changed, whose
-    /// part is a number as it stands.
+    /// How much is added up for the parts of totals that changed. (When one row changed, its part
+    /// is a number as it stands.)
     fn roughness(&self, db: &Db) -> Result<f64> {
         let (before, after) = &self.copies;
-        if self.numbers.is_empty() || storage::one::<i64>(db.conn, &format!("SELECT count(*) FROM main.{}", ident(before)), [], |r| r.get(0))? <= 1 {
+        if self.numbers.is_empty() {
             return Ok(0.0);
         }
         let sizes: Vec<String> = self.numbers.iter().map(|n| format!("coalesce(sum(abs({n})), 0)")).collect();
@@ -640,6 +655,7 @@ impl Carried {
     fn move_some(&mut self, db: &Db, list: Vec<Moving>, rough: f64) -> Result<()> {
         let asks: Vec<String> = list.iter().map(|m| format!("CAST({} AS DOUBLE)", m.num)).collect();
         let among = list.first().and_then(|m| m.among.as_ref()).map(|c| format!(" WHERE {c}")).unwrap_or_default();
+        crate::faults::check("move_totals")?;
         let (before, after) = &self.copies;
         let sql = format!(
             "SELECT s._rf_side, {} FROM (SELECT * FROM (SELECT 0 AS _rf_side, * FROM main.{} UNION ALL BY NAME SELECT 1 AS _rf_side, * FROM main.{}){among}) s GROUP BY 1",
@@ -726,7 +742,9 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let gen = storage::table_meta(db.conn, table)?.gen;
     let grid = grid.filter(|m| m.gen == gen && m.perm.is_some());
     let stands = grid.clone().filter(|m| m.rows_at.load(Ordering::SeqCst) == change.revision && !goes_by(&m.spec.sort, &m.spec.filters));
-    let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
+    // How each column stands in SQL, with its errors.
+    let spelled: HashMap<&str, [String; 2]> = all.iter().map(|c| (c.name.as_str(), [format!("s.{}", ident(&c.name)), format!("s.{}", ident(&format!("{ERROR_PREFIX}{}", c.name)))])).collect();
+    let names = |sql: &str, column: &str| spelled.get(column).is_none_or(|s| s.iter().any(|x| sql.contains(x.as_str())));
     let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
     let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), stands, reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
@@ -1075,14 +1093,24 @@ impl<'a, 'b> Router<'a, 'b> {
     }
 
     /// Before [`Router::cheaply`]: read the single cells formulas name in Tables shown in
-    /// their stored order, together.
-    pub(crate) fn gather_cells(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<()> {
+    /// their stored order, together. Which formulas need rows read whatever those cells hold:
+    /// they ask for rows and for no such cell.
+    pub(crate) fn gather_cells(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<Vec<bool>> {
+        let mut rows = Vec::new();
+        let mut points = std::mem::take(&mut *self.points.borrow_mut());
         for (f, at) in formulas {
             self.collect(f, *at)?;
+            let asked = !std::mem::take(&mut *self.asked.borrow_mut()).is_empty();
+            let cells = std::mem::take(&mut *self.points.borrow_mut());
+            rows.push(asked && cells.is_empty());
+            for (of, cells) in cells {
+                points.entry(of).or_default().extend(cells);
+            }
         }
-        self.asked.borrow_mut().clear();
+        *self.points.borrow_mut() = points;
         self.points.borrow_mut().retain(|(table, all), _| *all || self.places.tables.iter().any(|t| t.table == *table && t.view.is_identity()));
-        self.flush().map(|_| ())
+        self.flush()?;
+        Ok(rows)
     }
 
     fn scan(&self) -> Result<()> {
@@ -1096,10 +1124,10 @@ impl<'a, 'b> Router<'a, 'b> {
     /// The value of a formula over whole columns when everything it needs is part of the scan
     /// all formulas share, and only arithmetic is left; `None` otherwise.
     fn batched(&self, formula: &str, slot: u32, at: Option<&CellRef>) -> Result<Option<CellValue>> {
-        let Ok(ast) = parse_cell(formula, None) else { return Ok(None) };
+        let Ok(known) = parsed(formula) else { return Ok(None) };
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
         self.shared_only.set(true);
-        let out = self.reduce(&f, &ast, &Around::default());
+        let out = self.reduce(&f, &known.ast, &Around::default());
         self.shared_only.set(false);
         match out {
             Err(Stop::Fail(e)) => Err(e),
@@ -1152,9 +1180,9 @@ impl<'a, 'b> Router<'a, 'b> {
     }
 
     fn run(&self, formula: &str, slot: u32, at: Option<&CellRef>) -> Step<(CellValue, Inputs)> {
-        let ast = parse_cell(formula, None).map_err(|error| Stop::Refuse(Refusal { error, large: false }))?;
+        let known = parsed(formula).map_err(|error| Stop::Refuse(Refusal { error, large: false }))?;
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
-        let out = self.reduce(&f, &ast, &Around::default())?;
+        let out = self.reduce(&f, &known.ast, &Around::default())?;
         if let Some(v) = out.value {
             return Ok((v, Inputs::default()));
         }

@@ -189,21 +189,16 @@ impl Workbook {
         let mut left = self.waiting.clone();
         let cells = storage::table_cells(&self.conn)?;
         let had: HashMap<u32, &CellValue> = cells.iter().filter_map(|c| Some((c.slot, c.value.as_ref()?))).collect();
-        let (mut new, mut needs) = (Vec::new(), Vec::new());
+        let (mut new, mut needs) = (Vec::new(), BTreeSet::new());
         for (slot, value) in values {
             left.remove(&slot);
             if had.get(&slot) != Some(&&value) {
                 storage::set_table_cell_value(&self.conn, slot, &value)?;
-                needs.extend(inputs.iter().position(|(s, _)| *s == slot));
+                needs.insert(slot);
                 new.push((slot, value));
             }
         }
-        let mut kept = Vec::new();
-        for (i, input) in inputs.into_iter().enumerate() {
-            if needs.contains(&i) {
-                kept.push(input);
-            }
-        }
+        let kept: Vec<(u32, Inputs)> = inputs.into_iter().filter(|(slot, _)| needs.contains(slot)).collect();
         self.set_waiting(left)?;
         if !new.is_empty() {
             let cells = storage::table_cells(&self.conn)?;

@@ -36,7 +36,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
   out again. Opening a workbook without such rows changes and calculates nothing.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
-  as waiting, and are worked out in the background.
+  as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
+  beside thousands of formulas takes less time.
 
 ## 0.6.0 - 2026-12-27
 

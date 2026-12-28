@@ -5,7 +5,7 @@
 //! `_rf_links`, in their own snapshot, so a page of rows and the cell values it was computed
 //! from always belong to the same committed revision.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -255,7 +255,8 @@ impl Workbook {
     fn sync_slots(&mut self, places: &Places) -> Result<()> {
         let mut cells = storage::table_cells(&self.conn)?;
         let placed = if cells.is_empty() { Vec::new() } else { self.sheets().slot_cells() };
-        let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| cells.iter().any(|c| c.slot == *s)).collect();
+        let index: HashMap<u32, usize> = cells.iter().enumerate().map(|(i, c)| (c.slot, i)).collect();
+        let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| index.contains_key(s)).collect();
         let delta = self.sync_anchors(&mut cells, &in_use)?;
         if cells.is_empty() {
             return self.set_waiting(Default::default());
@@ -332,12 +333,13 @@ impl Workbook {
                     router.know(&carried);
                 }
                 let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
-                router.gather_cells(&asked(true))?;
+                let of_rows = router.gather_cells(&asked(true))?;
+                let of_rows: HashSet<u32> = stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c)).zip(of_rows).filter(|(_, rows)| *rows).map(|(c, _)| c.slot).collect();
                 gather(&router, &asked(false))?;
                 for i in &stale {
                     crate::faults::check("table_cell")?;
                     let c = &cells[*i];
-                    let routed = if put_off(c) { router.cheaply(&c.formula, c.slot, place(c.slot))? } else { Some(router.route(&c.formula, c.slot, place(c.slot))?) };
+                    let routed = if of_rows.contains(&c.slot) { None } else if put_off(c) { router.cheaply(&c.formula, c.slot, place(c.slot))? } else { Some(router.route(&c.formula, c.slot, place(c.slot))?) };
                     let Some(routed) = routed else {
                         waiting.insert(c.slot, self.txn_revision);
                         if c.value.is_none() {
@@ -357,7 +359,7 @@ impl Workbook {
             }
             for (slot, value) in &writes {
                 storage::set_table_cell_value(&self.conn, *slot, value)?;
-                if let Some(c) = cells.iter_mut().find(|c| c.slot == *slot) {
+                if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
                     c.value = Some(value.clone());
                 }
             }
@@ -431,6 +433,10 @@ impl Workbook {
             let mut feed = own.cells.clone();
             for t in &tables {
                 feed.extend(table_cells.get(t).cloned().unwrap_or_default());
+            }
+            if feed.is_empty() && own.ranges.is_empty() {
+                edges.insert(*slot, BTreeSet::new());
+                continue;
             }
             let mut feeds = self.sheets().slots_feeding(&feed, &[]).map_err(|e| anyhow!("{e}"))?;
             // Ranges of ordinary cells are followed when there are few enough; the sheet engine

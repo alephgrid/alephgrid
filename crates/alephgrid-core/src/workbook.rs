@@ -418,6 +418,7 @@ impl Workbook {
             let entry = self.shared.view(v)?;
             self.db().materialize(&entry)?;
         }
+        let _parsed = crate::table_formula::Remember::formulas();
         let epoch = self.sheet_epoch;
         self.after_commit.clear();
         self.linked.clear();
@@ -2575,10 +2576,17 @@ impl Reader {
 /// transaction open, and every later statement fails with "Current transaction is aborted". So it
 /// is tried again. Outside a transaction it fails with "no transaction is active".
 pub(crate) fn take_back(conn: &Connection) -> Result<bool> {
+    // The change may have stopped while its sums were planned without the optimizer (see
+    // `Carried::adjust`). A stop can hit this statement too.
+    let optimize_again = || (0..20).any(|_| conn.execute_batch(crate::formula_route::OPTIMIZE).is_ok());
     let mut tries = 0;
     loop {
-        let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else { return Ok(true) };
+        let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else {
+            optimize_again();
+            return Ok(true);
+        };
         if e.to_string().contains("no transaction is active") {
+            optimize_again();
             return Ok(false);
         }
         tries += 1;
