@@ -16,12 +16,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **After one cell edit, the totals your formulas show are updated without reading the Table again**
   (#278). With 100 `SUMIFS` that depend on an input cell, totals of earlier inputs could take their
   places, and with more than 150 formulas the rest was always read again. On a Table of 20 million rows
-  that took about two seconds after every edit.
+  that took about two seconds after every edit. This is for sums, counts and averages of whole columns.
+  `MIN`, `MAX`, lookups, ranges of some rows and totals of calculated columns are still read again.
 - The same holds for Tables with capital letters in their names. Their totals were read again after every
   edit.
 - **Totals follow a row that left the filter but is still shown.** Such a row stays in the grid until the
-  filter is set again. A change of its amount did not reach the totals, and after the filter was set
-  again a total could still count the row.
+  filter is set again or the workbook is opened again. A change of its amount did not reach the totals, and
+  after the filter was set again a total could still count the row.
 - **A total is right after a very large number is corrected** (#285). Next to a number such as
   5,000,000,000,000,000 the last digits of a total are lost. After that number was changed to 50, a total
   could show 1285 for 1284.56. Now a total that may have lost digits is added up from the rows again.

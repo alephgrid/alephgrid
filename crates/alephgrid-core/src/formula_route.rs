@@ -736,6 +736,8 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             // The grid's rows stay as they are, whatever the change did.
             let Some(p) = grid.as_ref().and_then(|m| m.perm.as_ref()).filter(|p| p.name == *name) else { return Ok(Change::Moved) };
             return Ok(match db.scratch_visible(p)? {
+                // Without filters every record is shown.
+                true if rows.filters.is_empty() => Change::Same { among: None, told: true },
                 true => Change::Same { among: Some(format!("{ID} IN (SELECT {ID} FROM {})", p.qualified())), told: true },
                 false => Change::Moved,
             });
