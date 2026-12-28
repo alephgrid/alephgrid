@@ -204,7 +204,7 @@ fn a_rule_on_a_text_cell_does_not_mark_what_it_took() {
         let rule = serde_json::from_value(serde_json::json!({ "area": one(0), "kind": kind, "min": least })).unwrap();
         wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
         let input = sheet_input(0, 0, typed);
-        if wb.check_sheet_inputs(0, &[input.clone()]).is_ok() {
+        if wb.check_sheet_inputs(0, std::slice::from_ref(&input)).is_ok() {
             wb.set_sheet_cells(0, &[input]).unwrap();
             let marked = wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap();
             assert!(marked.is_empty(), "{kind}: {typed} was taken and then marked");
