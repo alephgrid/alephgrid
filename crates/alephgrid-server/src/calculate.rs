@@ -28,6 +28,22 @@ fn job(class: Class) -> Job {
     Job { key: (0, N.fetch_add(1, Ordering::Relaxed)), class, deadline: Instant::now() + LIMIT }
 }
 
+/// Background work: until this is dropped, by a panic too, the workbook is not idle.
+struct Busy(Arc<WorkbookHandle>);
+
+impl Busy {
+    fn new(h: &Arc<WorkbookHandle>) -> Busy {
+        h.keep_open(true);
+        Busy(h.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.keep_open(false);
+    }
+}
+
 impl WorkbookHandle {
     /// From now on changes put off results that take a long read, and a task works them out.
     /// Without an async runtime (a command-line tool) changes keep doing it themselves.
@@ -45,11 +61,10 @@ impl WorkbookHandle {
                 let handle = Arc::downgrade(self);
                 runtime.spawn(async move {
                     let Some(h) = handle.upgrade() else { return };
-                    h.keep_open(true);
+                    let _busy = Busy::new(&h);
                     if let Err(e) = h.calculate_pivots().await {
                         tracing::warn!(workbook = h.id.as_str(), "calculating pivot tables after opening: {e:#}");
                     }
-                    h.keep_open(false);
                 });
             }
             Ok(false) => {}
@@ -117,7 +132,7 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
         if asked.is_empty() {
             continue;
         }
-        h.keep_open(true);
+        let _busy = Busy::new(&h);
         let (stop, stopped) = watch::channel(false);
         let read = h.run(job(Class::Bulk), Some(stopped), None, Work::Read(Box::new(|r: &Reader| r.waiting_results())));
         tokio::pin!(read);
@@ -145,7 +160,6 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
         if let Err(e) = done {
             let why = e.downcast_ref::<JobError>();
             if h.is_closing() {
-                h.keep_open(false);
                 return;
             }
             match why {
@@ -162,6 +176,5 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
                 }
             }
         }
-        h.keep_open(false);
     }
 }

@@ -33,6 +33,9 @@ pub const READ_ON_ENTRY: u64 = 25_000_000;
 const WAITING: &str = "waiting_cells";
 /// The operation storing results is recorded as, when it changed what a Table shows.
 pub(crate) const OP: &str = "calculate";
+/// Only marks results as out of date (see [`Workbook::renew_filter_dates`]): nothing is worked out
+/// within it, and it is no revision.
+pub(crate) const MARK: &str = "mark_results";
 
 pub(crate) type Waiting = BTreeMap<u32, u64>;
 

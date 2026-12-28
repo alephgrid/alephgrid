@@ -620,3 +620,47 @@ fn a_view_that_was_open_can_be_downloaded_after_its_column_is_shown_otherwise() 
     assert!(r.open_view(own.clone()).is_err());
     assert_eq!(r.open_view_again(own).unwrap().row_count, 7);
 }
+
+/// A view that someone closes while the marks are written leaves a scratch table. It is dropped
+/// after the change: a transaction writes one database.
+#[test]
+fn a_view_closed_while_old_results_are_marked_does_not_take_the_marks_back() {
+    let (mut t, sheet, made) = followed("0004-01-27");
+    as_saved_by_0_6_0(&mut t);
+    let id = t.wb.open_view(ViewSpec { filters: vec![Filter { column: "n".into(), op: FilterOp::Gt, value: json!(5) }], ..spec("visits") }).unwrap().view_id;
+    let scratch = |t: &TempWb| t.wb.conn.query_row("SELECT count(*) FROM duckdb_tables() WHERE database_name = ?", [crate::catalog::SCRATCH], |r| r.get::<_, i64>(0)).unwrap();
+    let had = scratch(&t);
+    assert!(had > 0);
+    let shared = t.wb.shared.clone();
+    crate::faults::run_at("mark_dates", move || drop(shared.remove_view(id)));
+    assert!(t.wb.renew_filter_dates().unwrap());
+    assert_eq!((t.wb.waiting_cells(), t.wb.sheet_pivots(made).unwrap()[0].stale), (1, true));
+    settle_after_opening(&mut t);
+    assert_eq!(followers(&t, sheet, made), ("200".to_string(), "200".to_string()));
+    assert!(scratch(&t) < had, "the closed view's table is gone");
+}
+
+#[test]
+fn old_results_are_marked_again_after_a_fault_or_a_panic() {
+    for (panics, reopened) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (mut t, sheet, made) = followed("0004-01-27");
+        as_saved_by_0_6_0(&mut t);
+        let before = notes(&t);
+        if panics {
+            crate::faults::run_at("mark_dates", || panic!("a bug while marking"));
+        } else {
+            crate::faults::fail_next("mark_dates");
+        }
+        assert!(t.wb.renew_filter_dates().is_err());
+        // Nothing of it stays, in the file or in memory, and the writer takes changes.
+        assert_eq!((notes(&t), t.wb.waiting_cells(), t.wb.in_txn()), (before, 0, false));
+        assert!(!crate::workbook::take_back(&t.wb.conn).unwrap(), "no transaction is left open");
+        if reopened {
+            t.reopen();
+            settle_after_opening(&mut t);
+        } else {
+            t.wb.set_sheet_cells(made, &[sheet_input(30, 5, "x")]).unwrap();
+        }
+        assert_eq!(followers(&t, sheet, made), ("200".to_string(), "200".to_string()), "panics: {panics}, reopened: {reopened}");
+    }
+}

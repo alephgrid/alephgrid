@@ -423,6 +423,7 @@ impl Workbook {
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
         let calculating = m.op == crate::recalc::OP;
+        let marking = m.op == crate::recalc::MARK;
         self.chained = if calculating { self.chained + 1 } else { 0 };
         self.conn.execute_batch("BEGIN TRANSACTION;")?;
         self.txn_depth = 1;
@@ -453,16 +454,17 @@ impl Workbook {
         });
         let ran = ran.and_then(|out| self.expect_tabs(kept_tabs?).map(|_| out));
         // Table cells follow whatever the change did to the tables they read.
+        let follow = |wb: &mut Self| if marking { Ok(()) } else { wb.sync_links().and_then(|_| wb.sync_pivots()) };
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
-            .and_then(|out| self.sync_links().map(|_| out)).and_then(|out| self.sync_pivots().map(|_| out)).and_then(|out| {
+            .and_then(|out| follow(self).map(|_| out)).and_then(|out| {
             if self.sheet_epoch != epoch {
                 self.settle_data_tables()?;
             }
             self.check_table_locks(m.op)?;
             self.finish_step(m.op)?;
             // Results that no Table reads change no input: not a revision.
-            if calculating && storage::changing_tables(&self.conn)?.is_empty() {
+            if (calculating || marking) && storage::changing_tables(&self.conn)?.is_empty() {
                 self.note_dates_read(self.txn_revision - 1)?;
                 return Ok((self.txn_revision - 1, out));
             }

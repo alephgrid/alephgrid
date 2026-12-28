@@ -14,7 +14,7 @@ use crate::reads::Db;
 use crate::sheets::{Anchor, SlotCell, LINK_SHEET};
 use crate::storage::{self, Link};
 use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Reference};
-use crate::workbook::Workbook;
+use crate::workbook::{Mutation, Workbook};
 
 /// The revision whose saved values go by the dates of filters as they are read since 0.6.0. A
 /// change by an older version makes a later revision and leaves this.
@@ -285,32 +285,36 @@ impl Workbook {
         if tables.is_empty() {
             return Ok(false);
         }
-        self.conn.execute_batch("BEGIN TRANSACTION;")?;
-        let done = self.mark_dates(&tables).and_then(|follow| Ok(self.conn.execute_batch("COMMIT;").map(|_| follow)?));
+        // Set by the change itself, with the places it loads.
+        self.routed = Some(HashMap::new());
+        let m = Mutation { id: None, op: crate::recalc::MARK, actor: None, summary: "Marked results as out of date".into() };
+        let done = self.run_mutation(&m, None, |wb| wb.mark_dates(&tables), |_| None);
         if done.is_err() {
-            let _ = self.conn.execute_batch("ROLLBACK;");
+            // The next change goes by the file: what was not marked is worked out then.
             self.routed = None;
-            self.load_waiting();
         }
-        done
+        Ok(done?.1)
     }
 
     fn mark_dates(&mut self, tables: &[String]) -> Result<bool> {
         let cells = storage::table_cells(&self.conn)?;
-        if !cells.is_empty() && !self.dates_read()? {
+        if !cells.is_empty() {
             let mut places = Places::load(&self.db())?;
             let views = self.views_of(&places, &cells);
-            read_otherwise(&mut places);
-            let old = self.views_of(&places, &cells);
-            let revision = storage::revision(&self.conn)?;
-            let mut waiting = self.waiting.clone();
-            let placed = self.sheets().slot_cells();
-            for p in placed.iter().filter(|p| views.get(&p.slot) != old.get(&p.slot)) {
-                waiting.entry(p.slot).or_insert(revision);
+            if !self.dates_read()? {
+                read_otherwise(&mut places);
+                let old = self.views_of(&places, &cells);
+                let revision = storage::revision(&self.conn)?;
+                let mut waiting = self.waiting.clone();
+                let placed = self.sheets().slot_cells();
+                for p in placed.iter().filter(|p| views.get(&p.slot) != old.get(&p.slot)) {
+                    waiting.entry(p.slot).or_insert(revision);
+                }
+                self.set_waiting(waiting)?;
             }
-            self.set_waiting(waiting)?;
             self.routed = Some(views);
         }
+        crate::faults::check("mark_dates")?;
         self.mark_pivots(tables)
     }
 

@@ -29,9 +29,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   it in a cell: `13/1/27` in a column shown month first, or a time with a named zone such as
   `Asia/Kolkata`. Filters in reports and charts, and an agent's read of a Table with masked columns,
   are not refused yet: with such text they can come back empty without a message. A filter that a Table
-  or a saved view already has still opens. With `not equals` it keeps every row, the blank ones too.
-  With `equals` and the four that ask for less or more it keeps none, where an earlier version could
-  read `13/1/27` as a day in the year 13 (#163).
+  or a saved view already has still opens, and a download with such a filter has the same rows. With
+  `not equals` it keeps every row, the blank ones too.
+  With `equals` and the four that ask for less or more it keeps none, so the download is empty, where
+  an earlier version could read `13/1/27` as a day in the year 13 (#163).
 
 ## 0.6.0 - 2026-12-27
 
