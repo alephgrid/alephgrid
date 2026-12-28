@@ -1747,3 +1747,47 @@ fn a_file_of_an_earlier_version_opens_when_its_totals_cannot_be_marked() {
     settle(&mut b.t);
     b.check("after the next change");
 }
+
+/// A version brings its own note along, and undoing the restore the one of today.
+#[test]
+fn a_restored_version_is_judged_by_its_own_note() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("v.duckdb");
+    b.t.wb.backup_to(&file).unwrap();
+    b.show(kind("a"));
+    b.t.wb.restore_version(&file, crate::Mutation { id: None, op: "restore_version", actor: None, summary: "restore".into() }).unwrap();
+    for when in ["restored", "undone", "restored again"] {
+        settle(&mut b.t);
+        b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+        b.t.wb.view_info(b.grid()).unwrap();
+        b.check(when);
+        if when != "restored again" {
+            b.t.wb.undo_step(None, when == "undone").unwrap().unwrap();
+        }
+    }
+}
+
+/// Someone reads the grid while its replacement is about to fail: it goes back to the rows the
+/// totals are of, and is replaced later.
+#[test]
+fn a_grid_built_by_a_reader_goes_when_the_replacement_fails() {
+    let mut b = by_name();
+    set_in(&mut b.t, "names", 1, "name", "other");
+    settle(&mut b.t);
+    b.t.wb.recalculate("sales").unwrap();
+    assert_eq!(b.shown_sum(), 217.0);
+    let (reader, grid) = (b.t.wb.reader().unwrap(), b.grid());
+    crate::faults::run_at("replace_grids", move || assert_eq!(reader.view_info(grid).unwrap().row_count, 2));
+    crate::faults::fail_next("replace_grids");
+    b.t.wb.replace_grids().unwrap_err();
+    crate::faults::reset();
+    let want = b.shown_sum();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "it failed");
+    assert_eq!(b.t.wb.replace_grids().unwrap().1, ["sales"]);
+    let want = b.shown_sum();
+    assert_eq!(want, 17.0);
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "asked again");
+}

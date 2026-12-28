@@ -338,7 +338,8 @@ impl Workbook {
         if done.is_err() {
             for ((_, entry), was) in grids.iter().zip(gone) {
                 let mut now = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
-                if now.is_none() {
+                // Also over the new rows a reader built meanwhile: the totals are of the old.
+                if was.as_ref().is_some_and(|was| now.as_ref().is_none_or(|now| now.gen == was.gen && now.spec == was.spec)) {
                     *now = was;
                 }
             }
