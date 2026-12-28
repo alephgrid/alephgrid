@@ -684,6 +684,13 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     };
     let all = db.columns(table)?;
     let computed: BTreeSet<&str> = all.iter().filter(|c| c.is_computed()).map(|c| c.name.as_str()).collect();
+    // The Tables that look this one up, directly or through others: what a column looks up there
+    // may be another value now. A Table can be among its own.
+    let readers = db.table_readers()?;
+    let (mut lookups, mut next) = (BTreeSet::from([table.to_lowercase()]), vec![table.to_lowercase()]);
+    while let Some(t) = next.pop() {
+        next.extend(readers.get(&t).into_iter().flatten().filter(|r| lookups.insert(r.to_string())).cloned());
+    }
     // Calculated columns that may show another value now, one step at a time.
     let mut reached: BTreeSet<String> = change.columns.iter().cloned().collect();
     loop {
@@ -691,7 +698,7 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             match crate::table_formula::references(f) {
                 Ok(refs) if c.formula_language == Some(crate::FormulaLanguage::Sheet) => refs.iter().any(|r| match r {
                     Reference::Own { column, .. } => reached.iter().any(|x| x.eq_ignore_ascii_case(column)),
-                    Reference::Column { table: t, .. } | Reference::Columns { table: t, .. } | Reference::Table { table: t, .. } => t.eq_ignore_ascii_case(table),
+                    Reference::Column { table: t, .. } | Reference::Columns { table: t, .. } | Reference::Table { table: t, .. } => lookups.contains(&t.to_lowercase()),
                     _ => false,
                 }),
                 _ => reached.iter().any(|x| f.to_lowercase().contains(&x.to_lowercase())),
