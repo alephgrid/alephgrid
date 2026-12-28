@@ -17,6 +17,7 @@ use serde_json::Value;
 use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
+use crate::sheets::times::{table_date, year_first};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
 use crate::storage::{self, ID, ORD};
@@ -866,7 +867,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         for f in &spec.filters {
             let col = by_name.get(f.column.as_str()).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filter_sql(col, f)?;
+            filter_sql(self.conn, &spec.table, col, f)?;
         }
         for k in &spec.sort {
             if !by_name.contains_key(k.column.as_str()) {
@@ -885,7 +886,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let columns: Vec<String> = all.iter().filter(|c| !spec.hidden.contains(&c.name)).map(|c| ident(&c.name)).collect();
         let mut sql = format!("SELECT {}\nFROM {}", columns.join(", "), ident(&spec.table));
-        let conditions = spec.filters.iter().map(|f| filter_sql(by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
+        let conditions = spec.filters.iter().map(|f| filter_sql(self.conn, &spec.table, by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
         if !conditions.is_empty() {
             sql.push_str(&format!("\nWHERE {}", conditions.join("\n  AND ")));
         }
@@ -916,19 +917,20 @@ impl Db<'_> {
     pub fn materialize(&self, entry: &ViewEntry) -> Result<Arc<Materialized>> {
         let (spec, order) = self.current_spec(entry)?;
         let gen = storage::table_meta(self.conn, &spec.table)?.gen;
+        let days_first = days_first(self.conn, &spec.table, &spec.filters)?;
         let mut slot = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
         // A view built on stored results is rebuilt once newer results are installed.
         let current = |m: &Materialized| match &m.results {
             None => true,
             Some(r) => self.shared.committed_results(&spec.table).is_none_or(|c| c.id == r.id),
         };
-        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && current(m)) {
+        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && m.days_first == days_first && current(m)) {
             if in_order(&m.columns, &order) {
                 return Ok(m.clone());
             }
             // Only the order of the columns changed: the rows keep their places.
             let columns = ordered(m.columns.clone(), &order);
-            let m = Arc::new(Materialized { gen, spec, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
+            let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
             if !self.in_txn {
                 *slot = Some(m.clone());
             }
@@ -938,15 +940,15 @@ impl Db<'_> {
         let columns = ordered(all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect(), &order);
         let built = if spec.is_identity() {
             let row_count = self.count_rows(&spec.table)?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: None, results: None }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: None, results: None }
         } else {
             if self.in_txn {
                 bail!("view {} changed during this operation; try again", entry.id);
             }
             let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
             let mut conditions = Vec::new();
-            for f in &spec.filters {
-                conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+            for (f, day_first) in spec.filters.iter().zip(&days_first) {
+                conditions.push(condition_sql(by_name[f.column.as_str()], f, *day_first)?);
             }
             let mut order: Vec<String> = spec
                 .sort
@@ -983,7 +985,7 @@ impl Db<'_> {
                 let n: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {}", perm.qualified()), [], |r| r.get(0))?;
                 Ok((n as u64, gen))
             })?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r) }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r) }
         };
         let built = Arc::new(built);
         if !self.in_txn {
@@ -1011,7 +1013,7 @@ impl Db<'_> {
             let m = self.materialize(&entry)?;
             let out = self.snapshot(|| {
                 let (spec, order) = self.current_spec(&entry)?;
-                if storage::table_meta(self.conn, &spec.table)?.gen != m.gen || spec != m.spec || !in_order(&m.columns, &order) {
+                if storage::table_meta(self.conn, &spec.table)?.gen != m.gen || spec != m.spec || days_first(self.conn, &spec.table, &spec.filters)? != m.days_first || !in_order(&m.columns, &order) {
                     return Ok(None);
                 }
                 f(&m).map(Some)
@@ -1182,7 +1184,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let mut conditions = Vec::new();
         for f in spec.filters.iter().filter(|f| f.column != column) {
-            conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+            conditions.push(filter_sql(self.conn, &spec.table, by_name[f.column.as_str()], f)?);
         }
         let limit = limit.clamp(1, crate::limits::MAX_COLUMN_VALUES);
         let c = ident(column);
@@ -1735,19 +1737,47 @@ pub(crate) fn value_text(col: &Column) -> String {
     }
 }
 
-pub(crate) fn filter_sql(col: &Column, f: &Filter) -> Result<String> {
+/// Which of the filters on columns of `table` are read day first, as `4/1/27` is where the column
+/// is shown so. A filter that reads the same either way is `false`. What is kept of filtered rows
+/// is kept for these too: they change with how the column is shown, and not with the filter.
+pub(crate) fn days_first(conn: &Connection, table: &str, filters: &[Filter]) -> Result<Vec<bool>> {
+    filters
+        .iter()
+        .map(|f| match &f.value {
+            Value::String(s) if table_date(s, false, true) != table_date(s, true, true) => crate::analysis::shows_day_first(conn, table, &f.column),
+            _ => Ok(false),
+        })
+        .collect()
+}
+
+/// The SQL condition of a filter on the column `col` of `table`.
+pub(crate) fn filter_sql(conn: &Connection, table: &str, col: &Column, f: &Filter) -> Result<String> {
+    condition_sql(col, f, days_first(conn, table, std::slice::from_ref(f))?[0])
+}
+
+/// [`filter_sql`] where it is known whether the filter is read day first ([`days_first`]).
+pub(crate) fn condition_sql(col: &Column, f: &Filter, day_first: bool) -> Result<String> {
     let c = ident(&col.name);
     let text = || match &f.value {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
     };
+    // A date is read as one that is typed into the column, and what is no date there as none. In a
+    // column of days the database reads text that begins with the year, and leaves out a time.
+    let date = |time: bool| -> String {
+        let text = text();
+        if !time && year_first(&text) {
+            return lit(&text);
+        }
+        table_date(&text, day_first, time).map_or("NULL".into(), |d| lit(&d))
+    };
     let rhs = || -> String {
         match col.kind {
             Kind::Int | Kind::Number => format!("TRY_CAST({} AS DOUBLE)", lit(&text())),
             Kind::Bool => format!("TRY_CAST({} AS BOOLEAN)", lit(&text())),
-            Kind::Date => format!("TRY_CAST({} AS DATE)", lit(&text())),
-            Kind::Datetime => format!("TRY_CAST({} AS TIMESTAMP)", lit(&text())),
+            Kind::Date => format!("TRY_CAST({} AS DATE)", date(false)),
+            Kind::Datetime => format!("TRY_CAST({} AS TIMESTAMP)", date(true)),
             _ => lit(&text()),
         }
     };

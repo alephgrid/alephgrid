@@ -358,6 +358,8 @@ pub(crate) struct PlacedTable {
     /// Every column in the table's own order, which structured references go by.
     pub columns: Vec<String>,
     pub view: ViewSpec,
+    /// Which of its filters are read day first (`reads::days_first`).
+    pub days_first: Vec<bool>,
     /// What its row of totals says, by column.
     pub totals: std::collections::BTreeMap<String, crate::TotalKind>,
     /// Changes when an address inside the Table can mean another cell.
@@ -387,8 +389,9 @@ pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<Pla
         shown.retain(|c| !home.view.hidden.contains(c));
         let mut state = std::collections::hash_map::DefaultHasher::new();
         let totals = totals.remove(&home.table).unwrap_or_default();
-        (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?, serde_json::to_string(&totals)?).hash(&mut state);
-        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, totals, state: state.finish() });
+        let days_first = crate::reads::days_first(db.conn, &home.table, &home.view.filters)?;
+        (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?, &days_first, serde_json::to_string(&totals)?).hash(&mut state);
+        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, days_first, totals, state: state.finish() });
     }
     Ok(out)
 }

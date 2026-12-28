@@ -3,6 +3,8 @@
 
 use std::borrow::Cow;
 
+use super::series::{civil_from_serial, serial_from_civil};
+
 use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
 use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
@@ -108,9 +110,56 @@ fn midnight(time: &str) -> bool {
     clock.contains(':') && clock.bytes().all(|b| matches!(b, b'0' | b':' | b'.'))
 }
 
+/// A `day` and a `time` that ends in an offset from UTC, `14:30:00.25+05:30`, as the UTC time they
+/// are, with the fraction as it was written. The offset is `+hh`, `+hhmm`, `+hh:mm` or
+/// `+hh:mm:ss`; `None` when it, the time or the day cannot be read.
+fn in_utc(day: &str, time: &str) -> Option<String> {
+    let number = |t: &str, most: usize| if (1..=most).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_digit()) { t.parse::<i64>().ok() } else { None };
+    let (clock, zone) = time.split_at(time.rfind(['+', '-'])?);
+    let parts: Vec<&str> = match &zone[1..] {
+        z if z.len() == 4 && z.is_ascii() => vec![&z[..2], &z[2..]],
+        z => z.split(':').collect(),
+    };
+    if parts.len() > 3 || parts.iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    let part = |i: usize| parts.get(i).map_or(Some(0), |p| number(p, 2));
+    let (h, m, s) = (part(0)?, part(1)?, part(2)?);
+    if h > 15 || m > 59 || s > 59 {
+        return None;
+    }
+    let offset = (h * 3600 + m * 60 + s) * if zone.starts_with('-') { -1 } else { 1 };
+
+    let (whole, fraction) = clock.trim_end().split_once('.').unwrap_or((clock.trim_end(), ""));
+    let parts: Vec<&str> = whole.split(':').collect();
+    if !(2..=3).contains(&parts.len()) || parts.len() == 2 && !fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (h, m, s) = (number(parts[0], 2)?, number(parts[1], 2)?, parts.get(2).map_or(Some(0), |p| number(p, 2))?);
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+
+    let mut parts = day.split(['-', '/']);
+    let (year, month, date) = (number(parts.next()?, 6)?, number(parts.next()?, 2)? as u32, number(parts.next()?, 2)? as u32);
+    let serial = serial_from_civil(year, month, date);
+    if parts.next().is_some() || civil_from_serial(serial) != (year, month, date) {
+        return None;
+    }
+    let seconds = h * 3600 + m * 60 + s - offset;
+    let (year, month, date) = civil_from_serial(serial + seconds.div_euclid(86_400));
+    if year < 1 {
+        return None;
+    }
+    let s = seconds.rem_euclid(86_400);
+    let point = if fraction.is_empty() { "" } else { "." };
+    Some(format!("{year:04}-{month:02}-{date:02} {:02}:{:02}:{:02}{point}{fraction}", s / 3600, s / 60 % 60, s % 60))
+}
+
 /// A date typed into a Table's column, as the database reads it: `2027-04-01`, or
 /// `2027-04-01 14:30:00` where the column holds times too (`time`). It is read as in a cell of a
-/// sheet. `None` when it is no date there, or has a time that the column cannot hold.
+/// sheet. `None` when it is no date there, or has a time that the column cannot hold. A time with
+/// an offset from UTC is its UTC time.
 pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<String> {
     if endless(text) {
         return Some(text.to_string());
@@ -125,7 +174,11 @@ pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<Stri
         let rest = lower.replacen("(bc)", "", 1);
         let rest = rest.strip_suffix("utc").or(rest.strip_suffix('z')).unwrap_or(&rest);
         if after.is_empty() || lower == "(bc)" || time && !rest.contains(char::is_alphabetic) {
-            return Some(text.to_string());
+            // The database would leave out the offset. One of zero changes nothing.
+            return match after.rfind(['+', '-']) {
+                Some(i) if after[i..].contains(|c| matches!(c, '1'..='9')) => in_utc(day, after),
+                _ => Some(text.to_string()),
+            };
         }
         // The database would leave out what stands after a day: `2027-01-04 14:30`.
         if !time && midnight(after) {
@@ -305,6 +358,31 @@ mod tests {
         assert_eq!(at("12:00am"), Some((0, "h:mm AM/PM".into())));
         assert_eq!(at("2026-12-24 14:30").map(|x| x.1), Some("yyyy-mm-dd hh:mm".into()));
         for text in ["24:00", "14:60", "13:00 pm", "1:2", "3:1 mix", "a 14:30", "7 14:30", "'14:30", "14:30h", "A1:B2", "=A1:B2", "12:30:15:10", "http://x", ":30", "14:"] {
+            assert_eq!(at(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_time_with_an_offset_is_its_utc_time() {
+        let at = |t: &str| table_date(t, false, true);
+        for (text, want) in [
+            ("2027-01-04T14:30:00.250+05:30", "2027-01-04 09:00:00.250"),
+            ("2027/1/4 14:30+0530", "2027-01-04 09:00:00"),
+            ("2027-01-04 14:30:00 -05", "2027-01-04 19:30:00"),
+            ("2027-12-31T23:00:00-05:00", "2028-01-01 04:00:00"),
+            ("2028-03-01T00:15:00+00:30", "2028-02-29 23:45:00"),
+            ("1900-01-01 00:00:00+05:53:28", "1899-12-31 18:06:32"),
+            // An offset of zero stays as it was written.
+            ("2027-01-04T14:30:00+00:00", "2027-01-04T14:30:00+00:00"),
+            ("2027-01-04T14:30:00Z", "2027-01-04T14:30:00Z"),
+        ] {
+            assert_eq!(at(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "2027-01-04T14:30:00+5", "2027-01-04T14:30:00+99:00", "2027-01-04T14:30:00+05:60", "2027-01-04T14:30:00+05:30Z", "2027-01-04T14:30:00+05:30 UTC",
+            "2027-01-04 +05:30", "2027-01-04 14:30.5+05:30", "2027-01-04 25:00+05:30", "2027-02-30T14:30:00+05:30", "0001-01-01T00:00:00+05:30",
+            "0044-03-15 (BC) 14:30:00+05:30", "2027-01-04T14:30:00+05:30 (BC)",
+        ] {
             assert_eq!(at(text), None, "{text}");
         }
     }

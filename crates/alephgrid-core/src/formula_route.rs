@@ -28,7 +28,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 
 use crate::catalog::Scratch;
-use crate::reads::{filter_sql, Db, ERROR_PREFIX};
+use crate::reads::{condition_sql, Db, ERROR_PREFIX};
 use crate::sheets::MAX_ROWS;
 use crate::sheettables::PlacedTable;
 use crate::sql::{ident, lit};
@@ -571,7 +571,7 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     // The shown rows, or their order, may be others now.
     let moved = of_view(&|c| reached.contains(c));
     let filters: Vec<String> = match shown {
-        Some(t) => t.view.filters.iter().filter_map(|f| all.iter().find(|c| c.name == f.column).map(|c| filter_sql(c, f))).collect::<Result<_>>()?,
+        Some(t) => t.view.filters.iter().zip(&t.days_first).filter_map(|(f, d)| all.iter().find(|c| c.name == f.column).map(|c| condition_sql(c, f, *d))).collect::<Result<_>>()?,
         None => Vec::new(),
     };
     let filtered_by_formula = shown.is_some_and(|t| t.view.filters.iter().any(|f| computed.contains(f.column.as_str())));
@@ -1851,12 +1851,12 @@ impl<'a, 'b> Router<'a, 'b> {
         }
         let columns = self.db.columns(&s.table)?;
         let mut filters = Vec::new();
-        for f in &t.view.filters {
+        for (f, day_first) in t.view.filters.iter().zip(&t.days_first) {
             let c = columns.iter().find(|c| c.name == f.column).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filters.push(filter_sql(c, f)?);
+            filters.push(condition_sql(c, f, *day_first)?);
         }
         let order = t.view.sort.iter().map(|k| format!("{} {} NULLS LAST", ident(&k.column), if k.desc { "DESC" } else { "ASC" })).collect();
-        Ok((order, filters, serde_json::to_string(&(&t.view.sort, &t.view.filters))?))
+        Ok((order, filters, serde_json::to_string(&(&t.view.sort, &t.view.filters, &t.days_first))?))
     }
 
     /// The Table's shown order as already built for the grid, when it is current and this
@@ -1867,7 +1867,7 @@ impl<'a, 'b> Router<'a, 'b> {
         let Some(m) = entry.mat.try_lock().ok().and_then(|m| m.clone()) else { return Ok(None) };
         let gen = storage::table_meta(self.db.conn, table)?.gen;
         match &m.perm {
-            Some(p) if m.gen == gen && m.spec == t.view && self.db.scratch_visible(p)? => {
+            Some(p) if m.gen == gen && m.spec == t.view && m.days_first == t.days_first && self.db.scratch_visible(p)? => {
                 self.db.keep.borrow_mut().push(p.clone());
                 Ok(Some((p.clone(), m.row_count)))
             }

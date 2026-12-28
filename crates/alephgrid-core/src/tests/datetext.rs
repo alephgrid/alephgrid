@@ -232,3 +232,98 @@ fn filters_that_are_right_today_keep_their_rows() {
         assert!(ids.as_ref().is_none_or(Vec::is_empty), "refused, or nothing: {ids:?}");
     }
 }
+
+#[test]
+fn a_filter_on_days_that_begins_with_the_year_leaves_out_the_time_as_before() {
+    use FilterOp::*;
+    let mut t = days();
+    for (op, text, want) in [
+        (Eq, "2027-01-04 14:30", vec![1]),
+        (Eq, "2027-01-04T14:30:00", vec![1]),
+        (Eq, "2027-01-04T14:30:00+05:30", vec![1]),
+        (Gte, "2027-01-04 14:30", vec![1, 2, 3]),
+        (Lt, "2027-01-04 14:30", vec![4, 6, 7]),
+    ] {
+        assert_eq!(kept(&mut t, "day", op, json!(text)), Some(want), "{op:?} {text}");
+    }
+}
+
+/// `visits`: a visit on each of the days that `4/1/27` may be, one more, and how many came.
+fn visits() -> TempWb {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query(
+        "visits",
+        "SELECT * FROM (VALUES (1, DATE '2027-01-04', TIMESTAMP '2027-01-04 09:00:00', 'a', 10), (2, DATE '2027-04-01', TIMESTAMP '2027-04-01 14:30:00', 'b', 200), (3, DATE '0004-01-27', NULL, 'c', 3000)) v(id, day, moment, who, n)",
+    )
+    .unwrap();
+    t
+}
+
+fn on_the_day() -> Vec<Filter> {
+    vec![Filter { column: "day".into(), op: FilterOp::Eq, value: json!("4/1/27") }]
+}
+
+#[test]
+fn everything_that_filters_a_table_reads_a_date_as_a_typed_date() {
+    use crate::analysis::{Aggregate, AnalysisSpec};
+    use crate::reports::Measure;
+    let mut t = visits();
+    for (locale, n, who) in [("en-US", 200.0, "b"), ("en-GB", 10.0, "a")] {
+        speak(&mut t, "visits", locale);
+        let r = t.wb.reader().unwrap();
+        let columns = ["id".to_string(), "n".to_string()];
+        let points = r.table_points("visits", &columns, &on_the_day()).unwrap();
+        assert_eq!(points.points.iter().map(|p| p[1]).collect::<Vec<_>>(), [n], "points in {locale}");
+        let boxes = r.table_boxes("visits", "n", Some("who"), &on_the_day()).unwrap();
+        assert_eq!(boxes.iter().map(|b| b.median).collect::<Vec<_>>(), [n], "boxes in {locale}");
+        let buckets = r.table_buckets("visits", "n", &on_the_day(), Some(1), None).unwrap().unwrap();
+        assert_eq!((buckets.counts.iter().sum::<u64>(), buckets.low), (1, n), "buckets in {locale}");
+        let spec = ViewSpec { filters: on_the_day(), ..spec("visits") };
+        let values = r.column_values(&spec, "who", "", 10).unwrap();
+        assert_eq!(values.values.iter().map(|v| v.value.clone()).collect::<Vec<_>>(), [Some(who.to_string())], "values in {locale}");
+        let measures = vec![Measure { aggregate: Aggregate::Sum, value: Some("n".into()), name: "came".into() }];
+        let report = AnalysisSpec::Report { table: "visits".into(), groups: vec!["who".into()], measures, calculated: vec![], totals: false, filters: on_the_day(), pivot: None };
+        let rows = t.wb.analyze(&report).unwrap().result.rows;
+        assert_eq!((rows.len(), &rows[0][0]), (1, &json!(who)), "a report in {locale}");
+    }
+}
+
+/// What is kept of filtered rows goes by how the date was read, not only by what was written.
+#[test]
+fn rows_that_were_kept_follow_the_language_of_the_dates() {
+    use crate::analysis::Aggregate;
+    use crate::{PivotField, PivotShow, PivotSource, PivotSpec, PivotValue};
+    let mut t = visits();
+    speak(&mut t, "visits", "en-US");
+    let own = t.wb.open_view(ViewSpec { filters: on_the_day(), ..spec("visits") }).unwrap().view_id;
+    let sheet = t.wb.sheet_table("visits").unwrap().unwrap().sheet;
+    // A slicer on the day, so that a pivot goes by the filter too.
+    let place = crate::slicers::SlicerPlace { row: 0, column: 12, width: 200, height: 200 };
+    t.wb.add_slicer(sheet, "visits", "day", place).unwrap();
+    t.wb.set_table_view("visits", ViewSpec { filters: on_the_day(), ..spec("visits") }).unwrap();
+    // E is `n`: by address a formula reads the records shown.
+    t.wb.set_sheet_cells(sheet, &[sheet_input(0, 9, "=SUM(E2:E50)")]).unwrap();
+    let field = |c: &str| PivotField { column: c.into(), items: None, sort: Default::default() };
+    let sum = PivotValue { aggregate: Aggregate::Sum, column: Some("n".into()), name: None, format: None, show: PivotShow::Plain };
+    let source = PivotSource::Table { table: "visits".into() };
+    let pivot = PivotSpec { source, rows: vec![field("who")], columns: vec![], values: vec![sum], filters: vec![], subtotals: true, total_row: true, total_column: true, slicers: true };
+    let made = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.create_pivot(Some(made), (0, 0), pivot).unwrap();
+    let shared = t.wb.reader().unwrap().sheets_with_tables().unwrap().into_iter().flat_map(|s| s.tables.unwrap_or_default()).find(|i| i.name == "visits").unwrap().view_id;
+    let seen = |t: &TempWb| {
+        let ids = |view| all_rows(&t.wb, view).iter().map(|r| r[0].as_i64().unwrap()).collect::<Vec<_>>();
+        let area = t.wb.sheet_pivots(made).unwrap()[0].area;
+        (ids(own), ids(shared), cell_text(&t.wb, sheet, 0, 9).unwrap(), cell_text(&t.wb, made, area.row + area.rows - 1, 1).unwrap())
+    };
+    let of = |id: i64, n: &str| (vec![id], vec![id], n.to_string(), n.to_string());
+    assert_eq!(seen(&t), of(2, "200"));
+    speak(&mut t, "visits", "en-GB");
+    assert_eq!(seen(&t), of(1, "10"));
+    speak(&mut t, "visits", "en-US");
+    assert_eq!(seen(&t), of(2, "200"));
+    t.wb.undo_step(None, false).unwrap().unwrap();
+    assert_eq!(seen(&t), of(1, "10"));
+    // A changed cell is added to what is shown now.
+    t.wb.edit(own, &[edit(0, "n", "11")]).unwrap();
+    assert_eq!(seen(&t), of(1, "11"));
+}

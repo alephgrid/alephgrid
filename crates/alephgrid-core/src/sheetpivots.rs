@@ -28,7 +28,7 @@ use ts_rs::TS;
 
 use crate::analysis::Aggregate;
 use crate::model::{Column, Kind};
-use crate::reads::{filter_sql, value_text};
+use crate::reads::{condition_sql, days_first, filter_sql, value_text};
 use crate::recalc::READ_WITHIN_CHANGE;
 use crate::reports::{aggregate_of, Measure};
 use crate::sheetfollow::{area_after, line_after, SheetThing};
@@ -434,7 +434,7 @@ fn grouping_sql(relation: &str, columns: &[Column], spec: &PivotSpec) -> Result<
     for f in spec.fields() {
         let c = find(columns, &f.column)?;
         if let Some(keep) = kept(f) {
-            conditions.push(if f.items.as_ref().is_some_and(Vec::is_empty) { "FALSE".to_string() } else { filter_sql(c, &keep)? });
+            conditions.push(if f.items.as_ref().is_some_and(Vec::is_empty) { "FALSE".to_string() } else { condition_sql(c, &keep, false)? });
         }
     }
     let filter = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
@@ -1156,7 +1156,13 @@ impl Workbook {
                 // What the slicers keep and how the numbers look count too.
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 if self.table_exists(table)? {
-                    serde_json::to_string(&(self.sliced(spec)?, self.source_formats(spec)?))?.hash(&mut h);
+                    let sliced = self.sliced(spec)?;
+                    let days_first = days_first(&self.conn, table, &sliced)?;
+                    serde_json::to_string(&(sliced, self.source_formats(spec)?))?.hash(&mut h);
+                    // Only when there is one, so that the marks of other pivots stay as saved.
+                    if days_first.contains(&true) {
+                        days_first.hash(&mut h);
+                    }
                 }
                 let marks = marks.join("/");
                 // Someone picked in a slicer and waits for the answer, whatever the size.
@@ -1217,7 +1223,7 @@ impl Workbook {
                 let db = self.db();
                 expect_there(&db, table)?;
                 let (mut relation, columns) = (db.relation(table)?, db.columns(table)?);
-                let kept = self.sliced(spec)?.iter().map(|f| filter_sql(find(&columns, &f.column)?, f)).collect::<Result<Vec<_>>>()?;
+                let kept = self.sliced(spec)?.iter().map(|f| filter_sql(&self.conn, table, find(&columns, &f.column)?, f)).collect::<Result<Vec<_>>>()?;
                 if !kept.is_empty() { relation = format!("SELECT * FROM ({relation}) WHERE {}", kept.join(" AND ")); }
                 summed(&self.conn, &relation, &columns, spec)?
             }

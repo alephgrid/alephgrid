@@ -4,6 +4,21 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Fixed
+
+- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30`, typed into a
+  Table's column of dates with times or written there by an agent, is stored as 09:00:00, its UTC
+  time. Before, the offset was dropped and 14:30:00 was stored. An offset that cannot be read is
+  refused. Values that were stored before do not change (#162).
+- **A filter reads a date as a cell does.** `4/1/27` in a filter on a Table's date column is 1 April
+  2027, or 4 January where the column is shown day first. Before, it was a day in the year 4. **A
+  saved filter on such text now selects the rows of the intended day.** So do the charts, reports,
+  pivot tables and formulas that go by it, and they follow when the column's language changes. Text
+  that is no date selects nothing with `equals`. In a column of dates with times, an offset counts
+  and a named time zone is not read (#163).
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
