@@ -823,3 +823,456 @@ fn every_formula_is_right_through_changes_of_cells_and_views_at_once() {
         b.check_each(&views, &format!("seed {seed}, at the end"));
     }
 }
+
+// ------------------------------------------------- what a cell shows, and whether it waits
+
+/// The first `count` cells of a column: the number each shows, in full, and whether it waits for
+/// a new result.
+fn numbers_shown(t: &TempWb, sheet: u32, column: u32, count: usize) -> Vec<(Option<f64>, bool)> {
+    let b = t.wb.sheets().fetch_from(sheet, 0, count as u32, column, 1).unwrap();
+    assert_eq!(b.rows.len(), count);
+    (0..count).map(|r| {
+        let at = (r as u32, column);
+        let full = b.numbers.iter().find(|(row, c, _)| (*row, *c) == at).map(|(.., n)| *n);
+        let text = b.rows[r].first().cloned().flatten().and_then(|c| c.0.parse::<f64>().ok());
+        (full.or(text), b.stale.contains(&at))
+    }).collect()
+}
+
+/// Equal as far as adding the numbers up in another order can tell.
+fn same(got: Option<f64>, want: f64) -> bool {
+    got.is_some_and(|n| (n - want).abs() <= (want.abs() * 1e-13).max(1e-6))
+}
+
+/// Each cell shows what is wanted, or waits; once everything is worked out, each shows it and
+/// none waits. A wrong number that does not wait is what must never be there.
+fn right_or_waiting(t: &mut TempWb, sheet: u32, column: u32, wants: &[f64], when: &str) {
+    for (r, ((got, waits), want)) in numbers_shown(t, sheet, column, wants.len()).into_iter().zip(wants).enumerate() {
+        assert!(waits || same(got, *want), "{when}: the cell in row {} shows {got:?} and does not wait; the rows say {want}", r + 1);
+    }
+    settle(t);
+    for (r, ((got, waits), want)) in numbers_shown(t, sheet, column, wants.len()).into_iter().zip(wants).enumerate() {
+        assert!(!waits && same(got, *want), "{when}, worked out: the cell in row {} shows {got:?} (waits: {waits}); the rows say {want}", r + 1);
+    }
+}
+
+/// Set a cell of a record, and leave what waits waiting.
+fn change(b: &mut Book, record: i64, column: &str, value: &str) {
+    let one = CellEdit { row: 0, column: column.into(), value: Some(value.into()), record: Some(record), base: None };
+    b.t.wb.edit(b.whole, &[one]).unwrap();
+}
+
+// ------------------------------------------------------- #285: after a very large number
+//
+// A number has about 16 digits. Next to a very large one the last digits of a total are gone, and
+// taking the large one off again does not bring them back.
+
+/// Records 0 to 2 add up to 1234.56, or to 1234.56 less 34 for kind `a`; record 3 is the one
+/// that is typed over.
+fn with_last(amount: &str) -> Book {
+    Book::new(&format!("SELECT * FROM (VALUES ('a', 1000.5::DOUBLE), ('a', 200.06), ('b', 34.0), ('a', {amount}::DOUBLE)) v(kind, amount)"))
+}
+
+/// Totals of [`with_last`]: a sum by address and by name, a sum with a condition, an average.
+const OF_LAST: [&str; 5] = ["=SUM(B2:B50)", "=SUM(sales[amount])", "=SUMIFS(sales[amount],sales[kind],\"a\")", "=AVERAGE(sales[amount])", "=AVERAGEIFS(B2:B50,A2:A50,\"a\")"];
+
+/// What [`OF_LAST`] must show when record 3 is `last`.
+fn of_last(last: f64) -> [f64; 5] {
+    let (all, a) = (1234.56 + last, 1200.56 + last);
+    [all, all, a, all / 4.0, a / 3.0]
+}
+
+/// The steps of the report.
+#[test]
+fn issue_285_a_total_is_right_after_a_very_large_number_is_corrected() {
+    for put_off in [None, Some(0)] {
+        let mut b = with_last("10");
+        b.enter(&["=SUM(B2:B50)"]);
+        b.t.wb.put_off_results(put_off);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1244.56], "before");
+        change(&mut b, 3, "amount", "5000000000000000");
+        settle(&mut b.t);
+        change(&mut b, 3, "amount", "50");
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1284.56], &format!("put off {put_off:?}, 50 typed over the large number"));
+    }
+}
+
+/// The large number was there when the total was first added up.
+#[test]
+fn issue_285_a_very_large_number_there_from_the_start_is_corrected() {
+    for put_off in [None, Some(0)] {
+        for large in ["5000000000000000", "-5000000000000000"] {
+            let mut b = with_last(large);
+            b.enter(&OF_LAST);
+            b.t.wb.put_off_results(put_off);
+            change(&mut b, 3, "amount", "50");
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &of_last(50.0), &format!("put off {put_off:?}, 50 typed over {large}"));
+        }
+    }
+}
+
+/// A sum with a condition and an average are made of the same totals; a negative number loses
+/// the digits as well; and the cell can be cleared.
+#[test]
+fn issue_285_sums_with_conditions_and_averages_after_large_numbers() {
+    for put_off in [None, Some(0)] {
+        for large in ["5000000000000000", "-5000000000000000"] {
+            let mut b = with_last("10");
+            b.enter(&OF_LAST);
+            b.t.wb.put_off_results(put_off);
+            change(&mut b, 3, "amount", large);
+            settle(&mut b.t);
+            change(&mut b, 3, "amount", "50");
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &of_last(50.0), &format!("put off {put_off:?}, 50 typed over {large}"));
+            change(&mut b, 3, "amount", large);
+            settle(&mut b.t);
+            change(&mut b, 3, "amount", "");
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1234.56, 1234.56, 1200.56, 1234.56 / 3.0, 1200.56 / 2.0], &format!("put off {put_off:?}, {large} cleared"));
+        }
+    }
+}
+
+/// Digits lost are not back after a step to a smaller number that is still large, nor after
+/// several, each only a thousand times smaller than the one before.
+#[test]
+fn issue_285_several_corrections_in_a_row() {
+    for put_off in [None, Some(0)] {
+        for steps in [
+            &["5000000000000000", "7000000000000000", "60", "50"][..],
+            &["4000000000000000", "4000000000000", "4000000000", "4000000", "4000", "50"][..],
+        ] {
+            let mut b = with_last("10");
+            b.enter(&OF_LAST);
+            b.t.wb.put_off_results(put_off);
+            for value in steps {
+                change(&mut b, 3, "amount", value);
+                let last: f64 = value.parse().unwrap();
+                if last < 1e13 {
+                    right_or_waiting(&mut b.t, b.sheet, COLUMN, &of_last(last), &format!("put off {put_off:?}, {value} in {steps:?}"));
+                }
+                settle(&mut b.t);
+            }
+        }
+    }
+}
+
+/// Well below 4.5e15 a total has decimals left, but not all: cents near a whole number are gone
+/// and the total looks whole. No bound on the size alone tells that.
+#[test]
+fn issue_285_a_total_that_only_looks_whole() {
+    // The large number, and an amount whose last digits do not fit beside it.
+    for (large, amount) in [("1000000000000000", 200.05), ("30000000000000", 200.001)] {
+        let mut b = Book::new(&format!("SELECT * FROM (VALUES ('a', 1000.0::DOUBLE), ('a', {amount}), ('a', 10.0)) v(kind, amount)"));
+        b.enter(&["=SUM(B2:B50)"]);
+        change(&mut b, 2, "amount", large);
+        settle(&mut b.t);
+        change(&mut b, 2, "amount", "50");
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1050.0 + amount], &format!("50 typed over {large}"));
+    }
+}
+
+/// Ordinary amounts lose nothing: their totals are adjusted, and the Table is not read again.
+#[test]
+fn issue_285_ordinary_totals_are_still_adjusted() {
+    // Money.
+    let mut b = with_last("10");
+    b.enter(&OF_LAST);
+    b.t.wb.put_off_results(Some(0));
+    for value in ["50", "99.95", "0.01", "12500.75", "-20.5", "50"] {
+        change(&mut b, 3, "amount", value);
+        assert_eq!(b.t.wb.waiting_cells(), 0, "{value}: the Table is not read again");
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &of_last(value.parse().unwrap()), value);
+    }
+    // Whole numbers.
+    let mut b = Book::new("SELECT 'a' AS kind, i AS amount FROM range(1000) r(i)");
+    b.enter(&["=SUM(sales[amount])", "=AVERAGE(sales[amount])", "=SUMIFS(sales[amount],sales[kind],\"a\")"]);
+    b.t.wb.put_off_results(Some(0));
+    for value in ["1000000", "7", "250000000", "0"] {
+        change(&mut b, 0, "amount", value);
+        assert_eq!(b.t.wb.waiting_cells(), 0, "{value}: the Table is not read again");
+        let all = 499_500.0 + value.parse::<f64>().unwrap();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[all, all / 1000.0, all], value);
+    }
+}
+
+// ------------------------------------------------------- #286: columns that look up another Table
+
+/// `orders` (cid, amount, qty, region), `customers` (id, bonus, region) and `regions` (name),
+/// each with columns calculated from another:
+/// - `customers.total`: the amounts of the customer's orders, and the bonus;
+/// - `orders.ctotal`: the total of the order's customer, and `orders.twice`, twice that;
+/// - `regions.rtotal`: the totals of the region's customers;
+/// - `orders.rt` and `customers.share`: the total of the region.
+///
+/// The formulas stand beside `orders`. Gives the workbook and the sheet of `orders`.
+fn three_tables(formulas: &[&str], put_off: Option<u64>) -> (TempWb, u32) {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("orders", "SELECT * FROM (VALUES (1, 100.0::DOUBLE, 1, 'N'), (1, 50.0, 2, 'N'), (2, 30.0, 3, 'S')) v(cid, amount, qty, region)").unwrap();
+    t.wb.create_table_from_query("customers", "SELECT * FROM (VALUES (1, 1.0::DOUBLE, 'N'), (2, 2.0, 'S'), (3, 3.0, 'N')) v(id, bonus, region)").unwrap();
+    t.wb.create_table_from_query("regions", "SELECT * FROM (VALUES ('N'), ('S')) v(name)").unwrap();
+    for (table, name, f) in [
+        ("customers", "total", "=SUMIFS(orders[amount],orders[cid],[@id])+[@bonus]"),
+        ("orders", "ctotal", "=XLOOKUP([@cid],customers[id],customers[total])"),
+        ("orders", "twice", "=[@ctotal]*2"),
+        ("regions", "rtotal", "=SUMIFS(customers[total],customers[region],[@name])"),
+        ("orders", "rt", "=XLOOKUP([@region],regions[name],regions[rtotal])"),
+        ("customers", "share", "=XLOOKUP([@region],regions[name],regions[rtotal])"),
+    ] {
+        t.wb.add_formula_column_as(table, name, f, FormulaLanguage::Sheet).unwrap();
+    }
+    let s = t.wb.sheet_table("orders").unwrap().unwrap().sheet;
+    let cells: Vec<SheetInput> = formulas.iter().enumerate().map(|(i, f)| sheet_input(i as u32, 12, f)).collect();
+    t.wb.set_sheet_cells(s, &cells).unwrap();
+    t.wb.put_off_results(put_off);
+    (t, s)
+}
+
+fn set_in(t: &mut TempWb, table: &str, row: u64, column: &str, value: &str) {
+    let view = t.wb.open_view(spec(table)).unwrap().view_id;
+    t.wb.edit(view, &[edit(row, column, value)]).unwrap();
+}
+
+/// The steps of the report. Totals of the customers are 151 and 32; the orders show 151, 151, 32.
+#[test]
+fn issue_286_a_total_of_a_column_that_looks_up_another_table_follows_an_edit() {
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&["=SUM(orders[ctotal])"], put_off);
+        right_or_waiting(&mut t, s, 12, &[334.0], "before");
+        set_in(&mut t, "orders", 2, "amount", "40");
+        right_or_waiting(&mut t, s, 12, &[344.0], &format!("put off {put_off:?}, the order of customer 2"));
+        set_in(&mut t, "orders", 0, "amount", "0");
+        right_or_waiting(&mut t, s, 12, &[144.0], &format!("put off {put_off:?}, an order of customer 1"));
+    }
+}
+
+/// The same column by address, in another function, and through a further column of its Table.
+#[test]
+fn issue_286_other_formulas_over_such_a_column() {
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&["=SUM(E2:E50)", "=MAX(orders[ctotal])", "=SUM(orders[twice])", "=SUMIFS(orders[ctotal],orders[qty],\">1\")"], put_off);
+        right_or_waiting(&mut t, s, 12, &[334.0, 151.0, 668.0, 183.0], "before");
+        set_in(&mut t, "orders", 1, "amount", "60");
+        right_or_waiting(&mut t, s, 12, &[354.0, 161.0, 708.0, 193.0], &format!("put off {put_off:?}, an order of customer 1"));
+    }
+}
+
+/// From `orders` through `customers` and `regions` back to `orders`. The regions' totals are 154
+/// and 32; the orders show 154, 154, 32.
+#[test]
+fn issue_286_a_chain_of_three_tables() {
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&["=SUM(orders[rt])"], put_off);
+        right_or_waiting(&mut t, s, 12, &[340.0], "before");
+        set_in(&mut t, "orders", 2, "amount", "40");
+        right_or_waiting(&mut t, s, 12, &[350.0], &format!("put off {put_off:?}, an order in region S"));
+    }
+}
+
+/// An edit of `customers`, in the middle: its own column looks its total up through `regions`,
+/// and `orders` reads it. The bonus is of customer 3, who has no order, in region N.
+#[test]
+fn issue_286_an_edit_in_the_middle_table() {
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&["=SUM(orders[rt])", "=SUM(customers[share])"], put_off);
+        right_or_waiting(&mut t, s, 12, &[340.0, 340.0], "before");
+        set_in(&mut t, "customers", 2, "bonus", "10");
+        right_or_waiting(&mut t, s, 12, &[354.0, 354.0], &format!("put off {put_off:?}, a bonus in region N"));
+    }
+}
+
+/// Formulas that name the other Table themselves, alone and beside a column of `orders` that the
+/// edit does not reach.
+#[test]
+fn issue_286_a_formula_that_reads_the_other_table_directly() {
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&["=SUM(customers[total])", "=SUM(customers[total])+SUM(orders[qty])", "=XLOOKUP(2,customers[id],customers[total])", "=SUM(orders[qty])"], put_off);
+        right_or_waiting(&mut t, s, 12, &[186.0, 192.0, 32.0, 6.0], "before");
+        set_in(&mut t, "orders", 2, "amount", "40");
+        right_or_waiting(&mut t, s, 12, &[196.0, 202.0, 42.0, 6.0], &format!("put off {put_off:?}, the order of customer 2"));
+    }
+}
+
+// ------------------------------------------------------- #287: the grid's rows are built again
+//
+// A row that left the filter stays shown until the rows are built again. That also happens with
+// no change of the data: after a while without use, and when the workbook is opened.
+
+/// The two ways the grid's rows are built again without a change.
+#[derive(Debug, Clone, Copy)]
+enum Rebuilt {
+    Unused,
+    Opened,
+}
+
+impl Book {
+    /// Build the grid's rows again and look at them, as someone who opens the sheet does.
+    fn rebuild(&mut self, how: Rebuilt) {
+        match how {
+            Rebuilt::Unused => {
+                self.t.wb.shared().expire_views(0);
+            }
+            Rebuilt::Opened => {
+                self.t.reopen();
+                self.whole = self.t.wb.open_view(spec("sales")).unwrap().view_id;
+            }
+        }
+        self.t.wb.view_info(self.grid()).unwrap();
+    }
+
+    /// The sum of the amounts the grid shows.
+    fn shown_sum(&self) -> f64 {
+        all_rows(&self.t.wb, self.grid()).iter().filter_map(|r| number(&r[1])).sum()
+    }
+}
+
+/// The steps of the report.
+#[test]
+fn issue_287_a_total_does_not_count_a_row_that_is_gone_from_the_grid() {
+    for how in [Rebuilt::Unused, Rebuilt::Opened] {
+        for put_off in [None, Some(0)] {
+            let mut b = Book::new("SELECT * FROM (VALUES ('open', 10.0::DOUBLE), ('open', 20.0), ('closed', 5.0)) v(status, amount)");
+            b.show(where_is("status", FilterOp::Eq, json!("open")));
+            b.enter(&["=SUM(B2:B50)"]);
+            b.t.wb.put_off_results(put_off);
+            assert_eq!(b.text(0), "30");
+            b.set(0, "status", "closed");
+            let want = b.shown_sum();
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "a shown row was closed");
+            b.rebuild(how);
+            let want = b.shown_sum();
+            right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], &format!("{how:?}, put off {put_off:?}, the rows were built again"));
+        }
+    }
+}
+
+/// Every kind of formula, and an edit after the rows were built again.
+#[test]
+fn issue_287_every_formula_goes_by_the_rows_built_again() {
+    for how in [Rebuilt::Unused, Rebuilt::Opened] {
+        let mut b = Book::with_formulas(ROWS);
+        b.show(kind("b"));
+        b.set(1, "kind", "c");
+        b.check("a shown row left the filter");
+        b.rebuild(how);
+        settle(&mut b.t);
+        b.check(&format!("{how:?}, the rows were built again"));
+        b.set(2, "note", "y");
+        b.check(&format!("{how:?}, then a note was changed"));
+        b.set(2, "amount", "81");
+        b.check(&format!("{how:?}, then an amount was changed"));
+    }
+}
+
+/// A sorted Table: a row keeps its place when its amount changes, until the rows are built again.
+#[test]
+fn issue_287_formulas_go_by_the_order_built_again() {
+    for how in [Rebuilt::Unused, Rebuilt::Opened] {
+        let mut b = Book::new(ROWS);
+        b.show(largest_first());
+        // The first row, and the first two.
+        b.enter(&["=B2+0", "=SUM(B2:B3)"]);
+        let first = |b: &Book| {
+            let amounts: Vec<f64> = all_rows(&b.t.wb, b.grid()).iter().filter_map(|r| number(&r[1])).collect();
+            [amounts[0], amounts[0] + amounts[1]]
+        };
+        assert_eq!(first(&b), [300.0, 420.0]);
+        b.set(3, "amount", "500");
+        let want = first(&b);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &want, "an amount was changed");
+        b.rebuild(how);
+        let want = first(&b);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &want, &format!("{how:?}, the rows were built again"));
+    }
+}
+
+/// Rows built again as they were change nothing.
+#[test]
+fn issue_287_rows_built_again_as_they_were_leave_the_totals() {
+    for how in [Rebuilt::Unused, Rebuilt::Opened] {
+        let mut b = Book::with_formulas(ROWS);
+        b.show(kind("b"));
+        b.set(1, "amount", "121");
+        b.rebuild(how);
+        settle(&mut b.t);
+        b.check(&format!("{how:?}"));
+    }
+}
+
+// ------------------------------------------------- how much is adjusted inside an edit
+
+/// `sales` with 60 records of quantity 0, 30, … 1770, and `count` different totals: of the
+/// quantities above 0, 1, 2, … The last record is part of each while `count` is at most 1770.
+fn totals_above(count: usize) -> (TempWb, u32) {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("sales", "SELECT i::DOUBLE AS amount, (i * 30)::INTEGER AS qty FROM range(60) r(i)").unwrap();
+    let s = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.put_off_results(Some(0));
+    let cells: Vec<SheetInput> = (0..count).map(|n| sheet_input(n as u32, 0, &format!("=SUMIFS(sales[amount],sales[qty],\">{n}\")"))).collect();
+    t.wb.set_sheet_cells(s, &cells).unwrap();
+    settle(&mut t);
+    (t, s)
+}
+
+/// What the totals of [`totals_above`] must show for these amounts.
+fn above(amounts: &[f64], count: usize) -> Vec<f64> {
+    (0..count).map(|n| amounts.iter().enumerate().filter(|(i, _)| i * 30 > n).map(|(_, a)| a).sum()).collect()
+}
+
+/// Far more totals than an edit may adjust while others wait for it: those it leaves wait, and
+/// none is wrong without waiting. How many it adjusts is not said here.
+#[test]
+fn with_very_many_totals_each_is_right_or_waits_after_an_edit() {
+    const COUNT: usize = 1500;
+    let (mut t, s) = totals_above(COUNT);
+    let mut amounts: Vec<f64> = (0..60).map(f64::from).collect();
+    right_or_waiting(&mut t, s, 0, &above(&amounts, COUNT), "before");
+    // Each total changes.
+    set_in(&mut t, "sales", 59, "amount", "5000");
+    amounts[59] = 5000.0;
+    right_or_waiting(&mut t, s, 0, &above(&amounts, COUNT), "one edit");
+    // Two edits before anything that waits is worked out: a total left out of the first must
+    // not be moved by the second alone.
+    set_in(&mut t, "sales", 59, "amount", "6000");
+    amounts[59] = 6000.0;
+    let wants = above(&amounts, COUNT);
+    for (r, ((got, waits), want)) in numbers_shown(&t, s, 0, COUNT).into_iter().zip(&wants).enumerate() {
+        assert!(waits || same(got, *want), "the first of two edits: the cell in row {} shows {got:?} and does not wait; the rows say {want}", r + 1);
+    }
+    set_in(&mut t, "sales", 40, "amount", "7");
+    amounts[40] = 7.0;
+    right_or_waiting(&mut t, s, 0, &above(&amounts, COUNT), "two edits in a row");
+}
+
+/// With a hundred totals there is nothing to leave for later.
+#[test]
+fn with_a_hundred_totals_nothing_waits_after_an_edit() {
+    let (mut t, s) = totals_above(100);
+    let mut amounts: Vec<f64> = (0..60).map(f64::from).collect();
+    for (record, amount) in [(59, 5000.0), (2, 0.5), (59, 8.0)] {
+        set_in(&mut t, "sales", record, "amount", &amount.to_string());
+        amounts[record as usize] = amount;
+        assert_eq!(t.wb.waiting_cells(), 0, "the Table is not read again");
+        right_or_waiting(&mut t, s, 0, &above(&amounts, 100), "an edit");
+    }
+}
+
+/// One change that sets a cell of the Table and then writes to the sheet twice brings the
+/// formulas up to date more than once. All 200 totals are kept for the next edit.
+#[test]
+fn a_change_with_several_writes_keeps_every_total_in_use() {
+    let (mut t, s) = report(200);
+    let view = t.wb.shared.table_view("sales").id;
+    let m = Mutation { id: None, op: "several", actor: None, summary: "a record and two notes".into() };
+    t.wb.mutate(m, None, |wb| {
+        // The product 7 of the South.
+        wb.edit(view, &[edit(207, "amount", "5000")])?;
+        wb.set_sheet_cells(s, &[sheet_input(0, 6, "checked")])?;
+        wb.set_sheet_cells(s, &[sheet_input(1, 6, "by hand")])?;
+        Ok(Value::Null)
+    }).unwrap();
+    assert_eq!(t.wb.waiting_cells(), 0, "the change itself reads nothing again");
+    check_report(&t, s, 200, "South");
+    sell(&mut t, 200, "South", 8, "6000");
+    assert_eq!(t.wb.waiting_cells(), 0, "nor does the next edit");
+    check_report(&t, s, 200, "South");
+}
