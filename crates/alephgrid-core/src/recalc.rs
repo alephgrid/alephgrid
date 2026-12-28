@@ -15,11 +15,13 @@
 //! `formula_route::carry`), and all of it when the Tables are small.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::Ordering;
 
 use anyhow::{bail, Result};
 use duckdb::Connection;
 
 use crate::formula_route::{gather, Carried, CellsSet, Inputs, Places, Reads, Router};
+use crate::model::ViewSpec;
 use crate::storage::{self, TableCell};
 use crate::table_formula::{CellRef, CellValue};
 use crate::workbook::{Mutation, Reader, Workbook};
@@ -31,6 +33,9 @@ pub const READ_WITHIN_CHANGE: u64 = 1_000_000;
 pub const READ_ON_ENTRY: u64 = 25_000_000;
 /// `_rf_meta` key of the waiting cells: `[[slot, ticket], …]`.
 const WAITING: &str = "waiting_cells";
+/// `_rf_meta` key of the Tables, in lower case, whose grid may show rows that its filters and
+/// sort would not give, while formulas read them (see [`Workbook::note_shown_rows`]).
+const SHOWN_ROWS: &str = "shown_rows";
 /// The operation storing results is recorded as, when it changed what a Table shows.
 pub(crate) const OP: &str = "calculate";
 
@@ -40,6 +45,11 @@ pub(crate) type Waiting = BTreeMap<u32, u64>;
 pub(crate) fn waiting(conn: &Connection) -> Result<Waiting> {
     let list: Vec<(u32, u64)> = storage::meta_get(conn, WAITING)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     Ok(list.into_iter().collect())
+}
+
+/// The Tables noted under [`SHOWN_ROWS`].
+pub(crate) fn shown_rows(conn: &Connection) -> BTreeSet<String> {
+    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
 }
 
 /// Results worked out beside the writer, with the tickets they were asked with.
@@ -223,32 +233,89 @@ impl Workbook {
         self.show_waiting(waiting);
     }
 
-    /// As the workbook is opened: formulas that read the rows shown of a filtered or sorted Table
-    /// wait for a new result. The grid builds those rows anew, without the ones that had left the
-    /// filter but were still shown, and the file does not say whether there were any.
-    pub(crate) fn doubt_shown_rows(&mut self) -> Result<()> {
-        let cells = storage::table_cells(&self.conn)?;
-        if cells.iter().all(|c| c.value.is_none()) {
-            return Ok(());
+    /// As the workbook is opened: the grid builds its rows anew, without those that had left the
+    /// filter but were still shown. Formulas that read them wait for a new result. Only a Table
+    /// noted by [`Workbook::note_shown_rows`] had such rows; most files have none, and nothing is
+    /// written. When this fails the next change does it: it must not keep the file from opening.
+    pub(crate) fn doubt_shown_rows(&mut self) {
+        self.shown_rows = shown_rows(&self.conn);
+        if self.shown_rows.is_empty() {
+            return;
         }
-        let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
-        // Places that cannot be worked out must not keep the workbook from opening.
-        let places = Places::load(&self.db()).ok();
-        let arranged: Option<BTreeSet<String>> = places.as_ref().map(|p| p.tables.iter().filter(|t| !t.view.sort.is_empty() || !t.view.filters.is_empty()).map(|t| t.table.to_lowercase()).collect());
-        let doubtful = |formula: &str| match (&places, &arranged) {
-            (Some(p), Some(arranged)) if !arranged.is_empty() => {
-                let r = p.reads(formula, None);
-                r.addressed && r.tables.iter().any(|t| arranged.contains(t))
+        self.doubted = self.shown_rows.clone();
+        let done = self.conn.execute_batch("BEGIN TRANSACTION;").map_err(Into::into).and_then(|_| {
+            let marked = self.mark_doubted();
+            marked.and_then(|_| Ok(self.conn.execute_batch("COMMIT;")?)).inspect_err(|_| {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+            })
+        });
+        match done {
+            Ok(()) => self.doubted.clear(),
+            Err(e) => {
+                eprintln!("alephgrid-core: could not mark the formulas over rows that were still shown: {e:#}");
+                self.load_waiting();
+                self.shown_rows = self.doubted.clone();
             }
-            (Some(_), _) => false,
-            _ => true,
-        };
+        }
+    }
+
+    fn mark_doubted(&mut self) -> Result<()> {
+        crate::faults::check("shown_rows")?;
+        let places = Places::load(&self.db())?;
+        let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
         let now = storage::revision(&self.conn)?;
         let mut waiting = self.waiting.clone();
-        for c in cells.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot) && doubtful(&c.formula)) {
-            waiting.entry(c.slot).or_insert(now);
+        for c in storage::table_cells(&self.conn)?.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot)) {
+            if self.doubts(&places.reads(&c.formula, None)) {
+                waiting.insert(c.slot, now);
+            }
         }
-        self.set_waiting(waiting)
+        self.set_waiting(waiting)?;
+        self.set_shown_rows(BTreeSet::new())
+    }
+
+    /// Whether a formula goes by rows that are shown no more.
+    pub(crate) fn doubts(&self, r: &Reads) -> bool {
+        r.addressed && r.tables.iter().any(|t| self.doubted.contains(t))
+    }
+
+    /// Note the Tables whose grid may show other rows than their filters and sort give, when
+    /// formulas read those rows. Inside the change, after the formulas are up to date.
+    pub(crate) fn note_shown_rows(&mut self) -> Result<()> {
+        let mut noted = BTreeSet::new();
+        for (table, (gen, view)) in &self.rows_read {
+            if !self.doubted.contains(&table.to_lowercase()) && self.shows_others(table, *gen, view)? {
+                noted.insert(table.to_lowercase());
+            }
+        }
+        self.set_shown_rows(noted)
+    }
+
+    fn set_shown_rows(&mut self, tables: BTreeSet<String>) -> Result<()> {
+        if tables != self.shown_rows {
+            storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&tables)?)?;
+            self.shown_rows = tables;
+        }
+        Ok(())
+    }
+
+    /// Whether the rows built for a Table's grid may be others than would be built now.
+    fn shows_others(&self, table: &str, gen: i64, view: &ViewSpec) -> Result<bool> {
+        let entry = self.shared().table_view(table);
+        let Ok(built) = entry.mat.try_lock() else { return Ok(true) };
+        let Some(m) = built.as_ref().filter(|m| m.gen == gen && m.spec == *view && m.perm.is_some()) else { return Ok(false) };
+        let changed = storage::data_revisions(&self.conn)?;
+        // 0 is a Table this very change is writing.
+        let of = |t: &str| changed.iter().find(|(n, _)| n.to_lowercase() == t).map_or(0, |(_, r)| *r);
+        let at = m.rows_at.load(Ordering::SeqCst);
+        if at > 0 {
+            return Ok(of(&table.to_lowercase()) != at && !self.carried.stands(m));
+        }
+        // By a calculated column: the same while no Table it can read has changed. Functions can
+        // give another result without that.
+        let db = self.db();
+        let settled = db.columns(table)?.iter().all(|c| c.formula.is_none() || c.formula_language == Some(crate::FormulaLanguage::Sheet)) && crate::functions::list(&self.conn)?.is_empty();
+        Ok(!settled || db.graph()?.reach(&table.to_lowercase()).iter().any(|t| !(1..=m.built_at).contains(&of(t))))
     }
 
     fn show_waiting(&mut self, waiting: Waiting) {

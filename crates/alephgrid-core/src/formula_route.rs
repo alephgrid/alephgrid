@@ -580,6 +580,11 @@ impl Carried {
         })
     }
 
+    /// Whether the change leaves the rows of the grid those of its filters and sort.
+    pub(crate) fn stands(&self, m: &Arc<Materialized>) -> bool {
+        self.stands.as_ref().is_some_and(|s| Arc::ptr_eq(s, m))
+    }
+
     /// Whether [`Carried::adjust`] has anything to do.
     pub(crate) fn adjusts(&self) -> bool {
         !self.moving.is_empty()

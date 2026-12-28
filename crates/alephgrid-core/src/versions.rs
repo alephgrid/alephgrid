@@ -233,6 +233,9 @@ impl Workbook {
         self.after_commit.extend(tables.into_iter().map(AfterCommit::ForgetTable));
         self.replace_sheets()?;
         self.load_waiting();
+        // The grids go too, with the rows that were still shown.
+        self.shown_rows = crate::recalc::shown_rows(&self.conn);
+        self.doubted.extend(self.shown_rows.iter().cloned());
         Ok(())
     }
 }

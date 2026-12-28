@@ -177,6 +177,7 @@ impl Workbook {
         if candidates > 0 {
             self.sync_slots(&places)?;
         }
+        self.note_shown_rows()?;
         self.searched = Some((self.sheet_epoch, digest));
         self.synced = Some(self.sync_state(digest)?);
         Ok(())
@@ -390,6 +391,9 @@ impl Workbook {
             self.sheet_epoch += 1;
             self.derived_sheets = true;
             self.save_sheets()?;
+        }
+        if !self.doubted.is_empty() {
+            waiting.extend(cells.iter().filter(|c| reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
         }
         // Results that keep making others wait go round in a circle nothing else can see.
         if self.chained > in_use.len() + 2 && !waiting.is_empty() {

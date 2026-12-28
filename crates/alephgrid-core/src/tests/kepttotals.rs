@@ -1400,3 +1400,62 @@ fn issue_285_large_numbers_that_cancel_leave_a_sum_together() {
         right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1234.56], &format!("put off {put_off:?}, both large amounts are of another kind"));
     }
 }
+
+/// The notes in the file, but for the revision.
+fn notes(wb: &Workbook) -> Vec<(String, String)> {
+    let mut s = wb.conn.prepare("SELECT key, value FROM _rf_meta ORDER BY key").unwrap();
+    let all = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    all.collect::<std::result::Result<_, _>>().unwrap()
+}
+
+/// Opening a workbook whose grids show what their filters give writes nothing and calculates
+/// nothing, and does so again after rows that differed were put right.
+#[test]
+fn issue_287_opening_after_a_clean_session_makes_nothing_wait() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "amount", "121");
+    for session in ["clean", "after a row left the filter"] {
+        let before = notes(&b.t.wb);
+        b.rebuild(Rebuilt::Opened);
+        assert_eq!(b.t.wb.waiting_cells(), 0, "{session}");
+        assert_eq!(notes(&b.t.wb), before, "{session}");
+        b.check(session);
+        // The next session has a doubt, and settles it.
+        b.set(1, "kind", if session == "clean" { "c" } else { "b" });
+        b.rebuild(Rebuilt::Opened);
+        assert!(b.t.wb.waiting_cells() > 0, "{session}");
+        settle(&mut b.t);
+        b.check("worked out");
+    }
+}
+
+/// The filter was set again before the workbook was closed.
+#[test]
+fn issue_287_a_doubt_ends_when_the_filter_is_set_again() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    b.show(kind("a"));
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+    b.check("opened again");
+}
+
+/// What cannot be marked as the workbook is opened does not keep it from opening; the next change
+/// marks it.
+#[test]
+fn issue_287_a_failure_to_mark_does_not_stop_the_open() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    crate::faults::fail_next("shown_rows");
+    b.rebuild(Rebuilt::Opened);
+    crate::faults::reset();
+    assert_eq!(b.t.wb.waiting_cells(), 0, "the marking failed");
+    let s = b.t.wb.with_sheets(|s| s.create("Other")).unwrap().index;
+    b.t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "1")]).unwrap();
+    assert!(b.t.wb.waiting_cells() > 0 , "the next change marks them");
+    settle(&mut b.t);
+    b.check("after the next change");
+}

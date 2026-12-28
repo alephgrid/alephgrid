@@ -192,6 +192,9 @@ pub struct Materialized {
     /// and sort give. Later the two can differ: a row edited out of a filter stays shown. 0 when
     /// that is not known.
     pub(crate) rows_at: AtomicU64,
+    /// The revision of the workbook whose data `perm` was built from; 0 when it was built from
+    /// calculated results that were out of date.
+    pub(crate) built_at: u64,
 }
 
 /// A scratch table, dropped (by [`Shared::sweep`]) when its last reference goes.
