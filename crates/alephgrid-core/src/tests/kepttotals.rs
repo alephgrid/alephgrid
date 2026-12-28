@@ -1654,3 +1654,35 @@ fn every_formula_is_the_same_without_the_short_cuts() {
     }
     assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
 }
+
+/// Replacing the grids of several Tables one after another is not a circle of cells that keep
+/// changing each other.
+#[test]
+fn three_grids_replaced_in_a_row_are_no_circular_reference() {
+    let mut t = TempWb::new();
+    t.wb.shared().set_results_min_rows(1);
+    t.wb.create_table_from_query("names", "SELECT * FROM (VALUES ('a', 'keep'), ('b', 'keep'), ('c', 'other')) v(id, name)").unwrap();
+    let tables = ["one", "two", "three"];
+    let mut sheets = Vec::new();
+    for table in tables {
+        t.wb.create_table_from_query(table, ROWS).unwrap();
+        t.wb.add_formula_column_as(table, "who", "=XLOOKUP([@kind],names[id],names[name])", FormulaLanguage::Sheet).unwrap();
+        t.wb.set_table_view(table, ViewSpec { table: table.into(), ..where_is("who", FilterOp::Eq, json!("keep")) }).unwrap();
+        t.wb.view_info(t.wb.shared().table_view(table).id).unwrap();
+        let sheet = t.wb.sheet_table(table).unwrap().unwrap().sheet;
+        t.wb.set_sheet_cells(sheet, &[sheet_input(0, COLUMN, "=SUM(B2:B50)")]).unwrap();
+        sheets.push(sheet);
+    }
+    t.wb.put_off_results(Some(0));
+    set_in(&mut t, "names", 1, "name", "other");
+    settle(&mut t);
+    for (table, sheet) in tables.into_iter().zip(sheets) {
+        t.wb.recalculate(table).unwrap();
+        let grid = t.wb.shared().table_view(table).id;
+        let sum = |t: &TempWb| all_rows(&t.wb, grid).iter().filter_map(|r| number(&r[1])).sum::<f64>();
+        assert_eq!(sum(&t), 217.0, "{table}: the rows of the results before");
+        assert_eq!(t.wb.replace_grids().unwrap().1, [table]);
+        assert_eq!(sum(&t), 17.0, "{table}");
+        right_or_waiting(&mut t, sheet, COLUMN, &[17.0], table);
+    }
+}

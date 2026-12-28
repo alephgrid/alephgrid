@@ -305,6 +305,7 @@ impl Workbook {
         let doubted = self.doubted.clone();
         self.doubted.extend(grids.iter().map(|(t, _)| t.to_lowercase()));
         let mut gone = Vec::new();
+        self.replacing = true;
         let done = self.calculated(|wb| {
             // The marks first: no one must find the new rows beside totals of the old ones.
             wb.sync_links()?;
@@ -314,6 +315,7 @@ impl Workbook {
             crate::faults::check("replace_grids")?;
             Ok(true)
         });
+        self.replacing = false;
         if done.is_err() {
             for ((_, entry), was) in grids.iter().zip(gone) {
                 let mut now = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
