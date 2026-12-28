@@ -17,6 +17,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   (#278). With 100 `SUMIFS` that depend on an input cell, totals of earlier inputs could take their
   places, and with more than 150 formulas the rest was always read again. On a Table of 20 million rows
   that took about two seconds after every edit.
+- The same holds for Tables with capital letters in their names. Their totals were read again after every
+  edit.
 
 ## 0.6.0 - 2026-12-27
 

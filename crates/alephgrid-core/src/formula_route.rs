@@ -517,6 +517,7 @@ impl RouteCache {
 /// counts moved by the difference. Known before the change commits (see [`carry`]).
 #[derive(Default)]
 pub(crate) struct Carried {
+    /// In lower case, as in the revisions of what is kept.
     table: String,
     values: Vec<Earlier>,
     /// Sums and counts the change reaches, until [`Carried::adjust`] moves them.
@@ -642,7 +643,8 @@ enum Change {
 /// judged by the rows it is of, whatever the Table is filtered or sorted by now.
 pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carried> {
     let table = &change.table;
-    let old = [(table.clone(), change.revision)];
+    // As relations name the tables they read (see `Db::base_select_tracked`).
+    let old = [(table.to_lowercase(), change.revision)];
     let kept: Vec<(String, Kept)> = {
         let cache = db.shared.routed.lock().unwrap_or_else(|e| e.into_inner());
         cache.entries.iter().filter(|(_, k)| k.revisions == old).map(|(key, k)| (key.clone(), k.clone())).collect()
@@ -672,7 +674,7 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let moved = places.tables.iter().find(|t| t.table == *table).is_some_and(|t| goes_by(&t.view.sort, &t.view.filters));
     let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
     let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { table: table.clone(), copies: (change.before.clone(), change.after.clone()), reached: Some(followed), ..Default::default() };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }

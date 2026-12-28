@@ -687,6 +687,24 @@ fn a_view_and_a_cell_changed_in_one_step_leave_every_filter_right() {
     }
 }
 
+/// A Table whose name has capitals: its totals were always read again.
+#[test]
+fn totals_of_a_table_with_capitals_in_its_name_are_adjusted() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("Sales", "SELECT i::DOUBLE AS amount FROM range(100) r(i)").unwrap();
+    let s = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.put_off_results(Some(0));
+    t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "=SUM(Sales[amount])")]).unwrap();
+    settle(&mut t);
+    assert_eq!(cell_text(&t.wb, s, 0, 0).unwrap(), "4950");
+    let view = t.wb.shared.table_view("Sales").id;
+    for (value, total) in [("1000", "5950"), ("", "4950"), ("7", "4957")] {
+        t.wb.edit(view, &[edit(0, "amount", value)]).unwrap();
+        assert_eq!(t.wb.waiting_cells(), 0, "the Table is not read again");
+        assert_eq!(cell_text(&t.wb, s, 0, 0).unwrap(), total);
+    }
+}
+
 /// A few totals kept for other filters are moved as well: going back to one reads nothing.
 #[test]
 fn totals_of_other_filters_are_adjusted_too() {
