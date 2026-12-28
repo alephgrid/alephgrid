@@ -138,6 +138,18 @@ impl Workbook {
         self.put_off_above = rows;
     }
 
+    /// Whether a change of a few rows plans the sums it moves without the optimizer (the
+    /// default). Turning it off changes how long an edit takes, not what it gives.
+    pub fn plan_sums_plainly(&mut self, on: bool) {
+        self.plainly = on;
+    }
+
+    /// Whether a change parses each formula once (the default). Turning it off changes how long
+    /// an edit takes, not what it gives.
+    pub fn remember_formulas(&mut self, on: bool) {
+        self.remembers = on;
+    }
+
     /// How many cells wait for a result, as of the last committed change.
     pub fn waiting_cells(&self) -> usize {
         self.waiting.len()

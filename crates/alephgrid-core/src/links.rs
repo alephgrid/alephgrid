@@ -329,7 +329,7 @@ impl Workbook {
                     // Those left out are not known, so their cells wait, as they do for a scan.
                     let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>(), later || fresh_later)?;
                     carried.used.extend(used);
-                    carried.adjust(&db)?;
+                    carried.adjust(&db, self.plainly)?;
                     router.know(&carried);
                 }
                 let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
@@ -379,7 +379,7 @@ impl Workbook {
         }
         if carried.adjusts() {
             // No cell was stale now: none needs them, or an earlier pass of this change did it.
-            carried.adjust(&self.db())?;
+            carried.adjust(&self.db(), self.plainly)?;
         }
         self.carried = carried;
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();

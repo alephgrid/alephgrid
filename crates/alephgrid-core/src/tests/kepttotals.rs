@@ -1557,3 +1557,100 @@ fn formulas_are_remembered_for_one_change() {
     drop(outer);
     assert!(!same());
 }
+
+/// Whether the optimizer is on. Without it a filter that is never true stays in the plan.
+fn optimizes(t: &TempWb) -> bool {
+    let plan: String = t.wb.conn.query_row("EXPLAIN SELECT amount FROM main.sales WHERE 1 = 2", [], |r| r.get(1)).unwrap();
+    plan.contains("Empty Result")
+}
+
+/// Which changed rows are among those the grid shows is looked up in all of them: a join, which
+/// needs the optimizer. Totals of every record, moved by the same change, do without it.
+#[test]
+fn totals_that_go_by_the_rows_of_the_grid_keep_the_optimizer() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(B2:B50)", "=SUM(sales[amount])"]);
+    // Totals worked out beside the writer are kept, and moved by the next change.
+    b.t.wb.put_off_results(Some(0));
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    crate::formula_route::plans_taken();
+    b.set(2, "amount", "81");
+    let want = b.shown_sum();
+    assert_eq!(want, 201.0, "the row that left the filter is still shown");
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want, 523.0], "after the edit");
+    let mut plans = crate::formula_route::plans_taken();
+    plans.sort();
+    assert_eq!(plans, [(false, true), (true, false)], "(goes by the rows of the grid, planned plainly)");
+    // The rows are those of the filter again.
+    b.show(kind("a"));
+    crate::formula_route::plans_taken();
+    b.set(0, "amount", "11");
+    assert!(crate::formula_route::plans_taken().iter().all(|p| *p == (false, true)));
+    let want = b.shown_sum();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want, 524.0], "under the other filter");
+}
+
+/// A panic among the sums is caught by whoever holds the workbook, not by the change: nothing takes
+/// that back, and the optimizer has to be on all the same.
+#[test]
+fn a_panic_among_the_sums_leaves_the_optimizer_on() {
+    let mut b = Book::with_formulas(ROWS);
+    assert!(optimizes(&b.t));
+    crate::faults::run_at("move_totals", || panic!("a test's own"));
+    let one = CellEdit { row: 0, column: "amount".into(), value: Some("6".into()), record: Some(1), base: None };
+    let edited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.t.wb.edit(b.whole, &[one])));
+    assert!(edited.is_err(), "the panic was among the sums");
+    assert!(optimizes(&b.t));
+}
+
+/// The optimizer is on again when what held it off ends, before anything is taken back.
+#[test]
+fn what_holds_the_optimizer_off_ends_with_its_scope() {
+    let b = Book::new(ROWS);
+    let held = crate::formula_route::Plainly::begin(&b.t.wb.conn).unwrap();
+    assert!(!optimizes(&b.t));
+    drop(held);
+    assert!(optimizes(&b.t));
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = crate::formula_route::Plainly::begin(&b.t.wb.conn).unwrap();
+        panic!("a test's own");
+    }));
+    assert!(panicked.is_err() && optimizes(&b.t));
+}
+
+/// Each short cut can be turned off, and changes no answer.
+#[test]
+fn every_formula_is_the_same_without_the_short_cuts() {
+    let mut answers: Vec<Vec<String>> = Vec::new();
+    for (plainly, remember) in [(true, true), (false, true), (true, false), (false, false)] {
+        for put_off in [None, Some(0)] {
+            let mut b = Book::with_formulas(ROWS);
+            b.t.wb.plan_sums_plainly(plainly);
+            b.t.wb.remember_formulas(remember);
+            b.t.wb.put_off_results(put_off);
+            crate::formula_route::plans_taken();
+            let when = format!("plainly {plainly}, remember {remember}, put off {put_off:?}");
+            let mut seen = Vec::new();
+            let mut look = |b: &Book| {
+                b.check(&when);
+                seen.extend((0..FORMULAS.len() as u32).map(|r| b.text(r)));
+            };
+            b.set(1, "amount", "121.5");
+            look(&b);
+            b.show(kind("b"));
+            b.set(2, "note", "y");
+            look(&b);
+            // Still shown, and edited there.
+            b.set(1, "kind", "c");
+            b.set(1, "amount", "0.1");
+            look(&b);
+            b.show(largest_first());
+            b.set(5, "qty", "");
+            look(&b);
+            assert_eq!(crate::formula_route::plans_taken().iter().any(|(_, plain)| *plain), plainly, "{when}");
+            answers.push(seen);
+        }
+    }
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+}

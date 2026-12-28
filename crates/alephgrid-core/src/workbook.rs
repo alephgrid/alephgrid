@@ -69,6 +69,9 @@ pub struct Workbook {
     pub(crate) waiting: crate::recalc::Waiting,
     /// See [`Workbook::put_off_results`].
     pub(crate) put_off_above: Option<u64>,
+    /// See [`Workbook::plan_sums_plainly`] and [`Workbook::remember_formulas`].
+    pub(crate) plainly: bool,
+    pub(crate) remembers: bool,
     /// Results stored in a row that made others wait, without a change by anyone between.
     pub(crate) chained: usize,
     /// The tables' data revisions before the change in progress.
@@ -220,7 +223,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, plainly: true, remembers: true, chained: 0, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -418,7 +421,7 @@ impl Workbook {
             let entry = self.shared.view(v)?;
             self.db().materialize(&entry)?;
         }
-        let _parsed = crate::table_formula::Remember::formulas();
+        let _parsed = self.remembers.then(crate::table_formula::Remember::formulas);
         let epoch = self.sheet_epoch;
         self.after_commit.clear();
         self.linked.clear();
@@ -2577,8 +2580,8 @@ impl Reader {
 /// is tried again. Outside a transaction it fails with "no transaction is active".
 pub(crate) fn take_back(conn: &Connection) -> Result<bool> {
     // The change may have stopped while its sums were planned without the optimizer (see
-    // `Carried::adjust`). A stop can hit this statement too.
-    let optimize_again = || (0..20).any(|_| conn.execute_batch(crate::formula_route::OPTIMIZE).is_ok());
+    // `formula_route::Plainly`).
+    let optimize_again = || crate::formula_route::optimize(conn);
     let mut tries = 0;
     loop {
         let Err(e) = faults::check("rollback").and_then(|_| Ok(conn.execute_batch("ROLLBACK;")?)) else {

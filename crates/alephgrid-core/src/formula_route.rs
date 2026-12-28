@@ -54,8 +54,41 @@ const MAX_MOVED_AT_ONCE: usize = 1000;
 const MAX_MOVED_VIEWS: usize = 4;
 /// Most changed rows whose sums are planned without the optimizer.
 const PLAINLY_ADDED: i64 = 100;
-/// What a connection does as a rule.
-pub(crate) const OPTIMIZE: &str = "PRAGMA enable_optimizer";
+
+/// While it is held, statements of a connection are planned without the optimizer.
+pub(crate) struct Plainly<'a>(&'a duckdb::Connection);
+
+impl Plainly<'_> {
+    pub(crate) fn begin(conn: &duckdb::Connection) -> Result<Plainly<'_>> {
+        // Held first: a stop can hit the statement after it did its work.
+        let held = Plainly(conn);
+        conn.execute_batch("PRAGMA disable_optimizer")?;
+        Ok(held)
+    }
+}
+
+impl Drop for Plainly<'_> {
+    fn drop(&mut self) {
+        // In a transaction that failed this fails too; taking it back does it then (see
+        // `workbook::take_back`).
+        optimize(self.0);
+    }
+}
+
+/// Plan with the optimizer, as a connection does as a rule. A stop can hit this statement too.
+pub(crate) fn optimize(conn: &duckdb::Connection) -> bool {
+    (0..20).any(|_| conn.execute_batch("PRAGMA enable_optimizer").is_ok())
+}
+#[cfg(test)]
+thread_local! {
+    static PLANS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
+}
+/// For each statement that moved totals on this thread since the last call: whether it goes by
+/// the rows of a grid, and whether it was planned without the optimizer.
+#[cfg(test)]
+pub(crate) fn plans_taken() -> Vec<(bool, bool)> {
+    PLANS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
 /// Results kept between changes, until the Table or its view changes.
 const MAX_CACHED: usize = 20_000;
 
@@ -597,7 +630,8 @@ impl Carried {
     /// Move sums and counts by the difference between the changed rows before and after. Those
     /// [`Carried::used`] by formulas now (see [`Router::needs`]) all are; what no formula uses
     /// gets the places left of [`MAX_MOVED`], and is read again if it is ever asked for.
-    pub(crate) fn adjust(&mut self, db: &Db) -> Result<()> {
+    /// `plainly`: sums of a few changed rows are planned without the optimizer.
+    pub(crate) fn adjust(&mut self, db: &Db, plainly: bool) -> Result<()> {
         let (now, mut old): (Vec<Moving>, Vec<Moving>) = std::mem::take(&mut self.moving).into_iter().partition(|m| self.used.contains(&m.earlier.key));
         let mut left = MAX_MOVED.saturating_sub(now.len());
         // By the rows they are of: each needs a statement of its own.
@@ -621,19 +655,19 @@ impl Carried {
         let rows = storage::one::<i64>(db.conn, &format!("SELECT count(*) FROM main.{}", ident(before)), [], |r| r.get(0))?;
         let rough = if rows > 1 { self.roughness(db)? } else { 0.0 };
         // Improving the plan of so many sums takes longer than adding up a few rows.
-        let plain = rows <= PLAINLY_ADDED;
-        if plain {
-            db.conn.execute_batch("PRAGMA disable_optimizer")?;
-        }
+        let plainly = plainly && rows <= PLAINLY_ADDED;
         for list in lists.into_values() {
+            // Whether a row is among those the grid shows is a join with all of them, for which
+            // the optimizer finds the short way.
+            let of_grid = list.iter().any(|m| m.among.is_some() && m.earlier.kept.rows.shown.is_some());
+            let plain = plainly && !of_grid;
+            let _held = plain.then(|| Plainly::begin(db.conn)).transpose()?;
             let mut list = list.into_iter().peekable();
             while list.peek().is_some() {
+                #[cfg(test)]
+                PLANS.with(|p| p.borrow_mut().push((of_grid, plain)));
                 self.move_some(db, list.by_ref().take(MAX_MOVED).collect(), rough)?;
             }
-        }
-        if plain {
-            // After a failure, taking back the change does this (see `workbook::take_back`).
-            db.conn.execute_batch(OPTIMIZE)?;
         }
         Ok(())
     }
