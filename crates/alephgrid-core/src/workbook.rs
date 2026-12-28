@@ -75,6 +75,8 @@ pub struct Workbook {
     pub(crate) revisions_before: HashMap<String, u64>,
     /// Values read before the change in progress that hold after it.
     pub(crate) carried: crate::formula_route::Carried,
+    /// The sorted or filtered Tables whose shown rows formulas in use read.
+    pub(crate) rows_read: crate::catalog::RowsRead,
     report: OpenReport,
     /// Who changes made without an explicit [`Mutation`] (imports, refreshes) are recorded as.
     pub(crate) actor: Option<String>,
@@ -213,7 +215,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -433,6 +435,8 @@ impl Workbook {
                 return Err(e);
             }
         };
+        let rows_read = self.rows_read.clone();
+        self.shared.set_rows_read(None);
         self.begin_step();
         self.txn_summary = None;
         // Readers wait for this transaction once it changes the sheet model; the guard is
@@ -481,12 +485,15 @@ impl Workbook {
         match result {
             Ok(out) => {
                 self.apply_after_commit();
+                self.shared.set_rows_read(Some(self.rows_read.clone()));
                 let carried = std::mem::take(&mut self.carried);
                 self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
                 Ok(out)
             }
             Err(e) => {
                 take_back_change(&self.conn);
+                self.shared.set_rows_read(Some(rows_read.clone()));
+                self.rows_read = rows_read;
                 self.after_commit.clear();
                 self.routed = None;
                 self.searched = None;

@@ -1330,3 +1330,60 @@ fn an_edit_adjusts_a_bounded_number_of_totals() {
     let waiting = t.wb.waiting_cells();
     assert!((400..=600).contains(&waiting), "{waiting} wait");
 }
+
+/// Whether the grid still has rows built for it.
+fn grid_is_built(b: &Book) -> bool {
+    b.t.wb.shared().table_view("sales").mat.lock().unwrap().as_ref().is_some_and(|m| m.perm.is_some())
+}
+
+/// Without a formula that goes by the rows shown nothing is kept: a view of a very large Table
+/// takes a lot of memory.
+#[test]
+fn an_idle_grid_no_formula_reads_gives_its_rows_up() {
+    for formulas in [&[][..], &["=SUM(sales[amount])"], &["=1+1"]] {
+        let mut b = Book::new(ROWS);
+        b.enter(formulas);
+        b.show(kind("b"));
+        assert!(grid_is_built(&b));
+        b.set(1, "kind", "c");
+        b.t.wb.shared().expire_views(0);
+        assert!(!grid_is_built(&b), "{formulas:?}");
+    }
+}
+
+/// Nor are rows that cannot be shown again, because the Table or its filter changed since.
+#[test]
+fn an_idle_grid_of_an_earlier_table_or_filter_gives_its_rows_up() {
+    for change in ["a column", "a filter", "the formulas"] {
+        let mut b = Book::with_formulas(ROWS);
+        b.show(kind("b"));
+        b.set(1, "kind", "c");
+        b.t.wb.shared().expire_views(0);
+        assert!(grid_is_built(&b), "a formula reads the row that left the filter");
+        match change {
+            "a column" => { b.t.wb.add_column("sales", "extra", "BIGINT").unwrap(); }
+            "a filter" => { b.t.wb.set_table_view("sales", kind("a")).unwrap(); }
+            _ => {
+                let empty: Vec<SheetInput> = (0..FORMULAS.len() as u32).map(|r| sheet_input(r, COLUMN, "")).collect();
+                b.t.wb.set_sheet_cells(b.sheet, &empty).unwrap();
+            }
+        }
+        b.t.wb.shared().expire_views(0);
+        assert!(!grid_is_built(&b), "{change}");
+    }
+}
+
+/// A formula taken out by a change that fails is still there, and so are the rows it reads.
+#[test]
+fn a_change_that_fails_leaves_the_rows_of_an_idle_grid() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    let empty: Vec<SheetInput> = (0..FORMULAS.len() as u32).map(|r| sheet_input(r, COLUMN, "")).collect();
+    crate::faults::fail_next("commit");
+    b.t.wb.set_sheet_cells(b.sheet, &empty).unwrap_err();
+    b.t.wb.shared().expire_views(0);
+    assert!(grid_is_built(&b));
+    b.t.wb.view_info(b.grid()).unwrap();
+    b.check("the formulas are still there");
+}

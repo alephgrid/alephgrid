@@ -72,9 +72,15 @@ pub struct Shared {
     sheets_settled: Condvar,
     /// The revision that last changed each Table's data since the workbook was opened.
     data_at: Mutex<HashMap<String, u64>>,
+    /// The sorted or filtered Tables whose shown rows formulas in use read, as of the last
+    /// change; `None` while one is being made.
+    rows_read: Mutex<Option<RowsRead>>,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
+
+/// Tables by name, each with the generation and the view that say which rows are shown.
+pub(crate) type RowsRead = HashMap<String, (i64, ViewSpec)>;
 
 /// Marks the writer's transaction open for [`Shared::committed_sheets`]; dropping it (after
 /// the commit, or after the rollback has reloaded the model) lets waiting readers go on.
@@ -238,6 +244,7 @@ impl Shared {
             sheets_base: AtomicU64::new(NO_TRANSACTION),
             sheets_settled: Condvar::new(),
             data_at: Mutex::default(),
+            rows_read: Mutex::new(Some(Default::default())),
         }
     }
 
@@ -345,6 +352,17 @@ impl Shared {
         self.data_at.lock().unwrap_or_else(|e| e.into_inner()).extend(tables.map(|t| (t, revision)));
     }
 
+    pub(crate) fn set_rows_read(&self, tables: Option<RowsRead>) {
+        *self.rows_read.lock().unwrap_or_else(|e| e.into_inner()) = tables;
+    }
+
+    /// Whether a formula in use reads the rows shown as `m` has them. They cannot be shown again
+    /// once the Table or its view has changed.
+    fn rows_are_read(&self, m: &Materialized) -> bool {
+        let read = self.rows_read.lock().unwrap_or_else(|e| e.into_inner());
+        read.as_ref().is_none_or(|r| r.get(&m.spec.table).is_some_and(|(gen, view)| *gen == m.gen && *view == m.spec))
+    }
+
     /// Whether the rows built for a Table's own view may be others than its filters and sort
     /// give now.
     fn may_differ(&self, m: &Materialized) -> bool {
@@ -357,15 +375,15 @@ impl Shared {
 
     /// Drop the materializations of views not used for `idle_ms`; they are rebuilt from
     /// their spec on next use. Returns how many were dropped. A Table's own view stays while
-    /// building it again could show other rows: formulas on the sheets count the rows shown,
-    /// and nothing would tell them.
+    /// a formula on a sheet reads the rows it shows and building it again could show others:
+    /// nothing would tell the formula.
     pub fn expire_views(&self, idle_ms: u64) -> usize {
         let now = storage::now_ms();
         let mut n = 0;
         for v in self.views() {
             if now.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) >= idle_ms {
                 if let Ok(mut m) = v.mat.try_lock() {
-                    if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.may_differ(m)) {
+                    if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.rows_are_read(m) && self.may_differ(m)) {
                         continue;
                     }
                     if m.take().is_some() {

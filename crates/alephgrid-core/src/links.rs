@@ -173,6 +173,7 @@ impl Workbook {
             [],
             |r| r.get(0),
         )?;
+        self.rows_read.clear();
         if candidates > 0 {
             self.sync_slots(&places)?;
         }
@@ -380,6 +381,11 @@ impl Workbook {
         self.carried = carried;
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
         self.routed = Some(reads.iter().map(|(slot, r)| (*slot, r.view)).collect());
+        let by_place: BTreeSet<&str> = reads.values().filter(|r| r.addressed).flat_map(|r| r.tables.iter().map(String::as_str)).collect();
+        for t in places.tables.iter().filter(|t| !t.view.is_identity() && by_place.contains(t.table.to_lowercase().as_str())) {
+            let gen = storage::table_meta(&self.conn, &t.table)?.gen;
+            self.rows_read.insert(t.table.clone(), (gen, t.view.clone()));
+        }
         if wrote {
             self.sheet_epoch += 1;
             self.derived_sheets = true;
