@@ -389,7 +389,8 @@ impl SheetValidation {
 
     /// Why typed text is refused, if it is; `list` holds the allowed values of a list rule.
     /// Formulas and empty cells are not checked, and rules by formula are not looked at here.
-    fn refuses(&self, typed: &str, list: &[String], day_first: bool) -> Option<String> {
+    /// `number`: what the cell reads the text as, when its format counts hours past 24.
+    fn refuses(&self, typed: &str, number: Option<f64>, list: &[String], day_first: bool) -> Option<String> {
         if typed.is_empty() || typed.starts_with('=') {
             return None;
         }
@@ -397,7 +398,7 @@ impl SheetValidation {
         if let Some(text) = typed.strip_prefix('\'') {
             return self.breaks(&Held::Text, text, list, day_first);
         }
-        match typed_number(typed, day_first) {
+        match number.or_else(|| typed_number(typed, day_first)) {
             Some(n) => self.breaks(&Held::Number(n), typed, list, day_first),
             None => self.breaks(&Held::Text, typed, list, day_first),
         }
@@ -648,6 +649,11 @@ impl Sheets {
         style.is_some_and(|s| ironcalc::base::formatter::format::is_day_first_date_format(&s.num_fmt))
     }
 
+    /// The number of hours past 24 that an input makes in its cell, if it makes one there.
+    fn counted_time(&self, sheet: u32, i: &SheetInput) -> Option<f64> {
+        crate::sheets::times::counted_time(self.model().ok()?, sheet, i.row, i.column, &i.value)
+    }
+
     /// Which cells break the rules by formula. `typed` are values not entered yet: they are put
     /// in a copy, and the formulas read them there. Other formulas give the results they have.
     fn unmet(&self, index: u32, rules: &[SheetValidation], cells: &[(u32, u32)], typed: &[&SheetInput]) -> Result<Unmet> {
@@ -662,7 +668,8 @@ impl Sheets {
         let mut copy = model.copy_to_read().map_err(|e| anyhow!(e))?;
         copy.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, None);
         for i in typed {
-            copy.set_user_input(index, i.row as i32 + 1, i.column as i32 + 1, i.value.clone()).map_err(|e| anyhow!(e))?;
+            let value = self.counted_time(index, i).map_or_else(|| i.value.clone(), |n| n.to_string());
+            copy.set_user_input(index, i.row as i32 + 1, i.column as i32 + 1, value).map_err(|e| anyhow!(e))?;
         }
         for (n, v) in rules.iter().enumerate() {
             let Some((formula, at)) = v.formula_parts() else { continue };
@@ -928,8 +935,9 @@ impl Workbook {
             if let Some(v) = rules.iter().enumerate().find(|(n, _)| unmet.contains(&(*n, i.row, i.column))).map(|(_, v)| v) {
                 bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(i.value.strip_prefix('\'').unwrap_or(&i.value)));
             }
+            let number = self.sheets().counted_time(sheet, i);
             for (v, list) in rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, i.row, i.column)) {
-                if let Some(why) = v.refuses(&i.value, list, self.sheets().day_first(sheet, i.row, i.column)) {
+                if let Some(why) = v.refuses(&i.value, number, list, self.sheets().day_first(sheet, i.row, i.column)) {
                     bail!("{}{}: {why}", column_name(i.column), i.row + 1);
                 }
             }
@@ -959,8 +967,9 @@ impl Reader {
         let input = SheetInput { row, column, value: value.to_string(), base: None };
         let input = &self.as_typed(sheet, std::slice::from_ref(&input))?[0];
         let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[input])?;
+        let number = self.sheets().counted_time(sheet, input);
         Ok(rules.iter().zip(&lists).enumerate().find_map(|(n, (v, list))| {
-            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(&input.value, list, self.sheets().day_first(sheet, row, column))? };
+            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(&input.value, number, list, self.sheets().day_first(sheet, row, column))? };
             // A rule that only marks says nothing when a value is entered.
             let alert = match (v.alert, v.warn) { (Some(a), _) => a, (None, false) => AlertStyle::Stop, (None, true) => return None };
             Some(RuleAnswer { alert, why, title: v.title.clone().filter(|t| !t.trim().is_empty()) })

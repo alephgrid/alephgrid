@@ -124,3 +124,32 @@ fn text_that_is_no_time_stays_text_where_hours_are_counted() {
         assert_eq!((number(&wb, 0), shows(&wb)), (None, wanted.to_string()), "{typed} in {code}");
     }
 }
+
+// Beside the report.
+
+#[test]
+fn a_time_over_24_hours_can_be_pasted_where_hours_are_counted() {
+    use crate::sheets::{PasteMode, PastedCell};
+    for (code, wanted) in [("[h]:mm", Some(1.1)), ("general", None), ("hh:mm", None)] {
+        let mut wb = sheet(code, "0.5");
+        let cell = PastedCell { value: "26:24".into(), text: false, style: None, formula: None };
+        wb.with_sheets(|s| s.paste_cells(0, (0, 0), &[vec![cell]], PasteMode::Values).map(|_| ())).unwrap();
+        assert!(match wanted { Some(n) => same(number(&wb, 0), n), None => number(&wb, 0).is_none() }, "{code}: {:?}", number(&wb, 0));
+    }
+}
+
+#[test]
+fn a_rule_by_formula_reads_a_time_over_24_hours_as_its_number() {
+    for (formula, taken) in [("=A1<2", true), ("=A1<1", false)] {
+        let mut wb = sheet("[h]:mm", "0.5");
+        let area = CellArea { row: 0, column: 0, rows: 1, columns: 1 };
+        let rule = serde_json::from_value(serde_json::json!({ "area": area, "kind": "custom", "formula": formula })).unwrap();
+        wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+        assert_eq!(wb.check_sheet_inputs(0, &[sheet_input(0, 0, "26:24")]).is_ok(), taken, "{formula}");
+    }
+}
+
+#[test]
+fn seconds_that_are_not_shown_stay_within_a_day_too() {
+    opened_and_entered("[h]:mm", 52_215.0 / 86_400.0);
+}

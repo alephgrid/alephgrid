@@ -6,6 +6,7 @@ use std::borrow::Cow;
 use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
 use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
+use ironcalc::base::{cell::CellValue, UserModel};
 
 /// The number a typed time makes, and the format it is shown in: `14:30`, `2:30 pm`,
 /// `14:30:15`, and each of them after a date. Everything else is not a time. `day_first`: the
@@ -70,6 +71,36 @@ pub(crate) fn typed_time(text: &str, day_first: bool) -> Option<(f64, String)> {
         value = value.next_up();
     }
     Some((value, shown))
+}
+
+/// The number that `text` makes in a cell that counts hours past 24, as `[h]:mm` does; `None` when
+/// [`typed_time`] reads it, or nothing does. The text that the cell's editor shows is the number it
+/// holds: seconds that are not shown stay, and so does the sign.
+pub(crate) fn counted_time(m: &UserModel, index: u32, row: u32, column: u32, text: &str) -> Option<f64> {
+    if !text.contains(':') {
+        return None;
+    }
+    let (row, column) = (row as i32 + 1, column as i32 + 1);
+    let code = m.get_cell_style(index, row, column).ok()?.num_fmt;
+    let mut parser = Parser::new(&code);
+    parser.parse();
+    let Some(ParsePart::Date(format)) = parser.parts.first() else { return None };
+    if !format.tokens.iter().any(|t| matches!(t, TextToken::ElapsedHour | TextToken::ElapsedHourPadded)) {
+        return None;
+    }
+    if let Ok(CellValue::Number(n)) = m.get_model().get_cell_value_by_index(index, row, column) {
+        if m.get_cell_content(index, row, column).is_ok_and(|shown| shown == text) {
+            return Some(n);
+        }
+    }
+    let parts: Vec<&str> = text.trim().split(':').collect();
+    let digits = |p: &str, most: usize| (1..=most).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    if !(2..=3).contains(&parts.len()) || !digits(parts[0], 7) || parts[1..].iter().any(|p| p.len() != 2 || !digits(p, 2)) {
+        return None;
+    }
+    let n = |i: usize| parts.get(i).map_or(Some(0), |p| p.parse::<u32>().ok());
+    let (h, m, s) = (n(0)?, n(1)?, n(2)?);
+    (h > 23 && m < 60 && s < 60).then(|| (f64::from(h) * 3600.0 + f64::from(m * 60 + s)) / 86_400.0)
 }
 
 /// The date, or date and time, that `text` makes in a cell of the number format `code`; `None` when

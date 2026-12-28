@@ -1010,6 +1010,11 @@ impl Sheets {
             for (k, i) in inputs.iter().enumerate() {
                 let (row, column) = (i.row as i32 + 1, i.column as i32 + 1);
                 let time = (typed || never_formula.get(k) == Some(&true)) && i.value.contains(':');
+                if let Some(value) = time.then(|| times::counted_time(m, index, i.row, i.column, &i.value)).flatten() {
+                    m.set_user_input(index, row, column, &value.to_string()).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
+                    entries += 1;
+                    continue;
+                }
                 let now = if time { m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt } else { String::new() };
                 if let Some((value, format)) = time.then(|| times::typed_time(&i.value, ironcalc::base::formatter::format::is_day_first_date_format(&now))).flatten() {
                     // In a cell of text it stays text.
