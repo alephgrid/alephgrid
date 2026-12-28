@@ -22,6 +22,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **Totals follow a row that left the filter but is still shown.** Such a row stays in the grid until the
   filter is set again. A change of its amount did not reach the totals, and after the filter was set
   again a total could still count the row.
+- **A total is right after a very large number is corrected** (#285). Next to a number such as
+  5,000,000,000,000,000 the last digits of a total are lost. After that number was changed to 50, a total
+  could show 1285 for 1284.56. Now a total that may have lost digits is added up from the rows again.
 
 ## 0.6.0 - 2026-12-27
 

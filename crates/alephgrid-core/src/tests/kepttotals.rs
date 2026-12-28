@@ -1276,3 +1276,25 @@ fn a_change_with_several_writes_keeps_every_total_in_use() {
     assert_eq!(t.wb.waiting_cells(), 0, "nor does the next edit");
     check_report(&t, s, 200, "South");
 }
+
+/// The last digits of 0.1 do not fit beside 208: the total must not show what is left of them.
+#[test]
+fn a_small_decimal_beside_a_larger_number_keeps_its_digits() {
+    let mut b = Book::new("SELECT * FROM (VALUES ('a', 0.1::DOUBLE), ('a', 208.0)) v(kind, amount)");
+    b.enter(&["=SUM(B2:B50)"]);
+    change(&mut b, 1, "amount", "");
+    assert_eq!(b.text(0), "0.1");
+}
+
+/// Several records changed in one step: what was added up for them can have lost digits too.
+#[test]
+fn a_large_number_among_several_changed_records() {
+    let mut b = with_last("5000000000000000");
+    b.enter(&["=SUM(B2:B50)"]);
+    let edits: Vec<CellEdit> = [(0, "0.07"), (1, "0.05"), (3, "50")]
+        .map(|(record, value)| CellEdit { row: 0, column: "amount".into(), value: Some(value.into()), record: Some(record), base: None })
+        .into();
+    b.t.wb.edit(b.whole, &edits).unwrap();
+    let want: f64 = all_rows(&b.t.wb, b.whole).iter().filter_map(|r| number(&r[1])).sum();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "three amounts in one step");
+}

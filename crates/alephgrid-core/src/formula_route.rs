@@ -475,6 +475,10 @@ struct Kept {
     found: Found,
     what: What,
     rows: Arc<Rows>,
+    /// What rounding left out of `found.num` as it was moved, and the largest number it is known
+    /// to have been added up with (see [`moved_by`]).
+    low: f64,
+    peak: f64,
 }
 
 /// Which records of a Table a value was read from, and in which order.
@@ -531,6 +535,8 @@ pub(crate) struct Carried {
     moving: Vec<Moving>,
     /// The copies of the changed rows before and after the change.
     copies: (String, String),
+    /// The numbers the change set, as SQL over those copies.
+    numbers: Vec<String>,
     /// The rows the grid shows, when they are still those of its filters and sort.
     stands: Option<Arc<Materialized>>,
     /// What the change reached, when it only set cells of one Table's records.
@@ -548,6 +554,8 @@ struct Moving {
     num: String,
     /// Which of the changed rows are among its rows; `None` for all of them.
     among: Option<String>,
+    /// It counts, or adds up columns that hold only whole numbers.
+    whole: bool,
 }
 
 struct Reached {
@@ -592,17 +600,34 @@ impl Carried {
                 lists.entry(digest.clone()).or_default().push(m);
             }
         }
+        if lists.is_empty() {
+            return Ok(());
+        }
+        let rough = self.roughness(db)?;
         for list in lists.into_values() {
             let mut list = list.into_iter().peekable();
             while list.peek().is_some() {
-                self.move_some(db, list.by_ref().take(MAX_MOVED).collect())?;
+                self.move_some(db, list.by_ref().take(MAX_MOVED).collect(), rough)?;
             }
         }
         Ok(())
     }
 
+    /// How much is added up for the parts of totals that changed: 0 when one row changed, whose
+    /// part is a number as it stands.
+    fn roughness(&self, db: &Db) -> Result<f64> {
+        let (before, after) = &self.copies;
+        if self.numbers.is_empty() || storage::one::<i64>(db.conn, &format!("SELECT count(*) FROM main.{}", ident(before)), [], |r| r.get(0))? <= 1 {
+            return Ok(0.0);
+        }
+        let sizes: Vec<String> = self.numbers.iter().map(|n| format!("coalesce(sum(abs({n})), 0)")).collect();
+        let sql = format!("SELECT CAST({} AS DOUBLE) FROM (SELECT * FROM main.{} UNION ALL BY NAME SELECT * FROM main.{}) s", sizes.join(" + "), ident(before), ident(after));
+        let n: f64 = db.conn.query_row(&sql, [], |r| r.get(0))?;
+        Ok(if n.is_nan() { f64::INFINITY } else { n })
+    }
+
     /// Totals of the same rows, in one statement over the changed ones.
-    fn move_some(&mut self, db: &Db, list: Vec<Moving>) -> Result<()> {
+    fn move_some(&mut self, db: &Db, list: Vec<Moving>, rough: f64) -> Result<()> {
         let asks: Vec<String> = list.iter().map(|m| format!("CAST({} AS DOUBLE)", m.num)).collect();
         let among = list.first().and_then(|m| m.among.as_ref()).map(|c| format!(" WHERE {c}")).unwrap_or_default();
         let (before, after) = &self.copies;
@@ -618,9 +643,8 @@ impl Carried {
         }
         let [was, is] = sides;
         for ((m, was), is) in list.into_iter().zip(was).zip(is) {
-            let Earlier { key, mut kept } = m.earlier;
-            if let Some(num) = moved_by(kept.found.num, was, is) {
-                kept.found.num = num;
+            let Earlier { key, kept } = m.earlier;
+            if let Some(kept) = moved_by(&kept, was, is, rough, m.whole) {
                 self.values.push(Earlier { key, kept });
             }
         }
@@ -686,8 +710,12 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let grid = grid.filter(|m| m.gen == gen && m.perm.is_some());
     let stands = grid.clone().filter(|m| m.rows_at.load(Ordering::SeqCst) == change.revision && !goes_by(&m.spec.sort, &m.spec.filters));
     let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
+    let numbers = all.iter().filter(|c| !c.is_computed() && reached.contains(&c.name)).filter_map(|c| {
+        let (x, ty) = as_cell(&format!("s.{}", ident(&c.name)), &c.sql_type);
+        matches!(ty, Ty::Number | Ty::Date).then(|| ColumnSql { x, error: None, ty }.num())
+    }).collect();
     let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), stands, reached: Some(followed), ..Default::default() };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), numbers, stands, reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }
@@ -736,26 +764,49 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
         let plain = *told && !computed.iter().any(|c| mentions(c));
         let whole = source.start == 0 && source.end.is_none_or(|e| e >= count);
         if ask.adds && ask.error == NO_TEXT && plain && whole && kept.found.error.is_none() {
+            let whole = !ask.num.contains("sum(") || all.iter().filter(|c| names(&ask.num, &c.name)).all(|c| holds_whole(&c.sql_type));
             let (num, among) = (ask.num.clone(), among.clone());
-            out.moving.push(Moving { earlier: Earlier { key, kept }, num, among });
+            out.moving.push(Moving { earlier: Earlier { key, kept }, num, among, whole });
         }
     }
     Ok(out)
 }
 
-/// A total after the part `was` of it became `is`; `None` when it has to be added up again:
-/// next to a much larger number, the digits of the others are gone.
-fn moved_by(total: Option<f64>, was: Option<f64>, is: Option<f64>) -> Option<Option<f64>> {
-    if was == is {
-        return Some(total);
+/// The sum of two numbers, and exactly what rounding it left out.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let t = s - a;
+    (s, (a - (s - t)) + (b - t))
+}
+
+/// A total after the part `was` of it became `is`; `None` when it has to be added up again.
+///
+/// Moving it loses no digits: what each step rounds off is kept in `low`. Adding it up from the
+/// rows did, next to a number much larger than the total is now, and nothing brings those back.
+/// `peak` is the largest number known to have been among them. `rough` is how much was added up
+/// to get `was` and `is` when that took several rows. `whole`: only whole numbers are added, which
+/// are exact up to 2^53.
+fn moved_by(kept: &Kept, was: Option<f64>, is: Option<f64>, rough: f64, whole: bool) -> Option<Kept> {
+    if was == is && (was.is_none() || rough == 0.0) {
+        return Some(kept.clone());
     }
     // The only number may have gone, which leaves no total rather than 0.
-    let old = total?;
-    let new = old - was.unwrap_or(0.0) + is.unwrap_or(0.0);
-    let whole = |n: f64| n.fract() == 0.0 && n.abs() < 9e15;
-    let exact = [old, was.unwrap_or(0.0), is.unwrap_or(0.0), new].into_iter().all(whole);
-    let near = was.unwrap_or(0.0).abs().max(old.abs()) <= new.abs().max(1.0) * 1e3;
-    (new.is_finite() && (exact || near)).then_some(Some(new))
+    let old = kept.found.num?;
+    let (was, is) = (was.unwrap_or(0.0), is.unwrap_or(0.0));
+    let peak = kept.peak.max(was.abs()) + rough;
+    let (less, lost) = two_sum(old, -was);
+    let (more, lost_too) = two_sum(less, is);
+    let (num, low) = two_sum(more, kept.low + lost + lost_too);
+    if ![num, low, peak].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    let exact = whole && [old, is, num, peak].into_iter().all(|n| n.abs() < 9e15);
+    // A number holds 15 to 17 digits. All 15 that can be shown are there while the total is not
+    // much smaller than what it was added up with. When nothing was left beside the changed part,
+    // there are no digits of others to lose, but for amounts under 1e-12.
+    let alone = less == 0.0 && kept.low + lost == 0.0 && peak <= 8192.0 && (num == 0.0 || num.abs() * 1e3 >= peak);
+    let holds = num.abs() * 16.0 >= peak || alone;
+    (exact || holds).then(|| Kept { found: Found { num: Some(num), ..kept.found.clone() }, low, peak, ..kept.clone() })
 }
 
 /// One value to read from a source: SQL for its number, text and error. Conditions are
@@ -2103,7 +2154,7 @@ impl<'a, 'b> Router<'a, 'b> {
     fn keep(&self, s: &Source, key: String, found: Found, what: What) -> Result<()> {
         if let Some(revisions) = self.info(&s.table)?.revisions.clone() {
             let rows = self.view(s)?.rows.clone();
-            self.db.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).put(key.clone(), Kept { revisions, found: found.clone(), what, rows });
+            self.db.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).put(key.clone(), Kept { revisions, peak: found.num.unwrap_or(0.0).abs(), low: 0.0, found: found.clone(), what, rows });
         }
         self.memo.borrow_mut().insert(key, found);
         Ok(())
@@ -2326,6 +2377,15 @@ fn as_cell(x: &str, sql_type: &str) -> (String, Ty) {
         return (format!("(epoch({x}) / 86400.0 + 25569)"), Ty::Number);
     }
     (format!("CAST({x} AS VARCHAR)"), Ty::Text)
+}
+
+/// Whether no value of a column adds a fraction to a total.
+fn holds_whole(sql_type: &str) -> bool {
+    match column_type(sql_type) {
+        Some(Ty::Number) => sql_type.to_ascii_uppercase().contains("INT"),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Whether a cell counts as filled. Empty text shows nothing in the grid, so by address it
