@@ -207,6 +207,8 @@ pub struct WorkbookHandle {
     fn_job: Mutex<FnJob>,
     /// Sheet cells whose results are out of date, with their tickets (see `calculate.rs`).
     pub(crate) waiting: tokio::sync::watch::Sender<Vec<(u32, u64)>>,
+    /// A replacement of outdated grids is queued or runs (see `calculate.rs`).
+    pub(crate) replacing: AtomicBool,
     /// Whether any session has connected to this allocation.
     had_session: AtomicBool,
     last_activity_ms: AtomicU64,
@@ -338,6 +340,7 @@ impl WorkbookHandle {
             functions,
             fn_job: Mutex::new(FnJob::default()),
             waiting: tokio::sync::watch::channel(Vec::new()).0,
+            replacing: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(alephgrid_core::storage::now_ms()),
             events,

@@ -28,6 +28,16 @@ fn job(class: Class) -> Job {
     Job { key: (0, N.fetch_add(1, Ordering::Relaxed)), class, deadline: Instant::now() + LIMIT }
 }
 
+/// The one replacement of grids a workbook has queued. The next can be queued once this is
+/// dropped: with its job, whether that ran, failed or was refused.
+struct Replacing(Arc<WorkbookHandle>);
+
+impl Drop for Replacing {
+    fn drop(&mut self) {
+        self.0.replacing.store(false, Ordering::SeqCst);
+    }
+}
+
 impl WorkbookHandle {
     /// From now on changes put off results that take a long read, and a task works them out.
     /// Without an async runtime (a command-line tool) changes keep doing it themselves.
@@ -62,13 +72,23 @@ impl WorkbookHandle {
     }
 
     /// Have the writer replace grids that newer results outdated (see
-    /// [`Workbook::replace_grids`]); clients read those Tables again.
+    /// [`Workbook::replace_grids`]); clients read those Tables again. Every read of such a grid
+    /// asks for it, and one job replaces them all, so no more than one is queued.
     pub(crate) fn replace_grids_later(self: &Arc<Self>) {
-        let h = self.clone();
+        if self.replacing.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (h, replacing) = (self.clone(), Replacing(self.clone()));
         tokio::spawn(async move {
-            let events = h.events.clone();
+            let (events, again) = (h.events.clone(), h.clone());
             let replaced = h.store(move |wb| {
-                let (done, tables) = wb.replace_grids()?;
+                let replaced = wb.replace_grids();
+                drop(replacing);
+                // A read that found another one while this ran did not ask.
+                if replaced.is_ok() && wb.shared().grids_are_outdated() {
+                    again.replace_grids_later();
+                }
+                let (done, tables) = replaced?;
                 let revision = wb.revision()?;
                 for table in tables {
                     let _ = events.send(Event::TableChanged { table, origin: 0, revision });
