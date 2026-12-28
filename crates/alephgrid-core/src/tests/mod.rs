@@ -49,6 +49,7 @@ mod insertthings;
 mod labelfollow;
 mod carried;
 mod textcells;
+mod elapsedtimes;
 mod typed;
 mod carrylabels;
 mod tablekeep;
