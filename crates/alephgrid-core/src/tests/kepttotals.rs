@@ -639,3 +639,71 @@ fn totals_are_right_whether_adjusted_or_read_again() {
         }
     }
 }
+
+// ------------------------------------------------- adjusted, not read again, for every view
+
+/// Set a cell of a record and the view everyone sees in one change, in either order.
+fn set_and_show(b: &mut Book, (record, column, value): (i64, &str, &str), view: &ViewSpec, view_first: bool) {
+    let whole = b.whole;
+    let one = CellEdit { row: 0, column: column.into(), value: Some(value.into()), record: Some(record), base: None };
+    let m = Mutation { id: None, op: "both", actor: None, summary: "a cell and the view".into() };
+    b.t.wb.mutate(m, None, |wb| {
+        if view_first {
+            wb.set_table_view("sales", view.clone())?;
+        }
+        wb.edit(whole, &[one])?;
+        if !view_first {
+            wb.set_table_view("sales", view.clone())?;
+        }
+        Ok(Value::Null)
+    }).unwrap();
+    settle(&mut b.t);
+    b.t.wb.view_info(b.grid()).unwrap();
+}
+
+/// The view and a cell change in one step: what is kept for the view before is not judged by the
+/// one after.
+#[test]
+fn a_view_and_a_cell_changed_in_one_step_leave_every_filter_right() {
+    let views = [kind("a"), kind("b"), largest_first(), all_of()];
+    for put_off in [None, Some(0)] {
+        for view_first in [false, true] {
+            let mut b = Book::with_formulas(ROWS);
+            b.t.wb.put_off_results(put_off);
+            b.check_each(&views, "before");
+            // Amounts, and kinds, which move the record to another filter.
+            for cell in [(0, "amount", "41"), (0, "kind", "b"), (3, "amount", "900"), (1, "kind", "a")] {
+                for (now, next) in [(0, 1), (1, 2), (2, 3), (3, 0)] {
+                    b.show(views[now].clone());
+                    set_and_show(&mut b, cell, &views[next], view_first);
+                    let when = format!("put off {put_off:?}, view first {view_first}, {cell:?}, from view {now} to {next}");
+                    b.check(&when);
+                    b.check_each(&views, &when);
+                    b.set(0, "kind", "a");
+                    b.set(1, "kind", "b");
+                }
+            }
+        }
+    }
+}
+
+/// A few totals kept for other filters are moved as well: going back to one reads nothing.
+#[test]
+fn totals_of_other_filters_are_adjusted_too() {
+    let mut b = Book::new(ROWS);
+    b.t.wb.put_off_results(Some(0));
+    b.enter(&["=SUM(B2:B50)", "=COUNTIF(D2:D50,\"\")"]);
+    let now = |b: &Book| (b.text(0), b.text(1));
+    for k in ["a", "b", "a"] {
+        b.show(kind(k));
+    }
+    // Record 0, of kind a, which has a blank note already.
+    assert_eq!(now(&b), ("17".into(), "48".into()));
+    b.set(0, "amount", "11");
+    b.set(0, "note", "");
+    for (view, want) in [(all_of(), ("523", "45")), (kind("b"), ("200", "47")), (kind("a"), ("18", "49"))] {
+        b.t.wb.set_table_view("sales", view).unwrap();
+        assert_eq!(b.t.wb.waiting_cells(), 0, "nothing is read again");
+        assert_eq!(now(&b), (want.0.into(), want.1.into()));
+    }
+}

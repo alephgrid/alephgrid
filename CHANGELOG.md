@@ -4,6 +4,16 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Fixed
+
+- **A total over a filtered Table is right after an edit made under another filter** (#281). A sheet
+  formula over a Table could show a wrong total, with no warning: after a cell was changed while another
+  filter or sort was on, or none, going back to the first filter showed its earlier total moved by that
+  change, or not moved when it should have been (201 where the rows add up to 200). Now each total goes
+  by its own rows, and is read again when that cannot be told.
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
