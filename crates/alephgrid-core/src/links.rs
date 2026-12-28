@@ -160,7 +160,10 @@ impl Workbook {
         if self.synced.is_some() && self.synced == Some(self.sync_state(digest)?) {
             return Ok(());
         }
-        self.carried = Default::default();
+        // What formulas use was found out when they were stale, which may have been earlier in
+        // this change.
+        let used = std::mem::take(&mut self.carried).used;
+        self.carried.used = used;
         self.route_strays(&places, digest)?;
         // Most workbooks have no links: one small query, before anything is parsed.
         let candidates: i64 = storage::one(
@@ -268,6 +271,7 @@ impl Workbook {
         let mut waiting = self.waiting.clone();
         waiting.retain(|slot, _| in_use.contains(slot));
         let mut carried = self.carry_over(places)?;
+        carried.used = std::mem::take(&mut self.carried.used);
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
@@ -321,7 +325,8 @@ impl Workbook {
                     // What the stale cells need is what formulas use of the earlier values.
                     // Those left out are not known, so their cells wait, as they do for a scan.
                     let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>(), later || fresh_later)?;
-                    carried.adjust(&db, &used)?;
+                    carried.used.extend(used);
+                    carried.adjust(&db)?;
                     router.know(&carried);
                 }
                 let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
@@ -369,8 +374,8 @@ impl Workbook {
             rewritten = next.slots;
         }
         if carried.adjusts() {
-            // No cell shown now needed one of them.
-            carried.adjust(&self.db(), &BTreeSet::new())?;
+            // No cell was stale now: none needs them, or an earlier pass of this change did it.
+            carried.adjust(&self.db())?;
         }
         self.carried = carried;
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();

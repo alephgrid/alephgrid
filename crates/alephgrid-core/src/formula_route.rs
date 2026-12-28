@@ -536,6 +536,8 @@ pub(crate) struct Carried {
     values: Vec<Earlier>,
     /// Sums and counts the change reaches, until [`Carried::adjust`] moves them.
     moving: Vec<Moving>,
+    /// The keys of those that formulas use, as far as this change found out.
+    pub used: BTreeSet<String>,
     /// The copies of the changed rows before and after the change.
     copies: (String, String),
     /// The numbers the change set, as SQL over those copies.
@@ -584,10 +586,10 @@ impl Carried {
     }
 
     /// Move sums and counts by the difference between the changed rows before and after. Those
-    /// `used` by formulas now (their keys, see [`Router::needs`]) all are; what no formula uses
+    /// [`Carried::used`] by formulas now (see [`Router::needs`]) all are; what no formula uses
     /// gets the places left of [`MAX_MOVED`], and is read again if it is ever asked for.
-    pub(crate) fn adjust(&mut self, db: &Db, used: &BTreeSet<String>) -> Result<()> {
-        let (now, mut old): (Vec<Moving>, Vec<Moving>) = std::mem::take(&mut self.moving).into_iter().partition(|m| used.contains(&m.earlier.key));
+    pub(crate) fn adjust(&mut self, db: &Db) -> Result<()> {
+        let (now, mut old): (Vec<Moving>, Vec<Moving>) = std::mem::take(&mut self.moving).into_iter().partition(|m| self.used.contains(&m.earlier.key));
         let mut left = MAX_MOVED.saturating_sub(now.len());
         // By the rows they are of: each needs a statement of its own.
         let mut lists: BTreeMap<String, Vec<Moving>> = BTreeMap::new();
