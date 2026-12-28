@@ -2342,6 +2342,7 @@ impl Workbook {
 
 fn open_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     db.validate_spec(&spec)?;
+    db.expect_dates(&spec, &[])?;
     let entry = db.shared.register_view(spec)?;
     match db.view_info(entry.id) {
         Ok(info) => Ok(info),
@@ -2358,6 +2359,8 @@ fn update_view(db: &Db, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
         bail!("this is the view everyone sees the table with; change it with table_view_set");
     }
     db.validate_spec(&spec)?;
+    let had = entry.spec.lock().unwrap_or_else(|e| e.into_inner()).filters.clone();
+    db.expect_dates(&spec, &had)?;
     *entry.spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
     db.view_info(id)
 }

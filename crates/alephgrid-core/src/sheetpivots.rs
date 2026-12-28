@@ -28,7 +28,7 @@ use ts_rs::TS;
 
 use crate::analysis::Aggregate;
 use crate::model::{Column, Kind};
-use crate::reads::{condition_sql, days_first, filter_sql, value_text};
+use crate::reads::{condition_sql, days_first, filter_sql, read_anew, value_text};
 use crate::recalc::READ_WITHIN_CHANGE;
 use crate::reports::{aggregate_of, Measure};
 use crate::sheetfollow::{area_after, line_after, SheetThing};
@@ -1158,9 +1158,12 @@ impl Workbook {
                 if self.table_exists(table)? {
                     let sliced = self.sliced(spec)?;
                     let days_first = days_first(&self.conn, table, &sliced)?;
+                    let columns = if sliced.is_empty() { vec![] } else { self.db().columns(table)? };
+                    let anew = sliced.iter().zip(&days_first).any(|(f, d)| columns.iter().any(|c| c.name == f.column && read_anew(c, f, *d)));
                     serde_json::to_string(&(sliced, self.source_formats(spec)?))?.hash(&mut h);
-                    // Only when there is one, so that the marks of other pivots stay as saved.
-                    if days_first.contains(&true) {
+                    // Up to 0.6.0 such dates were read otherwise, and the mark did not tell. The
+                    // marks of other pivots stay as saved.
+                    if anew {
                         days_first.hash(&mut h);
                     }
                 }

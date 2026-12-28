@@ -327,3 +327,189 @@ fn rows_that_were_kept_follow_the_language_of_the_dates() {
     t.wb.edit(own, &[edit(0, "n", "11")]).unwrap();
     assert_eq!(seen(&t), of(1, "11"));
 }
+
+/// `visits` with a slicer on the day, a formula in J1 that adds up the records shown, and a pivot
+/// that does it on the sheet `Report`; both sheets.
+fn followed(day: &str) -> (TempWb, u32, u32) {
+    use crate::{PivotField, PivotShow, PivotSource, PivotSpec, PivotValue};
+    let mut t = visits();
+    let sheet = t.wb.sheet_table("visits").unwrap().unwrap().sheet;
+    let place = crate::slicers::SlicerPlace { row: 0, column: 12, width: 200, height: 200 };
+    t.wb.add_slicer(sheet, "visits", "day", place).unwrap();
+    t.wb.set_table_view("visits", ViewSpec { filters: vec![equals("day", day)], ..spec("visits") }).unwrap();
+    t.wb.set_sheet_cells(sheet, &[sheet_input(0, 9, "=SUM(E2:E50)")]).unwrap();
+    let sum = PivotValue { aggregate: crate::analysis::Aggregate::Sum, column: Some("n".into()), name: None, format: None, show: PivotShow::Plain };
+    let rows = vec![PivotField { column: "who".into(), items: None, sort: Default::default() }];
+    let pivot = PivotSpec { source: PivotSource::Table { table: "visits".into() }, rows, columns: vec![], values: vec![sum], filters: vec![], subtotals: true, total_row: true, total_column: true, slicers: true };
+    let made = t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    t.wb.create_pivot(Some(made), (0, 0), pivot).unwrap();
+    (t, sheet, made)
+}
+
+fn equals(column: &str, text: &str) -> Filter {
+    Filter { column: column.into(), op: FilterOp::Eq, value: json!(text) }
+}
+
+/// The formula and the total of the pivot in [`followed`].
+fn followers(t: &TempWb, sheet: u32, made: u32) -> (String, String) {
+    let area = t.wb.sheet_pivots(made).unwrap()[0].area;
+    (cell_text(&t.wb, sheet, 0, 9).unwrap(), cell_text(&t.wb, made, area.row + area.rows - 1, 1).unwrap().replace(',', ""))
+}
+
+/// Leave the workbook as 0.6.0 saved it with a filter on `4/1/27`: with the results for the day
+/// in the year 4, and without a word of how the date was read.
+fn as_saved_by_0_6_0(t: &mut TempWb) {
+    use std::hash::{Hash, Hasher};
+    let mark = |day: &str| {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&(vec![equals("day", day)], vec![None::<String>])).unwrap().hash(&mut h);
+        format!("#{:x}", h.finish())
+    };
+    let written = crate::storage::meta_get(&t.wb.conn, "pivot_written").unwrap().unwrap();
+    assert!(written.contains(&mark("0004-01-27")), "the mark of a pivot whose filter reads as before is as before: {written}");
+    crate::storage::meta_set(&t.wb.conn, "pivot_written", &written.replace(&mark("0004-01-27"), &mark("4/1/27"))).unwrap();
+    assert_eq!(t.wb.conn.execute("UPDATE _rf_sheet_tables SET view = replace(view, '0004-01-27', '4/1/27')", []).unwrap(), 1);
+    t.reopen();
+}
+
+#[test]
+fn a_pivot_and_a_formula_saved_by_0_6_0_follow_the_filter_after_the_next_change() {
+    let (mut t, sheet, made) = followed("0004-01-27");
+    let of = |n: &str| (n.to_string(), n.to_string());
+    assert_eq!(followers(&t, sheet, made), of("3000"));
+    as_saved_by_0_6_0(&mut t);
+    assert_eq!(followers(&t, sheet, made), of("3000"));
+    // Any change will do.
+    t.wb.set_sheet_cells(made, &[sheet_input(30, 5, "x")]).unwrap();
+    assert_eq!(followers(&t, sheet, made), of("200"));
+    // Once is enough: the values are right from then on, also after opening again.
+    t.reopen();
+    t.wb.set_sheet_cells(made, &[sheet_input(30, 5, "y")]).unwrap();
+    assert_eq!(followers(&t, sheet, made), of("200"));
+}
+
+/// The rows of the Table `days` under a saved view that holds `f`, which could be set before.
+fn kept_as_saved(t: &mut TempWb, f: &Filter) -> Vec<i64> {
+    let view = ViewSpec { filters: vec![f.clone()], ..spec("days") };
+    let saved = t.wb.save_view(None, "saved", view, Default::default()).unwrap();
+    let id = t.wb.open_view(saved.spec).unwrap().view_id;
+    let ids = all_rows(&t.wb, id).iter().map(|r| r[0].as_i64().unwrap()).collect();
+    t.wb.close_view(id);
+    t.wb.delete_saved_view(&saved.id).unwrap();
+    ids
+}
+
+#[test]
+fn a_saved_filter_whose_text_is_no_date_opens_and_hides_no_row_with_not_equals() {
+    use FilterOp::*;
+    let mut t = days();
+    for (column, text) in [("day", "13/1/27"), ("day", "soon"), ("day", "2027-13-01"), ("moment", "13/1/27"), ("moment", "2027-01-04 14:30:00 Asia/Kolkata"), ("moment", "2027-02-30 14:30")] {
+        for op in [Neq, Eq, Gt, Gte, Lt, Lte] {
+            let want = if op == Neq { vec![1, 2, 3, 4, 5, 6, 7] } else { vec![] };
+            let f = Filter { column: column.into(), op, value: json!(text) };
+            assert_eq!(kept_as_saved(&mut t, &f), want, "{column} {op:?} {text}");
+        }
+    }
+    // The text of no value yet, and a date: as before.
+    assert_eq!(kept(&mut t, "day", Neq, json!("")), Some(vec![1, 2, 3, 4, 6, 7]));
+    assert_eq!(kept(&mut t, "moment", Neq, json!("2027-01-04 14:30:00")), Some(vec![1, 2, 4, 5, 6, 7]));
+}
+
+#[test]
+fn text_that_begins_with_the_year_is_read_as_before_with_every_separator() {
+    use FilterOp::*;
+    let mut t = days();
+    for locale in ["en-US", "en-GB"] {
+        speak(&mut t, "days", locale);
+        for (column, op, text, want) in [
+            ("day", Eq, "2027 01 04", vec![1]),
+            ("day", Eq, r"2027\01\04", vec![1]),
+            ("day", Eq, "2027/01/04", vec![1]),
+            ("day", Eq, "2027 1 4 14:30", vec![1]),
+            ("day", Gte, r" 2027\4\1 ", vec![2, 3]),
+            ("moment", Eq, "2027 01 04 14:30:00", vec![3]),
+            ("moment", Eq, r"2027\01\04 14:30", vec![3]),
+            ("moment", Eq, "2027/01/04T14:30:00", vec![3]),
+            ("moment", Gte, "2027 04 01", vec![2]),
+            ("moment", Gte, r"2027\04\01", vec![2]),
+            // An offset counts here too.
+            ("moment", Eq, "2027 01 04 14:30:00+05:30", vec![1]),
+        ] {
+            assert_eq!(kept(&mut t, column, op, json!(text)), Some(want), "{column} {op:?} {text} in {locale}");
+        }
+    }
+}
+
+#[test]
+fn other_names_of_utc_mean_utc_in_a_filter_and_where_a_time_is_typed() {
+    let mut t = days();
+    let mut o = orders();
+    let v = o.wb.open_view(spec("orders")).unwrap().view_id;
+    for zone in ["GMT", "gmt", "UT", "ut", "Etc/UTC", "ETC/utc", "UTC", "Z"] {
+        let text = format!("2027-01-04 14:30:00 {zone}");
+        assert_eq!(kept(&mut t, "moment", FilterOp::Eq, json!(text)), Some(vec![3]), "{text}");
+        o.wb.edit(v, &[edit(1, "moment", "2020-01-01")]).unwrap();
+        o.wb.edit(v, &[edit(1, "moment", &text)]).unwrap();
+        assert_eq!(held(&o, "moment", 1), json!("2027-01-04 14:30:00"), "{text}");
+    }
+}
+
+#[test]
+fn an_offset_after_a_tab_or_a_new_line_counts() {
+    let mut t = orders();
+    let v = t.wb.open_view(spec("orders")).unwrap().view_id;
+    for space in ["\t", "\n", " \t"] {
+        t.wb.edit(v, &[edit(1, "moment", "2020-01-01")]).unwrap();
+        t.wb.edit(v, &[edit(1, "moment", &format!("2027-01-04{space}14:30:00+05:30"))]).unwrap();
+        assert_eq!(held(&t, "moment", 1), json!("2027-01-04 09:00:00"), "{space:?}");
+    }
+}
+
+#[test]
+fn a_new_filter_whose_text_is_no_date_is_refused_and_one_that_was_there_stays() {
+    use FilterOp::*;
+    let mut t = days();
+    let with = |filters: Vec<Filter>| ViewSpec { filters, ..spec("days") };
+    let at = |column: &str, op, text: &str| Filter { column: column.into(), op, value: json!(text) };
+    let own = t.wb.open_view(spec("days")).unwrap().view_id;
+    for (column, text, is) in [("day", "13/1/27", "a date"), ("day", "2027-13-01", "a date"), ("moment", "13/1/27 14:30", "a date and time"), ("moment", "2027-01-04 14:30:00 Asia/Kolkata", "a date and time")] {
+        for op in [Eq, Neq, Gt, Gte, Lt, Lte] {
+            let want = format!("{text:?} is not {is}, which {column:?} holds");
+            let bad = with(vec![at(column, op, text)]);
+            assert_eq!(t.wb.set_table_view("days", bad.clone()).unwrap_err().to_string(), want);
+            assert_eq!(t.wb.open_view(bad.clone()).unwrap_err().to_string(), want);
+            assert_eq!(t.wb.reader().unwrap().open_view(bad.clone()).unwrap_err().to_string(), want);
+            assert_eq!(t.wb.update_view(own, bad).unwrap_err().to_string(), want);
+        }
+        // Parts of what a cell shows are no dates.
+        t.wb.open_view(with(vec![at(column, Contains, text), at(column, StartsWith, text), at(column, NotContains, text)])).unwrap();
+    }
+    assert!(t.wb.sheet_table("days").unwrap().unwrap().view.filters.is_empty());
+    // Shown day first, it is one.
+    speak(&mut t, "days", "en-GB");
+    t.wb.set_table_view("days", with(vec![at("day", Neq, "13/1/27")])).unwrap();
+    speak(&mut t, "days", "en-US");
+    // The Table is sorted and filtered further with it.
+    let more = with(vec![at("day", Neq, "13/1/27"), at("id", Gt, "1")]);
+    t.wb.set_table_view("days", more.clone()).unwrap();
+    t.wb.open_view(more.clone()).unwrap();
+    // One that is changed is new.
+    assert!(t.wb.set_table_view("days", with(vec![at("day", Neq, "14/1/27")])).is_err());
+    // A saved view is still shown to everyone.
+    t.wb.save_view(None, "old", more.clone(), Default::default()).unwrap();
+    t.wb.set_table_view("days", spec("days")).unwrap();
+    t.wb.set_table_view("days", more).unwrap();
+}
+
+#[test]
+fn a_report_that_names_the_table_in_other_letters_reads_the_date_the_same() {
+    use crate::analysis::{Aggregate, AnalysisSpec};
+    let mut t = visits();
+    speak(&mut t, "visits", "en-GB");
+    for table in ["visits", "Visits"] {
+        let measures = vec![crate::reports::Measure { aggregate: Aggregate::Sum, value: Some("n".into()), name: "came".into() }];
+        let report = AnalysisSpec::Report { table: table.into(), groups: vec!["who".into()], measures, calculated: vec![], totals: false, filters: on_the_day(), pivot: None };
+        let rows = t.wb.analyze(&report).unwrap().result.rows;
+        assert_eq!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), [json!("a")], "{table}");
+    }
+}

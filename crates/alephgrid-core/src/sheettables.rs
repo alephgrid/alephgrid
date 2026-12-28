@@ -360,6 +360,8 @@ pub(crate) struct PlacedTable {
     pub view: ViewSpec,
     /// Which of its filters are read day first (`reads::days_first`).
     pub days_first: Vec<bool>,
+    /// Whether the date of one of them is read otherwise than up to 0.6.0 (`reads::read_anew`).
+    pub read_anew: bool,
     /// What its row of totals says, by column.
     pub totals: std::collections::BTreeMap<String, crate::TotalKind>,
     /// Changes when an address inside the Table can mean another cell.
@@ -383,15 +385,17 @@ pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<Pla
     let mut totals = crate::tablelook::totals(db.conn)?;
     for home in homes(db.conn)? {
         let Some((_, sheet)) = sheets.iter().find(|(id, _)| *id == home.sheet_id) else { continue };
-        let columns: Vec<String> = db.columns(&home.table)?.into_iter().map(|c| c.name).collect();
+        let all = db.columns(&home.table)?;
+        let columns: Vec<String> = all.iter().map(|c| c.name.clone()).collect();
         let mut shown: Vec<String> = home.column_order.iter().filter(|c| columns.contains(c)).cloned().collect();
         shown.extend(columns.iter().filter(|c| !home.column_order.contains(c)).cloned());
         shown.retain(|c| !home.view.hidden.contains(c));
         let mut state = std::collections::hash_map::DefaultHasher::new();
         let totals = totals.remove(&home.table).unwrap_or_default();
         let days_first = crate::reads::days_first(db.conn, &home.table, &home.view.filters)?;
+        let read_anew = home.view.filters.iter().zip(&days_first).any(|(f, d)| all.iter().any(|c| c.name == f.column && crate::reads::read_anew(c, f, *d)));
         (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?, &days_first, serde_json::to_string(&totals)?).hash(&mut state);
-        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, days_first, totals, state: state.finish() });
+        out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, days_first, read_anew, totals, state: state.finish() });
     }
     Ok(out)
 }
@@ -524,6 +528,7 @@ impl Workbook {
         if view == current.view {
             return Ok(current);
         }
+        self.db().expect_dates(&view, &current.view.filters)?;
         self.expect_view_open(table, &current.view, &view)?;
         self.mutating("table_view_set", None, |wb| {
             let (before, after) = (current.view.clone(), view.clone());

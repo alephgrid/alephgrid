@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
-use crate::sheets::times::{table_date, year_first};
+use crate::sheets::times::filter_date;
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
 use crate::storage::{self, ID, ORD};
@@ -875,6 +875,37 @@ impl Db<'_> {
             }
         }
         Ok(all)
+    }
+
+    /// Refuse a filter of `spec` that compares dates with text that is no date, as typing it is
+    /// refused. One that the Table has already, in the view everyone sees, in a saved view or in
+    /// `had`, stays: it was set before this was asked.
+    pub(crate) fn expect_dates(&self, spec: &ViewSpec, had: &[Filter]) -> Result<()> {
+        let mut known: Option<Vec<Filter>> = None;
+        let columns = if spec.filters.is_empty() { vec![] } else { self.columns(&spec.table)? };
+        for f in spec.filters.iter().filter(|f| !had.contains(f)) {
+            let Some(col) = columns.iter().find(|c| c.name == f.column) else { continue };
+            let Some(text) = date_asked(col, f) else { continue };
+            let day_first = days_first(self.conn, &spec.table, std::slice::from_ref(f))?[0];
+            let ty = if col.kind == Kind::Date { "DATE" } else { "TIMESTAMP" };
+            if let Some(date) = filter_date(&text, day_first, col.kind == Kind::Datetime) {
+                if self.conn.query_row(&format!("SELECT TRY_CAST({} AS {ty}) IS NOT NULL", lit(&date)), [], |r| r.get(0))? {
+                    continue;
+                }
+            }
+            let known = match &mut known {
+                Some(known) => known,
+                none => {
+                    let shared = crate::sheettables::home_of(self.conn, &spec.table)?.map(|h| h.view.filters);
+                    let saved = self.saved_views(Some(&spec.table))?.into_iter().flat_map(|v| v.spec.filters);
+                    none.insert(shared.into_iter().flatten().chain(saved).collect())
+                }
+            };
+            if !known.contains(f) {
+                bail!("{text:?} is not {}, which {:?} holds", wire::type_words(&col.sql_type), col.name);
+            }
+        }
+        Ok(())
     }
 
     /// A SELECT over the rows `spec` shows, with its columns and in its order (U.05): the SQL
@@ -1744,10 +1775,33 @@ pub(crate) fn days_first(conn: &Connection, table: &str, filters: &[Filter]) -> 
     filters
         .iter()
         .map(|f| match &f.value {
-            Value::String(s) if table_date(s, false, true) != table_date(s, true, true) => crate::analysis::shows_day_first(conn, table, &f.column),
+            Value::String(s) if filter_date(s, false, true) != filter_date(s, true, true) => crate::analysis::shows_day_first(conn, table, &f.column),
             _ => Ok(false),
         })
         .collect()
+}
+
+/// The text of the date that a filter on `col` compares with; `None` when it compares with none.
+fn date_asked(col: &Column, f: &Filter) -> Option<String> {
+    use FilterOp::*;
+    if !matches!(col.kind, Kind::Date | Kind::Datetime) || !matches!(f.op, Eq | Neq | Gt | Gte | Lt | Lte) {
+        return None;
+    }
+    Some(value_asked(f)).filter(|text| !text.trim().is_empty())
+}
+
+fn value_asked(f: &Filter) -> String {
+    match &f.value {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Whether the filter's date is read in another way than the database reads its text, as it did
+/// up to 0.6.0. What a file keeps of the filtered rows may be from then.
+pub(crate) fn read_anew(col: &Column, f: &Filter, day_first: bool) -> bool {
+    date_asked(col, f).is_some_and(|text| filter_date(&text, day_first, col.kind == Kind::Datetime).is_none_or(|d| d.trim() != text.trim()))
 }
 
 /// The SQL condition of a filter on the column `col` of `table`.
@@ -1758,20 +1812,9 @@ pub(crate) fn filter_sql(conn: &Connection, table: &str, col: &Column, f: &Filte
 /// [`filter_sql`] where it is known whether the filter is read day first ([`days_first`]).
 pub(crate) fn condition_sql(col: &Column, f: &Filter, day_first: bool) -> Result<String> {
     let c = ident(&col.name);
-    let text = || match &f.value {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    };
-    // A date is read as one that is typed into the column, and what is no date there as none. In a
-    // column of days the database reads text that begins with the year, and leaves out a time.
-    let date = |time: bool| -> String {
-        let text = text();
-        if !time && year_first(&text) {
-            return lit(&text);
-        }
-        table_date(&text, day_first, time).map_or("NULL".into(), |d| lit(&d))
-    };
+    let text = || value_asked(f);
+    // What is no date is none here; `expect_dates` refuses it where a filter is set.
+    let date = |time: bool| filter_date(&text(), day_first, time).map_or("NULL".into(), |d| lit(&d));
     let rhs = || -> String {
         match col.kind {
             Kind::Int | Kind::Number => format!("TRY_CAST({} AS DOUBLE)", lit(&text())),
@@ -1784,6 +1827,8 @@ pub(crate) fn condition_sql(col: &Column, f: &Filter, day_first: bool) -> Result
     let lhs = if col.kind == Kind::Text { format!("CAST({c} AS VARCHAR)") } else { c.clone() };
     Ok(match f.op {
         FilterOp::Eq => format!("{lhs} = {}", rhs()),
+        // No row holds what is no date, so all are kept, the blank ones too.
+        FilterOp::Neq if date_asked(col, f).is_some() => format!("({lhs} IS DISTINCT FROM {0} OR {0} IS NULL)", rhs()),
         FilterOp::Neq => format!("({lhs} IS DISTINCT FROM {})", rhs()),
         FilterOp::Gt => format!("{lhs} > {}", rhs()),
         FilterOp::Gte => format!("{lhs} >= {}", rhs()),

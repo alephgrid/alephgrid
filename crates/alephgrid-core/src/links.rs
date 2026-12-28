@@ -16,6 +16,9 @@ use crate::storage::{self, Link};
 use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Reference};
 use crate::workbook::Workbook;
 
+/// Set once the saved values go by the dates of filters as they are read since 0.6.0.
+const DATES_READ: &str = "filter_dates_read";
+
 /// The sheet cells a table formula reads, as written.
 pub(crate) fn cells_read(formula: &str) -> Vec<CellRef> {
     references(formula).map(|refs| refs.into_iter().filter_map(|r| match r { Reference::Cell { cell, .. } => Some(cell), _ => None }).collect()).unwrap_or_default()
@@ -235,7 +238,11 @@ impl Workbook {
         let cells = storage::table_cells(&self.conn)?;
         let mut routed = HashMap::new();
         if !cells.is_empty() {
-            let places = Places::load(&self.db())?;
+            let mut places = Places::load(&self.db())?;
+            // Values that 0.6.0 saved went by another reading of such dates: another view.
+            if storage::meta_get(&self.conn, DATES_READ)?.is_none() {
+                places.tables.iter_mut().filter(|t| t.read_anew).for_each(|t| t.state = !t.state);
+            }
             let placed: HashMap<u32, CellRef> = self.sheets().slot_cells().into_iter().map(|p| (p.slot, p.cell)).collect();
             for c in cells.iter().filter(|c| c.value.is_some()) {
                 routed.insert(c.slot, places.reads(&c.formula, placed.get(&c.slot)).view);
@@ -362,6 +369,9 @@ impl Workbook {
         }
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
         self.routed = Some(reads.iter().map(|(slot, r)| (*slot, r.view)).collect());
+        if places.tables.iter().any(|t| t.read_anew) && storage::meta_get(&self.conn, DATES_READ)?.is_none() {
+            storage::meta_set(&self.conn, DATES_READ, "1")?;
+        }
         if wrote {
             self.sheet_epoch += 1;
             self.derived_sheets = true;

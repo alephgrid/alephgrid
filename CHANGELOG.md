@@ -8,16 +8,26 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ### Fixed
 
-- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30`, typed into a
-  Table's column of dates with times or written there by an agent, is stored as 09:00:00, its UTC
-  time. Before, the offset was dropped and 14:30:00 was stored. An offset that cannot be read is
-  refused. Values that were stored before do not change (#162).
+- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30` is stored as
+  09:00:00, its UTC time, when it is typed into a Table's column of dates with times, or written
+  there by an agent as a cell or in an added row. Before, the offset was dropped and 14:30:00 was
+  stored. An offset that cannot be read is refused. `GMT`, `UT` and `Etc/UTC` mean UTC, as `UTC` and
+  `Z` do. **SQL changes** (`UPDATE ... SET moment = '2027-01-04T14:30:00+05:30'`) **still drop the
+  offset for now.** Values that are already stored are not repaired (#162).
 - **A filter reads a date as a cell does.** `4/1/27` in a filter on a Table's date column is 1 April
   2027, or 4 January where the column is shown day first. Before, it was a day in the year 4. **A
   saved filter on such text now selects the rows of the intended day.** So do the charts, reports,
-  pivot tables and formulas that go by it, and they follow when the column's language changes. Text
-  that is no date selects nothing with `equals`. In a column of dates with times, an offset counts
-  and a named time zone is not read (#163).
+  pivot tables and formulas that go by it, and they follow when the column's language changes.
+  Pivot tables and formulas that 0.6.0 saved are worked out again with the first change to the
+  workbook. Text that begins with a year of four digits is read as before (#163).
+- **An offset in a filter counts.** `moment equals 2027-01-04T14:30:00+05:30` now means 09:00:00
+  UTC. It no longer matches cells where an earlier version stored 14:30:00 without the offset
+  (#163).
+- **A new filter on text that is no date is refused**, with the words that refuse it in a cell:
+  `13/1/27` in a column shown month first, or a time with a named zone such as `Asia/Kolkata`. A
+  filter that a Table or a saved view already has still opens. With `not equals` it keeps every row,
+  the blank ones too. With `equals` and the four that ask for less or more it keeps none, where an
+  earlier version could read `13/1/27` as a day in the year 13 (#163).
 
 ## 0.6.0 - 2026-12-27
 

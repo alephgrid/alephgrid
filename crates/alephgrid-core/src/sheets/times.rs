@@ -103,10 +103,41 @@ pub(crate) fn year_first(text: &str) -> bool {
     digits >= 4 && text[digits..].starts_with(['-', '/']) || endless(text)
 }
 
+/// `2027 01 04 14:30` or `2027\01\04`, which the database reads too, with hyphens in the day.
+/// `None` for other text.
+fn hyphens(text: &str) -> Option<String> {
+    let digits = |t: &str| t.bytes().take_while(u8::is_ascii_digit).count();
+    let year = digits(text);
+    let between = text[year..].chars().next().filter(|c| year >= 4 && matches!(c, ' ' | '\\'))?;
+    let (month, rest) = text[year + 1..].split_once(between)?;
+    let day = digits(rest);
+    ((1..=2).contains(&month.len()) && digits(month) == month.len() && (1..=2).contains(&day)).then(|| format!("{}-{month}-{rest}", &text[..year]))
+}
+
+/// The date in a filter on a Table's column, as text for the database: read as a date that is
+/// typed there ([`table_date`]), and `None` when it is none. Text that begins with the year is
+/// left to the database where the column holds days: it leaves out a time.
+pub(crate) fn filter_date(text: &str, day_first: bool, time: bool) -> Option<String> {
+    let hyphens = hyphens(text.trim());
+    if !time && (hyphens.is_some() || year_first(text)) {
+        return Some(text.to_string());
+    }
+    table_date(hyphens.as_deref().unwrap_or(text), day_first, time)
+}
+
+/// `14:30` of `14:30 GMT`: a time with a name of UTC that the database may not know. It knows
+/// `UTC` and `Z`.
+fn without_utc(time: &str) -> Option<&str> {
+    let lower = time.to_ascii_lowercase();
+    let name = ["etc/utc", "gmt", "ut"].into_iter().find(|name| lower.ends_with(name))?;
+    let clock = time[..time.len() - name.len()].trim_end();
+    (clock.contains(':') && clock.bytes().all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))).then_some(clock)
+}
+
 /// Whether `time`, which stands after a day, is its first moment: `00:00`, `00:00:00.000Z`.
 /// In another time zone it could be another day.
 fn midnight(time: &str) -> bool {
-    let clock = ["Z", "z", "+00:00", "-00:00", "+00"].iter().find_map(|zone| time.strip_suffix(zone)).unwrap_or(time).trim_end();
+    let clock = ["Z", "z", "UTC", "utc", "+00:00", "-00:00", "+00"].iter().find_map(|zone| time.strip_suffix(zone)).unwrap_or(time).trim_end();
     clock.contains(':') && clock.bytes().all(|b| matches!(b, b'0' | b':' | b'.'))
 }
 
@@ -168,8 +199,12 @@ pub(crate) fn table_date(text: &str, day_first: bool, time: bool) -> Option<Stri
     let mut read = Cow::Borrowed(text);
     let year = year_first(text);
     if year {
-        let (day, after) = text.split_once([' ', 'T', 't']).unwrap_or((text, ""));
-        let (after, lower) = (after.trim(), after.trim().to_ascii_lowercase());
+        let (day, after) = text.split_once(|c: char| c.is_whitespace() || matches!(c, 'T' | 't')).unwrap_or((text, ""));
+        let (mut text, mut after) = (Cow::Borrowed(text), after.trim());
+        if let Some(clock) = without_utc(after) {
+            (text, after) = (Cow::Owned(format!("{day} {clock}")), clock);
+        }
+        let lower = after.to_ascii_lowercase();
         // The database reads a zone and `(BC)`. It would leave out other words, such as `pm`.
         let rest = lower.replacen("(bc)", "", 1);
         let rest = rest.strip_suffix("utc").or(rest.strip_suffix('z')).unwrap_or(&rest);
@@ -375,6 +410,15 @@ mod tests {
             // An offset of zero stays as it was written.
             ("2027-01-04T14:30:00+00:00", "2027-01-04T14:30:00+00:00"),
             ("2027-01-04T14:30:00Z", "2027-01-04T14:30:00Z"),
+            // Any space may stand before the time.
+            ("2027-01-04\t14:30:00+05:30", "2027-01-04 09:00:00"),
+            ("2027-01-04\n14:30:00+05:30", "2027-01-04 09:00:00"),
+            ("2027-01-04 \t 14:30:00+05:30", "2027-01-04 09:00:00"),
+            // Other names of UTC.
+            ("2027-01-04 14:30:00 GMT", "2027-01-04 14:30:00"),
+            ("2027-01-04T14:30:00.25gmt", "2027-01-04 14:30:00.25"),
+            ("2027-01-04 14:30 ut", "2027-01-04 14:30"),
+            ("2027-01-04 14:30:00 Etc/UTC", "2027-01-04 14:30:00"),
         ] {
             assert_eq!(at(text).as_deref(), Some(want), "{text}");
         }
@@ -382,6 +426,7 @@ mod tests {
             "2027-01-04T14:30:00+5", "2027-01-04T14:30:00+99:00", "2027-01-04T14:30:00+05:60", "2027-01-04T14:30:00+05:30Z", "2027-01-04T14:30:00+05:30 UTC",
             "2027-01-04 +05:30", "2027-01-04 14:30.5+05:30", "2027-01-04 25:00+05:30", "2027-02-30T14:30:00+05:30", "0001-01-01T00:00:00+05:30",
             "0044-03-15 (BC) 14:30:00+05:30", "2027-01-04T14:30:00+05:30 (BC)",
+            "2027-01-04T14:30:00+05:30 GMT", "2027-01-04 14:30:00 Etc/GMT+5", "2027-01-04 14:30:00 Asia/Kolkata",
         ] {
             assert_eq!(at(text), None, "{text}");
         }
