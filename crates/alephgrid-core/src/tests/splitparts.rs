@@ -111,3 +111,36 @@ fn a_split_column_of_a_table_keeps_its_zeros() {
     let row = all_rows(&t.wb, v)[0].clone();
     assert_eq!(row[row.len() - 1], serde_json::json!("014"));
 }
+
+// Beside the report.
+
+/// Parts that a cell shows in another way than they were written: the preview shows them as the cell does.
+#[test]
+fn the_preview_shows_values_as_their_cells_do() {
+    let mut wrong = Vec::new();
+    for (text, code) in [("x;1.50", "general"), ("x;1.50", "0.00"), ("x;0.5", "0%"), ("x;4/1/27", "general"), ("x;true", "general"), ("x;+A1", "general"), ("x;-abc", "general"), ("x;y;12345678901234567890", "general"), ("x;y;15%", "@"), ("x;26:24", "general")] {
+        let mut wb = sheet(&[text], code);
+        // Part 2 goes to B, and part 3 to C, which has the format.
+        wb.with_sheets(|s| s.set_style(0, CellArea { row: 0, column: 1, rows: 10, columns: 1 }, &StylePatch { num_fmt: Some(code.into()), ..Default::default() })).unwrap();
+        let preview = split(&mut wb, 1, &at(";")).remove(0);
+        let cells: Vec<String> = (0..preview.len() as u32).map(|c| shows(&wb, 1, c)).collect();
+        if cells != preview {
+            wrong.push(format!("{text} in {code}: the preview shows {preview:?}, the cells {cells:?}"));
+        }
+        assert!((0..3).all(|c| !wb.sheets().model().unwrap().get_cell_content(0, 2, c + 1).unwrap().starts_with('=')), "{text}: no part is a formula");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_preview_of_a_split_date_shows_what_is_written() {
+    for (code, by) in [("dd mmm yyyy", " "), ("dd/mm/yyyy hh:mm", " "), ("yyyy-mm-dd", "-"), ("d/m/yy", ";")] {
+        let mut wb = sheet(&["46391.5", "x y-z;1"], "general");
+        wb.with_sheets(|s| s.set_style(0, CellArea { row: 1, column: 0, rows: 1, columns: 1 }, &StylePatch { num_fmt: Some(code.into()), ..Default::default() })).unwrap();
+        let preview = split(&mut wb, 2, &at(by));
+        for (r, line) in preview.iter().enumerate() {
+            let cells: Vec<String> = (0..line.len() as u32).map(|c| shows(&wb, r as u32 + 1, c)).collect();
+            assert_eq!(&cells, line, "{code} at {by:?}");
+        }
+    }
+}
