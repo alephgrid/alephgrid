@@ -905,3 +905,115 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     await accounts.dispose();
   }
 });
+
+/** Paste what was copied, with Mod+V or with Paste special. */
+async function pasteBy(page: Page, way: "Mod+V" | "Values only") {
+  if (way === "Mod+V") { await paste(page, await copied(page), await copiedHtml(page)); return; }
+  await page.keyboard.press("ControlOrMeta+Alt+v");
+  await page.getByRole("menu", { name: "Paste special" }).getByRole("menuitem", { name: way, exact: true }).click();
+}
+
+/** Copy these cells of the sheet of a Table. */
+async function copyFromTable(page: Page, table: string, range: string, holds: string) {
+  await page.getByRole("tab", { name: new RegExp(`${table}$`) }).click();
+  await expect(page.getByRole("grid", { name: `Sheet ${table}` })).toBeVisible();
+  await goToCell(page, range);
+  await expect(page.locator(".cell-ref")).toHaveText(range);
+  await page.keyboard.press("ControlOrMeta+c");
+  await expect.poll(() => copied(page)).toContain(holds);
+}
+
+const FOUR_DATES = "SELECT DATE '2026-12-01' AS day, i AS orders FROM range(4) r(i) ORDER BY i";
+/** Counted, the last one, whether it is a number, and the sum of the numbers beside the dates. */
+const OVER_DATES = [`=COUNTIFS(A1:A4,">=2026-12-01")`, "=MAX(A1:A4)", "=ISNUMBER(A1)", "=SUM(B1:B4)"].map((value, i) => ({ row: 0, column: 6 + i, value }));
+const overDates = async (ws: WsClient) => { const got = await cells(ws, 0, 1, 10); return [6, 7, 8, 9].map((c) => got.display(0, c)); };
+
+for (const way of ["Mod+V", "Values only"] as const) {
+  test(`issue_226: dates copied from a Table are dates in a sheet (${way})`, async ({ page }) => {
+    await recordClipboard(page);
+    const wb = await server.createWorkbook("Dates from a table"), ws = await server.connect(wb);
+    await ws.call("sheet_create", { name: "Data" });
+    await ws.call("sheet_set", { sheet: 0, inputs: OVER_DATES });
+    await ws.call("create_table_from_query", { name: "sales", sql: FOUR_DATES });
+    await page.goto(`${server.url}/w/${wb}`);
+    await copyFromTable(page, "sales", "A2:B5", "2026-12-01");
+    await page.getByRole("tab", { name: /^Data/ }).click();
+    await go(page, "A1");
+    await pasteBy(page, way);
+    // The numbers beside them tell that the paste has arrived.
+    await expect.poll(async () => (await overDates(ws))[3]).toBe("6");
+    expect(await overDates(ws)).toEqual(["4", "46357", "TRUE", "6"]);
+    const got = await cells(ws, 0, 4, 1);
+    for (const r of [0, 1, 2, 3]) {
+      expect(got.content(r, 0), "no text").not.toMatch(/^'/);
+      expect(got.display(r, 0), "shown as a date, and not as its number").toMatch(/26/);
+    }
+    ws.close();
+  });
+}
+
+test("issue_226: dates copied from a Table are dates in a sheet of another workbook", async ({ page }) => {
+  await recordClipboard(page);
+  const from = await server.createWorkbook("Dates from here"), source = await server.connect(from);
+  await source.call("create_table_from_query", { name: "sales", sql: FOUR_DATES });
+  const to = await server.createWorkbook("Dates to there"), ws = await server.connect(to);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_set", { sheet: 0, inputs: OVER_DATES });
+  await page.goto(`${server.url}/w/${from}`);
+  await copyFromTable(page, "sales", "A2:B5", "2026-12-01");
+  const text = await copied(page), html = await copiedHtml(page);
+  await page.goto(`${server.url}/w/${to}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  await page.locator(".grid-host").focus();
+  await paste(page, text, html);
+  await expect.poll(async () => (await overDates(ws))[3]).toBe("6");
+  expect(await overDates(ws)).toEqual(["4", "46357", "TRUE", "6"]);
+  source.close();
+  ws.close();
+});
+
+test("issue_226: dates, times, empty cells and text copied together from a Table each stay what they are", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Mixed from a table"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_set", { sheet: 0, inputs: [1, 2, 3].flatMap((n) => [
+    `=TEXT(B${n},"yyyy-mm-dd")`, `=ISNUMBER(B${n})`, `=TEXT(C${n},"yyyy-mm-dd hh:mm:ss")`, `=ISNUMBER(C${n})`, `=ISTEXT(D${n})`,
+  ].map((value, i) => ({ row: n - 1, column: 6 + i, value }))) });
+  // The last column is text, one of its values written like a date.
+  await ws.call("create_table_from_query", { name: "visits", sql: `SELECT who, day, moment, code FROM (VALUES
+    (1, 'Oslo', DATE '2026-12-01', TIMESTAMP '2026-12-01 14:30:15', '2026-12-01'),
+    (2, 'Bergen', NULL, NULL, '007'),
+    (3, 'Rome', DATE '2027-02-28', TIMESTAMP '2027-02-28 00:00:00', 'x')) v(n, who, day, moment, code) ORDER BY n` });
+  await page.goto(`${server.url}/w/${wb}`);
+  await copyFromTable(page, "visits", "A2:D4", "Rome");
+  await page.getByRole("tab", { name: /^Data/ }).click();
+  await go(page, "A1");
+  await pasteBy(page, "Mod+V");
+  await expect.poll(async () => (await cells(ws, 0, 3, 1)).display(2, 0)).toBe("Rome");
+  const got = await cells(ws, 0, 3, 11);
+  const read = (r: number) => [6, 7, 8, 9, 10].map((c) => got.display(r, c));
+  expect(read(0)).toEqual(["2026-12-01", "TRUE", "2026-12-01 14:30:15", "TRUE", "TRUE"]);
+  expect(read(2)).toEqual(["2027-02-28", "TRUE", "2027-02-28 00:00:00", "TRUE", "TRUE"]);
+  expect([got.content(1, 1), got.content(1, 2)], "empty cells stay empty").toEqual(["", ""]);
+  expect([got.display(0, 3), got.display(1, 3), got.display(1, 10)], "text stays as it is").toEqual(["2026-12-01", "007", "TRUE"]);
+  ws.close();
+});
+
+// Right today, and has to stay.
+test("dates from a Table stay text in cells for text, and so does a day that a sheet has no number for", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Dates as text"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_style", { sheet: 0, area: { row: 0, column: 0, rows: 1, columns: 1 }, style: { num_fmt: "@" } });
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 0, column: 6, value: "=ISNUMBER(A1)" }] });
+  await ws.call("create_table_from_query", { name: "days", sql: "SELECT * FROM (VALUES (DATE '2026-12-01'), (DATE '1850-01-01')) v(day) ORDER BY day DESC" });
+  await page.goto(`${server.url}/w/${wb}`);
+  await copyFromTable(page, "days", "A2:A3", "1850-01-01");
+  await page.getByRole("tab", { name: /^Data/ }).click();
+  await go(page, "A1");
+  await pasteBy(page, "Values only");
+  await expect.poll(async () => (await cells(ws, 0, 2, 1)).display(1, 0)).toBe("1850-01-01");
+  const got = await cells(ws, 0, 2, 7);
+  expect([got.display(0, 0), got.display(0, 6)]).toEqual(["2026-12-01", "FALSE"]);
+  ws.close();
+});
