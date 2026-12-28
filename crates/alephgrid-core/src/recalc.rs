@@ -47,9 +47,10 @@ pub(crate) fn waiting(conn: &Connection) -> Result<Waiting> {
     Ok(list.into_iter().collect())
 }
 
-/// The Tables noted under [`SHOWN_ROWS`].
-pub(crate) fn shown_rows(conn: &Connection) -> BTreeSet<String> {
-    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+/// The Tables noted under [`SHOWN_ROWS`]. `None` in a file last changed by a version that did
+/// not note them: any sorted or filtered Table may be one.
+pub(crate) fn shown_rows(conn: &Connection) -> Option<BTreeSet<String>> {
+    storage::meta_get(conn, SHOWN_ROWS).ok().flatten().and_then(|v| serde_json::from_str(&v).ok())
 }
 
 /// Results worked out beside the writer, with the tickets they were asked with.
@@ -243,13 +244,26 @@ impl Workbook {
     /// As the workbook is opened: the grid builds its rows anew, without those that had left the
     /// filter but were still shown. Formulas that read them wait for a new result. Only a Table
     /// noted by [`Workbook::note_shown_rows`] had such rows; most files have none, and nothing is
-    /// written. When this fails the next change does it: it must not keep the file from opening.
+    /// written. A file without a note gets one, and every sorted or filtered Table counts. When
+    /// this fails the next change does it: it must not keep the file from opening.
     pub(crate) fn doubt_shown_rows(&mut self) {
-        self.shown_rows = shown_rows(&self.conn);
-        if self.shown_rows.is_empty() {
+        let noted = shown_rows(&self.conn);
+        self.shown_rows = noted.clone();
+        if noted.as_ref().is_some_and(BTreeSet::is_empty) {
             return;
         }
-        self.doubted = self.shown_rows.clone();
+        self.doubted = match &noted {
+            Some(tables) => tables.clone(),
+            // Any Table, when it cannot be told which are sorted or filtered.
+            None => self.sorted_or_filtered().or_else(|_| storage::user_tables(&self.conn).map(|all| all.iter().map(|t| t.to_lowercase()).collect())).unwrap_or_default(),
+        };
+        if self.doubted.is_empty() {
+            // Nothing to mark: only the note is missing. The next change writes it otherwise.
+            if let Err(e) = self.set_shown_rows(BTreeSet::new()) {
+                eprintln!("alephgrid-core: could not note that no other rows are shown: {e:#}");
+            }
+            return;
+        }
         let done = self.conn.execute_batch("BEGIN TRANSACTION;").map_err(Into::into).and_then(|_| {
             let marked = self.mark_doubted();
             marked.and_then(|_| Ok(self.conn.execute_batch("COMMIT;")?)).inspect_err(|_| {
@@ -261,9 +275,14 @@ impl Workbook {
             Err(e) => {
                 eprintln!("alephgrid-core: could not mark the formulas over rows that were still shown: {e:#}");
                 self.load_waiting();
-                self.shown_rows = self.doubted.clone();
+                self.shown_rows = noted;
             }
         }
+    }
+
+    /// The Tables, in lower case, whose grid need not show every record in the stored order.
+    pub(crate) fn sorted_or_filtered(&self) -> Result<BTreeSet<String>> {
+        Ok(Places::load(&self.db())?.tables.iter().filter(|t| !t.view.is_identity()).map(|t| t.table.to_lowercase()).collect())
     }
 
     fn mark_doubted(&mut self) -> Result<()> {
@@ -341,9 +360,9 @@ impl Workbook {
     }
 
     fn set_shown_rows(&mut self, tables: BTreeSet<String>) -> Result<()> {
-        if tables != self.shown_rows {
+        if self.shown_rows.as_ref() != Some(&tables) {
             storage::meta_set(&self.conn, SHOWN_ROWS, &serde_json::to_string(&tables)?)?;
-            self.shown_rows = tables;
+            self.shown_rows = Some(tables);
         }
         Ok(())
     }

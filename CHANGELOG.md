@@ -35,6 +35,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
   out again. Opening a workbook without such rows changes and calculates nothing.
+  A file last changed by 0.6.0 or earlier does not say whether it had such rows, so the first open works
+  out every formula that reads a sorted or filtered Table by address. When a file that this version has
+  opened is changed again by an earlier version, that is not noticed.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
   beside thousands of formulas takes less time.

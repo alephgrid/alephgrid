@@ -1686,3 +1686,64 @@ fn three_grids_replaced_in_a_row_are_no_circular_reference() {
         right_or_waiting(&mut t, sheet, COLUMN, &[17.0], table);
     }
 }
+
+/// Take the note of the Tables that show other rows out of the file, as a version that did not
+/// know of it left it.
+fn without_note(b: &Book) {
+    assert_eq!(b.t.wb.conn.execute("DELETE FROM _rf_meta WHERE key = 'shown_rows'", []).unwrap(), 1);
+}
+
+fn has_note(b: &Book) -> bool {
+    notes(&b.t.wb).iter().any(|(key, _)| key == "shown_rows")
+}
+
+/// A file without the note may hold totals of rows that are gone as it is opened: every formula
+/// that reads a filtered Table by address waits, once.
+#[test]
+fn a_file_of_an_earlier_version_has_its_totals_worked_out_at_the_first_open() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    without_note(&b);
+    b.rebuild(Rebuilt::Opened);
+    // All but the two that read whole columns by name.
+    assert_eq!(b.t.wb.waiting_cells(), FORMULAS.len() - 2);
+    settle(&mut b.t);
+    b.check("worked out");
+    assert!(has_note(&b));
+    let before = notes(&b.t.wb);
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+    assert_eq!(notes(&b.t.wb), before);
+    b.check("opened again");
+}
+
+/// Without a filter there is nothing to doubt: only the note is written.
+#[test]
+fn a_file_of_an_earlier_version_without_a_filter_gets_only_the_note() {
+    let mut b = Book::with_formulas(ROWS);
+    let before = notes(&b.t.wb);
+    without_note(&b);
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+    assert_eq!(notes(&b.t.wb), before);
+}
+
+/// The marking fails: the file opens, and the next change marks them.
+#[test]
+fn a_file_of_an_earlier_version_opens_when_its_totals_cannot_be_marked() {
+    let mut b = Book::with_formulas(ROWS);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    without_note(&b);
+    crate::faults::fail_next("shown_rows");
+    b.rebuild(Rebuilt::Opened);
+    crate::faults::reset();
+    assert!(!has_note(&b) && b.t.wb.waiting_cells() == 0, "the marking failed");
+    let s = b.t.wb.with_sheets(|s| s.create("Other")).unwrap().index;
+    b.t.wb.set_sheet_cells(s, &[sheet_input(0, 0, "1")]).unwrap();
+    assert!(b.t.wb.waiting_cells() > 0, "the next change marks them");
+    assert!(has_note(&b));
+    settle(&mut b.t);
+    b.check("after the next change");
+}

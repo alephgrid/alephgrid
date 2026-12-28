@@ -82,8 +82,8 @@ pub struct Workbook {
     pub(crate) carried: crate::formula_route::Carried,
     /// The sorted or filtered Tables whose shown rows formulas in use read.
     pub(crate) rows_read: crate::catalog::RowsRead,
-    /// Those of them noted in the file (see [`Workbook::note_shown_rows`]).
-    pub(crate) shown_rows: std::collections::BTreeSet<String>,
+    /// Those of them noted in the file (see [`Workbook::note_shown_rows`]); `None` without a note.
+    pub(crate) shown_rows: Option<std::collections::BTreeSet<String>>,
     /// Tables, in lower case, that were noted when their grids went: the formulas that read their
     /// shown rows are marked as waiting by the next change.
     pub(crate) doubted: std::collections::BTreeSet<String>,

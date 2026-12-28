@@ -235,7 +235,10 @@ impl Workbook {
         self.load_waiting();
         // The grids go too, with the rows that were still shown.
         self.shown_rows = crate::recalc::shown_rows(&self.conn);
-        self.doubted.extend(self.shown_rows.iter().cloned());
+        self.doubted.extend(match &self.shown_rows {
+            Some(tables) => tables.clone(),
+            None => self.sorted_or_filtered()?,
+        });
         Ok(())
     }
 }
