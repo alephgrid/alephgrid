@@ -1387,3 +1387,16 @@ fn a_change_that_fails_leaves_the_rows_of_an_idle_grid() {
     b.t.wb.view_info(b.grid()).unwrap();
     b.check("the formulas are still there");
 }
+
+/// Amounts that cancel each other hide how large they are: the total they leave had lost digits.
+#[test]
+fn issue_285_large_numbers_that_cancel_leave_a_sum_together() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::new("SELECT * FROM (VALUES ('a', 1234.56::DOUBLE), ('a', 5000000000000000.0), ('a', -5000000000000000.0)) v(kind, amount)");
+        b.enter(&["=SUMIFS(sales[amount],sales[kind],\"a\")"]);
+        b.t.wb.put_off_results(put_off);
+        let edits: Vec<CellEdit> = [1, 2].map(|record| CellEdit { row: 0, column: "kind".into(), value: Some("b".into()), record: Some(record), base: None }).into();
+        b.t.wb.edit(b.whole, &edits).unwrap();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1234.56], &format!("put off {put_off:?}, both large amounts are of another kind"));
+    }
+}

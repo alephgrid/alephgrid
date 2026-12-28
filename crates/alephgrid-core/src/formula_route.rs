@@ -540,7 +540,7 @@ pub(crate) struct Carried {
     pub used: BTreeSet<String>,
     /// The copies of the changed rows before and after the change.
     copies: (String, String),
-    /// The numbers the change set, as SQL over those copies.
+    /// The numbers `moving` adds up or goes by, as SQL over those copies.
     numbers: Vec<String>,
     /// The rows the grid shows, when they are still those of its filters and sort.
     stands: Option<Arc<Materialized>>,
@@ -722,12 +722,8 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let grid = grid.filter(|m| m.gen == gen && m.perm.is_some());
     let stands = grid.clone().filter(|m| m.rows_at.load(Ordering::SeqCst) == change.revision && !goes_by(&m.spec.sort, &m.spec.filters));
     let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
-    let numbers = all.iter().filter(|c| !c.is_computed() && reached.contains(&c.name)).filter_map(|c| {
-        let (x, ty) = as_cell(&format!("s.{}", ident(&c.name)), &c.sql_type);
-        matches!(ty, Ty::Number | Ty::Date).then(|| ColumnSql { x, error: None, ty }.num())
-    }).collect();
     let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), numbers, stands, reached: Some(followed), ..Default::default() };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), stands, reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }
@@ -783,6 +779,11 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             out.moving.push(Moving { earlier: Earlier { key, kept }, num, among, whole });
         }
     }
+    // All of them, set by the change or not: a row that leaves a sum takes its numbers along.
+    out.numbers = all.iter().filter(|c| !c.is_computed() && out.moving.iter().any(|m| names(&m.num, &c.name))).filter_map(|c| {
+        let (x, ty) = as_cell(&format!("s.{}", ident(&c.name)), &c.sql_type);
+        matches!(ty, Ty::Number | Ty::Date).then(|| ColumnSql { x, error: None, ty }.num())
+    }).collect();
     Ok(out)
 }
 
