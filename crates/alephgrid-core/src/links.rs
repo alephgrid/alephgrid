@@ -160,6 +160,7 @@ impl Workbook {
         if self.synced.is_some() && self.synced == Some(self.sync_state(digest)?) {
             return Ok(());
         }
+        self.carried = Default::default();
         self.route_strays(&places, digest)?;
         // Most workbooks have no links: one small query, before anything is parsed.
         let candidates: i64 = storage::one(
@@ -266,7 +267,7 @@ impl Workbook {
         }
         let mut waiting = self.waiting.clone();
         waiting.retain(|slot, _| in_use.contains(slot));
-        self.carried = self.carry_over(places)?;
+        let mut carried = self.carry_over(places)?;
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
@@ -300,7 +301,7 @@ impl Workbook {
                     || rewritten.contains(&c.slot)
                     || r.always
                     || (round == 0 && viewed.get(&c.slot) != Some(&r.view))
-                    || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && self.carried.spares(t, r)))
+                    || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && carried.spares(t, r)))
                     || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)))
             }).map(|(i, _)| i).collect();
             let mut writes: Vec<(u32, CellValue)> = Vec::new();
@@ -314,8 +315,14 @@ impl Workbook {
                 let put_off = |c: &storage::TableCell| if c.value.is_some() { later } else { fresh_later };
                 let db = self.db();
                 let router = Router::new(&db, places, false, Some(&used));
-                router.know(&self.carried);
+                router.know(&carried);
                 let place = |slot: u32| at.get(&slot).copied();
+                if carried.adjusts() {
+                    // What the stale cells need is what formulas use of the earlier values.
+                    let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>())?;
+                    carried.adjust(&db, &used)?;
+                    router.know(&carried);
+                }
                 let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
                 router.gather_cells(&asked(true))?;
                 gather(&router, &asked(false))?;
@@ -360,6 +367,11 @@ impl Workbook {
             changed_cells = next.cells;
             rewritten = next.slots;
         }
+        if carried.adjusts() {
+            // No cell shown now needed one of them.
+            carried.adjust(&self.db(), &BTreeSet::new())?;
+        }
+        self.carried = carried;
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
         self.routed = Some(reads.iter().map(|(slot, r)| (*slot, r.view)).collect());
         if wrote {

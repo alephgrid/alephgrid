@@ -13,6 +13,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   filter or sort was on, or none, going back to the first filter showed its earlier total moved by that
   change, or not moved when it should have been (201 where the rows add up to 200). Now each total goes
   by its own rows, and is read again when that cannot be told.
+- **After one cell edit, the totals your formulas show are updated without reading the Table again**
+  (#278). With 100 `SUMIFS` that depend on an input cell, totals of earlier inputs could take their
+  places, and with more than 150 formulas the rest was always read again. On a Table of 20 million rows
+  that took about two seconds after every edit.
 
 ## 0.6.0 - 2026-12-27
 

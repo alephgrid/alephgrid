@@ -43,9 +43,10 @@ use crate::{Filter, SortKey, TotalKind};
 pub const MAX_BLOCK_CELLS: u64 = 100_000;
 /// Most values asked of one Table in one statement.
 const MAX_ASKED: usize = 300;
-/// Most totals moved by the difference an edit made.
+/// Most totals moved in one statement by the difference an edit made, and most that are moved
+/// though no formula uses them now.
 const MAX_MOVED: usize = 150;
-/// Most sets of rows (views) whose totals are moved: each takes a statement.
+/// Most sets of rows (views) whose unused totals are moved: each takes a statement.
 const MAX_MOVED_VIEWS: usize = 4;
 /// Results kept between changes, until the Table or its view changes.
 const MAX_CACHED: usize = 20_000;
@@ -518,7 +519,7 @@ impl RouteCache {
 pub(crate) struct Carried {
     table: String,
     values: Vec<Earlier>,
-    /// Sums and counts the change reaches, until [`Carried::adjust`] has moved them.
+    /// Sums and counts the change reaches, until [`Carried::adjust`] moves them.
     moving: Vec<Moving>,
     /// The copies of the changed rows before and after the change.
     copies: (String, String),
@@ -556,22 +557,36 @@ impl Carried {
         })
     }
 
+    /// Whether [`Carried::adjust`] has anything to do.
+    pub(crate) fn adjusts(&self) -> bool {
+        !self.moving.is_empty()
+    }
+
     /// Move sums and counts by the difference between the changed rows before and after. Those
-    /// that find no place are read again when they are asked for.
-    fn adjust(&mut self, db: &Db) -> Result<()> {
-        let mut moving = std::mem::take(&mut self.moving);
-        // Plain totals first. Preparing very many costs more than the scan put off for them.
-        moving.sort_by_key(|m| m.num.len());
+    /// `used` by formulas now (their keys, see [`Router::needs`]) all are; what no formula uses
+    /// gets the places left of [`MAX_MOVED`], and is read again if it is ever asked for.
+    pub(crate) fn adjust(&mut self, db: &Db, used: &BTreeSet<String>) -> Result<()> {
+        let (now, mut old): (Vec<Moving>, Vec<Moving>) = std::mem::take(&mut self.moving).into_iter().partition(|m| used.contains(&m.earlier.key));
+        let mut left = MAX_MOVED.saturating_sub(now.len());
         // By the rows they are of: each needs a statement of its own.
         let mut lists: BTreeMap<String, Vec<Moving>> = BTreeMap::new();
-        for m in moving.into_iter().take(MAX_MOVED) {
+        for m in now {
+            lists.entry(m.earlier.kept.rows.digest.clone()).or_default().push(m);
+        }
+        // Plain totals first. Preparing very many costs more than the scan put off for them.
+        old.sort_by_cached_key(|m| (!lists.contains_key(&m.earlier.kept.rows.digest), m.num.len(), m.earlier.key.clone()));
+        for m in old {
             let digest = &m.earlier.kept.rows.digest;
-            if lists.contains_key(digest) || lists.len() < MAX_MOVED_VIEWS {
+            if left > 0 && (lists.contains_key(digest) || lists.len() < MAX_MOVED_VIEWS) {
+                left -= 1;
                 lists.entry(digest.clone()).or_default().push(m);
             }
         }
         for list in lists.into_values() {
-            self.move_some(db, list)?;
+            let mut list = list.into_iter().peekable();
+            while list.peek().is_some() {
+                self.move_some(db, list.by_ref().take(MAX_MOVED).collect())?;
+            }
         }
         Ok(())
     }
@@ -702,7 +717,6 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             out.moving.push(Moving { earlier: Earlier { key, kept }, num, among });
         }
     }
-    out.adjust(db)?;
     Ok(out)
 }
 
@@ -911,6 +925,21 @@ impl<'a, 'b> Router<'a, 'b> {
     /// Start from values known already (see [`carry`]).
     pub(crate) fn know(&self, carried: &Carried) {
         self.memo.borrow_mut().extend(carried.values.iter().map(|c| (c.key.clone(), c.kept.found.clone())));
+    }
+
+    /// The keys of the values these formulas need that are not known yet.
+    pub(crate) fn needs(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<BTreeSet<String>> {
+        for (f, at) in formulas {
+            self.collect(f, *at)?;
+        }
+        self.points.borrow_mut().clear();
+        let mut out = BTreeSet::new();
+        for ((s, positions), asks) in std::mem::take(&mut *self.asked.borrow_mut()) {
+            for a in &asks {
+                out.insert(self.ask_key(&s, positions, a)?);
+            }
+        }
+        Ok(out)
     }
 
     /// The value of a slot's formula when it takes no scan: from values read earlier and
@@ -2023,6 +2052,10 @@ impl<'a, 'b> Router<'a, 'b> {
         Ok(format!("{s:?}|{gen}|{}|{rest}", self.view(s)?.rows.digest))
     }
 
+    fn ask_key(&self, s: &Source, positions: bool, ask: &Ask) -> Result<String> {
+        self.cache_key(s, &format!("{positions}|{}|{}|{}", ask.num, ask.text, ask.error))
+    }
+
     fn cached(&self, table: &str, key: &str) -> Result<Option<Found>> {
         let info = self.info(table)?;
         let Some(revisions) = &info.revisions else { return Ok(None) };
@@ -2043,7 +2076,7 @@ impl<'a, 'b> Router<'a, 'b> {
     fn get(&self, s: &Source, positions: bool, ask: Ask) -> Result<Option<Found>> {
         // The stored order needs no numbering, so everything can share one scan.
         let positions = positions && !self.view(s)?.rows.digest.is_empty();
-        let key = self.cache_key(s, &format!("{positions}|{}|{}|{}", ask.num, ask.text, ask.error))?;
+        let key = self.ask_key(s, positions, &ask)?;
         let have = match self.memo.borrow().get(&key).cloned() { Some(f) => Some(f), None => self.cached(&s.table, &key)? };
         let found = match have {
             Some(f) => f,
@@ -2077,7 +2110,7 @@ impl<'a, 'b> Router<'a, 'b> {
                     f.num = Some(before as f64);
                 }
             }
-            let key = self.cache_key(s, &format!("{positions}|{}|{}|{}", a.num, a.text, a.error))?;
+            let key = self.ask_key(s, positions, a)?;
             self.keep(s, key, f.clone(), What::Ask(s.clone(), a.clone()))?;
         }
         Ok(())
