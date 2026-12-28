@@ -1,0 +1,213 @@
+//! A cell with the format Text keeps what is typed or pasted (#145). Only a leading `=` starts a
+//! formula. Numbers that are in such cells already stay numbers.
+
+use super::*;
+use crate::sheets::{CellArea, FillDirection, PasteMode, PastedCell, SheetSearch, SortBy, StylePatch};
+
+/// The report's texts first, then others that read as something else.
+const TEXTS: [&str; 14] = [
+    "007", "15%", "4/1/27", "00123456789012345678", "TRUE", "false", "$5", "1e3", "14:30", "2027-01-04", "+91 98765 43210", "-5", "#N/A", " 7 ",
+];
+
+fn one(row: u32) -> CellArea {
+    CellArea { row, column: 0, rows: 1, columns: 1 }
+}
+
+fn format(wb: &mut Workbook, area: CellArea, code: &str) {
+    wb.with_sheets(|s| s.set_style(0, area, &StylePatch { num_fmt: Some(code.into()), ..Default::default() })).unwrap();
+}
+
+/// A sheet whose cells down column A have these formats.
+fn sheet(codes: &[&str]) -> Workbook {
+    let mut wb = Workbook::open_in_memory().unwrap();
+    wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    for (row, code) in codes.iter().enumerate() {
+        format(&mut wb, one(row as u32), code);
+    }
+    wb
+}
+
+/// What a cell holds: `#7` for a number, `text:7` for text.
+fn held(wb: &Workbook, sheet: u32, row: u32, column: u32) -> String {
+    use ironcalc::base::cell::CellValue;
+    let s = wb.sheets();
+    match s.model().unwrap().get_model().get_cell_value_by_index(sheet, row as i32 + 1, column as i32 + 1).unwrap() {
+        CellValue::Number(n) => format!("#{n}"),
+        CellValue::String(t) => format!("text:{t}"),
+        CellValue::Boolean(b) => format!("{b}"),
+        CellValue::None => String::new(),
+    }
+}
+
+fn holds(wb: &Workbook, row: u32) -> String {
+    held(wb, 0, row, 0)
+}
+
+fn type_in(wb: &mut Workbook, row: u32, column: u32, value: &str) {
+    wb.set_sheet_cells(0, &[sheet_input(row, column, value)]).unwrap();
+}
+
+/// Text cells A1 and A2 that hold the numbers 5 and 3, entered before the format, and their sum in B1.
+fn numbers_in_text_cells() -> Workbook {
+    let mut wb = sheet(&["general", "general"]);
+    wb.set_sheet_cells(0, &[sheet_input(0, 0, "5"), sheet_input(1, 0, "3"), sheet_input(0, 1, "=SUM(A1:A2)")]).unwrap();
+    format(&mut wb, CellArea { rows: 2, ..one(0) }, "@");
+    wb
+}
+
+#[test]
+fn issue_145_a_text_cell_keeps_what_is_typed() {
+    let mut wrong = Vec::new();
+    for text in TEXTS {
+        let mut wb = sheet(&["@"]);
+        type_in(&mut wb, 0, 0, text);
+        let now = (holds(&wb, 0), wb.sheets().number_format(0, 0, 0).unwrap());
+        if now != (format!("text:{text}"), "@".to_string()) {
+            wrong.push(format!("{text:?} gives {now:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn issue_145_a_text_cell_keeps_what_is_pasted() {
+    let mut wrong = Vec::new();
+    for text in TEXTS {
+        // Plain text into a cell for text, and a cell that brings that format along.
+        for (code, style, mode) in [("@", None, PasteMode::Values), ("general", Some("@"), PasteMode::All)] {
+            let mut wb = sheet(&[code]);
+            let style = style.map(|c: &str| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
+            let cell = PastedCell { value: text.into(), text: false, style, formula: None };
+            wb.with_sheets(|s| s.paste_cells(0, (0, 0), &[vec![cell]], mode).map(|_| ())).unwrap();
+            let now = (holds(&wb, 0), wb.sheets().number_format(0, 0, 0).unwrap());
+            if now != (format!("text:{text}"), "@".to_string()) {
+                wrong.push(format!("{text:?} into {code}, {mode:?}, gives {now:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn issue_145_typed_text_stays_text_when_it_is_opened_undone_filled_and_sorted() {
+    let mut wb = sheet(&["@", "@", "@"]);
+    type_in(&mut wb, 0, 0, "007");
+    assert_eq!(holds(&wb, 0), "text:007");
+    // Opened, and Enter.
+    let same = wb.sheets().model().unwrap().get_cell_content(0, 1, 1).unwrap();
+    type_in(&mut wb, 0, 0, &same);
+    assert_eq!(holds(&wb, 0), "text:007", "opened and entered");
+    type_in(&mut wb, 0, 0, "15%");
+    wb.undo_step(None, false).unwrap().unwrap();
+    assert_eq!(holds(&wb, 0), "text:007", "undone");
+    wb.undo_step(None, true).unwrap().unwrap();
+    assert_eq!(holds(&wb, 0), "text:15%", "done again");
+    wb.with_sheets(|s| s.fill(0, CellArea { rows: 2, ..one(0) }, FillDirection::Down)).unwrap();
+    assert_eq!(holds(&wb, 1), "text:15%", "filled down");
+    type_in(&mut wb, 0, 0, "007");
+    wb.with_sheets(|s| s.drag_fill(0, one(0), CellArea { rows: 3, ..one(0) })).unwrap();
+    assert_eq!(holds(&wb, 2), "text:007", "filled by dragging");
+    wb.set_sheet_cells(0, &[sheet_input(1, 0, "003"), sheet_input(2, 0, "005")]).unwrap();
+    wb.with_sheets(|s| s.sort_range(0, CellArea { rows: 3, ..one(0) }, &[SortBy { column: 0, ..Default::default() }], false)).unwrap();
+    assert_eq!([0, 1, 2].map(|r| holds(&wb, r)), ["text:003", "text:005", "text:007"], "sorted");
+}
+
+#[test]
+fn issue_145_typed_text_is_the_same_after_a_file_is_written_and_read() {
+    let texts = ["007", "15%", "4/1/27", "00123456789012345678", "TRUE"];
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    format(&mut t.wb, CellArea { rows: texts.len() as u32, ..one(0) }, "@");
+    for (row, text) in texts.iter().enumerate() {
+        type_in(&mut t.wb, row as u32, 0, text);
+    }
+    let wanted = texts.map(|text| format!("text:{text}"));
+    t.reopen();
+    assert_eq!([0, 1, 2, 3, 4].map(|r| holds(&t.wb, r)), wanted, "opened again");
+    let path = t.dir.path().join("text.xlsx");
+    t.wb.sheets().export_xlsx(&path).unwrap();
+    let mut other = Workbook::open_in_memory().unwrap();
+    let Imported::Sheets { sheets, .. } = other.import_any(&path, None).unwrap() else { panic!("sheets expected") };
+    assert_eq!([0, 1, 2, 3, 4].map(|r| held(&other, sheets[0].index, r, 0)), wanted, "read from the file");
+}
+
+// What is right today and has to stay.
+
+#[test]
+fn a_formula_typed_into_a_text_cell_is_a_formula() {
+    let mut wb = sheet(&["@"]);
+    for (typed, wanted) in [("=1+1", "#2"), ("'007", "text:007"), ("'=1+1", "text:=1+1"), ("word", "text:word"), ("", "")] {
+        type_in(&mut wb, 0, 0, typed);
+        assert_eq!(holds(&wb, 0), wanted, "{typed}");
+    }
+}
+
+#[test]
+fn other_formats_go_on_reading_numbers() {
+    // The third has a part for text, and is a format of numbers all the same.
+    for code in ["general", "0", "0;-0;0;@"] {
+        let mut wb = sheet(&[code]);
+        type_in(&mut wb, 0, 0, "007");
+        assert_eq!(holds(&wb, 0), "#7", "{code}");
+    }
+}
+
+#[test]
+fn numbers_stay_numbers_when_their_cells_become_text_cells() {
+    let mut wb = numbers_in_text_cells();
+    assert_eq!((holds(&wb, 0), holds(&wb, 1), held(&wb, 0, 0, 1)), ("#5".into(), "#3".into(), "#8".into()));
+    // Sorting and filling move them, and are not typing.
+    wb.with_sheets(|s| s.sort_range(0, CellArea { rows: 2, ..one(0) }, &[SortBy { column: 0, ..Default::default() }], false)).unwrap();
+    assert_eq!((holds(&wb, 0), holds(&wb, 1), held(&wb, 0, 0, 1)), ("#3".into(), "#5".into(), "#8".into()));
+    wb.with_sheets(|s| s.fill(0, CellArea { rows: 2, ..one(0) }, FillDirection::Down)).unwrap();
+    assert_eq!((holds(&wb, 1), held(&wb, 0, 0, 1)), ("#3".into(), "#6".into()));
+}
+
+#[test]
+fn a_scenario_leaves_numbers_in_text_cells_numbers() {
+    let mut wb = numbers_in_text_cells();
+    let scenario = Scenario { name: "High".into(), note: String::new(), cells: vec![ScenarioCell { row: 0, column: 0, value: "12".into() }] };
+    wb.set_scenario(0, None, scenario).unwrap();
+    wb.show_scenario(0, "High").unwrap();
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("#12".into(), "#15".into()));
+}
+
+#[test]
+fn replacing_leaves_numbers_in_text_cells_numbers_and_text_text() {
+    let mut wb = numbers_in_text_cells();
+    let find = |text: &str| SheetSearch { text: text.into(), ..Default::default() };
+    wb.with_sheets(|s| s.replace_all(0, &find("5"), "17").map(|_| ())).unwrap();
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("#17".into(), "#20".into()));
+    let mut wb = sheet(&["@"]);
+    type_in(&mut wb, 0, 0, "'007");
+    wb.with_sheets(|s| s.replace_all(0, &find("7"), "8").map(|_| ())).unwrap();
+    assert_eq!(holds(&wb, 0), "text:008");
+}
+
+#[test]
+fn a_checkbox_in_a_text_cell_is_true_or_false() {
+    let mut wb = sheet(&["@"]);
+    type_in(&mut wb, 0, 1, "=IF(A1,1,2)");
+    wb.set_checkboxes(0, one(0), true).unwrap();
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("false".into(), "#2".into()));
+    // What a click on it sends.
+    type_in(&mut wb, 0, 0, "TRUE");
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("true".into(), "#1".into()));
+    assert!(wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap().is_empty());
+}
+
+/// The rule may refuse the value or take it. It may not take it and then mark it as wrong.
+#[test]
+fn a_rule_on_a_text_cell_does_not_mark_what_it_took() {
+    for (kind, least, typed) in [("number", 1.0, "7"), ("whole", 1.0, "7"), ("date", 40000.0, "2027-01-04"), ("time", 0.0, "14:30")] {
+        let mut wb = sheet(&["@"]);
+        let rule = serde_json::from_value(serde_json::json!({ "area": one(0), "kind": kind, "min": least })).unwrap();
+        wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+        let input = sheet_input(0, 0, typed);
+        if wb.check_sheet_inputs(0, &[input.clone()]).is_ok() {
+            wb.set_sheet_cells(0, &[input]).unwrap();
+            let marked = wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap();
+            assert!(marked.is_empty(), "{kind}: {typed} was taken and then marked");
+        }
+    }
+}
