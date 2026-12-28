@@ -1515,7 +1515,7 @@ async fn export(
             Work::Read(Box::new(move |r: &alephgrid_core::Reader| {
                 let _held = job_holds;
                 // Opening a sorted view sorts it, which can take as much room as writing the file.
-                let written = r.open_view(spec).and_then(|view| {
+                let written = r.open_view_again(spec).and_then(|view| {
                     let done = r.export_view(view.view_id, &out, format);
                     r.close_view(view.view_id);
                     done

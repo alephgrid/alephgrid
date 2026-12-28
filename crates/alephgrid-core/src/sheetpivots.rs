@@ -1159,7 +1159,7 @@ impl Workbook {
                     let sliced = self.sliced(spec)?;
                     let days_first = days_first(&self.conn, table, &sliced)?;
                     let columns = if sliced.is_empty() { vec![] } else { self.db().columns(table)? };
-                    let anew = sliced.iter().zip(&days_first).any(|(f, d)| columns.iter().any(|c| c.name == f.column && read_anew(c, f, *d)));
+                    let anew = sliced.iter().zip(&days_first).any(|(f, d)| columns.iter().any(|c| c.name == f.column && read_anew(c.kind, f, *d)));
                     serde_json::to_string(&(sliced, self.source_formats(spec)?))?.hash(&mut h);
                     // Up to 0.6.0 such dates were read otherwise, and the mark did not tell. The
                     // marks of other pivots stay as saved.
@@ -1391,6 +1391,40 @@ impl Workbook {
             }
         }
         Ok(self.show_pivots()? || changed)
+    }
+
+    /// Mark the pivots over these Tables as out of date that were written with another reading of
+    /// the slicers' dates. True when some of them are small enough to follow with the next change
+    /// ([`Self::sync_pivots`]); the others wait for someone to refresh them.
+    pub(crate) fn mark_pivots(&mut self, tables: &[String]) -> Result<bool> {
+        let mut all = all_written(&self.conn)?;
+        let before = all.clone();
+        let mut follow = false;
+        let ids = self.sheets().sheet_ids();
+        for sheet_id in ids {
+            for p in definitions(&self.conn, sheet_id)?.0 {
+                let PivotSource::Table { table } = &p.spec.source else { continue };
+                let Some(w) = all.get_mut(&sheet_id).and_then(|w| w.get_mut(&p.id)) else { continue };
+                if !p.spec.slicers || !tables.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+                    continue;
+                }
+                let (source, _) = self.source_mark(&p.spec, None)?;
+                let filters = |mark: &str| mark.rsplit_once('#').map(|(_, f)| f.to_string());
+                if filters(&source) == filters(&w.source) {
+                    continue;
+                }
+                w.stale = true;
+                if self.db().count_rows(table)? <= READ_WITHIN_CHANGE {
+                    follow = true;
+                } else {
+                    w.source = source;
+                }
+            }
+        }
+        if all != before {
+            self.put_written(&all)?;
+        }
+        Ok(follow)
     }
 
     /// Tell the sheet engine where pivots are now; true when that changed.

@@ -17,7 +17,7 @@ use serde_json::Value;
 use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
-use crate::sheets::times::filter_date;
+use crate::sheets::times::{date_in, filter_date};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
 use crate::storage::{self, ID, ORD};
@@ -885,7 +885,7 @@ impl Db<'_> {
         let columns = if spec.filters.is_empty() { vec![] } else { self.columns(&spec.table)? };
         for f in spec.filters.iter().filter(|f| !had.contains(f)) {
             let Some(col) = columns.iter().find(|c| c.name == f.column) else { continue };
-            let Some(text) = date_asked(col, f) else { continue };
+            let Some(text) = date_asked(col.kind, f) else { continue };
             let day_first = days_first(self.conn, &spec.table, std::slice::from_ref(f))?[0];
             let ty = if col.kind == Kind::Date { "DATE" } else { "TIMESTAMP" };
             if let Some(date) = filter_date(&text, day_first, col.kind == Kind::Datetime) {
@@ -1781,10 +1781,10 @@ pub(crate) fn days_first(conn: &Connection, table: &str, filters: &[Filter]) -> 
         .collect()
 }
 
-/// The text of the date that a filter on `col` compares with; `None` when it compares with none.
-fn date_asked(col: &Column, f: &Filter) -> Option<String> {
+/// The text of the date that a filter on a column of this kind compares with; `None` when it compares with none.
+fn date_asked(kind: Kind, f: &Filter) -> Option<String> {
     use FilterOp::*;
-    if !matches!(col.kind, Kind::Date | Kind::Datetime) || !matches!(f.op, Eq | Neq | Gt | Gte | Lt | Lte) {
+    if !matches!(kind, Kind::Date | Kind::Datetime) || !matches!(f.op, Eq | Neq | Gt | Gte | Lt | Lte) {
         return None;
     }
     Some(value_asked(f)).filter(|text| !text.trim().is_empty())
@@ -1799,9 +1799,10 @@ fn value_asked(f: &Filter) -> String {
 }
 
 /// Whether the filter's date is read in another way than the database reads its text, as it did
-/// up to 0.6.0. What a file keeps of the filtered rows may be from then.
-pub(crate) fn read_anew(col: &Column, f: &Filter, day_first: bool) -> bool {
-    date_asked(col, f).is_some_and(|text| filter_date(&text, day_first, col.kind == Kind::Datetime).is_none_or(|d| d.trim() != text.trim()))
+/// up to 0.6.0. What a file keeps of the filtered rows may be from then. "Not equals" hid blank rows
+/// where the database read no date: also true for some dates it did read, such as those before 1900.
+pub(crate) fn read_anew(kind: Kind, f: &Filter, day_first: bool) -> bool {
+    date_asked(kind, f).is_some_and(|text| filter_date(&text, day_first, kind == Kind::Datetime).is_none_or(|d| d.trim() != text.trim() || f.op == FilterOp::Neq && date_in(d.trim(), "general").is_none()))
 }
 
 /// The SQL condition of a filter on the column `col` of `table`.
@@ -1828,7 +1829,7 @@ pub(crate) fn condition_sql(col: &Column, f: &Filter, day_first: bool) -> Result
     Ok(match f.op {
         FilterOp::Eq => format!("{lhs} = {}", rhs()),
         // No row holds what is no date, so all are kept, the blank ones too.
-        FilterOp::Neq if date_asked(col, f).is_some() => format!("({lhs} IS DISTINCT FROM {0} OR {0} IS NULL)", rhs()),
+        FilterOp::Neq if date_asked(col.kind, f).is_some() => format!("({lhs} IS DISTINCT FROM {0} OR {0} IS NULL)", rhs()),
         FilterOp::Neq => format!("({lhs} IS DISTINCT FROM {})", rhs()),
         FilterOp::Gt => format!("{lhs} > {}", rhs()),
         FilterOp::Gte => format!("{lhs} >= {}", rhs()),

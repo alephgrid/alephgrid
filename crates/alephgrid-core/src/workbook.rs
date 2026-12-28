@@ -67,6 +67,9 @@ pub struct Workbook {
     pub(crate) deriving: bool,
     /// Table cells that show an earlier result, with their tickets (see `recalc.rs`).
     pub(crate) waiting: crate::recalc::Waiting,
+    /// Whether a Table has a filter whose date is read otherwise than up to 0.6.0, as of the last
+    /// time the links were brought up to date (see `links.rs`).
+    pub(crate) dates_anew: bool,
     /// See [`Workbook::put_off_results`].
     pub(crate) put_off_above: Option<u64>,
     /// Results stored in a row that made others wait, without a change by anyone between.
@@ -213,7 +216,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, chained: 0, revisions_before: Default::default(), carried: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -460,10 +463,12 @@ impl Workbook {
             self.finish_step(m.op)?;
             // Results that no Table reads change no input: not a revision.
             if calculating && storage::changing_tables(&self.conn)?.is_empty() {
+                self.note_dates_read(self.txn_revision - 1)?;
                 return Ok((self.txn_revision - 1, out));
             }
             let encoded = encode(&out);
             let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
+            self.note_dates_read(rev)?;
             faults::check("commit")?;
             if let Some(stop) = &self.stop {
                 stop.check_commit()?;
@@ -2343,6 +2348,10 @@ impl Workbook {
 fn open_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     db.validate_spec(&spec)?;
     db.expect_dates(&spec, &[])?;
+    register_view(db, spec)
+}
+
+fn register_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     let entry = db.shared.register_view(spec)?;
     match db.view_info(entry.id) {
         Ok(info) => Ok(info),
@@ -2431,6 +2440,13 @@ impl Reader {
 
     pub fn open_view(&self, spec: ViewSpec) -> Result<ViewInfo> {
         open_view(&self.db(), spec)
+    }
+
+    /// [`Self::open_view`] for a view that was open before, to download it: a filter on text that
+    /// is no date any more, because the column is shown otherwise now, is not refused.
+    pub fn open_view_again(&self, spec: ViewSpec) -> Result<ViewInfo> {
+        self.db().validate_spec(&spec)?;
+        register_view(&self.db(), spec)
     }
 
     pub fn update_view(&self, id: u64, spec: ViewSpec) -> Result<ViewInfo> {

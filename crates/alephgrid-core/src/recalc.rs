@@ -157,6 +157,12 @@ impl Workbook {
         })
     }
 
+    /// Work out the pivots that [`Workbook::renew_filter_dates`] marked. Not a step of the undo log,
+    /// and a revision only when Tables read their cells.
+    pub fn calculate_pivots(&mut self) -> Result<StoredCells> {
+        self.calculated(|_| Ok(false))
+    }
+
     /// Give up on waiting cells: they show an error that says `why`.
     pub fn fail_results(&mut self, tickets: &[(u32, u64)], why: &str) -> Result<StoredCells> {
         self.calculated(|wb| {

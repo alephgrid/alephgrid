@@ -356,15 +356,17 @@ fn followers(t: &TempWb, sheet: u32, made: u32) -> (String, String) {
     (cell_text(&t.wb, sheet, 0, 9).unwrap(), cell_text(&t.wb, made, area.row + area.rows - 1, 1).unwrap().replace(',', ""))
 }
 
+/// The part of a pivot's mark that 0.6.0 made of the filter in [`followed`].
+fn mark(day: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_string(&(vec![equals("day", day)], vec![None::<String>])).unwrap().hash(&mut h);
+    format!("#{:x}", h.finish())
+}
+
 /// Leave the workbook as 0.6.0 saved it with a filter on `4/1/27`: with the results for the day
 /// in the year 4, and without a word of how the date was read.
 fn as_saved_by_0_6_0(t: &mut TempWb) {
-    use std::hash::{Hash, Hasher};
-    let mark = |day: &str| {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        serde_json::to_string(&(vec![equals("day", day)], vec![None::<String>])).unwrap().hash(&mut h);
-        format!("#{:x}", h.finish())
-    };
     let written = crate::storage::meta_get(&t.wb.conn, "pivot_written").unwrap().unwrap();
     assert!(written.contains(&mark("0004-01-27")), "the mark of a pivot whose filter reads as before is as before: {written}");
     crate::storage::meta_set(&t.wb.conn, "pivot_written", &written.replace(&mark("0004-01-27"), &mark("4/1/27"))).unwrap();
@@ -512,4 +514,109 @@ fn a_report_that_names_the_table_in_other_letters_reads_the_date_the_same() {
         let rows = t.wb.analyze(&report).unwrap().result.rows;
         assert_eq!(rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(), [json!("a")], "{table}");
     }
+}
+
+/// What the server does after it opened a workbook: nobody changes anything.
+fn settle_after_opening(t: &mut TempWb) {
+    if t.wb.renew_filter_dates().unwrap() {
+        t.wb.calculate_pivots().unwrap();
+    }
+    while let Some(results) = t.wb.reader().unwrap().waiting_results().unwrap() {
+        t.wb.store_results(results).unwrap();
+    }
+}
+
+/// Everything in `_rf_meta`.
+fn notes(t: &TempWb) -> Vec<(String, String)> {
+    let mut stmt = t.wb.conn.prepare("SELECT key, value FROM _rf_meta ORDER BY key").unwrap();
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_pivot_and_a_formula_saved_by_0_6_0_are_renewed_after_opening_without_a_change() {
+    let (mut t, sheet, made) = followed("0004-01-27");
+    // Where no filter is read otherwise, opening notes nothing.
+    t.reopen();
+    let before = notes(&t);
+    assert!(!t.wb.renew_filter_dates().unwrap());
+    assert_eq!((notes(&t), t.wb.waiting_cells()), (before, 0));
+
+    let of = |n: &str| (n.to_string(), n.to_string());
+    as_saved_by_0_6_0(&mut t);
+    let revision = t.wb.revision().unwrap();
+    assert!(t.wb.renew_filter_dates().unwrap());
+    // Until they are worked out, both say that they are old.
+    assert_eq!((t.wb.waiting_cells(), t.wb.sheet_pivots(made).unwrap()[0].stale), (1, true));
+    assert_eq!(followers(&t, sheet, made), of("3000"));
+    // Closed before that, it goes on from there.
+    t.reopen();
+    settle_after_opening(&mut t);
+    assert_eq!(followers(&t, sheet, made), of("200"));
+    assert_eq!((t.wb.waiting_cells(), t.wb.sheet_pivots(made).unwrap()[0].stale), (0, false));
+    assert_eq!(t.wb.revision().unwrap(), revision, "nobody changed the workbook");
+    // Once.
+    t.reopen();
+    let before = notes(&t);
+    assert!(!t.wb.renew_filter_dates().unwrap());
+    assert_eq!((notes(&t), t.wb.waiting_cells()), (before, 0));
+}
+
+#[test]
+fn what_0_6_0_saves_after_a_later_version_is_renewed_again() {
+    for any_change in [false, true] {
+        let (mut t, sheet, made) = followed("4/1/27");
+        let of = |n: &str| (n.to_string(), n.to_string());
+        assert_eq!(followers(&t, sheet, made), of("200"));
+        // It changes something: a revision more, its own mark and its own result.
+        let written = crate::storage::meta_get(&t.wb.conn, "pivot_written").unwrap().unwrap();
+        let now = written[written.find('#').unwrap()..].split('"').next().unwrap().to_string();
+        crate::storage::meta_set(&t.wb.conn, "pivot_written", &written.replace(&now, &mark("4/1/27"))).unwrap();
+        assert_eq!(t.wb.conn.execute("UPDATE _rf_table_cells SET num = 3000 WHERE num = 200", []).unwrap(), 1);
+        t.wb.conn.execute("UPDATE _rf_meta SET value = CAST(CAST(value AS BIGINT) + 1 AS VARCHAR) WHERE key = 'revision'", []).unwrap();
+        t.reopen();
+        if any_change {
+            t.wb.set_sheet_cells(made, &[sheet_input(30, 5, "x")]).unwrap();
+        } else {
+            assert!(t.wb.renew_filter_dates().unwrap(), "the pivot");
+            assert_eq!(t.wb.waiting_cells(), 1);
+            settle_after_opening(&mut t);
+        }
+        let saved: f64 = t.wb.conn.query_row("SELECT num FROM _rf_table_cells", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved, 200.0);
+        assert_eq!(followers(&t, sheet, made), of("200"));
+    }
+}
+
+#[test]
+fn a_not_equals_filter_on_no_day_is_known_to_keep_other_rows_than_before() {
+    let f = |text: &str| Filter { column: "day".into(), op: FilterOp::Neq, value: json!(text) };
+    for (text, anew) in [("2027-13-01", true), ("2027-02-30", true), ("13/1/27", true), ("2027-01-04", false), ("2027/1/4", false), ("", false)] {
+        assert_eq!(crate::reads::read_anew(crate::model::Kind::Date, &f(text), false), anew, "{text}");
+    }
+}
+
+#[test]
+fn midnight_in_utc_typed_into_a_column_of_days_is_that_day() {
+    let mut t = orders();
+    let v = t.wb.open_view(spec("orders")).unwrap().view_id;
+    for text in ["2027-01-04 00:00 UTC", "2027-01-04T00:00:00 utc", "2027-01-04 00:00 GMT", "2027-01-04 00:00:00 Etc/UTC"] {
+        t.wb.edit(v, &[edit(1, "day", "2020-01-01")]).unwrap();
+        t.wb.edit(v, &[edit(1, "day", text)]).unwrap();
+        assert_eq!(held(&t, "day", 1), json!("2027-01-04"), "{text}");
+    }
+    // Any other time is refused, as before.
+    assert!(t.wb.edit(v, &[edit(1, "day", "2027-01-04 14:30 UTC")]).is_err());
+}
+
+#[test]
+fn a_view_that_was_open_can_be_downloaded_after_its_column_is_shown_otherwise() {
+    let mut t = days();
+    speak(&mut t, "days", "en-GB");
+    let own = condition("day", FilterOp::Neq, json!("13/1/27"));
+    t.wb.open_view(own.clone()).unwrap();
+    speak(&mut t, "days", "en-US");
+    let r = t.wb.reader().unwrap();
+    assert!(r.open_view(own.clone()).is_err());
+    assert_eq!(r.open_view_again(own).unwrap().row_count, 7);
 }

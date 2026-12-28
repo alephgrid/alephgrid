@@ -36,11 +36,24 @@ impl WorkbookHandle {
         let waiting = self.waiting.subscribe();
         runtime.spawn(calculate(Arc::downgrade(self), waiting));
         // Also notes what was waiting when the workbook was closed.
-        if let Err(e) = self.with_engine(|wb| {
+        // Results that an older version saved wait too, where it read a filter's date otherwise.
+        match self.with_engine(|wb| {
             wb.put_off_results(Some(READ_WITHIN_CHANGE));
-            Ok(())
+            wb.renew_filter_dates()
         }) {
-            tracing::warn!(workbook = self.id.as_str(), "calculating formulas in the background: {e:#}");
+            Ok(true) => {
+                let handle = Arc::downgrade(self);
+                runtime.spawn(async move {
+                    let Some(h) = handle.upgrade() else { return };
+                    h.keep_open(true);
+                    if let Err(e) = h.calculate_pivots().await {
+                        tracing::warn!(workbook = h.id.as_str(), "calculating pivot tables after opening: {e:#}");
+                    }
+                    h.keep_open(false);
+                });
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(workbook = self.id.as_str(), "calculating formulas in the background: {e:#}"),
         }
     }
 
@@ -59,6 +72,14 @@ impl WorkbookHandle {
             }
             true
         });
+    }
+
+    async fn calculate_pivots(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.store(|wb| wb.calculate_pivots()).await?;
+        // Someone may have the sheet open already: where its pivots are can have changed.
+        let revision = self.with_reader(|r| r.revision())?;
+        let _ = self.events.send(Event::SheetChanged { sheet: None, origin: 0, revision });
+        Ok(())
     }
 
     async fn store(self: &Arc<Self>, f: impl FnOnce(&mut Workbook) -> anyhow::Result<StoredCells> + Send + 'static) -> anyhow::Result<()> {

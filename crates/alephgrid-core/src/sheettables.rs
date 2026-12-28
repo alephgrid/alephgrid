@@ -19,8 +19,8 @@ use ts_rs::TS;
 
 use crate::steps::Part;
 use crate::catalog::Materialized;
-use crate::model::{Column, RowBlock, ViewSpec};
-use crate::reads::Db;
+use crate::model::{Column, Filter, Kind, RowBlock, ViewSpec};
+use crate::reads::{read_anew, Db};
 use crate::sheets::{SheetInfo, SheetInput, Sheets, MAX_COLUMNS};
 use crate::storage;
 use crate::workbook::{Reader, Workbook};
@@ -378,6 +378,25 @@ impl PlacedTable {
     }
 }
 
+fn reads_anew(columns: &[Column], filters: &[Filter], days_first: &[bool]) -> bool {
+    filters.iter().zip(days_first).any(|(f, d)| columns.iter().any(|c| c.name == f.column && read_anew(c.kind, f, *d)))
+}
+
+/// The Tables with a filter whose date is read otherwise than up to 0.6.0. The columns are looked
+/// up only for those whose filters have such text.
+pub(crate) fn tables_read_anew(db: &Db) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for home in homes(db.conn)? {
+        let filters = &home.view.filters;
+        if filters.iter().any(|f| [Kind::Date, Kind::Datetime].iter().any(|k| read_anew(*k, f, false) || read_anew(*k, f, true)))
+            && reads_anew(&db.columns(&home.table)?, filters, &crate::reads::days_first(db.conn, &home.table, filters)?)
+        {
+            out.push(home.table);
+        }
+    }
+    Ok(out)
+}
+
 /// Every Table on a sheet; `sheets` are the visible sheets' stable ids and names.
 pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<PlacedTable>> {
     use std::hash::{Hash, Hasher};
@@ -393,7 +412,7 @@ pub(crate) fn placed_tables(db: &Db, sheets: &[(u32, String)]) -> Result<Vec<Pla
         let mut state = std::collections::hash_map::DefaultHasher::new();
         let totals = totals.remove(&home.table).unwrap_or_default();
         let days_first = crate::reads::days_first(db.conn, &home.table, &home.view.filters)?;
-        let read_anew = home.view.filters.iter().zip(&days_first).any(|(f, d)| all.iter().any(|c| c.name == f.column && crate::reads::read_anew(c, f, *d)));
+        let read_anew = reads_anew(&all, &home.view.filters, &days_first);
         (&home.table, sheet, home.column, &shown, serde_json::to_string(&home.view)?, &days_first, serde_json::to_string(&totals)?).hash(&mut state);
         out.push(PlacedTable { table: home.table, sheet: sheet.clone(), column: home.column + 1, shown, columns, view: home.view, days_first, read_anew, totals, state: state.finish() });
     }
