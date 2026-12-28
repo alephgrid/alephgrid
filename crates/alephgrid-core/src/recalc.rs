@@ -279,6 +279,46 @@ impl Workbook {
         r.addressed && r.tables.iter().any(|t| self.doubted.contains(t))
     }
 
+    /// Let grids built from calculated results that newer ones replaced be built again, and mark
+    /// the formulas that read their rows as waiting in the same step. Gives those Tables too.
+    pub fn replace_grids(&mut self) -> Result<(StoredCells, Vec<String>)> {
+        let asked = std::mem::take(&mut *self.shared().outdated.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut grids = Vec::new();
+        for table in asked.into_iter().filter(|t| self.rows_read.contains_key(t)) {
+            let entry = self.shared().table_view(&table);
+            let built = entry.mat.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.results.as_ref().map(|r| r.id));
+            // Another request, or a change, may have done it.
+            if built.is_some() && self.shared().committed_results(&table).is_some_and(|c| Some(c.id) != built) {
+                grids.push((table, entry));
+            }
+        }
+        if grids.is_empty() {
+            return Ok((StoredCells { cells: false, revision: None, waiting: self.waiting.len() }, Vec::new()));
+        }
+        let doubted = self.doubted.clone();
+        self.doubted.extend(grids.iter().map(|(t, _)| t.to_lowercase()));
+        let mut gone = Vec::new();
+        let done = self.calculated(|wb| {
+            // The marks first: no one must find the new rows beside totals of the old ones.
+            wb.sync_links()?;
+            for (_, entry) in &grids {
+                gone.push(entry.mat.lock().unwrap_or_else(|e| e.into_inner()).take());
+            }
+            crate::faults::check("replace_grids")?;
+            Ok(true)
+        });
+        if done.is_err() {
+            for ((_, entry), was) in grids.iter().zip(gone) {
+                let mut now = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
+                if now.is_none() {
+                    *now = was;
+                }
+            }
+            self.doubted = doubted;
+        }
+        Ok((done?, grids.into_iter().map(|(t, _)| t).collect()))
+    }
+
     /// Note the Tables whose grid may show other rows than their filters and sort give, when
     /// formulas read those rows. Inside the change, after the formulas are up to date.
     pub(crate) fn note_shown_rows(&mut self) -> Result<()> {

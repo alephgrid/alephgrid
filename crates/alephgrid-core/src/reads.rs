@@ -923,7 +923,15 @@ impl Db<'_> {
             None => true,
             Some(r) => self.shared.committed_results(&spec.table).is_none_or(|c| c.id == r.id),
         };
-        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && current(m)) {
+        // Not under formulas that read the rows shown: the writer does that, and marks them.
+        let held = |m: &Materialized| {
+            let held = entry.of_table && m.perm.is_some() && self.shared.rows_are_read(m);
+            if held {
+                self.shared.outdated.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.table.clone());
+            }
+            held
+        };
+        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && (current(m) || held(m))) {
             if in_order(&m.columns, &order) {
                 return Ok(m.clone());
             }

@@ -61,6 +61,27 @@ impl WorkbookHandle {
         });
     }
 
+    /// Have the writer replace grids that newer results outdated (see
+    /// [`Workbook::replace_grids`]); clients read those Tables again.
+    pub(crate) fn replace_grids_later(self: &Arc<Self>) {
+        let h = self.clone();
+        tokio::spawn(async move {
+            let events = h.events.clone();
+            let replaced = h.store(move |wb| {
+                let (done, tables) = wb.replace_grids()?;
+                let revision = wb.revision()?;
+                for table in tables {
+                    let _ = events.send(Event::TableChanged { table, origin: 0, revision });
+                }
+                Ok(done)
+            }).await;
+            if let Err(e) = replaced {
+                // The next read of the grid asks again.
+                tracing::warn!(workbook = h.id.as_str(), "building the rows of a filtered Table again: {e:#}");
+            }
+        });
+    }
+
     async fn store(self: &Arc<Self>, f: impl FnOnce(&mut Workbook) -> anyhow::Result<StoredCells> + Send + 'static) -> anyhow::Result<()> {
         let events = self.events.clone();
         let work = Work::Write(Box::new(move |wb: &mut Workbook| {

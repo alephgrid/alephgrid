@@ -30,10 +30,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a Table's column looks up a Table whose own columns read the first one, directly or through more Tables,
   an edit could leave the total at its earlier value.
 - **Totals go by the rows the grid shows, also when the grid is built again** (#287). A row that left the
-  filter stays in the grid until the filter is set again, but it also went when the Table was not looked at
-  for a while or the workbook was opened again, and the totals still counted it. Now such rows stay while
-  the workbook is open. After it is opened again they are gone, and formulas that read the shown rows of a
-  filtered or sorted Table by address are marked as waiting until they are worked out again.
+  filter stays in the grid until the filter is set again. It also went when the Table was not looked at for
+  a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
+  again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
+  address. In the other two cases they go, and those formulas are marked as waiting until they are worked
+  out again. Opening a workbook without such rows changes and calculates nothing.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background.
 

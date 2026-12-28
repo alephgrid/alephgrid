@@ -761,16 +761,20 @@ impl WorkbookHandle {
             match work {
                 Work::Write(f) => h.with_engine(f),
                 Work::Read(f) => {
-                    let mut overtaken = Vec::new();
+                    let (mut overtaken, mut outdated) = (Vec::new(), false);
                     let out = h.with_reader_slot(slot, |r| {
                         let out = f(r);
                         overtaken = r.shared().take_overtaken();
+                        outdated = r.shared().grids_are_outdated();
                         out
                     });
                     // Results this read built that a change overtook meanwhile: that change
                     // did not see them, so nobody else recalculates them.
                     if !overtaken.is_empty() {
                         h.recalculate_later(overtaken, 0, h.job_timeout.get().copied().unwrap_or(DEFAULT_JOB_TIMEOUT));
+                    }
+                    if outdated {
+                        h.replace_grids_later();
                     }
                     out
                 }

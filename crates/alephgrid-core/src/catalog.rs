@@ -17,7 +17,7 @@
 //! is a binary search over chunk counts plus one `LIMIT 1 OFFSET k` query inside one
 //! chunk. Inserts and deletes update chunk counts; nothing renumbers the table.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -75,6 +75,8 @@ pub struct Shared {
     /// The sorted or filtered Tables whose shown rows formulas in use read, as of the last
     /// change; `None` while one is being made.
     rows_read: Mutex<Option<RowsRead>>,
+    /// Tables whose grid waits for [`crate::Workbook::replace_grids`].
+    pub(crate) outdated: Mutex<BTreeSet<String>>,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -248,6 +250,7 @@ impl Shared {
             sheets_settled: Condvar::new(),
             data_at: Mutex::default(),
             rows_read: Mutex::new(Some(Default::default())),
+            outdated: Mutex::default(),
         }
     }
 
@@ -361,9 +364,16 @@ impl Shared {
 
     /// Whether a formula in use reads the rows shown as `m` has them. They cannot be shown again
     /// once the Table or its view has changed.
-    fn rows_are_read(&self, m: &Materialized) -> bool {
+    pub(crate) fn rows_are_read(&self, m: &Materialized) -> bool {
         let read = self.rows_read.lock().unwrap_or_else(|e| e.into_inner());
         read.as_ref().is_none_or(|r| r.get(&m.spec.table).is_some_and(|(gen, view)| *gen == m.gen && *view == m.spec))
+    }
+
+    /// Whether the grid of a Table was built from calculated results that newer ones replaced,
+    /// and formulas read its rows. Whoever runs reads must ask after each one, and have the
+    /// writer call [`crate::Workbook::replace_grids`]: nothing else builds those rows again.
+    pub fn grids_are_outdated(&self) -> bool {
+        !self.outdated.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Whether the rows built for a Table's own view may be others than its filters and sort

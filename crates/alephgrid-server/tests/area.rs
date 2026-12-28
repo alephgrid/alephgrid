@@ -150,3 +150,41 @@ async fn results_over_a_large_table_arrive_after_the_edit() {
     assert_eq!((&done["rows"][0][4][0], &done["stale"]), (&json!("2000000"), &Value::Null));
     server.stop().await;
 }
+
+/// A large Table filtered by a looked-up column: the change of a name takes rows out of the
+/// filter once the column is calculated again. The grid and a total of the rows it shows change
+/// together, and nobody has to edit the Table for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_and_their_total_follow_new_results_of_a_calculated_column() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("looked-up").await;
+    let mut a = server.ws(&wb).await;
+    a.ok("create_table_from_query", json!({ "name": "names", "sql": "SELECT * FROM (VALUES (0, 'keep'), (1, 'keep'), (2, 'other')) v(id, name)" })).await;
+    // Enough records for the results of its calculated columns to be stored.
+    a.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT CASE WHEN i < 2 THEN i ELSE 2 END AS kind, i + 10 AS n FROM range(210000) r(i)" })).await;
+    a.ok("add_formula_column", json!({ "table": "t", "name": "who", "formula": "=XLOOKUP([@kind],names[id],names[name])", "language": "sheet" })).await;
+    let (sheet, t) = placed(&mut a).await;
+    a.ok("table_view_set", json!({ "table": "t", "sort": [], "filters": [{ "column": "who", "op": "eq", "value": "keep" }], "base_view_rev": t["view_rev"] })).await;
+    a.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 5, "value": "=SUM(B2:B50)" }] })).await;
+    let area = json!({ "sheet": sheet, "range": { "row": 0, "column": 0, "rows": 10, "columns": 6 } });
+    let names = a.ok("open_view", json!({ "spec": { "table": "names" } })).await["view_id"].clone();
+    let read = |v: &Value| (v["tables"][0]["records"]["rows"].as_array().unwrap().len(), v["cells"]["rows"][0][5][0].clone());
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = a.ok("area_read", area.clone()).await;
+        if read(&v) == (2, json!("21")) { break; }
+        assert!(std::time::Instant::now() < limit, "before: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+
+    a.ok("edit", json!({ "view_id": names, "edits": [{ "row": 1, "column": "name", "value": "other" }] })).await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let v = a.ok("area_read", area.clone()).await;
+        if read(&v) == (1, json!("10")) { break; }
+        assert!(std::time::Instant::now() < limit, "after: {v}");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    server.stop().await;
+}

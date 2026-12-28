@@ -1459,3 +1459,61 @@ fn issue_287_a_failure_to_mark_does_not_stop_the_open() {
     settle(&mut b.t);
     b.check("after the next change");
 }
+
+/// `sales` with the name of each kind from `names`, shown where the name is `keep`. Results of
+/// calculated columns are stored, as for a large Table.
+fn by_name() -> Book {
+    let mut b = Book::new(ROWS);
+    b.t.wb.shared().set_results_min_rows(1);
+    b.t.wb.create_table_from_query("names", "SELECT * FROM (VALUES ('a', 'keep'), ('b', 'keep'), ('c', 'other')) v(id, name)").unwrap();
+    b.t.wb.add_formula_column_as("sales", "who", "=XLOOKUP([@kind],names[id],names[name])", FormulaLanguage::Sheet).unwrap();
+    b.show(where_is("who", FilterOp::Eq, json!("keep")));
+    b.enter(&["=SUM(B2:B50)"]);
+    b
+}
+
+/// New results of a calculated column take a row out of the filter without a change of the Table.
+#[test]
+fn a_total_goes_by_the_grid_when_new_results_are_stored() {
+    for put_off in [None, Some(0)] {
+        let mut b = by_name();
+        b.t.wb.put_off_results(put_off);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[217.0], "before");
+        // As the server does: the build is queued with the change, and runs beside the writer.
+        set_in(&mut b.t, "names", 1, "name", "other");
+        let ticket = b.t.wb.shared().results_queued("sales");
+        let want = b.shown_sum();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "the results are not there yet");
+        assert!(b.t.wb.reader().unwrap().recalculate("sales", Some(ticket)).unwrap());
+        let want = b.shown_sum();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], &format!("put off {put_off:?}, with the new results"));
+        // The rows of the results before stay until the writer replaces them.
+        assert_eq!(want, 217.0);
+        assert!(b.t.wb.shared().grids_are_outdated());
+        assert_eq!(b.t.wb.replace_grids().unwrap().1, ["sales"]);
+        assert!(!b.t.wb.shared().grids_are_outdated());
+        let want = b.shown_sum();
+        assert_eq!(want, 17.0);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], &format!("put off {put_off:?}, with the new rows"));
+        assert_eq!(b.t.wb.replace_grids().unwrap().1, [""; 0], "once is enough");
+    }
+}
+
+/// A replacement that fails leaves the grid and the total as they were, and is asked for again.
+#[test]
+fn a_grid_that_cannot_be_replaced_keeps_its_rows() {
+    let mut b = by_name();
+    set_in(&mut b.t, "names", 1, "name", "other");
+    settle(&mut b.t);
+    b.t.wb.recalculate("sales").unwrap();
+    assert_eq!(b.shown_sum(), 217.0);
+    crate::faults::fail_next("replace_grids");
+    b.t.wb.replace_grids().unwrap_err();
+    crate::faults::reset();
+    let want = b.shown_sum();
+    assert_eq!(want, 217.0);
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "it failed");
+    assert_eq!(b.t.wb.replace_grids().unwrap().1, ["sales"]);
+    let want = b.shown_sum();
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "asked again");
+}
