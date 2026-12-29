@@ -19,6 +19,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   `"exact": false`. The pages of `fetch_result`, the receipt and the ledger entry carry the list too.
   Before, the answer gave the earlier value and called itself exact. A read with no waiting cell is
   answered as before. (#292)
+- An area read lists the cells that still wait for a new result, as the grid does (`cells.stale` in
+  `area_read`). The picture of a workbook on the home screen leaves such a cell empty. Before, both
+  gave the earlier value and said nothing. Copying in the browser does not use the list yet. (#291)
 
 ## 0.6.0 - 2026-12-27
 

@@ -670,6 +670,8 @@ async fn the_waiting_cells_are_listed_as_sheet_fetch_lists_them() {
             assert_eq!((&kept["handle"], &kept["stale"]), (&answer["handle"], &cells), "{tool} {range}: {kept}");
         }
     }
+    let answer = ws.ok("area_read", area(p.report, 0, 0, 4, 4)).await;
+    assert_eq!(answer["cells"]["stale"], json!([[0, 1], [2, 1]]), "{answer}");
     drop(held);
     server.stop().await;
 }

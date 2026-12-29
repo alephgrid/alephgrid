@@ -463,7 +463,8 @@ session as results arrive. A later change of the same cell replaces the earlier 
 read nobody waits for is stopped. When a result cannot be worked out, the cell shows an error
 with the reason. Waiting cells are noted in the file, so a workbook that was closed goes on when
 it is opened. Exports, agents and saved results that read a waiting cell get its last result;
-`sheet_fetch` lists such cells as `stale`.
+`sheet_fetch` lists such cells as `stale`,
+and so do `area_read` (in `cells`) and an agent's `read_sheet` and `read_range`.
 
 A new value can change sheet cells that table formulas read, so recalculation runs in rounds
 until nothing changes (bounded by the number of table cells). If a step inside the change fails,

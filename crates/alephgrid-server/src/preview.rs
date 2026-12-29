@@ -85,6 +85,11 @@ fn read(r: &Reader) -> Result<Option<WorkbookPreview>> {
         for (j, cell) in row.into_iter().enumerate() {
             let Some(cell) = cell else { continue };
             let (row, column) = (area.cells.row_start as u64 + i as u64, area.cells.column_start + j as u32);
+            // The picture has no mark for a cell that waits for a new result: rather than its
+            // earlier value it shows nothing.
+            if area.cells.stale.iter().any(|(r, c)| *r as u64 == row && *c == column) {
+                continue;
+            }
             let style = area.cells.styles.iter().find(|s| s.row as u64 == row && s.column == column).map(|s| s.style.clone());
             put(row, column, PreviewCell { value: short(Value::String(cell.0)), kind: None, head: false, align: Some(cell.1), style });
         }
