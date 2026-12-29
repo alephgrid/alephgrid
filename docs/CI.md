@@ -260,6 +260,7 @@ Minutes; a job on several machines counts from its start to the end of its last 
 | the longest browser file in four parts | 372 | 22.4 | 7.9 | 8.1 | 1.8 | 13.1 |
 | the server binary in a job of its own | 374 | 16.6 | 7.8 | 8.2 | 1.9 | 11.2 |
 | the same, with the documentation tests and the stricter checks | 378 | 16.9 | 8.1 | 8.1 | 1.9 | 11.4 |
+| browser shares from the minutes kept in the repository; first run of a new branch | 396 | 18.4 | 8.3 | 9.4 | 1.9 | 11.2 |
 
 In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`.
 
@@ -268,8 +269,8 @@ The smaller scopes, one run each, on 29 December 2026:
 | Scope | Pipeline | What ran | Minutes |
 |---|---|---|---|
 | `docs` | 383 | `repo-checks` only | 0.4 |
-| `web` | 385 | no Rust tests, no clippy | `server-binary` 2.5, `e2e-chromium` about 23 |
-| `server` | 387 | everything but the engine's own tests | `rust-test` 4.5, `e2e-chromium` about 23 |
+| `web` | 385 | no Rust tests, no clippy | `server-binary` 2.5, `e2e-chromium` 23.2 |
+| `server` | 387 | everything but the engine's own tests | `rust-test` 4.5, `e2e-chromium` 23.3 |
 
 `e2e-chromium` took twice as long in 385 and 387 as in 378. Up to then CircleCI split the files by
 its own record of earlier times, which it keeps for each branch. A new branch has none, so it split
@@ -286,7 +287,7 @@ tier:
 
 | Tier | Implemented | Executed on CircleCI |
 |---|---|---|
-| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). The scopes `docs` (383), `web` (385) and `server` (387) passed too; 385 and 387 showed the uneven split on new branches. Not yet with the split by `web/e2e/minutes.json` |
+| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). The scopes `docs` (383), `web` (385) and `server` (387) passed too; 385 and 387 showed the uneven split on new branches. The split by `web/e2e/minutes.json` passed as the first run of a new branch (pipeline 396: six browser machines with 9.2 to 9.7 minutes of tests each) |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
