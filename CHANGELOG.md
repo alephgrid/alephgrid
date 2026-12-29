@@ -104,13 +104,6 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   change waits for you. You set the address and the key in Claude Code, not in a file. See
   plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
 
-### New: a plugin for agents
-
-- **A plugin for Claude Code** connects your own Alephgrid and the public documentation server, and adds
-  a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
-  change waits for you. You set the address and the key in Claude Code, not in a file. See
-  plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
-
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
