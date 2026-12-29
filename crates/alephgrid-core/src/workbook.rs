@@ -529,7 +529,10 @@ impl Workbook {
         match result {
             Ok(out) => {
                 self.apply_after_commit();
-                self.doubts_settled();
+                // Marking follows no formula: what waits in memory only is for the next change.
+                if !marking {
+                    self.doubts_settled();
+                }
                 self.shared.set_rows_read(Some(self.rows_read.clone()));
                 let carried = std::mem::take(&mut self.carried);
                 self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
