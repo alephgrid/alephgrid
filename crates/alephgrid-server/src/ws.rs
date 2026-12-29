@@ -1673,10 +1673,11 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         }
         Op::SheetSet { sheet, inputs, heights, layout, reads } => {
             expect_layout(wb, sheet, layout)?;
-            wb.check_sheet_inputs(sheet, &inputs)?;
             if reads.is_empty() {
+                wb.check_sheet_inputs(sheet, &inputs)?;
                 wb.set_sheet_cells_with(sheet, &inputs, &heights)?;
             } else {
+                wb.check_sheet_results(sheet, &inputs)?;
                 wb.set_sheet_cells_from(sheet, &inputs, &heights, &reads)?;
             }
             (json!(wb.sheets().info(sheet)?), sheet_changed(sheet))
@@ -1796,7 +1797,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         Op::SheetLinkSet { sheet, row, column, target, text } => {
             wb.refuse_area_over_tables(sheet, column, 1, "linking a cell")?;
             if let Some(value) = &text {
-                wb.check_sheet_inputs(sheet, &[SheetInput { row, column, value: value.clone(), base: None }])?;
+                wb.check_sheet_results(sheet, &[SheetInput { row, column, value: value.clone(), base: None }])?;
             }
             wb.with_sheets(|s| s.set_cell_link(sheet, row, column, &target, text.as_deref()))?;
             (Value::Null, sheet_changed(sheet))
@@ -1969,7 +1970,7 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
             let values: Vec<alephgrid_core::SheetInput> = cells.iter().enumerate()
                 .flat_map(|(r, line)| line.iter().enumerate().map(move |(c, p)| alephgrid_core::SheetInput { row: row.saturating_add(r as u32), column: column.saturating_add(c as u32), value: p.value.clone(), base: None }))
                 .collect();
-            wb.check_sheet_inputs(sheet, &values)?;
+            wb.check_sheet_results(sheet, &values)?;
             wb.check_sheet_inputs(sheet, &formulas)?;
             wb.refuse_area_over_tables(sheet, column, width, "this summary")?;
             let area = wb.with_sheets(|s| {
@@ -2131,15 +2132,10 @@ fn write(wb: &mut Workbook, op: Op, ctx: &Ctx) -> Result<(Value, Option<Event>)>
         Op::SheetPasteCells { sheet, row, column, cells, mode, layout, label, mask, source, shape, reads } => {
             expect_layout(wb, sheet, layout)?;
             // Allowed values are checked for what is written (nothing, for formats only).
-            if mode != alephgrid_core::PasteMode::Formats {
-                let inputs: Vec<alephgrid_core::SheetInput> = cells.iter().enumerate()
-                    .flat_map(|(r, line)| line.iter().enumerate().map(move |(c, p)| alephgrid_core::SheetInput { row: row + r as u32, column: column + c as u32, value: p.value.clone(), base: None }))
-                    .collect();
-                wb.check_sheet_inputs(sheet, &inputs)?;
-            }
+            wb.check_pasted_cells(sheet, (row, column), &cells, mode)?;
             let width = cells.iter().map(Vec::len).max().unwrap_or(0) as u32;
             wb.refuse_area_over_tables(sheet, column, width, "this paste")?;
-            let area = wb.with_sheets(|s| s.paste_shaped(sheet, (row, column), &cells, mode, &shape.unwrap_or_default()))?;
+            let area = wb.paste_cells(sheet, (row, column), &cells, mode, &shape.unwrap_or_default())?;
             // Values copied from labelled table columns keep their label here (sheetlabels.rs).
             if let (Some(label), true) = (label.filter(|l| *l > alephgrid_core::Label::Internal), mode != alephgrid_core::PasteMode::Formats) {
                 let to = wb.sheets().name_of(sheet)?;

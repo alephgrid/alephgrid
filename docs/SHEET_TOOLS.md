@@ -68,11 +68,14 @@ end of the formula bar, or Ctrl+Shift+U, opens the bar for long text and formula
 
 Type `14:30`, `2:30 pm` or `14:30:15`, with a date before it if you like. The cell holds a time you can
 calculate with, shown the way you typed it. To keep the text, start with an apostrophe: `'14:30`.
+In a cell whose format counts hours, such as `[h]:mm`, a time may have more than 24 of them: `26:24`.
 
 A date such as `4/1/27` is read month first, as 1 April 2027. In a cell whose date format has the day
 first, such as `d/m/yy`, it is read day first, as 4 January. `2027-01-04` is the same date everywhere.
 A Table's column of dates reads them the same way: day first if the language of the column (*Column
 formats*) shows them so. It refuses text that is no date.
+
+In a cell with the format Text, what you type stays text: `007`, `15%`, `4/1/27`. Only `=` begins a formula.
 
 ## Insert and delete cells
 
@@ -273,7 +276,9 @@ number of characters.
 
 - **Where:** *Data → Split text to columns…*. The dialog shows the first rows as they will be.
 - **In ordinary cells** the first part stays in place, and the others go to the right. If filled cells
-  are in the way, you have to allow writing over them.
+  are in the way, you have to allow writing over them. A part with zeros at its start, such as `014`, stays
+  text, and so does every part that lands in a cell with the format Text. Other numbers and dates become
+  values.
 - **In a Table** the column stays. Calculated columns hold the parts, so rows you add later are
   split too.
 

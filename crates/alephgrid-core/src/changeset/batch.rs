@@ -234,6 +234,19 @@ impl SheetEffect {
     }
 }
 
+/// What a cell holds: its input, whether anything is there, and its [`number_apart`].
+type CellNow = (String, bool, Option<f64>);
+
+/// The number in a cell whose editor shows `input`, when that text gives another one, or none,
+/// in a cell without a format.
+fn number_apart(sheets: &crate::sheets::Sheets, index: u32, row: u32, column: u32, input: &str) -> Result<Option<f64>> {
+    if input.is_empty() || input.starts_with(['=', '\'']) {
+        return Ok(None);
+    }
+    let plain = crate::sheetrules::typed_number(input, false);
+    Ok(sheets.held(index, row, column)?.number().filter(|n| plain.is_none_or(|p| (p - n).abs() > n.abs() * 1e-12)))
+}
+
 /// Cells of a deleted block, so ordered that the first few come from different columns and
 /// different rows: the first cell of the first column, the second of the second, and so on.
 fn spread(cells: &[(u32, u32, String)]) -> Vec<&(u32, u32, String)> {
@@ -626,29 +639,35 @@ impl Workbook {
         Ok(())
     }
 
-    /// What ordinary cells hold: their input, and whether anything is there (a result spilled
-    /// from another cell counts).
-    fn cells_now(&self, index: u32, at: &[(u32, u32)]) -> Result<Vec<(String, bool)>> {
+    /// What ordinary cells hold: their input, whether anything is there (a result spilled
+    /// from another cell counts), and their [`number_apart`].
+    fn cells_now(&self, index: u32, at: &[(u32, u32)]) -> Result<Vec<CellNow>> {
         let sheets = self.sheets();
         at.iter()
             .map(|(r, c)| {
                 let d = sheets.cell_detail(index, *r, *c)?;
                 let filled = !d.input.is_empty() || !d.display.is_empty();
-                Ok((d.input, filled))
+                let apart = number_apart(&sheets, index, *r, *c, &d.input)?;
+                Ok((d.input, filled, apart))
             })
             .collect()
     }
 
     /// Count what became of ordinary cells that held `before`.
-    fn tally_cells(&self, index: u32, name: &str, at: &[(u32, u32)], before: &[(String, bool)], t: &mut Tally) -> Result<()> {
+    fn tally_cells(&self, index: u32, name: &str, at: &[(u32, u32)], before: &[CellNow], t: &mut Tally) -> Result<()> {
         let after = self.cells_now(index, at)?;
-        for (((r, c), (was, filled)), (now, _)) in at.iter().zip(before).zip(&after) {
-            if was != now {
+        for (((r, c), (was, filled, had)), (now, _, has)) in at.iter().zip(before).zip(&after) {
+            // The editor does not always say what is in the cell: `26:24` is a text, or 1.1 where
+            // hours are counted, and `4/1/27` is one of two days.
+            if was != now || had != has {
                 t.effect.cells += 1;
                 t.effect.overwritten += *filled as u64;
                 t.effect.sample(name, *r as u64, *c, was, now);
             }
             t.part(("cell", name, r, c, was, now))?;
+            if let Some(n) = has {
+                t.part(("number", name, r, c, n.to_string()))?;
+            }
         }
         t.effect.place(name, around(at.iter().map(|(r, c)| (*r as u64, *c))));
         Ok(())
@@ -979,7 +998,7 @@ impl Workbook {
         let at: Vec<(u32, u32)> = (row..row + height).flat_map(|r| (column..column + width).map(move |c| (r, c))).collect();
         let before = self.cells_now(index, &at)?;
         let inputs: Vec<SheetInput> = cells.iter().enumerate().flat_map(|(r, line)| line.iter().enumerate().map(move |(c, p)| SheetInput { row: row + r as u32, column: column + c as u32, value: p.value.clone(), base: None })).collect();
-        self.check_sheet_inputs(index, &inputs)?;
+        self.check_sheet_results(index, &inputs)?;
         let formulas = self.summary_formulas(source, &table, &body, total, &area)?;
         let has_total = total.is_some();
         self.with_sheets(|s| {
