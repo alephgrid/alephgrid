@@ -170,8 +170,9 @@ fn keys(v: &Value) -> Vec<&str> {
 // ------------------------------------------------------------------ #292: what an agent reads
 
 /// The case of the issue, with the server's own limits: one record of a large Table changes, and
-/// more formulas read it than are adjusted at once. The rest keep their earlier value for a while.
-/// Which formulas those are is not fixed, so every cell is checked.
+/// many formulas ask for a largest value in it. An edit does not adjust those as it adjusts sums, so
+/// they keep their earlier value for a while. How many of them wait is not fixed, so every cell is
+/// checked.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_reads_no_earlier_value_as_exact_beside_many_formulas() {
     let dir = tempfile::tempdir().unwrap();
@@ -181,10 +182,10 @@ async fn an_agent_reads_no_earlier_value_as_exact_beside_many_formulas() {
     ws.ok("create_table_from_query", json!({ "name": "sales", "sql": "SELECT i AS n, 1 AS amount FROM range(40000) r(i)" })).await;
     ws.ok("sheet_create", json!({ "name": "Report" })).await;
     let p = places(&mut ws).await;
-    // 200 formulas in A1:D50. The one with limit K adds up the amounts of n = 0 to K: K + 1.
+    // 200 formulas in A1:D50. The one with limit K adds K to the largest amount of n = 0 to K: K + 1.
     let limit = |row: u32, column: u32| 1000 + row * 4 + column;
     let places: Vec<(u32, u32)> = (0..50).flat_map(|r| (0..4).map(move |c| (r, c))).collect();
-    let inputs: Vec<Value> = places.iter().map(|(r, c)| json!({ "row": r, "column": c, "value": format!("=SUMIFS(sales[amount],sales[n],\"<={}\")", limit(*r, *c)) })).collect();
+    let inputs: Vec<Value> = places.iter().map(|(r, c)| json!({ "row": r, "column": c, "value": format!("={0}+MAXIFS(sales[amount],sales[n],\"<={0}\")", limit(*r, *c)) })).collect();
     ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": inputs })).await;
     settled(&mut ws, p.report).await;
     let mut mcp = agent(&server, &wb).await;
@@ -192,7 +193,7 @@ async fn an_agent_reads_no_earlier_value_as_exact_beside_many_formulas() {
     let before = mcp.tool("read_sheet", args.clone()).await;
     assert_eq!((&before["rows"][0][0], &before["rows"][49][3], &before["exact"]), (&json!("1001"), &json!("1200"), &json!(true)), "{before}");
 
-    // The amount of n = 0 goes from 1 to 1001: every sum grows by 1000.
+    // The amount of n = 0 goes from 1 to 1001: every result grows by 1000.
     let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "1001", false).await);
     assert!(!stale(&mut ws, p.report, 50, 4).await.is_empty(), "some of the 200 formulas wait");
     let answer = mcp.read(&mut held, "read_sheet", args).await;
