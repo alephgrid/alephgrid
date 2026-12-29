@@ -21,11 +21,36 @@ pub(crate) enum Series {
     Names(&'static [&'static str], usize, usize, Case),
     /// Dates that share their day of the month: first month, day, step in months.
     Months(i64, u32, i64),
+    /// Numbers written in cells of text, as many places after the point as `places`: first, step,
+    /// places, whether zeros at the end stay, digits before the point at least.
+    Written { first: i128, step: i128, places: usize, zeros: bool, width: usize },
     /// The source cells again, in turn.
     Repeat,
 }
 
 impl Series {
+    /// The series that `texts` start in cells with the format Text; `None` when they go on as text
+    /// does in other cells. One that reads as a value elsewhere repeats, and numbers of one step
+    /// continue as they are written.
+    pub(crate) fn of_written(texts: &[&str]) -> Option<Series> {
+        if let [one] = texts {
+            // A date with the day first is one too, and so is a time of more than 24 hours.
+            let number = |t: &str| [false, true].iter().any(|day_first| crate::sheetrules::typed_number(t, *day_first).is_some()) || super::times::counted_in(t, "[h]:mm").is_some();
+            let value = |t: &str| super::is_truth_value(t) || t.bytes().any(|b| b.is_ascii_digit()) && number(t);
+            return (value(one) || one.strip_prefix('+').is_some_and(value)).then_some(Series::Repeat);
+        }
+        let parts: Vec<(&str, &str)> = texts.iter().map(|t| written_number(t)).collect::<Option<_>>()?;
+        let places = parts.iter().map(|(_, after)| after.len()).max()?;
+        let numbers: Vec<i128> = parts.iter().map(|(before, after)| format!("{before}{after:0<places$}").parse().ok()).collect::<Option<_>>()?;
+        let step = numbers.get(1)? - numbers[0];
+        if step == 0 || numbers.windows(2).any(|w| w[1] - w[0] != step) {
+            return None;
+        }
+        let same = |len: fn(&(&str, &str)) -> usize| parts.iter().all(|p| len(p) == len(&parts[0]));
+        let padded = places == 0 && same(|p| p.0.len()) && parts.iter().any(|p| p.0.starts_with('0'));
+        Some(Series::Written { first: numbers[0], step, places, zeros: same(|p| p.1.len()), width: if padded { parts[0].0.len() } else { 1 } })
+    }
+
     /// The series `cells` start; `dates`: their numbers are dates.
     pub(crate) fn of(cells: &[SeriesCell], dates: bool) -> Series {
         let numbers: Option<Vec<f64>> = cells.iter().map(|c| c.number).collect();
@@ -89,6 +114,13 @@ impl Series {
                 let month = first + step * k;
                 let (y, m) = (month.div_euclid(12), month.rem_euclid(12) as u32 + 1);
                 (format!("{}", serial_from_civil(y, m, (*day).min(days_in_month(y, m)))), false)
+            }
+            Series::Written { first, step, places, zeros, width } => {
+                let n = first + step * i128::from(k);
+                let digits = format!("{:0least$}", n.unsigned_abs(), least = places + width);
+                let (before, after) = digits.split_at(digits.len() - places);
+                let after = if *zeros { after } else { after.trim_end_matches('0') };
+                (format!("{}{before}{}{after}", if n < 0 { "-" } else { "" }, if after.is_empty() { "" } else { "." }), true)
             }
             Series::Repeat => return None,
         })
@@ -199,6 +231,15 @@ fn trailing_number(text: &str) -> Option<(String, u64, usize)> {
     }
     let (prefix, number) = text.split_at(text.len() - digits);
     Some((prefix.to_string(), number.parse().ok()?, digits))
+}
+
+/// `-1.50` → (`-1`, `50`): a number written with digits alone, the parts before and after the point.
+/// At most 30 digits, which are counted exactly.
+fn written_number(text: &str) -> Option<(&str, &str)> {
+    let (before, after) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    let whole = before.strip_prefix('-').unwrap_or(before);
+    (!whole.is_empty() && digits(whole) && digits(after) && !text.ends_with('.') && text.len() <= 30).then_some((before, after))
 }
 
 /// A series value as typed input: whole numbers without a decimal point, others to 12

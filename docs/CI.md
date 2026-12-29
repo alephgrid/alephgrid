@@ -66,17 +66,30 @@ cargo-nextest does not run documentation tests, so `rust-build` runs them with
 
 The long nightly jobs still use `cargo test`.
 
-**Browser tests.** CircleCI splits the spec files over the machines by the time each file took in
-earlier runs of the job, so that every machine is busy for about as long. It finds the times by the
-file's name below `web/e2e` (`journey.spec.ts`), which stands as `classname` in the test report. The
-first run on a new branch may have no times yet. It then splits the files by name, which is slower
-but runs the same tests.
+**Browser tests.** `tools/e2e_shares.py` splits the spec files over the machines, so that every
+machine is busy for about as long. It reads how many minutes each file took from
+[web/e2e/minutes.json](../web/e2e/minutes.json). It takes the longest file first and gives it to the
+machine with the least so far. Every machine works out the same split by itself and runs its own
+share. The split depends only on the commit, so it is the same on a new branch as on an old one.
 
-`entries.spec.ts` is too long for one machine, so it runs in four parts. The splitter treats each
-part as a file of its own, with a time of its own (`entries.spec.ts:part-1-of-4`). `PARTS` in
+`entries.spec.ts` is too long for one machine, so it runs in four parts. Each part counts as a file
+of its own, with minutes of its own (`entries.spec.ts:part-1-of-4`). `PARTS` in
 `tools/e2e_shares.py` names such files. **Only a file whose tests need nothing from one another may
-stand there**: each part starts its own server. After the number of parts changes, one run has no
-times for them.
+stand there**: each part starts its own server.
+
+A file without minutes never breaks a run. It counts with the median of all files, and the log names
+it. When a file is cut into another number of parts, its earlier minutes are spread over them. But a
+`minutes.json` that is missing or not valid stops every browser machine before any test.
+Firefox and WebKit have no minutes of their own yet, so they use those of Chromium.
+
+*To refresh the minutes:* do it when the machines drift apart, or after adding a slow file or changing
+`PARTS`. The log of the job `e2e-shares` prints the minutes of every machine. In a green run the
+job's *Artifacts* tab has a file `minutes.json`: the whole file, with the minutes of that run. Put it
+in place of `web/e2e/minutes.json` and commit it. It has two decimals, where the first version in the
+repository has one. A commit of this file alone gets the scope `web`, so `tools/ci.sh check` then runs
+the browser tests with the new split. A nightly run also records Firefox and WebKit; a run of the
+pr tier keeps what the file says about them. `python3 tools/e2e_shares.py split 6` prints the split
+for six machines.
 
 `tools/e2e_shares.py` checks that every browser test runs exactly once:
 
@@ -99,14 +112,16 @@ Read the line they print:
   product. The lines below it name the tests. Look for one of these causes:
   * A test's title changes between the listing and the run, for example because it holds a time or a
     random number. Give it a fixed title.
-  * Somebody used *Rerun failed tests*. It gives the machines only some of the files. Use *Rerun
-    workflow from failed* instead.
+  * The machines did not work out the same split. They must all run the same commit.
   * The test program stopped before its end, so its report is missing or short. The step of the
     tests says why.
 * Tests of a file in `PARTS` that fail in CI, but pass when the whole file runs, can depend on each
   other. Make them independent, or take the file out of `PARTS`.
 
-To repeat a run, always use *Rerun workflow from failed*.
+To repeat a run, use *Rerun workflow from failed*. It runs the failed job again on all of its
+machines, each with the same share as before. *Rerun failed tests* is not for these jobs: it needs
+CircleCI's own splitter, which they do not use. A machine always runs its whole share, whichever way
+it was started.
 
 **Caches.** The cargo cache holds the registry and the compiled dependencies, by `Cargo.lock` and
 `rust-toolchain.toml`. DuckDB's long C++ build so happens once per dependency change. Our own
@@ -248,9 +263,22 @@ Minutes; a job on several machines counts from its start to the end of its last 
 | the longest browser file in four parts | 372 | 22.4 | 7.9 | 8.1 | 1.8 | 13.1 |
 | the server binary in a job of its own | 374 | 16.6 | 7.8 | 8.2 | 1.9 | 11.2 |
 | the same, with the documentation tests and the stricter checks | 378 | 16.9 | 8.1 | 8.1 | 1.9 | 11.4 |
+| browser shares from the minutes kept in the repository; first run of a new branch | 396 | 18.4 | 8.3 | 9.4 | 1.9 | 11.2 |
 
-In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`. The scopes `server`, `web`
-and `docs` are still to be measured.
+In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`.
+
+The smaller scopes, one run each, on 29 December 2026:
+
+| Scope | Pipeline | What ran | Minutes |
+|---|---|---|---|
+| `docs` | 383 | `repo-checks` only | 0.4 |
+| `web` | 385 | no Rust tests, no clippy | `server-binary` 2.5, `e2e-chromium` 23.2 |
+| `server` | 387 | everything but the engine's own tests | `rust-test` 4.5, `e2e-chromium` 23.3 |
+
+`e2e-chromium` took twice as long in 385 and 387 as in 378. Up to then CircleCI split the files by
+its own record of earlier times, which it keeps for each branch. A new branch has none, so it split
+them by name, and one machine had 22 minutes of tests while another had 4. A whole check then
+took about 27 minutes. That is why the minutes now stand in the repository.
 
 Use **check** for pull requests, and **nightly** (or the schedule) after changes to storage,
 collaboration or recovery. The release tier repeats the nightly checks on the tagged commit.
@@ -262,7 +290,7 @@ tier:
 
 | Tier | Implemented | Executed on CircleCI |
 |---|---|---|
-| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). Not yet with the scopes `server`, `web` and `docs` |
+| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). The scopes `docs` (383), `web` (385) and `server` (387) passed too; 385 and 387 showed the uneven split on new branches. The split by `web/e2e/minutes.json` passed as the first run of a new branch (pipeline 396: six browser machines with 9.2 to 9.7 minutes of tests each) |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 

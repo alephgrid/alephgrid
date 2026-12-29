@@ -243,8 +243,8 @@ impl Workbook {
         let all: SheetScenarios = self.thing(sheet)?;
         let s = &all.scenarios[named(&all.scenarios, name)?];
         let inputs: Vec<SheetInput> = s.cells.iter().map(|c| input(c.row, c.column, c.value.clone())).collect();
-        self.check_sheet_inputs(sheet, &inputs)?;
-        self.set_sheet_cells(sheet, &inputs)
+        self.check_sheet_results(sheet, &inputs)?;
+        self.set_sheet_results(sheet, &inputs, &[])
     }
 
     /// Compare the result cells under every scenario on a new sheet. The numbers are those of
