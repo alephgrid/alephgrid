@@ -277,7 +277,8 @@ number of characters.
 - **Where:** *Data → Split text to columns…*. The dialog shows the first rows as they will be.
 - **In ordinary cells** the first part stays in place, and the others go to the right. If filled cells
   are in the way, you have to allow writing over them. A part with zeros at its start, such as `014`, stays
-  text. Other numbers and dates become values.
+  text, and so does every part that lands in a cell with the format Text. Other numbers and dates become
+  values.
 - **In a Table** the column stays. Calculated columns hold the parts, so rows you add later are
   split too.
 

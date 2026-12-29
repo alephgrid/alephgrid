@@ -144,3 +144,49 @@ fn the_preview_of_a_split_date_shows_what_is_written() {
         }
     }
 }
+
+/// A part that lands in a cell with the format Text is the text it was, as typing it there gives.
+#[test]
+fn parts_in_text_cells_stay_text() {
+    let mut wrong = Vec::new();
+    for part in ["2026", "0.50", "15%", "4/1/27", "2026-12-01", "14:30", "1e5", "TRUE", "$5", "-5", "+91 98", "+A1", "=1+1", "'90s", "#N/A", "014", "word", "12345678901234567890"] {
+        let mut wb = sheet(&[&format!("x;y;{part}")], "@");
+        let preview = split(&mut wb, 1, &at(";")).remove(0);
+        let now = (holds(&wb, 1, 2), shows(&wb, 1, 2), wb.sheets().number_format(0, 1, 2).unwrap());
+        if now != (format!("text:{part}"), part.to_string(), "@".to_string()) || preview[2] != part {
+            wrong.push(format!("{part}: {now:?}, the preview shows {:?}", preview[2]));
+        }
+        wb.undo_step(None, false).unwrap().unwrap();
+        assert_eq!((holds(&wb, 1, 0), holds(&wb, 1, 2)), (format!("text:x;y;{part}"), String::new()), "{part}: one step back");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The first part stays in the cell that is split; what a date is split into goes the same way.
+#[test]
+fn the_first_part_and_the_parts_of_a_date_stay_text_in_text_cells() {
+    let format = |wb: &mut Workbook, column: u32, code: &str| {
+        let area = CellArea { row: 1, column, rows: 1, columns: 1 };
+        wb.with_sheets(|s| s.set_style(0, area, &StylePatch { num_fmt: Some(code.into()), ..Default::default() })).unwrap();
+    };
+    let mut wb = sheet(&["2026;15%"], "general");
+    format(&mut wb, 0, "@");
+    split(&mut wb, 1, &at(";"));
+    assert_eq!((holds(&wb, 1, 0), holds(&wb, 1, 1)), ("text:2026".into(), "#0.15".into()));
+    // 4 January at noon, in a date format of its own.
+    let mut wb = sheet(&["46391.5"], "@");
+    format(&mut wb, 0, "d/m/yy hh:mm");
+    format(&mut wb, 1, "@");
+    let preview = split(&mut wb, 1, &at(" ")).remove(0);
+    assert_eq!((holds(&wb, 1, 0), holds(&wb, 1, 1), preview), ("#46391".into(), "text:12:00".into(), vec!["4/1/27 00:00".to_string(), "12:00".to_string()]));
+}
+
+/// A checkbox takes TRUE and FALSE whatever its format is, as it does when they are typed.
+#[test]
+fn a_part_for_a_checkbox_in_a_text_cell_is_true_or_false() {
+    let mut wb = sheet(&["x;y;TRUE"], "@");
+    wb.set_checkboxes(0, CellArea { row: 1, column: 2, rows: 1, columns: 1 }, true).unwrap();
+    let place = SplitPlace::Cells { sheet: 0, area: CellArea { row: 1, column: 0, rows: 1, columns: 1 }, header: false };
+    wb.split_column(&place, &at(";"), true, None).unwrap();
+    assert_eq!(holds(&wb, 1, 2), "true");
+}

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::sheetlabels::Along;
-use crate::sheets::{CellArea, SheetInput, Sheets, MAX_COLUMNS};
+use crate::sheets::{is_truth_value, CellArea, SheetInput, Sheets, MAX_COLUMNS, TEXT_FORMAT};
 use crate::workbook::Workbook;
 use crate::sql::{ident, lit};
 use crate::{FormulaLanguage, Reader};
@@ -266,8 +266,8 @@ impl Sheets {
     }
 
     /// What a split into `rows` writes: the rows whose first cell loses its date format before that,
-    /// and the values.
-    fn split_inputs(&self, sheet: u32, area: &CellArea, rows: &[Vec<String>], parts: usize) -> Result<(Vec<u32>, Vec<SheetInput>)> {
+    /// and the values. `boxes`: where the checkboxes are, which take TRUE and FALSE in any format.
+    fn split_inputs(&self, sheet: u32, area: &CellArea, rows: &[Vec<String>], parts: usize, boxes: &[CellArea]) -> Result<(Vec<u32>, Vec<SheetInput>)> {
         let (mut plain, mut inputs) = (Vec::new(), Vec::new());
         for (r, row) in rows.iter().zip(area.row..).filter(|(r, _)| !r.is_empty()) {
             let is_day = self.day_in(sheet, row, area.column).is_some();
@@ -285,24 +285,28 @@ impl Sheets {
                 date = day.map(|day| (code, day.format("%Y-%m-%d").to_string()));
             }
             for j in usize::from(whole)..parts {
+                let column = area.column + j as u32;
                 let v = r.get(j).cloned().unwrap_or_default();
                 let v = match &date {
-                    Some((code, day)) if !v.contains(':') && crate::sheets::times::date_in(&v, code).is_some() => day.clone(),
+                    Some((code, day)) if !v.contains(':') && crate::sheets::times::date_in(&v, code).is_some() && self.number_format(sheet, row, column)? != TEXT_FORMAT => day.clone(),
                     _ => v,
                 };
                 // A part is a value, never a formula, and one with zeros at its start is a code.
-                let value = if v.starts_with(['=', '\'']) || leading_zeros(&v) { format!("'{v}") } else { v };
-                inputs.push(SheetInput { row, column: area.column + j as u32, value, base: None });
+                let marked = v.starts_with(['=', '\'']) || leading_zeros(&v);
+                let boxed = is_truth_value(&v) && boxes.iter().any(|a| crate::sheetrules::inside(a, row, column));
+                let input = SheetInput { row, column, value: if marked { format!("'{v}") } else { v }, base: None };
+                // In a cell with the format Text it stays text, as if it was typed there.
+                inputs.push(if marked || boxed { input } else { self.kept_as_text(sheet, &[input]).into_owned().remove(0) });
             }
         }
         Ok((plain, inputs))
     }
 
     /// The first rows that a split makes, as their cells will show them.
-    fn split_shown(&self, sheet: u32, area: &CellArea, mut rows: Vec<Vec<String>>, parts: usize) -> Result<Vec<Vec<String>>> {
+    fn split_shown(&self, sheet: u32, area: &CellArea, mut rows: Vec<Vec<String>>, parts: usize, boxes: &[CellArea]) -> Result<Vec<Vec<String>>> {
         let seen: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| !r.is_empty()).map(|(i, _)| i).take(SAMPLE as usize).collect();
         rows.truncate(seen.last().map_or(0, |i| i + 1));
-        let (plain, inputs) = self.split_inputs(sheet, area, &rows, parts)?;
+        let (plain, inputs) = self.split_inputs(sheet, area, &rows, parts, boxes)?;
         // They are entered in a sheet of their own, in cells of the same formats.
         let mut trial = Sheets::from_bytes(None)?;
         let index = trial.create("Sheet1")?.index;
@@ -396,11 +400,12 @@ impl Reader {
         by.check()?;
         match place {
             SplitPlace::Cells { sheet, area, header } => {
+                let boxes = self.checkbox_areas(*sheet)?;
                 let s = self.sheets();
                 let (rows, parts) = s.split_area(*sheet, area, by, *header)?;
                 let name = if *header { s.shown(*sheet, area.row, area.column) } else { String::new() };
                 let names = if name.is_empty() { Vec::new() } else { (1..=parts).map(|i| if i == 1 { name.clone() } else { format!("{name} {i}") }).collect() };
-                Ok(SplitPreview { parts: parts as u32, replaces: s.in_the_way(*sheet, area, &rows, parts)?, rows: s.split_shown(*sheet, area, rows, parts)?, names })
+                Ok(SplitPreview { parts: parts as u32, replaces: s.in_the_way(*sheet, area, &rows, parts)?, rows: s.split_shown(*sheet, area, rows, parts, &boxes)?, names })
             }
             SplitPlace::Table { table, column } => {
                 if !stored_columns(self.db().columns(table)?).contains(column) {
@@ -489,12 +494,13 @@ impl Workbook {
                 // The parts of what a formula gave are plain values.
                 let worked_out = self.sheets().holds_formula(*sheet, area)?;
                 let label = if worked_out { self.label_of_values(*sheet, area, crate::labelcarry::Taken::Derived)? } else { None };
+                let boxes = self.checkbox_areas(*sheet)?;
                 self.mutating("split_column", None, |wb| { wb.with_sheets(|s| {
                     let (mut rows, parts) = s.split_area(*sheet, area, by, *header)?;
                     if let (true, Some(first)) = (*header && !preview.names.is_empty(), rows.first_mut()) {
                         first.clone_from(&preview.names);
                     }
-                    let (plain, inputs) = s.split_inputs(*sheet, area, &rows, parts)?;
+                    let (plain, inputs) = s.split_inputs(*sheet, area, &rows, parts, &boxes)?;
                     let groups = s.undo_groups.len();
                     for row in plain {
                         let general = crate::StylePatch { num_fmt: Some("general".into()), ..Default::default() };

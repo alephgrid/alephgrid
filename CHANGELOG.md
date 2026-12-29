@@ -44,8 +44,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
     held text, and dragging gave the texts `26:25`, `26:26`.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
-  14. A part with zeros at its start now stays text, in cells of any format. Other parts become numbers and
-  dates as before, and the preview shows them as the cells will. A part such as `+A1` is no longer a formula.
+  14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
+  the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
+  dates as before. The preview shows them all as the cells will. A part such as `+A1` is no longer a formula.
 
 ## 0.6.0 - 2026-12-27
 

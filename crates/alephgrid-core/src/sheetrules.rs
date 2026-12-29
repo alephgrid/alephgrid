@@ -780,7 +780,7 @@ macro_rules! list_reads {
             }
 
             /// Where the checkboxes of a sheet are.
-            fn checkbox_areas(&self, sheet: u32) -> Result<Vec<CellArea>> {
+            pub(crate) fn checkbox_areas(&self, sheet: u32) -> Result<Vec<CellArea>> {
                 Ok(self.sheet_rules(sheet)?.validations.into_iter().filter(|v| v.is() == RuleKind::Checkbox).map(|v| v.area).collect())
             }
 
