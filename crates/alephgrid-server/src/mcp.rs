@@ -732,7 +732,9 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             let hide = r.sheets_read_masked(label)? || r.sheet_ranges_masked(label)?;
             let s = r.sheets();
             let info = s.list().into_iter().find(|i| i.name.eq_ignore_ascii_case(sheet)).ok_or_else(|| crate::auth::not_found(format!("sheet {sheet:?} not found")))?;
-            let block = s.fetch(info.index, r0, r1 - r0 + 1, c1 + 1)?;
+            // Only the columns asked for: rows are cut by the cells fetched, so a range within
+            // the limit above always comes back whole.
+            let block = s.fetch_from(info.index, r0, r1 - r0 + 1, c0, c1 - c0 + 1)?;
             drop(s);
             // Cells a formula fills beside its own, and a data table's results, show no formula.
             // A hidden formula reads as a value: it is kept back like the formula it is.
@@ -743,7 +745,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             for (i, row) in block.rows.iter().enumerate() {
                 let mut out = Vec::new();
                 for c in c0..=c1 {
-                    let cell = row.get(c as usize).and_then(|x| x.as_ref());
+                    let cell = row.get((c - c0) as usize).and_then(|x| x.as_ref());
                     let formula = cell.and_then(|x| x.2.as_ref()).filter(|f| f.starts_with('='));
                     out.push(if hide && (formula.is_some() || filled.contains(&(r0 + i as u32, c)) || veiled(r0 + i as u32, c)) { Value::Null } else { cell.map(|x| Value::String(x.0.clone())).unwrap_or(Value::Null) });
                     if let Some(f) = formula {

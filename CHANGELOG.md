@@ -4,6 +4,14 @@ Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor v
 the storage format; such versions migrate workbooks on open and keep the old file (see
 docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
+## Unreleased
+
+### Fixed
+
+- An agent that reads a narrow range far to the right of a sheet, such as `CV1:CV5000`, gets every
+  cell. Before, the rows past a point came back empty and the answer still called itself exact. This
+  applies to `read_sheet` and `read_range`. (#294)
+
 ## 0.6.0 - 2026-12-27
 
 This release fills in the everyday spreadsheet tools: pivot tables on a sheet, printing, what-if
