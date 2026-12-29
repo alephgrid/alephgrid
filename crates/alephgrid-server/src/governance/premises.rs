@@ -237,12 +237,21 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
                 return check("unchecked", format!("not checked again: checking a change's evidence stops after {} seconds", PREMISES_TIME.as_secs()), None, None, changes);
             }
             let (out, fired) = with_time_limit(r.interrupt_handle(), PREMISE_TIME, || crate::mcp::rerun(r, p.label, &p.request));
-            let (columns, rows, truncated, masking) = match out {
+            let (columns, rows, truncated, masking, waiting) = match out {
                 Ok(v) => v,
                 Err(_) if fired => return check("unchecked", format!("it could not run again within {} seconds", PREMISE_TIME.as_secs()), None, None, changes),
                 Err(e) => return check("moved", format!("it no longer runs: {e:#}"), None, None, changes),
             };
             let n = rows.len() as u64;
+            // The person who reviews is told that this answer may not be the last one.
+            let check = |status: &str, reason: String, rows: Option<u64>, change: Option<f64>, changes: Vec<alephgrid_core::TableChange>| {
+                let reason = match waiting {
+                    0 => reason,
+                    1 => format!("{reason}; 1 of the cells it read still waits for a new result, so it may change"),
+                    n => format!("{reason}; {n} of the cells it read still wait for new results, so they may change"),
+                };
+                check(status, reason, rows, change, changes)
+            };
             if masking != p.masking {
                 return check("moved", "the column labels changed since the read, so it reads through other masks".into(), Some(n), None, changes);
             }

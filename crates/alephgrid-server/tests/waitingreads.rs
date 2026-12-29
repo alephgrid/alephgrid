@@ -676,3 +676,71 @@ async fn the_waiting_cells_are_listed_as_sheet_fetch_lists_them() {
     drop(held);
     server.stop().await;
 }
+
+/// The receipt and the ledger entry say how many cells waited, not which: the answer and its
+/// pages name them. The activity log and `verify_result` do not call such a read exact either.
+#[tokio::test(flavor = "multi_thread")]
+async fn records_of_a_read_say_how_many_cells_waited() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.tool("read_range", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    let page = mcp.tool("fetch_result", json!({ "handle": answer["handle"] })).await;
+    for v in [&answer, &page] {
+        assert_eq!((&v["stale"], &v["exact"]), (&json!([[0, 1], [2, 1]]), &json!(false)), "{v}");
+    }
+    let kept = read_receipts(&server, &wb).pop().unwrap();
+    for record in [&answer["receipt"], &page["receipt"], &kept] {
+        assert_eq!((&record["exact"], &record["waiting_cells"], record.get("stale")), (&json!(false), &json!(2), None), "{record}");
+    }
+    let v = mcp.tool("verify_result", json!({ "handle": answer["handle"] })).await;
+    assert_eq!((&v["verified"], &v["exact"], &v["waiting_cells"]), (&json!(true), &json!(false), &json!(2)), "{v}");
+    let (_, agents) = server.get("/api/agents").await;
+    let id = agents.as_array().unwrap().iter().find(|a| a["name"] == "Test agent").unwrap()["id"].as_str().unwrap().to_string();
+    // The log is written after the answer is sent.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let (status, activity) = server.get(&format!("/api/agents/{id}/activity")).await;
+        assert_eq!(status, 200, "{activity}");
+        if let Some(e) = activity.as_array().unwrap().iter().find(|e| e["tool"] == "read_range") {
+            assert_eq!(e["detail"]["exact"], false, "{e}");
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the read is not in the log: {activity}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(held);
+    server.stop().await;
+}
+
+/// While a cell a proposal rests on waits, its earlier value is all there is to compare with. The
+/// person who reviews the proposal is told so.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reviewer_is_told_that_evidence_still_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    mcp.tool("read_range", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4", "run": "task-r" })).await;
+    let out = mcp.tool("propose_sql_change", json!({ "workbook": wb, "sql": "UPDATE sales SET amount = 1 WHERE id = 5", "title": "Lower one amount", "run": "task-r" })).await;
+    let path = format!("/api/workbooks/{wb}/changesets/{}", out["changeset"].as_str().unwrap());
+    let reason = |v: &Value| v["premises"][0]["check"]["reason"].as_str().unwrap_or_default().to_string();
+    let (_, before) = server.get(&path).await;
+    assert!(!reason(&before).contains("wait"), "nothing waits: {before}");
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    // The review page itself waits for the write slot, which this test holds. So the check the page
+    // shows is asked for directly.
+    let h = server.state.controller.handle(&wb).unwrap();
+    let id = out["changeset"].as_str().unwrap().to_string();
+    let changeset = h.with_engine(move |wb| wb.changeset(&id)).unwrap().unwrap();
+    let checks = h.with_reader(|r| Ok(alephgrid_server::governance::premises::evaluate(&server.state, &wb, r, &changeset.effect.premises))).unwrap();
+    drop(h);
+    assert_eq!((checks.len(), checks[0].status.as_str()), (1, "holds"), "{}", checks[0].reason);
+    assert!(checks[0].reason.contains("2 of the cells it read still wait for new results"), "{}", checks[0].reason);
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let (_, after) = server.get(&path).await;
+    assert_eq!(after["premises"][0]["check"]["status"], "moved", "{}", after["premises"]);
+    server.stop().await;
+}
+

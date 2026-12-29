@@ -838,12 +838,13 @@ fn read_range(r: &alephgrid_core::Reader, label: alephgrid_core::Label, sheet: &
 }
 
 /// A read a premise recorded, run again on `r` under the masks of `label`: its columns, rows,
-/// whether it was cut short, and the hash of the masks it ran under (`governance/premises.rs`).
+/// whether it was cut short, the hash of the masks it ran under, and how many of its sheet cells
+/// wait for a new result (`governance/premises.rs`).
 #[allow(clippy::type_complexity)]
-pub(crate) fn rerun(r: &alephgrid_core::Reader, label: alephgrid_core::Label, request: &Value) -> Result<(Vec<Value>, Vec<Vec<Value>>, bool, String)> {
+pub(crate) fn rerun(r: &alephgrid_core::Reader, label: alephgrid_core::Label, request: &Value) -> Result<(Vec<Value>, Vec<Vec<Value>>, bool, String, usize)> {
     let req: Request = serde_json::from_value(request.clone()).map_err(|e| anyhow!("the recorded read cannot be run again: {e}"))?;
     let c = read_request(r, label, &req)?;
-    Ok((c.columns, c.rows, c.truncated, masking_digest(&c.masking)))
+    Ok((c.columns, c.rows, c.truncated, masking_digest(&c.masking), c.stale.len()))
 }
 
 /// `preview_table` on a table with masked columns: the same rows, read with SQL through the
@@ -1286,7 +1287,7 @@ fn tools() -> Vec<Value> {
         tool("run_saved_query", "Run a saved query", "Run a query saved in the workbook, by name or id. The read becomes evidence (a premise) of what this run proposes next.", obj(json!({ "workbook": wb, "query": { "type": "string" }, "wait_seconds": wait, "tolerance": tolerance }), &["workbook", "query"])),
         tool("run_analysis", "Run a saved analysis", "Run an analysis saved in the workbook (a pivot, summary or join), by name or id.", obj(json!({ "workbook": wb, "analysis": { "type": "string" }, "wait_seconds": wait }), &["workbook", "analysis"])),
         tool("fetch_result", "Fetch result rows", "Rows of a result from its handle, from an offset (at most 500).", obj(json!({ "handle": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["handle"])),
-        tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
+        tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash. exact: false with waiting_cells says that so many sheet cells still waited for a new result when it was read.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
         tool("job_status", "Job status", "The status, or the result, of a request that returned a job id.", obj(json!({ "job": { "type": "string" } }), &["job"])),
         json!({ "name": "propose_saved_query", "title": "Propose a saved query",
             "description": "Ask to save a query in the workbook. It is checked now and saved only when a person approves it under Agent connections; until then nothing changes. Give operation_id to make retries safe.",
@@ -1763,7 +1764,9 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 let (receipt, _) = load(s, a, &handle)?;
                 let now = s.get(&receipt.workbook)?.with_reader(|r| r.revision())?;
                 if now != receipt.revision {
-                    return Ok(json!({ "verified": false, "reason": "stale", "detail": format!("the workbook moved from revision {} to {now}; run the request again for current data", receipt.revision) }));
+                    let mut out = json!({ "verified": false, "reason": "stale", "detail": format!("the workbook moved from revision {} to {now}; run the request again for current data", receipt.revision) });
+                    count_waiting(&mut out, receipt.stale.len());
+                    return Ok(out);
                 }
                 let c = compute(s, a, &receipt.request, None)?;
                 let mut c2 = c;
@@ -1771,11 +1774,14 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                     c2.rows.truncate(receipt.rows as usize);
                 }
                 let hash = hex(&Sha256::digest(artifact(&c2.columns, &c2.rows)));
-                Ok(if hash == receipt.result_sha256 {
+                let mut out = if hash == receipt.result_sha256 {
                     json!({ "verified": true, "revision": now, "result_sha256": hash })
                 } else {
                     json!({ "verified": false, "reason": "different", "detail": "recomputing gave different rows at the same revision", "result_sha256": hash, "receipt_sha256": receipt.result_sha256 })
-                })
+                };
+                // The same earlier values twice are the same hash, not the final values.
+                count_waiting(&mut out, receipt.stale.len());
+                Ok(out)
             }))
             .await
         }
@@ -2207,7 +2213,7 @@ fn detail_of(name: &str, args: &Value, out: &std::result::Result<Value, ToolErro
     let _ = name;
     match out {
         Ok(v) => {
-            for k in ["handle", "rows_in_result", "truncated", "verified", "job", "status", "proposal", "step", "changeset"] {
+            for k in ["handle", "rows_in_result", "truncated", "exact", "verified", "job", "status", "proposal", "step", "changeset"] {
                 if let Some(x) = v.get(k) {
                     d[k] = x.clone();
                 }
