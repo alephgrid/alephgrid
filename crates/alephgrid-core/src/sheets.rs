@@ -5,6 +5,8 @@
 //! the workbook's DuckDB file, next to the big columnar tables. Rows and columns
 //! are 0-based on the wire and 1-based inside IronCalc.
 
+use std::borrow::Cow;
+
 use anyhow::{anyhow, bail, Result};
 use ironcalc::base::cell::CellValue;
 use ironcalc::base::formatter::dates::from_excel_date;
@@ -1008,6 +1010,11 @@ impl Sheets {
             for (k, i) in inputs.iter().enumerate() {
                 let (row, column) = (i.row as i32 + 1, i.column as i32 + 1);
                 let time = (typed || never_formula.get(k) == Some(&true)) && i.value.contains(':');
+                if let Some(value) = time.then(|| times::counted_time(m, index, i.row, i.column, &i.value)).flatten() {
+                    m.set_user_input(index, row, column, &value.to_string()).map_err(|e| anyhow!("{}{}: {e}", column_name(i.column), i.row + 1))?;
+                    entries += 1;
+                    continue;
+                }
                 let now = if time { m.get_cell_style(index, row, column).map_err(|e| anyhow!(e))?.num_fmt } else { String::new() };
                 if let Some((value, format)) = time.then(|| times::typed_time(&i.value, ironcalc::base::formatter::format::is_day_first_date_format(&now))).flatten() {
                     // In a cell of text it stays text.
@@ -1046,6 +1053,20 @@ impl Sheets {
         }
         self.record(entries);
         result
+    }
+
+    /// `inputs` as a person enters them: in a cell with the format Text, what would be read as
+    /// something else (`007`, `15%`, `TRUE`, `+A1`) is marked as text. Only `=` begins a formula there.
+    pub(crate) fn kept_as_text<'a>(&self, index: u32, inputs: &'a [SheetInput]) -> Cow<'a, [SheetInput]> {
+        let mut out = Cow::Borrowed(inputs);
+        for (k, i) in inputs.iter().enumerate() {
+            let v = i.value.as_str();
+            let other = v.starts_with(['+', '-', '#']) || is_truth_value(v) || reads_as_value(v) || times::typed_time(v, false).is_some();
+            if other && self.number_format(index, i.row, i.column).is_ok_and(|f| f == TEXT_FORMAT) {
+                out.to_mut()[k].value = format!("'{v}");
+            }
+        }
+        out
     }
 
     /// Like [`Sheets::set`], but cells flagged as text are forced to stay text (a quote
@@ -1967,6 +1988,14 @@ const NOT_IN_EXCEL: &[&str] = &[
 fn reads_as_value(text: &str) -> bool {
     text.bytes().any(|b| b.is_ascii_digit())
         && ironcalc::base::locale::get_locale("en").is_ok_and(|en| ironcalc::base::formatter::format::number_typed(text, en).is_some())
+}
+
+/// The number format Text.
+pub(crate) const TEXT_FORMAT: &str = "@";
+
+/// Whether typed text is TRUE or FALSE.
+pub(crate) fn is_truth_value(text: &str) -> bool {
+    ["true", "false"].iter().any(|b| text.eq_ignore_ascii_case(b))
 }
 
 /// Literal text as a cell input that keeps it text: a leading apostrophe would otherwise be

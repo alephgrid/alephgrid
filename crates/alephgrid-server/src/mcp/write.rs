@@ -61,7 +61,7 @@ pub fn tools() -> Vec<Value> {
     let place = json!({ "type": "string", "description": "Top-left cell, e.g. H2" });
     vec![
         change("write_cells", "Write cells", "Type values and formulas into cells of a sheet, as a person would: “=SUM(B2:B9)” is a formula. Send `values` (rows from the cell `start`) or `cells`, at most 100,000 cells. \
-In a Table, row 1 is its column names, cells take values only, and rows after its last record add records. Formulas can read Tables: =SUM(orders[amount]).", false,
+In a Table, row 1 is its column names, cells take values only, and rows after its last record add records. Formulas can read Tables: =SUM(orders[amount]). Values written into cells formatted as Text are kept as text.", false,
             json!({ "sheet": sheet, "start": { "type": "string", "description": "Top-left cell of `values`, e.g. B2" },
                 "values": { "type": "array", "items": { "type": "array", "items": scalar(&[], "A value or a formula; null clears the cell") }, "description": "Rows of cells; null clears a cell" },
                 "cells": { "type": "array", "items": { "type": "object", "properties": { "cell": { "type": "string" }, "value": scalar(&[], "A value or a formula; null clears the cell") }, "required": ["cell", "value"] } } }), &["sheet"]),

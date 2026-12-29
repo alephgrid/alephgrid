@@ -738,3 +738,49 @@ async fn a_token_issued_with_fewer_scopes_has_only_those() {
     assert!(!ask(full.token.clone()).await.contains("only reads"));
     server.stop().await;
 }
+
+/// What the cells of column A of a sheet hold, and whether each is a text or a number: formulas in
+/// column F say so.
+async fn kinds(ws: &mut Ws, sheet: &Value, rows: u64) -> Vec<String> {
+    let inputs: Vec<Value> = (1..=rows).map(|r| json!({ "row": r - 1, "column": 5, "value": format!("=IF(ISTEXT(A{r}),\"text \",IF(ISNUMBER(A{r}),\"number \",\"other \"))&A{r}") })).collect();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": inputs })).await;
+    let mut out = Vec::new();
+    for row in 0..rows {
+        out.push(ws.ok("sheet_cell_detail", json!({ "sheet": sheet, "row": row, "column": 5 })).await["display"].as_str().unwrap().to_string());
+    }
+    out
+}
+
+/// A new sheet `Codes`, whose cells A1:A3 have the format Text, and its index.
+async fn codes(ws: &mut Ws, a: &mut Agent) -> Value {
+    assert_eq!(a.ok("add_sheet", json!({ "name": "Codes" })).await["status"], "applied");
+    assert_eq!(a.ok("format_range", json!({ "sheet": "Codes", "range": "A1:A3", "number_format": "@" })).await["status"], "applied");
+    ws.ok("sheets", json!({})).await.as_array().unwrap().iter().find(|s| s["name"] == "Codes").unwrap()["index"].clone()
+}
+
+/// What an agent writes into cells with the format Text is kept as text, as when a person types it.
+/// Cells of another format read it as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agents_values_stay_text_in_text_cells_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _wb, mut ws, mut a) = local(dir.path()).await;
+    let sheet = codes(&mut ws, &mut a).await;
+    let v = a.ok("write_cells", json!({ "sheet": "Codes", "start": "A1", "values": [[7], ["7"], ["007"], [7], ["7"], ["007"]] })).await;
+    assert_eq!(v["status"], "applied", "{v}");
+    assert_eq!(kinds(&mut ws, &sheet, 6).await, ["text 7", "text 7", "text 007", "number 7", "number 7", "number 7"]);
+    server.stop().await;
+}
+
+/// What a tool worked out is sent with the cells it read: its numbers stay numbers in Text cells.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tools_numbers_stay_numbers_in_text_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _wb, mut ws, mut a) = local(dir.path()).await;
+    let sheet = codes(&mut ws, &mut a).await;
+    let from = json!([{ "sheet": sheet, "area": { "row": 0, "column": 2, "rows": 1, "columns": 1 } }]);
+    let set = |row: u64, reads: &Value| json!({ "sheet": sheet, "inputs": [{ "row": row, "column": 0, "value": "12.5" }], "reads": reads });
+    ws.ok("sheet_set", set(0, &from)).await;
+    ws.ok("sheet_set", set(1, &json!([]))).await;
+    assert_eq!(kinds(&mut ws, &sheet, 2).await, ["number 12.5", "text 12.5"]);
+    server.stop().await;
+}

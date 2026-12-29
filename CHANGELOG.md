@@ -106,6 +106,62 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   `not equals` it keeps every row, the blank ones too.
   With `equals` and the four that ask for less or more it keeps none, so the download is empty, where
   an earlier version could read `13/1/27` as a day in the year 13 (#163).
+- **A cell with the format Text keeps what is typed or pasted** (#145). `007` became 7, `15%` became 0.15,
+  `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
+  phone numbers that begin with `+`. Text that begins with `=` is still a formula, and a checkbox is still
+  TRUE or FALSE. A number that was in the cell before it got the format stays a number until someone
+  types in the cell. Typing a number again in such a cell makes it text. A rule for numbers or dates now
+  refuses what is typed there, because it would be text.
+  - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows. A result
+    that begins with `=` is text there too. In other cells it becomes a formula, as before.
+  - Replace works on the text itself, not on the apostrophe that marks a text such as `'007`, in cells of any
+    format. The apostrophe no longer ends up inside the text, `^00` in a regular expression matches, and a
+    cell whose whole text is taken away is empty.
+  - Dragging one such cell repeats a text that reads as a number, a date, a time or a truth value: `007`,
+    `-5`, `3.14`, `15%`, `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates
+    such as `4/1/27` counted on by days before, and times by minutes. Other text that ends in digits still
+    counts on: `ID-007`, `ID-008`, and also `1.2.3` and `+1+1`. A text such as `1.2.10` reads as a date,
+    so it repeats.
+  - Dragging two or more such cells continues plain numbers with one constant step, as text: `1, 2` gives
+    `3, 4`, and `007, 008` gives `009, 010`. Pairs of dates or times, percentages, money, and
+    numbers without a constant step repeat.
+  - A rule now checks a pasted value as the paste writes it: a cell pasted as text is checked as text,
+    `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
+    character of the text in a cell with the format Text, so that text has four characters. An empty cell
+    pasted as text leaves its cell empty; before, it stored an empty text. Numbers that were
+    stored as text in the source are now refused by a paste where a rule wants a number. A rule by formula
+    reads a typed `14:30` as a time too. A summary placed over cells with such a rule is checked the same
+    way: a group label `14:30` is refused where the rule wants text.
+  - Pasting a table with its formats into cells with the format Text replaces that format. So `007`
+    becomes 7 there, and `14:30` a time, unless the cell in the table has the format Text itself: that
+    text stays text. *Paste special*, *Values* keeps the format and the text.
+  - A number that an agent writes into such a cell is text too. One that it sends as a number, not as a text,
+    is kept as it is usually written: `0.10` becomes `0.1`.
+  - A number that was in the cell before it got the format Text becomes the text in its editor when it is
+    entered again.
+  - A change by an agent that has waited since before this version, and puts such values into cells with the
+    format Text, is not applied. It has to be proposed again.
+  - A waiting change by an agent is no longer applied with another value when the format of its cell has
+    changed since. This holds for every format: `26:24` proposed for a cell with `[h]:mm` that is General by
+    now, or `4/1/27` where the day comes first by now. It has to be proposed again. A time such as `14:30`
+    that both formats read alike is still applied; a date is proposed again whenever its cell's date format
+    changed. Changes that have waited since before this version with a date or
+    time that its cell does not show in full, or a date in a day-first format, have to be proposed again too.
+    A change that turns the text `26:24` into the time counts that cell, though both look the same.
+- **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
+  `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
+  type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
+  without a change keeps the seconds that the cell does not show: `14:30` over a time that shows 14:30 but
+  holds more seconds changes nothing, and `14:30:00` clears them.
+  - A paste that brings a number format is read by that format, not by the one the cell had: `26:24` pasted
+    with `[h]:mm` into a General cell is the time, and pasted with `mm:ss` over a cell of `[h]:mm` it is
+    text. The order of day and month in `4/1/27` follows the same rule.
+  - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
+    held text, and dragging gave the texts `26:25`, `26:26`.
+- **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
+  14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
+  the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
+  dates as before. The preview shows them all as the cells will. A part such as `+A1` is no longer a formula.
 
 ### New: a plugin for agents
 
