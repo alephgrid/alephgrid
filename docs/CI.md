@@ -38,7 +38,7 @@ The configuration is [.circleci/config.yml](../.circleci/config.yml). Rust jobs 
 | `rust-test` | `rust-build` | runs the tests on four machines |
 | `clippy` | `web` (in a release: `rust-build`) | clippy |
 | `e2e` | `rust-build` | browser journeys against the server binary, on several machines |
-| `e2e-shares` | `e2e` | checks that every spec file ran on exactly one machine |
+| `e2e-shares` | `e2e` | checks that every browser test ran exactly once |
 
 The jobs run side by side, so one failure does not hide the others.
 
@@ -60,18 +60,25 @@ you add one, add a `cargo test --doc` step to `rust-build` too.
 The long nightly jobs still use `cargo test`.
 
 **Browser tests.** CircleCI splits the spec files over the machines by the time each file took in
-earlier runs of the job, so that every machine is busy for about as long. A file is never split:
-the slowest file sets the shortest possible time. CircleCI finds the times by the file's name below
-`web/e2e` (`journey.spec.ts`), which Playwright writes as `classname` in its report. The first run
-on a new branch may have no times yet. It then splits the files by name, which is slower but runs
-the same tests.
+earlier runs of the job, so that every machine is busy for about as long. It finds the times by the
+file's name below `web/e2e` (`journey.spec.ts`), which stands as `classname` in the test report. The
+first run on a new branch may have no times yet. It then splits the files by name, which is slower
+but runs the same tests.
 
-`tools/e2e_shares.py` checks that every spec file runs on exactly one machine:
+`entries.spec.ts` is too long for one machine, so it runs in four parts. The splitter treats each
+part as a file of its own, with a time of its own (`entries.spec.ts:part-1-of-4`). `PARTS` in
+`tools/e2e_shares.py` names such files. **Only a file whose tests need nothing from one another may
+stand there**: each part starts its own server. After the number of parts changes, one run has no
+times for them.
 
-* Each machine prints its files. It fails if it gets none, or if one of them ran no test. At the
-  end it prints the minutes of each file.
-* The `e2e-shares` job then compares the files of all machines with those in the repository. It
-  prints the minutes of each machine, so an uneven split is easy to see.
+`tools/e2e_shares.py` checks that every browser test runs exactly once:
+
+* Each machine prints its files and parts, and lists their tests before it runs them. Afterwards it
+  fails if a test of a whole file is missing, extra or run twice, or if it was given nothing. It
+  prints the minutes of each file.
+* The `e2e-shares` job then compares all machines with the spec files in the repository. For a file
+  that runs in parts, it compares the tests of all parts with the full list. It prints the minutes
+  of each machine, so an uneven split is easy to see.
 
 To repeat a failed run, use *Rerun workflow from failed*. *Rerun failed tests* gives the machines
 only some of the files, so these checks fail.

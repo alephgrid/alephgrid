@@ -355,7 +355,8 @@ jobs:
 
   # Each browser's journeys run in shares on several machines: one machine needs close to the
   # one-hour job limit for all of them. CircleCI splits the spec files by the time they took in
-  # earlier runs of this job, so that every machine is busy for about as long (docs/CI.md).
+  # earlier runs of this job, so that every machine is busy for about as long. A file too long for
+  # one machine runs in parts (PARTS in tools/e2e_shares.py; docs/CI.md).
   e2e:
     executor: vm
     parallelism: << parameters.machines >>
@@ -384,16 +385,15 @@ jobs:
           command: |
             chmod +x ../target/debug/alephgrid
             python3 ../tools/e2e_shares.py list | circleci tests run --verbose --split-by=timings --timings-type=classname \
-              --command="python3 ../tools/e2e_shares.py run ../e2e-shares npx playwright test --reporter=list,junit"
+              --command="python3 ../tools/e2e_shares.py run ../e2e-shares e2e-results npx playwright test --reporter=list,junit"
           no_output_timeout: 30m
           environment:
             E2E_BROWSER: << parameters.browser >>
             # Playwright's own Chromium build instead of Google Chrome.
             E2E_BROWSER_CHANNEL: chromium
-            PLAYWRIGHT_JUNIT_OUTPUT_NAME: e2e-results/junit.xml
       - run:
-          name: This machine ran all of its spec files, and the time of each (tools/e2e_shares.py)
-          command: python3 tools/e2e_shares.py check e2e-shares web/e2e-results/junit.xml
+          name: This machine ran all of its tests, and the time of each file (tools/e2e_shares.py)
+          command: python3 tools/e2e_shares.py check e2e-shares web/e2e-results
           environment:
             E2E_BROWSER: << parameters.browser >>
       - persist_to_workspace:
@@ -406,7 +406,7 @@ jobs:
           path: web/test-results
           destination: playwright-<< parameters.browser >>
 
-  # After all machines: together they ran every spec file, each file on one machine.
+  # After all machines: together they ran every spec file, and every test of a file run in parts, once.
   e2e-shares:
     docker:
       - image: cimg/python:3.12
@@ -420,7 +420,7 @@ jobs:
       - attach_workspace:
           at: .
       - run:
-          name: Every spec file ran on exactly one machine (tools/e2e_shares.py)
+          name: Every browser test ran exactly once (tools/e2e_shares.py)
           command: python3 tools/e2e_shares.py compare e2e-shares << parameters.browsers >>
 
   # The long runs, split in three jobs that run side by side so each stays well inside the
