@@ -14,7 +14,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   TRUE or FALSE. A number that was in the cell before it got the format stays a number until someone
   types in the cell. Typing a number again in such a cell makes it text. A rule for numbers or dates now
   refuses what is typed there, because it would be text.
-  - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows.
+  - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows. A result
+    that begins with `=` is text there too. In other cells it becomes a formula, as before.
+  - Replace works on the text itself, not on the apostrophe that marks a text such as `'007`, in cells of any
+    format. The apostrophe no longer ends up inside the text, `^00` in a regular expression matches, and a
+    cell whose whole text is taken away is empty.
   - Dragging a cell of digits such as `007` there repeats it. It does not count on.
   - A number that an agent writes into such a cell is text too.
   - A change by an agent that has waited since before this version, and puts such values into cells with the

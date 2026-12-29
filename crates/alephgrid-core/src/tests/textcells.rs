@@ -351,3 +351,122 @@ fn a_write_across_a_tables_edge_keeps_text_in_a_text_cell() {
         assert_eq!((held(&t.wb, index, 1, 2), held(&t.wb, index, 1, 3)), (format!("text:{value}"), "#7".into()));
     }
 }
+
+// Replace works on the text that a cell holds, not on the text of its editor.
+
+/// How Replace looks for a text: `r` a regular expression, `w` the whole cell, `f` in formulas,
+/// `*` with wildcards.
+fn search(text: &str, how: &str) -> SheetSearch {
+    SheetSearch { text: text.into(), regex: how.contains('r'), whole: how.contains('w'), formulas: how.contains('f'), wildcards: how.contains('*'), ..Default::default() }
+}
+
+/// One Replace in A1 of a cell of this format: `typed` in it, what is looked for and how, what it is
+/// replaced with.
+type Replaces<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str);
+
+/// A1 after a Replace that is taken back and done again: what it holds, what its formulas say of it
+/// (is it blank, how many cells are filled), and what the preview showed for it.
+fn after_replace((code, typed, find, how, with): Replaces) -> (String, String, Option<String>) {
+    let mut wb = sheet(&[code]);
+    type_in(&mut wb, 0, 1, "=IF(ISBLANK(A1),\"blank\",\"filled\")&COUNTA(A1)");
+    type_in(&mut wb, 0, 0, typed);
+    let (before, search) = (holds(&wb, 0), search(find, how));
+    let preview = wb.sheets().replace_preview(Some(0), &search, with, Some(one(0))).unwrap();
+    let n = wb.with_sheets(|s| s.replace_within(0, &search, with, Some(one(0)))).unwrap();
+    assert_eq!(n as u64, preview.cells, "{typed:?} in {code}, {find:?}");
+    let after = (holds(&wb, 0), held(&wb, 0, 0, 1));
+    if n > 0 {
+        assert!(wb.undo_sheet_step(false).unwrap().changed);
+        assert_eq!(holds(&wb, 0), before, "{typed:?} in {code}, {find:?}: taken back");
+        assert!(wb.undo_sheet_step(true).unwrap().changed);
+        assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), after, "{typed:?} in {code}, {find:?}: done again");
+    }
+    (after.0, after.1, preview.sample.first().map(|s| s.after.clone()))
+}
+
+/// Cells that hold a text before and after: the cell and the preview show `left`, and an empty
+/// `left` is an empty cell.
+fn leaves_text(cases: &[(Replaces, &str)]) {
+    let mut wrong = Vec::new();
+    for (case, left) in cases {
+        let now = after_replace(*case);
+        let wanted = if left.is_empty() { (String::new(), "text:blank0".to_string()) } else { (format!("text:{left}"), "text:filled1".to_string()) };
+        if now != (wanted.0, wanted.1, Some(left.to_string())) {
+            wrong.push(format!("{case:?}: {now:?}, wanted {left:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_replacement_in_a_text_cell_works_on_the_text_it_holds() {
+    leaves_text(&[
+        (("@", "007", "(.+)", "r", "ID-$1"), "ID-007"),
+        (("@", "007", "^00", "r", ""), "7"),
+        (("@", "007", r"00(\d)", "rw", "$1"), "7"),
+        (("@", "007", "007", "", ""), ""),
+        (("@", "007", "007", "w", ""), ""),
+        (("@", "007", "*", "*", "008"), "008"),
+        (("@", "007", "(.+)", "rf", "ID-$1"), "ID-007"),
+        (("@", "007", "007", "wf", "008"), "008"),
+        (("@", "007", "007", "f", ""), ""),
+        (("@", "'=1+2", "2", "", "3"), "=1+3"),
+    ]);
+}
+
+/// The same text in a cell of another format, where a person typed the mark for text.
+#[test]
+fn a_replacement_in_a_cell_marked_as_text_works_on_the_text_it_holds() {
+    leaves_text(&[
+        (("general", "'007", "(.+)", "r", "ID-$1"), "ID-007"),
+        (("general", "'007", "^00", "r", ""), "7"),
+        (("general", "'007", r"00(\d)", "rw", "$1"), "7"),
+        (("general", "'007", "007", "", ""), ""),
+        (("general", "'007", "(.+)", "rf", "ID-$1"), "ID-007"),
+        (("general", "'007", "007", "f", ""), ""),
+    ]);
+}
+
+/// Nobody typed `=` at the start of the cell, and the preview shows text.
+#[test]
+fn a_replacement_in_a_text_cell_makes_no_formula() {
+    leaves_text(&[
+        (("@", "x=1+1", "x", "", ""), "=1+1"),
+        (("@", "x=1+1", "x", "f", ""), "=1+1"),
+        (("@", "007", "007", "", "=1+1"), "=1+1"),
+        (("@", "abc", "abc", "w", "=1+1"), "=1+1"),
+        (("@", "x'90s", "x", "", ""), "'90s"),
+    ]);
+}
+
+/// What Replace did before and does still in cells of other formats, and in Text cells that hold no text.
+#[test]
+fn a_replacement_elsewhere_gives_what_it_gave() {
+    for (case, wanted) in [
+        // A formula may be made on purpose.
+        (("general", "x=1+1", "x", "", ""), "#2"),
+        (("general", "abc", "abc", "w", "=1+1"), "#2"),
+        (("general", "ID-007", "(ID)-(.+)", "r", "$2"), "#7"),
+        (("general", "a b", "b", "", "c"), "text:a c"),
+        // Marked as text: the mark stays with a part, and goes with the whole cell.
+        (("general", "'007", "7", "", "8"), "text:008"),
+        (("general", "'x=1+1", "x", "", ""), "text:=1+1"),
+        (("general", "'007", "007", "w", "8"), "#8"),
+        (("general", "'007", "007", "w", "007"), "#7"),
+        (("general", "'007", "007", "w", ""), ""),
+        (("general", "'007", ".+", "r", "5"), "#5"),
+        (("general", "'007", "*", "*", "5"), "#5"),
+        // The mark itself is found where formulas are searched.
+        (("general", "'007", "'", "f", ""), "#7"),
+        // Numbers, truth values and formulas.
+        (("general", "125", "2", "", "3"), "#135"),
+        (("general", "TRUE", "TRUE", "", "FALSE"), "false"),
+        (("general", "=1+2", "3", "", "4"), "#3"),
+        (("general", "=1+2", "2", "f", "5"), "#6"),
+        (("@", "=1+2", "3", "", "4"), "#3"),
+        (("@", "=1+2", "2", "f", "5"), "#6"),
+        (("@", "=\"a\"&\"b\"", "ab", "", "c"), "text:ab"),
+    ] {
+        assert_eq!(after_replace(case).0, wanted, "{case:?}");
+    }
+}
