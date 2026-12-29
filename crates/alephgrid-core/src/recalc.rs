@@ -225,7 +225,7 @@ impl Workbook {
 
     /// Note which cells wait, inside the caller's transaction.
     pub(crate) fn set_waiting(&mut self, waiting: Waiting) -> Result<()> {
-        if waiting == self.waiting {
+        if waiting == self.waiting && self.unsaved.is_empty() {
             return Ok(());
         }
         storage::meta_set(&self.conn, WAITING, &serde_json::to_string(&waiting.iter().collect::<Vec<_>>())?)?;
@@ -245,7 +245,8 @@ impl Workbook {
     /// filter but were still shown. Formulas that read them wait for a new result. Only a Table
     /// noted by [`Workbook::note_shown_rows`] had such rows; most files have none, and nothing is
     /// written. A file without a note gets one, and every sorted or filtered Table counts. When
-    /// this fails the next change does it: it must not keep the file from opening.
+    /// this fails those cells are shown as out of date all the same, and the next change writes the
+    /// marks: it must not keep the file from opening.
     pub(crate) fn doubt_shown_rows(&mut self) {
         let noted = shown_rows(&self.conn);
         self.shown_rows = noted.clone();
@@ -257,25 +258,17 @@ impl Workbook {
             // Any Table, when it cannot be told which are sorted or filtered.
             None => self.sorted_or_filtered().or_else(|_| storage::user_tables(&self.conn).map(|all| all.iter().map(|t| t.to_lowercase()).collect())).unwrap_or_default(),
         };
-        if self.doubted.is_empty() {
-            // Nothing to mark: only the note is missing. The next change writes it otherwise.
-            if let Err(e) = self.set_shown_rows(BTreeSet::new()) {
-                eprintln!("alephgrid-core: could not note that no other rows are shown: {e:#}");
-            }
-            return;
-        }
-        let done = self.conn.execute_batch("BEGIN TRANSACTION;").map_err(Into::into).and_then(|_| {
-            let marked = self.mark_doubted();
-            marked.and_then(|_| Ok(self.conn.execute_batch("COMMIT;")?)).inspect_err(|_| {
-                let _ = self.conn.execute_batch("ROLLBACK;");
-            })
+        let doubted = self.doubted_cells().unwrap_or_else(|e| {
+            eprintln!("alephgrid-core: could not tell which formulas read rows that were still shown, so all count: {e:#}");
+            self.sheets().slot_cells().into_iter().map(|p| p.slot).collect()
         });
-        match done {
+        match self.mark_doubted(&doubted) {
             Ok(()) => self.doubted.clear(),
             Err(e) => {
                 eprintln!("alephgrid-core: could not mark the formulas over rows that were still shown: {e:#}");
-                self.load_waiting();
                 self.shown_rows = noted;
+                self.unsaved = doubted;
+                self.load_waiting();
             }
         }
     }
@@ -285,19 +278,34 @@ impl Workbook {
         Ok(Places::load(&self.db())?.tables.iter().filter(|t| !t.view.is_identity()).map(|t| t.table.to_lowercase()).collect())
     }
 
-    fn mark_doubted(&mut self) -> Result<()> {
-        crate::faults::check("shown_rows")?;
+    /// The cells in use whose formula goes by rows that are shown no more. Not inside a
+    /// transaction that writes the workbook: reading the columns of a Table can make a scratch
+    /// table, and a transaction writes to one database only.
+    fn doubted_cells(&self) -> Result<BTreeSet<u32>> {
         let places = Places::load(&self.db())?;
         let in_use: BTreeSet<u32> = self.sheets().slot_cells().into_iter().map(|p| p.slot).collect();
-        let now = storage::revision(&self.conn)?;
-        let mut waiting = self.waiting.clone();
-        for c in storage::table_cells(&self.conn)?.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot)) {
-            if self.doubts(&places.reads(&c.formula, None)) {
-                waiting.insert(c.slot, now);
+        let cells = storage::table_cells(&self.conn)?;
+        Ok(cells.iter().filter(|c| c.value.is_some() && in_use.contains(&c.slot) && self.doubts(&places.reads(&c.formula, None))).map(|c| c.slot).collect())
+    }
+
+    /// Have `cells` wait and note that no Table shows other rows, in one transaction.
+    fn mark_doubted(&mut self, cells: &BTreeSet<u32>) -> Result<()> {
+        self.conn.execute_batch("BEGIN TRANSACTION;")?;
+        let marked = (|| {
+            if !self.doubted.is_empty() {
+                crate::faults::check("shown_rows")?;
             }
+            let now = storage::revision(&self.conn)?;
+            let mut waiting = self.waiting.clone();
+            waiting.extend(cells.iter().map(|slot| (*slot, now)));
+            self.set_waiting(waiting)?;
+            self.set_shown_rows(BTreeSet::new())?;
+            Ok(self.conn.execute_batch("COMMIT;")?)
+        })();
+        if marked.is_err() {
+            crate::workbook::take_back_change(&self.conn);
         }
-        self.set_waiting(waiting)?;
-        self.set_shown_rows(BTreeSet::new())
+        marked
     }
 
     /// Whether a formula goes by rows that are shown no more.
@@ -387,8 +395,16 @@ impl Workbook {
         Ok(!settled || db.graph()?.reach(&table.to_lowercase()).iter().any(|t| !(1..=m.built_at).contains(&of(t))))
     }
 
+    /// A change was committed: it wrote the marks that could not be written before.
+    pub(crate) fn doubts_settled(&mut self) {
+        self.doubted.clear();
+        if !std::mem::take(&mut self.unsaved).is_empty() {
+            self.show_waiting(self.waiting.clone());
+        }
+    }
+
     fn show_waiting(&mut self, waiting: Waiting) {
-        self.sheets().set_waiting(waiting.keys().copied().collect());
+        self.sheets().set_waiting(waiting.keys().chain(&self.unsaved).copied().collect());
         self.waiting = waiting;
     }
 

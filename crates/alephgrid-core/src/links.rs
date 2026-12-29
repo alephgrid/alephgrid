@@ -397,6 +397,7 @@ impl Workbook {
         if !self.doubted.is_empty() {
             waiting.extend(cells.iter().filter(|c| reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
         }
+        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, self.txn_revision)));
         // Results that keep making others wait go round in a circle nothing else can see.
         if self.chained > in_use.len() + 2 && !waiting.is_empty() {
             bail!("these cells and the tables they read kept changing each other; check for a circular reference through INDIRECT or OFFSET");

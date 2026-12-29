@@ -1791,3 +1791,89 @@ fn a_grid_built_by_a_reader_goes_when_the_replacement_fails() {
     assert_eq!(want, 17.0);
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "asked again");
 }
+
+/// `sales` with the name of each kind looked up in `names`, and formulas beside it. No results of
+/// the calculated column are stored: the Table is small.
+fn looked_up(formulas: &[&str]) -> Book {
+    let mut b = Book::new(ROWS);
+    b.t.wb.create_table_from_query("names", "SELECT * FROM (VALUES ('a', 'keep'), ('b', 'keep'), ('c', 'other')) v(id, name)").unwrap();
+    b.t.wb.add_formula_column_as("sales", "who", "=XLOOKUP([@kind],names[id],names[name])", FormulaLanguage::Sheet).unwrap();
+    b.enter(formulas);
+    b
+}
+
+/// The numbers of the rows the grid shows, in its order.
+fn amounts_shown(b: &Book) -> Vec<f64> {
+    all_rows(&b.t.wb, b.grid()).iter().filter_map(|r| number(&r[1])).collect()
+}
+
+/// Close and open the file, twice: the totals of the rows that were still shown are marked the
+/// first time and worked out from the rows there are, and nothing is marked the second time.
+fn opened_twice(b: &mut Book, wants: impl Fn(&[f64]) -> Vec<f64>, when: &str) {
+    let had = amounts_shown(b);
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants(&had), &format!("{when}, before"));
+    b.rebuild(Rebuilt::Opened);
+    let now = amounts_shown(b);
+    assert_ne!(had, now, "{when}: the rows are built again");
+    assert!(b.t.wb.waiting_cells() > 0, "{when}: marked");
+    settle(&mut b.t);
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants(&now), &format!("{when}, opened"));
+    let before = notes(&b.t.wb);
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), 0, "{when}: once is enough");
+    assert_eq!(notes(&b.t.wb), before, "{when}");
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants(&now), &format!("{when}, opened again"));
+}
+
+/// The filtered Table has a column that looks up another Table. Reading such a column makes a
+/// scratch table, which cannot be made in the transaction that marks the totals.
+#[test]
+fn a_row_left_the_filter_of_a_table_with_a_looked_up_column() {
+    let mut b = looked_up(&["=SUM(B2:B50)", "=SUM(C2:C50)*0+SUM(B:B)"]);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    opened_twice(&mut b, |a| vec![a.iter().sum(); 2], "the filter is on a stored column");
+}
+
+/// The same when the row leaves because of a change in the other Table.
+#[test]
+fn a_change_of_the_other_table_takes_a_row_out_of_the_filter() {
+    let mut b = looked_up(&["=SUM(B2:B50)"]);
+    b.show(where_is("who", FilterOp::Eq, json!("keep")));
+    set_in(&mut b.t, "names", 1, "name", "other");
+    settle(&mut b.t);
+    opened_twice(&mut b, |a| vec![a.iter().sum()], "the filter is on the looked-up column");
+}
+
+/// The same with a sort: the rows change places, and a range of some rows has others.
+#[test]
+fn a_sorted_table_with_a_looked_up_column_is_in_order_again() {
+    let mut b = looked_up(&["=SUM(B2:B3)", "=B2+0"]);
+    b.show(largest_first());
+    b.set(5, "amount", "1");
+    opened_twice(&mut b, |a| vec![a[0] + a[1], a[0]], "sorted by the amount");
+}
+
+/// The marks cannot be written to the file: the totals are shown as out of date all the same,
+/// through a change that fails too, and the next change writes the marks.
+#[test]
+fn totals_that_cannot_be_marked_in_the_file_are_shown_as_out_of_date() {
+    let mut b = looked_up(&["=SUM(B2:B50)", "=SUM(sales[qty])"]);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    crate::faults::fail_next("shown_rows");
+    b.rebuild(Rebuilt::Opened);
+    crate::faults::reset();
+    let marked = |b: &Book| numbers_shown(&b.t, b.sheet, COLUMN, 2).iter().map(|(_, waits)| *waits).collect::<Vec<_>>();
+    assert_eq!(b.shown_sum(), 80.0);
+    assert_eq!(marked(&b), [true, false], "opened");
+    crate::faults::fail_next("commit");
+    b.t.wb.with_sheets(|s| s.create("Fails")).unwrap_err();
+    crate::faults::reset();
+    assert_eq!(marked(&b), [true, false], "after a change that failed");
+    b.t.wb.with_sheets(|s| s.create("Other")).unwrap();
+    assert!(b.t.wb.waiting_cells() > 0);
+    settle(&mut b.t);
+    assert_eq!(marked(&b), [false, false]);
+    right_or_waiting(&mut b.t, b.sheet, COLUMN, &[80.0], "after the next change");
+}
