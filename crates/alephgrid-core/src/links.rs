@@ -5,7 +5,7 @@
 //! `_rf_links`, in their own snapshot, so a page of rows and the cell values it was computed
 //! from always belong to the same committed revision.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -160,6 +160,10 @@ impl Workbook {
         if self.synced.is_some() && self.synced == Some(self.sync_state(digest)?) {
             return Ok(());
         }
+        // What formulas use was found out when they were stale, which may have been earlier in
+        // this change.
+        let used = std::mem::take(&mut self.carried).used;
+        self.carried.used = used;
         self.route_strays(&places, digest)?;
         // Most workbooks have no links: one small query, before anything is parsed.
         let candidates: i64 = storage::one(
@@ -169,9 +173,11 @@ impl Workbook {
             [],
             |r| r.get(0),
         )?;
+        self.rows_read.clear();
         if candidates > 0 {
             self.sync_slots(&places)?;
         }
+        self.note_shown_rows()?;
         self.searched = Some((self.sheet_epoch, digest));
         self.synced = Some(self.sync_state(digest)?);
         Ok(())
@@ -249,7 +255,8 @@ impl Workbook {
     fn sync_slots(&mut self, places: &Places) -> Result<()> {
         let mut cells = storage::table_cells(&self.conn)?;
         let placed = if cells.is_empty() { Vec::new() } else { self.sheets().slot_cells() };
-        let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| cells.iter().any(|c| c.slot == *s)).collect();
+        let index: HashMap<u32, usize> = cells.iter().enumerate().map(|(i, c)| (c.slot, i)).collect();
+        let in_use: BTreeSet<u32> = placed.iter().map(|p| p.slot).filter(|s| index.contains_key(s)).collect();
         let delta = self.sync_anchors(&mut cells, &in_use)?;
         if cells.is_empty() {
             return self.set_waiting(Default::default());
@@ -266,7 +273,8 @@ impl Workbook {
         }
         let mut waiting = self.waiting.clone();
         waiting.retain(|slot, _| in_use.contains(slot));
-        self.carried = self.carry_over(places)?;
+        let mut carried = self.carry_over(places)?;
+        carried.used = std::mem::take(&mut self.carried.used);
         let readers = self.db().table_readers()?;
         let at: HashMap<u32, &CellRef> = placed.iter().map(|p| (p.slot, &p.cell)).collect();
         let mut reads: HashMap<u32, Reads> = cells.iter().filter(|c| in_use.contains(&c.slot)).map(|c| (c.slot, places.reads(&c.formula, at.get(&c.slot).copied()))).collect();
@@ -300,7 +308,7 @@ impl Workbook {
                     || rewritten.contains(&c.slot)
                     || r.always
                     || (round == 0 && viewed.get(&c.slot) != Some(&r.view))
-                    || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && self.carried.spares(t, r)))
+                    || r.tables.iter().any(|t| dirty.contains(t) && !(round == 0 && carried.spares(t, r)))
                     || r.cells.iter().any(|r| changed_cells.iter().any(|x| x.same(r)))
             }).map(|(i, _)| i).collect();
             let mut writes: Vec<(u32, CellValue)> = Vec::new();
@@ -314,15 +322,24 @@ impl Workbook {
                 let put_off = |c: &storage::TableCell| if c.value.is_some() { later } else { fresh_later };
                 let db = self.db();
                 let router = Router::new(&db, places, false, Some(&used));
-                router.know(&self.carried);
+                router.know(&carried);
                 let place = |slot: u32| at.get(&slot).copied();
+                if carried.adjusts() {
+                    // What the stale cells need is what formulas use of the earlier values.
+                    // Those left out are not known, so their cells wait, as they do for a scan.
+                    let used = router.needs(&stale.iter().map(|i| (cells[*i].formula.as_str(), place(cells[*i].slot))).collect::<Vec<_>>(), later || fresh_later)?;
+                    carried.used.extend(used);
+                    carried.adjust(&db, self.plainly)?;
+                    router.know(&carried);
+                }
                 let asked = |off: bool| stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c) == off).map(|c| (c.formula.as_str(), place(c.slot))).collect::<Vec<_>>();
-                router.gather_cells(&asked(true))?;
+                let of_rows = router.gather_cells(&asked(true))?;
+                let of_rows: HashSet<u32> = stale.iter().map(|i| &cells[*i]).filter(|c| put_off(c)).zip(of_rows).filter(|(_, rows)| *rows).map(|(c, _)| c.slot).collect();
                 gather(&router, &asked(false))?;
                 for i in &stale {
                     crate::faults::check("table_cell")?;
                     let c = &cells[*i];
-                    let routed = if put_off(c) { router.cheaply(&c.formula, c.slot, place(c.slot))? } else { Some(router.route(&c.formula, c.slot, place(c.slot))?) };
+                    let routed = if of_rows.contains(&c.slot) { None } else if put_off(c) { router.cheaply(&c.formula, c.slot, place(c.slot))? } else { Some(router.route(&c.formula, c.slot, place(c.slot))?) };
                     let Some(routed) = routed else {
                         waiting.insert(c.slot, self.txn_revision);
                         if c.value.is_none() {
@@ -342,7 +359,7 @@ impl Workbook {
             }
             for (slot, value) in &writes {
                 storage::set_table_cell_value(&self.conn, *slot, value)?;
-                if let Some(c) = cells.iter_mut().find(|c| c.slot == *slot) {
+                if let Some(c) = index.get(slot).and_then(|i| cells.get_mut(*i)) {
                     c.value = Some(value.clone());
                 }
             }
@@ -360,13 +377,27 @@ impl Workbook {
             changed_cells = next.cells;
             rewritten = next.slots;
         }
+        if carried.adjusts() {
+            // No cell was stale now: none needs them, or an earlier pass of this change did it.
+            carried.adjust(&self.db(), self.plainly)?;
+        }
+        self.carried = carried;
         self.settled = storage::changing_tables(&self.conn)?.into_iter().map(|t| t.to_lowercase()).collect();
         self.routed = Some(reads.iter().map(|(slot, r)| (*slot, r.view)).collect());
+        let by_place: BTreeSet<&str> = reads.values().filter(|r| r.addressed).flat_map(|r| r.tables.iter().map(String::as_str)).collect();
+        for t in places.tables.iter().filter(|t| !t.view.is_identity() && by_place.contains(t.table.to_lowercase().as_str())) {
+            let gen = storage::table_meta(&self.conn, &t.table)?.gen;
+            self.rows_read.insert(t.table.clone(), (gen, t.view.clone()));
+        }
         if wrote {
             self.sheet_epoch += 1;
             self.derived_sheets = true;
             self.save_sheets()?;
         }
+        if !self.doubted.is_empty() {
+            waiting.extend(cells.iter().filter(|c| reads.get(&c.slot).is_some_and(|r| self.doubts(r))).map(|c| (c.slot, self.txn_revision)));
+        }
+        waiting.extend(self.unsaved.iter().filter(|slot| in_use.contains(slot)).map(|slot| (*slot, self.txn_revision)));
         // Results that keep making others wait go round in a circle nothing else can see.
         if self.chained > in_use.len() + 2 && !waiting.is_empty() {
             bail!("these cells and the tables they read kept changing each other; check for a circular reference through INDIRECT or OFFSET");
@@ -403,6 +434,10 @@ impl Workbook {
             let mut feed = own.cells.clone();
             for t in &tables {
                 feed.extend(table_cells.get(t).cloned().unwrap_or_default());
+            }
+            if feed.is_empty() && own.ranges.is_empty() {
+                edges.insert(*slot, BTreeSet::new());
+                continue;
             }
             let mut feeds = self.sheets().slots_feeding(&feed, &[]).map_err(|e| anyhow!("{e}"))?;
             // Ranges of ordinary cells are followed when there are few enough; the sheet engine

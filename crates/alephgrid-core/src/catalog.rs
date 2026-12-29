@@ -17,7 +17,7 @@
 //! is a binary search over chunk counts plus one `LIMIT 1 OFFSET k` query inside one
 //! chunk. Inserts and deletes update chunk counts; nothing renumbers the table.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -70,9 +70,19 @@ pub struct Shared {
     /// sheet change that may still be taken back.
     sheets_base: AtomicU64,
     sheets_settled: Condvar,
+    /// The revision that last changed each Table's data since the workbook was opened.
+    data_at: Mutex<HashMap<String, u64>>,
+    /// The sorted or filtered Tables whose shown rows formulas in use read, as of the last
+    /// change; `None` while one is being made.
+    rows_read: Mutex<Option<RowsRead>>,
+    /// Tables whose grid waits for [`crate::Workbook::replace_grids`].
+    pub(crate) outdated: Mutex<BTreeSet<String>>,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
+
+/// Tables by name, each with the generation and the view that say which rows are shown.
+pub(crate) type RowsRead = HashMap<String, (i64, ViewSpec)>;
 
 /// Marks the writer's transaction open for [`Shared::committed_sheets`]; dropping it (after
 /// the commit, or after the rollback has reloaded the model) lets waiting readers go on.
@@ -180,6 +190,13 @@ pub struct Materialized {
     /// The stored formula results the permutation was built from; its pages read them too,
     /// so order and values agree (flagged when stale).
     pub results: Option<Arc<crate::results::StoredResults>>,
+    /// The Table's data revision at which `perm` holds the rows, in the order, that its filters
+    /// and sort give. Later the two can differ: a row edited out of a filter stays shown. 0 when
+    /// that is not known.
+    pub(crate) rows_at: AtomicU64,
+    /// The revision of the workbook whose data `perm` was built from; 0 when it was built from
+    /// calculated results that were out of date.
+    pub(crate) built_at: u64,
 }
 
 /// A scratch table, dropped (by [`Shared::sweep`]) when its last reference goes.
@@ -231,6 +248,9 @@ impl Shared {
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),
             sheets_settled: Condvar::new(),
+            data_at: Mutex::default(),
+            rows_read: Mutex::new(Some(Default::default())),
+            outdated: Mutex::default(),
         }
     }
 
@@ -332,14 +352,53 @@ impl Shared {
         self.catalog().views.values().cloned().collect()
     }
 
+    /// Revision `revision` changed the data of `tables`. Said before it commits: too early keeps
+    /// rows a little longer (see [`Shared::expire_views`]), too late could drop them.
+    pub(crate) fn data_changed(&self, tables: impl Iterator<Item = String>, revision: u64) {
+        self.data_at.lock().unwrap_or_else(|e| e.into_inner()).extend(tables.map(|t| (t, revision)));
+    }
+
+    pub(crate) fn set_rows_read(&self, tables: Option<RowsRead>) {
+        *self.rows_read.lock().unwrap_or_else(|e| e.into_inner()) = tables;
+    }
+
+    /// Whether a formula in use reads the rows shown as `m` has them. They cannot be shown again
+    /// once the Table or its view has changed.
+    pub(crate) fn rows_are_read(&self, m: &Materialized) -> bool {
+        let read = self.rows_read.lock().unwrap_or_else(|e| e.into_inner());
+        read.as_ref().is_none_or(|r| r.get(&m.spec.table).is_some_and(|(gen, view)| *gen == m.gen && *view == m.spec))
+    }
+
+    /// Whether the grid of a Table was built from calculated results that newer ones replaced,
+    /// and formulas read its rows. Whoever runs reads must ask after each one, and have the
+    /// writer call [`crate::Workbook::replace_grids`]: nothing else builds those rows again.
+    pub fn grids_are_outdated(&self) -> bool {
+        !self.outdated.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether the rows built for a Table's own view may be others than its filters and sort
+    /// give now.
+    fn may_differ(&self, m: &Materialized) -> bool {
+        match m.rows_at.load(Ordering::SeqCst) {
+            // By a calculated column, which can change with other Tables.
+            0 => true,
+            at => self.data_at.lock().unwrap_or_else(|e| e.into_inner()).get(&m.spec.table).is_some_and(|r| *r > at),
+        }
+    }
+
     /// Drop the materializations of views not used for `idle_ms`; they are rebuilt from
-    /// their spec on next use. Returns how many were dropped.
+    /// their spec on next use. Returns how many were dropped. A Table's own view stays while
+    /// a formula on a sheet reads the rows it shows and building it again could show others:
+    /// nothing would tell the formula.
     pub fn expire_views(&self, idle_ms: u64) -> usize {
         let now = storage::now_ms();
         let mut n = 0;
         for v in self.views() {
             if now.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) >= idle_ms {
                 if let Ok(mut m) = v.mat.try_lock() {
+                    if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.rows_are_read(m) && self.may_differ(m)) {
+                        continue;
+                    }
                     if m.take().is_some() {
                         n += 1;
                     }

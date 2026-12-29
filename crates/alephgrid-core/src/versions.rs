@@ -30,7 +30,7 @@ use crate::workbook::{AfterCommit, Committed, Mutation, Workbook};
 const SYSTEM: &[&str] = &["_rf_columns", "_rf_sheets", "_rf_tables", "_rf_links", "_rf_table_cells", "_rf_materialized", "_rf_sheet_tables", "_rf_views", "_rf_images"];
 const LABELS: [&str; 2] = ["_rf_labels", "_rf_sheet_labels"];
 /// The settings that are contents.
-const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'waiting_cells'))";
+const SETTINGS: &str = "((starts_with(key, 'sheet_') AND NOT starts_with(key, 'sheet_locks:') AND key <> 'sheet_layouts') OR starts_with(key, 'pivot_') OR key IN ('presentations', 'analyses', 'dashboards', 'chart_templates', 'sort_lists', 'calculation', 'waiting_cells', 'shown_rows'))";
 const WAS: &str = "_rf_was_";
 const NOW: &str = "_rf_now_";
 
@@ -233,6 +233,12 @@ impl Workbook {
         self.after_commit.extend(tables.into_iter().map(AfterCommit::ForgetTable));
         self.replace_sheets()?;
         self.load_waiting();
+        // The grids go too, with the rows that were still shown.
+        self.shown_rows = crate::recalc::shown_rows(&self.conn);
+        self.doubted.extend(match &self.shown_rows {
+            Some(tables) => tables.clone(),
+            None => self.sorted_or_filtered()?,
+        });
         Ok(())
     }
 }

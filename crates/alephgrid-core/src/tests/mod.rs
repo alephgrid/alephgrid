@@ -16,6 +16,7 @@ mod pivots;
 mod formulas;
 mod import;
 mod integrity;
+mod kepttotals;
 mod links;
 mod tablecells;
 mod tablelook;
