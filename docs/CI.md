@@ -336,7 +336,7 @@ In the repository:
 * `release-npm` installs its own npm, pinned by version and checksum and with install scripts off.
   It downloads the package, compares its sha512 and stops when it differs. To update, change `v=`
   and `sha512=` together, in their own pull request. The registry lists the checksum as
-  `dist.integrity`.
+  `dist.integrity`; the pin is the part after `sha512-`.
 * PyPI: `release-pypi` installs `twine` and everything it depends on from
   `tools/release/pypi-requirements.txt`, by version and hash (`--require-hashes`), and runs `twine check --strict` before uploading. A wheel already on PyPI is skipped
   only when its sha256 equals this build's (a re-run; `SOURCE_DATE_EPOCH` from the tagged commit

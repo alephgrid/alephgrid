@@ -130,7 +130,8 @@ If it fails:
 
 - **"This command requires you to be logged in to https://registry.npmjs.org/"** means here that the
   package has no entry on npm, or that its entry does not match this job. npm does not say which
-  field is wrong. Revoke the entry, add it again and re-run the job.
+  field is wrong. Revoke the entry (`npm trust list <package>` shows its id, then
+  `npm trust revoke --id <id> <package>`), add it again and re-run the job.
 - **A mistake in the job's own shell** needs a fix on `main` and the next `-rc.N` tag. A re-run
   takes the configuration from the same tag, so it repeats the mistake.
 - **To go back,** put `NPM_TOKEN` into the context again and re-run the job.
@@ -153,13 +154,24 @@ checksum are pinned in `release-npm` in `.circleci/config.yml`
 ### Publish by hand
 
 For when CircleCI cannot publish to npm. It needs no stored token: an owner of the packages signs in
-with `npm login` and confirms with two-factor authentication. Start in a clean checkout of the tag:
+with `npm login` and confirms with two-factor authentication. Use npm 11 or later
+(`npx -y npm@11 publish …` works): it refuses a pre-release without a tag, and a version lower
+than the highest one published. Older versions of npm publish both as `latest`.
+
+First decide the tag, and give it to every `npm publish` below:
+
+- a stable release that is the newest one: no tag;
+- a pre-release (`X.Y.Z-rc.N`): `--tag next`;
+- a patch for an older line: a tag of its own, for example `--tag release-0.6`.
+
+Then, in a clean checkout of the tag:
 
 1. Download the four archives and `SHA256SUMS` of the release from GitHub into `dist/`, and compare
-   the checksums.
+   the checksums of the four archives. The file also lists other files of the release, which are
+   not needed here.
 2. Build the packages: `node tools/release/npm.mjs X.Y.Z dist npm-out`.
-3. In each of the four folders `npm-out/cli-*`, run `npm publish --access public`. Leave out a
-   package that already has this version.
+3. In each of the four folders `npm-out/cli-*`, run `npm publish --access public` with the tag.
+   Leave out a package that already has this version.
 4. Wait until npm serves all four:
 
    ```bash
@@ -167,9 +179,10 @@ with `npm login` and confirms with two-factor authentication. Start in a clean c
      alephgrid-darwin-arm64 alephgrid-darwin-x64
    ```
 
-5. Last, in `npm-out/alephgrid`, run `npm publish --access public`.
+5. Last, in `npm-out/alephgrid`, run `npm publish --access public` with the tag.
 
-For a pre-release add `--tag next` to every `npm publish`.
+Once a package of a version was published by hand, finish that version by hand. A re-run of the
+CircleCI job compares contents, and can stop on a package that was built on another machine.
 
 ## Once: who can release
 
