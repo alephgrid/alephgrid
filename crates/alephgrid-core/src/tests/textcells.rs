@@ -556,3 +556,101 @@ fn a_waiting_change_is_applied_when_its_value_is_read_alike() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+// Dragging the corner of Text cells.
+
+/// `typed` down from row `from`, all of this format, dragged over six cells: what the others hold.
+fn dragged_from(code: &str, typed: &[&str], from: u32) -> Vec<String> {
+    let mut wb = sheet(&[code; 6]);
+    let n = typed.len() as u32;
+    for (k, value) in typed.iter().enumerate() {
+        type_in(&mut wb, from + k as u32, 0, value);
+    }
+    wb.with_sheets(|s| s.drag_fill(0, CellArea { rows: n, ..one(from) }, CellArea { rows: 6, ..one(0) })).unwrap();
+    assert!((0..6).all(|r| wb.sheets().number_format(0, r, 0).unwrap() == code), "{typed:?}: the format");
+    let out = (0..6).filter(|r| !(from..from + n).contains(r)).map(|r| holds(&wb, r)).collect();
+    assert!(wb.undo_sheet_step(false).unwrap().changed);
+    assert!((0..6).filter(|r| !(from..from + n).contains(r)).all(|r| holds(&wb, r).is_empty()), "{typed:?}: one step back");
+    out
+}
+
+fn dragged(code: &str, typed: &[&str]) -> Vec<String> {
+    dragged_from(code, typed, 0)
+}
+
+#[test]
+fn one_text_cell_that_reads_as_a_value_repeats_when_it_is_dragged() {
+    let mut wrong = Vec::new();
+    for text in ["007", "7", "-5", "3.14", "0.10", "$5", "1,234", "15%", "1e3", "4/1/27", "2027-01-04", "14:30", "2:30 pm", "2027-01-04 14:30", "TRUE", "+4712345678", "+5", "00123456789012345678"] {
+        let out = dragged("@", &[text]);
+        if out != vec![format!("text:{text}"); 5] {
+            wrong.push(format!("{text}: {out:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn one_text_cell_that_is_no_value_counts_on_as_before() {
+    for (text, next) in [("ID-007", ["ID-008", "ID-009"]), ("OSL-2026-014", ["OSL-2026-015", "OSL-2026-016"]), ("+91 98", ["+91 99", "+91 100"]), ("Mon", ["Tue", "Wed"]), ("word", ["word", "word"])] {
+        assert_eq!(dragged("@", &[text])[..2], next.map(|t| format!("text:{t}")), "{text}");
+    }
+}
+
+#[test]
+fn text_cells_with_numbers_of_one_step_continue_as_text() {
+    let mut wrong = Vec::new();
+    for (typed, next) in [
+        (vec!["007", "008"], ["009", "010"]),
+        (vec!["098", "099"], ["100", "101"]),
+        (vec!["010", "020", "030"], ["040", "050"]),
+        (vec!["1", "2"], ["3", "4"]),
+        (vec!["9", "10"], ["11", "12"]),
+        (vec!["007", "8"], ["9", "10"]),
+        (vec!["10", "7"], ["4", "1"]),
+        (vec!["2", "1"], ["0", "-1"]),
+        (vec!["-5", "-6"], ["-7", "-8"]),
+        (vec!["1.5", "2.5"], ["3.5", "4.5"]),
+        (vec!["0.1", "0.2"], ["0.3", "0.4"]),
+        (vec!["0.5", "1"], ["1.5", "2"]),
+        // Digits that a number would lose.
+        (vec!["00123456789012345678", "00123456789012345679"], ["00123456789012345680", "00123456789012345681"]),
+    ] {
+        let out = dragged("@", &typed);
+        if out[..2] != next.map(|t| format!("text:{t}")) {
+            wrong.push(format!("{typed:?}: {out:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // Upwards too.
+    assert_eq!(dragged_from("@", &["007", "008"], 4), ["text:003", "text:004", "text:005", "text:006"]);
+}
+
+#[test]
+fn text_cells_without_one_step_repeat() {
+    for typed in [["4/1/27", "4/2/27"], ["14:30", "15:30"], ["7", "7"], ["TRUE", "FALSE"], ["7", "word"], ["ID-007", "ID-008"]] {
+        assert_eq!(dragged("@", &typed), [0, 1, 0, 1].map(|k| format!("text:{}", typed[k])), "{typed:?}");
+    }
+    assert_eq!(dragged("@", &["1", "2", "4"]), ["text:1", "text:2", "text:4"]);
+}
+
+/// Cells of other formats are dragged as they were, also ones that hold text.
+#[test]
+fn dragging_cells_of_other_formats_gives_what_it_gave() {
+    for (code, typed, next) in [
+        ("general", vec!["7"], "#7"), ("general", vec!["1", "2"], "#3"), ("general", vec!["1", "2", "4"], "#5.333333333333"), ("0.00", vec!["1.5", "2.5"], "#3.5"),
+        ("general", vec!["'007"], "text:008"), ("general", vec!["'3.14"], "text:3.15"), ("general", vec!["'007", "'008"], "text:007"), ("general", vec!["ID-007"], "text:ID-008"),
+        ("d/m/yy", vec!["4/1/27"], "#46392"),
+    ] {
+        assert_eq!(dragged(code, &typed)[0], next, "{typed:?} in {code}");
+    }
+}
+
+/// Numbers that were there before their cells got the format Text go on as numbers.
+#[test]
+fn numbers_in_text_cells_are_dragged_as_numbers() {
+    let mut wb = numbers_in_text_cells();
+    format(&mut wb, CellArea { rows: 4, ..one(0) }, "@");
+    wb.with_sheets(|s| s.drag_fill(0, CellArea { rows: 2, ..one(0) }, CellArea { rows: 4, ..one(0) })).unwrap();
+    assert_eq!((holds(&wb, 2), holds(&wb, 3)), ("#1".into(), "#-1".into()));
+}

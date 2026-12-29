@@ -538,7 +538,8 @@ impl Sheets {
     /// step). Dates (numbers with a date format) count on by day from one cell, by month
     /// when the cells share their day of the month (2024-01-15, 2024-02-15 → 2024-03-15),
     /// and otherwise follow the trend. Anything else repeats the source pattern,
-    /// translating formulas as a copy would. Formats repeat too. One undo step; the source
+    /// translating formulas as a copy would. Text in cells with the format Text goes on as
+    /// [`Series::of_written`] says. Formats repeat too. One undo step; the source
     /// cells are not rewritten.
     pub fn drag_fill(&mut self, index: u32, source: CellArea, target: CellArea) -> Result<()> {
         self.check_index(index)?;
@@ -573,13 +574,14 @@ impl Sheets {
         };
         let plans: Vec<Series> = (0..lines)
             .map(|line| {
+                let written: Option<Vec<&str>> = (0..n as usize).map(|k| cell(line, k).value.as_deref().filter(|_| cell(line, k).is_text && style(line, k).num_fmt == super::TEXT_FORMAT)).collect();
+                if let Some(series) = written.and_then(|texts| Series::of_written(&texts)) {
+                    return series;
+                }
                 let cells: Vec<SeriesCell> = (0..n as usize)
                     .map(|k| {
                         let s = cell(line, k);
-                        let text = s.input.as_deref().filter(|_| s.is_text);
-                        // The mark of text before the digits in a cell for text is no word that they count on.
-                        let digits = text.and_then(|t| t.strip_prefix('\'')).filter(|t| style(line, k).num_fmt == super::TEXT_FORMAT && t.bytes().all(|b| b.is_ascii_digit()));
-                        SeriesCell { text: digits.or(text), number: plain_number(s) }
+                        SeriesCell { text: s.input.as_deref().filter(|_| s.is_text), number: plain_number(s) }
                     })
                     .collect();
                 let dates = (0..n as usize).all(|k| ironcalc::base::formatter::lexer::is_likely_date_number_format(&style(line, k).num_fmt));
