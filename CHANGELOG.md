@@ -107,17 +107,21 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - Replace works on the text itself, not on the apostrophe that marks a text such as `'007`, in cells of any
     format. The apostrophe no longer ends up inside the text, `^00` in a regular expression matches, and a
     cell whose whole text is taken away is empty.
-  - Dragging one such cell repeats a text that would be a value in other cells: `007`, `-5`, `3.14`, `15%`,
-    `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates such as `4/1/27` counted
-    on by days before, and times by minutes. Other text that ends in digits still counts on: `ID-007`, `ID-008`.
+  - Dragging one such cell repeats a text that reads as a number, a date, a time or a truth value: `007`,
+    `-5`, `3.14`, `15%`, `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates
+    such as `4/1/27` counted on by days before, and times by minutes. Other text that ends in digits still
+    counts on: `ID-007`, `ID-008`, and also `1.2.3` and `+1+1`. A text such as `1.2.10` reads as a date,
+    so it repeats.
   - Dragging two or more such cells continues plain numbers with one constant step, as text: `1, 2` gives
     `3, 4`, and `007, 008` gives `009, 010`. Pairs of dates or times, percentages, money, and
     numbers without a constant step repeat.
   - A rule now checks a pasted value as the paste writes it: a cell pasted as text is checked as text,
     `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
-    character of the text in a cell with the format Text, so that text has four characters. Numbers that were
+    character of the text in a cell with the format Text, so that text has four characters. An empty cell
+    pasted as text leaves its cell empty; before, it stored an empty text. Numbers that were
     stored as text in the source are now refused by a paste where a rule wants a number. A rule by formula
-    reads a typed `14:30` as a time too.
+    reads a typed `14:30` as a time too. A summary placed over cells with such a rule is checked the same
+    way: a group label `14:30` is refused where the rule wants text.
   - Pasting a table with its formats into cells with the format Text replaces that format. So `007`
     becomes 7 there, and `14:30` a time, unless the cell in the table has the format Text itself: that
     text stays text. *Paste special*, *Values* keeps the format and the text.
@@ -129,8 +133,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     format Text, is not applied. It has to be proposed again.
   - A waiting change by an agent is no longer applied with another value when the format of its cell has
     changed since. This holds for every format: `26:24` proposed for a cell with `[h]:mm` that is General by
-    now, or `4/1/27` where the day comes first by now. It has to be proposed again. A value that both
-    formats read alike is still applied. Changes that have waited since before this version with a date or
+    now, or `4/1/27` where the day comes first by now. It has to be proposed again. A time such as `14:30`
+    that both formats read alike is still applied; a date is proposed again whenever its cell's date format
+    changed. Changes that have waited since before this version with a date or
     time that its cell does not show in full, or a date in a day-first format, have to be proposed again too.
     A change that turns the text `26:24` into the time counts that cell, though both look the same.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
