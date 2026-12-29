@@ -306,8 +306,12 @@ means no limit.
 - `GET /mcp` returns 405: the server sends no messages of its own.
 - A tool call that needs a scope the connection lacks (`propose` on a read-only connection) is
   refused with HTTP 403 and `WWW-Authenticate: Bearer error="insufficient_scope",
-  scope="read propose"`, so an OAuth client can ask the person for more. `tools/list` still
-  lists every tool.
+  scope="read propose"`, so an OAuth client can ask the person for more.
+- `tools/list` depends on how the client signed in. A connection with a static token (`agc_`) is
+  listed only the tools its scopes open: with `read` alone, the tools that read. A client signed in
+  through OAuth is listed every tool the server shows, so that it can ask for more. A call without
+  the scope is refused as above in both cases. A static connection with `read` alone is also told
+  that it only reads, in the instructions of `initialize` and in the resource `alephgrid://guide`.
 
 ## Tested clients
 
@@ -342,7 +346,7 @@ Known limits:
 
 A server started with `--features governance` also shows the `propose_…` tools and
 `request_approval`. Without it an agent sees one way to write, the tools under "Changing a
-workbook". The other tools below are always there. A connection has scopes: `read`,
+workbook". The other tools below do not need that feature. A connection has scopes: `read`,
 and `propose` for every tool that changes something or asks to. Proposal tools preview the real change (it runs and is rolled back) and record a
 **changeset** that a person approves or rejects at its `review_link`:
 

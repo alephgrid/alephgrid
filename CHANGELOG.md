@@ -190,6 +190,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   workbook that was closed while cells waited shows no picture until it is opened again. Before, both
   gave the earlier value and said nothing. Copying in the browser is unchanged: it still takes the
   earlier value and says nothing. (#291)
+- A read-only agent connection is listed only the tools it can call, which makes its tool list about 60%
+  smaller (#326)
 
 ### New: a plugin for agents
 
