@@ -1,0 +1,16 @@
+{
+  "name": "alephgrid",
+  "description": "The agent plugin of Alephgrid, an open-source spreadsheet for big tables.",
+  "owner": {
+    "name": "Alephgrid",
+    "url": "https://alephgrid.dev"
+  },
+  "plugins": [
+    {
+      "name": "alephgrid",
+      "source": "./plugins/alephgrid",
+      "description": "Work in Alephgrid workbooks: open big tables, analyse them, and make changes a person can undo or approve.",
+      "homepage": "https://alephgrid.dev/docs/agents-mcp/"
+    }
+  ]
+}

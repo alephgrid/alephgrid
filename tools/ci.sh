@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Run CircleCI on demand (docs/CI.md). Nothing runs on push; this starts a pipeline.
 #
-#   tools/ci.sh check   [branch]   the PR tier: build, Rust tests, clippy, licence notices,
-#                                  test gate, Chromium browser journeys
+#   tools/ci.sh check [--all] [branch]
+#                                  the PR tier: build, Rust tests, clippy, licence notices,
+#                                  test gate, Chromium browser journeys. Leaves out what the
+#                                  changed files cannot break (docs/CI.md, "Scope"); --all runs
+#                                  everything
+#   tools/ci.sh scope   [branch]   show what check would run, and why; starts nothing
 #   tools/ci.sh nightly [branch]   the nightly tier (also run by the CircleCI schedule): the PR
 #                                  tier plus Firefox, WebKit, the install check, long property
 #                                  and fuzz runs, repeated server suites, mutation testing
@@ -40,11 +44,93 @@ app_url() { # pipeline number
   esac
 }
 
+# ---- scope: what the PR tier runs for a change (docs/CI.md, "Scope"; tools/test-ci-scope.sh).
+# From narrow to wide: docs, web, server, all. A change gets the widest scope of its files, and
+# whatever no rule names is `all`: a mistake here may run too much, never too little.
+
+rank() { case "$1" in docs) echo 0 ;; web) echo 1 ;; server) echo 2 ;; *) echo 3 ;; esac; }
+
+scope_of_file() { # path from the repository root; the first rule that matches decides
+  case "$1" in
+    # Git quotes a name with unusual characters: do not guess.
+    \"*) echo all ;;
+    Cargo.*|*/Cargo.*|.cargo/*|*/.cargo/*|rust-toolchain*|*/rust-toolchain*) echo all ;;
+    # Rust tests read these: the protocol drift check, the verifier's test vector, the sample.
+    web/src/protocol.ts|web/src/verify/vector.json|docs/samples/*) echo all ;;
+    crates/alephgrid-server/*) echo server ;;
+    web/*) echo web ;;
+    crates/*|vendor/*|tools/*|.circleci/*|.config/*) echo all ;;
+    docs/*|plugins/*|.claude-plugin/*|*.md|LICENSE|NOTICE) echo docs ;;
+    *) echo all ;;
+  esac
+}
+
+scope_of_files() { # paths on stdin, one per line; prints "<scope> <reason>"
+  local file scope widest=docs why=""
+  while IFS= read -r file || [ -n "$file" ]; do
+    [ -n "$file" ] || continue
+    scope=$(scope_of_file "$file")
+    if [ -z "$why" ] || [ "$(rank "$scope")" -gt "$(rank "$widest")" ]; then widest=$scope why=$file; fi
+  done
+  if [ -z "$why" ]; then echo "all no changed file found"; else echo "$widest because of $why"; fi
+}
+
+scope_of_commit() { # commit; compares it with its merge base with origin/main
+  local base files
+  base=$(git merge-base refs/remotes/origin/main "$1" 2>/dev/null) || { echo "all no merge base with origin/main"; return; }
+  # Without renames a moved file counts under both names.
+  files=$(git diff --name-only --no-renames "$base" "$1" --) || { echo "all the changed files are not known"; return; }
+  scope_of_files <<<"$files"
+}
+
+scope_of_branch() { # a branch, as it is on origin
+  if [ "$1" = main ]; then echo "all main is always checked in full"; return; fi
+  git fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" "+refs/heads/$1:refs/remotes/origin/$1" ||
+    { echo "all could not fetch main and $1 from origin"; return; }
+  # A branch from before the scopes existed refuses the parameter.
+  git show "refs/remotes/origin/$1:.circleci/config.yml" 2>/dev/null | grep '^  scope:' >/dev/null ||
+    { echo "all the CI configuration of $1 has no scopes yet"; return; }
+  scope_of_commit "refs/remotes/origin/$1"
+}
+
 case "${1:-}" in
+  scope)
+    found=$(scope_of_branch "${2:-$(git rev-parse --abbrev-ref HEAD)}")
+    echo "Scope: ${found%% *} (${found#* })"
+    ;;
+  scope-of-files) # for tools/test-ci-scope.sh
+    scope_of_files
+    ;;
+  verify-scope) # in CI: fail when the checked-out commit needs a wider scope than the one given
+    given=${2:?usage: tools/ci.sh verify-scope SCOPE}
+    # `rank` takes a name it does not know for `all`; here that would accept any change.
+    case "$given" in docs|web|server|all) ;; *) echo "unknown scope $given" >&2; exit 2 ;; esac
+    found=$(scope_of_commit HEAD)
+    echo "This commit needs the scope ${found%% *} (${found#* }); this run has $given"
+    [ "$(rank "${found%% *}")" -le "$(rank "$given")" ] || { echo "too little would run: use tools/ci.sh check --all" >&2; exit 1; }
+    ;;
   check|pr|nightly|full)
     need
-    branch=${2:-$(git rev-parse --abbrev-ref HEAD)}
-    case "$1" in check|pr) params='{"run_check":true}' ;; *) params='{"run_nightly":true}' ;; esac
+    command=$1; shift
+    everything="" branch=""
+    for a in "$@"; do
+      case "$a" in
+        --all) everything=1 ;;
+        -*) echo "unknown option $a" >&2; exit 2 ;;
+        *) branch=$a ;;
+      esac
+    done
+    branch=${branch:-$(git rev-parse --abbrev-ref HEAD)}
+    case "$command" in
+      check|pr)
+        if [ -n "$everything" ]; then found="all asked for with --all"; else found=$(scope_of_branch "$branch"); fi
+        echo "Scope: ${found%% *} (${found#* })"
+        params='{"run_check":true}'
+        # `all` is the default of the parameter; older branches do not know it.
+        [ "${found%% *}" = all ] || params=$(jq -nc --arg s "${found%% *}" '{run_check: true, scope: $s}')
+        ;;
+      *) params='{"run_nightly":true}' ;;
+    esac
     if [ -n "${CIRCLECI_DEFINITION_ID:-}" ]; then
       body=$(jq -n --arg d "$CIRCLECI_DEFINITION_ID" --arg b "$branch" --argjson p "$params" \
         '{definition_id:$d, config:{branch:$b}, checkout:{branch:$b}, parameters:$p}')
@@ -54,7 +140,7 @@ case "${1:-}" in
       reply=$(call POST "/project/$SLUG/pipeline" "$body")
     fi
     number=$(jq -r '.number' <<<"$reply")
-    echo "Started $1 on $branch: pipeline $number"
+    echo "Started $command on $branch: pipeline $number"
     app_url "$number"
     ;;
   release)
@@ -97,7 +183,7 @@ case "${1:-}" in
     app_url "$number"
     ;;
   *)
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

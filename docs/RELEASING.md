@@ -75,8 +75,9 @@ file cannot protect the tokens. These settings do, and only the owner can make t
 3. **GitHub → Settings → Rules → Rulesets → New tag ruleset**, target `refs/tags/v*`: restrict
    creations, updates and deletions, with only the maintainers in the bypass list.
 4. **GitHub → Settings → Rules → a branch ruleset on `main`:** require a pull request with a
-   review, and no force pushes. Require a code owner's review for `.circleci/` and
-   `tools/release/`.
+   review, and no force pushes. Require a code owner's review for `.circleci/`,
+   `.config/`, `tools/release/`, `tools/ci.sh`, `tools/test_gate.py`, `tools/test_shares.py` and
+   `tools/e2e_shares.py`.
 5. **CircleCI → Project settings → Advanced:** *Pass secrets to builds from forked pull requests*
    off.
 6. **Who can start pipelines:** everyone with write access to the GitHub repository, and every
@@ -94,7 +95,7 @@ mistakes; it is read from the tag, so it does not replace the settings.
 1. On `main`, set the version in `Cargo.toml` (`[workspace.package] version`) and rename the
    changelog's "Unreleased" heading to `## X.Y.Z - YYYY-MM-DD`. Run
    `python3 tools/licenses.py` so `NOTICE` and `THIRD-PARTY-NOTICES.md` match the locked
-   dependencies (the check's clippy job fails when they do not). Merge that pull request.
+   dependencies (the check's `repo-checks` job fails when they do not). Merge that pull request.
 2. Run the check: `tools/ci.sh check main`. It must be green.
 3. Tag and push the tag (tags are public):
 
