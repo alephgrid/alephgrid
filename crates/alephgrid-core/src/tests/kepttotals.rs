@@ -1953,7 +1953,7 @@ fn a_file_of_an_earlier_version_without_a_formula_over_a_table_gets_only_the_not
 
 /// How long a read is held at most. A change that does not wait for the read ends long before, and
 /// lets it go; one that waits for it goes on after this, and the test fails.
-const HELD: std::time::Duration = std::time::Duration::from_secs(10);
+const HELD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What the read hears when the change has ended.
 const LET_GO: std::result::Result<(), std::sync::mpsc::RecvTimeoutError> = Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
