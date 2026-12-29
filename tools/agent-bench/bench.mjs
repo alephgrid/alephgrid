@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { writeCsv } from "./lib/data.mjs";
 import { probe, probeMarkdown } from "./lib/probe.mjs";
-import { countedCost, loadAgent, needsPrice, runOnce } from "./lib/runner.mjs";
+import { countedCost, loadAgent, needsPrice, runOnce, secretValues } from "./lib/runner.mjs";
 import { markdown, score } from "./lib/score.mjs";
 import { Server } from "./lib/server.mjs";
 import { agree, fromCsv, fromSql } from "./lib/truth.mjs";
@@ -163,7 +163,7 @@ async function run({ agentFile, outDir, mode = opt.mode, repeats = whole("repeat
           try {
             r = await runOnce({
               agent, mode: m, files, limits, prompt: promptText.replace("{question}", () => q.text), dataDir: data, kitDir, rawDir: join(outDir, "raw", m, q.id, String(rep)),
-              mcp: connection && { url: `${server.url}/mcp`, token: connection.token }, secretWords: [], forbidden: ["truth.json", "questions.json"],
+              mcp: connection && { url: `${server.url}/mcp`, token: connection.token }, secretWords: secretValues(agent.env), forbidden: ["truth.json", "questions.json"],
             });
           } finally {
             const seen = connection && await server.disconnect(connection.id);

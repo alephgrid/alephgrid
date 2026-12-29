@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { writeCsv } from "./lib/data.mjs";
-import { Output, agentEnv, countedCost, loadAgent, needsPrice } from "./lib/runner.mjs";
+import { Output, agentEnv, countedCost, hider, loadAgent, needsPrice } from "./lib/runner.mjs";
 import { judge, outcome, readAnswer } from "./lib/score.mjs";
 import { agree, fromCsv } from "./lib/truth.mjs";
 
@@ -156,4 +156,23 @@ test("an agent gets only the listed variables", () => withData(({ dir, bench, ag
   const own = ["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"];
   assert.deepEqual(lines.find((l) => l.type === "env").names.filter((k) => !own.includes(k)), ["BENCH_NAMED", "HOME", "LANG", "LC_ALL", "PATH", "TERM", "TMPDIR"]);
   assert.throws(() => loadAgent(agentFile("bad.json", (a) => { a.env = ["ALEPHGRID_HOST"]; })), /"env"/);
+}));
+
+test("the values of named variables are not saved", () => withData(({ dir, bench, agentFile }) => {
+  const key = 'made-up "key" 123456', part = "made-up ";
+  const file = agentFile("leaky.json", (a) => {
+    a.env = ["BENCH_KEY", "BENCH_PART", "BENCH_SHORT"];
+    a.price = { input: 1, output: 1 };
+    // As a model with a shell could: it prints all it has, on both outputs, and answers with the key.
+    a.command.file = `env; env >&2; node -e 'console.log(JSON.stringify({ type: "end", text: "ANSWER: " + JSON.stringify([process.env.BENCH_KEY]), usage: { input: 1, output: 1 } }))'`;
+  });
+  const r = bench(file, "leaky", ["--max-total-cost", "1", "--questions", "q01"], { PATH: process.env.PATH, HOME: dir, BENCH_KEY: key, BENCH_PART: part, BENCH_SHORT: "short" });
+  assert.equal(r.status, 0, r.stderr);
+  const saved = readdirSync(join(dir, "leaky"), { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => [f.name, readFileSync(join(f.parentPath, f.name), "utf8")]);
+  assert.ok(saved.length >= 6);
+  for (const [name, text] of saved) assert.ok(!text.includes("made-up") && !text.includes("123456"), name);
+  for (const name of ["stdout.txt", "stderr.txt"]) assert.match(saved.find(([n]) => n === name)[1], /BENCH_KEY=\[secret\]\n/);
+  assert.match(saved.find(([n]) => n === "stdout.txt")[1], /BENCH_SHORT=short/);
+  assert.deepEqual(r.runs[0].answer, ["[secret]"]);
+  assert.deepEqual(hider(["12345678"], "tok")({ a: ["x12345678", 5, null], tok: "tok" }), { a: ["x[secret]", 5, null], "[token]": "[token]" });
 }));

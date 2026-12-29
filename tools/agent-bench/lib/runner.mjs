@@ -109,6 +109,29 @@ export function agentEnv(names = [], from = process.env) {
   return Object.fromEntries(Object.entries(from).filter(([k]) => always.includes(k) || k.startsWith("LC_") || names.includes(k)));
 }
 
+/**
+ * The values that must not be saved: those of the variables the agent file names. Short ones stay,
+ * as they would also hit ordinary text.
+ */
+export const secretValues = (names = [], from = process.env) => names.map((k) => from[k]).filter((v) => v?.length >= 8);
+
+const inJson = (s) => JSON.stringify(s).slice(1, -1);
+
+/** Takes secrets and the connection's token out of a text, or out of every text in a value. */
+export function hider(secrets, token) {
+  const words = secrets.map((w) => [w, "[secret]"]).concat(token ? [[token, "[token]"]] : [])
+    // The output is often JSON, or JSON in JSON, where a quote or a new line is written in another way.
+    .flatMap(([w, by]) => [w, inJson(w), inJson(inJson(w))].map((x) => [x, by]))
+    .sort((a, b) => b[0].length - a[0].length); // a word may be a part of another one
+  const hide = (v) => {
+    if (typeof v === "string") return words.reduce((s, [w, by]) => s.replaceAll(w, by), v);
+    if (Array.isArray(v)) return v.map(hide);
+    if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [hide(k), hide(x)]));
+    return v;
+  };
+  return hide;
+}
+
 /** The working folder of one run: the data files alone, or nothing. Links, so no room is used. */
 function workFolder(root, files) {
   const dir = join(root, "work");
@@ -167,11 +190,11 @@ export async function runOnce({ agent, mode, prompt, files, mcp, limits, rawDir,
     const flags = [];
     for (const { f, s } of stamps) { const n = statSync(f); if (n.size !== s.size || n.mtimeMs !== s.mtimeMs) throw new Error(`the agent changed ${f}; run "prepare" again`); }
     if (forbidden.some((w) => out.text.includes(w) || err.includes(w))) flags.push("its output names a file of the benchmark that it should not know");
-    const hide = (s) => secretWords.concat(mcp?.token ?? []).reduce((x, w) => x.replaceAll(w, "[token]"), s);
+    const hide = hider(secretWords, mcp?.token);
     mkdirSync(rawDir, { recursive: true });
     writeFileSync(join(rawDir, "stdout.txt"), hide(out.text));
     writeFileSync(join(rawDir, "stderr.txt"), hide(err));
-    return { status, exit: code, seconds: Math.round(seconds * 1000) / 1000, usage: out.usage(), usage_complete: out.complete, answer: status === "finished" ? readAnswer(reply) : undefined, flags };
+    return { status, exit: code, seconds: Math.round(seconds * 1000) / 1000, usage: out.usage(), usage_complete: out.complete, answer: status === "finished" ? hide(readAnswer(reply)) : undefined, flags };
   } finally {
     clearTimeout(timer); clearTimeout(force);
     if (child) signal("SIGKILL");

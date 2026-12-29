@@ -36,7 +36,10 @@ question first: `--questions q04 --repeats 1 --max-total-cost 2`. `probe` runs o
 
 A run writes to its own folder: `results.md`, `results.json`, `runs.jsonl` (one line per run),
 `run.json` (the settings) and `raw/` (all that the agent printed). The connection's token is
-taken out of the raw logs. Read them for names and paths of your computer before you publish them.
+taken out of what is saved, and so are the values of the variables that the agent file names in `env`,
+when they have 8 characters or more: they become `[token]` and `[secret]`. The kit finds them only as
+they are, not when the agent wrote them in another form, and it does not know other secrets of your
+computer. So read the raw logs for secrets, names and paths before you publish them.
 To add up runs that were made apart, with the same settings: `score DIR DIR --out DIR`.
 
 ## The data
@@ -121,7 +124,8 @@ It prints the total after each run and at the end. The limit is for one `run` co
 A run counts with the cost that the agent reports, or else with its tokens at the `price` in the agent
 file. If the agent reports no cost and the file has no price, the benchmark does not start. A run that
 was stopped before it reported its whole use counts as `--max-cost` at least. The limit is as good as
-these numbers: set a spending limit at the provider too.
+these numbers: set a spending limit at the provider too. The total can be passed only by what the last
+run costs above `--max-cost`, and the kit can stop a run only as fast as the agent reports its steps.
 
 **For each run:** `--time-limit` (300 seconds), `--max-tokens` (250,000, with what is read from a cache)
 and `--max-cost` (1 USD). The kit stops a run at its time limit. It can stop a run at
