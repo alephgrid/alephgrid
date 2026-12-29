@@ -20,7 +20,7 @@ release_id() { gh "$api/releases?per_page=100" | jq -r --arg t "$tag" '[.[] | se
 case "$mode" in
   draft)
     dist=$3
-    notes=$(awk -v v="$version" '$0 ~ "^## " { if (found) exit; if (index($0, "## " v) == 1) { found = 1; next } } found' CHANGELOG.md)
+    notes=$(awk -v v="$version" '$0 ~ "^## " { if (found) exit; if ($0 == "## " v || index($0, "## " v " ") == 1) { found = 1; next } } found' CHANGELOG.md)
     [ -n "$notes" ] || { echo "CHANGELOG.md has no \"## $version\" section" >&2; exit 1; }
     old=$(release_id)
     if [ -n "$old" ]; then

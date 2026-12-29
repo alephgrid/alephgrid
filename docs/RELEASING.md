@@ -68,15 +68,19 @@ The job `release-npm` publishes in one of two ways. Its output says which.
   2027.
 
 If there is no `NPM_TOKEN` and CircleCI gives no identity token, the job stops before it publishes
-anything.
+anything. If neither way works, a maintainer can [publish by hand](#publish-by-hand).
 
 A pre-release goes under the dist-tag `next`. Every other version gets `latest`, which is what
 `npx alephgrid` installs. See [Pre-releases](#pre-releases).
 
+npm refuses to make a stable version `latest` when a higher one is already published. A patch
+release for an older line therefore fails in this job and must be published
+[by hand](#publish-by-hand) with a dist-tag of its own, for example `--tag release-0.6`.
+
 ### Set it up on npm
 
-Do this for each of the five packages: npmjs.com → the package → Settings → Trusted publisher →
-CircleCI. Fill in:
+Do this for each of the five packages, on the website or on the command line. On the website:
+npmjs.com → the package → Settings → Trusted publisher → CircleCI. Fill in:
 
 | Field | Where to find it |
 |---|---|
@@ -91,16 +95,30 @@ Set the context id. Without it, a job of any branch in this project could ask fo
 and publish. With it, npm accepts only a job that has the `release` context, and that context is
 restricted to the maintainers.
 
-A new entry must publish within 2 days, or it expires. Add the entries when the release is ready to
-go, not earlier.
+On the command line, with npm 11.15 or later, signed in as an owner of the package:
+
+```bash
+npm trust circleci <package> \
+  --org-id <organization id> \
+  --project-id <project id> \
+  --pipeline-definition-id <pipeline definition id> \
+  --vcs-origin github.com/alephgrid/alephgrid \
+  --context-id <context id> \
+  --allow-publish
+```
+
+A new entry must publish within 2 days, or it expires
+([npm's page on trusted publishers](https://docs.npmjs.com/trusted-publishers), read 29 December
+2026). Add the entries when the release is ready to go, not earlier.
 
 ### Prove it once
 
 Only a real publish proves the setup. Use a pre-release.
 
-1. Remove `NPM_TOKEN` from the `release` context. While it is there, the job does not use trusted
-   publishing. Do not revoke the token on npm yet. CircleCI does not show a stored value again, so
-   keep a copy in a password manager, or be ready to create a new token.
+1. Check first that a way back exists: a copy of the token in a password manager (CircleCI does not
+   show a stored value again), or a maintainer who can [publish by hand](#publish-by-hand). Then
+   remove `NPM_TOKEN` from the `release` context. While it is there, the job does not use trusted
+   publishing. Do not revoke the token on npm yet.
 2. Add the trusted publisher to all five packages.
 3. Within 2 days, release a pre-release version `X.Y.Z-rc.N` as in [Each release](#each-release).
    Approval also publishes it on GitHub, Docker and PyPI, as [Pre-releases](#pre-releases) says.
@@ -108,9 +126,17 @@ Only a real publish proves the setup. Use a pre-release.
    `npm view alephgrid dist-tags` shows the new version under `next` and the old one under `latest`.
    Run `npx alephgrid@next --version`.
 
-If it fails, correct the entry on npm and re-run the job from CircleCI. Do not re-run it with SSH:
-npm rejects the identity token of such a run. To go back, put `NPM_TOKEN` into the context again
-and re-run the job. Packages that are already published are skipped.
+If it fails:
+
+- **"This command requires you to be logged in to https://registry.npmjs.org/"** means here that the
+  package has no entry on npm, or that its entry does not match this job. npm does not say which
+  field is wrong. Revoke the entry, add it again and re-run the job.
+- **A mistake in the job's own shell** needs a fix on `main` and the next `-rc.N` tag. A re-run
+  takes the configuration from the same tag, so it repeats the mistake.
+- **To go back,** put `NPM_TOKEN` into the context again and re-run the job.
+
+A re-run skips the packages that are already published. Do not re-run with SSH: the context refuses
+such a job (step 2 of [Once: who can release](#once-who-can-release)).
 
 ### After it works
 
@@ -120,8 +146,30 @@ and re-run the job. Packages that are already published are skipped.
 
 CircleCI cannot give npm a provenance statement, so the packages have none.
 
-The job installs its own npm, because the one that comes with Node 22 is too old. The version is
-pinned in `release-npm` in `.circleci/config.yml`. Change it in its own pull request.
+The job installs its own npm, because the one that comes with Node 22 is too old. Version and
+checksum are pinned in `release-npm` in `.circleci/config.yml`
+([CI.md](CI.md#release-safety) says how to update them).
+
+### Publish by hand
+
+For when CircleCI cannot publish to npm. It needs no stored token: an owner of the packages signs in
+with `npm login` and confirms with two-factor authentication. Start in a clean checkout of the tag:
+
+1. Download the four archives and `SHA256SUMS` of the release from GitHub into `dist/`, and compare
+   the checksums.
+2. Build the packages: `node tools/release/npm.mjs X.Y.Z dist npm-out`.
+3. In each of the four folders `npm-out/cli-*`, run `npm publish --access public`. Leave out a
+   package that already has this version.
+4. Wait until npm serves all four:
+
+   ```bash
+   node tools/release/npm_wait.mjs X.Y.Z alephgrid-linux-x64 alephgrid-linux-arm64 \
+     alephgrid-darwin-arm64 alephgrid-darwin-x64
+   ```
+
+5. Last, in `npm-out/alephgrid`, run `npm publish --access public`.
+
+For a pre-release add `--tag next` to every `npm publish`.
 
 ## Once: who can release
 
@@ -188,13 +236,12 @@ mistakes; it is read from the tag, so it does not replace the settings.
 5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 (a
-   [pre-release](#pre-releases) leaves `:latest` alone), and
-   the npm packages are published (see [npm: trusted publishing](#npm-trusted-publishing); the
-   platform packages first; then the job waits, up to 15 minutes, until npm serves all of them; then `alephgrid`; already published versions are
-   skipped, so the step can be re-run), and the four wheels are
-   uploaded to PyPI (a wheel already there with the same bytes is skipped; any other file under
-   that name stops the job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N`
-   becomes `X.Y.ZrcN`.
+   [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
+   [npm: trusted publishing](#npm-trusted-publishing); the platform packages first; then the job
+   waits, up to 15 minutes, until npm serves all of them; then `alephgrid`; already published
+   versions are skipped, so the step can be re-run), and the four wheels are uploaded to PyPI (a
+   wheel already there with the same bytes is skipped; any other file under that name stops the
+   job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N` becomes `X.Y.ZrcN`.
 7. Check: `npx alephgrid@X.Y.Z --version`, `uvx alephgrid@X.Y.Z --version`,
    `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`.
 
@@ -224,8 +271,9 @@ To try one: `npx alephgrid@next`, `uvx alephgrid@X.Y.ZrcN`,
 `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z-rc.N --version`, or
 `sh tools/install.sh --version X.Y.Z-rc.N`.
 
-For the stable release afterwards, put its own `## X.Y.Z - YYYY-MM-DD` section above the one of the
-pre-release. The release notes are the first section whose heading starts with the version.
+The stable release afterwards needs its own section `## X.Y.Z - YYYY-MM-DD` in the changelog. The
+one of the pre-release does not count for it. On npm the dist-tag `next` still names the old
+pre-release then; it may be left.
 
 ## Homebrew
 

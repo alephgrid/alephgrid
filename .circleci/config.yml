@@ -572,7 +572,8 @@ jobs:
             cargo_v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
             [ "$v" = "$cargo_v" ] || { echo "release_version $v is not Cargo.toml's $cargo_v"; exit 1; }
             [ "${CIRCLE_TAG:-}" = "v$v" ] || { echo "run the release on tag v$v (this is '${CIRCLE_TAG:-no tag}')"; exit 1; }
-            grep -q "^## $v" CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
+            # The whole version: "## 1.2.0-rc.1" is not the section of 1.2.0.
+            awk -v h="## $v" '$0 == h || index($0, h " ") == 1 { found = 1 } END { exit !found }' CHANGELOG.md || { echo "CHANGELOG.md has no '## $v' section"; exit 1; }
       - run:
           name: The tagged commit is on main
           command: |
@@ -777,9 +778,16 @@ jobs:
       - run:
           name: npm (pinned; the one that comes with Node 22 is too old for trusted publishing)
           command: |
-            v=11.21.0
+            # Version and checksum belong together; update both in one pull request (docs/CI.md,
+            # "Release safety"). The checksum is the sha512 that the registry lists as dist.integrity.
+            v=11.21.3
+            sha512="5Cf+jE+XctbhH/zjOOqXC+ity7eec/Tkk4Ql38tf6w+1htp2wYPHmE4c1R1Es3DY227Ac14+SLrlYJwkBicbTg=="
+            f="$HOME/npm-$v.tgz"
+            curl -fsSL -o "$f" "https://registry.npmjs.org/npm/-/npm-$v.tgz"
+            got=$(node -p 'require("crypto").createHash("sha512").update(require("fs").readFileSync(process.argv[1])).digest("base64")' "$f")
+            [ "$got" = "$sha512" ] || { echo "npm $v has the sha512 $got, expected $sha512: not installing it" >&2; exit 1; }
             # A folder of its own: npm does not replace itself while it runs, and no sudo is needed.
-            npm install --global --prefix "$HOME/npm-cli" --ignore-scripts --no-audit --no-fund "npm@$v"
+            npm install --global --prefix "$HOME/npm-cli" --ignore-scripts --no-audit --no-fund "$f"
             echo 'export PATH="$HOME/npm-cli/bin:$PATH"' >> "$BASH_ENV"
       - run:
           name: Node and npm are new enough for trusted publishing
@@ -812,7 +820,6 @@ jobs:
               echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > ~/.npmrc
             else
               echo "Publishing to npm with trusted publishing (OIDC): NPM_TOKEN is not set"
-              oidc_token   # stop here, before anything is published, when there is none
             fi
             # People install the dist-tag "latest", npm's default. A pre-release must not move it.
             tag=()
@@ -833,7 +840,8 @@ jobs:
                 echo "$name@$v is on npm with other contents ($published, this build is $local): not publishing on top of it" >&2
                 exit 1
               fi
-              # A fresh token for each package: this job can wait long before the launcher.
+              # A fresh token for each package: this job can wait long before the launcher. Without
+              # one the job stops at the first package, before anything is published.
               if [ -z "${NPM_TOKEN:-}" ]; then oidc_token; fi
               (cd "$d" && npm publish --access public "${tag[@]}")
             }
