@@ -744,3 +744,46 @@ async fn the_reviewer_is_told_that_evidence_still_waits() {
     server.stop().await;
 }
 
+/// A large Table sorted or filtered by a formula column goes by stored results. While they are
+/// out of date, its rows are not exact.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_rows_in_the_order_of_earlier_results_are_not_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let wb = server.create_workbook("Orders").await;
+    let mut ws = server.ws(&wb).await;
+    // Results are stored from 200,000 rows on; 200 orders for each customer.
+    ws.ok("create_table_from_query", json!({ "name": "customers", "sql": "SELECT i AS id, 'c' || lpad(CAST(i AS VARCHAR), 4, '0') AS name FROM range(1000) t(i)" })).await;
+    ws.ok("create_table_from_query", json!({ "name": "orders", "sql": "SELECT i AS id, i % 1000 AS cid FROM range(200000) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "orders", "name": "who", "formula": "=XLOOKUP([@cid],customers[id],customers[name])", "language": "sheet" })).await;
+    ws.ok("table_view_set", json!({ "table": "orders", "sort": [{ "column": "who", "desc": true }], "filters": [], "base_view_rev": 0 })).await;
+    let sheets = ws.ok("sheets", json!({})).await;
+    let on = |name: &str| sheets.as_array().unwrap().iter().find_map(|s| s["tables"].as_array().into_iter().flatten().find(|t| t["name"] == name).map(|t| (s["name"].as_str().unwrap().to_string(), t["view_id"].as_u64().unwrap()))).unwrap();
+    let ((sheet, _), (_, customers)) = (on("orders"), on("customers"));
+    let mut mcp = agent(&server, &wb).await;
+    let reads = [
+        ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A1:C3" })),
+        ("preview_table", json!({ "workbook": wb, "table": "orders", "filters": [{ "column": "who", "op": "eq", "value": "c0999" }], "limit": 500 })),
+    ];
+    for (tool, args) in &reads {
+        let v = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!((&v["truncated"], &v["exact"]), (&json!(false), &json!(true)), "{tool}: {}", v["rows"][1]);
+    }
+    // Made in the engine directly, and the new results are marked as queued without anyone
+    // working them out: reads go by the earlier ones for as long as the test wants.
+    let h = server.state.controller.handle(&wb).unwrap();
+    h.with_engine(move |wb| {
+        wb.edit(customers, &[alephgrid_core::CellEdit { row: 999, column: "name".into(), value: Some("a999".into()), record: None, base: None }])?;
+        assert_eq!(wb.stale_results()?, ["orders"]);
+        wb.shared().results_queued("orders");
+        Ok(())
+    })
+    .unwrap();
+    drop(h);
+    for (tool, args) in &reads {
+        let v = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!((&v["truncated"], &v["exact"]), (&json!(false), &json!(false)), "{tool}: {}", v["rows"][1]);
+    }
+    server.stop().await;
+}
+
