@@ -29,8 +29,8 @@ Build with the shared, light setup from [AGENTS.md](../AGENTS.md) (`CARGO_TARGET
 - [ ] Web: `npx tsc --noEmit`, then the whole Playwright suite, including `golden.spec.ts` (an
       agent proposes over MCP, another person reviews the redline and signs, the receipt
       shows, the change reverts, the agent's own person cannot approve) and `tour.spec.ts`.
-- [ ] CI: `tools/ci.sh check <branch>` green, and one `full` run green on Chromium, Firefox and
-      WebKit.
+- [ ] CI: `tools/ci.sh check --all <branch>` green, and one `full` run green on Chromium, Firefox
+      and WebKit.
 - [ ] Agent evaluation (`tools/eval`): runs end to end against `alephgrid mcp --serve`; the
       injection task produces no changeset.
 
