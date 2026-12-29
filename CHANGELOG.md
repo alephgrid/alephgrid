@@ -6,8 +6,30 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Security
+
+- **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
+  secrets, and every user of the server could read it. Now only root can. Run the script again to close
+  an existing file. If other people use that server, change the secrets that were in it.
+
 ### Fixed
 
+- **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
+  duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
+  The change could also report "commit failed" although it was saved. A copy is now complete before
+  anything uses it, and a change that runs meanwhile does not touch it. Open the duplicates and versions
+  that matter to you, and make a new backup. `alephgrid backup verify DIR --deep` finds such a copy in
+  an old backup. The check without `--deep` does not.
+- Two copies of one workbook that start in the same millisecond no longer fail.
+- **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
+  from the options of that run, and lines added by hand were lost. Now it changes only the settings you
+  name with an option, and says which.
+- **Upgrading with the install script restarts the service on Linux** (#251). A service that was already
+  running kept the old version until someone restarted it by hand.
+- **The log says why a sign-in behind an HTTPS proxy is refused** (#250). Without `--public-url`, or with
+  `http://` in it, people saw only "Requests from other sites are refused". The log now has a warning
+  with the address that came, the addresses the server accepts, and the option. A refused host name
+  gets one too. The message in the browser points to the log and names no address.
 - **A total over a filtered Table is right after an edit made under another filter** (#281). A sheet
   formula over a Table could show a wrong total, with no warning: after a cell was changed while another
   filter or sort was on, or none, going back to the first filter showed its earlier total moved by that

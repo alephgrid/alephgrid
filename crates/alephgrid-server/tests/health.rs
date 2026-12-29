@@ -407,6 +407,11 @@ async fn the_diagnostics_bundle_holds_no_secrets_names_or_contents() {
     // Even a careless log line is cut before it goes into the bundle.
     tracing::warn!(target: "alephgrid_server::diagnostics_test", "diagnostics test: metrics-token-SECRET-777 {service} {} member@example.com", common::ADMIN_EMAIL);
 
+    // The log names the address of a refused page and host; the bundle does not.
+    let login = admin.http.post(admin.url("/api/auth/login")).header("Origin", "https://grid.secret-corp.example").json(&serde_json::json!({})).send().await.unwrap();
+    assert_eq!(login.status(), 403);
+    assert_eq!(admin.http.get(admin.url("/api/config")).header("Host", "grid.secret-corp.example").send().await.unwrap().status(), 421);
+
     let anon = srv.anonymous();
     assert_eq!(anon.get("/api/admin/diagnostics").await.0, 401);
     let org = admin.me["orgs"][0]["org"]["id"].as_str().unwrap().to_string();
@@ -441,6 +446,9 @@ async fn the_diagnostics_bundle_holds_no_secrets_names_or_contents() {
     ];
     for s in secrets {
         assert!(!text.contains(s), "{s} is in the bundle");
+    }
+    for kept in ["refused a request from another origin", "origin=[address] accepted=[address]", "host=[address] accepted=[address]"] {
+        assert!(text.contains(kept), "{kept} is not in the bundle");
     }
     // Log lines keep workbook and space ids (random, they match the server's own log);
     // nothing else does.

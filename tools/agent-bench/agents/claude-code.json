@@ -1,0 +1,20 @@
+{
+  "name": "Claude Code",
+  "command": {
+    "file": "claude -p --model \"${BENCH_MODEL:?set BENCH_MODEL}\" --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --tools Bash,Read,Write,Edit,Glob,Grep --allowedTools Bash,Read,Write,Edit,Glob,Grep --max-budget-usd {max_cost_usd}",
+    "alephgrid": "claude -p --model \"${BENCH_MODEL:?set BENCH_MODEL}\" --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --mcp-config {mcp_config} --tools \"\" --allowedTools mcp__alephgrid --max-budget-usd {max_cost_usd}"
+  },
+  "output": {
+    "format": "jsonl",
+    "answer": { "where": { "type": "result" }, "path": "result" },
+    "usage": {
+      "where": { "type": "result" },
+      "input": "usage.input_tokens", "cache_write": "usage.cache_creation_input_tokens", "cache_read": "usage.cache_read_input_tokens", "output": "usage.output_tokens",
+      "cost_usd": "total_cost_usd"
+    },
+    "live": {
+      "where": { "type": "assistant" }, "id": "message.id",
+      "input": "message.usage.input_tokens", "cache_write": "message.usage.cache_creation_input_tokens", "cache_read": "message.usage.cache_read_input_tokens", "output": "message.usage.output_tokens"
+    }
+  }
+}

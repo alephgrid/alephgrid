@@ -563,7 +563,8 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
     if let Some(allowed) = &state.config.auth.allowed_hosts {
         let name = host_name(host);
         if !allowed.iter().any(|a| a == &name) {
-            return ApiError::new(StatusCode::MISDIRECTED_REQUEST, "this server does not answer to that host name").into_response();
+            crate::auth::refused::host(host, allowed);
+            return ApiError::new(StatusCode::MISDIRECTED_REQUEST, "this server does not answer to that host name. If it is your own server, its log says which names it answers to").into_response();
         }
     }
     // OAuth clients post to the token and revocation endpoints from their own origin, with no
@@ -571,8 +572,11 @@ async fn guard(State(state): State<Shared>, req: Request, next: Next) -> Respons
     let oauth_client = matches!(req.uri().path(), "/oauth/token" | "/oauth/revoke") && crate::auth::session_secret(headers).is_none();
     if !oauth_client {
         if let Err(why) = crate::auth::csrf::check(headers, req.method(), state.config.auth.public_url.as_deref()) {
-        return ApiError::new(StatusCode::FORBIDDEN, why).into_response();
-    }
+            if let crate::auth::csrf::Refused::OtherOrigin { origin, accepted } = &why {
+                crate::auth::refused::origin(origin, accepted);
+            }
+            return ApiError::new(StatusCode::FORBIDDEN, why.message()).into_response();
+        }
     }
     let res = next.run(req).await;
     if !(res.status().is_client_error() || res.status().is_server_error()) {
