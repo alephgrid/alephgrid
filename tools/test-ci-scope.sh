@@ -117,6 +117,8 @@ git checkout -q client
 verify "CI accepts the right scope" web passes
 verify "CI accepts a wider scope" server passes
 verify "CI refuses a scope that is too narrow" docs fails
+verify "CI refuses a scope it does not know" webb fails
+verify "CI accepts the full scope" all passes
 git checkout -q main
 verify "CI refuses to guess when nothing changed" server fails
 

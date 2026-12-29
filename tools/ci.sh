@@ -103,6 +103,8 @@ case "${1:-}" in
     ;;
   verify-scope) # in CI: fail when the checked-out commit needs a wider scope than the one given
     given=${2:?usage: tools/ci.sh verify-scope SCOPE}
+    # `rank` takes a name it does not know for `all`; here that would accept any change.
+    case "$given" in docs|web|server|all) ;; *) echo "unknown scope $given" >&2; exit 2 ;; esac
     found=$(scope_of_commit HEAD)
     echo "This commit needs the scope ${found%% *} (${found#* }); this run has $given"
     [ "$(rank "${found%% *}")" -le "$(rank "$given")" ] || { echo "too little would run: use tools/ci.sh check --all" >&2; exit 1; }
