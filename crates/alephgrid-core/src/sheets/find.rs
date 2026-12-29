@@ -357,7 +357,10 @@ impl Sheets {
         for hit in all {
             if let Some(next) = finder.changed(&hit.text, replacement) {
                 if let Some((value, _)) = self.entered(index, &hit, next, search)? {
-                    inputs.push(SheetInput { row: hit.row, column: hit.column, value, base: None });
+                    let input = SheetInput { row: hit.row, column: hit.column, value, base: None };
+                    // Text in a cell with the format Text stays text; a number there stays a number.
+                    let text = matches!(self.held(index, hit.row, hit.column)?, super::whatif::Held::Text(_)) && !self.typed(index, hit.row, hit.column)?.starts_with('=');
+                    inputs.push(if text { self.kept_as_text(index, &[input]).into_owned().remove(0) } else { input });
                 }
             }
         }

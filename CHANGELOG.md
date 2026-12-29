@@ -12,7 +12,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
   phone numbers that begin with `+`. Text that begins with `=` is still a formula, and a checkbox is still
   TRUE or FALSE. A number that was in the cell before it got the format stays a number until someone
-  types in the cell. A rule for numbers or dates now refuses what is typed there, because it would be text.
+  types in the cell. Typing a number again in such a cell makes it text. A rule for numbers or dates now
+  refuses what is typed there, because it would be text.
+  - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
   type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter

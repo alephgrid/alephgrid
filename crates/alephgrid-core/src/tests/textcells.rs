@@ -254,3 +254,58 @@ fn what_a_tool_worked_out_stays_a_number_in_a_text_cell() {
     assert!(wb.reader().unwrap().sheet_rule_check(0, 0, 0, "12").unwrap().is_some());
     assert!(wb.check_sheet_inputs(0, &input).is_err());
 }
+
+// Replace, and changes that wait (review of #145).
+
+/// Replaces `find` with `with` in A1, after the preview; what the cell shows is what it showed.
+fn replaced(wb: &mut Workbook, find: &str, with: &str) -> String {
+    let search = SheetSearch { text: find.into(), ..Default::default() };
+    let preview = wb.sheets().replace_preview(Some(0), &search, with, Some(one(0))).unwrap();
+    assert_eq!(preview.cells, 1, "{find:?}");
+    let n = wb.with_sheets(|s| s.replace_within(0, &search, with, Some(one(0)))).unwrap();
+    assert_eq!(n, 1, "{find:?}");
+    preview.sample[0].after.clone()
+}
+
+#[test]
+fn replacing_in_a_text_cell_leaves_text_as_the_preview_shows_it() {
+    let mut wrong = Vec::new();
+    for left in ["007", "12345678901234567890", "15%", "4/1/27", "1e5", "TRUE", "14:30", "+91 98", "-5"] {
+        let typed = format!("ID-{left}");
+        let mut wb = sheet(&["@"]);
+        type_in(&mut wb, 0, 0, &typed);
+        let preview = replaced(&mut wb, "ID-", "");
+        let shown = wb.sheets().shown_text(0, 0, 0).unwrap();
+        if (holds(&wb, 0), &shown, preview.as_str()) != (format!("text:{left}"), &preview, left) {
+            wrong.push(format!("{typed}: the preview shows {preview:?}, the cell holds {}", holds(&wb, 0)));
+        }
+        // One step takes it back.
+        assert!(wb.undo_sheet_step(false).unwrap().changed);
+        assert_eq!(holds(&wb, 0), format!("text:{typed}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn replacing_in_every_sheet_leaves_text_in_text_cells_too() {
+    let mut wb = sheet(&["@", "general"]);
+    type_in(&mut wb, 0, 0, "ID-007");
+    type_in(&mut wb, 1, 0, "ID-007");
+    let search = SheetSearch { text: "ID-".into(), ..Default::default() };
+    assert_eq!(wb.with_sheets(|s| s.replace_all_sheets(&search, "")).unwrap(), 2);
+    assert_eq!((holds(&wb, 0), holds(&wb, 1)), ("text:007".into(), "#7".into()));
+}
+
+/// What Replace did before and does still: numbers and formulas in Text cells, and other formats.
+#[test]
+fn replacing_leaves_numbers_formulas_and_other_formats_as_they_were() {
+    let mut wb = numbers_in_text_cells();
+    replaced(&mut wb, "5", "0012");
+    assert_eq!((holds(&wb, 0), held(&wb, 0, 0, 1)), ("#12".into(), "#15".into()));
+    for (left, wanted) in [("007", "#7"), ("15%", "#0.15"), ("TRUE", "true"), ("abc", "text:abc")] {
+        let mut wb = sheet(&["general"]);
+        type_in(&mut wb, 0, 0, &format!("ID-{left}"));
+        replaced(&mut wb, "ID-", "");
+        assert_eq!(holds(&wb, 0), wanted, "{left}");
+    }
+}
