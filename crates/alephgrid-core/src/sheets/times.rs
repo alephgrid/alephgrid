@@ -83,16 +83,28 @@ pub(crate) fn counted_time(m: &UserModel, index: u32, row: u32, column: u32, tex
     }
     let (row, column) = (row as i32 + 1, column as i32 + 1);
     let code = m.get_cell_style(index, row, column).ok()?.num_fmt;
-    let mut parser = Parser::new(&code);
-    parser.parse();
-    let Some(ParsePart::Date(format)) = parser.parts.first() else { return None };
-    if !format.tokens.iter().any(|t| matches!(t, TextToken::ElapsedHour | TextToken::ElapsedHourPadded)) {
+    if !counts_hours(&code) {
         return None;
     }
     if let Ok(CellValue::Number(n)) = m.get_model().get_cell_value_by_index(index, row, column) {
         if m.get_cell_content(index, row, column).is_ok_and(|shown| shown == text) {
             return Some(n);
         }
+    }
+    counted_in(text, &code)
+}
+
+/// Whether a number format counts hours past 24.
+fn counts_hours(code: &str) -> bool {
+    let mut parser = Parser::new(code);
+    parser.parse();
+    matches!(parser.parts.first(), Some(ParsePart::Date(format)) if format.tokens.iter().any(|t| matches!(t, TextToken::ElapsedHour | TextToken::ElapsedHourPadded)))
+}
+
+/// [`counted_time`] for a cell of the number format `code`, whatever it holds.
+pub(crate) fn counted_in(text: &str, code: &str) -> Option<f64> {
+    if !text.contains(':') || !counts_hours(code) {
+        return None;
     }
     let parts: Vec<&str> = text.trim().split(':').collect();
     let digits = |p: &str, most: usize| (1..=most).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());

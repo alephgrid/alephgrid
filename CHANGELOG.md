@@ -33,6 +33,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
   without a change keeps the seconds that the cell does not show: `14:30` over a time that shows 14:30 but
   holds more seconds changes nothing, and `14:30:00` clears them.
+  - A paste that brings a number format is read by that format, not by the one the cell had: `26:24` pasted
+    with `[h]:mm` into a General cell is the time, and pasted with `mm:ss` over a cell of `[h]:mm` it is
+    text. The order of day and month in `4/1/27` follows the same rule.
+  - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
+    held text, and dragging gave the texts `26:25`, `26:26`.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
   14. A part with zeros at its start now stays text, in cells of any format. Other parts become numbers and
   dates as before, and the preview shows them as the cells will. A part such as `+A1` is no longer a formula.

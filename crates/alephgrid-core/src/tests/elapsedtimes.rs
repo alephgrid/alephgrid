@@ -250,3 +250,91 @@ fn a_time_pasted_over_the_same_shown_time_keeps_the_seconds_that_are_not_shown()
         assert!(same(number(&wb, 0), wanted / 86_400.0), "typed {text}: {:?}", number(&wb, 0));
     }
 }
+
+// A paste that brings a number format (the format after the paste reads the text).
+
+/// A1 of this format holds `was`; `text` is pasted into it with the number format `brought`. The cell
+/// holds `Ok` of a number or `Err` of a text.
+fn pasted_with(code: &str, was: &str, text: &str, brought: &str) -> Result<f64, String> {
+    use crate::sheets::{PasteMode, PastedCell};
+    let mut wb = sheet(code, "0.5");
+    type_in(&mut wb, was);
+    let before = (number(&wb, 0), shows(&wb));
+    let style = Some(StylePatch { num_fmt: Some(brought.into()), ..Default::default() });
+    let cell = PastedCell { value: text.into(), text: false, style, formula: None };
+    wb.paste_cells(0, (0, 0), &[vec![cell]], PasteMode::All, &Default::default()).unwrap();
+    assert!(wb.sheets().number_format(0, 0, 0).unwrap().eq_ignore_ascii_case(brought), "{text} with {brought} into {code}");
+    let now = number(&wb, 0).ok_or_else(|| shows(&wb));
+    assert!(wb.undo_sheet_step(false).unwrap().changed);
+    assert_eq!((number(&wb, 0), shows(&wb), wb.sheets().number_format(0, 0, 0).unwrap()), (before.0, before.1, code.to_string()), "one step back");
+    now
+}
+
+#[test]
+fn a_paste_reads_its_text_by_the_format_it_brings() {
+    let (time, half_past_two) = (Ok(1.1), Ok(14.5 / 24.0));
+    let text = |t: &str| Err(t.to_string());
+    let mut wrong = Vec::new();
+    for (code, pasted, brought, wanted) in [
+        ("[h]:mm", "26:24", "mm:ss", text("26:24")),
+        ("[h]:mm", "26:24", "general", text("26:24")),
+        ("[h]:mm", "26:24", "0.00", text("26:24")),
+        ("[h]:mm", "26:24", "m/d/yyyy", text("26:24")),
+        ("[h]:mm", "26:24", "hh:mm", text("26:24")),
+        ("[h]:mm", "26:24", "@", text("26:24")),
+        ("[h]:mm", "26:24", "[h]:mm:ss", time.clone()),
+        ("general", "26:24", "[h]:mm", time.clone()),
+        ("0.00", "26:24", "[h]:mm", time.clone()),
+        ("@", "26:24", "[h]:mm", time),
+        ("general", "26:99", "[h]:mm", text("26:99")),
+        ("[h]:mm", "14:30", "0.00", half_past_two.clone()),
+        ("general", "14:30", "[h]:mm", half_past_two.clone()),
+        ("@", "14:30", "general", half_past_two),
+        // The day is first in the cell before the paste, or in the one after it.
+        ("d/m/yy", "4/1/27", "general", Ok(46478.0)),
+        ("d/m/yy", "4/1/27", "m/d/yy", Ok(46478.0)),
+        ("m/d/yy", "4/1/27", "d/m/yy", Ok(46391.0)),
+        ("d/m/yy", "15%", "0.00", Ok(0.15)),
+        ("[h]:mm", "word", "0.00", text("word")),
+        ("@", "007", "0", Ok(7.0)),
+    ] {
+        let now = pasted_with(code, "0.25", pasted, brought);
+        let right = match (&now, &wanted) { (Ok(a), Ok(b)) => same(Some(*a), *b), (a, b) => a == b };
+        if !right {
+            wrong.push(format!("{pasted} with {brought} into {code}: {now:?}, wanted {wanted:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The cell held a time with ten seconds that `[h]:mm` does not show. They were not copied.
+#[test]
+fn a_paste_with_its_format_takes_nothing_of_the_number_before() {
+    let with_seconds = (95_050.0f64 / 86_400.0).to_string();
+    for code in ["general", "[h]:mm"] {
+        assert!(same(pasted_with(code, &with_seconds, "26:24", "[h]:mm").ok(), 1.1), "{code}");
+    }
+}
+
+/// Without a number format of its own a paste reads by the format of the cell, as before.
+#[test]
+fn a_paste_without_a_number_format_reads_by_the_cell() {
+    use crate::sheets::{PasteMode, PastedCell};
+    for style in [None, Some(StylePatch { b: Some(true), ..Default::default() })] {
+        let mut wb = sheet("[h]:mm", "0.5");
+        let cell = PastedCell { value: "26:24".into(), text: false, style, formula: None };
+        wb.paste_cells(0, (0, 0), &[vec![cell]], PasteMode::All, &Default::default()).unwrap();
+        assert!(same(number(&wb, 0), 1.1));
+        assert_eq!(shows(&wb), "26:24");
+    }
+}
+
+/// One time over 24 hours goes on by days, as one of 14:30 does.
+#[test]
+fn a_dragged_time_over_24_hours_goes_on_by_days() {
+    let mut wb = sheet("[h]:mm", "1.1");
+    let area = |rows: u32| CellArea { row: 0, column: 0, rows, columns: 1 };
+    wb.with_sheets(|s| s.drag_fill(0, area(1), area(3))).unwrap();
+    let shown = |row: i32| wb.sheets().model().unwrap().get_formatted_cell_value(0, row, 1).unwrap();
+    assert_eq!([1, 2, 3].map(shown), ["26:24", "50:24", "74:24"]);
+}

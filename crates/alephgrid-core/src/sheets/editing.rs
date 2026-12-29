@@ -114,6 +114,17 @@ pub struct PastedCell {
     pub formula: Option<String>,
 }
 
+/// What a pasted cell writes.
+enum Pasted {
+    Formula(String),
+    /// Its value as text.
+    Text,
+    /// What its value is in the format it brings along.
+    Number(f64),
+    /// Its value as if it was typed.
+    Typed,
+}
+
 /// Lines around one pasted cell, each a border style (`thin`, `medium`, `thick`, `double`,
 /// `dotted`, `mediumdashed`) with a colour after it if it has one: `thin #FF0000`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, TS)]
@@ -755,6 +766,38 @@ impl Sheets {
         self.number_format(index, row, column).is_ok_and(|f| f == super::TEXT_FORMAT)
     }
 
+    /// How [`Self::paste_beside`] writes a pasted cell.
+    fn pasted_as(&self, index: u32, row: u32, column: u32, cell: &PastedCell, mode: PasteMode, boxes: &[CellArea]) -> Pasted {
+        let formula = cell.formula.as_deref().filter(|_| matches!(mode, PasteMode::All | PasteMode::Formulas));
+        if let Some(f) = formula.and_then(|f| self.pasted_formula(index, row, column, f)) {
+            return Pasted::Formula(f);
+        }
+        // A cell for text takes a number or a date as the text it was.
+        if cell.text || cell.value.starts_with('=') || self.pasted_as_text(index, row, column, cell, mode, boxes) {
+            return Pasted::Text;
+        }
+        let Some(code) = cell.style.as_ref().and_then(|s| s.num_fmt.as_deref()) else { return Pasted::Typed };
+        // A date was written by its own format, and is read by it.
+        let is_date = ironcalc::base::formatter::lexer::is_likely_date_number_format;
+        if let Some(n) = is_date(code).then(|| super::times::date_in(cell.value.trim(), code)).flatten() {
+            return Pasted::Number(n);
+        }
+        // The cell has the pasted format in the end, and not the one that would read the text now.
+        if mode == PasteMode::All && !cell.value.is_empty() {
+            if let Some(n) = super::times::counted_in(&cell.value, code) {
+                return Pasted::Number(n);
+            }
+            if self.number_format(index, row, column).is_ok_and(|now| now == super::TEXT_FORMAT || is_date(&now)) {
+                return match crate::sheetrules::typed_number(&cell.value, ironcalc::base::formatter::format::is_day_first_date_format(code)) {
+                    Some(n) => Pasted::Number(n),
+                    None if cell.value.contains(':') => Pasted::Text,
+                    None => Pasted::Typed,
+                };
+            }
+        }
+        Pasted::Typed
+    }
+
     /// The pasted values as cell inputs, for a check before they are written.
     pub(crate) fn pasted_inputs(&self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, boxes: &[CellArea]) -> Result<Vec<SheetInput>> {
         self.check_index(index)?;
@@ -784,7 +827,6 @@ impl Sheets {
             PasteMode::Formulas | PasteMode::Values => (true, false),
             PasteMode::Formats => (false, true),
         };
-        let formulas = matches!(mode, PasteMode::All | PasteMode::Formulas);
         let inside = |row: u32, column: u32, rows: u32, columns: u32| {
             row as u64 + rows as u64 <= target.rows as u64 && column as u64 + columns as u64 <= target.columns as u64
         };
@@ -819,21 +861,17 @@ impl Sheets {
                 if !values {
                     continue;
                 }
-                let formula = cell.and_then(|p| p.formula.as_deref()).filter(|_| formulas).and_then(|f| self.pasted_formula(index, r, c, f));
-                // A date was written by its own format, and is read by it.
-                let code = cell.filter(|p| !p.text).and_then(|p| p.style.as_ref()?.num_fmt.as_deref()).filter(|f| ironcalc::base::formatter::lexer::is_likely_date_number_format(f));
-                let date = code.and_then(|f| Some((super::times::date_in(cell?.value.trim(), f)?, f)));
-                if let (Some((_, f)), None, false) = (date, &formula, formats) {
-                    dates.push((r, c, f.to_string()));
-                }
-                let (value, text) = match (cell, formula) {
-                    (_, Some(f)) => (f, false),
-                    // A cell for text takes a number or a date as the text it was.
-                    (Some(p), None) if self.pasted_as_text(index, r, c, p, mode, boxes) => (super::literal_text(&p.value), true),
-                    (Some(_), None) if date.is_some() => (date.map(|(n, _)| n.to_string()).unwrap_or_default(), false),
-                    (Some(p), None) if p.text => (super::literal_text(&p.value), true),
-                    (Some(p), None) => (p.value.clone(), p.value.starts_with('=')),
-                    (None, None) => (String::new(), false),
+                let (value, text) = match cell.map(|p| (p, self.pasted_as(index, r, c, p, mode, boxes))) {
+                    None => (String::new(), false),
+                    Some((_, Pasted::Formula(f))) => (f, false),
+                    Some((p, Pasted::Text)) => (super::literal_text(&p.value), true),
+                    Some((p, Pasted::Number(n))) => {
+                        if let (false, Some(code)) = (formats, p.style.as_ref().and_then(|s| s.num_fmt.clone())) {
+                            dates.push((r, c, code));
+                        }
+                        (n.to_string(), false)
+                    }
+                    Some((p, Pasted::Typed)) => (p.value.clone(), false),
                 };
                 inputs.push((SheetInput { row: r, column: c, value, base: None }, text));
             }
