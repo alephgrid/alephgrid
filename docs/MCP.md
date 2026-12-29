@@ -331,8 +331,8 @@ and `propose` for every tool that changes something or asks to. Proposal tools p
   server asks the source and settles it within minutes (to `applied`, or back to `pending` if
   nothing reached the source). Check `changeset_status` again later.
 - Evidence (premise pins): every read a run makes (`run_query`, `run_saved_query`,
-  `preview_table`, `read_sheet`, `run_analysis`) becomes a premise of what the run proposes
-  next; its reply names it (`premise`). The server keeps the request, the tables and their
+  `preview_table`, `read_sheet`, `read_range`, `run_analysis`) becomes a premise of what the run
+  proposes next; its reply names it (`premise`). The server keeps the request, the tables and their
   revisions, the row count and a keyed digest of what came back, never the values. A changeset
   carries its run's premises for that workbook (the newest 25) in `premises`. If a premise's
   data moves before a person approves, the changeset goes `stale` and `reason` names the read,

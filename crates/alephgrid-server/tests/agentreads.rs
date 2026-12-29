@@ -606,3 +606,35 @@ async fn the_reviewer_sees_which_range_was_read() {
     assert!(said.contains(&beside) && said.contains("A1:D3"), "{said}");
     desk.stop().await;
 }
+
+/// A read stored before `read_range` counted as evidence has no description. It is checked like
+/// a new one: it holds while its cells are the same, and not after they changed. Either way the
+/// person who reviews the change is told what was read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_range_stored_without_a_description_is_checked_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    let as_stored_before = |server: &TestServer| {
+        let n = server.state.auth.store.txn(|c| Ok(c.execute(r#"UPDATE agent_premises SET body = replace(body, '"what":"Notes!A1:A1"', '"what":""')"#, [])?)).unwrap();
+        assert!(n > 0, "a read is stored");
+    };
+    let run = desk.read("read_range", "Notes", "A1:A1").await;
+    as_stored_before(&desk.server);
+    let out = desk.propose("propose_append_rows", 200, &run).await;
+    assert_eq!(out["isError"], false, "nothing changed: {out}");
+    let changeset = out["structuredContent"]["changeset"].as_str().unwrap().to_string();
+    let premise = desk.reviewed(&changeset).await["premises"][0].clone();
+    assert_eq!((&premise["check"]["status"], &premise["what"]), (&json!("holds"), &json!("Notes!A1:A1")), "{premise}");
+    desk.change(Change::Note).await;
+    let decided = desk.approve(&changeset).await;
+    assert_eq!(decided["state"], "stale", "{decided}");
+    assert!(decided["reason"].as_str().unwrap().contains("Notes!A1:A1"), "{decided}");
+
+    let run = desk.read("read_range", "Notes", "A1:A1").await;
+    as_stored_before(&desk.server);
+    desk.change(Change::Note).await;
+    let out = desk.propose("propose_append_rows", 200, &run).await;
+    assert_eq!(out["isError"], true, "the cell changed: {out}");
+    assert_eq!(desk.written(200).await, json!(0));
+    desk.stop().await;
+}

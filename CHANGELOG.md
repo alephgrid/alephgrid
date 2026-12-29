@@ -11,6 +11,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - An agent that reads a narrow range far to the right of a sheet, such as `CV1:CV5000`, gets every
   cell. Before, the rows past a point came back empty and the answer still called itself exact. This
   applies to `read_sheet` and `read_range`. (#294)
+- Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with
+  `read_sheet`. If they change, the proposal is refused or goes stale, and nothing is written. Before,
+  the reviewer was told that the evidence held. The reviewer now sees which range was read. (#295)
 
 ## 0.6.0 - 2026-12-27
 

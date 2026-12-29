@@ -2,8 +2,8 @@
 //! evidence of what it proposes, and a change whose evidence moved is not applied.
 //!
 //! * [`record`]: every pinned agent read (`run_query`, `run_saved_query`, `preview_table`,
-//!   `read_sheet`, `run_analysis`; `fetch_result` pages a read already recorded) is stored in
-//!   the control database (`agent_premises`) for the connection's run: the normalized
+//!   `read_sheet`, `read_range`, `run_analysis`; `fetch_result` pages a read already recorded)
+//!   is stored in the control database (`agent_premises`) for the connection's run: the normalized
 //!   request, the tables and their data revisions, the revision, the row count and a keyed
 //!   digest of the masked result (HMAC under the server's key, so a digest of a small result
 //!   cannot be guessed back to its values). Values are never stored, except the numbers of a
@@ -11,8 +11,8 @@
 //! * [`for_proposal`]: the run's premises for the workbook (the latest read of each request,
 //!   at most [`MAX_PREMISES`]) attach to the changeset at proposal.
 //! * [`evaluate`]: set-based re-check. A premise whose tables' data revisions did not move
-//!   holds without reading a row; only the others run again, through the same code as the
-//!   tool, under the same masks, each stopped after [`PREMISE_TIME`], all of them after
+//!   holds without reading a row; only the others, and reads of sheet cells, run again, through
+//!   the same code as the tool, under the same masks, each stopped after [`PREMISE_TIME`], all of them after
 //!   [`PREMISES_TIME`]. A premise that cannot be checked in time counts as moved.
 //! * [`guard`]: at proposal (a premise that moved since the read refuses the proposal) and
 //!   inside the write job that applies an approved change, before its transaction, so no other
@@ -80,10 +80,15 @@ fn what_of(request: &Value) -> String {
             s.push_str(&format!(", rows {} to {}", offset + 1, offset + limit));
             s
         }
-        Some("sheet") => format!("{}!{}", request["sheet"].as_str().unwrap_or(""), request["range"].as_str().unwrap_or("")),
+        Some("sheet" | "range") => format!("{}!{}", request["sheet"].as_str().unwrap_or(""), request["range"].as_str().unwrap_or("")),
         Some("analysis") => format!("analysis {}", request["analysis"].as_str().unwrap_or("")),
         _ => String::new(),
     }
+}
+
+/// What a stored premise read, for people. `read_range` once stored no description.
+fn described(p: &Premise) -> String {
+    if p.what.is_empty() { what_of(&p.request) } else { p.what.clone() }
 }
 
 /// A read, as the MCP layer pinned it.
@@ -215,7 +220,9 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
         .iter()
         .map(|p| {
             let check = |status: &str, reason: String, rows: Option<u64>, change: Option<f64>, changes: Vec<alephgrid_core::TableChange>| PremiseCheck { status: status.into(), revision: now_rev, at_ms, rows, change, reason, changes };
-            let sheet = p.tool == "read_sheet";
+            // Sheet cells have no data revision: such a read always runs again. A `read_range` may
+            // hold cells beside a Table, or a Table's records in the order everyone sees.
+            let sheet = matches!(p.tool.as_str(), "read_sheet" | "read_range");
             let moved: Vec<String> = p.tables.iter().filter(|t| data.get(&t.table.to_lowercase()) != Some(&t.data_rev)).map(|t| t.table.clone()).collect();
             if !sheet && moved.is_empty() {
                 return check("holds", if p.tables.is_empty() { "it reads no table".into() } else { format!("none of the tables it read changed since revision {}", p.revision) }, None, None, vec![]);
@@ -278,7 +285,7 @@ pub fn moved_sentence(premises: &[Premise]) -> Option<String> {
                 Some(_) => format!("; {} changed at revision {} by an approved changeset", ch.table, ch.revision),
                 None => format!("; {} changed at revision {} ({})", ch.table, ch.revision, ch.op.replace('_', " ")),
             });
-            let what: String = p.what.chars().take(120).collect();
+            let what: String = described(p).chars().take(120).collect();
             Some(format!("{} {what:?} read {} row{} at revision {}: {}{}", p.tool, p.rows, if p.rows == 1 { "" } else { "s" }, p.revision, c.reason, by.unwrap_or_default()))
         })
         .collect();
@@ -335,6 +342,7 @@ pub fn view_for_people(premises: &[Premise]) -> Value {
             if let Some(o) = v.as_object_mut() {
                 o.remove("sealed");
                 o.remove("request");
+                o.insert("what".into(), json!(described(p)));
             }
             v
         })
@@ -379,5 +387,6 @@ mod tests {
     fn reads_are_named_for_people() {
         assert_eq!(what_of(&json!({ "kind": "query", "sql": "SELECT  a\nFROM t;" })), "SELECT a FROM t");
         assert_eq!(what_of(&json!({ "kind": "sheet", "sheet": "Plan", "range": "A1:B2" })), "Plan!A1:B2");
+        assert_eq!(what_of(&json!({ "kind": "range", "sheet": "Plan", "range": "A1:B2" })), "Plan!A1:B2");
     }
 }
