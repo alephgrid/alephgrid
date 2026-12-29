@@ -884,7 +884,8 @@ struct Receipt {
     total_rows: Option<u64>,
     truncated: bool,
     /// Sheet cells that waited for a new result when they were read: their values here are
-    /// earlier ones. `[row, column]` in the sheet; absent when none waited.
+    /// earlier ones. `[row, column]` in the sheet; absent when none waited. Kept for the pages
+    /// of the result; agents and the ledger get their number (see `count_waiting`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stale: Vec<(u32, u32)>,
     revision: u64,
@@ -1043,7 +1044,7 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
     let mut body = json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": run, "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources,
                 "read_leaf": read_leaf.as_ref().map(|l| json!({ "seq": l.seq, "hash": alephgrid_core::readproof::hex(&l.hash()), "tables": l.tables })),
                 "replay": "recomputable while the revision is current; proof of what was returned afterwards" });
-    mark_stale(&mut body, &receipt.stale);
+    count_waiting(&mut body, receipt.stale.len());
     if let Some(r) = state.auth.receipt("read", space.as_deref(), Some(req.workbook()), &format!("agent:{}", agent.conn.id), body) {
         // The tool call's span names the receipt (OpenTelemetry, when export is on).
         crate::integrations::otel::note_read_receipt(&handle, r.seq, &r.hash);
@@ -1096,8 +1097,21 @@ fn load(state: &Shared, agent: &Agent, handle: &str) -> Result<(Receipt, Value)>
 
 fn receipt_json(r: &Receipt) -> Value {
     let mut v = json!(r);
-    v.as_object_mut().map(|o| o.remove("connection"));
+    if let Some(o) = v.as_object_mut() {
+        o.remove("connection");
+        o.remove("stale");
+    }
+    count_waiting(&mut v, r.stale.len());
     v
+}
+
+/// Say in a record that cells waited for a new result, and how many; nothing is added when none
+/// did.
+fn count_waiting(v: &mut Value, waiting: usize) {
+    if waiting > 0 {
+        v["exact"] = json!(false);
+        v["waiting_cells"] = json!(waiting);
+    }
 }
 
 /// Name the cells that waited for a new result; nothing is added when none did.
