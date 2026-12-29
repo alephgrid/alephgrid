@@ -370,6 +370,15 @@ fn replacing_in_the_editor_text_of_a_date() {
 }
 
 #[test]
+fn negative_elapsed_times_keep_their_value_and_show_one_sign() {
+    let wb = sheet(&[("[h]:mm", "=-10/1440"), ("[h]:mm", "=-2.5/24"), ("[h]:mm", "=-26.4/24"), ("", "=A2*24")]);
+    assert_eq!(shows(&wb, 0, 0, 0), "-0:10");
+    assert_eq!(shows(&wb, 0, 1, 0), "-2:30");
+    assert_eq!(shows(&wb, 0, 2, 0), "-26:24");
+    assert_eq!(holds(&wb, 0, 3, 0), "#-2.5");
+}
+
+#[test]
 fn numbers_go_into_cells_of_text_and_of_other_formats_as_they_are() {
     // The last two: a time with seconds that are not shown, and more hours than a day has.
     for (code, value) in [("d/m/yy", 46391.6), ("dd/mm/yyyy hh:mm", 46391.6), ("hh:mm", 0.604_340_277_777_777_8), ("[h]:mm", 1.1), ("d/m/yy", 46_391.999_999)] {

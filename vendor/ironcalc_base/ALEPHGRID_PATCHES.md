@@ -433,3 +433,11 @@ sheet without meaning to; that case has its own test now).
 Cargo takes this directory for a part of the workspace, so run the suite from a copy: a new folder
 with `Cargo.toml` and `Cargo.lock` copied and `src`, `build.rs`, `examples` and `README.md` linked,
 then `cargo test --manifest-path <folder>/Cargo.toml --lib` in the repository root.
+
+## Negative elapsed times (#299)
+
+In `formatter/format.rs`, split the magnitude into hours, minutes and seconds and show the sign
+once. For example, ten minutes below zero in `[h]:mm` showed `-1:50` and now shows `-0:10`.
+A separate negative format section still controls the sign.
+
+Regression tests: `formatter/test/test_time.rs` and `alephgrid-core`'s `tests::carried`.

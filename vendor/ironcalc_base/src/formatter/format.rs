@@ -205,6 +205,25 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
         ParsePart::Date(p) => {
             let tokens = &p.tokens;
             let mut text = "".to_string();
+            // Split an elapsed time into units by magnitude. Flooring a negative
+            // hour would turn -0:10 into -1:50. A separate negative section
+            // already receives the magnitude and supplies its own sign.
+            if value < 0.0
+                && tokens.iter().any(|t| {
+                    matches!(
+                        t,
+                        TextToken::ElapsedHour
+                            | TextToken::ElapsedHourPadded
+                            | TextToken::ElapsedMinute
+                            | TextToken::ElapsedMinutePadded
+                            | TextToken::ElapsedSecond
+                            | TextToken::ElapsedSecondPadded
+                    )
+                })
+            {
+                text.push('-');
+                value = -value;
+            }
             // Alephgrid patch: a time is a fraction of a day, which is seldom exact: 0:13 is
             // 779.9999999 seconds. So it is first taken to the nearest millisecond, or second
             // where seconds are shown, and only then cut into hours, minutes and seconds. What

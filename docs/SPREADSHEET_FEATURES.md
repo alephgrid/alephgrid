@@ -61,7 +61,7 @@ task); **Partial** names what is missing; **Planned** and **Not planned** are no
 | Feature | State | Notes and task |
 | --- | --- | --- |
 | Bold / italic / underline / strikethrough, font size and colour, fill, borders, alignment, wrap | Shipped | S.01 |
-| Number formats (number, currency, percent, date, time, scientific, text, custom), decimals | Shipped | S.02. A preview of the active cell, negative styles and recent codes are in the [Format cells dialog](SHEET_TOOLS.md#format-cells). Not there: fractions |
+| Number formats (number, currency, percent, date, time, scientific, text, custom), decimals | Shipped | S.02. A preview of the active cell, negative styles and recent codes are in the [Format cells dialog](SHEET_TOOLS.md#format-cells). Elapsed time formats such as `[h]:mm` show negative durations with a leading minus, including `-0:10`. Not there: fractions |
 | Format cells dialog: font, indent, rotation, shrink to fit, border weight and color | Shipped | [SHEET_TOOLS.md](SHEET_TOOLS.md#format-cells). Core `cellformat`, `e2e/formatcells.spec.ts` |
 | Cell styles, and new ones saved with the workbook | Shipped | [SHEET_TOOLS.md](SHEET_TOOLS.md#cell-styles). Not there: themes, and a default style that can be edited |
 | Hide gridlines, or row and column headings | Shipped | [SHEET_TOOLS.md](SHEET_TOOLS.md#gridlines-and-headings). Per sheet, in XLSX too |
