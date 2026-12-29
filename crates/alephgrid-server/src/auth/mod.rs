@@ -29,6 +29,7 @@ pub mod oidc;
 pub mod passkeys;
 pub mod providers;
 pub mod realm;
+pub mod refused;
 pub mod routes;
 pub mod scim;
 pub mod sharelinks;

@@ -11,6 +11,9 @@
 # or a launchd agent on macOS (as you). Scheduled backups are on (every 6 hours, newest 7
 # kept). It prints the address to open.
 #
+# On Linux, run it again to upgrade: it keeps /etc/alephgrid/alephgrid.env and changes only the
+# settings you name with an option. Only root can read that file.
+#
 # Release artifacts it expects under --base-url (default
 # https://github.com/alephgrid/alephgrid/releases/download/vVERSION), as
 # tools/release/package.sh writes them:
@@ -39,6 +42,10 @@ service_user="alephgrid"
 service=1
 dry_run=0
 dry=""
+sudo=""
+named=""   # the settings that options of this run name, as ALEPHGRID_* keys
+settings=/etc/alephgrid/alephgrid.env
+settings_owner=0:0
 
 usage() {
   sed -n '2,30p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
@@ -64,20 +71,155 @@ EOF
 die() { echo "install.sh: $*" >&2; exit 1; }
 say() { echo "==> $*"; }
 
+# ------------------------------------------------------------------ the settings file (Linux)
+#
+# systemd reads it (EnvironmentFile=), so these functions follow its rules:
+# - One line is one setting. All after the first "=" is the value, with any spaces, "#" or "=".
+#   A changed line is replaced whole. Values that go over several lines are not understood here.
+# - A line that starts with "#" is a comment. It is never changed; the setting is added at the end.
+# - When a key is there twice, systemd takes the last. A named setting is changed on every line
+#   that has it, so that they agree.
+# - A changed line keeps its line ending (systemd reads Windows ones too). Added lines end in \n.
+# - A missing newline at the end of the file is added, but only when something else changes.
+
+# settings_awk get|set|unset KEY [VALUE]: works on the settings on stdin. The value travels in
+# the environment, because awk -v would read backslashes in it.
+settings_awk() {
+  LC_ALL=C DO="$1" KEY="$2" VALUE="${3:-}" awk '
+    function has_key(line) {
+      sub(/^[ \t]+/, "", line)
+      return index(line, key) == 1 && substr(line, length(key) + 1) ~ /^[ \t]*=/
+    }
+    BEGIN { what = ENVIRON["DO"]; key = ENVIRON["KEY"]; value = ENVIRON["VALUE"] }
+    what == "get" {
+      if (has_key($0)) {
+        found = $0
+        sub(/^[^=]*=[ \t]*/, "", found)
+        sub(/[ \t\r]+$/, "", found)
+        quote = substr(found, 1, 1)
+        if (length(found) > 1 && (quote == "\"" || quote == "\047") && substr(found, length(found)) == quote)
+          found = substr(found, 2, length(found) - 2)
+      }
+      next
+    }
+    has_key($0) {
+      if (what == "set") print key "=" value (/\r$/ ? "\r" : "")
+      done = 1
+      next
+    }
+    { print }
+    END {
+      if (what == "get") print found
+      if (what == "set" && !done) print key "=" value
+    }'
+}
+
+# Write stdin to FILE so that only root can read it. 600 is enough: systemd reads the file as
+# root before it starts the service as its own user. The new file is made with that mode and
+# then takes the place of the old one, so it is never open to others and never half written.
+settings_write() {
+  settings_to="$1"
+  # A link stays a link: the file behind it is replaced. (</dev/null: stdin is for cat alone.)
+  if $sudo test -L "$1" </dev/null; then settings_to=$($sudo readlink -f "$1" </dev/null) || return 1; fi
+  $sudo mkdir -p "$(dirname "$settings_to")" </dev/null &&
+    $sudo rm -f "$settings_to.new" </dev/null &&
+    $sudo sh -c 'umask 077; cat > "$1"' sh "$settings_to.new" &&
+    $sudo mv -f "$settings_to.new" "$settings_to"
+}
+
+# Take FILE from other users, when they could read it or it is not root's.
+settings_close() {
+  settings_ls=$($sudo ls -lnLd "$1") || return 1
+  settings_mode=$(echo "$settings_ls" | cut -c1-10)
+  settings_uid=$(echo "$settings_ls" | awk '{ print $3 }')
+  case "$settings_mode" in
+    ????------) [ "$settings_uid" != "${settings_owner%:*}" ] || return 0 ;;
+  esac
+  if [ $dry_run -eq 1 ]; then
+    say "would make $1 readable by root only (it is $settings_mode, owner $settings_uid)"
+    return 0
+  fi
+  $sudo chown "$settings_owner" "$1" && $sudo chmod 600 "$1" || return 1
+  say "made $1 readable by root only (it was $settings_mode, owner $settings_uid)"
+}
+
+# Change the settings in $named in FILE to this run's values, and leave the rest as it is.
+settings_update() {
+  settings_close "$1" || return 1
+  # The "x" keeps the newlines at the end, which $(...) would drop.
+  settings_old=$($sudo cat "$1" && echo x) || return 1
+  settings_old="${settings_old%x}"
+  case "$settings_old" in
+    *"
+") ;;
+    *) settings_old="$settings_old
+" ;;
+  esac
+  settings_new="$settings_old"
+  settings_changed=""
+  for settings_key in $named; do
+    settings_do=set
+    case "$settings_key" in
+      ALEPHGRID_DATA_DIR) settings_value="$data_dir" ;;
+      ALEPHGRID_HOST) settings_value="$host" ;;
+      ALEPHGRID_PORT) settings_value="$port" ;;
+      ALEPHGRID_AUTH) settings_value="$auth" ;;
+      ALEPHGRID_BACKUP_DIR) settings_value="$backup_dir" ;;
+      ALEPHGRID_BACKUP_KEEP) settings_value="$backup_keep" ;;
+      # As in a first install, "off" and an empty address mean: no such line.
+      ALEPHGRID_BACKUP_EVERY) settings_value="$backup_every"; [ "$backup_every" != off ] || settings_do=unset ;;
+      ALEPHGRID_PUBLIC_URL) settings_value="$public_url"; [ -n "$public_url" ] || settings_do=unset ;;
+      *) return 1 ;;
+    esac
+    settings_next=$(printf '%s' "$settings_new" | settings_awk $settings_do "$settings_key" "$settings_value" && echo x) || return 1
+    settings_next="${settings_next%x}"
+    [ "$settings_next" = "$settings_new" ] || settings_changed="$settings_changed $settings_key"
+    settings_new="$settings_next"
+  done
+  # Names only: the values in this file can be secrets.
+  if [ -z "$settings_changed" ]; then
+    say "${dry:-}kept the settings in $1; none changed"
+    return 0
+  fi
+  if [ $dry_run -eq 0 ]; then printf '%s' "$settings_new" | settings_write "$1" || return 1; fi
+  say "${dry:-}kept the settings in $1; changed only:$settings_changed"
+}
+
+# For the settings this run does not name, use what FILE says: the unit and the messages below
+# must fit the settings the service starts with.
+settings_load() {
+  settings_old=$($sudo cat "$1") || return 1
+  for settings_key in DATA_DIR BACKUP_DIR HOST PORT AUTH PUBLIC_URL; do
+    case " $named " in *" ALEPHGRID_$settings_key "*) continue ;; esac
+    settings_value=$(printf '%s\n' "$settings_old" | settings_awk get "ALEPHGRID_$settings_key") || return 1
+    case "$settings_key" in
+      DATA_DIR) data_dir="$settings_value" ;;
+      BACKUP_DIR) backup_dir="$settings_value" ;;
+      HOST) host="${settings_value:-$host}" ;;
+      PORT) port="${settings_value:-$port}" ;;
+      AUTH) auth="${settings_value:-local}" ;;   # the server's own default
+      PUBLIC_URL) public_url="$settings_value" ;;
+    esac
+  done
+}
+
+# tools/test-install-settings.sh reads the functions above and stops here.
+if [ -n "${ALEPHGRID_INSTALL_FUNCTIONS_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version="$2"; shift 2 ;;
     --base-url) base_url="$2"; shift 2 ;;
     --archive) archive="$2"; shift 2 ;;
     --prefix) prefix="$2"; shift 2 ;;
-    --data-dir) data_dir="$2"; shift 2 ;;
-    --backup-dir) backup_dir="$2"; shift 2 ;;
-    --backup-every) backup_every="$2"; shift 2 ;;
-    --backup-keep) backup_keep="$2"; shift 2 ;;
-    --host) host="$2"; shift 2 ;;
-    --port) port="$2"; shift 2 ;;
-    --auth) auth="$2"; shift 2 ;;
-    --public-url) public_url="$2"; shift 2 ;;
+    --data-dir) data_dir="$2"; [ -z "$2" ] || named="$named ALEPHGRID_DATA_DIR"; shift 2 ;;
+    --backup-dir) backup_dir="$2"; [ -z "$2" ] || named="$named ALEPHGRID_BACKUP_DIR"; shift 2 ;;
+    --backup-every) backup_every="$2"; named="$named ALEPHGRID_BACKUP_EVERY"; shift 2 ;;
+    --backup-keep) backup_keep="$2"; named="$named ALEPHGRID_BACKUP_KEEP"; shift 2 ;;
+    --host) host="$2"; named="$named ALEPHGRID_HOST"; shift 2 ;;
+    --port) port="$2"; named="$named ALEPHGRID_PORT"; shift 2 ;;
+    --auth) auth="$2"; [ -z "$2" ] || named="$named ALEPHGRID_AUTH"; shift 2 ;;
+    --public-url) public_url="$2"; named="$named ALEPHGRID_PUBLIC_URL"; shift 2 ;;
     --user) service_user="$2"; shift 2 ;;
     --no-service) service=0; shift ;;
     --dry-run) dry_run=1; dry="(dry run, nothing changed) "; shift ;;
@@ -108,15 +250,17 @@ case "$os" in
 esac
 [ -n "$auth" ] || { [ "$kind" = linux ] && auth=accounts || auth=local; }
 case "$auth" in accounts|local) ;; *) die "--auth is accounts or local" ;; esac
-if [ "$auth" = local ] && [ "$host" != 127.0.0.1 ] && [ "$host" != localhost ]; then
-  die "--auth local serves this machine only; use --auth accounts with --host $host"
-fi
+check_auth() {
+  if [ "$auth" = local ] && [ "$host" != 127.0.0.1 ] && [ "$host" != localhost ]; then
+    die "--auth local serves this machine only; use --auth accounts with --host $host"
+  fi
+}
+check_auth
 
 name="alephgrid-$version-$target"
 [ -n "$base_url" ] || base_url="https://github.com/alephgrid/alephgrid/releases/download/v$version"
 base_url="${base_url%/}"
 
-sudo=""
 if [ "$(id -u)" -ne 0 ]; then
   if [ "$kind" = linux ] && [ $service -eq 1 ]; then
     command -v sudo >/dev/null 2>&1 || die "run as root, or install sudo (the service needs system files)"
@@ -144,6 +288,24 @@ put() {
     $sudo tee "$1" >/dev/null
   fi
 }
+
+# An existing settings file is kept: "yes", or "unreadable" for a dry run without the rights to
+# read it (a dry run does not ask for a password). An empty file has nothing to keep.
+keep=no
+if [ "$kind" = linux ] && [ $service -eq 1 ]; then
+  if [ $dry_run -eq 0 ]; then
+    # First see that sudo works: a refused password must not look like "no settings file".
+    $sudo true || die "could not become root"
+    if $sudo test -s "$settings"; then keep=yes; fi
+  elif [ -r "$settings" ] && [ -s "$settings" ]; then keep=yes
+  elif [ -s "$settings" ] || { [ -d "$(dirname "$settings")" ] && [ ! -x "$(dirname "$settings")" ]; }; then keep=unreadable
+  fi
+fi
+if [ $keep = yes ]; then
+  settings_load "$settings" || die "could not read $settings"
+  # A new --auth or --host must also fit the one that is kept.
+  case "$named" in *ALEPHGRID_AUTH*|*ALEPHGRID_HOST*) check_auth ;; esac
+fi
 
 fetch() {
   if command -v curl >/dev/null 2>&1; then curl -fsSL --proto '=https,http' --retry 3 -o "$2" "$1"
@@ -227,8 +389,15 @@ if [ "$kind" = linux ]; then
   run $sudo mkdir -p "$data_dir" "$backup_dir"
   run $sudo chown "$service_user:" "$data_dir" "$backup_dir"
   run $sudo chmod 750 "$data_dir" "$backup_dir"
-  say "writing /etc/alephgrid/alephgrid.env and /etc/systemd/system/alephgrid.service"
-  put /etc/alephgrid/alephgrid.env <<EOF
+  if [ $keep = yes ]; then
+    settings_update "$settings" || die "could not update $settings"
+  elif [ $keep = unreadable ]; then
+    say "would keep the settings in $settings and change only:${named:- none}"
+    echo "    This user cannot read that file, so the steps here show the defaults. Run as root to see yours."
+  else
+    say "writing $settings (only root can read it)"
+    if [ $dry_run -eq 1 ]; then write=put; else write=settings_write; fi
+    $write "$settings" <<EOF
 # Alephgrid's settings (every flag has an ALEPHGRID_* variable: alephgrid --help).
 # Change them, then: sudo systemctl restart alephgrid
 ALEPHGRID_DATA_DIR=$data_dir
@@ -242,6 +411,8 @@ ALEPHGRID_BACKUP_KEEP=$backup_keep
 ALEPHGRID_NO_BROWSER=true
 ALEPHGRID_LOG_FORMAT=json
 EOF
+  fi
+  say "writing /etc/systemd/system/alephgrid.service"
   put /etc/systemd/system/alephgrid.service <<EOF
 [Unit]
 Description=Alephgrid
@@ -251,7 +422,7 @@ Wants=network-online.target
 
 [Service]
 User=$service_user
-EnvironmentFile=/etc/alephgrid/alephgrid.env
+EnvironmentFile=$settings
 ExecStart=$prefix/bin/alephgrid
 Restart=on-failure
 RestartSec=5
@@ -269,13 +440,15 @@ ReadWritePaths=$data_dir $backup_dir
 WantedBy=multi-user.target
 EOF
   run $sudo systemctl daemon-reload
-  run $sudo systemctl enable --now alephgrid
+  run $sudo systemctl enable alephgrid
+  # restart, not "enable --now": a service that is already running must load the new version.
+  run $sudo systemctl restart alephgrid
   say "${dry:-}Alephgrid is running at $url"
   if [ "$auth" = accounts ]; then
     echo "    First start: open $url/setup with the one-time code from:"
     echo "      sudo journalctl -u alephgrid | grep -i 'setup code'"
   fi
-  echo "    Logs: journalctl -u alephgrid -f · settings: /etc/alephgrid/alephgrid.env"
+  echo "    Logs: journalctl -u alephgrid -f · settings: $settings"
   echo "    Backups: $backup_dir (check them: alephgrid backup verify $backup_dir)"
   [ "$host" = 127.0.0.1 ] && echo "    It listens on this machine only; put a TLS proxy in front (docs/OPERATIONS.md) or pass --host 0.0.0.0."
   exit 0

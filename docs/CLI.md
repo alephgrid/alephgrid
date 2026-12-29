@@ -51,7 +51,7 @@ Files can be CSV, TSV, Parquet, JSON, JSONL or XLSX. They are imported into one 
 | `--host ADDRESS` | `127.0.0.1` | Network interface to listen on. `0.0.0.0` serves your team; use it with `--auth accounts` |
 | `--port PORT` | `7878` | Port to listen on |
 | `--auth local\|accounts` | `local` | `local` has no sign-in and is for your own computer. `accounts` asks people to sign in, and roles apply |
-| `--public-url URL` | none | The address people use. Needed for single sign-on. Requests for other host names are refused |
+| `--public-url URL` | none | The address people use. Needed for single sign-on, and for any sign-in behind an HTTPS proxy. Requests for other host names and from other sites are refused; the log names the address that came and those accepted |
 | `--no-browser` | off | Do not open a browser at start. Run `alephgrid open` later |
 | `--demo-rows N` | none | Make a sample workbook with this many made-up flights. Flag only |
 | `--features LIST` | none | More groups of screens to show, with commas between: `review`, `governance`, `warehouses`, `teams` or `all`. This only shows and hides; rights are checked either way |

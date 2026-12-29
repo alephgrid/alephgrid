@@ -216,6 +216,9 @@ person the agent acts for unless an owner allows self-approval.
 * A request that changes something, and every WebSocket upgrade, is refused if its `Origin` is not
   this server. A change sent with a session cookie and no `Authorization` must carry `Origin` or
   `Sec-Fetch-Site: same-origin`.
+* For a refused `Host` or `Origin` the log has a warning with the address that came, the addresses
+  this server accepts, and the option that sets them (`--public-url`). Each address is logged at
+  most once in 10 minutes. The reply names no address.
 * No secret is placed in a URL: sessions are cookies, tokens are headers, invitation links carry
   their code in the fragment (`/invite#<code>`), which browsers send neither to servers nor in
   `Referer`. The setup code is shown only on the server's console. Only hashes are stored: each secret

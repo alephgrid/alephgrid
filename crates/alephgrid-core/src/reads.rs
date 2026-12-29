@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -955,13 +956,21 @@ impl Db<'_> {
             None => true,
             Some(r) => self.shared.committed_results(&spec.table).is_none_or(|c| c.id == r.id),
         };
-        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && m.days_first == days_first && current(m)) {
+        // Not under formulas that read the rows shown: the writer does that, and marks them.
+        let held = |m: &Materialized| {
+            let held = entry.of_table && m.perm.is_some() && self.shared.rows_are_read(m);
+            if held {
+                self.shared.outdated.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.table.clone());
+            }
+            held
+        };
+        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && m.days_first == days_first && (current(m) || held(m))) {
             if in_order(&m.columns, &order) {
                 return Ok(m.clone());
             }
             // Only the order of the columns changed: the rows keep their places.
             let columns = ordered(m.columns.clone(), &order);
-            let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
+            let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone(), rows_at: m.rows_at.load(Ordering::SeqCst).into(), built_at: m.built_at });
             if !self.in_txn {
                 *slot = Some(m.clone());
             }
@@ -971,7 +980,7 @@ impl Db<'_> {
         let columns = ordered(all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect(), &order);
         let built = if spec.is_identity() {
             let row_count = self.count_rows(&spec.table)?;
-            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: None, results: None }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: None, results: None, rows_at: 0.into(), built_at: 0 }
         } else {
             if self.in_txn {
                 bail!("view {} changed during this operation; try again", entry.id);
@@ -997,8 +1006,10 @@ impl Db<'_> {
             let results = if stored_only { None } else { self.results_for_view(&spec.table)? };
             let perm = self.shared.new_scratch(&format!("v{}", entry.id));
             // Build from one snapshot and stamp it with that snapshot's generation.
-            let (row_count, gen) = self.snapshot(|| {
+            let (row_count, gen, rows_at, built_at) = self.snapshot(|| {
                 let gen = storage::table_meta(self.conn, &spec.table)?.gen;
+                // Formula columns may come from older results, or change with other tables.
+                let rows_at = if stored_only { storage::data_revisions(self.conn)?.get(&spec.table).copied().unwrap_or(0) } else { 0 };
                 let source = match &results {
                     _ if stored_only => format!("SELECT * FROM main.{}", ident(&spec.table)),
                     // Fresh results holding every column used: the table itself is not read.
@@ -1014,9 +1025,14 @@ impl Db<'_> {
                     order.join(", ")
                 ))?;
                 let n: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {}", perm.qualified()), [], |r| r.get(0))?;
-                Ok((n as u64, gen))
+                let built_at = match &results {
+                    None => storage::revision(self.conn)?,
+                    Some((r, None)) => r.revision,
+                    Some(_) => 0,
+                };
+                Ok((n as u64, gen, rows_at, built_at))
             })?;
-            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r) }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r), rows_at: rows_at.into(), built_at }
         };
         let built = Arc::new(built);
         if !self.in_txn {

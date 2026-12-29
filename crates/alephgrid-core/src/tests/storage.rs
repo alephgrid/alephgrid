@@ -437,9 +437,14 @@ fn a_backup_holds_one_revision_while_changes_continue() {
             }
         });
         let mut checked = 0;
-        for i in 0..6 {
-            let path = dir.path().join(format!("b{i}.duckdb"));
-            let revision = reader.backup_to(&path).unwrap();
+        for i in 0.. {
+            if i >= 6 && writer.is_finished() {
+                break;
+            }
+            // As the server does: only the file itself is moved, at once.
+            let (staged, path) = (dir.path().join("staged.duckdb"), dir.path().join(format!("b{i}.duckdb")));
+            let revision = reader.backup_to(&staged).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
             let copy = Workbook::open(&path).unwrap();
             assert_eq!(copy.revision().unwrap(), revision);
             // Oracle: revision r logged exactly the values 2..=r (r=1 created the table).
@@ -453,9 +458,177 @@ fn a_backup_holds_one_revision_while_changes_continue() {
             let expected: Vec<i64> = (2..=revision as i64).collect();
             assert_eq!(logged, expected, "backup {i} at revision {revision}");
             checked += 1;
+            drop(copy);
+            std::fs::remove_file(&path).unwrap();
         }
         writer.join().unwrap();
-        assert_eq!(checked, 6);
+        eprintln!("{checked} copies checked");
+        assert!(checked >= 6);
+    });
+}
+
+/// Make a copy with `copy` while a change is open that does `meanwhile` when the copy is at the
+/// fault point `at`; then `check` the copy, and only then let the change end. The change must
+/// succeed.
+fn copy_inside_a_change(
+    t: &mut TempWb,
+    at: &'static str,
+    meanwhile: impl FnOnce(&Workbook) + Send,
+    copy: impl FnOnce(&Reader),
+    check: impl FnOnce(),
+) {
+    use std::sync::mpsc::channel;
+    let reader = t.wb.reader().unwrap();
+    let ((there, wait_there), (done, wait_done), (checked, wait_checked)) = (channel(), channel::<()>(), channel::<()>());
+    std::thread::scope(|s| {
+        let wb = &mut t.wb;
+        let change = s.spawn(move || {
+            wb.mutate(Mutation { op: "during_a_copy", ..Default::default() }, None, |wb| {
+                wait_there.recv()?;
+                meanwhile(wb);
+                done.send(())?;
+                // Not sent when the check fails: the change ends then too.
+                let _ = wait_checked.recv();
+                Ok(Value::Null)
+            })
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::faults::run_at(at, move || {
+                there.send(()).unwrap();
+                wait_done.recv().unwrap();
+            });
+            copy(&reader);
+            check();
+        }));
+        drop(checked);
+        let change = change.join().unwrap();
+        if let Err(e) = &change {
+            eprintln!("the change failed: {e:#}");
+        }
+        if let Err(e) = result {
+            std::panic::resume_unwind(e);
+        }
+        change.unwrap();
+    });
+}
+
+fn list_tables(wb: &Workbook) {
+    wb.raw_query("SELECT count(*) FROM duckdb_tables() WHERE database_name = current_database()").unwrap();
+}
+
+/// A change that lists the tables while a copy is attached must not hold the copy open. The
+/// engine would write the copy out when the change ends, and the change would fail if that
+/// did (#166). Here it must: the copy's folder takes no changes.
+#[cfg(unix)]
+#[test]
+fn a_change_does_not_fail_because_of_a_copy_made_meanwhile() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("log", "SELECT i AS n FROM range(1000) r(i)").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.duckdb");
+    let mode = |m: u32| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(m)).unwrap();
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        copy_inside_a_change(&mut t, "backup", list_tables, |r| assert!(r.backup_to(&path).is_ok()), || mode(0o500));
+    }));
+    mode(0o700);
+    ended.unwrap();
+}
+
+/// What is written to a copy while the change still runs stays written.
+#[test]
+fn a_copy_in_use_is_not_written_over_when_the_change_ends() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("log", "SELECT i AS n FROM range(1000) r(i)").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.duckdb");
+    let mut opened = None;
+    copy_inside_a_change(&mut t, "backup", list_tables, |r| assert!(r.backup_to(&path).is_ok()), || {
+        let mut copy = Workbook::open(&path).unwrap();
+        copy.create_table_from_query("later", "SELECT i AS n FROM range(5000) r(i)").unwrap();
+        copy.checkpoint().unwrap();
+        opened = Some(copy);
+    });
+    drop(opened);
+    let copy = Workbook::open(&path).unwrap();
+    for (table, rows) in [("log", 1000), ("later", 5000)] {
+        assert_eq!(copy.raw_query(&format!("SELECT count(*) FROM {table}")).unwrap()[0][0], duckdb::types::Value::BigInt(rows), "{table}");
+    }
+}
+
+/// The server moves the copy's file, and only that file, as soon as `backup_to` returns: it
+/// must hold everything by then, and nothing may write to it later.
+#[test]
+fn a_copy_made_during_a_change_is_complete_in_its_file() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("log", "SELECT i AS n FROM range(1000) r(i)").unwrap();
+    let revision = t.wb.revision().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (staged, moved) = (dir.path().join("staged.duckdb"), dir.path().join("moved.duckdb"));
+    let mut bytes = Vec::new();
+    copy_inside_a_change(&mut t, "backup", list_tables, |r| assert_eq!(r.backup_to(&staged).unwrap(), revision), || {
+        let wal = dir.path().join("staged.duckdb.wal");
+        eprintln!("when backup_to returned: the file has {} bytes, its .wal {:?}", std::fs::metadata(&staged).unwrap().len(), std::fs::metadata(&wal).map(|m| m.len()).ok());
+        std::fs::rename(&staged, &moved).unwrap();
+        bytes = std::fs::read(&moved).unwrap();
+        let seen = dir.path().join("seen.duckdb");
+        std::fs::copy(&moved, &seen).unwrap();
+        let copy = Workbook::open(&seen).unwrap();
+        assert_eq!(copy.revision().unwrap(), revision, "the revision in the moved file");
+        assert_eq!(copy.raw_query("SELECT count(*) FROM log").unwrap()[0][0], duckdb::types::Value::BigInt(1000));
+        assert!(!wal.exists(), "nothing was left beside the file");
+    });
+    assert!(std::fs::read(&moved).unwrap() == bytes, "the copy changed after it was made");
+}
+
+/// Lists skip a copy that is being made. A transaction that uses it all the same changes
+/// nothing: the copy was written out before it was detached.
+#[test]
+fn a_copy_held_by_name_is_complete_and_not_written_later() {
+    const ALIAS: &str = "copy_held_by_name";
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("log", "SELECT i AS n FROM range(1000) r(i)").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("copy.duckdb");
+    let one = |wb: &Workbook, sql: &str| match wb.raw_query(sql).unwrap()[0][0] {
+        duckdb::types::Value::BigInt(n) => n,
+        ref other => panic!("{other:?}"),
+    };
+    let hold = |wb: &Workbook| {
+        assert_eq!(one(wb, &format!("SELECT count(*) FROM duckdb_tables() WHERE database_name = '{ALIAS}'")), 0, "hidden");
+        assert_eq!(one(wb, &format!("SELECT count(*) FROM {ALIAS}.main.log")), 1000, "attached");
+    };
+    let mut bytes = Vec::new();
+    copy_inside_a_change(&mut t, "backup_copied", hold, |r| assert!(crate::workbook::backup_as(r.connection(), &path, ALIAS).is_ok()), || {
+        bytes = std::fs::read(&path).unwrap();
+        let seen = dir.path().join("seen.duckdb");
+        std::fs::copy(&path, &seen).unwrap();
+        assert_eq!(one(&Workbook::open(&seen).unwrap(), "SELECT count(*) FROM log"), 1000);
+    });
+    assert!(std::fs::read(&path).unwrap() == bytes, "the copy changed after it was made");
+}
+
+/// Copies of one workbook that start at the same time do not get in each other's way.
+#[test]
+fn copies_can_be_made_at_the_same_time() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("log", "SELECT i AS n FROM range(1000) r(i)").unwrap();
+    let revision = t.wb.revision().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|s| {
+        for k in 0..4 {
+            let (reader, start, dir) = (t.wb.reader().unwrap(), &start, dir.path());
+            s.spawn(move || {
+                start.wait();
+                for i in 0..5 {
+                    let path = dir.join(format!("c{k}_{i}.duckdb"));
+                    let made = reader.backup_to(&path);
+                    assert_eq!(made.unwrap(), revision);
+                    assert_eq!(Workbook::open(&path).unwrap().revision().unwrap(), revision);
+                }
+            });
+        }
     });
 }
 

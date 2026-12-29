@@ -47,8 +47,11 @@ const LINE_BYTES: usize = 1000;
 
 static RECENT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
+/// The levels shown when `RUST_LOG` is not set.
+pub(crate) const DEFAULT_LEVELS: &str = "alephgrid=info,tower_http=warn";
+
 fn filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| "alephgrid=info,tower_http=warn".into())
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LEVELS.into())
 }
 
 /// Logs go to standard output, as text or one JSON object per line, and the newest
@@ -95,6 +98,8 @@ impl Fields {
         if field.name() == "message" {
             self.message = value;
         } else {
+            // The bundle shows this server's addresses only as set or not set.
+            let value = if crate::auth::refused::ADDRESS_FIELDS.contains(&field.name()) { "[address]".into() } else { value };
             if !self.rest.is_empty() {
                 self.rest.push(' ');
             }

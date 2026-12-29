@@ -225,6 +225,11 @@ jobs:
       - run:
           name: Test gate (skips listed with a reason, required suites present; tools/test_gate.py)
           command: python3 tools/test_gate.py
+      - run:
+          name: Install script keeps and closes the settings file (tools/test-install-settings.sh)
+          command: |
+            sh tools/test-install-settings.sh
+            TEST_SHELL=/bin/bash /bin/bash tools/test-install-settings.sh
 
   # Each browser's journeys run as two halves on two machines (CircleCI parallelism, Playwright
   # --shard): one machine needs close to the one-hour job limit for all of them.
