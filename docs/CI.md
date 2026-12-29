@@ -234,7 +234,8 @@ install its tools. The savings come from compiling the tests once, from smaller 
 the scope. The archive of the test programs is large, and every job after `rust-build` fetches it,
 because a job gets everything the jobs before it handed on. Only `rust-test` reads it. In the
 nightly tier the long runs and the mutation tests fetch it for nothing. In a release so do `clippy`,
-the draft release and the publishing jobs. The archive step of `rust-build` prints its size.
+the draft release and the publishing jobs. The archive step of `rust-build` prints its size: 2.7 GB in pipeline 378, beside a server
+binary of 495 MB.
 
 Measured on 29 December 2026, one run each, with the scope `all` and warm caches unless said.
 Minutes; a job on several machines counts from its start to the end of its last machine.
@@ -246,6 +247,7 @@ Minutes; a job on several machines counts from its start to the end of its last 
 | browser files split by time over six machines | 370 | 29.3 | 8.1 | 8.7 | 1.9 | 19.9 |
 | the longest browser file in four parts | 372 | 22.4 | 7.9 | 8.1 | 1.8 | 13.1 |
 | the server binary in a job of its own | 374 | 16.6 | 7.8 | 8.2 | 1.9 | 11.2 |
+| the same, with the documentation tests and the stricter checks | 378 | 16.9 | 8.1 | 8.1 | 1.9 | 11.4 |
 
 In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`. The scopes `server`, `web`
 and `docs` are still to be measured.
@@ -260,7 +262,7 @@ tier:
 
 | Tier | Implemented | Executed on CircleCI |
 |---|---|---|
-| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372 and 374, 824 browser tests in Chromium; 374 with the job `server-binary`); not yet with the scopes `server`, `web` and `docs`, nor with the documentation tests |
+| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372, 374 and 378, 824 browser tests in Chromium; 374 and 378 with the job `server-binary`, 378 with the documentation tests). A branch with three tests that fail on purpose ended red in exactly those jobs and machines, and each check named its test (pipeline 379; the branch is deleted). Not yet with the scopes `server`, `web` and `docs` |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
