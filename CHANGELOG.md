@@ -15,12 +15,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   When you ran it again on Linux, it made the folders named in `/etc/alephgrid/alephgrid.env` and changed
   their owner and mode as root, before it checked the file. Now it stops, and changes nothing, when the
   file does not belong to root or other users can write to it, or when it is a link into a folder that
-  others than root can change. This is so only if somebody changed the
-  owner or mode by hand. Then read the file, correct what is not yours, and run the two commands that the
-  script shows. Look also at the owner and mode of the folders that were named in it. The script also
-  leaves the owner and mode of data and backup folders that exist when it keeps your settings,
-  warns when such a folder belongs to another user than the service, and
-  writes the settings through a temporary file whose name cannot be prepared by others.
+  others than root can change. This is so only if somebody changed it by hand. Then read the file, correct
+  what is not yours, and do what the message says. Look also at the owner and mode of the folders that
+  were named in it. When it keeps your settings, the script also leaves the owner and mode of data and
+  backup folders that exist, and warns when one belongs to another user than the service. It writes the
+  settings through a temporary file whose name cannot be prepared by others.
 
 ### Fixed
 
