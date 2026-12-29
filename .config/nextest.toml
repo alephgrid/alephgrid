@@ -1,0 +1,15 @@
+# cargo-nextest, the test runner of the `rust-test` job on CircleCI (docs/CI.md). Local runs can
+# go on using `cargo test`.
+#
+# A failing test fails the job: `retries` stays 0, and tools/test_gate.py refuses any other value
+# here, a `default-filter` (it would leave tests out quietly), and retries asked for in the CI
+# configuration.
+
+[profile.ci]
+retries = 0
+# One run reports every failure.
+fail-fast = false
+
+# Written to target/nextest/ci/junit.xml: CircleCI's Tests tab, and tools/test_shares.py.
+[profile.ci.junit]
+path = "junit.xml"

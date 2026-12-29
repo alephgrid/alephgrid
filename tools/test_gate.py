@@ -9,7 +9,10 @@ Run from the repository root: `python3 tools/test_gate.py`. It fails when
 * a suite a tier depends on (authorization, protocol, reconnect, crash recovery,
   install/restore, browser journeys, property and fuzz targets) is missing or has no tests;
 * a test command in .circleci/config.yml is made to pass regardless (`|| true`, `|| :`,
-  `; true`, `|| exit 0`).
+  `; true`, `|| exit 0`);
+* the Rust test runner is told to retry: any `retries` but 0 in .config/nextest.toml, or
+  `--retries` or `NEXTEST_RETRIES` in .circleci/config.yml. A `default-filter` in
+  .config/nextest.toml is refused too: it would leave tests out quietly.
 
 Standard library only, so it runs in any CI job.
 """
@@ -125,14 +128,36 @@ def check_required():
 
 
 FORGIVING = re.compile(r"\|\|\s*(true|:|exit 0)\b|;\s*true\s*$")
-TEST_COMMAND = re.compile(r"cargo (test|clippy)|playwright test|mutants\.py|test_gate\.py|licenses\.py|smoke\.sh|verify\.sh")
+TEST_COMMAND = re.compile(r"cargo (test|clippy)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
+                          r"licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
+RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b")
 
 
 def check_ci():
     config = ROOT / ".circleci/config.yml"
     for i, line in enumerate(config.read_text().splitlines()):
-        if not line.lstrip().startswith("#") and TEST_COMMAND.search(line) and FORGIVING.search(line):
+        if line.lstrip().startswith("#"):
+            continue
+        if TEST_COMMAND.search(line) and FORGIVING.search(line):
             problems.append(f".circleci/config.yml:{i + 1}: a test command must fail the job: {line.strip()}")
+        if RETRIES.search(line):
+            problems.append(f".circleci/config.yml:{i + 1}: a failing test is not retried; fix or quarantine it: {line.strip()}")
+
+
+def check_nextest():
+    path = ROOT / ".config/nextest.toml"
+    if not path.is_file():
+        problems.append(".config/nextest.toml is missing (the settings of the Rust tests in CI)")
+        return
+    # Python's own TOML reader is newer than some machines this runs on; the lines are enough.
+    lines = [line.split("#", 1)[0].strip() for line in path.read_text().splitlines()]
+    if "[profile.ci]" not in lines:
+        problems.append(".config/nextest.toml has no [profile.ci]")
+    for i, line in enumerate(lines):
+        if "retries" in line and not re.fullmatch(r"retries\s*=\s*0", line):
+            problems.append(f".config/nextest.toml:{i + 1}: only 'retries = 0' is allowed; fix or quarantine a failing test instead: {line}")
+        if "default-filter" in line:
+            problems.append(f".config/nextest.toml:{i + 1}: a default-filter leaves tests out quietly: {line}")
 
 
 rows = allowlist()
@@ -140,6 +165,7 @@ check_rust(rows)
 check_playwright(rows)
 check_required()
 check_ci()
+check_nextest()
 for r in rows:
     if not r["seen"]:
         problems.append(f"docs/TEST_STRATEGY.md lists {r['where']} {r['what']!r}, which is no longer skipped or no longer exists")
