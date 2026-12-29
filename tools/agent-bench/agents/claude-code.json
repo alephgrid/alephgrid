@@ -4,6 +4,7 @@
     "file": "claude -p --model \"${BENCH_MODEL:?set BENCH_MODEL}\" --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --tools Bash,Read,Write,Edit,Glob,Grep --allowedTools Bash,Read,Write,Edit,Glob,Grep --max-budget-usd {max_cost_usd}",
     "alephgrid": "claude -p --model \"${BENCH_MODEL:?set BENCH_MODEL}\" --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --mcp-config {mcp_config} --tools \"\" --allowedTools mcp__alephgrid --max-budget-usd {max_cost_usd}"
   },
+  "env": ["BENCH_MODEL", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR"],
   "output": {
     "format": "jsonl",
     "answer": { "where": { "type": "result" }, "path": "result" },

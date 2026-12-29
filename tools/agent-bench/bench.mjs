@@ -2,14 +2,14 @@
 // What does an agent gain from working on a big table through Alephgrid's MCP tools?
 // See README.md. Node 22 or later, no packages.
 
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { totalmem, cpus } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { writeCsv } from "./lib/data.mjs";
 import { probe, probeMarkdown } from "./lib/probe.mjs";
-import { loadAgent, runOnce } from "./lib/runner.mjs";
+import { countedCost, loadAgent, needsPrice, runOnce, secretValues } from "./lib/runner.mjs";
 import { markdown, score } from "./lib/score.mjs";
 import { Server } from "./lib/server.mjs";
 import { agree, fromCsv, fromSql } from "./lib/truth.mjs";
@@ -20,7 +20,8 @@ const HELP = `node tools/agent-bench/bench.mjs COMMAND [options]
               --rows N (200000)  --seed N (1)
   run       run an agent on every question and score it
               --agent FILE  --mode both|file|alephgrid (both)  --repeats N (3)  --out DIR
-              --time-limit SECONDS (300)  --max-tokens N (2000000)  --max-cost USD (1)
+              --max-total-cost USD (needed, no default: stop before all runs together pass it)
+              for each run: --time-limit SECONDS (300)  --max-tokens N (250000)  --max-cost USD (1)
               --files both|csv|parquet (both)  --questions q01,q02
   probe     answer every question through the MCP tools with a script, and count the bytes
   score     score runs again: score DIR [DIR...] --out DIR
@@ -37,7 +38,7 @@ const { values: opt, positionals } = parseArgs({
     port: { type: "string", default: "7925" }, memory: { type: "string", default: "1GB" },
     rows: { type: "string", default: "200000" }, seed: { type: "string", default: "1" },
     agent: { type: "string" }, mode: { type: "string", default: "both" }, repeats: { type: "string", default: "3" }, out: { type: "string" },
-    "time-limit": { type: "string", default: "300" }, "max-tokens": { type: "string", default: "2000000" }, "max-cost": { type: "string", default: "1" },
+    "time-limit": { type: "string", default: "300" }, "max-tokens": { type: "string", default: "250000" }, "max-cost": { type: "string", default: "1" }, "max-total-cost": { type: "string" },
     files: { type: "string", default: "both" }, questions: { type: "string" }, help: { type: "boolean", short: "h" },
   },
 });
@@ -123,46 +124,66 @@ function writeResults(outDir, runs, truth, facts) {
   return s;
 }
 
-async function run({ agentFile, outDir, mode = opt.mode, repeats = whole("repeats"), limits, chosen = questions }) {
+// The scripted agents of this kit use no model, so they cost nothing.
+const scripted = (file) => ["fake-right.json", "fake-wrong.json"].some((f) => realpathSync(file) === realpathSync(join(kitDir, "agents", f)));
+const usd = (n) => `${Math.round(n * 1e4) / 1e4} USD`;
+
+async function run({ agentFile, outDir, mode = opt.mode, repeats = whole("repeats"), limits, maxTotal, chosen = questions }) {
   const { manifest, truth } = prepared();
   if (!["both", "file", "alephgrid"].includes(mode)) throw new Error("--mode is both, file or alephgrid");
   if (!["both", "csv", "parquet"].includes(opt.files)) throw new Error("--files is both, csv or parquet");
   const agent = loadAgent(agentFile);
+  if (maxTotal === undefined && !scripted(agentFile)) throw new Error("--max-total-cost USD is needed: this agent can cost money, and the limit is for all runs together");
+  if (maxTotal !== undefined) {
+    needsPrice(agent, agentFile);
+    if (maxTotal < limits.cost) throw new Error(`--max-total-cost ${maxTotal} is less than one run may cost (--max-cost ${limits.cost})`);
+  }
   if (existsSync(join(outDir, "runs.jsonl"))) throw new Error(`${outDir} already holds runs; choose another folder with --out`);
   mkdirSync(outDir, { recursive: true });
   const files = ["csv", "parquet"].filter((k) => opt.files === "both" || opt.files === k).map((k) => join(data, `orders.${k}`));
   const modes = mode === "both" ? ["file", "alephgrid"] : [mode], n = modes.length * repeats * chosen.length;
-  const facts = { Agent: agent.name, ...about(manifest), Repeats: repeats, "Files in the file mode": files.map((f) => basename(f)).join(", "), "Time limit": `${limits.seconds} seconds`, "Token cap": limits.tokens.toLocaleString("en-US"), "Cost cap": `${limits.cost} USD`, Started: new Date().toISOString() };
-  save(join(outDir, "run.json"), { about: facts, agent, manifest, limits, questions: chosen.map((q) => q.id), truth_file: truthFile });
-  console.error(`${n} runs. If the agent reports its cost, they cost about ${n * limits.cost} USD at most.`);
+  const facts = { Agent: agent.name, ...about(manifest), Repeats: repeats, "Files in the file mode": files.map((f) => basename(f)).join(", "), "Time limit": `${limits.seconds} seconds`, "Token cap": limits.tokens.toLocaleString("en-US"), "Cost cap": `${limits.cost} USD`, ...(maxTotal === undefined ? {} : { "Total cost limit": `${maxTotal} USD` }), Started: new Date().toISOString() };
+  save(join(outDir, "run.json"), { about: facts, agent, manifest, limits, max_total_cost: maxTotal, questions: chosen.map((q) => q.id), truth_file: truthFile });
+  console.error(maxTotal === undefined ? `${n} runs of a scripted agent. They cost nothing.` : `${n} runs, up to ${usd(limits.cost)} each. The benchmark stops before they pass ${usd(maxTotal)} together.`);
   const runs = [];
-  for (let rep = 1; rep <= repeats; rep++) {
+  let spent = 0, stoppedEarly = null;
+  rounds: for (let rep = 1; rep <= repeats; rep++) {
     // Every other round starts with the other mode, so that neither always runs first.
     for (const m of rep % 2 ? modes : [...modes].reverse()) {
       if (m === "alephgrid") await startServer("server");
       try {
         for (const q of chosen) {
+          // The small number is for sums such as 0.1 + 0.2.
+          if (maxTotal !== undefined && spent + limits.cost > maxTotal + 1e-9) {
+            stoppedEarly = `after ${runs.length} of ${n} runs: ${usd(spent)} so far, and one more run may cost ${usd(limits.cost)}, which could pass the limit of ${usd(maxTotal)}`;
+            break rounds;
+          }
           const connection = m === "alephgrid" ? await server.connect(manifest.workbook, `bench ${q.id} ${rep}`) : null;
           let r;
           try {
             r = await runOnce({
               agent, mode: m, files, limits, prompt: promptText.replace("{question}", () => q.text), dataDir: data, kitDir, rawDir: join(outDir, "raw", m, q.id, String(rep)),
-              mcp: connection && { url: `${server.url}/mcp`, token: connection.token }, secretWords: [], forbidden: ["truth.json", "questions.json"],
+              mcp: connection && { url: `${server.url}/mcp`, token: connection.token }, secretWords: secretValues(agent.env), forbidden: ["truth.json", "questions.json"],
             });
           } finally {
             const seen = connection && await server.disconnect(connection.id);
             if (r && seen) r.server_saw = seen;
           }
           const record = { mode: m, question: q.id, repeat: rep, ...r };
+          if (maxTotal !== undefined) spent += record.counted_cost_usd = countedCost(r, agent.price, limits.cost);
           runs.push(record);
           writeFileSync(join(outDir, "runs.jsonl"), JSON.stringify(record) + "\n", { flag: "a" });
+          console.error(`${m} ${q.id} round ${rep}: ${r.status}, ${r.seconds} s, ${r.usage?.total_tokens ?? "?"} tokens${maxTotal === undefined ? "" : `; total so far ${usd(spent)} of ${usd(maxTotal)}`}`);
           if (runs.length === 3 && runs.every((x) => x.status === "failed")) throw new Error(`the first three runs failed; see ${join(outDir, "raw", m, q.id)}. Is the agent command right?`);
-          console.error(`${m} ${q.id} round ${rep}: ${r.status}, ${r.seconds} s, ${r.usage?.total_tokens ?? "?"} tokens`);
         }
       } finally { if (m === "alephgrid") await stopServer(); }
     }
   }
+  if (maxTotal !== undefined) facts["Total cost counted"] = usd(spent);
+  if (stoppedEarly) facts["NOT COMPLETE, stopped"] = stoppedEarly;
   const s = writeResults(outDir, runs, truth, facts);
+  if (maxTotal !== undefined) console.log(`total cost: ${usd(spent)} of ${usd(maxTotal)} for ${runs.length} runs`);
+  if (stoppedEarly) { console.error(`stopped ${stoppedEarly}. The results hold only the runs that were made.`); process.exitCode = 1; }
   console.log(`${join(outDir, "results.md")}: ${s.modes.map((m) => `${m} ${s.totals[m].right} right, ${s.totals[m].wrong} wrong, ${s.totals[m].none} none`).join("; ")}`);
   return s;
 }
@@ -213,11 +234,13 @@ try {
     if (!opt.agent) throw new Error("--agent FILE is needed: see README.md");
     const cost = Number(opt["max-cost"]);
     if (!(cost > 0)) throw new Error("--max-cost must be above 0");
+    const maxTotal = opt["max-total-cost"] === undefined ? undefined : Number(opt["max-total-cost"]);
+    if (maxTotal !== undefined && !(maxTotal > 0 && Number.isFinite(maxTotal))) throw new Error("--max-total-cost must be a number above 0");
     const wanted = opt.questions?.split(","), chosen = wanted ? questions.filter((q) => wanted.includes(q.id)) : questions;
     if (wanted && chosen.length !== wanted.length) throw new Error("--questions names a question that does not exist");
     await run({
       agentFile: resolve(opt.agent), outDir: resolve(opt.out ?? join(data, `run-${new Date().toISOString().replace(/[:.]/g, "-")}`)), chosen,
-      limits: { seconds: whole("time-limit"), tokens: whole("max-tokens"), cost },
+      limits: { seconds: whole("time-limit"), tokens: whole("max-tokens"), cost }, maxTotal,
     });
   } else throw new Error(`unknown command ${command}; see --help`);
 } catch (e) {
