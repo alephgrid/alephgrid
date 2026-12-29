@@ -459,3 +459,192 @@ async fn waiting_cells_outside_the_range_leave_a_read_exact() {
     drop(held);
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #291: area_read
+
+/// Check an `area_read` made while cells waited. `right`: ordinary cells of the area, with their
+/// new values. A cell that is not named shows its new value, as text and as a number.
+fn area_tells(what: &str, area: &Value, right: &[((u32, u32), &str)]) {
+    let waiting = named(area);
+    let cells = &area["cells"];
+    let (top, left) = (cells["row_start"].as_u64().unwrap() as u32, cells["column_start"].as_u64().unwrap() as u32);
+    for ((row, column), new) in right {
+        if waiting.contains(&(*row, *column)) {
+            continue;
+        }
+        let (i, j) = ((row - top) as usize, (column - left) as usize);
+        let shown = text_of(&cells["rows"][i][j][0]);
+        assert_eq!(&shown, new, "{what}: row {row}, column {column} waited for a new result. The area has another value and does not name the cell as waiting: {area}");
+        assert_eq!(area["numbers"][i][j].as_f64(), new.parse::<f64>().ok(), "{what}: the number of row {row}, column {column}: {area}");
+    }
+}
+
+fn area(sheet: u64, row: u32, column: u32, rows: u32, columns: u32) -> Value {
+    json!({ "sheet": sheet, "range": { "row": row, "column": column, "rows": rows, "columns": columns } })
+}
+
+/// The same cells asked for in both ways at one moment: `sheet_fetch` names those that wait, and
+/// so does `area_read`, unless it gives their new values.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_area_names_the_cells_that_wait_as_a_fetch_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    // All of it; one waiting cell alone, away from A1; and a part with one that waits.
+    for (row, column, rows, columns) in [(0, 0, 4, 4), (2, 1, 1, 1), (1, 1, 3, 1)] {
+        let inside = |(r, c): &(u32, u32)| (row..row + rows).contains(r) && (column..column + columns).contains(c);
+        let fetched: BTreeSet<(u32, u32)> = stale(&mut ws, p.report, 10, 10).await.into_iter().filter(inside).collect();
+        let answer = patient(&mut held, ws.ok("area_read", area(p.report, row, column, rows, columns))).await;
+        let right: Vec<((u32, u32), &str)> = NEW.into_iter().filter(|(at, _)| inside(at)).collect();
+        area_tells("area_read", &answer, &right);
+        let waiting = named(&answer);
+        if held.is_some() && !waiting.is_empty() {
+            assert_eq!(waiting, fetched, "both name the same cells: {answer}");
+        }
+    }
+    drop(held);
+    server.stop().await;
+}
+
+/// Beside a Table the area holds the changed record and the cell that follows from it. A copy of
+/// both must not put a new amount next to an earlier largest amount without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_area_across_a_tables_edge_names_the_waiting_cell_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = patient(&mut held, ws.ok("area_read", area(p.sales, 0, 0, 3, 4))).await;
+    assert_eq!(answer["tables"][0]["records"]["rows"][0][1].as_f64(), Some(500.0), "the record itself is current: {answer}");
+    area_tells("area_read", &answer, &[((1, 3), "500")]);
+    drop(held);
+    server.stop().await;
+}
+
+/// A long area is read in pages of at most 5,000 rows. A waiting cell on a later page counts too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_area_of_many_rows_names_waiting_cells_far_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 6000, "column": 1, "value": "=B1+1" }] })).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = patient(&mut held, ws.ok("area_read", area(p.report, 0, 0, 6001, 2))).await;
+    area_tells("area_read", &answer, &[((0, 1), "500"), ((2, 1), "1000"), ((6000, 1), "501")]);
+    drop(held);
+    server.stop().await;
+}
+
+/// The picture on the home screen has no room for much. It shows the new value, leaves the cell
+/// or the whole picture out, or marks the cell (a flag on it, or a list of cells).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_does_not_pass_an_earlier_value_off_as_current() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let path = format!("/api/workbooks/{wb}/thumbnail");
+    let (status, before) = server.get(&path).await;
+    assert_eq!((status, &before["sheet"], &before["rows"][1][3]["value"]), (200, &json!(p.sales_name), &json!("96")), "D2 is in the picture: {before}");
+    assert!(named(&before).is_empty(), "nothing waits: {before}");
+
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let (status, now) = patient(&mut held, server.get(&path)).await;
+    assert_eq!(status, 200, "{now}");
+    let cell = &now["rows"][1][3];
+    let flagged = cell.as_object().is_some_and(|c| c.iter().any(|(k, v)| k != "head" && v == true));
+    assert!(cell.is_null() || cell["value"].is_null() || cell["value"] == "500" || flagged || named(&now).contains(&(1, 3)), "the earlier value stands there with no mark: {now}");
+    drop(held);
+    server.stop().await;
+}
+
+/// Who only reads is told the same: a viewer, and a service token.
+#[tokio::test(flavor = "multi_thread")]
+async fn viewers_and_service_tokens_are_told_which_cells_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start_accounts(dir.path(), |_| {}).await;
+    let admin = server.admin().await;
+    let org = admin.me["orgs"][0]["org"]["id"].as_str().unwrap().to_string();
+    let space = admin.ok(reqwest::Method::POST, "/api/spaces", Some(json!({ "name": "Team" }))).await["id"].as_str().unwrap().to_string();
+    let wb = admin.ok(reqwest::Method::POST, "/api/workbooks", Some(json!({ "name": "w", "space": space }))).await["id"].as_str().unwrap().to_string();
+    let code = admin.invite(&org, "viewer@example.com", Some(&space), Some("viewer")).await;
+    let viewer = server.accept(&code, "viewer", "a long enough password").await;
+    let made = admin.ok(reqwest::Method::POST, &format!("/api/spaces/{space}/tokens"), Some(json!({ "name": "nightly", "role": "viewer", "days": 30 }))).await;
+    let token = server.bearer(made["secret"].as_str().unwrap());
+    let mut ws = admin.ws(&wb).await.unwrap();
+    let p = fill(&mut ws).await;
+    let (mut v, mut t) = (viewer.ws(&wb).await.unwrap(), token.ws(&wb).await.unwrap());
+
+    // With nothing waiting all three get the same answer.
+    let asked = area(p.report, 0, 0, 4, 4);
+    let person = ws.ok("area_read", asked.clone()).await;
+    assert_eq!((v.ok("area_read", asked.clone()).await, t.ok("area_read", asked.clone()).await), (person.clone(), person));
+
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for (who, ws) in [("a viewer", &mut v), ("a service token", &mut t)] {
+        let answer = patient(&mut held, ws.ok("area_read", asked.clone())).await;
+        area_tells(who, &answer, &NEW);
+    }
+    drop(held);
+    server.stop().await;
+}
+
+/// With nothing waiting, an area and a fetch have the fields and values they had before.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_area_with_nothing_waiting_is_answered_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let fetched = ws.ok("sheet_fetch", json!({ "sheet": p.report, "row_start": 0, "row_count": 4, "column_count": 2 })).await;
+    assert_eq!(keys(&fetched), ["column_start", "layout", "row_start", "rows"], "{fetched}");
+    let answer = ws.ok("area_read", area(p.report, 0, 0, 4, 2)).await;
+    assert_eq!(keys(&answer), ["cells", "numbers", "range", "revision", "tables"], "{answer}");
+    assert_eq!(answer["cells"], fetched, "the cells of an area are those of a fetch");
+    let shown: Vec<String> = (0..4).map(|r| text_of(&answer["cells"]["rows"][r][1][0])).collect();
+    assert_eq!(shown, ["96", "7", "192", "21"]);
+    let numbers: Vec<Option<f64>> = (0..4).map(|r| answer["numbers"][r][1].as_f64()).collect();
+    assert_eq!(numbers, [Some(96.0), Some(7.0), Some(192.0), Some(21.0)]);
+    assert_eq!((&answer["range"], &answer["tables"]), (&json!({ "row": 0, "column": 0, "rows": 4, "columns": 2 }), &json!([])));
+    server.stop().await;
+}
+
+/// Cells that wait elsewhere on the sheet are not in the answer, and `sheet_fetch` keeps its form:
+/// `stale` holds `[row, column]` in the sheet, and is left out when nothing in the block waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_cells_outside_the_area_are_not_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let asked = [area(p.report, 0, 3, 4, 1), area(p.report, 1, 1, 1, 1), area(p.report, 0, 0, 4, 1)];
+    let mut before = Vec::new();
+    for a in &asked {
+        before.push(ws.ok("area_read", a.clone()).await);
+    }
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let fetch = |row: u32, rows: u32| json!({ "sheet": p.report, "row_start": row, "row_count": rows, "column_count": 4 });
+    assert_eq!(ws.ok("sheet_fetch", fetch(0, 4)).await["stale"], json!([[0, 1], [2, 1]]));
+    assert_eq!(ws.ok("sheet_fetch", fetch(2, 1)).await["stale"], json!([[2, 1]]), "places in the sheet, not in the block");
+    assert!(ws.ok("sheet_fetch", fetch(1, 1)).await.get("stale").is_none(), "nothing in this block waits");
+    for (a, before) in asked.iter().zip(&before) {
+        let now = patient(&mut held, ws.ok("area_read", a.clone())).await;
+        assert!(named(&now).is_empty(), "{a}: {now}");
+        for k in ["range", "tables", "numbers"] {
+            assert_eq!(now[k], before[k], "{a}: {k}");
+        }
+        assert_eq!(now["cells"]["rows"], before["cells"]["rows"], "{a}");
+    }
+    drop(held);
+    server.stop().await;
+}

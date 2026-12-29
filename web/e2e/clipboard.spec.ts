@@ -905,3 +905,70 @@ test("a viewer's paste and cut change nothing and say why at the cell", async ({
     await accounts.dispose();
   }
 });
+
+/** Change the first record of Table `t` and keep the results that follow from it waiting. The
+ *  long statement is sent right behind the change, so it takes the writer before the new results
+ *  are ready to be stored, and they queue behind it until `release`. Should they get in first
+ *  after all, another change is made: what is returned is a state that lasts. */
+async function changeAndHold(hold: WsClient, look: WsClient, sheet: number, waits: [number, number]) {
+  // `connect` numbers the calls of a connection from 1; nothing else may use this one.
+  let calls = 0;
+  const send = (op: string, params: Record<string, unknown>) => { calls++; return { id: calls, reply: hold.call(op, params) }; };
+  const view = (await send("open_view", { spec: { table: "t" } }).reply).view_id;
+  for (let amount = 500; amount < 505; amount++) {
+    const change = send("edit", { view_id: view, edits: [{ row: 0, column: "amount", value: String(amount) }] });
+    const slow = send("create_table_from_query", { name: "slow", sql: "SELECT sum(i) AS s FROM range(100000000000) r(i)" });
+    const ended = slow.reply.then(() => {}, () => {});
+    const release = async () => { await send("cancel", { request: slow.id }).reply; await ended; };
+    await change.reply;
+    // Long enough for the results to be stored, were the writer free.
+    await new Promise((r) => setTimeout(r, 1500));
+    const { stale } = await look.call("sheet_fetch", { sheet, row_start: 0, row_count: 3, column_count: 10 });
+    if ((stale ?? []).some(([r, c]: [number, number]) => r === waits[0] && c === waits[1])) return { amount: String(amount), release };
+    await release();
+  }
+  throw new Error("the results were stored before the long statement, five times");
+}
+
+// A formula over a large Table keeps its earlier value, marked, until the new one is there (#291). A
+// copy takes the cell out of the grid, where its mark is. So it takes the new value, or says that a
+// cell was not worked out yet, or copies nothing and says so. The words are free; that one of them
+// is about waiting or calculating is what this test asks for.
+test("a copy of a cell that waits for its new value does not hold the earlier one without a word", async ({ page }) => {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Waiting copy"), ws = await server.connect(wb), hold = await server.connect(wb);
+  await ws.call("create_table_from_query", { name: "t", sql: "SELECT 1 AS amount FROM range(1040000) r(i)" });
+  // C2, beside the Table in column A.
+  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 1, column: 2, value: "=MAX(t[amount])" }] });
+  const shown = async (column: number) => (await cells(ws, 0, 2, 8)).display(1, column);
+  await expect.poll(() => shown(2)).toBe("1");
+  await page.goto(`${server.url}/w/${wb}`);
+  await goToCell(page, "A2:C2");
+  await expect(page.locator(".cell-ref")).toHaveText("A2:C2");
+
+  const { amount, release } = await changeAndHold(hold, ws, 0, [1, 2]);
+  const words = /wait|calculat|worked out|earlier|old value|not ready|out of date/i;
+  const said = page.locator(".toast, .grid-note").filter({ hasText: words });
+  const ended = page.locator(".toast, .grid-note").filter({ hasText: /copied|copy failed/i }).or(said);
+  await page.locator(".grid-host").focus();
+  await page.keyboard.press("ControlOrMeta+c");
+  // A copy that waits for the result gets it once the writer is free.
+  const answered = await ended.first().waitFor({ timeout: 5_000 }).then(() => true, () => false);
+  const early = await said.count() > 0;
+  await release();
+  if (!answered) await ended.first().waitFor({ timeout: 30_000 });
+  const told = early || await said.count() > 0;
+  const text = await copied(page);
+  if (!told) expect(text.split("\t"), "the record and its largest amount, both new").toEqual([amount, "", amount]);
+
+  // Pasted, the value stays for good: nothing works it out again.
+  await expect.poll(() => shown(2)).toBe(amount);
+  if (text && !told) {
+    await goToCell(page, "E2");
+    await expect(page.locator(".cell-ref")).toHaveText("E2");
+    await paste(page, text, await copiedHtml(page));
+    await expect.poll(async () => [await shown(4), await shown(6)]).toEqual([amount, amount]);
+  }
+  hold.close();
+  ws.close();
+});
