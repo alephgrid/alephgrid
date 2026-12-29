@@ -238,6 +238,9 @@ impl Workbook {
             return Ok(());
         }
         storage::meta_set(&self.conn, WAITING, &serde_json::to_string(&waiting.iter().collect::<Vec<_>>())?)?;
+        if !waiting.is_empty() {
+            self.forget_dates_read()?;
+        }
         self.show_waiting(waiting);
         // The marks changed, whether or not a value did.
         self.derived_sheets = true;

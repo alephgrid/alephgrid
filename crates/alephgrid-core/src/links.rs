@@ -279,6 +279,15 @@ impl Workbook {
         Ok(())
     }
 
+    /// Cells wait from here on, perhaps without a new revision. Should 0.6.0 open the file before
+    /// they are worked out, it does that by its own reading of dates, and makes no revision either.
+    pub(crate) fn forget_dates_read(&self) -> Result<()> {
+        if storage::meta_get(&self.conn, DATES_READ)?.is_some_and(|r| !r.is_empty()) {
+            storage::meta_set(&self.conn, DATES_READ, "")?;
+        }
+        Ok(())
+    }
+
     /// After opening: results that 0.6.0 or older saved for a Table with a filter such as `4/1/27`,
     /// which it read as a day in the year 4, are marked as out of date, and the cells among them
     /// wait for [`crate::Reader::waiting_results`]. Reads no rows, and writes nothing where there
