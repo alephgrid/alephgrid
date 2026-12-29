@@ -7,7 +7,7 @@ in [CONTRIBUTING.md](../CONTRIBUTING.md) still apply.
 
 The tiers are those of [TEST_STRATEGY.md](TEST_STRATEGY.md#tiers). Every one fails on any
 failing test: nothing is retried or allowed to fail, and `tools/test_gate.py` (run in every
-tier) refuses unlisted skips, forgiving test commands and retries.
+tier) refuses unlisted skips, forgiving test commands, retries, and options that leave tests out.
 
 | Tier (workflow) | Started by | What it does |
 |---|---|---|
@@ -59,10 +59,10 @@ Every test runs exactly once. `tools/test_shares.py` checks it twice:
 * In `rust-build` it lists all tests, the tests to run, and the share of each machine. The job
   fails if a test is in no share or in two. The log shows the counts.
 * On each machine, after the tests, it compares the test report with that machine's share. The
-  job fails if a test is missing, extra or run twice.
+  job fails if a test is missing, extra or run twice, or if one failed.
 
-cargo-nextest does not run documentation tests. The workspace has none, so nothing is lost. If
-you add one, add a `cargo test --doc` step to `rust-build` too.
+cargo-nextest does not run documentation tests, so `rust-build` runs them with
+`cargo test --workspace --doc`. On 29 December 2026 the workspace had none.
 
 The long nightly jobs still use `cargo test`.
 
@@ -80,21 +80,43 @@ times for them.
 
 `tools/e2e_shares.py` checks that every browser test runs exactly once:
 
-* Each machine prints its files and parts, and lists their tests before it runs them. Afterwards it
-  fails if a test of a whole file is missing, extra or run twice, or if it was given nothing. It
-  prints the minutes of each file.
+* Each machine prints its files and parts. Before it runs them, it lets Playwright list all tests.
+  It fails if they are not in exactly the spec files that the script finds, so a pattern in
+  `web/playwright.config.ts` cannot leave a file out. A spec file that does not load therefore stops
+  every machine.
+* After the tests, each machine fails if a test of a whole file is missing, extra or run twice, if
+  a test failed, or if it was given nothing. It prints the minutes of each file.
 * The `e2e-shares` job then compares all machines with the spec files in the repository. For a file
   that runs in parts, it compares the tests of all parts with the full list. It prints the minutes
-  of each machine, so an uneven split is easy to see.
+  of each machine, so an uneven split is easy to see. It does not start when a browser test failed.
 
-To repeat a failed run, use *Rerun workflow from failed*. *Rerun failed tests* gives the machines
-only some of the files, so these checks fail.
+**When one of these checks fails.** The checks on the test machines run after failing tests too.
+Read the line they print:
+
+* `every planned test ran exactly once; 2 failed`: a fault in the product or in a test. The failed
+  tests are named below it. Fix them as usual.
+* `NOT every planned test ran exactly once`, or a failure of `e2e-shares`: a fault in CI, not in the
+  product. The lines below it name the tests. Look for one of these causes:
+  * A test's title changes between the listing and the run, for example because it holds a time or a
+    random number. Give it a fixed title.
+  * Somebody used *Rerun failed tests*. It gives the machines only some of the files. Use *Rerun
+    workflow from failed* instead.
+  * The test program stopped before its end, so its report is missing or short. The step of the
+    tests says why.
+* Tests of a file in `PARTS` that fail in CI, but pass when the whole file runs, can depend on each
+  other. Make them independent, or take the file out of `PARTS`.
+
+To repeat a run, always use *Rerun workflow from failed*.
 
 **Caches.** The cargo cache holds the registry and the compiled dependencies, by `Cargo.lock` and
 `rust-toolchain.toml`. DuckDB's long C++ build so happens once per dependency change. Our own
 crates are left out of the cache and compiled in every run. Clippy has its own cache, because it
 keeps other files than a build does. CircleCI never overwrites a cache, so only the first run
 after a dependency change saves one.
+
+The step "Keep only the dependencies for the cache" (`rust-save`) names our own crates, one `-p` for
+each. When you add or remove a crate, change that list. A crate that is missing there stays in the
+cache.
 
 `server-binary` and `rust-build` read the same cargo cache, and only `rust-build` saves it. The
 server alone can need its dependencies with other features than the whole workspace does. So
@@ -209,7 +231,10 @@ tests (`clippy` waits for the cache of `rust-build`).
 
 More machines make a run shorter, not cheaper: each one also has to start, fetch its files and
 install its tools. The savings come from compiling the tests once, from smaller caches, and from
-the scope. The archive of the test programs is large, and every job after `rust-build` fetches it.
+the scope. The archive of the test programs is large, and every job after `rust-build` fetches it,
+because a job gets everything the jobs before it handed on. Only `rust-test` reads it. In the
+nightly tier the long runs and the mutation tests fetch it for nothing. In a release so do `clippy`,
+the draft release and the publishing jobs. The archive step of `rust-build` prints its size.
 
 Measured on 29 December 2026, one run each, with the scope `all` and warm caches unless said.
 Minutes; a job on several machines counts from its start to the end of its last machine.
@@ -235,7 +260,7 @@ tier:
 
 | Tier | Implemented | Executed on CircleCI |
 |---|---|---|
-| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370 and 372, 824 browser tests in Chromium); not yet with the job `server-binary`, nor with the scopes `server`, `web` and `docs` |
+| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370, 372 and 374, 824 browser tests in Chromium; 374 with the job `server-binary`); not yet with the scopes `server`, `web` and `docs`, nor with the documentation tests |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 
@@ -258,8 +283,15 @@ In the repository:
   pipeline's own id, and the jobs that make the published files use no cache.
 * The Rust test runner (`cargo-nextest`) is downloaded at a pinned version and unpacked only if its
   SHA-256 matches. Version and hash stand in one place, the `nextest-setup` command in
-  `.circleci/config.yml`. Update both in their own pull request. The test programs reach the test
-  machines through the workspace of the same workflow, never through a cache.
+  `.circleci/config.yml`. The test programs reach the test machines through the workspace of the
+  same workflow, never through a cache. To move to another version, in its own pull request:
+  1. On the runner's GitHub releases page, open the release `cargo-nextest-<version>`. Next to
+     `cargo-nextest-<version>-x86_64-unknown-linux-gnu.tar.gz` is a file with the same name and
+     `.sha256` at the end. It holds the hash.
+  2. Download the archive too, and compare: `sha256sum` must print the same hash.
+  3. Put version and hash into `v=` and `sha256=`.
+  4. Run `tools/ci.sh check --all`. `tools/test_shares.py` reads the runner's JSON list of tests and
+     uses its `slice` partition, so read the release notes for changes to either.
 * Third-party images in the release jobs run by digest, before the registry token is given to
   docker: `tonistiigi/binfmt` (arm64 emulation) and `moby/buildkit` (the image builder). To
   update one, look up the new digest (`docker buildx imagetools inspect tonistiigi/binfmt:latest`)
