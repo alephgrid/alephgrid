@@ -528,6 +528,8 @@ struct Rows {
     digest: String,
     sort: Vec<SortKey>,
     filters: Vec<Filter>,
+    /// Which of the filters were read day first (`reads::days_first`).
+    days_first: Vec<bool>,
     /// The scratch table of the rows the grid shows, when those may be others than the filters
     /// and sort give now: a row edited out of a filter stays shown until the view is built again.
     shown: Option<String>,
@@ -799,9 +801,9 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             return Ok(Change::Moved);
         }
         let mut conditions = Vec::new();
-        for f in &rows.filters {
+        for (f, day_first) in rows.filters.iter().zip(&rows.days_first) {
             let Some(c) = all.iter().find(|c| c.name == f.column) else { return Ok(Change::Moved) };
-            conditions.push(crate::reads::filter_sql(db.conn, table, c, f)?);
+            conditions.push(condition_sql(c, f, *day_first)?);
         }
         // The copies hold stored columns only.
         let told = !rows.filters.iter().any(|f| computed.contains(f.column.as_str()));
@@ -2130,7 +2132,7 @@ impl<'a, 'b> Router<'a, 'b> {
         if let Some(name) = &other {
             digest.push_str(&format!("|{name}"));
         }
-        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), shown: other };
+        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), days_first: t.days_first.clone(), shown: other };
         Ok(ViewSql { order, filters, rows: Arc::new(rows), shown: grid.map(|(p, n, _)| (p, n)) })
     }
 
