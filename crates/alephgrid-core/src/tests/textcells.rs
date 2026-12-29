@@ -735,3 +735,26 @@ fn an_empty_text_cell_in_a_paste_breaks_no_rule() {
         }
     }
 }
+
+/// A change that makes numbers of texts counts them, though the editor shows the same for both.
+#[test]
+fn a_change_of_values_that_look_alike_is_counted() {
+    let mut wb = sheet(&["general"; 5]);
+    for row in 0..5 {
+        type_in(&mut wb, row, 0, "26:24");
+    }
+    format(&mut wb, CellArea { rows: 5, ..one(0) }, "[h]:mm");
+    let cells = (0..5).map(|row| CellWrite { row, column: 0, value: "26:24".into() }).collect();
+    let op = ChangeOp::Batch { ops: vec![SheetOp::WriteCells { sheet: "S".into(), cells }] };
+    let effect = |wb: &mut Workbook| wb.preview_change("agent:a", &op, 5).unwrap().sheet_effect.unwrap();
+    let counted = effect(&mut wb);
+    assert_eq!((counted.cells, counted.overwritten), (5, 5));
+    assert_eq!(counted.samples.iter().map(|s| s.cell.as_str()).collect::<Vec<_>>(), ["A1", "A2", "A3", "A4", "A5"]);
+    assert_eq!(holds(&wb, 0), "text:26:24", "a preview changes nothing");
+    // The same numbers written again change nothing.
+    for row in 0..5 {
+        type_in(&mut wb, row, 0, "26:24");
+    }
+    assert_eq!(holds(&wb, 4), "#1.1");
+    assert_eq!(effect(&mut wb).cells, 0);
+}

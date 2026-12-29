@@ -39,6 +39,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     now, or `4/1/27` where the day comes first by now. It has to be proposed again. A value that both
     formats read alike is still applied. Changes that have waited since before this version with a time over
     24 hours, or a date in a day-first format, have to be proposed again too.
+    A change that turns the text `26:24` into the time counts that cell, though both look the same.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
   type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
