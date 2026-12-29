@@ -654,3 +654,61 @@ fn numbers_in_text_cells_are_dragged_as_numbers() {
     wb.with_sheets(|s| s.drag_fill(0, CellArea { rows: 2, ..one(0) }, CellArea { rows: 4, ..one(0) })).unwrap();
     assert_eq!((holds(&wb, 2), holds(&wb, 3)), ("#1".into(), "#-1".into()));
 }
+
+// The check of a paste, and the paste.
+
+/// Pastes a cell into A1 of this format under a rule by formula: whether the check takes it, whether
+/// the rule takes the cell afterwards, and what the cell holds.
+fn pasted_under(wb: &mut Workbook, code: &str, formula: &str, cell: PastedCell, mode: PasteMode) -> (bool, bool, String) {
+    wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![] }).unwrap();
+    type_in(wb, 0, 0, "");
+    format(wb, one(0), code);
+    let rule = serde_json::from_value(serde_json::json!({ "area": one(0), "kind": "custom", "formula": formula })).unwrap();
+    wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![rule] }).unwrap();
+    let cells = vec![vec![cell]];
+    let taken = wb.check_pasted_cells(0, (0, 0), &cells, mode).is_ok();
+    wb.paste_cells(0, (0, 0), &cells, mode, &Default::default()).unwrap();
+    let kept = wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap().is_empty();
+    (taken, kept, holds(wb, 0))
+}
+
+#[test]
+fn the_check_of_a_paste_reads_it_as_the_paste_writes_it() {
+    const NUMBER: &str = "=ISNUMBER(A1)";
+    const THREE: &str = "=LEN(A1)=3";
+    const DAY: &str = "=A1=46391";
+    let (all, values) = (PasteMode::All, PasteMode::Values);
+    let mut wrong = Vec::new();
+    for (code, value, brought, text, mode, formula) in [
+        // Text in a cell for text, with an apostrophe of its own and without.
+        ("@", "'007", None, false, values, THREE), ("@", "007", None, false, values, THREE), ("general", "'007", Some("@"), false, all, THREE), ("@", "7", None, false, values, NUMBER),
+        // A pasted text that stays one in any cell.
+        ("general", "'007", None, true, values, THREE), ("general", "007", None, true, values, THREE), ("general", "7", None, true, all, NUMBER), ("general", "14:30", None, true, all, NUMBER),
+        ("[h]:mm", "26:24", None, true, all, NUMBER),
+        // Values in other cells.
+        ("general", "'007", None, false, values, THREE), ("general", "007", None, false, values, NUMBER), ("general", "15%", None, false, values, NUMBER), ("general", "14:30", None, false, values, NUMBER),
+        ("[h]:mm", "26:24", None, false, values, NUMBER), ("general", "26:24", None, false, values, NUMBER), ("general", "=1+1", None, false, values, NUMBER), ("general", "+B1", None, false, values, NUMBER),
+        // The format after the paste reads them.
+        ("general", "26:24", Some("[h]:mm"), false, all, NUMBER), ("[h]:mm", "26:24", Some("0.00"), false, all, NUMBER), ("[h]:mm", "26:24", Some("mm:ss"), false, all, NUMBER), ("@", "14:30", Some("general"), false, all, NUMBER),
+        ("@", "7", Some("0"), false, all, NUMBER), ("d/m/yy", "4/1/27", None, false, values, DAY), ("general", "4/1/27", Some("d/m/yy"), false, all, DAY), ("general", "4/1/27", Some("d/m/yy"), false, values, DAY),
+        ("d/m/yy", "4/1/27", Some("general"), false, all, DAY), ("d/m/yy", "4/1/27", Some("m/d/yy"), false, all, DAY),
+    ] {
+        let style = brought.map(|c: &str| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
+        let mut wb = sheet(&[code]);
+        let (taken, kept, now) = pasted_under(&mut wb, code, formula, PastedCell { value: value.into(), text, style, formula: None }, mode);
+        if taken != kept {
+            wrong.push(format!("{value} (text: {text}) with {brought:?} into {code}, {mode:?}, {formula}: the check says {taken}, the cell holds {now}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The apostrophe of a pasted `'007` is a character in a Text cell, so the text has four of them.
+#[test]
+fn a_pasted_apostrophe_in_a_text_cell_counts_for_the_rule() {
+    let mut wb = sheet(&["@"]);
+    let cell = |value: &str| PastedCell { value: value.into(), text: false, style: None, formula: None };
+    assert_eq!(pasted_under(&mut wb, "@", "=LEN(A1)=3", cell("'007"), PasteMode::Values), (false, false, "text:'007".into()));
+    assert_eq!(pasted_under(&mut wb, "@", "=LEN(A1)=4", cell("'007"), PasteMode::Values), (true, true, "text:'007".into()));
+    assert_eq!(pasted_under(&mut wb, "@", "=LEN(A1)=3", cell("007"), PasteMode::Values), (true, true, "text:007".into()));
+}

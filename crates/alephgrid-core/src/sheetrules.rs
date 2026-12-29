@@ -342,6 +342,14 @@ enum Held {
     Text,
 }
 
+/// How a cell reads the text of an input: the number it makes there, when the text alone does not
+/// say it, and whether the day comes first in a date.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadAs {
+    pub number: Option<f64>,
+    pub day_first: bool,
+}
+
 /// The number that `text` makes when it is typed; `day_first` as the cell's date format has it.
 pub(crate) fn typed_number(text: &str, day_first: bool) -> Option<f64> {
     if let Some((time, _)) = crate::sheets::times::typed_time(text, day_first) {
@@ -649,14 +657,15 @@ impl Sheets {
         style.is_some_and(|s| ironcalc::base::formatter::format::is_day_first_date_format(&s.num_fmt))
     }
 
-    /// The number of hours past 24 that an input makes in its cell, if it makes one there.
-    fn counted_time(&self, sheet: u32, i: &SheetInput) -> Option<f64> {
-        crate::sheets::times::counted_time(self.model().ok()?, sheet, i.row, i.column, &i.value)
+    /// How its cell reads an input: a time of more than 24 hours is a number in some.
+    pub(crate) fn read_as(&self, sheet: u32, i: &SheetInput) -> ReadAs {
+        let number = self.model().ok().and_then(|m| crate::sheets::times::counted_time(m, sheet, i.row, i.column, &i.value));
+        ReadAs { number, day_first: self.day_first(sheet, i.row, i.column) }
     }
 
     /// Which cells break the rules by formula. `typed` are values not entered yet: they are put
     /// in a copy, and the formulas read them there. Other formulas give the results they have.
-    fn unmet(&self, index: u32, rules: &[SheetValidation], cells: &[(u32, u32)], typed: &[&SheetInput]) -> Result<Unmet> {
+    fn unmet(&self, index: u32, rules: &[SheetValidation], cells: &[(u32, u32)], typed: &[(&SheetInput, ReadAs)]) -> Result<Unmet> {
         let mut out = Unmet::new();
         if cells.is_empty() || !rules.iter().any(|v| v.is() == RuleKind::Custom) {
             return Ok(out);
@@ -667,8 +676,8 @@ impl Sheets {
         }
         let mut copy = model.copy_to_read().map_err(|e| anyhow!(e))?;
         copy.set_evaluation_limits(crate::limits::SHEET_EVALUATION_CELLS, None);
-        for i in typed {
-            let value = self.counted_time(index, i).map_or_else(|| i.value.clone(), |n| n.to_string());
+        for (i, read) in typed {
+            let value = read.number.map_or_else(|| i.value.clone(), |n| n.to_string());
             copy.set_user_input(index, i.row as i32 + 1, i.column as i32 + 1, value).map_err(|e| anyhow!(e))?;
         }
         for (n, v) in rules.iter().enumerate() {
@@ -905,12 +914,12 @@ impl Workbook {
     /// [`Self::check_sheet_inputs`] for pasted cells, before [`Self::paste_cells`] writes them.
     pub fn check_pasted_cells(&self, sheet: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode) -> Result<()> {
         // Formats alone write nothing.
-        if mode == PasteMode::Formats {
+        if mode == PasteMode::Formats || self.sheet_rules(sheet)?.validations.is_empty() {
             return Ok(());
         }
         let boxes = self.checkbox_areas(sheet)?;
-        let inputs = self.sheets().pasted_inputs(sheet, at, cells, mode, &boxes)?;
-        self.check_sheet_results(sheet, &inputs)
+        let (inputs, read): (Vec<SheetInput>, Vec<ReadAs>) = self.sheets().pasted_inputs(sheet, at, cells, mode, &boxes)?.into_iter().unzip();
+        self.check_as_read(sheet, &inputs, |_, k| read[k])
     }
 
     /// [`Sheets::paste_shaped`], where a checkbox takes TRUE and FALSE whatever its format is.
@@ -922,22 +931,27 @@ impl Workbook {
     /// [`Self::check_sheet_inputs`] for values that are entered as they are, also in cells with
     /// the format Text.
     pub fn check_sheet_results(&self, sheet: u32, inputs: &[SheetInput]) -> Result<()> {
+        self.check_as_read(sheet, inputs, |s, k| s.read_as(sheet, &inputs[k]))
+    }
+
+    /// Check `inputs` against the rules of their cells; `read` says how the cell reads each.
+    fn check_as_read(&self, sheet: u32, inputs: &[SheetInput], read: impl Fn(&Sheets, usize) -> ReadAs) -> Result<()> {
         let mut rules = self.sheet_rules(sheet)?.validations;
         rules.retain(|v| !v.warn && inputs.iter().any(|i| inside(&v.area, i.row, i.column)));
         if rules.is_empty() {
             return Ok(());
         }
         let lists = self.rule_lists(&rules)?;
-        let typed: Vec<&SheetInput> = inputs.iter().filter(|i| rules.iter().any(|v| v.is() == RuleKind::Custom) && !i.value.starts_with('=')).collect();
-        let cells: Vec<(u32, u32)> = typed.iter().filter(|i| !i.value.is_empty()).map(|i| (i.row, i.column)).collect();
+        let read: Vec<ReadAs> = { let s = self.sheets(); (0..inputs.len()).map(|k| read(&s, k)).collect() };
+        let typed: Vec<(&SheetInput, ReadAs)> = inputs.iter().zip(read.iter().copied()).filter(|(i, _)| rules.iter().any(|v| v.is() == RuleKind::Custom) && !i.value.starts_with('=')).collect();
+        let cells: Vec<(u32, u32)> = typed.iter().filter(|(i, _)| !i.value.is_empty()).map(|(i, _)| (i.row, i.column)).collect();
         let unmet = self.sheets().unmet(sheet, &rules, &cells, &typed)?;
-        for i in inputs {
+        for (i, read) in inputs.iter().zip(read) {
             if let Some(v) = rules.iter().enumerate().find(|(n, _)| unmet.contains(&(*n, i.row, i.column))).map(|(_, v)| v) {
                 bail!("{}{}: {}", column_name(i.column), i.row + 1, v.breaks_formula(i.value.strip_prefix('\'').unwrap_or(&i.value)));
             }
-            let number = self.sheets().counted_time(sheet, i);
             for (v, list) in rules.iter().zip(&lists).filter(|(v, _)| inside(&v.area, i.row, i.column)) {
-                if let Some(why) = v.refuses(&i.value, number, list, self.sheets().day_first(sheet, i.row, i.column)) {
+                if let Some(why) = v.refuses(&i.value, read.number, list, read.day_first) {
                     bail!("{}{}: {why}", column_name(i.column), i.row + 1);
                 }
             }
@@ -966,10 +980,10 @@ impl Reader {
         let lists = self.rule_lists(&rules)?;
         let input = SheetInput { row, column, value: value.to_string(), base: None };
         let input = &self.as_typed(sheet, std::slice::from_ref(&input))?[0];
-        let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[input])?;
-        let number = self.sheets().counted_time(sheet, input);
+        let read = self.sheets().read_as(sheet, input);
+        let unmet = self.sheets().unmet(sheet, &rules, &[(row, column)], &[(input, read)])?;
         Ok(rules.iter().zip(&lists).enumerate().find_map(|(n, (v, list))| {
-            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(&input.value, number, list, self.sheets().day_first(sheet, row, column))? };
+            let why = if unmet.contains(&(n, row, column)) { v.breaks_formula(value) } else { v.refuses(&input.value, read.number, list, read.day_first)? };
             // A rule that only marks says nothing when a value is entered.
             let alert = match (v.alert, v.warn) { (Some(a), _) => a, (None, false) => AlertStyle::Stop, (None, true) => return None };
             Some(RuleAnswer { alert, why, title: v.title.clone().filter(|t| !t.trim().is_empty()) })

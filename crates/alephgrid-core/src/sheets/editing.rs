@@ -800,16 +800,34 @@ impl Sheets {
         Pasted::Typed
     }
 
-    /// The pasted values as cell inputs, for a check before they are written.
-    pub(crate) fn pasted_inputs(&self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, boxes: &[CellArea]) -> Result<Vec<SheetInput>> {
+    /// The pasted values as cell inputs, with how each is read, for a check before they are written.
+    pub(crate) fn pasted_inputs(&self, index: u32, at: (u32, u32), cells: &[Vec<PastedCell>], mode: PasteMode, boxes: &[CellArea]) -> Result<Vec<(SheetInput, crate::sheetrules::ReadAs)>> {
         self.check_index(index)?;
         let mut out = Vec::new();
         for (dr, line) in cells.iter().enumerate() {
             for (dc, p) in line.iter().enumerate() {
                 let (row, column) = (at.0.saturating_add(dr as u32), at.1.saturating_add(dc as u32));
-                let formula = || p.formula.as_deref().filter(|_| mode != PasteMode::Values).and_then(|f| self.pasted_formula(index, row, column, f)).is_some();
-                let text = !p.value.starts_with('=') && self.pasted_as_text(index, row, column, p, mode, boxes) && !formula();
-                out.push(SheetInput { row, column, value: if text { format!("'{}", p.value) } else { p.value.clone() }, base: None });
+                let mut input = SheetInput { row, column, value: p.value.clone(), base: None };
+                let mut read = self.read_as(index, &input);
+                let day_first = ironcalc::base::formatter::format::is_day_first_date_format;
+                match self.pasted_as(index, row, column, p, mode, boxes) {
+                    Pasted::Formula(_) => {}
+                    Pasted::Text => (input.value, read.number) = (format!("'{}", p.value), None),
+                    Pasted::Number(n) => read.number = Some(n),
+                    Pasted::Typed if read.number.is_none() && !p.value.is_empty() => {
+                        let text = self.number_format(index, row, column)? == super::TEXT_FORMAT;
+                        read.number = super::times::typed_time(&p.value, read.day_first).filter(|_| !text).map(|(n, _)| n);
+                        // Not typed, so no formula.
+                        if p.value.starts_with(['+', '-']) && read.number.is_none() && crate::sheetrules::typed_number(&p.value, read.day_first).is_none() {
+                            input.value = format!("'{}", p.value);
+                        }
+                    }
+                    Pasted::Typed => {}
+                }
+                if let (PasteMode::All, Some(code)) = (mode, p.style.as_ref().and_then(|s| s.num_fmt.as_deref())) {
+                    read.day_first = day_first(code);
+                }
+                out.push((input, read));
             }
         }
         Ok(out)
