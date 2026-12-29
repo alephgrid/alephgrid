@@ -1307,11 +1307,11 @@ fn issue_287_only_rows_that_could_differ_are_kept_for_an_idle_grid() {
     b.t.wb.view_info(b.grid()).unwrap();
     b.set(1, "amount", "121");
     b.t.wb.shared().expire_views(0);
-    assert!(b.t.wb.shared().table_view("sales").mat.lock().unwrap().is_none(), "an amount moves no row");
+    assert!(b.t.wb.shared().table_view("sales").slot().is_none(), "an amount moves no row");
     b.t.wb.view_info(b.grid()).unwrap();
     b.set(1, "kind", "c");
     b.t.wb.shared().expire_views(0);
-    assert!(b.t.wb.shared().table_view("sales").mat.lock().unwrap().as_ref().is_some_and(|m| m.perm.is_some()), "the row that left the filter stays shown");
+    assert!(b.t.wb.shared().table_view("sales").slot().as_ref().is_some_and(|m| m.perm.is_some()), "the row that left the filter stays shown");
 }
 
 /// Opening a workbook leaves results alone when no grid can show other rows.
@@ -1333,7 +1333,7 @@ fn an_edit_adjusts_a_bounded_number_of_totals() {
 
 /// Whether the grid still has rows built for it.
 fn grid_is_built(b: &Book) -> bool {
-    b.t.wb.shared().table_view("sales").mat.lock().unwrap().as_ref().is_some_and(|m| m.perm.is_some())
+    b.t.wb.shared().table_view("sales").slot().as_ref().is_some_and(|m| m.perm.is_some())
 }
 
 /// Without a formula that goes by the rows shown nothing is kept: a view of a very large Table
@@ -1952,8 +1952,11 @@ fn a_file_of_an_earlier_version_without_a_formula_over_a_table_gets_only_the_not
 // again and write to the file. Rows that did leave the filter must still be doubted.
 
 /// How long a read is held at most. A change that does not wait for the read ends long before, and
-/// lets it go; one that waits for it goes on after this.
+/// lets it go; one that waits for it goes on after this, and the test fails.
 const HELD: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What the read hears when the change has ended.
+const LET_GO: std::result::Result<(), std::sync::mpsc::RecvTimeoutError> = Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
 
 /// What a read of the grid does while a change runs.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1974,16 +1977,16 @@ impl Book {
         let (done, wait) = std::sync::mpsc::channel::<()>();
         let job = std::thread::spawn(move || match read {
             Overlap::Looks => {
-                let _rows = entry.mat.lock().unwrap();
+                let _rows = entry.slot();
                 holds.send(()).unwrap();
-                let _ = wait.recv_timeout(HELD);
+                assert_eq!(wait.recv_timeout(HELD), LET_GO, "the change waited for the read");
             }
             Overlap::Builds => {
                 // The rows are read, and not handed over yet.
                 crate::faults::run_at("snapshot_commit", move || {
-                    assert!(entry.mat.try_lock().is_err(), "the read is building the rows");
+                    assert!(entry.try_slot().is_none(), "the read is building the rows");
                     holds.send(()).unwrap();
-                    let _ = wait.recv_timeout(HELD);
+                    assert_eq!(wait.recv_timeout(HELD), LET_GO, "the change waited for the read");
                 });
                 reader.view_info(grid).unwrap();
             }
@@ -2027,6 +2030,11 @@ impl Book {
         let now = amounts_shown(self);
         right_or_waiting(&mut self.t, self.sheet, COLUMN, &wants(&now), when);
     }
+}
+
+/// The note that the grid of `sales` may show other rows than its filters and sort give.
+fn noted_sales() -> Option<std::collections::BTreeSet<String>> {
+    Some(["sales".to_string()].into())
 }
 
 /// The formulas over Tables with their results, as they are in the file.
@@ -2149,6 +2157,119 @@ fn issue_308_a_grid_built_while_one_of_several_edits_moves_a_row_is_doubted() {
         settle(&mut b.t);
         b.set(2, "amount", "81");
         opened_twice(&mut b, |a| vec![a.iter().take(2).sum(), a[0]], &format!("{edits:?}"));
+    }
+}
+
+/// An edit that moves no row fails at its very end, during a look. The next one gets the revision it
+/// would have had, and takes a row out: nothing of the first may count for the second, also when
+/// something else in the workbook changes after it.
+#[test]
+fn issue_308_an_edit_that_failed_during_a_look_says_nothing_about_the_rows() {
+    for more in [false, true] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(B2:B3)", "=B2+0"]);
+        b.show(kind("b"));
+        let before = b.t.wb.revision().unwrap();
+        b.during(Overlap::Looks, |b| {
+            crate::faults::fail_next("commit");
+            let one = CellEdit { row: 0, column: "amount".into(), value: Some("121".into()), record: Some(1), base: None };
+            b.t.wb.edit(b.whole, &[one]).unwrap_err();
+        });
+        assert_eq!(b.t.wb.revision().unwrap(), before, "the edit was taken back");
+        change(&mut b, 1, "kind", "c");
+        assert_eq!(b.t.wb.revision().unwrap(), before + 1, "the revision the failed edit would have had");
+        settle(&mut b.t);
+        if more {
+            b.other_change();
+        }
+        assert_eq!(crate::recalc::shown_rows(&b.t.wb.conn), noted_sales(), "a row left; changed again: {more}");
+        opened_twice(&mut b, |a| vec![a.iter().take(2).sum(), a[0]], &format!("changed again: {more}"));
+    }
+}
+
+/// Edits during a build that move no row, and between them a change that does and that the undo log
+/// does not hold as an edit of cells: what the edits say does not reach across it.
+#[test]
+fn issue_308_a_grid_built_during_a_change_without_a_record_between_edits_is_doubted() {
+    for undone in [false, true] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(B2:B3)", "=B2+0"]);
+        b.show(kind("b"));
+        if undone {
+            b.set(1, "kind", "c");
+        }
+        b.t.reopen();
+        b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+        b.during(Overlap::Builds, |b| {
+            change(b, 2, "amount", "81");
+            if undone {
+                // The edit just made, then the one that took the row out: it comes back.
+                for _ in 0..2 {
+                    b.t.wb.undo_change(None, false).unwrap().expect("something to take back");
+                }
+            } else {
+                let step = crate::Mutation { id: None, op: "edit", actor: None, summary: "two edits".into() };
+                let whole = b.whole;
+                b.t.wb.mutate(step, None, |wb| {
+                    for (record, column, value) in [(1, "kind", "c"), (2, "qty", "9")] {
+                        wb.edit(whole, &[CellEdit { row: 0, column: column.into(), value: Some(value.into()), record: Some(record), base: None }])?;
+                    }
+                    Ok(Value::Null)
+                }).unwrap();
+            }
+            change(b, 2, "amount", "82");
+        });
+        settle(&mut b.t);
+        b.set(2, "amount", "83");
+        assert_eq!(crate::recalc::shown_rows(&b.t.wb.conn), noted_sales(), "the rows built are those of before; undone: {undone}");
+        opened_twice(&mut b, |a| vec![a.iter().take(2).sum(), a[0]], &format!("undone: {undone}"));
+    }
+}
+
+/// A sorted grid built during an edit of a column it is not sorted by: every row keeps its place.
+#[test]
+fn issue_308_a_sorted_grid_built_during_an_edit_of_another_column_leaves_no_doubt() {
+    for more in [false, true] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(B2:B50)"]);
+        b.show(largest_first());
+        b.t.reopen();
+        b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+        b.during(Overlap::Builds, |b| change(b, 1, "kind", "c"));
+        settle(&mut b.t);
+        if more {
+            b.set(2, "kind", "a");
+        }
+        b.opens_quietly(1, &format!("edited again: {more}"));
+    }
+}
+
+/// An edit of the column a grid is sorted by, to a value that leaves every row in its place. That
+/// it does cannot be told without reading the rows, so the Table is noted, with a read in progress
+/// as without one: the next open works the totals out once more, and they are the same.
+#[test]
+fn issue_308_an_edit_of_the_sort_column_is_doubted_also_when_no_row_moves() {
+    for read in [None, Some(Overlap::Looks), Some(Overlap::Builds)] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(B2:B3)", "=B2+0"]);
+        b.show(largest_first());
+        if read == Some(Overlap::Builds) {
+            b.t.reopen();
+            b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+        }
+        match read {
+            Some(read) => b.during(read, |b| change(b, 1, "amount", "121")),
+            None => change(&mut b, 1, "amount", "121"),
+        }
+        settle(&mut b.t);
+        // Rows built meanwhile are in place only now: the next change is the first to see them.
+        b.other_change();
+        assert_eq!(crate::recalc::shown_rows(&b.t.wb.conn), noted_sales(), "{read:?}");
+        let had = amounts_shown(&b);
+        b.t.reopen();
+        assert!(b.t.wb.waiting_cells() > 0, "{read:?}: marked");
+        b.opens_safely(|a| vec![a.iter().take(2).sum(), a[0]], &format!("{read:?}"));
+        assert_eq!(amounts_shown(&b), had, "{read:?}: no row moved");
     }
 }
 

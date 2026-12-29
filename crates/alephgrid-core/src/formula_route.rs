@@ -2146,7 +2146,7 @@ impl<'a, 'b> Router<'a, 'b> {
     /// and sort give now.
     fn shown_order(&self, t: &PlacedTable) -> Result<Option<(Arc<Scratch>, u64, bool)>> {
         let entry = self.db.shared.table_view(&t.table);
-        let Some(m) = entry.mat.try_lock().ok().and_then(|m| m.clone()) else { return Ok(None) };
+        let Some(m) = entry.try_slot().and_then(|m| m.clone()) else { return Ok(None) };
         let gen = storage::table_meta(self.db.conn, &t.table)?.gen;
         match &m.perm {
             Some(p) if m.gen == gen && m.spec == t.view && m.days_first == t.days_first && self.db.scratch_visible(p)? => {

@@ -335,7 +335,7 @@ impl Workbook {
         let mut grids = Vec::new();
         for table in asked.into_iter().filter(|t| self.rows_read.contains_key(t)) {
             let entry = self.shared().table_view(&table);
-            let built = entry.mat.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.results.as_ref().map(|r| r.id));
+            let built = entry.slot().as_ref().and_then(|m| m.results.as_ref().map(|r| r.id));
             // Another request, or a change, may have done it.
             if built.is_some() && self.shared().committed_results(&table).is_some_and(|c| Some(c.id) != built) {
                 grids.push((table, entry));
@@ -352,7 +352,7 @@ impl Workbook {
             // The marks first: no one must find the new rows beside totals of the old ones.
             wb.sync_links()?;
             for (_, entry) in &grids {
-                gone.push(entry.put(&mut entry.mat.lock().unwrap_or_else(|e| e.into_inner()), None));
+                gone.push(entry.slot().put(None));
             }
             crate::faults::check("replace_grids")?;
             Ok(true)
@@ -360,10 +360,10 @@ impl Workbook {
         self.replacing = false;
         if done.is_err() {
             for ((_, entry), was) in grids.iter().zip(gone) {
-                let mut now = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
+                let mut now = entry.slot();
                 // Also over the new rows a reader built meanwhile: the totals are of the old.
                 if was.as_ref().is_some_and(|was| now.as_ref().is_none_or(|now| now.gen == was.gen && now.spec == was.spec)) {
-                    entry.put(&mut now, was);
+                    now.put(was);
                 }
             }
             self.doubted = doubted;

@@ -172,13 +172,27 @@ pub struct ViewEntry {
     /// snapshot of each use; only the table's name in `spec` is used.
     pub(crate) of_table: bool,
     pub(crate) spec: Mutex<ViewSpec>,
-    /// Built on demand, rebuilt when stale or expired. Locked while building. Changed only with
-    /// [`ViewEntry::put`].
-    pub(crate) mat: Mutex<Option<Arc<Materialized>>>,
+    /// Built on demand, rebuilt when stale or expired. Locked while building. Others get at it
+    /// through [`Slot`], which changes it only with [`Slot::put`].
+    mat: Mutex<Option<Arc<Materialized>>>,
     /// What is in `mat`, for a change, which must not wait for a build. Locked for a moment only,
     /// and no other lock is taken meanwhile; `mat` may be held by the one who takes it.
     known: Mutex<Known>,
     last_used_ms: AtomicU64,
+}
+
+/// The rows of a view, locked: to read, and to replace with [`Slot::put`].
+pub(crate) struct Slot<'a> {
+    entry: &'a ViewEntry,
+    rows: MutexGuard<'a, Option<Arc<Materialized>>>,
+}
+
+impl std::ops::Deref for Slot<'_> {
+    type Target = Option<Arc<Materialized>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
 }
 
 #[derive(Default)]
@@ -436,11 +450,11 @@ impl Shared {
         let mut n = 0;
         for v in self.views() {
             if now.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) >= idle_ms {
-                if let Ok(mut m) = v.mat.try_lock() {
+                if let Some(mut m) = v.try_slot() {
                     if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.rows_are_read(m) && self.may_differ(m)) {
                         continue;
                     }
-                    if v.put(&mut m, None).is_some() {
+                    if m.put(None).is_some() {
                         n += 1;
                     }
                 }
@@ -501,22 +515,14 @@ impl ViewEntry {
         self.known().rows.clone()
     }
 
-    /// Put rows in place, or none. `slot` is what [`ViewEntry::mat`] guards. Gives the ones before.
-    pub(crate) fn put(&self, slot: &mut Option<Arc<Materialized>>, rows: Option<Arc<Materialized>>) -> Option<Arc<Materialized>> {
-        let mut known = self.known();
-        if let (Some(m), Some(s)) = (&rows, &known.still) {
-            if s.holds(m) {
-                m.rows_at.store(s.to, Ordering::SeqCst);
-            }
-        }
-        known.rows = rows.clone();
-        std::mem::replace(slot, rows)
+    /// Lock the rows. Waits while others are being built.
+    pub(crate) fn slot(&self) -> Slot<'_> {
+        Slot { entry: self, rows: self.mat.lock().unwrap_or_else(|e| e.into_inner()) }
     }
 
-    /// Rows are about to be read, from the data as it is now or later: what earlier changes left
-    /// alone says nothing about them. Called with [`ViewEntry::mat`] locked.
-    pub(crate) fn reads_anew(&self) {
-        self.known().still = None;
+    /// Lock the rows, unless someone else has.
+    pub(crate) fn try_slot(&self) -> Option<Slot<'_>> {
+        Some(Slot { entry: self, rows: self.mat.try_lock().ok()? })
     }
 
     /// A change that left rows alone was committed: note it for the rows in place, and for those
@@ -531,6 +537,26 @@ impl ViewEntry {
             s.columns.extend(before.columns);
         }
         known.still = Some(s);
+    }
+}
+
+impl Slot<'_> {
+    /// Put rows in place, or none. Gives the ones before.
+    pub(crate) fn put(&mut self, rows: Option<Arc<Materialized>>) -> Option<Arc<Materialized>> {
+        let mut known = self.entry.known();
+        if let (Some(m), Some(s)) = (&rows, &known.still) {
+            if s.holds(m) {
+                m.rows_at.store(s.to, Ordering::SeqCst);
+            }
+        }
+        known.rows = rows.clone();
+        std::mem::replace(&mut *self.rows, rows)
+    }
+
+    /// Rows are about to be read, from the data as it is now or later: what earlier changes left
+    /// alone says nothing about them.
+    pub(crate) fn reads_anew(&mut self) {
+        self.entry.known().still = None;
     }
 }
 

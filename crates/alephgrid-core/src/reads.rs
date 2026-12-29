@@ -950,7 +950,7 @@ impl Db<'_> {
         let (spec, order) = self.current_spec(entry)?;
         let gen = storage::table_meta(self.conn, &spec.table)?.gen;
         let days_first = days_first(self.conn, &spec.table, &spec.filters)?;
-        let mut slot = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = entry.slot();
         // A view built on stored results is rebuilt once newer results are installed.
         let current = |m: &Materialized| match &m.results {
             None => true,
@@ -972,7 +972,7 @@ impl Db<'_> {
             let columns = ordered(m.columns.clone(), &order);
             let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone(), rows_at: m.rows_at.load(Ordering::SeqCst).into(), built_at: m.built_at });
             if !self.in_txn {
-                entry.put(&mut slot, Some(m.clone()));
+                slot.put(Some(m.clone()));
             }
             return Ok(m);
         }
@@ -1005,7 +1005,7 @@ impl Db<'_> {
             let stored_only = used.iter().all(|c| !formulas.iter().any(|f| f == c));
             let results = if stored_only { None } else { self.results_for_view(&spec.table)? };
             let perm = self.shared.new_scratch(&format!("v{}", entry.id));
-            entry.reads_anew();
+            slot.reads_anew();
             // Build from one snapshot and stamp it with that snapshot's generation.
             let (row_count, gen, rows_at, built_at) = self.snapshot(|| {
                 let gen = storage::table_meta(self.conn, &spec.table)?.gen;
@@ -1037,7 +1037,7 @@ impl Db<'_> {
         };
         let built = Arc::new(built);
         if !self.in_txn {
-            entry.put(&mut slot, Some(built.clone()));
+            slot.put(Some(built.clone()));
         }
         Ok(built)
     }
