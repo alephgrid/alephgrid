@@ -352,6 +352,21 @@ fn a_write_across_a_tables_edge_keeps_text_in_a_text_cell() {
     }
 }
 
+/// The value of a waiting change is what counts: one that both formats read alike is applied.
+#[test]
+fn a_waiting_change_is_applied_when_a_new_format_reads_its_value_alike() {
+    for (before, now) in [("general", "@"), ("@", "general")] {
+        let mut wb = sheet(&[before]);
+        let op = agent_writes("abc");
+        let effect = wb.preview_change("agent:a", &op, 5).unwrap();
+        let n = NewChangeset { op: &op, title: "names", rationale: "", proposer: "agent:a", run: None, taint: &[], supersedes: None, operation_id: None };
+        let id = wb.create_changeset(n, &effect).unwrap().id;
+        format(&mut wb, one(0), now);
+        assert!(wb.apply_changeset(&id, "a person").unwrap().is_ok(), "{before}, then {now}");
+        assert_eq!(holds(&wb, 0), "text:abc");
+    }
+}
+
 // Replace works on the text that a cell holds, not on the text of its editor.
 
 /// How Replace looks for a text: `r` a regular expression, `w` the whole cell, `f` in formulas,
@@ -469,4 +484,21 @@ fn a_replacement_elsewhere_gives_what_it_gave() {
     ] {
         assert_eq!(after_replace(case).0, wanted, "{case:?}");
     }
+}
+
+#[test]
+fn replacing_in_every_sheet_is_one_step_for_all_of_them() {
+    let mut wb = sheet(&["@"]);
+    wb.with_sheets(|s| s.create("Second").map(|_| ())).unwrap();
+    wb.with_sheets(|s| s.set_style(1, one(0), &StylePatch { num_fmt: Some("@".into()), ..Default::default() })).unwrap();
+    for index in [0, 1] {
+        wb.set_sheet_cells(index, &[sheet_input(0, 0, "ID-007")]).unwrap();
+    }
+    let both = |wb: &Workbook| [held(wb, 0, 0, 0), held(wb, 1, 0, 0)];
+    assert_eq!(wb.with_sheets(|s| s.replace_all_sheets(&search("ID-", ""), "")).unwrap(), 2);
+    assert_eq!(both(&wb), ["text:007", "text:007"]);
+    assert!(wb.undo_sheet_step(false).unwrap().changed);
+    assert_eq!(both(&wb), ["text:ID-007", "text:ID-007"]);
+    assert!(wb.undo_sheet_step(true).unwrap().changed);
+    assert_eq!(both(&wb), ["text:007", "text:007"]);
 }
