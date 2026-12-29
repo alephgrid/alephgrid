@@ -534,7 +534,8 @@ impl Workbook {
                     self.doubts_settled();
                 }
                 self.shared.set_rows_read(Some(self.rows_read.clone()));
-                let carried = std::mem::take(&mut self.carried);
+                let mut carried = std::mem::take(&mut self.carried);
+                carried.keep_rows(&self.shared, out.0);
                 self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
                 Ok(out)
             }

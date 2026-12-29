@@ -335,7 +335,7 @@ impl Workbook {
         let mut grids = Vec::new();
         for table in asked.into_iter().filter(|t| self.rows_read.contains_key(t)) {
             let entry = self.shared().table_view(&table);
-            let built = entry.mat.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.results.as_ref().map(|r| r.id));
+            let built = entry.slot().as_ref().and_then(|m| m.results.as_ref().map(|r| r.id));
             // Another request, or a change, may have done it.
             if built.is_some() && self.shared().committed_results(&table).is_some_and(|c| Some(c.id) != built) {
                 grids.push((table, entry));
@@ -352,7 +352,7 @@ impl Workbook {
             // The marks first: no one must find the new rows beside totals of the old ones.
             wb.sync_links()?;
             for (_, entry) in &grids {
-                gone.push(entry.mat.lock().unwrap_or_else(|e| e.into_inner()).take());
+                gone.push(entry.slot().put(None));
             }
             crate::faults::check("replace_grids")?;
             Ok(true)
@@ -360,10 +360,10 @@ impl Workbook {
         self.replacing = false;
         if done.is_err() {
             for ((_, entry), was) in grids.iter().zip(gone) {
-                let mut now = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
+                let mut now = entry.slot();
                 // Also over the new rows a reader built meanwhile: the totals are of the old.
                 if was.as_ref().is_some_and(|was| now.as_ref().is_none_or(|now| now.gen == was.gen && now.spec == was.spec)) {
-                    *now = was;
+                    now.put(was);
                 }
             }
             self.doubted = doubted;
@@ -391,17 +391,17 @@ impl Workbook {
         Ok(())
     }
 
-    /// Whether the rows built for a Table's grid may be others than would be built now.
+    /// Whether the rows built for a Table's grid may be others than would be built now. Rows that
+    /// are only being built are in no total: a formula goes by those in place, or by the filters.
     fn shows_others(&self, table: &str, gen: i64, view: &ViewSpec) -> Result<bool> {
-        let entry = self.shared().table_view(table);
-        let Ok(built) = entry.mat.try_lock() else { return Ok(true) };
-        let Some(m) = built.as_ref().filter(|m| m.gen == gen && m.spec == *view && m.perm.is_some()) else { return Ok(false) };
+        let built = self.shared().table_view(table).rows();
+        let Some(m) = built.filter(|m| m.gen == gen && m.spec == *view && m.perm.is_some()) else { return Ok(false) };
         let changed = storage::data_revisions(&self.conn)?;
         // 0 is a Table this very change is writing.
         let of = |t: &str| changed.iter().find(|(n, _)| n.to_lowercase() == t).map_or(0, |(_, r)| *r);
         let at = m.rows_at.load(Ordering::SeqCst);
         if at > 0 {
-            return Ok(of(&table.to_lowercase()) != at && !self.carried.stands(m));
+            return Ok(of(&table.to_lowercase()) != at && !self.carried.stands(&m));
         }
         // By a calculated column: the same while no Table it can read has changed. Functions can
         // give another result without that.
