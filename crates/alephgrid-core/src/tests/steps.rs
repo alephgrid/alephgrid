@@ -411,3 +411,54 @@ fn an_agents_steps_never_push_out_a_persons() {
     t.wb.acting_as("user:a", |wb| wb.set_sheet_cells(sheet, &[sheet_input(3, 0, "mine")])).unwrap();
     assert!(t.wb.undo_step(Some(fourth), false).is_err());
 }
+
+/// Empty cells that undo clears get their previous format back, not the format of the input.
+#[test]
+fn undo_restores_the_format_of_empty_cells() {
+    use crate::sheets::{CellArea, FillDirection, StylePatch};
+    use crate::{SplitBy, SplitPlace};
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+
+    // Plain typing: 15% makes an empty General cell a percent cell.
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "15%")]).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 0).as_deref(), Some("15%"));
+    assert!(!t.wb.sheets().cell_style(0, 0, 0).unwrap().is_default());
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 0), None);
+    assert!(t.wb.sheets().cell_style(0, 0, 0).unwrap().is_default(), "empty cell kept percent format");
+    t.wb.undo_step(None, true).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 0).as_deref(), Some("15%"));
+
+    // Split text to columns: undo of the new cells leaves them General, not percent/date.
+    t.wb.with_sheets(|s| {
+        s.set(0, &[sheet_input(1, 0, "x|15%"), sheet_input(2, 0, "x|1/4/2027")])
+    }).unwrap();
+    let place = SplitPlace::Cells { sheet: 0, area: CellArea { row: 1, column: 0, rows: 2, columns: 1 }, header: false };
+    let by = SplitBy::Delimiter { text: "|".into(), merge: false };
+    t.wb.split_column(&place, &by, true, None).unwrap();
+    assert!(cell_text(&t.wb, 0, 1, 1).is_some() && cell_text(&t.wb, 0, 2, 1).is_some());
+    assert!(!t.wb.sheets().cell_style(0, 1, 1).unwrap().is_default());
+    assert!(!t.wb.sheets().cell_style(0, 2, 1).unwrap().is_default());
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!([cell_text(&t.wb, 0, 1, 1), cell_text(&t.wb, 0, 2, 1)], [None, None]);
+    assert!(t.wb.sheets().cell_style(0, 1, 1).unwrap().is_default(), "split undo kept percent");
+    assert!(t.wb.sheets().cell_style(0, 2, 1).unwrap().is_default(), "split undo kept date");
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 1, "7"), sheet_input(2, 1, "7")]).unwrap();
+    assert_eq!([cell_text(&t.wb, 0, 1, 1), cell_text(&t.wb, 0, 2, 1)], [Some("7".into()), Some("7".into())]);
+
+    // Fill right: E1 takes D1's [h]:mm format and formula; undo restores General.
+    t.wb.with_sheets(|s| {
+        s.set(0, &[sheet_input(0, 3, "=E1"), sheet_input(0, 5, "1.1")])?;
+        let code = StylePatch { num_fmt: Some("[h]:mm".into()), ..Default::default() };
+        s.set_style(0, CellArea { row: 0, column: 3, rows: 1, columns: 1 }, &code)?;
+        s.set_style(0, CellArea { row: 0, column: 5, rows: 1, columns: 1 }, &code)
+    }).unwrap();
+    t.wb.with_sheets(|s| s.fill(0, CellArea { row: 0, column: 3, rows: 1, columns: 2 }, FillDirection::Right)).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 4).as_deref(), Some("26:24"));
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 4), None);
+    assert!(t.wb.sheets().cell_style(0, 0, 4).unwrap().is_default(), "fill undo kept [h]:mm");
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 4, "7")]).unwrap();
+    assert_eq!(cell_text(&t.wb, 0, 0, 4).as_deref(), Some("7"));
+}
