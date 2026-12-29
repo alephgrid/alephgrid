@@ -21,9 +21,9 @@ printed in the log, scratch workbooks on a RAM disk, since each case opens a wor
 file I/O sets the pace), `long-fuzz` and `long-server` (every
 `alephgrid-server` test once on each of five machines). Together they need well over an hour,
 which one job could not hold (the first nightly run, 7 November, timed out that way).
-Each browser's journeys run in shares on several machines for the same reason (Playwright
-`--shard`): on one machine they came close to the one-hour job limit. The pr tier uses four
-machines, the nightly and release tiers two for each browser.
+Each browser's journeys run in shares on several machines for the same reason: on one machine
+they came close to the one-hour job limit. The pr tier uses six machines, the nightly and release
+tiers two for each browser.
 
 ## How the jobs work
 
@@ -37,7 +37,8 @@ The configuration is [.circleci/config.yml](../.circleci/config.yml). Rust jobs 
 | `rust-build` | `web` | compiles the server binary and all test programs, once |
 | `rust-test` | `rust-build` | runs the tests on four machines |
 | `clippy` | `web` (in a release: `rust-build`) | clippy |
-| `e2e` | `rust-build` | browser journeys against the server binary |
+| `e2e` | `rust-build` | browser journeys against the server binary, on several machines |
+| `e2e-shares` | `e2e` | checks that every spec file ran on exactly one machine |
 
 The jobs run side by side, so one failure does not hide the others.
 
@@ -57,6 +58,23 @@ cargo-nextest does not run documentation tests. The workspace has none, so nothi
 you add one, add a `cargo test --doc` step to `rust-build` too.
 
 The long nightly jobs still use `cargo test`.
+
+**Browser tests.** CircleCI splits the spec files over the machines by the time each file took in
+earlier runs of the job, so that every machine is busy for about as long. A file is never split:
+the slowest file sets the shortest possible time. CircleCI finds the times by the file's name below
+`web/e2e` (`journey.spec.ts`), which Playwright writes as `classname` in its report. The first run
+on a new branch may have no times yet. It then splits the files by name, which is slower but runs
+the same tests.
+
+`tools/e2e_shares.py` checks that every spec file runs on exactly one machine:
+
+* Each machine prints its files. It fails if it gets none, or if one of them ran no test. At the
+  end it prints the minutes of each file.
+* The `e2e-shares` job then compares the files of all machines with those in the repository. It
+  prints the minutes of each machine, so an uneven split is easy to see.
+
+To repeat a failed run, use *Rerun workflow from failed*. *Rerun failed tests* gives the machines
+only some of the files, so these checks fail.
 
 **Caches.** The cargo cache holds the registry and the compiled dependencies, by `Cargo.lock` and
 `rust-toolchain.toml`. DuckDB's long C++ build so happens once per dependency change. Our own

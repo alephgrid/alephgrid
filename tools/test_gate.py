@@ -12,7 +12,9 @@ Run from the repository root: `python3 tools/test_gate.py`. It fails when
   `; true`, `|| exit 0`);
 * the Rust test runner is told to retry: any `retries` but 0 in .config/nextest.toml, or
   `--retries` or `NEXTEST_RETRIES` in .circleci/config.yml. A `default-filter` in
-  .config/nextest.toml is refused too: it would leave tests out quietly.
+  .config/nextest.toml is refused too: it would leave tests out quietly;
+* a browser test command in .circleci/config.yml passes without tests, or picks tests by title or
+  by an earlier failure (`--pass-with-no-tests`, `--grep`, `--last-failed` and the like).
 
 Standard library only, so it runs in any CI job.
 """
@@ -129,19 +131,35 @@ def check_required():
 
 FORGIVING = re.compile(r"\|\|\s*(true|:|exit 0)\b|;\s*true\s*$")
 TEST_COMMAND = re.compile(r"cargo (test|clippy)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
-                          r"licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
+                          r"e2e_shares\.py|circleci tests|licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
 RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b")
+PICKING = re.compile(r"--(pass-with-no-tests|grep|grep-invert|last-failed|only-changed|test-list|test-list-invert)\b")
+
+
+def commands(text):
+    """The lines of a file with their numbers; a line that ends in a backslash goes on in the next."""
+    start, whole = 0, ""
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        start = start or i
+        whole += line.rstrip("\\") if line.endswith("\\") else line
+        if not line.endswith("\\"):
+            yield start, whole
+            start, whole = 0, ""
+    if whole:
+        yield start, whole
 
 
 def check_ci():
     config = ROOT / ".circleci/config.yml"
-    for i, line in enumerate(config.read_text().splitlines()):
-        if line.lstrip().startswith("#"):
-            continue
+    for i, line in commands(config.read_text()):
         if TEST_COMMAND.search(line) and FORGIVING.search(line):
-            problems.append(f".circleci/config.yml:{i + 1}: a test command must fail the job: {line.strip()}")
+            problems.append(f".circleci/config.yml:{i}: a test command must fail the job: {line.strip()}")
         if RETRIES.search(line):
-            problems.append(f".circleci/config.yml:{i + 1}: a failing test is not retried; fix or quarantine it: {line.strip()}")
+            problems.append(f".circleci/config.yml:{i}: a failing test is not retried; fix or quarantine it: {line.strip()}")
+        if "playwright test" in line and PICKING.search(line):
+            problems.append(f".circleci/config.yml:{i}: every browser test runs, and none found is a failure: {line.strip()}")
 
 
 def check_nextest():

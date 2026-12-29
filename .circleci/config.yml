@@ -353,8 +353,9 @@ jobs:
             cargo fetch --locked
             python3 tools/licenses.py --check
 
-  # Each browser's journeys run in shares on several machines (CircleCI parallelism, Playwright
-  # --shard): one machine needs close to the one-hour job limit for all of them.
+  # Each browser's journeys run in shares on several machines: one machine needs close to the
+  # one-hour job limit for all of them. CircleCI splits the spec files by the time they took in
+  # earlier runs of this job, so that every machine is busy for about as long (docs/CI.md).
   e2e:
     executor: vm
     parallelism: << parameters.machines >>
@@ -382,18 +383,45 @@ jobs:
           working_directory: web
           command: |
             chmod +x ../target/debug/alephgrid
-            npx playwright test --reporter=list,junit --shard="$((CIRCLE_NODE_INDEX + 1))/$CIRCLE_NODE_TOTAL"
+            python3 ../tools/e2e_shares.py list | circleci tests run --verbose --split-by=timings --timings-type=classname \
+              --command="python3 ../tools/e2e_shares.py run ../e2e-shares npx playwright test --reporter=list,junit"
           no_output_timeout: 30m
           environment:
             E2E_BROWSER: << parameters.browser >>
             # Playwright's own Chromium build instead of Google Chrome.
             E2E_BROWSER_CHANNEL: chromium
             PLAYWRIGHT_JUNIT_OUTPUT_NAME: e2e-results/junit.xml
+      - run:
+          name: This machine ran all of its spec files, and the time of each (tools/e2e_shares.py)
+          command: python3 tools/e2e_shares.py check e2e-shares web/e2e-results/junit.xml
+          environment:
+            E2E_BROWSER: << parameters.browser >>
+      - persist_to_workspace:
+          root: .
+          paths:
+            - e2e-shares
       - store_test_results:
           path: web/e2e-results
       - store_artifacts:
           path: web/test-results
           destination: playwright-<< parameters.browser >>
+
+  # After all machines: together they ran every spec file, each file on one machine.
+  e2e-shares:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: medium
+    parameters:
+      browsers:
+        type: string
+        default: chromium
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - run:
+          name: Every spec file ran on exactly one machine (tools/e2e_shares.py)
+          command: python3 tools/e2e_shares.py compare e2e-shares << parameters.browsers >>
 
   # The long runs, split in three jobs that run side by side so each stays well inside the
   # job time limit (together they need far more than one hour).
@@ -802,8 +830,10 @@ workflows:
       - e2e:
           name: e2e-chromium
           browser: chromium
-          machines: 4
+          machines: 6
           requires: [rust-build]
+      - e2e-shares:
+          requires: [e2e-chromium]
 
   # Only crates/alephgrid-server (and web/ or documents) changed: all but the engine's own tests.
   pr-server:
@@ -829,8 +859,10 @@ workflows:
       - e2e:
           name: e2e-chromium
           browser: chromium
-          machines: 4
+          machines: 6
           requires: [rust-build]
+      - e2e-shares:
+          requires: [e2e-chromium]
 
   # Only web/ (and documents) changed. The server is built from this run's bundle.
   pr-web:
@@ -852,8 +884,10 @@ workflows:
       - e2e:
           name: e2e-chromium
           browser: chromium
-          machines: 4
+          machines: 6
           requires: [rust-build]
+      - e2e-shares:
+          requires: [e2e-chromium]
 
   # Only documents changed.
   pr-docs:
@@ -891,6 +925,9 @@ workflows:
             parameters:
               browser: [chromium, firefox, webkit]
           requires: [rust-build]
+      - e2e-shares:
+          browsers: chromium firefox webkit
+          requires: [e2e-chromium, e2e-firefox, e2e-webkit]
       - install-check:
           requires: [rust-build]
       - long-props:
@@ -933,6 +970,10 @@ workflows:
             parameters:
               browser: [chromium, firefox, webkit]
           requires: [rust-build]
+          filters: *on-tags
+      - e2e-shares:
+          browsers: chromium firefox webkit
+          requires: [e2e-chromium, e2e-firefox, e2e-webkit]
           filters: *on-tags
       - install-check:
           requires: [rust-build]
@@ -982,6 +1023,7 @@ workflows:
             - e2e-chromium
             - e2e-firefox
             - e2e-webkit
+            - e2e-shares
             - install-check
             - long-props
             - long-fuzz
