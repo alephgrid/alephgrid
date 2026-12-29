@@ -34,7 +34,9 @@ impl Series {
     /// continue as they are written.
     pub(crate) fn of_written(texts: &[&str]) -> Option<Series> {
         if let [one] = texts {
-            let value = |t: &str| super::reads_as_value(t) || super::is_truth_value(t) || super::times::typed_time(t, false).is_some();
+            // A date with the day first is one too, and so is a time of more than 24 hours.
+            let number = |t: &str| [false, true].iter().any(|day_first| crate::sheetrules::typed_number(t, *day_first).is_some()) || super::times::counted_in(t, "[h]:mm").is_some();
+            let value = |t: &str| super::is_truth_value(t) || t.bytes().any(|b| b.is_ascii_digit()) && number(t);
             return (value(one) || one.strip_prefix('+').is_some_and(value)).then_some(Series::Repeat);
         }
         let parts: Vec<(&str, &str)> = texts.iter().map(|t| written_number(t)).collect::<Option<_>>()?;

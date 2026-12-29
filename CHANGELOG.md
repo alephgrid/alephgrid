@@ -20,8 +20,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     format. The apostrophe no longer ends up inside the text, `^00` in a regular expression matches, and a
     cell whose whole text is taken away is empty.
   - Dragging one such cell repeats a text that would be a value in other cells: `007`, `-5`, `3.14`, `15%`,
-    `$5`, `1e3`, `4/1/27`, `14:30`, `TRUE`, `+4712345678`. Dates counted on by days before, and times by
-    minutes. Other text that ends in digits still counts on: `ID-007`, `ID-008`.
+    `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates such as `4/1/27` counted
+    on by days before, and times by minutes. Other text that ends in digits still counts on: `ID-007`, `ID-008`.
   - Dragging two or more such cells continues plain numbers with one constant step, as text: `1, 2` gives
     `3, 4`, and `007, 008` gives `009, 010`. Everything else there repeats: pairs of dates or times,
     percentages, money, and numbers without a constant step. Before, these counted on.
