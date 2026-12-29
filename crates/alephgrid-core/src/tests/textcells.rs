@@ -712,3 +712,26 @@ fn a_pasted_apostrophe_in_a_text_cell_counts_for_the_rule() {
     assert_eq!(pasted_under(&mut wb, "@", "=LEN(A1)=4", cell("'007"), PasteMode::Values), (true, true, "text:'007".into()));
     assert_eq!(pasted_under(&mut wb, "@", "=LEN(A1)=3", cell("007"), PasteMode::Values), (true, true, "text:007".into()));
 }
+
+/// An empty cell with the format Text, as the client sends it with a pasted table, breaks no rule
+/// and clears its cell.
+#[test]
+fn an_empty_text_cell_in_a_paste_breaks_no_rule() {
+    for rule in [serde_json::json!({ "kind": "number", "min": 1.0 }), serde_json::json!({ "kind": "custom", "formula": "=ISNUMBER(A1)" })] {
+        for mode in [PasteMode::All, PasteMode::Values] {
+            let mut wb = sheet(&["general", "general"]);
+            wb.set_sheet_cells(0, &[sheet_input(1, 0, "old"), sheet_input(0, 1, "=ISBLANK(A2)")]).unwrap();
+            let mut all = serde_json::json!({ "area": CellArea { rows: 2, ..one(0) } });
+            all.as_object_mut().unwrap().extend(rule.as_object().unwrap().clone());
+            wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![serde_json::from_value(all).unwrap()] }).unwrap();
+            let style = Some(StylePatch { num_fmt: Some("@".into()), ..Default::default() });
+            let cells = vec![
+                vec![PastedCell { value: "7".into(), text: false, style: None, formula: None }],
+                vec![PastedCell { value: String::new(), text: true, style, formula: None }],
+            ];
+            wb.check_pasted_cells(0, (0, 0), &cells, mode).unwrap_or_else(|e| panic!("{rule}, {mode:?}: {e}"));
+            wb.paste_cells(0, (0, 0), &cells, mode, &Default::default()).unwrap();
+            assert_eq!((holds(&wb, 0), holds(&wb, 1), held(&wb, 0, 0, 1)), ("#7".into(), String::new(), "true".into()), "{rule}, {mode:?}");
+        }
+    }
+}

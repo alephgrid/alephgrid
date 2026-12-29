@@ -774,6 +774,10 @@ impl Sheets {
         if let Some(f) = formula.and_then(|f| self.pasted_formula(index, row, column, f)) {
             return Pasted::Formula(f);
         }
+        // It clears the cell, also as text.
+        if cell.value.is_empty() {
+            return Pasted::Typed;
+        }
         // A cell for text takes a number or a date as the text it was.
         if cell.text || cell.value.starts_with('=') || self.pasted_as_text(index, row, column, cell, mode, boxes) {
             return Pasted::Text;
@@ -785,7 +789,7 @@ impl Sheets {
             return Pasted::Number(n);
         }
         // The cell has the pasted format in the end, and not the one that would read the text now.
-        if mode == PasteMode::All && !cell.value.is_empty() {
+        if mode == PasteMode::All {
             if let Some(n) = super::times::counted_in(&cell.value, code) {
                 return Pasted::Number(n);
             }
