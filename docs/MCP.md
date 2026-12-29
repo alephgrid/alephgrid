@@ -85,8 +85,9 @@ Resources: `alephgrid://guide` and `alephgrid://workbooks/{id}` (the schema card
 Replies show the first 100 rows with the row count, a truncation flag and a **handle**.
 
 After a change, a formula cell can wait for its new result. Until then it shows its earlier value, or
-nothing if it is new. `read_sheet` and `read_range` do not wait for it. They answer at once, list
-such cells of the range in `stale`, and say `"exact": false`:
+nothing if it is new. `read_sheet` and `read_range` do not wait for it. They list such cells among
+the rows they show in `stale`, and say `"exact": false`. One read during a large calculation can still
+take some seconds (#322):
 
 ```json
 { "rows": [["Largest", "96"], ["Plain", "7"]], "exact": false, "waiting_cells": 1, "stale": [[0, 1]], "truncated": false }
