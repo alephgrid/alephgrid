@@ -14,7 +14,8 @@ Run from the repository root: `python3 tools/test_gate.py`. It fails when
 * the Rust test runner is told to retry: any `retries` but 0 in .config/nextest.toml, or
   `--retries` or `NEXTEST_RETRIES` in .circleci/config.yml. A `default-filter` in
   .config/nextest.toml is refused too: it would leave tests out quietly;
-* a browser test command in .circleci/config.yml has any option but `--reporter`: others pick tests
+* a browser test command in .circleci/config.yml does not go through tools/e2e_shares.py, which gives
+  each machine its share, or has any option but `--reporter`: others pick tests
   (`-g`, `--project`, `--last-failed`), pass without tests, take another configuration (`-c`) or
   overlook differences (`--ignore-snapshots`, `--update-snapshots`);
 * web/playwright.config.ts picks tests by title or overlooks differences (`grep`, `grepInvert`,
@@ -142,7 +143,7 @@ FORGIVING = re.compile(r"\|\|\s*(true\b|:(?!\w)|exit 0\b)|;\s*true\s*$")
 TEST_COMMAND = re.compile(r"cargo (test|clippy|build)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
                           r"e2e_shares\.py|circleci tests|licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
 RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b|auto_rerun")
-BROWSER_TESTS = re.compile(r"playwright\s+test\b([^\"]*)")
+BROWSER_TESTS = re.compile(r"\s*python3 \.\./tools/e2e_shares\.py run \S+ \S+ npx playwright test --reporter=[\w,]+")
 FILTER = re.compile(r"\bfilter[\"']?\s*:\s*(.*)")
 
 
@@ -168,9 +169,8 @@ def check_ci():
             problems.append(f".circleci/config.yml:{i}: a test command must fail the job: {line.strip()}")
         if RETRIES.search(line):
             problems.append(f".circleci/config.yml:{i}: a failing test is not retried; fix or quarantine it: {line.strip()}")
-        for more in BROWSER_TESTS.findall(line):
-            if not all(re.fullmatch(r"--reporter=[\w,]+", word) for word in more.split()):
-                problems.append(f".circleci/config.yml:{i}: every browser test runs, with no option but --reporter: {line.strip()}")
+        if re.search(r"playwright\s+test\b", line) and not BROWSER_TESTS.fullmatch(line):
+            problems.append(f".circleci/config.yml:{i}: browser tests run through tools/e2e_shares.py, with no option but --reporter: {line.strip()}")
     check_filter(config.read_text())
 
 

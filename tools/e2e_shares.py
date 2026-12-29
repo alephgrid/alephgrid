@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Every browser test runs exactly once over the machines (docs/CI.md).
 
-    python3 tools/e2e_shares.py list                         the units, for `circleci tests run`
-    python3 tools/e2e_shares.py run DIR REPORTS COMMAND...   run COMMAND on the units on stdin
+    python3 tools/e2e_shares.py split MACHINES [BROWSER]     print the shares, to look at them
+    python3 tools/e2e_shares.py run DIR REPORTS COMMAND...   run COMMAND on this machine's share
     python3 tools/e2e_shares.py check DIR REPORTS            this machine ran all of its tests
     python3 tools/e2e_shares.py compare DIR BROWSER...       the machines together ran every test
 
 A unit is a spec file, named by its path below web/e2e (`journey.spec.ts`), or a part of a file in
 PARTS (`entries.spec.ts:part-1-of-4`). Playwright writes the file's name as `classname` in its JUnit
-report; for a part, `run` puts the unit's name there. So CircleCI finds the time of every unit.
+report; for a part, `run` puts the unit's name there, so that every unit has a time.
 
-`run` first lets Playwright list all tests, and fails unless they are in exactly the files that `list`
-finds. It keeps the tests of its own files, and its units, in DIR/<browser>-<machine>.json. `check`
+Every machine works out the same split from web/e2e/minutes.json, the minutes that each unit took in
+an earlier run, and takes the share of its own number (CIRCLE_NODE_INDEX of CIRCLE_NODE_TOTAL).
+
+`run` first lets Playwright list all tests, and fails unless they are in exactly the spec files of the
+checkout. It keeps the tests of its own files, and its units, in DIR/<browser>-<machine>.json. `check`
 compares that with the reports in the folder REPORTS, fails for a failed test too, and adds what
-ran. `compare` runs in a job after all machines, against the files of the checkout.
+ran. `compare` runs in a job after all machines, against the files of the checkout. When all is well
+it writes DIR/minutes.json: web/e2e/minutes.json with the minutes of this run.
 
 Standard library only.
 """
@@ -22,6 +26,7 @@ import json
 import os
 import pathlib
 import re
+import statistics
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -29,6 +34,7 @@ import xml.etree.ElementTree as ET
 from test_shares import failed, finish, result_problems, share_problems
 
 SPECS = pathlib.Path(__file__).resolve().parent.parent / "web/e2e"
+MINUTES = SPECS / "minutes.json"
 # Files too long for one machine, and in how many parts they run. Only a file whose tests need nothing
 # from one another may stand here: each part has its own worker, so `beforeAll` runs once per part.
 PARTS = {"entries.spec.ts": 4}
@@ -57,6 +63,56 @@ def file_of(unit):
     return unit.split(":")[0]
 
 
+def read_minutes():
+    """{browser: {unit: minutes}}. A browser without times of its own uses those of Chromium."""
+    try:
+        data = json.loads(MINUTES.read_text())
+        ok = data["chromium"] and all(type(m) in (int, float) and 0 <= m < 1000 for units in data.values() for m in units.values())
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        sys.exit(f"{MINUTES} cannot be used: {e!r}")
+    if not ok:
+        sys.exit(f"{MINUTES} must hold minutes for chromium, and only numbers from 0 to 1000")
+    return data
+
+
+def weigh(every, known):
+    """The minutes to expect for each unit, and the units that `known` does not name. When a file was cut
+    into another number of parts, its earlier minutes are spread over them. Any other gets the median."""
+    weights, new = {}, [u for u in every if u not in known]
+    for u in every:
+        earlier = [m for k, m in known.items() if file_of(k) == file_of(u)]
+        if u in known:
+            weights[u] = known[u]
+        elif earlier:
+            weights[u] = sum(earlier) / PARTS.get(file_of(u), 1)
+        else:
+            weights[u] = statistics.median(known.values())
+    return weights, new
+
+
+def split(weights, machines):
+    """The longest unit first, each to the machine with the least so far. Nothing here is left to chance:
+    the machines do not talk to one another, and each must find the same split."""
+    shares, sums = [[] for _ in range(machines)], [0.0] * machines
+    for u in sorted(weights, key=lambda u: (-weights[u], u)):
+        i = min(range(machines), key=lambda i: (sums[i], len(shares[i]), i))
+        shares[i].append(u)
+        sums[i] += weights[u]
+    return shares, sums
+
+
+def planned_split(browser, machines):
+    known = read_minutes()
+    weights, new = weigh(units(spec_files()), known.get(browser) or known["chromium"])
+    if not known.get(browser):
+        print(f"no minutes for {browser} in {MINUTES.name}: split by those of chromium")
+    for u in new:
+        print(f"no minutes for {u} in {MINUTES.name}: taken as {weights[u]:.1f}")
+    shares, sums = split(weights, machines)
+    print(f"minutes of tests to expect on each of {machines} machines: {', '.join(f'{s:.1f}' for s in sums)}")
+    return shares
+
+
 def only(file):
     """The argument that makes Playwright run this file and no other: it takes regular expressions,
     and `table.spec.ts` alone would also match `pivottable.spec.ts`."""
@@ -76,17 +132,15 @@ def playwright(command, report, *args, **kwargs):
     return subprocess.run([*command, *args], env=env, **kwargs)
 
 
-def run(folder, reports, command, given):
-    every = units(spec_files())
+def run(folder, reports, command):
+    every, machine, machines = units(spec_files()), int(os.environ["CIRCLE_NODE_INDEX"]), int(os.environ["CIRCLE_NODE_TOTAL"])
+    given = planned_split(os.environ["E2E_BROWSER"], machines)[machine]
     print(f"{where()}: {len(given)} of {len(every)} spec files and parts")
     for u in given:
         print(f"  {u}")
     sys.stdout.flush()
     if not given:
-        sys.exit("this machine was given no spec file")
-    unknown = sorted(set(given) - set(every))
-    if unknown:
-        sys.exit(f"not spec files: {' '.join(unknown)}")
+        sys.exit("this machine was given no spec file: there are more machines than files")
     folder.mkdir(parents=True, exist_ok=True)
     reports.mkdir(parents=True, exist_ok=True)
 
@@ -111,7 +165,7 @@ def run(folder, reports, command, given):
     listed = {f: listed[f] for f in files}
     print(f"{sum(map(len, listed.values()))} tests in {len(files)} files")
     sys.stdout.flush()
-    (folder / record()).write_text(json.dumps({"machines": int(os.environ["CIRCLE_NODE_TOTAL"]), "units": given, "listed": listed}))
+    (folder / record()).write_text(json.dumps({"machines": machines, "units": given, "listed": listed}))
 
     # Playwright empties its output folder when it starts, so each start has one of its own.
     codes = []
@@ -166,12 +220,12 @@ def check(folder, reports):
     planned |= {(u, n) for u, names in parts.items() for n in names if n in share["listed"].get(file_of(u), [])}
     problems = result_problems(planned, ran, bad)
     problems += [f"no test ran: {u}" for u in share["units"] if u not in times]
-    path.write_text(json.dumps({**share, "minutes": sum(times.values()), "tests": len(ran), "failed": bad, "parts": parts}))
+    path.write_text(json.dumps({**share, "minutes": sum(times.values()), "times": times, "tests": len(ran), "failed": bad, "parts": parts}))
     finish(problems)
 
 
 def compare(folder, browsers):
-    every, problems = units(spec_files()), []
+    every, problems, measured = units(spec_files()), [], read_minutes()
     for browser in browsers:
         shares = [json.loads(p.read_text()) for p in sorted(folder.glob(f"{browser}-*.json"))]
         minutes = ", ".join(f"{s['minutes']:.1f}" for s in shares)
@@ -181,6 +235,7 @@ def compare(folder, browsers):
             problems.append(f"{browser}: there are not as many shares as machines")
         problems += [f"{browser}: failed: {unit} {name}" for s in shares for unit, name in s["failed"]]
         problems += share_problems({(browser, u) for u in every}, [[(browser, u) for u in s["units"]] for s in shares])
+        measured[browser] = {u: round(m, 2) for u, m in sorted((u, m) for s in shares for u, m in s["times"].items())}
         for file in PARTS:
             lists = [s["listed"][file] for s in shares if file in s["listed"]]
             ran = {u: names for s in shares for u, names in s["parts"].items() if file_of(u) == file}
@@ -191,15 +246,18 @@ def compare(folder, browsers):
                 continue
             problems += share_problems({(f"{browser} {file}", n) for n in lists[0]},
                                        [[(f"{browser} {file}", n) for n in names] for names in ran.values()])
+    if not problems:
+        (folder / MINUTES.name).write_text(json.dumps(measured, indent=1) + "\n")
     finish(problems)
 
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    if a == ["list"]:
-        print("\n".join(units(spec_files())))
+    if len(a) in (2, 3) and a[0] == "split" and a[1].isdigit() and int(a[1]):
+        for m, share in enumerate(planned_split(a[2] if a[2:] else "chromium", int(a[1])), 1):
+            print(f"machine {m}: {' '.join(share)}")
     elif len(a) >= 4 and a[0] == "run":
-        run(pathlib.Path(a[1]), pathlib.Path(a[2]), a[3:], sys.stdin.read().split())
+        run(pathlib.Path(a[1]), pathlib.Path(a[2]), a[3:])
     elif len(a) == 3 and a[0] == "check":
         check(pathlib.Path(a[1]), pathlib.Path(a[2]))
     elif len(a) >= 3 and a[0] == "compare":

@@ -28,6 +28,7 @@ files "a picture of the README" docs docs/assets/readme/hero-dark.gif
 files "documents, the plugin and notices" docs README.md CHANGELOG.md plugins/alephgrid/.mcp.json .claude-plugin/marketplace.json LICENSE NOTICE THIRD-PARTY-NOTICES.md npm-launcher/README.md
 files "the browser client" web web/src/main.ts
 files "a browser test and a document" web docs/CI.md web/e2e/journey.spec.ts
+files "the minutes of the browser tests" web web/e2e/minutes.json
 files "npm packages" web web/package-lock.json
 files "the server" server crates/alephgrid-server/src/http.rs
 files "a server test" server crates/alephgrid-server/tests/teams.rs

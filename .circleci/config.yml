@@ -377,9 +377,9 @@ jobs:
             python3 tools/licenses.py --check
 
   # Each browser's journeys run in shares on several machines: one machine needs close to the
-  # one-hour job limit for all of them. CircleCI splits the spec files by the time they took in
-  # earlier runs of this job, so that every machine is busy for about as long. A file too long for
-  # one machine runs in parts (PARTS in tools/e2e_shares.py; docs/CI.md).
+  # one-hour job limit for all of them. tools/e2e_shares.py gives every machine its files, by the
+  # minutes in web/e2e/minutes.json, so that all are busy for about as long. A file too long for
+  # one machine runs in parts (PARTS in the script; docs/CI.md).
   e2e:
     executor: vm
     parallelism: << parameters.machines >>
@@ -407,8 +407,7 @@ jobs:
           working_directory: web
           command: |
             chmod +x ../target/debug/alephgrid
-            python3 ../tools/e2e_shares.py list | circleci tests run --verbose --split-by=timings --timings-type=classname \
-              --command="python3 ../tools/e2e_shares.py run ../e2e-shares e2e-results npx playwright test --reporter=list,junit"
+            python3 ../tools/e2e_shares.py run ../e2e-shares e2e-results npx playwright test --reporter=list,junit
           no_output_timeout: 30m
           environment:
             E2E_BROWSER: << parameters.browser >>
@@ -447,6 +446,10 @@ jobs:
       - run:
           name: Every browser test ran exactly once (tools/e2e_shares.py)
           command: python3 tools/e2e_shares.py compare e2e-shares << parameters.browsers >>
+      # The minutes of this run, in the form of web/e2e/minutes.json (docs/CI.md says when to take them over).
+      - store_artifacts:
+          path: e2e-shares/minutes.json
+          destination: minutes.json
 
   # The long runs, split in three jobs that run side by side so each stays well inside the
   # job time limit (together they need far more than one hour).
