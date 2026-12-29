@@ -248,6 +248,10 @@ jobs:
             ls -lh ci-tests
           no_output_timeout: 40m
       - run:
+          name: Documentation tests (cargo-nextest does not run them)
+          command: cargo test --workspace --locked --doc
+          no_output_timeout: 40m
+      - run:
           name: Share the tests out over the test machines (each test on exactly one)
           command: python3 tools/test_shares.py plan ci-tests "$TEST_MACHINES" "$TEST_FILTER"
           environment:
@@ -299,8 +303,10 @@ jobs:
             CARGO_TERM_COLOR: always
             PROPTEST_CASES: "96"
             ALEPHGRID_SMALL_FS: /mnt/rfsmall
+      # After failing tests too, so that a red run also shows whether every test ran.
       - run:
-          name: Exactly the planned tests ran (tools/test_shares.py)
+          name: Exactly the planned tests ran, and none failed (tools/test_shares.py)
+          when: always
           command: python3 tools/test_shares.py check ci-tests target/nextest/ci/junit.xml "$((CIRCLE_NODE_INDEX + 1))" "$CIRCLE_NODE_TOTAL"
       - store_test_results:
           path: target/nextest/ci
@@ -408,8 +414,10 @@ jobs:
             E2E_BROWSER: << parameters.browser >>
             # Playwright's own Chromium build instead of Google Chrome.
             E2E_BROWSER_CHANNEL: chromium
+      # After failing tests too, so that a red run also shows whether every test ran.
       - run:
-          name: This machine ran all of its tests, and the time of each file (tools/e2e_shares.py)
+          name: This machine ran all of its tests, none failed, and the time of each file (tools/e2e_shares.py)
+          when: always
           command: python3 tools/e2e_shares.py check e2e-shares web/e2e-results
           environment:
             E2E_BROWSER: << parameters.browser >>

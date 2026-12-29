@@ -9,14 +9,15 @@ tests, for those FILTER keeps, and for the share of each machine (`--partition s
 fails unless the shares together are exactly the tests to run, with none in two shares. It writes
 DIR/plan.json, and FILTER to DIR/filter, which the test machines read.
 
-`check` runs on each test machine (MACHINE counts from 1) after its tests. It fails unless the
-JUnit report holds exactly the tests planned for that machine, each once.
+`check` runs on each test machine (MACHINE counts from 1) after its tests, failing ones too. It fails
+unless the JUnit report holds exactly the tests planned for that machine, each once, and no failure.
 
 Standard library only: the test machines have no Rust toolchain.
 """
 import collections
 import json
 import pathlib
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -56,9 +57,24 @@ def run_problems(planned, ran):
             + [f"run {c} times: {s} {n}" for (s, n), c in sorted(times.items()) if c > 1])
 
 
+def failed(case):
+    """Whether a JUnit `testcase` holds a failure or an error, also one of an earlier try."""
+    return any(re.search("failure|error", child.tag, re.I) for child in case)
+
+
 def read_junit(path):
-    return [(suite.get("name"), case.get("name")) for suite in ET.parse(path).getroot().iter("testsuite")
-            for case in suite.findall("testcase")]
+    """The tests of a report, and those of them that failed."""
+    cases = [((suite.get("name"), case.get("name")), failed(case)) for suite in ET.parse(path).getroot().iter("testsuite")
+             for case in suite.findall("testcase")]
+    return [test for test, _ in cases], [test for test, bad in cases if bad]
+
+
+def result_problems(planned, ran, bad):
+    """`run_problems`, and the failed tests. Says which of the two it is: a fault of CI or of the code."""
+    problems = run_problems(planned, ran)
+    print("NOT every planned test ran exactly once" if problems else "every planned test ran exactly once",
+          f"{len(bad)} failed", sep="; ")
+    return problems + [f"failed: {s} {n}" for s, n in bad]
 
 
 def finish(problems):
@@ -87,13 +103,16 @@ def plan(folder, machines, keep):
 
 
 def check(folder, junit, machine, machines):
+    for path in (folder / "plan.json", junit):
+        if not path.is_file():
+            finish([f"{path} is missing: the tests did not run to their end"])
     shares = [{(s, n) for s, n in share} for share in json.loads((folder / "plan.json").read_text())]
     if len(shares) != machines:
         finish([f"the tests were split for {len(shares)} machines, and {machines} run them"])
-    planned, ran = shares[machine - 1], read_junit(junit)
+    planned, (ran, bad) = shares[machine - 1], read_junit(junit)
     print(f"machine {machine} of {machines}: {len(planned)} tests planned, {len(ran)} ran; "
           f"{sum(map(len, shares))} over all machines")
-    finish(run_problems(planned, ran))
+    finish(result_problems(planned, ran, bad))
 
 
 if __name__ == "__main__":
@@ -101,6 +120,6 @@ if __name__ == "__main__":
     if len(a) == 4 and a[0] == "plan":
         plan(pathlib.Path(a[1]), int(a[2]), a[3])
     elif len(a) == 5 and a[0] == "check":
-        check(pathlib.Path(a[1]), a[2], int(a[3]), int(a[4]))
+        check(pathlib.Path(a[1]), pathlib.Path(a[2]), int(a[3]), int(a[4]))
     else:
         sys.exit(__doc__)

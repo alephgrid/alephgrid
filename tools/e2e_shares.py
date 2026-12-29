@@ -10,9 +10,10 @@ A unit is a spec file, named by its path below web/e2e (`journey.spec.ts`), or a
 PARTS (`entries.spec.ts:part-1-of-4`). Playwright writes the file's name as `classname` in its JUnit
 report; for a part, `run` puts the unit's name there. So CircleCI finds the time of every unit.
 
-`run` first lists the tests of its files, and keeps that and its units in
-DIR/<browser>-<machine>.json. `check` compares the list with the reports in the folder REPORTS, and
-adds what ran. `compare` runs in a job after all machines, against the files of the checkout.
+`run` first lets Playwright list all tests, and fails unless they are in exactly the files that `list`
+finds. It keeps the tests of its own files, and its units, in DIR/<browser>-<machine>.json. `check`
+compares that with the reports in the folder REPORTS, fails for a failed test too, and adds what
+ran. `compare` runs in a job after all machines, against the files of the checkout.
 
 Standard library only.
 """
@@ -25,7 +26,7 @@ import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
-from test_shares import finish, run_problems, share_problems
+from test_shares import failed, finish, result_problems, share_problems
 
 SPECS = pathlib.Path(__file__).resolve().parent.parent / "web/e2e"
 # Files too long for one machine, and in how many parts they run. Only a file whose tests need nothing
@@ -89,17 +90,25 @@ def run(folder, reports, command, given):
     folder.mkdir(parents=True, exist_ok=True)
     reports.mkdir(parents=True, exist_ok=True)
 
-    # All tests of these files, parts or not: what must have run in the end.
-    files = sorted(set(map(file_of, given)))
+    # All tests, as Playwright finds them with its own configuration. A pattern there (testMatch,
+    # testIgnore, projects) that takes other files than `spec_files` does would leave tests out.
     plan = folder / "list.xml"
-    listing = playwright(command, plan, "--list", *map(only, files), stdout=subprocess.PIPE, universal_newlines=True)
+    listing = playwright(command, plan, "--list", stdout=subprocess.PIPE, universal_newlines=True)
     if listing.returncode:
         print(listing.stdout)
         sys.exit(listing.returncode)
     listed = collections.defaultdict(list)
-    for file, name, _ in cases(plan):
+    for file, name, *_ in cases(plan):
         listed[file].append(name)
     plan.unlink()
+    here = set(spec_files())
+    problems = [f"Playwright finds no test in {f}" for f in sorted(here - set(listed))]
+    problems += [f"Playwright finds tests in {f}, and tools/e2e_shares.py does not know the file" for f in sorted(set(listed) - here)]
+    if problems:
+        finish(problems)
+    # Of these files, parts or not: what must have run in the end.
+    files = sorted(set(map(file_of, given)))
+    listed = {f: listed[f] for f in files}
     print(f"{sum(map(len, listed.values()))} tests in {len(files)} files")
     sys.stdout.flush()
     (folder / record()).write_text(json.dumps({"machines": int(os.environ["CIRCLE_NODE_TOTAL"]), "units": given, "listed": listed}))
@@ -132,7 +141,7 @@ def name_unit(report, unit):
 
 
 def cases(report):
-    return [(c.get("classname"), c.get("name"), float(c.get("time") or 0) / 60) for c in ET.parse(report).getroot().iter("testcase")]
+    return [(c.get("classname"), c.get("name"), float(c.get("time") or 0) / 60, failed(c)) for c in ET.parse(report).getroot().iter("testcase")]
 
 
 def check(folder, reports):
@@ -140,10 +149,13 @@ def check(folder, reports):
     if not path.is_file():
         sys.exit(f"{where()} was given no spec file, or did not start its tests")
     share, times, ran = json.loads(path.read_text()), collections.defaultdict(float), []
+    bad = []
     for report in sorted(reports.glob("*.xml")):
-        for unit, name, minutes in cases(report):
+        for unit, name, minutes, wrong in cases(report):
             times[unit] += minutes
             ran.append((unit, name))
+            if wrong:
+                bad.append((unit, name))
     for u, t in sorted(times.items(), key=lambda x: -x[1]):
         print(f"{t:6.1f} min  {u} ({sum(unit == u for unit, _ in ran)} tests)")
     print(f"{sum(times.values()):6.1f} min  {where()}, {len(ran)} tests")
@@ -152,9 +164,9 @@ def check(folder, reports):
     # A whole file: exactly the tests that were listed. A part: some of them; `compare` adds the parts up.
     planned = {(u, n) for u in share["units"] if u not in parts for n in share["listed"].get(u, [])}
     planned |= {(u, n) for u, names in parts.items() for n in names if n in share["listed"].get(file_of(u), [])}
-    problems = run_problems(planned, ran)
+    problems = result_problems(planned, ran, bad)
     problems += [f"no test ran: {u}" for u in share["units"] if u not in times]
-    path.write_text(json.dumps({**share, "minutes": sum(times.values()), "tests": len(ran), "parts": parts}))
+    path.write_text(json.dumps({**share, "minutes": sum(times.values()), "tests": len(ran), "failed": bad, "parts": parts}))
     finish(problems)
 
 
@@ -167,6 +179,7 @@ def compare(folder, browsers):
               f"{len(shares)} machines, minutes of tests on each: {minutes}")
         if not shares or any(s["machines"] != len(shares) for s in shares):
             problems.append(f"{browser}: there are not as many shares as machines")
+        problems += [f"{browser}: failed: {unit} {name}" for s in shares for unit, name in s["failed"]]
         problems += share_problems({(browser, u) for u in every}, [[(browser, u) for u in s["units"]] for s in shares])
         for file in PARTS:
             lists = [s["listed"][file] for s in shares if file in s["listed"]]
