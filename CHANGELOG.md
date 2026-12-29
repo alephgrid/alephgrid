@@ -15,7 +15,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   types in the cell. A rule for numbers or dates now refuses what is typed there, because it would be text.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
-  type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds.
+  type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
+  without a change keeps the seconds that the cell does not show.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
   14. A part with zeros at its start now stays text, in cells of any format. Other parts become numbers and
   dates as before, and the preview shows them as the cells will. A part such as `+A1` is no longer a formula.

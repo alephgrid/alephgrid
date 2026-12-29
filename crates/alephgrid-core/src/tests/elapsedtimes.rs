@@ -153,3 +153,100 @@ fn a_rule_by_formula_reads_a_time_over_24_hours_as_its_number() {
 fn seconds_that_are_not_shown_stay_within_a_day_too() {
     opened_and_entered("[h]:mm", 52_215.0 / 86_400.0);
 }
+
+// A formula written again over itself (review of #152).
+
+/// A1 is a formula over B2:B8 in this format; B2 is 1.1 and B3 is 1. `again` writes the same
+/// formula once more; then B2 becomes 2.1, and the total follows.
+fn written_again(code: &str, formula: &str, again: impl Fn(&mut Workbook, &str)) -> Result<(), String> {
+    let mut wb = sheet(code, "0.5");
+    wb.set_sheet_cells(0, &[sheet_input(0, 0, formula), sheet_input(1, 1, "1.1"), sheet_input(2, 1, "1")]).unwrap();
+    assert!(same(number(&wb, 0), 2.1), "{code} {formula}: {:?}", number(&wb, 0));
+    again(&mut wb, formula);
+    let text = opens(&wb);
+    wb.set_sheet_cells(0, &[sheet_input(1, 1, "2.1")]).unwrap();
+    if text == formula && same(number(&wb, 0), 3.1) { Ok(()) } else { Err(format!("{code} {formula}: the cell holds {text:?}, the total is {:?}", number(&wb, 0))) }
+}
+
+/// Each format with a formula that has a colon and one that has none.
+fn all_written_again(again: impl Fn(&mut Workbook, &str)) {
+    let mut wrong = Vec::new();
+    for code in ["[h]:mm", "[h]:mm:ss", "[hh]:mm", "[m]:ss", "general"] {
+        for formula in ["=SUM(B2:B8)", "=B2+B3"] {
+            wrong.extend(written_again(code, formula, &again).err());
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_formula_typed_again_stays_a_formula() {
+    all_written_again(type_in);
+}
+
+/// With its formula, as other spreadsheets put it on the clipboard. Plain text that begins with
+/// `=` is sent by the web client as if it was typed.
+#[test]
+fn a_formula_pasted_again_stays_a_formula() {
+    use crate::sheets::{PasteMode, PastedCell};
+    for mode in [PasteMode::All, PasteMode::Formulas] {
+        all_written_again(|wb, formula| {
+            let code = wb.sheets().number_format(0, 0, 0).unwrap();
+            let style = Some(StylePatch { num_fmt: Some(code), ..Default::default() });
+            let relative = if formula == "=B2+B3" { "=R[1]C[1]+R[2]C[1]" } else { "=SUM(R[1]C[1]:R[7]C[1])" };
+            let cell = PastedCell { value: shows(wb), text: false, style, formula: Some(relative.into()) };
+            wb.check_pasted_cells(0, (0, 0), &[vec![cell.clone()]], mode).unwrap();
+            wb.paste_cells(0, (0, 0), &[vec![cell]], mode, &Default::default()).unwrap();
+        });
+    }
+}
+
+#[test]
+fn a_formula_an_agent_writes_again_stays_a_formula() {
+    all_written_again(|wb, formula| {
+        let op = ChangeOp::Batch { ops: vec![SheetOp::WriteCells { sheet: "S".into(), cells: vec![CellWrite { row: 0, column: 0, value: formula.into() }] }] };
+        let effect = wb.preview_change("agent:a", &op, 5).unwrap();
+        let n = NewChangeset { op: &op, title: "again", rationale: "", proposer: "agent:a", run: None, taint: &[], supersedes: None, operation_id: None };
+        let id = wb.create_changeset(n, &effect).unwrap().id;
+        wb.apply_changeset(&id, "a person").unwrap().unwrap();
+    });
+}
+
+/// A time over 24 hours typed over a formula is that time.
+#[test]
+fn a_time_typed_over_a_formula_replaces_it() {
+    let mut wb = sheet("[h]:mm", "0.5");
+    type_in(&mut wb, "=SUM(B2:B8)");
+    type_in(&mut wb, "26:24");
+    assert!(same(number(&wb, 0), 1.1) && !opens(&wb).starts_with('='), "{:?}", opens(&wb));
+}
+
+/// Rules ask nothing of a formula, also when it is written again over a total they do not allow.
+#[test]
+fn a_rule_takes_a_formula_written_again() {
+    for rule in [serde_json::json!({ "kind": "number", "max": 1.0 }), serde_json::json!({ "kind": "custom", "formula": "=A1<1" })] {
+        let mut wb = sheet("[h]:mm", "0.5");
+        wb.set_sheet_cells(0, &[sheet_input(0, 0, "=SUM(B2:B8)"), sheet_input(1, 1, "1.1")]).unwrap();
+        let mut all = serde_json::json!({ "area": CellArea { row: 0, column: 0, rows: 1, columns: 1 } });
+        all.as_object_mut().unwrap().extend(rule.as_object().unwrap().clone());
+        wb.set_sheet_rules(0, SheetRules { colors: vec![], validations: vec![serde_json::from_value(all).unwrap()] }).unwrap();
+        wb.check_sheet_inputs(0, &[sheet_input(0, 0, "=SUM(B2:B8)")]).unwrap();
+        assert!(wb.check_sheet_inputs(0, &[sheet_input(0, 0, "26:24")]).is_err(), "{rule}");
+    }
+}
+
+/// `14:30` over 14:30:15, which the cell shows as `14:30`: it is what the editor shows, so the
+/// seconds stay, typed and pasted alike. Another time has the seconds that were written.
+#[test]
+fn a_time_pasted_over_the_same_shown_time_keeps_the_seconds_that_are_not_shown() {
+    use crate::sheets::{PasteMode, PastedCell};
+    for (text, wanted) in [("14:30", 52_215.0), ("14:31", 52_260.0), ("14:30:00", 52_200.0)] {
+        let mut wb = sheet("[h]:mm", &(52_215.0 / 86_400.0).to_string());
+        let cell = PastedCell { value: text.into(), text: false, style: None, formula: None };
+        wb.paste_cells(0, (0, 0), &[vec![cell]], PasteMode::Values, &Default::default()).unwrap();
+        assert!(same(number(&wb, 0), wanted / 86_400.0), "pasted {text}: {:?}", number(&wb, 0));
+        let mut wb = sheet("[h]:mm", &(52_215.0 / 86_400.0).to_string());
+        type_in(&mut wb, text);
+        assert!(same(number(&wb, 0), wanted / 86_400.0), "typed {text}: {:?}", number(&wb, 0));
+    }
+}

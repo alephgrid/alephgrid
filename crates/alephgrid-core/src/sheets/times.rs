@@ -75,9 +75,10 @@ pub(crate) fn typed_time(text: &str, day_first: bool) -> Option<(f64, String)> {
 
 /// The number that `text` makes in a cell that counts hours past 24, as `[h]:mm` does; `None` when
 /// [`typed_time`] reads it, or nothing does. The text that the cell's editor shows is the number it
-/// holds: seconds that are not shown stay, and so does the sign.
+/// holds: seconds that are not shown stay, and so does the sign. The editor of a formula shows the
+/// formula, which is no time however often it is entered.
 pub(crate) fn counted_time(m: &UserModel, index: u32, row: u32, column: u32, text: &str) -> Option<f64> {
-    if !text.contains(':') {
+    if text.starts_with('=') || !text.contains(':') {
         return None;
     }
     let (row, column) = (row as i32 + 1, column as i32 + 1);
