@@ -119,8 +119,9 @@ enum Pasted {
     Formula(String),
     /// Its value as text.
     Text,
-    /// What its value is in the format it brings along.
-    Number(f64),
+    /// The number that its value is in the format it has after the paste; that format, when neither
+    /// the cell nor what is pasted has it yet.
+    Number(f64, Option<String>),
     /// Its value as if it was typed.
     Typed,
 }
@@ -782,20 +783,26 @@ impl Sheets {
         if cell.text || cell.value.starts_with('=') || self.pasted_as_text(index, row, column, cell, mode, boxes) {
             return Pasted::Text;
         }
-        let Some(code) = cell.style.as_ref().and_then(|s| s.num_fmt.as_deref()) else { return Pasted::Typed };
+        let now = || self.number_format(index, row, column).unwrap_or_default();
+        let Some(code) = cell.style.as_ref().and_then(|s| s.num_fmt.as_deref()) else {
+            // A cell for text has no format in the end. Only a time would be kept as text there now.
+            let time = (mode == PasteMode::All && cell.value.contains(':') && now() == super::TEXT_FORMAT).then(|| super::times::typed_time(&cell.value, false)).flatten();
+            return time.map_or(Pasted::Typed, |(n, shown)| Pasted::Number(n, Some(shown)));
+        };
         // A date was written by its own format, and is read by it.
         let is_date = ironcalc::base::formatter::lexer::is_likely_date_number_format;
         if let Some(n) = is_date(code).then(|| super::times::date_in(cell.value.trim(), code)).flatten() {
-            return Pasted::Number(n);
+            return Pasted::Number(n, None);
         }
         // The cell has the pasted format in the end, and not the one that would read the text now.
         if mode == PasteMode::All {
             if let Some(n) = super::times::counted_in(&cell.value, code) {
-                return Pasted::Number(n);
+                return Pasted::Number(n, None);
             }
-            if self.number_format(index, row, column).is_ok_and(|now| now == super::TEXT_FORMAT || is_date(&now)) {
+            let now = now();
+            if now == super::TEXT_FORMAT || is_date(&now) {
                 return match crate::sheetrules::typed_number(&cell.value, ironcalc::base::formatter::format::is_day_first_date_format(code)) {
-                    Some(n) => Pasted::Number(n),
+                    Some(n) => Pasted::Number(n, None),
                     None if cell.value.contains(':') => Pasted::Text,
                     None => Pasted::Typed,
                 };
@@ -817,7 +824,7 @@ impl Sheets {
                 match self.pasted_as(index, row, column, p, mode, boxes) {
                     Pasted::Formula(_) => {}
                     Pasted::Text => (input.value, read.number) = (format!("'{}", p.value), None),
-                    Pasted::Number(n) => read.number = Some(n),
+                    Pasted::Number(n, _) => read.number = Some(n),
                     // Not typed, so no formula.
                     Pasted::Typed if p.value.starts_with(['+', '-']) && read.number.is_none() && crate::sheetrules::typed_number(&p.value, read.day_first).is_none() => {
                         input.value = format!("'{}", p.value);
@@ -885,7 +892,11 @@ impl Sheets {
                     None => (String::new(), false),
                     Some((_, Pasted::Formula(f))) => (f, false),
                     Some((p, Pasted::Text)) => (super::literal_text(&p.value), true),
-                    Some((p, Pasted::Number(n))) => {
+                    Some((_, Pasted::Number(n, Some(shown)))) => {
+                        patches.push((r, c, vec![("num_fmt", shown)]));
+                        (n.to_string(), false)
+                    }
+                    Some((p, Pasted::Number(n, None))) => {
                         if let (false, Some(code)) = (formats, p.style.as_ref().and_then(|s| s.num_fmt.clone())) {
                             dates.push((r, c, code));
                         }

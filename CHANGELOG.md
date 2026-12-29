@@ -29,6 +29,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
     character of the text in a cell with the format Text, so that text has four characters. A rule by formula
     reads a typed `14:30` as a time too.
+  - Pasting a table with its formats into cells with the format Text replaces that format, unless the table
+    brings it along. So `007` becomes 7 there, and `14:30` a time. *Paste special*, *Values* keeps the
+    format and the text.
   - A number that an agent writes into such a cell is text too. One that it sends as a number, not as a text,
     is kept as it is usually written: `0.10` becomes `0.1`.
   - A number that was in the cell before it got the format Text becomes the text in its editor when it is

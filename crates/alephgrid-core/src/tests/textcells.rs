@@ -692,6 +692,9 @@ fn the_check_of_a_paste_reads_it_as_the_paste_writes_it() {
         ("general", "26:24", Some("[h]:mm"), false, all, NUMBER), ("[h]:mm", "26:24", Some("0.00"), false, all, NUMBER), ("[h]:mm", "26:24", Some("mm:ss"), false, all, NUMBER), ("@", "14:30", Some("general"), false, all, NUMBER),
         ("@", "7", Some("0"), false, all, NUMBER), ("d/m/yy", "4/1/27", None, false, values, DAY), ("general", "4/1/27", Some("d/m/yy"), false, all, DAY), ("general", "4/1/27", Some("d/m/yy"), false, values, DAY),
         ("d/m/yy", "4/1/27", Some("general"), false, all, DAY), ("d/m/yy", "4/1/27", Some("m/d/yy"), false, all, DAY),
+        // Without a number format a cell for text has none after the paste.
+        ("@", "14:30", None, false, all, NUMBER), ("@", "2:30 pm", None, false, all, NUMBER), ("@", "2027-01-04 14:30", None, false, all, NUMBER), ("@", "26:24", None, false, all, NUMBER),
+        ("@", "007", None, false, all, NUMBER), ("@", "007", None, false, all, THREE), ("@", "+B1", None, false, all, NUMBER), ("@", "14:30", None, true, all, NUMBER), ("@", "14:30", None, false, values, NUMBER),
     ] {
         let style = brought.map(|c: &str| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
         let mut wb = sheet(&[code]);
@@ -779,4 +782,34 @@ fn a_rule_by_formula_reads_a_typed_time_as_a_pasted_one() {
             }
         }
     }
+}
+
+/// A paste with formats that names no number format takes the format Text away, so the values are
+/// what they are in a General cell. Values alone leave it, and stay text.
+#[test]
+fn a_paste_with_formats_but_no_number_format_reads_as_in_a_general_cell() {
+    let paste = |code: &str, value: &str, bold: bool, mode: PasteMode| {
+        let mut wb = sheet(&[code]);
+        let style = bold.then(|| StylePatch { b: Some(true), ..Default::default() });
+        wb.paste_cells(0, (0, 0), &[vec![PastedCell { value: value.into(), text: false, style, formula: None }]], mode, &Default::default()).unwrap();
+        let shown = wb.sheets().shown_text(0, 0, 0).unwrap();
+        let now = (holds(&wb, 0), shown, wb.sheets().number_format(0, 0, 0).unwrap());
+        assert!(wb.undo_sheet_step(false).unwrap().changed);
+        assert_eq!((holds(&wb, 0), wb.sheets().number_format(0, 0, 0).unwrap()), (String::new(), code.to_string()), "{value}: one step back");
+        now
+    };
+    let mut wrong = Vec::new();
+    for value in ["14:30", "2:30 pm", "14:30:15", "2027-01-04 14:30", "26:24", "007", "15%", "4/1/27", "2027-01-04", "TRUE", "-5", "+B1", "'007", "word"] {
+        for bold in [false, true] {
+            let (text, general) = (paste("@", value, bold, PasteMode::All), paste("general", value, bold, PasteMode::All));
+            if text != general {
+                wrong.push(format!("{value}: {text:?}, in a General cell {general:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert_eq!(paste("@", "14:30", false, PasteMode::All), ("#0.6041666666666666".into(), "14:30".into(), "hh:mm".into()));
+    assert_eq!(paste("@", "007", false, PasteMode::All).0, "#7");
+    assert_eq!(paste("@", "007", false, PasteMode::Values), ("text:007".into(), "007".into(), "@".into()));
+    assert_eq!(paste("@", "14:30", false, PasteMode::Values), ("text:14:30".into(), "14:30".into(), "@".into()));
 }
