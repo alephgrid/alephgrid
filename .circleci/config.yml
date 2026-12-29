@@ -757,19 +757,59 @@ jobs:
               --label org.opencontainers.image.version="$v" --label org.opencontainers.image.licenses=Apache-2.0 \
               -t ghcr.io/alephgrid/alephgrid:"$v" -t ghcr.io/alephgrid/alephgrid:latest --push "$ctx"
 
+  # Publishes with npm trusted publishing (a short-lived token from CircleCI, nothing stored), or with
+  # NPM_TOKEN while the release context still has one (docs/RELEASING.md, "npm: trusted publishing").
   release-npm:
-    executor: node
+    # Not the shared executor: trusted publishing needs Node 22.14.0 or later.
+    docker:
+      - image: cimg/node:22.14
+    resource_class: medium
     steps:
       - checkout
       - attach_workspace:
           at: .
+      - run:
+          name: npm (pinned; the one that comes with Node 22 is too old for trusted publishing)
+          command: |
+            v=11.21.0
+            # A folder of its own: npm does not replace itself while it runs, and no sudo is needed.
+            npm install --global --prefix "$HOME/npm-cli" --ignore-scripts --no-audit --no-fund "npm@$v"
+            echo 'export PATH="$HOME/npm-cli/bin:$PATH"' >> "$BASH_ENV"
+      - run:
+          name: Node and npm are new enough for trusted publishing
+          command: |
+            node=$(node --version) npm=$(npm --version)
+            echo "node $node, npm $npm"
+            at_least() { # name, version, oldest that works
+              printf '%s\n%s\n' "$3" "$2" | sort -V -C || { echo "$1 $2 is too old: this job needs $3 or later" >&2; exit 1; }
+            }
+            at_least Node "${node#v}" 22.14.0
+            at_least npm "$npm" 11.21.0
       - run:
           name: npm packages (platform packages, wait, then the launcher), skipping only our own earlier publish
           no_output_timeout: 20m
           command: |
             v="<< pipeline.parameters.release_version >>"
             node tools/release/npm.mjs "$v" dist npm-out
-            echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN:?set NPM_TOKEN in the release context}" > ~/.npmrc
+            # Never print a token here, or a part of one.
+            oidc_token() {
+              NPM_ID_TOKEN=$(circleci run oidc get --claims '{"aud": "npm:registry.npmjs.org"}') || NPM_ID_TOKEN=""
+              if [ -z "$NPM_ID_TOKEN" ]; then
+                echo "cannot publish to npm: NPM_TOKEN is not set and CircleCI gave no OIDC token for trusted publishing (docs/RELEASING.md)" >&2
+                exit 1
+              fi
+              export NPM_ID_TOKEN   # npm publish exchanges it for a token of its own
+            }
+            if [ -n "${NPM_TOKEN:-}" ]; then
+              echo "Publishing to npm with the token NPM_TOKEN of the release context"
+              unset NPM_ID_TOKEN
+              echo "//registry.npmjs.org/:_authToken=$NPM_TOKEN" > ~/.npmrc
+            else
+              echo "Publishing to npm with trusted publishing (OIDC): NPM_TOKEN is not set"
+              oidc_token   # stop here, before anything is published, when there is none
+            fi
+            # npm refuses a pre-release without a dist-tag, and "latest" is what people install.
+            case "$v" in *-*) dist_tag=next ;; *) dist_tag=latest ;; esac
             publish() {
               local d=$1 name published local
               name=$(node -p "require('./$d/package.json').name")
@@ -783,7 +823,9 @@ jobs:
                 echo "$name@$v is on npm with other contents ($published, this build is $local): not publishing on top of it" >&2
                 exit 1
               fi
-              (cd "$d" && npm publish --access public)
+              # A fresh token for each package: this job can wait long before the launcher.
+              if [ -z "${NPM_TOKEN:-}" ]; then oidc_token; fi
+              (cd "$d" && npm publish --access public --tag "$dist_tag")
             }
             platforms=()
             for d in npm-out/cli-*; do

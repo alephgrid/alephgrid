@@ -37,11 +37,9 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
    `alephgrid-darwin-arm64` and `alephgrid-darwin-x64`. They are owned by a maintainer's npm
    account (two-factor authentication is required to publish) and can be shared with the
    `alephgridhq` organization's teams. The names were claimed on 7 November 2026 with `0.0.0`
-   placeholders. Create a granular access token with read and write on those five packages,
-   no organization access, and "bypass two-factor authentication" (CI cannot answer a 2FA
-   prompt). npm restricts tokens that bypass 2FA: direct publishing with them stops in
-   January 2027, so before then the npm job must move to npm trusted publishing or another
-   supported flow (open item).
+   placeholders. CircleCI publishes them with npm trusted publishing, so no npm token has to be
+   stored. Each package needs one setting on npm: see
+   [npm: trusted publishing](#npm-trusted-publishing).
 2. **GitHub:** a token for the release and the image: a classic personal access token with
    `repo` and `write:packages` (GitHub Container Registry does not take fine-grained tokens).
 3. **PyPI:** create a PyPI account for the project (2FA is required) and an API token. PyPI's
@@ -52,10 +50,79 @@ PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increas
    token scoped to `alephgrid` and revoke the first one. PyPI cannot reserve a name without an
    upload; `alephgrid` was free on 7 November 2026.
 4. **CircleCI:** Organization settings → Contexts → create a context named **`release`** with
-   `GITHUB_TOKEN`, `GITHUB_USER` (the token's GitHub username), `NPM_TOKEN` and `PYPI_TOKEN`.
-   Restrict it as the next section says before adding the tokens.
+   `GITHUB_TOKEN`, `GITHUB_USER` (the token's GitHub username) and `PYPI_TOKEN`. Until trusted
+   publishing has worked once it can also hold `NPM_TOKEN`. Restrict the context as
+   [Once: who can release](#once-who-can-release) says before adding the tokens.
 5. After the first image is pushed, make the package public: GitHub → alephgrid → Packages →
    alephgrid → Package settings → Change visibility → Public.
+
+## npm: trusted publishing
+
+The job `release-npm` publishes in one of two ways. Its output says which.
+
+- **`NPM_TOKEN` is not set:** trusted publishing. CircleCI gives the job a short-lived identity
+  token, and npm accepts it because the package names this project as its trusted publisher.
+- **`NPM_TOKEN` is set in the `release` context:** the job publishes with that token and does not
+  try trusted publishing. This is the way back until trusted publishing has worked once. The token
+  bypasses two-factor authentication, and npm stops direct publishing with such tokens in January
+  2027.
+
+If there is no `NPM_TOKEN` and CircleCI gives no identity token, the job stops before it publishes
+anything.
+
+A version with a hyphen, such as `X.Y.Z-rc.1`, is published under the dist-tag `next`. Every other
+version gets `latest`, which is what `npx alephgrid` installs.
+
+### Set it up on npm
+
+Do this for each of the five packages: npmjs.com → the package → Settings → Trusted publisher →
+CircleCI. Fill in:
+
+| Field | Where to find it |
+|---|---|
+| Organization id | CircleCI → Organization settings → Overview |
+| Project id | CircleCI → Project settings → Overview |
+| Pipeline definition id | CircleCI → Project settings → Project setup |
+| VCS origin | `github.com/alephgrid/alephgrid` |
+| Context id (optional on npm, set it here) | CircleCI → Organization settings → Contexts → `release` |
+| Allowed actions | allow publish |
+
+Set the context id. Without it, a job of any branch in this project could ask for an identity token
+and publish. With it, npm accepts only a job that has the `release` context, and that context is
+restricted to the maintainers.
+
+A new entry must publish within 2 days, or it expires. Add the entries when the release is ready to
+go, not earlier.
+
+### Prove it once
+
+Only a real publish proves the setup. Use a pre-release.
+
+1. Remove `NPM_TOKEN` from the `release` context. While it is there, the job does not use trusted
+   publishing. Do not revoke the token on npm yet. CircleCI does not show a stored value again, so
+   keep a copy in a password manager, or be ready to create a new token.
+2. Add the trusted publisher to all five packages.
+3. Within 2 days, release a pre-release version `X.Y.Z-rc.N` as in [Each release](#each-release).
+   It is a full release: approval also publishes it on GitHub, Docker and PyPI. As the jobs are
+   today, GitHub then shows it as the latest release and the image tag `latest` moves to it.
+4. Check that the output of `release-npm` says "trusted publishing". Check that
+   `npm view alephgrid dist-tags` shows the new version under `next` and the old one under `latest`.
+   Run `npx alephgrid@next --version`.
+
+If it fails, correct the entry on npm and re-run the job from CircleCI. Do not re-run it with SSH:
+npm rejects the identity token of such a run. To go back, put `NPM_TOKEN` into the context again
+and re-run the job. Packages that are already published are skipped.
+
+### After it works
+
+1. Make sure that `NPM_TOKEN` is gone from the `release` context.
+2. Revoke the token on npm.
+3. On npm, in the settings of each package, turn off publishing with tokens.
+
+CircleCI cannot give npm a provenance statement, so the packages have none.
+
+The job installs its own npm, because the one that comes with Node 22 is too old. The version is
+pinned in `release-npm` in `.circleci/config.yml`. Change it in its own pull request.
 
 ## Once: who can release
 
@@ -122,7 +189,7 @@ mistakes; it is read from the tag, so it does not replace the settings.
 5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64, and
-   the npm packages are published (the platform packages first; then the job waits, up to 15
+   the npm packages are published (see [npm: trusted publishing](#npm-trusted-publishing); the platform packages first; then the job waits, up to 15
    minutes, until npm serves all of them; then `alephgrid`; already published versions are
    skipped, so the step can be re-run), and the four wheels are
    uploaded to PyPI (a wheel already there with the same bytes is skipped; any other file under
