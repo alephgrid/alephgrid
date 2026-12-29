@@ -9,12 +9,17 @@ Run from the repository root: `python3 tools/test_gate.py`. It fails when
 * a suite a tier depends on (authorization, protocol, reconnect, crash recovery,
   install/restore, browser journeys, property and fuzz targets) is missing or has no tests;
 * a test command in .circleci/config.yml is made to pass regardless (`|| true`, `|| :`,
-  `; true`, `|| exit 0`);
+  `; true`, `|| exit 0`), or a job, step or workflow is run again by CircleCI when it fails
+  (`max_auto_reruns`);
 * the Rust test runner is told to retry: any `retries` but 0 in .config/nextest.toml, or
   `--retries` or `NEXTEST_RETRIES` in .circleci/config.yml. A `default-filter` in
   .config/nextest.toml is refused too: it would leave tests out quietly;
-* a browser test command in .circleci/config.yml passes without tests, or picks tests by title or
-  by an earlier failure (`--pass-with-no-tests`, `--grep`, `--last-failed` and the like).
+* a browser test command in .circleci/config.yml has any option but `--reporter`: others pick tests
+  (`-g`, `--project`, `--last-failed`), pass without tests, take another configuration (`-c`) or
+  overlook differences (`--ignore-snapshots`, `--update-snapshots`);
+* web/playwright.config.ts picks tests by title or overlooks differences (`grep`, `grepInvert`,
+  `ignoreSnapshots`, `updateSnapshots`). Which files it takes is compared in tools/e2e_shares.py;
+* a `filter` leaves Rust tests out in .circleci/config.yml, but for the engine's own in `pr-server`.
 
 Standard library only, so it runs in any CI job.
 """
@@ -107,6 +112,8 @@ def check_playwright(rows):
         for i, line in enumerate(path.read_text().splitlines()):
             if ONLY.search(line):
                 problems.append(f"{rel(path)}:{i + 1}: a focused test (.only) runs nothing else")
+            if re.search(r"\bconfigure\(.*\bretries\s*:(?!\s*0\b)", line):
+                problems.append(f"{rel(path)}:{i + 1}: a failing test is not retried; fix or quarantine it")
             m = SKIP.search(line)
             if not m:
                 continue
@@ -115,8 +122,10 @@ def check_playwright(rows):
             if not find(rows, rel(path), reason):
                 problems.append(f"{rel(path)}:{i + 1}: test.{m.group(1)} ({reason!r}) is not listed in docs/TEST_STRATEGY.md")
     config = (ROOT / "web/playwright.config.ts").read_text()
-    if re.search(r"^\s*retries\s*:\s*[1-9]", config, re.M):
+    if re.search(r"\bretries\s*:(?!\s*0\b)", config):
         problems.append("web/playwright.config.ts retries failing tests; fix or quarantine them instead")
+    for key in re.findall(r"\b(grep|grepInvert|ignoreSnapshots|updateSnapshots)\b", config):
+        problems.append(f"web/playwright.config.ts: {key} leaves tests or differences out quietly")
 
 
 def check_required():
@@ -129,11 +138,12 @@ def check_required():
                 problems.append(f"{what}: {p} holds no tests")
 
 
-FORGIVING = re.compile(r"\|\|\s*(true|:|exit 0)\b|;\s*true\s*$")
+FORGIVING = re.compile(r"\|\|\s*(true\b|:(?!\w)|exit 0\b)|;\s*true\s*$")
 TEST_COMMAND = re.compile(r"cargo (test|clippy|build)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
                           r"e2e_shares\.py|circleci tests|licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
-RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b")
-PICKING = re.compile(r"--(pass-with-no-tests|grep|grep-invert|last-failed|only-changed|test-list|test-list-invert)\b")
+RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b|auto_rerun")
+BROWSER_TESTS = re.compile(r"playwright\s+test\b([^\"]*)")
+FILTER = re.compile(r"\bfilter[\"']?\s*:\s*(.*)")
 
 
 def commands(text):
@@ -158,8 +168,26 @@ def check_ci():
             problems.append(f".circleci/config.yml:{i}: a test command must fail the job: {line.strip()}")
         if RETRIES.search(line):
             problems.append(f".circleci/config.yml:{i}: a failing test is not retried; fix or quarantine it: {line.strip()}")
-        if "playwright test" in line and PICKING.search(line):
-            problems.append(f".circleci/config.yml:{i}: every browser test runs, and none found is a failure: {line.strip()}")
+        for more in BROWSER_TESTS.findall(line):
+            if not all(re.fullmatch(r"--reporter=[\w,]+", word) for word in more.split()):
+                problems.append(f".circleci/config.yml:{i}: every browser test runs, with no option but --reporter: {line.strip()}")
+    check_filter(config.read_text())
+
+
+def check_filter(text):
+    """rust-build has one parameter that leaves tests out. Only pr-server may set it, to one value."""
+    if not re.search(r"^      filter:\n        type: string\n        default: all\(\)\n", text, re.M):
+        problems.append(".circleci/config.yml: the parameter filter of rust-build must be a string with the default all()")
+    section = name = ""
+    for i, line in commands(text):
+        if m := re.match(r"(\w[\w-]*):", line):
+            section, name = m.group(1), ""
+        elif m := re.match(r"  (\w[\w-]*):", line):
+            name = m.group(1)
+        m = FILTER.search(line)
+        if m and (section, name, m.group(1).strip()) not in {("jobs", "rust-build", ""),
+                                                             ("workflows", "pr-server", "not package(alephgrid-core)")}:
+            problems.append(f".circleci/config.yml:{i}: only pr-server leaves Rust tests out, and only the engine's own: {line.strip()}")
 
 
 def check_nextest():
