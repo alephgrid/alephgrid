@@ -1697,17 +1697,16 @@ fn has_note(b: &Book) -> bool {
     notes(&b.t.wb).iter().any(|(key, _)| key == "shown_rows")
 }
 
-/// A file without the note may hold totals of rows that are gone as it is opened: every formula
-/// that reads a filtered Table by address waits, once.
+/// A file without the note may hold totals of rows that are gone as it is opened, and totals that
+/// were saved wrong: every formula over a Table waits, by address or by name, once.
 #[test]
-fn a_file_of_an_earlier_version_has_its_totals_worked_out_at_the_first_open() {
+fn a_file_of_an_earlier_version_has_every_total_worked_out_at_the_first_open() {
     let mut b = Book::with_formulas(ROWS);
     b.show(kind("b"));
     b.set(1, "kind", "c");
     without_note(&b);
     b.rebuild(Rebuilt::Opened);
-    // All but the two that read whole columns by name.
-    assert_eq!(b.t.wb.waiting_cells(), FORMULAS.len() - 2);
+    assert_eq!(b.t.wb.waiting_cells(), FORMULAS.len());
     settle(&mut b.t);
     b.check("worked out");
     assert!(has_note(&b));
@@ -1718,15 +1717,21 @@ fn a_file_of_an_earlier_version_has_its_totals_worked_out_at_the_first_open() {
     b.check("opened again");
 }
 
-/// Without a filter there is nothing to doubt: only the note is written.
+/// The same without a filter: the totals may have been saved wrong.
 #[test]
-fn a_file_of_an_earlier_version_without_a_filter_gets_only_the_note() {
+fn a_file_of_an_earlier_version_without_a_filter_has_every_total_worked_out_once() {
     let mut b = Book::with_formulas(ROWS);
-    let before = notes(&b.t.wb);
     without_note(&b);
     b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), FORMULAS.len());
+    settle(&mut b.t);
+    b.check("worked out");
+    assert!(has_note(&b));
+    let settled = notes(&b.t.wb);
+    b.rebuild(Rebuilt::Opened);
     assert_eq!(b.t.wb.waiting_cells(), 0);
-    assert_eq!(notes(&b.t.wb), before);
+    assert_eq!(notes(&b.t.wb), settled);
+    b.check("opened again");
 }
 
 /// The marking fails: the file opens, and the next change marks them.
@@ -1876,4 +1881,66 @@ fn totals_that_cannot_be_marked_in_the_file_are_shown_as_out_of_date() {
     settle(&mut b.t);
     assert_eq!(marked(&b), [false, false]);
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[80.0], "after the next change");
+}
+
+/// Save a wrong total for a cell of [`COLUMN`] or another, as an earlier version left it.
+fn save_wrong(t: &mut TempWb, column: u32, row: u32, value: f64) {
+    let slot = t.wb.sheets().slot_cells().into_iter().find(|p| (p.cell.row, p.cell.column) == (row + 1, column + 1)).unwrap().slot;
+    let wrong = crate::table_formula::CellValue::Number(value);
+    crate::storage::set_table_cell_value(&t.wb.conn, slot, &wrong).unwrap();
+    t.wb.sheets().set_slot_values(&[(slot, wrong)], &[]).unwrap();
+    t.wb.save_sheets().unwrap();
+}
+
+/// Open the file as one of an earlier version: all `wants` wait, and are right once worked out.
+/// The next open writes nothing and has nothing to work out.
+fn first_open_repairs(t: &mut TempWb, sheet: u32, column: u32, wants: &[f64]) {
+    assert_eq!(t.wb.conn.execute("DELETE FROM _rf_meta WHERE key = 'shown_rows'", []).unwrap(), 1);
+    t.reopen();
+    assert!(numbers_shown(t, sheet, column, wants.len()).iter().all(|(_, waits)| *waits), "every total is out of date");
+    settle(t);
+    for (row, ((got, waits), want)) in numbers_shown(t, sheet, column, wants.len()).into_iter().zip(wants).enumerate() {
+        assert!(same(got, *want) && !waits, "row {row}: {got:?}, right is {want}");
+    }
+    let before = notes(&t.wb);
+    assert!(before.iter().any(|(key, _)| key == "shown_rows"));
+    t.reopen();
+    assert_eq!(t.wb.waiting_cells(), 0);
+    assert_eq!(notes(&t.wb), before);
+    assert!(numbers_shown(t, sheet, column, wants.len()).iter().zip(wants).all(|((got, _), want)| same(*got, *want)));
+}
+
+/// A total an earlier version saved wrong (#285), over a Table without a filter or a sort.
+#[test]
+fn a_wrong_total_saved_by_an_earlier_version_is_put_right() {
+    let mut b = Book::new("SELECT * FROM (VALUES ('a', 1000.5::DOUBLE), ('b', 200.06), ('c', 34.0), ('d', 50.0)) v(kind, amount)");
+    b.enter(&["=SUM(sales[amount])", "=SUM(B2:B50)"]);
+    for row in 0..2 {
+        save_wrong(&mut b.t, COLUMN, row, 1285.0);
+    }
+    assert_eq!(b.text(0), "1285");
+    first_open_repairs(&mut b.t, b.sheet, COLUMN, &[1284.56, 1284.56]);
+}
+
+/// The same for a column that looks up another Table, by name (#286).
+#[test]
+fn a_wrong_total_of_a_looked_up_column_saved_by_an_earlier_version_is_put_right() {
+    let (mut t, sheet) = three_tables(&["=SUM(orders[ctotal])", "=SUM(orders[twice])"], None);
+    save_wrong(&mut t, 12, 0, 344.0);
+    first_open_repairs(&mut t, sheet, 12, &[334.0, 668.0]);
+}
+
+/// A file of an earlier version without a formula over any Table gets only the note.
+#[test]
+fn a_file_of_an_earlier_version_without_a_formula_over_a_table_gets_only_the_note() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=1+2"]);
+    b.show(kind("b"));
+    b.set(1, "kind", "c");
+    let before = notes(&b.t.wb);
+    without_note(&b);
+    b.rebuild(Rebuilt::Opened);
+    assert_eq!(b.t.wb.waiting_cells(), 0);
+    assert_eq!(notes(&b.t.wb), before);
+    assert_eq!(b.text(0), "3");
 }
