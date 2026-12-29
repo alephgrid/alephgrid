@@ -1,0 +1,461 @@
+//! Reads of sheet cells that wait for a new result (issues #291 and #292). A read gives the new
+//! value, or it names the cell as waiting; it never passes the earlier value off as the current
+//! one. How the cells are kept waiting, and what counts as naming them, is in
+//! `common/waiting.rs`. Expected values are worked out by hand from the data each test creates.
+
+mod common;
+#[path = "common/waiting.rs"]
+mod waiting;
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use alephgrid_server::sched::Ticket;
+use common::*;
+use serde_json::{json, Value};
+use waiting::*;
+
+/// An agent's connection to `/mcp`.
+struct Mcp {
+    url: String,
+    token: String,
+    http: reqwest::Client,
+    next: u64,
+}
+
+impl Mcp {
+    /// A tool's whole result, error or not.
+    async fn tool_value(&mut self, name: &str, args: Value) -> Value {
+        self.next += 1;
+        let body = json!({ "jsonrpc": "2.0", "id": self.next, "method": "tools/call", "params": { "name": name, "arguments": args } });
+        let r = self.http.post(&self.url).bearer_auth(&self.token).json(&body).send().await.unwrap();
+        let status = r.status().as_u16();
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(status, 200, "{name}: {v}");
+        v["result"].clone()
+    }
+
+    /// A tool's structured result; panics on a tool error.
+    async fn tool(&mut self, name: &str, args: Value) -> Value {
+        let v = self.tool_value(name, args).await;
+        assert_eq!(v["isError"], false, "{name}: {v}");
+        v["structuredContent"].clone()
+    }
+
+    /// A read made while cells wait (see `patient`). A read that became a job is followed to
+    /// its end.
+    async fn read(&mut self, held: &mut Option<Ticket>, name: &str, args: Value) -> Value {
+        let mut v = patient(held, self.tool(name, args)).await;
+        for _ in 0..1200 {
+            if v["status"] != "running" {
+                return v;
+            }
+            held.take();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            v = self.tool("job_status", json!({ "job": v["job"] })).await;
+        }
+        panic!("the read does not end: {v}");
+    }
+}
+
+/// A server that shows the proposal tools too.
+async fn governed(dir: &std::path::Path) -> TestServer {
+    TestServer::start_with(dir, |c| c.features = vec!["governance".into()]).await
+}
+
+async fn agent(server: &TestServer, wb: &str) -> Mcp {
+    let (status, created) = server.send(reqwest::Method::POST, "/api/agents", Some(json!({ "name": "Test agent", "workbooks": [wb], "days": 7 }))).await;
+    assert_eq!(status, 200, "{created}");
+    Mcp { url: server.url("/mcp"), token: created["secret"].as_str().unwrap().to_string(), http: server.http.clone(), next: 0 }
+}
+
+/// The sheets of a workbook these tests read.
+struct Places {
+    /// The sheet `Report`: its index.
+    report: u64,
+    /// The sheet the Table `sales` is on: its index and name.
+    sales: u64,
+    sales_name: String,
+    /// The view of `sales` that everyone shares.
+    view: u64,
+}
+
+async fn places(ws: &mut Ws) -> Places {
+    let sheets = ws.ok("sheets", json!({})).await;
+    let sheets = sheets.as_array().unwrap();
+    let report = sheets.iter().find(|s| s["name"] == "Report").expect("the sheet Report");
+    let (sales, table) = sheets
+        .iter()
+        .find_map(|s| s["tables"].as_array().into_iter().flatten().find(|t| t["name"] == "sales").map(|t| (s, t)))
+        .expect("the Table sales is on a sheet");
+    Places { report: report["index"].as_u64().unwrap(), sales: sales["index"].as_u64().unwrap(), sales_name: sales["name"].as_str().unwrap().to_string(), view: table["view_id"].as_u64().unwrap() }
+}
+
+/// `sales` has 1,000 records: `id` from 0, and `amount`, whose largest value is 96. Beside it, in
+/// D2, is its largest amount. `Report` holds:
+///
+/// ```text
+///       A         B                          C    D
+///   1   Largest   =MAX(sales[amount])  96         9
+///   2   Plain     7                               =D1+1  10
+///   3             =B1*2               192
+///   4             =B2*3                21
+/// ```
+///
+/// B1, B3 and D2 beside the Table wait after a change of an amount. Nothing else does.
+async fn fill(ws: &mut Ws) -> Places {
+    ws.ok("create_table_from_query", json!({ "name": "sales", "sql": "SELECT i AS id, (i % 97)::DOUBLE AS amount FROM range(1000) r(i)" })).await;
+    ws.ok("sheet_create", json!({ "name": "Report" })).await;
+    let p = places(ws).await;
+    let cell = |row: u32, column: u32, value: &str| json!({ "row": row, "column": column, "value": value });
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [
+        cell(0, 0, "Largest"), cell(0, 1, "=MAX(sales[amount])"), cell(1, 0, "Plain"), cell(1, 1, "7"),
+        cell(2, 1, "=B1*2"), cell(3, 1, "=B2*3"), cell(0, 3, "9"), cell(1, 3, "=D1+1")] })).await;
+    ws.ok("sheet_set", json!({ "sheet": p.sales, "inputs": [cell(1, 3, "=MAX(sales[amount])")] })).await;
+    settled(ws, p.report).await;
+    settled(ws, p.sales).await;
+    p
+}
+
+/// A workbook as `fill` makes it, a person's connection to it and an agent's.
+async fn start(server: &TestServer) -> (String, Ws, Places, Mcp) {
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let mcp = agent(server, &wb).await;
+    (wb, ws, p, mcp)
+}
+
+/// The largest amount becomes 500, and the results that follow from it are held back.
+async fn largest_becomes_500(server: &TestServer, wb: &str, ws: &mut Ws, p: &Places) -> Option<Ticket> {
+    let ticket = change_and_hold(server, wb, p.view, "amount", "500", true).await;
+    assert_eq!(stale(ws, p.report, 10, 10).await, BTreeSet::from([(0, 1), (2, 1)]), "B1 and B3 of Report wait");
+    assert_eq!(stale(ws, p.sales, 10, 10).await, BTreeSet::from([(1, 3)]), "D2 beside the Table waits");
+    Some(ticket)
+}
+
+/// The cells of `Report` that change with the largest amount, once it is 500.
+const NEW: [((u32, u32), &str); 4] = [((0, 1), "500"), ((1, 1), "7"), ((2, 1), "1000"), ((3, 1), "21")];
+
+/// The receipts of agent reads in this workbook, oldest first.
+fn read_receipts(server: &TestServer, wb: &str) -> Vec<Value> {
+    alephgrid_server::governance::ledger::entries(&server.state.auth.store, 0, 10_000)
+        .unwrap()
+        .iter()
+        .filter(|r| r.kind == "read" && r.workbook.as_deref() == Some(wb))
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect()
+}
+
+/// An answer without what differs between two reads of the same cells.
+fn lasting(answer: &Value) -> Value {
+    let mut v = answer.clone();
+    let o = v.as_object_mut().unwrap();
+    o.remove("handle");
+    o.remove("premise");
+    if let Some(r) = o.get_mut("receipt").and_then(Value::as_object_mut) {
+        for k in ["handle", "premise", "revision", "created_ms", "expires_ms"] {
+            assert!(r.remove(k).is_some(), "a receipt has {k}");
+        }
+    }
+    v
+}
+
+fn keys(v: &Value) -> Vec<&str> {
+    let mut k: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    k.sort_unstable();
+    k
+}
+
+// ------------------------------------------------------------------ #292: what an agent reads
+
+/// The case of the issue, with the server's own limits: one record of a large Table changes, and
+/// more formulas read it than are adjusted at once. The rest keep their earlier value for a while.
+/// Which formulas those are is not fixed, so every cell is checked.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_reads_no_earlier_value_as_exact_beside_many_formulas() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let wb = server.create_workbook("Many").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "sales", "sql": "SELECT i AS n, 1 AS amount FROM range(40000) r(i)" })).await;
+    ws.ok("sheet_create", json!({ "name": "Report" })).await;
+    let p = places(&mut ws).await;
+    // 200 formulas in A1:D50. The one with limit K adds up the amounts of n = 0 to K: K + 1.
+    let limit = |row: u32, column: u32| 1000 + row * 4 + column;
+    let places: Vec<(u32, u32)> = (0..50).flat_map(|r| (0..4).map(move |c| (r, c))).collect();
+    let inputs: Vec<Value> = places.iter().map(|(r, c)| json!({ "row": r, "column": c, "value": format!("=SUMIFS(sales[amount],sales[n],\"<={}\")", limit(*r, *c)) })).collect();
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": inputs })).await;
+    settled(&mut ws, p.report).await;
+    let mut mcp = agent(&server, &wb).await;
+    let args = json!({ "workbook": wb, "sheet": "Report", "range": "A1:D50" });
+    let before = mcp.tool("read_sheet", args.clone()).await;
+    assert_eq!((&before["rows"][0][0], &before["rows"][49][3], &before["exact"]), (&json!("1001"), &json!("1200"), &json!(true)), "{before}");
+
+    // The amount of n = 0 goes from 1 to 1001: every sum grows by 1000.
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "1001", false).await);
+    assert!(!stale(&mut ws, p.report, 50, 4).await.is_empty(), "some of the 200 formulas wait");
+    let answer = mcp.read(&mut held, "read_sheet", args).await;
+    let new: Vec<((u32, u32), String)> = places.iter().map(|(r, c)| ((*r, *c), (limit(*r, *c) + 1001).to_string())).collect();
+    let right: Vec<((u32, u32), &str)> = new.iter().map(|(at, v)| (*at, v.as_str())).collect();
+    agent_was_told("read_sheet", &answer, (0, 0), &right);
+    drop(held);
+    server.stop().await;
+}
+
+/// B3 reads no Table. It is worked out from B1, so it waits with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_told_which_cells_wait_and_which_follow_from_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    agent_was_told("read_sheet", &answer, (0, 0), &NEW);
+    // B2 and B4 do not depend on the Table: to call them waiting would be wrong as well.
+    let waiting = named(&answer);
+    assert!(!waiting.contains(&(1, 1)) && !waiting.contains(&(3, 1)), "only cells that wait are named: {answer}");
+
+    // Once the results are there the same read is exact again.
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    let after = mcp.tool("read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    assert_eq!(after["rows"], json!([["Largest", "500"], ["Plain", "7"], [null, "1000"], [null, "21"]]));
+    assert_eq!((&after["exact"], named(&after).len()), (&json!(true), 0), "{after}");
+    server.stop().await;
+}
+
+/// A range that does not start at A1: the cells are named by their place in the sheet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_asks_for_one_waiting_cell_is_told_about_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "B3:B3" })).await;
+    agent_was_told("read_sheet", &answer, (2, 1), &[((2, 1), "1000")]);
+    drop(held);
+    server.stop().await;
+}
+
+/// A formula entered now has no earlier value: its cell reads as empty while it waits. An agent
+/// must not take it for an empty cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_formula_without_a_first_result_is_not_read_as_an_empty_cell() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let h = server.state.controller.handle(&wb).unwrap();
+    let report = p.report as u32;
+    h.with_engine(move |wb| wb.set_sheet_cells(report, &[alephgrid_core::SheetInput { row: 5, column: 1, value: "=MAX(sales[id])".into(), base: None }])).unwrap();
+    drop(h);
+    assert!(stale(&mut ws, p.report, 10, 10).await.contains(&(5, 1)), "B6 waits for its first result");
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "A6:B6" })).await;
+    agent_was_told("read_sheet", &answer, (5, 0), &[((5, 1), "999")]);
+    drop(held);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_range_names_waiting_cells_or_gives_their_new_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_range", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    agent_was_told("read_range", &answer, (0, 0), &NEW);
+    drop(held);
+    server.stop().await;
+}
+
+/// One answer with a record's new amount and, two columns on, the earlier largest amount would
+/// contradict itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_range_across_a_tables_edge_names_the_waiting_cell_beside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_range", json!({ "workbook": wb, "sheet": p.sales_name, "range": "A1:D3" })).await;
+    assert_eq!(answer["rows"][1][1].as_f64(), Some(500.0), "the record itself is current: {answer}");
+    agent_was_told("read_range", &answer, (0, 0), &[((1, 3), "500")]);
+    drop(held);
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ #292: receipts and evidence
+
+/// Whether a record says in any way that what was read was not final: it names a cell as
+/// waiting, or it says `"exact": false`. The spelling is a choice of these tests.
+fn owns_up(record: &Value) -> bool {
+    fn inexact(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => o.get("exact") == Some(&json!(false)) || o.values().any(inexact),
+            Value::Array(a) => a.iter().any(inexact),
+            _ => false,
+        }
+    }
+    !named(record).is_empty() || inexact(record)
+}
+
+/// The pages of a pinned read come later, without the first answer beside them. They must carry
+/// the mark themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_of_a_read_that_met_waiting_cells_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    let page = mcp.read(&mut held, "fetch_result", json!({ "handle": answer["handle"] })).await;
+    let right = page["rows"][0][1] == "500" && page["rows"][2][1] == "1000";
+    assert!(right || owns_up(&page) || owns_up(&page["receipt"]), "the page holds earlier values and says nothing: {page}");
+    drop(held);
+    server.stop().await;
+}
+
+/// The receipt in the ledger is what is left of a read for good. It must not stand for a value
+/// that was not final as if it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receipt_of_a_read_that_met_waiting_cells_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+    let receipt = read_receipts(&server, &wb).pop().expect("a read writes a receipt");
+    assert_eq!(receipt["handle"], answer["handle"], "the receipt of this read: {receipt}");
+    let right = answer["rows"][0][1] == "500" && answer["rows"][2][1] == "1000";
+    assert!(right || owns_up(&receipt), "the read gave earlier values and its receipt says nothing: {receipt}");
+    drop(held);
+    server.stop().await;
+}
+
+/// What an agent read is the evidence of what it proposes. An earlier value is no evidence that
+/// holds: once the new one is there, the proposal is refused, or it does not rest on that read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_does_not_rest_on_an_earlier_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "B1:B1", "run": "task-w" })).await;
+    let right = answer["rows"][0][0] == "500";
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    let out = mcp.tool_value("propose_sql_change", json!({ "workbook": wb, "sql": "UPDATE sales SET amount = 1 WHERE id = 5", "title": "Lower one amount", "run": "task-w" })).await;
+    let v = &out["structuredContent"];
+    if right {
+        assert_eq!(out["isError"], false, "the agent read the new value, and nothing changed since: {out}");
+    } else if out["isError"] == true {
+        assert!(v["error"].as_str().unwrap().contains("evidence"), "{out}");
+    } else {
+        let holds = v["premises"].as_array().into_iter().flatten().any(|p| p["check"]["status"] == "holds");
+        assert!(!holds, "the proposal rests on a value that was not final: {out}");
+    }
+    server.stop().await;
+}
+
+// Open questions about changes that follow such a read. Governance has no rule for them today,
+// and the issues give none, so no test decides them.
+//
+// 1. Does a direct change (`write_cells`) by an agent that has just read a waiting cell apply at
+//    once, or does it wait for a person? Today only text that was read makes a change wait
+//    (`governance/direct.rs`); the evidence of a run is not looked at.
+//
+//     let answer = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "B1:B1", "run": "task-d" })).await;
+//     drop(held.take());
+//     let step = mcp.tool("write_cells", json!({ "workbook": wb, "sheet": "Report", "start": "F1", "values": [[96]], "run": "task-d" })).await;
+//     // Applied, applied with a note in the step, or waiting for a person?
+//
+// 2. What does `verify_result` say about such a read? While the cells wait it computes the same
+//    earlier value again and says `"verified": true`. After the results arrived it says
+//    "different", at the same revision.
+//
+//     let v = mcp.tool("verify_result", json!({ "handle": answer["handle"] })).await;
+//     // `verified: true`, or `false` with a reason of its own ("waiting")?
+//
+// 3. Is a `read_range` of sheet cells evidence that is read again before a change? Today only
+//    `read_sheet` is (`governance/premises.rs`), so the test above would fail with `read_range`.
+
+// ------------------------------------------------------------------ what stays as it is
+
+/// With nothing waiting, an answer and its receipts have the fields and values they had before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_with_nothing_waiting_is_answered_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let shown = ws.ok("sheet_fetch", json!({ "sheet": p.report, "row_start": 0, "row_count": 4, "column_count": 2 })).await;
+    let formula = |row: usize| shown["rows"][row][1][2].clone();
+    let formulas = json!([{ "cell": "B1", "formula": formula(0) }, { "cell": "B3", "formula": formula(2) }, { "cell": "B4", "formula": formula(3) }]);
+    let columns = json!([{ "name": "A", "type": "shown text" }, { "name": "B", "type": "shown text" }]);
+    let rows = json!([["Largest", "96"], ["Plain", "7"], [null, "192"], [null, "21"]]);
+    for (tool, kind, details) in [("read_sheet", "sheet", json!({ "formulas": formulas })), ("read_range", "range", json!({ "formulas": formulas, "first_row": 1 }))] {
+        let answer = mcp.tool(tool, json!({ "workbook": wb, "sheet": "Report", "range": "A1:B4" })).await;
+        assert_eq!(keys(&answer), ["columns", "details", "exact", "handle", "premise", "receipt", "rows", "rows_in_result", "rows_shown", "truncated"], "{tool}");
+        assert_eq!((&answer["columns"], &answer["rows"], &answer["details"]), (&columns, &rows, &details), "{tool}");
+        assert_eq!((&answer["exact"], &answer["truncated"], &answer["rows_shown"], &answer["rows_in_result"]), (&json!(true), &json!(false), &json!(4), &json!(4)), "{tool}");
+
+        let receipt = &answer["receipt"];
+        assert_eq!(
+            keys(receipt),
+            ["created_ms", "engine", "expires_ms", "handle", "policy", "premise", "request", "request_sha256", "result_sha256", "revision", "rows", "sources", "truncated", "workbook"],
+            "{tool}"
+        );
+        assert_eq!(receipt["request"], json!({ "kind": kind, "workbook": wb, "sheet": "Report", "range": "A1:B4" }));
+        assert_eq!((&receipt["rows"], &receipt["truncated"], &receipt["sources"]), (&json!(4), &json!(false), &json!([{ "sheet": "Report" }])));
+
+        let kept = read_receipts(&server, &wb).pop().expect("a read writes a receipt");
+        assert_eq!(keys(&kept), ["connection", "handle", "on_behalf_of", "read_leaf", "replay", "request_sha256", "result_sha256", "revision", "rows", "run", "sources"], "{tool}");
+        for k in ["handle", "request_sha256", "result_sha256", "revision", "rows", "sources"] {
+            assert_eq!(kept[k], receipt[k], "{tool}: {k}");
+        }
+        assert_eq!(keys(&kept["read_leaf"]), ["hash", "seq", "tables"], "{tool}");
+
+        let page = mcp.tool("fetch_result", json!({ "handle": answer["handle"] })).await;
+        assert_eq!(keys(&page), ["columns", "more", "offset", "receipt", "rows", "rows_in_result", "truncated"], "{tool}");
+        assert_eq!((&page["rows"], &page["receipt"]), (&rows, receipt), "{tool}");
+        let v = mcp.tool("verify_result", json!({ "handle": answer["handle"] })).await;
+        assert_eq!(v["verified"], true, "{tool}: {v}");
+    }
+    server.stop().await;
+}
+
+/// `exact` keeps its first meaning too: a result that was cut short is not exact, waiting or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_was_cut_short_is_still_not_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, _ws, _p, mut mcp) = start(&server).await;
+    let page = mcp.tool("preview_table", json!({ "workbook": wb, "table": "sales", "limit": 10 })).await;
+    assert_eq!((&page["truncated"], &page["exact"], &page["total_rows"]), (&json!(true), &json!(false), &json!(1000)), "{page}");
+    let all = mcp.tool("preview_table", json!({ "workbook": wb, "table": "sales", "filters": [{ "column": "id", "op": "gte", "value": 995 }], "limit": 10 })).await;
+    assert_eq!((&all["truncated"], &all["exact"], &all["total_rows"]), (&json!(false), &json!(true), &json!(5)), "{all}");
+    server.stop().await;
+}
+
+/// Cells that wait elsewhere on the sheet are none of this read's business: left of the range,
+/// above it or below it.
+#[tokio::test(flavor = "multi_thread")]
+async fn waiting_cells_outside_the_range_leave_a_read_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    // D1:D4 has B1 and B3 to its left, B2 lies between them, B4 below them, A1:A4 beside them.
+    let asked: Vec<(&str, Value)> = ["read_sheet", "read_range"].into_iter().flat_map(|t| ["D1:D4", "B2:B2", "B4:B4", "A1:A4"].map(|r| (t, json!({ "workbook": wb, "sheet": "Report", "range": r })))).collect();
+    let mut before = Vec::new();
+    for (tool, args) in &asked {
+        before.push(mcp.tool(tool, args.clone()).await);
+    }
+    assert_eq!(before[0]["rows"], json!([["9"], ["10"], [null], [null]]));
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for ((tool, args), before) in asked.iter().zip(&before) {
+        let now = mcp.read(&mut held, tool, args.clone()).await;
+        assert_eq!(now["exact"], true, "{tool} {args}: {now}");
+        assert_eq!(lasting(&now), lasting(before), "{tool} {args}");
+    }
+    drop(held);
+    server.stop().await;
+}
