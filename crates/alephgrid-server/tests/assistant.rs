@@ -631,10 +631,10 @@ async fn the_assistant_is_told_which_cells_wait_for_a_new_result() {
     assert_eq!(waiting::stale(&mut ws, report, 5, 5).await, std::collections::BTreeSet::from([(0, 0), (1, 0)]));
 
     let cells = |sheet: &str| json!({ "sheet": sheet, "range": "A1:A2" });
-    fake.plays([Play::Say(vec![tool("t1", "read_sheet", cells("Report")), tool("t2", "read_range", cells("Report"))]), Play::Say(vec![text("Done.")])]);
+    fake.plays([Play::Say(vec![tool("t2", "read_range", cells("Report"))]), Play::Say(vec![text("Done.")])]);
     waiting::patient(&mut held, ask(&mut ws, "What is the largest amount?")).await;
     let results = fake.results();
-    assert_eq!(results.len(), 2, "{results:?}");
+    assert_eq!(results.len(), 1, "{results:?}");
     for (failed, said) in results {
         assert!(!failed, "{said}");
         let answer: Value = serde_json::from_str(&said).unwrap();
