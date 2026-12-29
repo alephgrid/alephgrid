@@ -502,3 +502,57 @@ fn replacing_in_every_sheet_is_one_step_for_all_of_them() {
     assert!(wb.undo_sheet_step(true).unwrap().changed);
     assert_eq!(both(&wb), ["text:007", "text:007"]);
 }
+
+// A waiting change, and a format that reads its value otherwise.
+
+/// What becomes of `value`, proposed for A1 with the format `before` and approved when it has the
+/// format `now`: the state of the change, and what the cell holds.
+fn waited(value: &str, before: &str, now: &str) -> (String, String) {
+    let mut wb = sheet(&[before]);
+    let op = agent_writes(value);
+    let effect = wb.preview_change("agent:a", &op, 5).unwrap();
+    let n = NewChangeset { op: &op, title: "values", rationale: "", proposer: "agent:a", run: None, taint: &[], supersedes: None, operation_id: None };
+    let id = wb.create_changeset(n, &effect).unwrap().id;
+    if now != before {
+        format(&mut wb, one(0), now);
+    }
+    let ran = wb.apply_changeset(&id, "a person").unwrap();
+    let state = wb.changeset(&id).unwrap().unwrap().state;
+    assert_eq!(ran.is_ok(), state == "applied", "{value}: {before}, then {now}");
+    (state, holds(&wb, 0))
+}
+
+/// What an earlier version measured for `26:24` in a cell of `[h]:mm` is what is measured for the
+/// text in a General cell.
+#[test]
+fn a_waiting_change_is_never_applied_with_another_value() {
+    let mut wrong = Vec::new();
+    for (value, before, now) in [
+        ("26:24", "[h]:mm", "general"), ("26:24", "[h]:mm", "0.00"), ("26:24", "[h]:mm", "hh:mm"), ("26:24", "[h]:mm", "@"),
+        ("26:24", "general", "[h]:mm"), ("26:24", "0.00", "[h]:mm"), ("26:24", "@", "[h]:mm"), ("100:00:00", "general", "[h]:mm:ss"),
+        ("4/1/27", "d/m/yy", "m/d/yy"), ("4/1/27", "m/d/yy", "d/m/yy"), ("4/1/27", "general", "d/m/yy"), ("4/1/27", "d/m/yy", "general"),
+        ("4/1/27", "d/m/yy", "@"), ("4/1/27", "@", "d/m/yy"),
+    ] {
+        let end = waited(value, before, now);
+        if end != ("stale".to_string(), String::new()) {
+            wrong.push(format!("{value}: {before}, then {now}: {end:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_waiting_change_is_applied_when_its_value_is_read_alike() {
+    let mut wrong = Vec::new();
+    for (value, before, now, holds) in [
+        ("26:24", "[h]:mm", "[h]:mm", "#1.1"), ("26:24", "[h]:mm", "[hh]:mm", "#1.1"), ("26:24", "general", "0.00", "text:26:24"), ("26:24", "general", "@", "text:26:24"),
+        ("4/1/27", "d/m/yy", "d/m/yy", "#46391"), ("4/1/27", "general", "m/d/yy", "#46478"), ("7", "general", "0.00", "#7"), ("007", "0", "general", "#7"),
+        ("14:30", "general", "hh:mm", "#0.6041666666666666"), ("=1+1", "general", "[h]:mm", "#2"), ("TRUE", "general", "0.00", "true"),
+    ] {
+        let end = waited(value, before, now);
+        if end != ("applied".to_string(), holds.to_string()) {
+            wrong.push(format!("{value}: {before}, then {now}: {end:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

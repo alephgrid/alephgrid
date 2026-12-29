@@ -23,6 +23,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - A number that an agent writes into such a cell is text too.
   - A change by an agent that has waited since before this version, and puts such values into cells with the
     format Text, is not applied. It has to be proposed again.
+  - A waiting change by an agent is no longer applied with another value when the format of its cell has
+    changed since. This holds for every format: `26:24` proposed for a cell with `[h]:mm` that is General by
+    now, or `4/1/27` where the day comes first by now. It has to be proposed again. A value that both
+    formats read alike is still applied. Changes that have waited since before this version with a time over
+    24 hours, or a date in a day-first format, have to be proposed again too.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
   type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter

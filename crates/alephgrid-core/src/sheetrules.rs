@@ -343,7 +343,7 @@ enum Held {
 }
 
 /// The number that `text` makes when it is typed; `day_first` as the cell's date format has it.
-fn typed_number(text: &str, day_first: bool) -> Option<f64> {
+pub(crate) fn typed_number(text: &str, day_first: bool) -> Option<f64> {
     if let Some((time, _)) = crate::sheets::times::typed_time(text, day_first) {
         return Some(time);
     }

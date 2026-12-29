@@ -639,6 +639,16 @@ impl Workbook {
             .collect()
     }
 
+    /// The number in a cell whose editor shows `input`, when that text gives another one, or none,
+    /// in a cell without a format.
+    fn number_apart(&self, index: u32, row: u32, column: u32, input: &str) -> Result<Option<f64>> {
+        if input.is_empty() || input.starts_with(['=', '\'']) {
+            return Ok(None);
+        }
+        let plain = crate::sheetrules::typed_number(input, false);
+        Ok(self.sheets().held(index, row, column)?.number().filter(|n| plain.is_none_or(|p| (p - n).abs() > n.abs() * 1e-12)))
+    }
+
     /// Count what became of ordinary cells that held `before`.
     fn tally_cells(&self, index: u32, name: &str, at: &[(u32, u32)], before: &[(String, bool)], t: &mut Tally) -> Result<()> {
         let after = self.cells_now(index, at)?;
@@ -649,6 +659,11 @@ impl Workbook {
                 t.effect.sample(name, *r as u64, *c, was, now);
             }
             t.part(("cell", name, r, c, was, now))?;
+            // The editor does not always say what is in the cell: `26:24` is a text, or 1.1 where
+            // hours are counted, and `4/1/27` is one of two days.
+            if let Some(n) = self.number_apart(index, *r, *c, now)? {
+                t.part(("number", name, r, c, n.to_string()))?;
+            }
         }
         t.effect.place(name, around(at.iter().map(|(r, c)| (*r as u64, *c))));
         Ok(())
