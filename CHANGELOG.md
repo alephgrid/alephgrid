@@ -23,11 +23,12 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     `$5`, `1e3`, `4/1/27`, `31/12/27`, `14:30`, `26:24`, `TRUE`, `+4712345678`. Dates such as `4/1/27` counted
     on by days before, and times by minutes. Other text that ends in digits still counts on: `ID-007`, `ID-008`.
   - Dragging two or more such cells continues plain numbers with one constant step, as text: `1, 2` gives
-    `3, 4`, and `007, 008` gives `009, 010`. Everything else there repeats: pairs of dates or times,
-    percentages, money, and numbers without a constant step. Before, these counted on.
+    `3, 4`, and `007, 008` gives `009, 010`. Pairs of dates or times, percentages, money, and
+    numbers without a constant step repeat.
   - A rule now checks a pasted value as the paste writes it: a cell pasted as text is checked as text,
     `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
-    character of the text in a cell with the format Text, so that text has four characters. A rule by formula
+    character of the text in a cell with the format Text, so that text has four characters. Numbers that were
+    stored as text in the source are now refused by a paste where a rule wants a number. A rule by formula
     reads a typed `14:30` as a time too.
   - Pasting a table with its formats into cells with the format Text replaces that format, unless the table
     brings it along. So `007` becomes 7 there, and `14:30` a time. *Paste special*, *Values* keeps the
@@ -35,14 +36,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   - A number that an agent writes into such a cell is text too. One that it sends as a number, not as a text,
     is kept as it is usually written: `0.10` becomes `0.1`.
   - A number that was in the cell before it got the format Text becomes the text in its editor when it is
-    entered again, also without a change.
+    entered again.
   - A change by an agent that has waited since before this version, and puts such values into cells with the
     format Text, is not applied. It has to be proposed again.
   - A waiting change by an agent is no longer applied with another value when the format of its cell has
     changed since. This holds for every format: `26:24` proposed for a cell with `[h]:mm` that is General by
     now, or `4/1/27` where the day comes first by now. It has to be proposed again. A value that both
-    formats read alike is still applied. Changes that have waited since before this version with a time over
-    24 hours, or a date in a day-first format, have to be proposed again too.
+    formats read alike is still applied. Changes that have waited since before this version with a date or
+    time that its cell does not show in full, or a date in a day-first format, have to be proposed again too.
     A change that turns the text `26:24` into the time counts that cell, though both look the same.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
