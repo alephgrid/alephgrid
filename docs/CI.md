@@ -78,13 +78,16 @@ of its own, with minutes of its own (`entries.spec.ts:part-1-of-4`). `PARTS` in
 stand there**: each part starts its own server.
 
 A file without minutes never breaks a run. It counts with the median of all files, and the log names
-it. When a file is cut into another number of parts, its earlier minutes are spread over them.
+it. When a file is cut into another number of parts, its earlier minutes are spread over them. But a
+`minutes.json` that is missing or not valid stops every browser machine before any test.
 Firefox and WebKit have no minutes of their own yet, so they use those of Chromium.
 
 *To refresh the minutes:* do it when the machines drift apart, or after adding a slow file or changing
-`PARTS`. The log of `e2e-shares` prints the minutes of every machine. Its artifact `minutes.json`,
-from a green run, is the whole file with the minutes of that run. Put it in place of
-`web/e2e/minutes.json` and commit it. A nightly run also records Firefox and WebKit; a run of the
+`PARTS`. The log of the job `e2e-shares` prints the minutes of every machine. In a green run the
+job's *Artifacts* tab has a file `minutes.json`: the whole file, with the minutes of that run. Put it
+in place of `web/e2e/minutes.json` and commit it. It has two decimals, where the first version in the
+repository has one. A commit of this file alone gets the scope `web`, so `tools/ci.sh check` then runs
+the browser tests with the new split. A nightly run also records Firefox and WebKit; a run of the
 pr tier keeps what the file says about them. `python3 tools/e2e_shares.py split 6` prints the split
 for six machines.
 

@@ -67,7 +67,7 @@ def read_minutes():
     """{browser: {unit: minutes}}. A browser without times of its own uses those of Chromium."""
     try:
         data = json.loads(MINUTES.read_text())
-        ok = data["chromium"] and all(type(m) in (int, float) and 0 <= m < 1000 for units in data.values() for m in units.values())
+        ok = data["chromium"] and all(type(m) in (int, float) and 0 <= m <= 1000 for units in data.values() for m in units.values())
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
         sys.exit(f"{MINUTES} cannot be used: {e!r}")
     if not ok:
@@ -103,11 +103,15 @@ def split(weights, machines):
 
 def planned_split(browser, machines):
     known = read_minutes()
-    weights, new = weigh(units(spec_files()), known.get(browser) or known["chromium"])
+    files, minutes = spec_files(), known.get(browser) or known["chromium"]
+    weights, new = weigh(units(files), minutes)
     if not known.get(browser):
         print(f"no minutes for {browser} in {MINUTES.name}: split by those of chromium")
     for u in new:
         print(f"no minutes for {u} in {MINUTES.name}: taken as {weights[u]:.1f}")
+    gone = sorted({file_of(u) for u in minutes} - set(files))
+    if gone:
+        print(f"{MINUTES.name} has minutes for files that no longer exist, refresh the minutes: {' '.join(gone)}")
     shares, sums = split(weights, machines)
     print(f"minutes of tests to expect on each of {machines} machines: {', '.join(f'{s:.1f}' for s in sums)}")
     return shares
