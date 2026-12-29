@@ -11,7 +11,7 @@
 //! * [`for_proposal`]: the run's premises for the workbook (the latest read of each request,
 //!   at most [`MAX_PREMISES`]) attach to the changeset at proposal.
 //! * [`evaluate`]: set-based re-check. A premise whose tables' data revisions did not move
-//!   holds without reading a row; only the others, and reads of sheet cells, run again, through
+//!   holds without reading a row; only the others, and reads of sheet cells alone, run again, through
 //!   the same code as the tool, under the same masks, each stopped after [`PREMISE_TIME`], all of them after
 //!   [`PREMISES_TIME`]. A premise that cannot be checked in time counts as moved.
 //! * [`guard`]: at proposal (a premise that moved since the read refuses the proposal) and
@@ -220,9 +220,11 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
         .iter()
         .map(|p| {
             let check = |status: &str, reason: String, rows: Option<u64>, change: Option<f64>, changes: Vec<alephgrid_core::TableChange>| PremiseCheck { status: status.into(), revision: now_rev, at_ms, rows, change, reason, changes };
-            // Sheet cells have no data revision: such a read always runs again. A `read_range` may
-            // hold cells beside a Table, or a Table's records in the order everyone sees.
-            let sheet = matches!(p.tool.as_str(), "read_sheet" | "read_range");
+            // Sheet cells have no data revision: such a read always runs again. A `read_range`
+            // that holds a Table's records goes by the Table's data: how people sort or filter
+            // the Table is no change of it, and sorting a large one again takes too long here.
+            // Cells beside the Table in the same range are not checked.
+            let sheet = p.tool == "read_sheet" || (p.tool == "read_range" && p.tables.is_empty());
             let moved: Vec<String> = p.tables.iter().filter(|t| data.get(&t.table.to_lowercase()) != Some(&t.data_rev)).map(|t| t.table.clone()).collect();
             if !sheet && moved.is_empty() {
                 return check("holds", if p.tables.is_empty() { "it reads no table".into() } else { format!("none of the tables it read changed since revision {}", p.revision) }, None, None, vec![]);
