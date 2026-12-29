@@ -206,7 +206,8 @@ Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-d
   option you give changes only its own setting, or adds it if it is missing. `--backup-every off`
   and `--public-url ""` remove theirs. The script says which settings it changed. The unit file is
   written new, so give `--user` and `--prefix` again if you used them. Data and backup folders that
-  exist keep their owner and mode, and the script says so. The service is restarted.
+  exist keep their owner and mode, and the script says so. It warns when such a folder belongs to
+  another user than the service, and shows the command that gives it to the service. The service is restarted.
 - **macOS:** the settings are in the plist, which is written new from the options of this run. Give
   all your options again. The service is restarted.
 
@@ -217,7 +218,8 @@ people use that server, change the secrets that were in it. If the file does not
 other users can write to it, the script stops before it changes anything: somebody else could have
 chosen the folders in it. Read the file, correct what is not yours, then
 `sudo chown root:root /etc/alephgrid/alephgrid.env && sudo chmod 600 /etc/alephgrid/alephgrid.env`,
-and run the script again. Edit it with
+and run the script again. It stops too when the file is a link into a folder that others than root
+can change. Edit it with
 `sudoedit /etc/alephgrid/alephgrid.env`, one setting on each line, and restart the service.
 
 The script refuses a download whose SHA-256 does not match, or a binary that reports another

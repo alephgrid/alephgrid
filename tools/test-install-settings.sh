@@ -155,6 +155,19 @@ out=$(settings_owner=54321:0; settings_check "$f" 2>&1); ok "check: another owne
 ok "check: another owner says why" has "$out" "does not belong to root"
 chmod 666 "$tmp/real.env"
 out=$(settings_check "$tmp/link.env" 2>&1); ok "check: a link counts as the file behind it" same "$?" 1
+chmod 600 "$tmp/real.env"
+out=$(settings_check_link "$tmp/real.env" 2>&1); ok "check link: a file that is no link is fine" same "$?$out" 0
+mkdir "$tmp/behind"; printf 'A=1\n' > "$tmp/behind/b.env"; ln -s behind/b.env "$tmp/far.env"
+for m in 755 700; do
+  chmod $m "$tmp/behind"; out=$(settings_check_link "$tmp/far.env" 2>&1); ok "check link: folder mode $m is fine" same "$?$out" 0
+done
+for m in 775 757; do
+  chmod $m "$tmp/behind"; out=$(settings_check_link "$tmp/far.env" 2>&1); ok "check link: folder mode $m stops" same "$?" 1
+  ok "check link: folder mode $m says why" has "$out" "in $tmp/behind, and other users can write to that folder"
+done
+chmod 755 "$tmp/behind"
+out=$(settings_owner=54321:0; settings_check_link "$tmp/far.env" 2>&1); ok "check link: folder of another user stops" same "$?" 1
+ok "check link: folder of another user says why" has "$out" "that folder does not belong to root"
 
 defaults; port=9000; named=" ALEPHGRID_PORT"
 printf 'ALEPHGRID_DATA_DIR="/srv/my data"\r\nALEPHGRID_HOST=a\nALEPHGRID_HOST= 0.0.0.0 \nALEPHGRID_PORT=1\n#ALEPHGRID_PUBLIC_URL=no\n' > "$f"
@@ -194,6 +207,12 @@ install 9.0.0 --data-dir "$data" --public-url https://grid.example.com --dry-run
 ok "dry first install: works" same "$status" 0
 ok "dry first install: shows the file" has "$out" "| ALEPHGRID_PUBLIC_URL=https://grid.example.com"
 ok "dry first install: writes nothing" test ! -e "$root/etc/alephgrid"
+
+stub id '[ "$*" = -u ] && echo 1000; exit 0'
+install 9.0.0 --data-dir "$data" --dry-run
+ok "dry first install as an ordinary user: works" same "$status" 0
+ok "dry first install as an ordinary user: no sudo, so no password" hasnt "$out" "sudo was called"
+stub id 'echo 0'
 
 install 9.0.0 --data-dir "$data" --public-url https://grid.example.com
 ok "first install: works" same "$status" 0
@@ -262,11 +281,42 @@ refused "kept file others can write" 602 "$tmp/install.sh"
 refused "kept file others can write, dry run" 666 "$tmp/install.sh" --dry-run
 rm -f "$env"; cp -p "$tmp/env.good" "$env"
 
+# The same for a link into a folder that others can change, also when the file there is empty.
+mkdir "$tmp/shared"; chmod 777 "$tmp/shared"
+for what in kept empty; do
+  rm -f "$env"; : > "$tmp/shared/s.env"; [ $what = empty ] || cat "$tmp/env.bad" > "$tmp/shared/s.env"
+  chmod 600 "$tmp/shared/s.env"; ln -s "$tmp/shared/s.env" "$env"; : > "$tmp/calls"
+  install 9.0.0
+  ok "link into an open folder, $what: stops" same "$status" 1
+  ok "link into an open folder, $what: says why" has "$out" "other users can write to that folder"
+  ok "link into an open folder, $what: no step was taken" same "$(cat "$tmp/calls")$(ls "$tmp/shared")" s.env
+done
+chmod 755 "$tmp/shared"; cat "$tmp/env.good" > "$tmp/shared/s.env"
+install 9.0.1
+ok "link into a closed folder: works" same "$status" 0
+ok "link into a closed folder: stays a link" test -L "$env"
+
 # With kept settings, a folder that is missing is made as in a first install.
 : > "$tmp/calls"
 install 9.0.1 --backup-dir "$root/new-backups"
 ok "kept settings, a new folder: made for the service" has "$(cat "$tmp/calls")" "chown alephgrid: $root/new-backups"
+ok "kept settings, a new folder: no warning about it" hasnt "$out" "$root/new-backups belongs to"
 ok "kept settings, a new folder: mode" same "$(mode "$root/new-backups")" 750
+rm -f "$env"; cp -p "$tmp/env.good" "$env"
+
+# A kept folder of another user than the service: a warning, and the folder stays as it is.
+stub id 'case "$*" in "-u alephgrid") echo 54321 ;; *) echo 0 ;; esac'
+mkdir "$root/grid"; chmod 755 "$root/grid"; : > "$tmp/calls"
+install 9.0.1 --data-dir "$root/grid"
+ok "folder of another user: works" same "$status" 0
+ok "folder of another user: warns" has "$out" "WARNING: $root/grid belongs to user $(command id -u), not to alephgrid"
+ok "folder of another user: shows the command" has "$out" "sudo chown alephgrid: '$root/grid'"
+ok "folder of another user: reminds at the end" has "$out" "systemctl status alephgrid"
+ok "folder of another user: not changed" same "$(mode "$root/grid")$(grep chown "$tmp/calls")" 755
+stub id "case \"\$*\" in '-u alephgrid') echo $(command id -u) ;; *) echo 0 ;; esac"
+install 9.0.1 --data-dir "$root/grid"
+ok "folder of the service: no warning" hasnt "$out" "WARNING"
+stub id 'echo 0'
 rm -f "$env"; cp -p "$tmp/env.good" "$env"
 
 out=$(ALEPHGRID_INSTALL_FUNCTIONS_ONLY=1 "$shell" "$tmp/install.sh" --version 9.0.1 2>&1 >/dev/null); status=$?

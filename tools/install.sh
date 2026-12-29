@@ -130,6 +130,22 @@ settings_write() {
   return 1
 }
 
+# When FILE is a link, stop unless only root can change the folder of the file behind it. Whoever
+# owns that folder can swap the file after it was checked, or while a new one is written.
+settings_check_link() {
+  $sudo test -L "$1" || return 0
+  settings_to=$($sudo readlink -f "$1") && settings_dir=$(dirname "$settings_to") &&
+    settings_ls=$($sudo ls -lnd "$settings_dir") || die "$1 is a link, and the folder it leads to could not be read"
+  settings_mode=$(echo "$settings_ls" | cut -c1-10)
+  settings_uid=$(echo "$settings_ls" | awk '{ print $3 }')
+  settings_why=""
+  case "$settings_mode" in ?????w*|????????w*) settings_why="other users can write to that folder" ;; esac
+  [ "$settings_uid" = "${settings_owner%:*}" ] || settings_why="that folder does not belong to root"
+  [ -n "$settings_why" ] || return 0
+  die "$1 is not safe to use: it is a link to a file in $settings_dir, and $settings_why (it is $settings_mode, owner $settings_uid). Nothing was changed.
+    Read the file, correct what is not yours, and put it in the place of the link or in a folder that only root can change. Then run this script again."
+}
+
 # Stop when somebody other than root could have written FILE: root makes folders where it says and
 # lets the service write there. Read access for others is not a reason to stop; settings_close
 # takes that away.
@@ -325,8 +341,14 @@ if [ "$kind" = linux ] && [ $service -eq 1 ]; then
   elif [ -s "$settings" ] || { [ -d "$(dirname "$settings")" ] && [ ! -x "$(dirname "$settings")" ]; }; then keep=unreadable
   fi
 fi
+# Before anything in the file is used. A dry run looks without sudo, which could ask for a password.
+if [ "$kind" = linux ] && [ $service -eq 1 ] && [ $keep != unreadable ]; then
+  sudo_kept="$sudo"; [ $dry_run -eq 0 ] || sudo=""
+  settings_check_link "$settings"
+  [ $keep = no ] || settings_check "$settings"
+  sudo="$sudo_kept"
+fi
 if [ $keep = yes ]; then
-  settings_check "$settings"   # before anything in it is used
   settings_load "$settings" || die "could not read $settings"
   # A new --auth or --host must also fit the one that is kept.
   case "$named" in *ALEPHGRID_AUTH*|*ALEPHGRID_HOST*) check_auth ;; esac
@@ -411,10 +433,19 @@ if [ "$kind" = linux ]; then
     say "creating the system user $service_user"
     run $sudo useradd --system --home-dir "$data_dir" --no-create-home --shell /usr/sbin/nologin "$service_user"
   fi
+  folder_warned=""
+  service_uid=$(id -u "$service_user" 2>/dev/null) || service_uid=""   # a dry run made no user
   for folder in "$data_dir" "$backup_dir"; do
     # With kept settings, a folder that exists is the administrator's: it may be a shared mount.
     if [ $keep != no ] && { if [ $dry_run -eq 1 ]; then test -d "$folder"; else $sudo test -d "$folder"; fi; }; then
       say "${dry:-}left the owner and mode of $folder as they are ($service_user must be able to write there)"
+      if [ $dry_run -eq 1 ]; then folder_ls=$(ls -lnLd "$folder"); else folder_ls=$($sudo ls -lnLd "$folder"); fi
+      folder_uid=$(echo "$folder_ls" | awk '{ print $3 }')
+      if [ -n "$service_uid" ] && [ -n "$folder_uid" ] && [ "$folder_uid" != "$service_uid" ]; then
+        folder_warned=1
+        echo "WARNING: $folder belongs to user $folder_uid, not to $service_user. If $service_user cannot write there, the service does not work. To give it the folder:" >&2
+        echo "      sudo chown $service_user: '$folder'" >&2
+      fi
       continue
     fi
     run $sudo mkdir -p "$folder"
@@ -476,6 +507,7 @@ EOF
   # restart, not "enable --now": a service that is already running must load the new version.
   run $sudo systemctl restart alephgrid
   say "${dry:-}Alephgrid is running at $url"
+  [ -z "$folder_warned" ] || echo "    See the warning above about a folder of another user, and check: systemctl status alephgrid"
   if [ "$auth" = accounts ]; then
     echo "    First start: open $url/setup with the one-time code from:"
     echo "      sudo journalctl -u alephgrid | grep -i 'setup code'"
