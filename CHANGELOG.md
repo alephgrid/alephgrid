@@ -81,7 +81,9 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   pivot tables and formulas that go by it, and they follow when the column's language changes.
   Formulas and pivot tables that 0.6.0 saved are worked out again when the workbook is opened. Until
   then they are marked as out of date, and so stays a pivot table over more than a million rows
-  until someone refreshes it. Text that begins with a year of four digits is read as before (#163).
+  until someone refreshes it. This is done again each time 0.6.0 changed the file in between, so a
+  total by address over a Table with such a filter does not stay wrong as described above. Text that
+  begins with a year of four digits is read as before (#163).
 - **An offset in a filter counts.** `moment equals 2027-01-04T14:30:00+05:30` now means 09:00:00
   UTC. It no longer matches cells where an earlier version stored 14:30:00 without the offset
   (#163).
