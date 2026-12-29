@@ -7,12 +7,12 @@ in [CONTRIBUTING.md](../CONTRIBUTING.md) still apply.
 
 The tiers are those of [TEST_STRATEGY.md](TEST_STRATEGY.md#tiers). Every one fails on any
 failing test: nothing is retried or allowed to fail, and `tools/test_gate.py` (run in every
-tier) refuses unlisted skips and forgiving test commands.
+tier) refuses unlisted skips, forgiving test commands and retries.
 
 | Tier (workflow) | Started by | What it does |
 |---|---|---|
-| **pr** | `run_check = true` (`tools/ci.sh check`) | web type check and bundle; `cargo test --workspace` (protocol drift, authorization, reconnect, crash, backup/restore, disk-full on a tmpfs, property and fuzz targets at their per-change bounds); clippy with warnings as errors; licence notices up to date (`tools/licenses.py --check`); the test gate; the install script's settings tests (`tools/test-install-settings.sh`); browser journeys in Chromium |
-| **nightly** | the CircleCI schedule (below), or `run_nightly = true` (`tools/ci.sh nightly`; `run_full` still works) | everything in pr, plus browser journeys in Firefox and WebKit; the install check (`tools/release/smoke.sh` on the built binary: empty data directory, UI served, workbook created, CSV imported); 2,000-case property tests; fuzz targets up to 200,000 cases or 5 minutes each; every `alephgrid-server` test five times; targeted mutation testing (`tools/mutants.py`) |
+| **pr** (`pr`, `pr-server`, `pr-web`, `pr-docs`) | `run_check = true` (`tools/ci.sh check`), with a [scope](#scope) | in full, for the scope `all`: web type check and bundle; every Rust test of the workspace (protocol drift, authorization, reconnect, crash, backup/restore, disk-full on a tmpfs, property and fuzz targets at their per-change bounds); clippy with warnings as errors; licence notices up to date (`tools/licenses.py --check`); the test gate; the tests of the scope rule (`tools/test-ci-scope.sh`); the install script's settings tests (`tools/test-install-settings.sh`); browser journeys in Chromium |
+| **nightly** | the CircleCI schedule (below), or `run_nightly = true` (`tools/ci.sh nightly`; `run_full` still works) | everything in pr with the scope `all`, plus browser journeys in Firefox and WebKit; the install check (`tools/release/smoke.sh` on the built binary: empty data directory, UI served, workbook created, CSV imported); 2,000-case property tests; fuzz targets up to 200,000 cases or 5 minutes each; every `alephgrid-server` test five times; targeted mutation testing (`tools/mutants.py`) |
 | **release** | `run_release = true`, `release_version`, on a tag (`tools/ci.sh release vX.Y.Z`) | every nightly job on the tagged commit, then binaries, SBOMs and the artifact check (`tools/release/verify.sh`); the draft release waits for all of them, then (after approval) GitHub release, Docker image, npm and PyPI; see [RELEASING.md](RELEASING.md) |
 
 The nightly long runs are three jobs side by side, each well inside the job time limit:
@@ -21,18 +21,87 @@ printed in the log, scratch workbooks on a RAM disk, since each case opens a wor
 file I/O sets the pace), `long-fuzz` and `long-server` (every
 `alephgrid-server` test once on each of five machines). Together they need well over an hour,
 which one job could not hold (the first nightly run, 7 November, timed out that way).
-Each browser's journeys run as two halves on two machines for the same reason (Playwright
-`--shard`): on one machine they came close to the one-hour job limit.
+Each browser's journeys run in shares on several machines for the same reason (Playwright
+`--shard`): on one machine they came close to the one-hour job limit. The pr tier uses four
+machines, the nightly and release tiers two for each browser.
 
-The configuration is [.circleci/config.yml](../.circleci/config.yml). After the web build, one job compiles
-everything (`rust-build`); the Rust tests (run with `--no-fail-fast`, so one run reports every failure),
-clippy and the browser tests then run side by side, so one failure does not hide the others. Rust jobs run on an Ubuntu
-24.04 VM (the disk-full tests mount a tmpfs, and Python function tests need bubblewrap). The
-Cargo registry and `target/` are cached by `Cargo.lock` and `rust-toolchain.toml`, so DuckDB's
-long C++ build happens once per dependency change. Playwright traces and screenshots of failing
-browser tests are kept as artifacts, and JUnit results show per test in CircleCI's *Tests* tab.
-Shrunk failing inputs of the property and fuzz targets (`proptest-regressions/`) are kept as
-artifacts of the long runs; commit them so every later run replays them.
+## How the jobs work
+
+The configuration is [.circleci/config.yml](../.circleci/config.yml). Rust jobs run on an Ubuntu
+24.04 VM (the disk-full tests mount a tmpfs, and Python function tests need bubblewrap).
+
+| Job | Waits for | What it does |
+|---|---|---|
+| `web` | | type check and bundle |
+| `repo-checks` | | the checks that compile nothing: test gate, scope rule, install script, licence notices |
+| `rust-build` | `web` | compiles the server binary and all test programs, once |
+| `rust-test` | `rust-build` | runs the tests on four machines |
+| `clippy` | `web` (in a release: `rust-build`) | clippy |
+| `e2e` | `rust-build` | browser journeys against the server binary |
+
+The jobs run side by side, so one failure does not hide the others.
+
+**Rust tests.** `rust-build` packs the test programs into one archive with
+[cargo-nextest](https://nexte.st) and hands it on. The four `rust-test` machines unpack it and
+compile nothing. They have no Rust toolchain. Each test runs in its own process, and one run
+reports every failure. The settings are in [.config/nextest.toml](../.config/nextest.toml).
+
+Every test runs exactly once. `tools/test_shares.py` checks it twice:
+
+* In `rust-build` it lists all tests, the tests to run, and the share of each machine. The job
+  fails if a test is in no share or in two. The log shows the counts.
+* On each machine, after the tests, it compares the test report with that machine's share. The
+  job fails if a test is missing, extra or run twice.
+
+cargo-nextest does not run documentation tests. The workspace has none, so nothing is lost. If
+you add one, add a `cargo test --doc` step to `rust-build` too.
+
+The long nightly jobs still use `cargo test`.
+
+**Caches.** The cargo cache holds the registry and the compiled dependencies, by `Cargo.lock` and
+`rust-toolchain.toml`. DuckDB's long C++ build so happens once per dependency change. Our own
+crates are left out of the cache and compiled in every run. Clippy has its own cache, because it
+keeps other files than a build does. CircleCI never overwrites a cache, so only the first run
+after a dependency change saves one.
+
+**Results.** Test results show per test in CircleCI's *Tests* tab. Playwright traces and
+screenshots of failing browser tests are kept as artifacts. Shrunk failing inputs of the property
+and fuzz targets (`proptest-regressions/`) are kept as artifacts of the long runs; commit them so
+every later run replays them.
+
+## Scope
+
+`tools/ci.sh check` runs only what the change can break. It compares the branch on GitHub with the
+place where it left `main`, looks at the changed files, and prints the scope and the reason. The
+widest scope of any file wins.
+
+| Scope (workflow) | When only these changed | What runs |
+|---|---|---|
+| `docs` (`pr-docs`) | Markdown files, `docs/`, `plugins/`, `.claude-plugin/`, `LICENSE`, `NOTICE` | `repo-checks` |
+| `web` (`pr-web`) | `web/`, and anything above | `repo-checks`, `web`, the server build, browser journeys. No Rust tests, no clippy |
+| `server` (`pr-server`) | `crates/alephgrid-server/`, and anything above | everything except the tests of the `alephgrid-core` package |
+| `all` (`pr`) | anything else | everything |
+
+These files are always `all`, though their folder is not: every `Cargo.toml` and `Cargo.lock`,
+Markdown inside `crates/alephgrid-core`, `crates/alephgrid-auth`, `vendor/` and `tools/`, and the
+files outside the crates that Rust tests read (`web/src/protocol.ts`,
+`web/src/verify/vector.json`, `docs/samples/`). A Markdown file inside `crates/alephgrid-server`
+is `server`.
+
+The rule may run too much, never too little:
+
+* A path that no rule names is `all`. So is a change that cannot be worked out, and `main` itself.
+* A moved file counts under its old and its new name.
+* `repo-checks` works the scope out again from the commit it checks. It fails if the run was
+  started with a narrower scope, by hand or because someone pushed in between. Start it again,
+  with `--all` if need be. A branch that is already merged has no changes left, so use `--all`
+  there too.
+* `tools/test-ci-scope.sh` tests the rule.
+
+Its limits: the rule knows folders, not code. **A new test that reads a file outside its own crate
+needs that file added** to `scope_of_file` in `tools/ci.sh`, and to its test. The scope `web`
+relies on the browser journeys to notice a page that the server can no longer serve. The nightly
+and release tiers ignore the scope and run everything.
 
 ## Setting it up (once)
 
@@ -82,6 +151,8 @@ artifacts of the long runs; commit them so every later run replays them.
 
 ```bash
 tools/ci.sh check              # PR tier on the current branch (pushed), Chromium only
+tools/ci.sh check --all        # the same without a scope: everything
+tools/ci.sh scope              # show the scope of the current branch and why; starts nothing
 tools/ci.sh nightly my-branch  # the nightly tier, on a named branch
 tools/ci.sh status             # workflows of the latest pipeline, with a link
 tools/ci.sh status 42          # of pipeline 42
@@ -89,12 +160,28 @@ tools/ci.sh status 42          # of pipeline 42
 
 Or in the CircleCI app: open the project, choose *Trigger Pipeline*, pick the branch, add a
 parameter of type boolean named `run_check` (or `run_nightly`) with value `true`, and start it.
+Without a `scope` parameter everything runs.
 
 ## Cost notes
 
 Each run uses credits: a VM with 4 CPUs for the Rust and browser jobs. The first run, and the
 first after `Cargo.lock` changes, compiles DuckDB and takes longest; later runs restore it from
-the cache. Use **check** for pull requests, and **nightly** (or the schedule) after changes to storage,
+the cache. In that first run DuckDB compiles twice: in `rust-build` and in `clippy`.
+
+More machines make a run shorter, not cheaper: each one also has to start, fetch its files and
+install its tools. The savings come from compiling the tests once, from smaller caches, and from
+the scope. The archive of the test programs is large, and every job after `rust-build` fetches it
+with the server binary.
+
+| Scope | Time, warm cache |
+|---|---|
+| before these changes (everything) | 50 minutes |
+| `all` | to be measured |
+| `server` | to be measured |
+| `web` | to be measured |
+| `docs` | to be measured |
+
+Use **check** for pull requests, and **nightly** (or the schedule) after changes to storage,
 collaboration or recovery. The release tier repeats the nightly checks on the tagged commit.
 
 ## What has actually run
@@ -124,6 +211,10 @@ In the repository:
 * A release restores no cache that a branch's job can have written: npm packages and crates come
   from the registries, checked against the lock files. Its test jobs share a cargo cache under the
   pipeline's own id, and the jobs that make the published files use no cache.
+* The Rust test runner (`cargo-nextest`) is downloaded at a pinned version and unpacked only if its
+  SHA-256 matches. Version and hash stand in one place, the `nextest-setup` command in
+  `.circleci/config.yml`. Update both in their own pull request. The test programs reach the test
+  machines through the workspace of the same workflow, never through a cache.
 * Third-party images in the release jobs run by digest, before the registry token is given to
   docker: `tonistiigi/binfmt` (arm64 emulation) and `moby/buildkit` (the image builder). To
   update one, look up the new digest (`docker buildx imagetools inspect tonistiigi/binfmt:latest`)
