@@ -220,7 +220,7 @@ Minutes; a job on several machines counts from its start to the end of its last 
 | tests compiled once, four machines each; cold caches | 366 | 56 | 23.0 | 7.9 | 14.4 | 32.2 |
 | browser files split by time over six machines | 370 | 29.3 | 8.1 | 8.7 | 1.9 | 19.9 |
 | the longest browser file in four parts | 372 | 22.4 | 7.9 | 8.1 | 1.8 | 13.1 |
-| the server binary in a job of its own | | to be measured | | | | |
+| the server binary in a job of its own | 374 | 16.6 | 7.8 | 8.2 | 1.9 | 11.2 |
 
 In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`. The scopes `server`, `web`
 and `docs` are still to be measured.
