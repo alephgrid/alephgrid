@@ -14,6 +14,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with
   `read_sheet`. If they change, the proposal is refused or goes stale, and nothing is written. Before,
   the reviewer was told that the evidence held. The reviewer now sees which range was read. (#295)
+- An agent that reads a formula cell while its new result is worked out is told so. `read_sheet` and
+  `read_range` list such cells in `stale`, as `[row, column]` counted from 0, and say
+  `"exact": false`. The pages of `fetch_result`, the receipt and the ledger entry carry the list too.
+  Before, the answer gave the earlier value and called itself exact. A read with no waiting cell is
+  answered as before. (#292)
 
 ## 0.6.0 - 2026-12-27
 

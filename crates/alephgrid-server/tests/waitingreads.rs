@@ -648,3 +648,28 @@ async fn waiting_cells_outside_the_area_are_not_named() {
     drop(held);
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ the exact form of the mark
+
+/// Where the mark is and how it is written: `stale` holds `[row, column]` in the sheet, as in
+/// `sheet_fetch`, in the answer, its receipt, its pages and the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_waiting_cells_are_listed_as_sheet_fetch_lists_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for tool in ["read_sheet", "read_range"] {
+        for (range, cells) in [("A1:B4", json!([[0, 1], [2, 1]])), ("B2:B3", json!([[2, 1]]))] {
+            let answer = mcp.tool(tool, json!({ "workbook": wb, "sheet": "Report", "range": range })).await;
+            assert_eq!((&answer["stale"], &answer["exact"], &answer["truncated"]), (&cells, &json!(false), &json!(false)), "{tool} {range}: {answer}");
+            assert_eq!(answer["receipt"]["stale"], cells, "{tool} {range}: {answer}");
+            let page = mcp.tool("fetch_result", json!({ "handle": answer["handle"] })).await;
+            assert_eq!((&page["stale"], &page["exact"], &page["receipt"]), (&cells, &json!(false), &answer["receipt"]), "{tool} {range}: {page}");
+            let kept = read_receipts(&server, &wb).pop().unwrap();
+            assert_eq!((&kept["handle"], &kept["stale"]), (&answer["handle"], &cells), "{tool} {range}: {kept}");
+        }
+    }
+    drop(held);
+    server.stop().await;
+}

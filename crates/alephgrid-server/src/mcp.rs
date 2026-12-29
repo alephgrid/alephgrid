@@ -489,6 +489,9 @@ struct Computed {
     sources: Value,
     /// Formulas of sheet cells (`read_sheet`).
     extra: Value,
+    /// Sheet cells read that still show an earlier result while a new one is worked out, as
+    /// `[row, column]` in the sheet (as `SheetBlock::stale`).
+    stale: Vec<(u32, u32)>,
     /// The columns masked for this connection when the result was read.
     masking: alephgrid_core::Masking,
     /// The rows the read returned, per table, by `_rf_id` (read proof; filled by
@@ -677,7 +680,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
         Request::Query { sql, params, .. } => {
             let masking = r.masking_for(label)?;
             let q = r.run_query_as(label, sql, params, alephgrid_core::limits::MAX_QUERY_ROWS)?;
-            Ok(Computed { columns: columns_of(&q.columns), rows: q.rows, truncated: q.truncated, total: None, revision: q.revision, sources: json!(q.sources), extra: Value::Null, masking, reads: vec![] })
+            Ok(Computed { columns: columns_of(&q.columns), rows: q.rows, truncated: q.truncated, total: None, revision: q.revision, sources: json!(q.sources), extra: Value::Null, stale: vec![], masking, reads: vec![] })
         }
         Request::Table { table, columns, filters, sort, offset, limit, .. } => {
             let (offset, limit) = (*offset, *limit);
@@ -716,7 +719,7 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
                 // The page's rows by id; tables its formulas look up count whole (read proof).
                 let mut reads = vec![alephgrid_core::readproof::TableRead::rows(table, ids)];
                 reads.extend(sources.iter().filter_map(|s| s["table"].as_str()).filter(|t| !t.eq_ignore_ascii_case(table)).map(alephgrid_core::readproof::TableRead::whole));
-                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!(sources), extra: Value::Null, masking: Default::default(), reads })
+                Ok(Computed { columns: columns_of(&cols), truncated: end < info.row_count, total: Some(info.row_count), rows, revision: r.revision()?, sources: json!(sources), extra: Value::Null, stale: vec![], masking: Default::default(), reads })
             })();
             r.close_view(info.view_id);
             out
@@ -767,14 +770,14 @@ fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &
             if masked_cells {
                 extra["masked_ranges"] = json!(r.sheet_masks(label, &info.name)?.iter().map(|l| json!({ "range": l.range, "label": l.label, "mask": l.mask })).collect::<Vec<_>>());
             }
-            Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, masking: Default::default(), reads: vec![] })
+            Ok(Computed { columns, rows, truncated: false, total: None, revision: r.revision()?, sources: json!([{ "sheet": info.name }]), extra, stale: block.stale, masking: Default::default(), reads: vec![] })
         }
         Request::Range { sheet, range, .. } => read_range(r, label, sheet, range),
         Request::Analysis { analysis, .. } => {
             let saved = r.analyses()?.into_iter().find(|a| &a.id == analysis || a.name.eq_ignore_ascii_case(analysis)).ok_or_else(|| crate::auth::not_found(format!("analysis {analysis:?} not found")))?;
             let masking = r.masking_for(label)?;
             let out = r.analyze_as(label, &saved.spec)?.result;
-            Ok(Computed { columns: columns_of(&out.columns), rows: out.rows, truncated: out.truncated, total: None, revision: out.revision, sources: json!(out.sources), extra: json!({ "analysis": saved.name }), masking, reads: vec![] })
+            Ok(Computed { columns: columns_of(&out.columns), rows: out.rows, truncated: out.truncated, total: None, revision: out.revision, sources: json!(out.sources), extra: json!({ "analysis": saved.name }), stale: vec![], masking, reads: vec![] })
         }
     }
 }
@@ -863,7 +866,7 @@ fn masked_table_rows(r: &alephgrid_core::Reader, label: alephgrid_core::Label, s
     // The page's rows by id, through the same masked views (read proof).
     let sql = format!("{select}{order}\nLIMIT {limit} OFFSET {offset}");
     let reads = r.rows_read_by_query(label, &sql, &[], shown as usize, page.revision);
-    Ok(Computed { columns: columns_of(&cols), truncated: offset + shown < total, total: Some(total), rows, revision: page.revision, sources: json!([{ "table": table }]), extra: Value::Null, masking, reads })
+    Ok(Computed { columns: columns_of(&cols), truncated: offset + shown < total, total: Some(total), rows, revision: page.revision, sources: json!([{ "table": table }]), extra: Value::Null, stale: vec![], masking, reads })
 }
 
 // ------------------------------------------------- results and receipts (M.10)
@@ -880,6 +883,10 @@ struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     total_rows: Option<u64>,
     truncated: bool,
+    /// Sheet cells that waited for a new result when they were read: their values here are
+    /// earlier ones. `[row, column]` in the sheet; absent when none waited.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stale: Vec<(u32, u32)>,
     revision: u64,
     sources: Value,
     engine: String,
@@ -1006,6 +1013,7 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
         rows: c.rows.len() as u64,
         total_rows: c.total,
         truncated: c.truncated,
+        stale: c.stale.clone(),
         revision: c.revision,
         sources: c.sources.clone(),
         engine: engine(),
@@ -1032,15 +1040,11 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
     );
     // The durable record (E3.9): kept after the result bytes expire.
     let space = state.workbook_space(req.workbook()).ok();
-    if let Some(r) = state.auth.receipt(
-        "read",
-        space.as_deref(),
-        Some(req.workbook()),
-        &format!("agent:{}", agent.conn.id),
-        json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": run, "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources,
+    let mut body = json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": run, "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources,
                 "read_leaf": read_leaf.as_ref().map(|l| json!({ "seq": l.seq, "hash": alephgrid_core::readproof::hex(&l.hash()), "tables": l.tables })),
-                "replay": "recomputable while the revision is current; proof of what was returned afterwards" }),
-    ) {
+                "replay": "recomputable while the revision is current; proof of what was returned afterwards" });
+    mark_stale(&mut body, &receipt.stale);
+    if let Some(r) = state.auth.receipt("read", space.as_deref(), Some(req.workbook()), &format!("agent:{}", agent.conn.id), body) {
         // The tool call's span names the receipt (OpenTelemetry, when export is on).
         crate::integrations::otel::note_read_receipt(&handle, r.seq, &r.hash);
     }
@@ -1096,6 +1100,13 @@ fn receipt_json(r: &Receipt) -> Value {
     v
 }
 
+/// Name the cells that waited for a new result; nothing is added when none did.
+fn mark_stale(v: &mut Value, stale: &[(u32, u32)]) {
+    if !stale.is_empty() {
+        v["stale"] = json!(stale);
+    }
+}
+
 /// What a tool returns for a pinned result: the first rows, counts, flags and the receipt.
 fn reply(r: &Receipt, c: &Computed) -> Value {
     let preview: Vec<&Vec<Value>> = c.rows.iter().take(PREVIEW_ROWS).collect();
@@ -1105,10 +1116,11 @@ fn reply(r: &Receipt, c: &Computed) -> Value {
         "rows_shown": preview.len(),
         "rows_in_result": c.rows.len(),
         "truncated": c.truncated,
-        "exact": !c.truncated,
+        "exact": !c.truncated && c.stale.is_empty(),
         "handle": r.handle,
         "receipt": receipt_json(r),
     });
+    mark_stale(&mut out, &c.stale);
     if let Some(t) = c.total {
         out["total_rows"] = json!(t);
     }
@@ -1250,9 +1262,9 @@ fn tools() -> Vec<Value> {
                 "filters": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "op": { "type": "string", "enum": ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "not_contains", "starts_with", "is_empty", "not_empty"] }, "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }, { "type": "null" }], "description": "Compared with the cell value; not needed for is_empty and not_empty" } }, "required": ["column", "op"] } },
                 "sort": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "desc": { "type": "boolean" } }, "required": ["column"] } },
                 "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["workbook", "table"])),
-        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees.",
+        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it lists such cells in stale, as [row, column] in the sheet counted from 0, and says exact: false. Read them again for the new values. exact: true means that nothing was cut short and no cell waited.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
-        tool("read_sheet", "Read sheet cells", "Shown values of the ordinary cells of a sheet range (at most 5,000 cells; read_range also reads Tables), with the formulas of its formula cells.",
+        tool("read_sheet", "Read sheet cells", "Shown values of the ordinary cells of a sheet range (at most 5,000 cells; read_range also reads Tables), with the formulas of its formula cells. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it lists such cells in stale, as [row, column] in the sheet counted from 0, and says exact: false. Read them again for the new values. exact: true means that nothing was cut short and no cell waited.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
         tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time. The read becomes evidence (a premise) of what this run proposes next.",
             obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "wait_seconds": wait, "tolerance": tolerance.clone() }), &["workbook", "sql"])),
@@ -1721,7 +1733,13 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                     read_text(s, a, &receipt.workbook);
                 }
                 let end = offset + rows.len();
-                Ok(json!({ "columns": data["columns"], "offset": offset, "rows": rows, "rows_in_result": receipt.rows, "more": (end as u64) < receipt.rows, "truncated": receipt.truncated, "receipt": receipt_json(&receipt) }))
+                let mut page = json!({ "columns": data["columns"], "offset": offset, "rows": rows, "rows_in_result": receipt.rows, "more": (end as u64) < receipt.rows, "truncated": receipt.truncated, "receipt": receipt_json(&receipt) });
+                // A page is read without the first answer beside it.
+                if !receipt.stale.is_empty() {
+                    page["exact"] = json!(false);
+                    mark_stale(&mut page, &receipt.stale);
+                }
+                Ok(page)
             }))
             .await
         }

@@ -68,6 +68,19 @@ Resources: `alephgrid://guide` and `alephgrid://workbooks/{id}` (the schema card
 
 Replies show the first 100 rows with the row count, a truncation flag and a **handle**.
 
+After a change, a formula cell can wait for its new result. Until then it shows its earlier value, or
+nothing if it is new. `read_sheet` and `read_range` do not wait for it. They answer at once, list
+such cells of the range in `stale`, and say `"exact": false`:
+
+```json
+{ "rows": [["Largest", "96"], ["Plain", "7"]], "exact": false, "stale": [[0, 1]], "truncated": false }
+```
+
+Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
+get the new values. `stale` is absent when no cell waited. It is also in the receipt and in each page
+of `fetch_result`; a page then says `"exact": false` too. `exact` is true when no cell waited and the
+result was not cut short (`truncated`).
+
 ## Changing a workbook
 
 These tools need the `propose` scope, and a person behind the connection who may edit the
