@@ -59,7 +59,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   out again.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
   an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
-  until then. Later opens calculate nothing.
+  until then. Later opens calculate nothing new. The second open can work a few of these formulas out
+  once more, with the same results (#308).
   This is not done again when a file that this version has opened is changed by an earlier version and then
   opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
   up is changed. A total by address is also put right when the filter is cleared, or changed to another one
