@@ -119,12 +119,14 @@ const inJson = (s) => JSON.stringify(s).slice(1, -1);
 
 /** Takes secrets and the connection's token out of a text, or out of every text in a value. */
 export function hider(secrets, token) {
-  const words = secrets.map((w) => [w, "[secret]"]).concat(token ? [[token, "[token]"]] : [])
-    // The output is often JSON, or JSON in JSON, where a quote or a new line is written in another way.
-    .flatMap(([w, by]) => [w, inJson(w), inJson(inJson(w))].map((x) => [x, by]))
-    .sort((a, b) => b[0].length - a[0].length); // a word may be a part of another one
+  // The output is often JSON, or JSON in JSON, where a quote or a new line is written in another way.
+  const by = new Map(secrets.map((w) => [w, "[secret]"]).concat(token ? [[token, "[token]"]] : [])
+    .flatMap(([w, mark]) => [w, inJson(w), inJson(inJson(w))].map((x) => [x, mark])));
+  // Longest first, as one may be a part of another; in one pass, so that no mark is changed again.
+  const words = [...by.keys()].sort((a, b) => b.length - a.length).map((w) => w.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
+  const any = words.length ? new RegExp(words.join("|"), "g") : null;
   const hide = (v) => {
-    if (typeof v === "string") return words.reduce((s, [w, by]) => s.replaceAll(w, by), v);
+    if (typeof v === "string") return any ? v.replace(any, (w) => by.get(w)) : v;
     if (Array.isArray(v)) return v.map(hide);
     if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [hide(k), hide(x)]));
     return v;
