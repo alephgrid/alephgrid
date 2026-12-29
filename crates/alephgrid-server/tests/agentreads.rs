@@ -354,3 +354,255 @@ async fn too_many_cells_are_still_refused() {
     }
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #295: what was read is evidence
+
+/// A workbook where an agent reads cells and proposes changes of the Table `t`.
+struct Desk {
+    server: TestServer,
+    wb: String,
+    ws: Ws,
+    mcp: Mcp,
+    /// The ordinary sheet `Notes`: 10 in A1.
+    notes: u64,
+    /// The sheet with `t` in column A (n is 0 to 19) and, beside it, 5 in D2.
+    sheet: u64,
+    sheet_name: String,
+    /// Counts the changes and the runs, so that each is a new one.
+    step: u32,
+}
+
+/// What a person changes after the agent's read.
+#[derive(Clone, Copy)]
+enum Change {
+    /// `Notes!A1`.
+    Note,
+    /// D2, beside the Table.
+    Beside,
+    /// The record in row 3 of the Table's sheet.
+    Record,
+    /// A cell of `Notes` and one beside the Table that nobody read, and a record further down.
+    Elsewhere,
+}
+
+/// The two proposals of the issue: a change by SQL, and new rows. Each is told by its number.
+const PROPOSALS: [(&str, u32); 2] = [("propose_sql_change", 100), ("propose_append_rows", 200)];
+
+impl Desk {
+    async fn new(dir: &std::path::Path) -> Desk {
+        let server = governed(dir).await;
+        let wb = server.create_workbook("Desk").await;
+        let mut ws = server.ws(&wb).await;
+        ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT i::INTEGER AS n FROM range(20) r(i)" })).await;
+        let notes = new_sheet(&mut ws, "Notes").await;
+        let (sheet, sheet_name) = table_sheet(&mut ws).await;
+        ws.ok("sheet_set", json!({ "sheet": notes, "inputs": [{ "row": 0, "column": 0, "value": "10" }] })).await;
+        ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 1, "column": 3, "value": "5" }] })).await;
+        let mcp = agent(&server, &wb).await;
+        Desk { server, wb, ws, mcp, notes, sheet, sheet_name, step: 0 }
+    }
+
+    async fn stop(self) {
+        self.ws.close().await;
+        self.server.stop().await;
+    }
+
+    /// The agent reads in a run of its own; the run's name.
+    async fn read(&mut self, tool: &str, sheet: &str, range: &str) -> String {
+        self.step += 1;
+        let run = format!("task-{}", self.step);
+        self.mcp.tool(tool, json!({ "workbook": self.wb, "sheet": sheet, "range": range, "run": run })).await;
+        run
+    }
+
+    async fn change(&mut self, what: Change) {
+        self.step += 1;
+        let value = 1000 + self.step;
+        let mut cells = Vec::new();
+        match what {
+            Change::Note => cells.push((self.notes, 0, 0)),
+            Change::Beside => cells.push((self.sheet, 1, 3)),
+            // n = 1 at first, then what this wrote before.
+            Change::Record => {
+                self.ws.ok("sql_change", json!({ "sql": format!("UPDATE t SET n = {value} WHERE n = 1 OR n BETWEEN 1000 AND 1999") })).await;
+            }
+            Change::Elsewhere => {
+                cells.extend([(self.notes, 8, 5), (self.sheet, 8, 5)]);
+                self.ws.ok("sql_change", json!({ "sql": format!("UPDATE t SET n = {} WHERE n = 15 OR n BETWEEN 2000 AND 2999", value + 1000) })).await;
+            }
+        }
+        for (sheet, row, column) in cells {
+            self.ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": row, "column": column, "value": value.to_string() }] })).await;
+        }
+    }
+
+    /// The proposal's whole result, refused or not.
+    async fn propose(&mut self, tool: &str, number: u32, run: &str) -> Value {
+        let args = if tool == "propose_sql_change" {
+            json!({ "workbook": self.wb, "sql": format!("UPDATE t SET n = {number} WHERE n = 10"), "title": "Change one number", "run": run })
+        } else {
+            json!({ "workbook": self.wb, "table": "t", "columns": ["n"], "rows": [[number]], "title": "Add one number", "run": run })
+        };
+        self.mcp.tool_value(tool, args).await
+    }
+
+    /// How many records have the number a proposal writes.
+    async fn written(&mut self, number: u32) -> Value {
+        self.ws.ok("query", json!({ "sql": format!("SELECT count(*) AS n FROM t WHERE n = {number}") })).await["rows"][0][0].clone()
+    }
+
+    /// The change as the person who reviews it sees it.
+    async fn reviewed(&self, changeset: &str) -> Value {
+        let (status, view) = self.server.get(&format!("/api/workbooks/{}/changesets/{changeset}", self.wb)).await;
+        assert_eq!(status, 200, "{view}");
+        view
+    }
+
+    async fn approve(&self, changeset: &str) -> Value {
+        let path = format!("/api/workbooks/{}/changesets/{changeset}/decide", self.wb);
+        let (status, decided) = self.server.send(reqwest::Method::POST, &path, Some(json!({ "approve": true }))).await;
+        assert_eq!(status, 200, "{decided}");
+        decided
+    }
+
+    /// The cells change between the read and the proposal: the proposal is refused, and the
+    /// refusal names the evidence.
+    async fn refuses_a_late_proposal(&mut self, tool: &str, sheet: &str, range: &str, what: Change) {
+        for (proposal, number) in PROPOSALS {
+            let run = self.read(tool, sheet, range).await;
+            self.change(what).await;
+            let out = self.propose(proposal, number, &run).await;
+            assert_eq!(out["isError"], true, "{tool} {range}, then {proposal}: what was read changed before the proposal: {out}");
+            let said = out["structuredContent"]["error"].as_str().unwrap();
+            assert!(said.contains("evidence") && said.contains(tool), "{tool} {range}, then {proposal}: {said}");
+            assert_eq!(self.written(number).await, json!(0));
+        }
+    }
+
+    /// The cells change between the proposal and its approval: the reviewer sees that the
+    /// evidence moved, and approving writes nothing.
+    async fn does_not_apply_on_moved_evidence(&mut self, tool: &str, sheet: &str, range: &str, what: Change) {
+        for (proposal, number) in PROPOSALS {
+            let run = self.read(tool, sheet, range).await;
+            let out = self.propose(proposal, number, &run).await;
+            assert_eq!(out["isError"], false, "nothing changed yet: {out}");
+            let changeset = out["structuredContent"]["changeset"].as_str().unwrap().to_string();
+            self.change(what).await;
+            let view = self.reviewed(&changeset).await;
+            assert_eq!(view["premises"][0]["check"]["status"], "moved", "{tool} {range}, then {proposal}: {}", view["premises"]);
+            let decided = self.approve(&changeset).await;
+            assert_eq!(decided["state"], "stale", "{tool} {range}, then {proposal}: {decided}");
+            assert!(decided["reason"].as_str().unwrap().contains("Nothing was written"), "{decided}");
+            assert_eq!(self.written(number).await, json!(0));
+        }
+    }
+
+    /// Other cells change, before the proposal and after it: the evidence holds, and the change
+    /// is applied.
+    async fn applies_when_the_cells_read_are_the_same(&mut self, tool: &str, sheet: &str, range: &str) {
+        for (proposal, number) in PROPOSALS {
+            let run = self.read(tool, sheet, range).await;
+            self.change(Change::Elsewhere).await;
+            let out = self.propose(proposal, number, &run).await;
+            assert_eq!(out["isError"], false, "{tool} {range}, then {proposal}: the cells read are the same: {out}");
+            let changeset = out["structuredContent"]["changeset"].as_str().unwrap().to_string();
+            self.change(Change::Elsewhere).await;
+            let view = self.reviewed(&changeset).await;
+            assert_eq!(view["premises"][0]["check"]["status"], "holds", "{tool} {range}, then {proposal}: {}", view["premises"]);
+            let decided = self.approve(&changeset).await;
+            assert_eq!(decided["state"], "applied", "{tool} {range}, then {proposal}: {decided}");
+            assert_eq!(self.written(number).await, json!(1));
+        }
+    }
+}
+
+/// The cells of the issue, read with `read_range`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_is_refused_when_cells_read_with_read_range_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    desk.refuses_a_late_proposal("read_range", "Notes", "A1:A1", Change::Note).await;
+    desk.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_not_applied_when_cells_read_with_read_range_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    desk.does_not_apply_on_moved_evidence("read_range", "Notes", "A1:A1", Change::Note).await;
+    desk.stop().await;
+}
+
+/// `read_sheet` does this already and goes on doing it.
+#[tokio::test(flavor = "multi_thread")]
+async fn cells_read_with_read_sheet_stay_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    desk.refuses_a_late_proposal("read_sheet", "Notes", "A1:A1", Change::Note).await;
+    desk.does_not_apply_on_moved_evidence("read_sheet", "Notes", "A1:A1", Change::Note).await;
+    desk.applies_when_the_cells_read_are_the_same("read_sheet", "Notes", "A1:A1").await;
+    desk.stop().await;
+}
+
+/// A range with records and ordinary cells: the ordinary cell beside the Table changes, and no
+/// record does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cell_beside_a_table_is_evidence_of_a_read_across_the_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    let sheet = desk.sheet_name.clone();
+    desk.refuses_a_late_proposal("read_range", &sheet, "A1:D3", Change::Beside).await;
+    desk.does_not_apply_on_moved_evidence("read_range", &sheet, "A1:D3", Change::Beside).await;
+    desk.stop().await;
+}
+
+/// The same range, and a record in it changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_is_evidence_of_a_read_across_the_edge() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    let sheet = desk.sheet_name.clone();
+    desk.refuses_a_late_proposal("read_range", &sheet, "A1:D3", Change::Record).await;
+    desk.does_not_apply_on_moved_evidence("read_range", &sheet, "A1:D3", Change::Record).await;
+    desk.stop().await;
+}
+
+/// Cells and records outside the range are no evidence: the proposal is taken and applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_is_applied_when_the_cells_read_with_read_range_are_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    desk.applies_when_the_cells_read_are_the_same("read_range", "Notes", "A1:A1").await;
+    desk.stop().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    let sheet = desk.sheet_name.clone();
+    desk.applies_when_the_cells_read_are_the_same("read_range", &sheet, "A1:D3").await;
+    desk.stop().await;
+}
+
+/// The person who reviews a change sees what was read: the sheet and the range, by name.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reviewer_sees_which_range_was_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desk = Desk::new(dir.path()).await;
+    let beside = desk.sheet_name.clone();
+    for (tool, sheet, range) in [("read_sheet", "Notes", "A1:A1"), ("read_range", "Notes", "A1:A1"), ("read_range", beside.as_str(), "A1:D3")] {
+        let run = desk.read(tool, sheet, range).await;
+        let out = desk.propose("propose_append_rows", 200, &run).await;
+        assert_eq!(out["isError"], false, "{out}");
+        let view = desk.reviewed(out["structuredContent"]["changeset"].as_str().unwrap()).await;
+        assert_eq!(view["premises"].as_array().unwrap().len(), 1, "one read in this run: {view}");
+        let premise = &view["premises"][0];
+        assert_eq!(premise["tool"], tool);
+        let what = premise["what"].as_str().unwrap();
+        assert!(what.contains(sheet) && what.contains(range), "{tool} of {sheet}, {range} is described as {what:?}");
+    }
+    // The agent reads the same description when its proposal is refused.
+    let run = desk.read("read_range", &beside, "A1:D3").await;
+    desk.change(Change::Record).await;
+    let out = desk.propose("propose_append_rows", 200, &run).await;
+    let said = out["structuredContent"]["error"].as_str().expect("a record in the range changed: the proposal is refused");
+    assert!(said.contains(&beside) && said.contains("A1:D3"), "{said}");
+    desk.stop().await;
+}
