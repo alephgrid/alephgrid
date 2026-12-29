@@ -66,10 +66,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
   out again.
+- **Looking at a Table during a change no longer makes the next open calculate again** (#308). When a
+  sorted or filtered Table was read while a change was saved, the workbook noted that its totals could be
+  out of date, although no row had moved. The next open then worked the formulas over that Table out once
+  more, with the same results, and changed the file. This could happen at the second open after an upgrade
+  from 0.6.0. Now a read at that moment makes no difference to the note.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
   an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
-  until then. Later opens calculate nothing new. The second open can work a few of these formulas out
-  once more, with the same results (#308).
+  until then. Later opens calculate nothing new.
   This is not done again when a file that this version has opened is changed by an earlier version and then
   opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
   up is changed. A total by address is also put right when the filter is cleared, or changed to another one

@@ -172,9 +172,45 @@ pub struct ViewEntry {
     /// snapshot of each use; only the table's name in `spec` is used.
     pub(crate) of_table: bool,
     pub(crate) spec: Mutex<ViewSpec>,
-    /// Built on demand, rebuilt when stale or expired. Locked while building.
+    /// Built on demand, rebuilt when stale or expired. Locked while building. Changed only with
+    /// [`ViewEntry::put`].
     pub(crate) mat: Mutex<Option<Arc<Materialized>>>,
+    /// What is in `mat`, for a change, which must not wait for a build. Locked for a moment only,
+    /// and no other lock is taken meanwhile; `mat` may be held by the one who takes it.
+    known: Mutex<Known>,
     last_used_ms: AtomicU64,
+}
+
+#[derive(Default)]
+struct Known {
+    rows: Option<Arc<Materialized>>,
+    /// The latest changes in a row that left rows where they are. Rows read before them and put
+    /// in place after them hold for the data after them too.
+    still: Option<Still>,
+}
+
+/// Changes of cells of one Table that kept its records: rows sorted and filtered by other columns
+/// are the same, in the same order, at each data revision of the Table in `from..=to`.
+#[derive(Debug, Clone)]
+pub(crate) struct Still {
+    pub table: String,
+    pub gen: i64,
+    pub from: u64,
+    pub to: u64,
+    /// In lower case: the columns set, and those calculated from them.
+    pub columns: BTreeSet<String>,
+}
+
+impl Still {
+    /// Whether `m` holds the rows, in the order, that its filters and sort give at `to`.
+    pub(crate) fn holds(&self, m: &Materialized) -> bool {
+        let mut goes_by = m.spec.sort.iter().map(|k| &k.column).chain(m.spec.filters.iter().map(|f| &f.column));
+        m.perm.is_some()
+            && m.gen == self.gen
+            && m.spec.table == self.table
+            && (self.from.max(1)..=self.to).contains(&m.rows_at.load(Ordering::SeqCst))
+            && !goes_by.any(|c| self.columns.contains(&c.to_lowercase()))
+    }
 }
 
 /// A view as of one table generation.
@@ -309,6 +345,7 @@ impl Shared {
             of_table: false,
             spec: Mutex::new(spec),
             mat: Mutex::new(None),
+            known: Mutex::default(),
             last_used_ms: AtomicU64::new(storage::now_ms()),
         });
         c.views.insert(id, entry.clone());
@@ -330,6 +367,7 @@ impl Shared {
             of_table: true,
             spec: Mutex::new(ViewSpec { table: table.to_string(), ..Default::default() }),
             mat: Mutex::new(None),
+            known: Mutex::default(),
             last_used_ms: AtomicU64::new(storage::now_ms()),
         });
         c.views.insert(id, entry.clone());
@@ -402,7 +440,7 @@ impl Shared {
                     if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.rows_are_read(m) && self.may_differ(m)) {
                         continue;
                     }
-                    if m.take().is_some() {
+                    if v.put(&mut m, None).is_some() {
                         n += 1;
                     }
                 }
@@ -452,6 +490,47 @@ impl Shared {
 impl ViewEntry {
     pub fn spec(&self) -> ViewSpec {
         self.spec.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The rows in place now. While others are being built these are still the ones before.
+    pub(crate) fn rows(&self) -> Option<Arc<Materialized>> {
+        self.known().rows.clone()
+    }
+
+    /// Put rows in place, or none. `slot` is what [`ViewEntry::mat`] guards. Gives the ones before.
+    pub(crate) fn put(&self, slot: &mut Option<Arc<Materialized>>, rows: Option<Arc<Materialized>>) -> Option<Arc<Materialized>> {
+        let mut known = self.known();
+        if let (Some(m), Some(s)) = (&rows, &known.still) {
+            if s.holds(m) {
+                m.rows_at.store(s.to, Ordering::SeqCst);
+            }
+        }
+        known.rows = rows.clone();
+        std::mem::replace(slot, rows)
+    }
+
+    /// Rows are about to be read, from the data as it is now or later: what earlier changes left
+    /// alone says nothing about them. Called with [`ViewEntry::mat`] locked.
+    pub(crate) fn reads_anew(&self) {
+        self.known().still = None;
+    }
+
+    /// A change that left rows alone was committed: note it for the rows in place, and for those
+    /// that are being built from the data before it.
+    pub(crate) fn stayed(&self, mut s: Still) {
+        let mut known = self.known();
+        if let Some(m) = known.rows.as_ref().filter(|m| s.holds(m)) {
+            m.rows_at.store(s.to, Ordering::SeqCst);
+        }
+        if let Some(before) = known.still.take().filter(|b| b.gen == s.gen && b.table == s.table && b.to == s.from) {
+            s.from = before.from;
+            s.columns.extend(before.columns);
+        }
+        known.still = Some(s);
     }
 }
 

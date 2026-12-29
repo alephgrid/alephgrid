@@ -972,7 +972,7 @@ impl Db<'_> {
             let columns = ordered(m.columns.clone(), &order);
             let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone(), rows_at: m.rows_at.load(Ordering::SeqCst).into(), built_at: m.built_at });
             if !self.in_txn {
-                *slot = Some(m.clone());
+                entry.put(&mut slot, Some(m.clone()));
             }
             return Ok(m);
         }
@@ -1005,6 +1005,7 @@ impl Db<'_> {
             let stored_only = used.iter().all(|c| !formulas.iter().any(|f| f == c));
             let results = if stored_only { None } else { self.results_for_view(&spec.table)? };
             let perm = self.shared.new_scratch(&format!("v{}", entry.id));
+            entry.reads_anew();
             // Build from one snapshot and stamp it with that snapshot's generation.
             let (row_count, gen, rows_at, built_at) = self.snapshot(|| {
                 let gen = storage::table_meta(self.conn, &spec.table)?.gen;
@@ -1036,7 +1037,7 @@ impl Db<'_> {
         };
         let built = Arc::new(built);
         if !self.in_txn {
-            *slot = Some(built.clone());
+            entry.put(&mut slot, Some(built.clone()));
         }
         Ok(built)
     }

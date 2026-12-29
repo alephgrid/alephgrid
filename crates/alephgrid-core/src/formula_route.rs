@@ -28,7 +28,7 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
-use crate::catalog::{Materialized, Scratch};
+use crate::catalog::{Materialized, Scratch, Shared, Still};
 use crate::reads::{condition_sql, Db, ERROR_PREFIX};
 use crate::sheets::MAX_ROWS;
 use crate::sheettables::PlacedTable;
@@ -560,9 +560,6 @@ impl RouteCache {
         for c in &carried.values {
             self.put(c.key.clone(), Kept { revisions: vec![(carried.table.clone(), revision)], ..c.kept.clone() });
         }
-        if let Some(m) = &carried.stands {
-            m.rows_at.store(revision, Ordering::SeqCst);
-        }
     }
 }
 
@@ -581,8 +578,9 @@ pub(crate) struct Carried {
     copies: (String, String),
     /// The numbers `moving` adds up or goes by, as SQL over those copies.
     numbers: Vec<String>,
-    /// The rows the grid shows, when they are still those of its filters and sort.
-    stands: Option<Arc<Materialized>>,
+    /// Which rows of a grid are still those of its filters and sort. Its revisions are the one
+    /// before the change until that commits.
+    still: Option<Still>,
     /// What the change reached, when it only set cells of one Table's records.
     reached: Option<Reached>,
 }
@@ -620,8 +618,15 @@ impl Carried {
     }
 
     /// Whether the change leaves the rows of the grid those of its filters and sort.
-    pub(crate) fn stands(&self, m: &Arc<Materialized>) -> bool {
-        self.stands.as_ref().is_some_and(|s| Arc::ptr_eq(s, m))
+    pub(crate) fn stands(&self, m: &Materialized) -> bool {
+        self.still.as_ref().is_some_and(|s| s.holds(m))
+    }
+
+    /// The change was committed as `revision`: what [`Carried::stands`] stays so.
+    pub(crate) fn keep_rows(&mut self, shared: &Shared, revision: u64) {
+        if let Some(s) = self.still.take() {
+            shared.table_view(&s.table).stayed(Still { to: revision, ..s });
+        }
     }
 
     /// Whether [`Carried::adjust`] has anything to do.
@@ -774,15 +779,15 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
     let goes_by = |sort: &[SortKey], filters: &[Filter]| sort.iter().map(|k| &k.column).chain(filters.iter().map(|f| &f.column)).any(|c| reached.contains(c));
     // The shown rows, or their order, may be others now.
     let moved = places.tables.iter().find(|t| t.table == *table).is_some_and(|t| goes_by(&t.view.sort, &t.view.filters));
-    let grid = db.shared.table_view(table).mat.try_lock().ok().and_then(|m| m.clone());
     let gen = storage::table_meta(db.conn, table)?.gen;
-    let grid = grid.filter(|m| m.gen == gen && m.perm.is_some());
-    let stands = grid.clone().filter(|m| m.rows_at.load(Ordering::SeqCst) == change.revision && !goes_by(&m.spec.sort, &m.spec.filters));
+    let grid = db.shared.table_view(table).rows().filter(|m| m.gen == gen && m.perm.is_some());
     // How each column stands in SQL, with its errors.
     let spelled: HashMap<&str, [String; 2]> = all.iter().map(|c| (c.name.as_str(), [format!("s.{}", ident(&c.name)), format!("s.{}", ident(&format!("{ERROR_PREFIX}{}", c.name)))])).collect();
     let names = |sql: &str, column: &str| spelled.get(column).is_none_or(|s| s.iter().any(|x| sql.contains(x.as_str())));
-    let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), stands, reached: Some(followed), ..Default::default() };
+    let columns: BTreeSet<String> = reached.iter().map(|c| c.to_lowercase()).collect();
+    let still = Still { table: table.clone(), gen, from: change.revision, to: change.revision, columns: columns.clone() };
+    let followed = Reached { table: table.to_lowercase(), columns, moved };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), still: Some(still), reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }
@@ -1028,7 +1033,7 @@ pub(crate) struct Router<'a, 'b> {
     /// Views by table, and whether every record is asked for.
     views: RefCell<HashMap<(String, bool), Rc<ViewSql>>>,
     /// See [`Carried::stands`].
-    stands: RefCell<Option<Arc<Materialized>>>,
+    still: RefCell<Option<Still>>,
     generations: RefCell<HashMap<String, String>>,
     /// Block labels by first column, those on the hidden sheet and new ones, with widths.
     layout: RefCell<BTreeMap<u32, (String, u32)>>,
@@ -1052,7 +1057,7 @@ impl<'a, 'b> Router<'a, 'b> {
             collecting: Cell::new(false),
             cheap: Cell::new(false),
             shared_only: Cell::new(false),
-            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), stands: Default::default(), generations: Default::default(),
+            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), still: Default::default(), generations: Default::default(),
             layout: RefCell::new(layout), made: Default::default(), scans: Cell::new(0), links: Default::default(), checks: crate::reads::Build::new(),
         }
     }
@@ -1077,7 +1082,7 @@ impl<'a, 'b> Router<'a, 'b> {
     /// Start from values known already (see [`carry`]).
     pub(crate) fn know(&self, carried: &Carried) {
         self.memo.borrow_mut().extend(carried.values.iter().map(|c| (c.key.clone(), c.kept.found.clone())));
-        *self.stands.borrow_mut() = carried.stands.clone();
+        *self.still.borrow_mut() = carried.still.clone();
     }
 
     /// The keys of the values these formulas need that are not known yet. When `brief`, those of
@@ -2148,7 +2153,7 @@ impl<'a, 'b> Router<'a, 'b> {
                 self.db.keep.borrow_mut().push(p.clone());
                 // Revision 0 is a table this very change is writing.
                 let now = storage::data_revisions(self.db.conn)?.get(&t.table).copied().filter(|r| *r > 0);
-                let same = now == Some(m.rows_at.load(Ordering::SeqCst)) || self.stands.borrow().as_ref().is_some_and(|s| Arc::ptr_eq(s, &m));
+                let same = now == Some(m.rows_at.load(Ordering::SeqCst)) || self.still.borrow().as_ref().is_some_and(|s| s.holds(&m));
                 Ok(Some((p.clone(), m.row_count, same)))
             }
             _ => Ok(None),

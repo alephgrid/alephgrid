@@ -2082,6 +2082,76 @@ fn issue_308_a_look_at_the_grid_during_an_edit_that_moves_no_row_leaves_no_doubt
     }
 }
 
+/// The same while the rows are being built from the data before the edits: they are put in place
+/// after them, and hold for the data after them too. An edit before the build, which did move a
+/// row, does not count: the rows are read after it.
+#[test]
+fn issue_308_a_grid_built_during_edits_that_move_no_row_leaves_no_doubt() {
+    for moved_before in [false, true] {
+        for edits in [1, 2] {
+            for more in [false, true] {
+                let mut b = Book::new(ROWS);
+                b.enter(&["=SUM(B2:B50)"]);
+                b.show(kind("b"));
+                b.t.reopen();
+                b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+                if moved_before {
+                    b.set(4, "kind", "b");
+                }
+                b.during(Overlap::Builds, |b| {
+                    for n in 0..edits {
+                        change(b, 1, "amount", &format!("{}", 121 + n));
+                    }
+                });
+                settle(&mut b.t);
+                if more {
+                    b.set(2, "amount", "81");
+                }
+                b.opens_quietly(1, &format!("a row moved before: {moved_before}, edits: {edits}, edited again: {more}"));
+            }
+        }
+    }
+}
+
+/// The rows are put in place in the middle of the edit: before its end, and after its formulas began.
+#[test]
+fn issue_308_a_grid_put_in_place_inside_an_edit_that_moves_no_row_leaves_no_doubt() {
+    let mut b = Book::new(ROWS);
+    b.enter(&["=SUM(B2:B50)"]);
+    b.show(kind("b"));
+    b.t.reopen();
+    b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+    let (reader, grid) = (b.t.wb.reader().unwrap(), b.grid());
+    let built = std::rc::Rc::new(std::cell::Cell::new(false));
+    let done = built.clone();
+    crate::faults::run_at("table_cell", move || {
+        reader.view_info(grid).unwrap();
+        done.set(true);
+    });
+    assert!(!grid_is_built(&b));
+    change(&mut b, 1, "amount", "121");
+    assert!(built.get() && grid_is_built(&b), "the rows were built inside the edit");
+    settle(&mut b.t);
+    b.opens_quietly(1, "built inside the edit");
+}
+
+/// Several edits during one build, one of which takes a row out of the filter: the rows put in
+/// place still have it, and what goes by them later is doubted, whichever edit came last.
+#[test]
+fn issue_308_a_grid_built_while_one_of_several_edits_moves_a_row_is_doubted() {
+    for edits in [[("kind", "c"), ("amount", "121")], [("amount", "121"), ("kind", "c")]] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(B2:B3)", "=B2+0"]);
+        b.show(kind("b"));
+        b.t.reopen();
+        b.whole = b.t.wb.open_view(spec("sales")).unwrap().view_id;
+        b.during(Overlap::Builds, |b| edits.iter().for_each(|(column, value)| change(b, 1, column, value)));
+        settle(&mut b.t);
+        b.set(2, "amount", "81");
+        opened_twice(&mut b, |a| vec![a.iter().take(2).sum(), a[0]], &format!("{edits:?}"));
+    }
+}
+
 /// Another filter is set during a look at the rows of the one before: those are shown no more.
 #[test]
 fn issue_308_a_look_at_the_grid_while_another_filter_is_set_leaves_no_doubt() {
