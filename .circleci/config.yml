@@ -3,7 +3,9 @@
 # tiers of docs/TEST_STRATEGY.md:
 #
 #   pr       run_check = true (tools/ci.sh check): build, Rust tests, clippy, licence notices,
-#            the test gate, browser journeys in Chromium
+#            the test gate, browser journeys in Chromium. tools/ci.sh also passes a scope, worked
+#            out from the changed files: pr runs everything; pr-server, pr-web and pr-docs leave
+#            out what such a change cannot break (docs/CI.md, "Scope")
 #   nightly  run_nightly = true (tools/ci.sh nightly), or a CircleCI schedule (set up once by the
 #            owner, docs/CI.md): the PR tier plus Firefox and WebKit, the install check, long
 #            property and fuzz runs, repeated server suites and mutation testing
@@ -20,6 +22,11 @@ parameters:
   run_check:
     type: boolean
     default: false
+  # What the pr tier runs. Nightly and release ignore it.
+  scope:
+    type: enum
+    enum: [all, server, web, docs]
+    default: all
   run_nightly:
     type: boolean
     default: false
@@ -50,12 +57,21 @@ executors:
 # shared ones: its npm packages and crates come from the registries, checked against the lock
 # files. Its test jobs share a cargo cache of their own pipeline. The jobs that make what is
 # published (release-*) restore no cache at all.
+#
+# A cargo cache holds the dependencies only. Our own crates are compiled in every run, so their
+# artifacts would only make the cache slower to fetch. Clippy has a cache of its own: it keeps
+# other artifacts than a build does. CircleCI never overwrites a cache; the first run with a new
+# Cargo.lock or toolchain saves it.
 commands:
   rust-setup:
     parameters:
       cache:
         type: boolean
         default: true
+      cache-name:
+        type: enum
+        enum: [cargo, clippy]
+        default: cargo
     steps:
       - run:
           name: Install Rust (version from rust-toolchain.toml)
@@ -80,10 +96,22 @@ commands:
           steps:
             - restore_cache:
                 keys:
-                  - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
-                  - v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-
+                  - v2-<< parameters.cache-name >>-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
+                  - v2-<< parameters.cache-name >>-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-
+  # Removes this job's own build results from target/: persist what later jobs need before it.
   rust-save:
+    parameters:
+      cache-name:
+        type: enum
+        enum: [cargo, clippy]
+        default: cargo
     steps:
+      - run:
+          name: Keep only the dependencies for the cache
+          command: |
+            du -sh target
+            cargo clean -p alephgrid-core -p alephgrid-server -p alephgrid-auth -p ironcalc_base
+            du -sh target
       - when:
           condition: << pipeline.parameters.run_release >>
           steps:
@@ -97,8 +125,22 @@ commands:
           condition: << pipeline.parameters.run_release >>
           steps:
             - save_cache:
-                key: v1-cargo-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
+                key: v2-<< parameters.cache-name >>-{{ arch }}-{{ checksum "rust-toolchain.toml" }}-{{ checksum "Cargo.lock" }}
                 paths: *cargo-cache
+  # The test runner, by version and SHA-256, for the job that compiles the tests and those that run
+  # them. To update it, change both in their own pull request (docs/CI.md, "Release safety").
+  nextest-setup:
+    steps:
+      - run:
+          name: cargo-nextest (pinned, checked against its SHA-256)
+          command: |
+            v=0.9.154
+            sha256=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+            f="$(mktemp -d)/cargo-nextest.tar.gz"
+            curl -fsSL -o "$f" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$v/cargo-nextest-$v-x86_64-unknown-linux-gnu.tar.gz"
+            echo "$sha256  $f" | sha256sum -c -
+            sudo tar -xzf "$f" -C /usr/local/bin cargo-nextest
+            cargo-nextest nextest --version
   python-sandbox:
     steps:
       - run:
@@ -153,9 +195,10 @@ jobs:
           paths:
             - web/dist
 
-  # Compiles everything once: the server binary for the browser tests, and the test and clippy
-  # artifacts kept in the cargo cache for the jobs that follow.
-  rust-build:
+  # The server binary, for the browser tests and the install check. It is a job of its own so that
+  # they need not wait for the test programs. It never saves the cargo cache: it has only a part of
+  # the dependencies, and a cache is never overwritten.
+  server-binary:
     executor: vm
     environment:
       CARGO_INCREMENTAL: "0"
@@ -167,19 +210,23 @@ jobs:
           at: .
       - rust-setup
       - run:
-          name: Server binary and the tests (DuckDB compiles here on a cold cache)
-          command: |
-            cargo build -p alephgrid-server --locked
-            cargo test --workspace --locked --no-run
+          name: Server binary (DuckDB compiles here on a cold cache)
+          command: cargo build -p alephgrid-server --locked
           no_output_timeout: 40m
-      - rust-save
       - persist_to_workspace:
           root: .
           paths:
             - target/debug/alephgrid
 
-  rust-test:
+  # Compiles the test programs once, as one archive that the rust-test machines unpack, and saves
+  # the cargo cache for every job that builds.
+  rust-build:
     executor: vm
+    parameters:
+      # Which tests rust-test runs, in cargo-nextest's filter language.
+      filter:
+        type: string
+        default: all()
     environment:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -189,6 +236,55 @@ jobs:
       - attach_workspace:
           at: .
       - rust-setup
+      - nextest-setup
+      - run:
+          name: The test programs, as one archive (DuckDB compiles here on a cold cache)
+          command: |
+            mkdir -p ci-tests
+            cargo nextest archive --workspace --locked --archive-file ci-tests/tests.tar.zst
+            # The server that the tests start was built with them. It travels under another name than
+            # the one of server-binary: a job that comes after both could not attach the workspace.
+            cp target/debug/alephgrid ci-tests/alephgrid
+            ls -lh ci-tests
+          no_output_timeout: 40m
+      - run:
+          name: Documentation tests (cargo-nextest does not run them)
+          command: cargo test --workspace --locked --doc
+          no_output_timeout: 40m
+      - run:
+          name: Share the tests out over the test machines (each test on exactly one)
+          command: python3 tools/test_shares.py plan ci-tests "$TEST_MACHINES" "$TEST_FILTER"
+          environment:
+            TEST_MACHINES: &test-machines 4
+            TEST_FILTER: << parameters.filter >>
+      - persist_to_workspace:
+          root: .
+          paths:
+            - ci-tests
+      # server-binary builds one package, which can need its dependencies with other features than the
+      # whole workspace does. The cache must hold both. target/cached-for names the lock file and
+      # toolchain of a cache that does; it is only written here, after both builds.
+      - run:
+          name: The dependencies of server-binary too, unless the cache has them
+          command: |
+            now="$(cat rust-toolchain.toml Cargo.lock | sha256sum)"
+            if [ "$(cat target/cached-for 2>/dev/null)" = "$now" ]; then echo "the cache has them"; exit 0; fi
+            cargo build -p alephgrid-server --locked
+            echo "$now" > target/cached-for
+          no_output_timeout: 40m
+      - rust-save
+
+  # Runs the archive of rust-build on several machines, each test on one of them. No Rust toolchain
+  # and no cargo cache here. The checkout is at the same path as in rust-build, and the server binary
+  # is put back where it was built, so the paths compiled into the tests are right.
+  rust-test:
+    executor: vm
+    parallelism: *test-machines
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - nextest-setup
       - python-sandbox
       - run:
           name: A small filesystem for the disk-full tests (tests/storage_faults.rs)
@@ -197,12 +293,23 @@ jobs:
             sudo mount -t tmpfs -o size=64m tmpfs /mnt/rfsmall
             sudo chown "$(id -u):$(id -g)" /mnt/rfsmall
       - run:
-          name: Tests (includes the protocol drift check)
-          command: cargo test --workspace --locked --no-fail-fast
+          name: Tests, this machine's share (includes the protocol drift check)
+          command: |
+            install -D -m 755 ci-tests/alephgrid target/debug/alephgrid
+            cargo-nextest nextest run --profile ci --archive-file ci-tests/tests.tar.zst \
+              -E "$(cat ci-tests/filter)" --partition "slice:$((CIRCLE_NODE_INDEX + 1))/$CIRCLE_NODE_TOTAL" --no-fail-fast
           no_output_timeout: 40m
           environment:
+            CARGO_TERM_COLOR: always
             PROPTEST_CASES: "96"
             ALEPHGRID_SMALL_FS: /mnt/rfsmall
+      # After failing tests too, so that a red run also shows whether every test ran.
+      - run:
+          name: Exactly the planned tests ran, and none failed (tools/test_shares.py)
+          when: always
+          command: python3 tools/test_shares.py check ci-tests target/nextest/ci/junit.xml "$((CIRCLE_NODE_INDEX + 1))" "$CIRCLE_NODE_TOTAL"
+      - store_test_results:
+          path: target/nextest/ci
 
   clippy:
     executor: vm
@@ -214,24 +321,72 @@ jobs:
       - checkout
       - attach_workspace:
           at: .
-      - rust-setup
+      # In a release both names mean the cargo cache of the release's own pipeline, which
+      # rust-build saved.
+      - rust-setup:
+          cache-name: clippy
       - run:
           name: Clippy
           command: cargo clippy --workspace --all-targets --locked -- -D warnings
           no_output_timeout: 40m
-      - run:
-          name: Licence notices match Cargo.lock and web/package-lock.json (tools/licenses.py)
-          command: python3 tools/licenses.py --check
+      - unless:
+          condition: << pipeline.parameters.run_release >>
+          steps:
+            - rust-save:
+                cache-name: clippy
+
+  # The checks that compile nothing. They run in every tier and for every scope.
+  repo-checks:
+    executor: vm
+    parameters:
+      # The scope this workflow stands for; the job fails if the change needs a wider one.
+      scope:
+        type: enum
+        enum: [all, server, web, docs]
+        default: all
+    steps:
+      - checkout
+      - unless:
+          condition:
+            equal: [all, << parameters.scope >>]
+          steps:
+            - run:
+                name: The change needs no more than the scope << parameters.scope >> (tools/ci.sh)
+                command: |
+                  if [ "$(git rev-parse --is-shallow-repository)" = true ]; then git fetch -q --unshallow origin; fi
+                  git fetch -q --no-tags origin +refs/heads/main:refs/remotes/origin/main
+                  tools/ci.sh verify-scope << parameters.scope >>
       - run:
           name: Test gate (skips listed with a reason, required suites present; tools/test_gate.py)
           command: python3 tools/test_gate.py
+      - run:
+          name: The scope rule never runs too little (tools/test-ci-scope.sh)
+          command: tools/test-ci-scope.sh
+      - run:
+          name: Install script keeps and closes the settings file (tools/test-install-settings.sh)
+          command: |
+            sh tools/test-install-settings.sh
+            TEST_SHELL=/bin/bash /bin/bash tools/test-install-settings.sh
+      # The licence texts are read from the crates' sources, so those are fetched first.
+      - rust-setup:
+          cache: false
+      - run:
+          name: Licence notices match Cargo.lock and web/package-lock.json (tools/licenses.py)
+          command: |
+            cargo fetch --locked
+            python3 tools/licenses.py --check
 
-  # Each browser's journeys run as two halves on two machines (CircleCI parallelism, Playwright
-  # --shard): one machine needs close to the one-hour job limit for all of them.
+  # Each browser's journeys run in shares on several machines: one machine needs close to the
+  # one-hour job limit for all of them. CircleCI splits the spec files by the time they took in
+  # earlier runs of this job, so that every machine is busy for about as long. A file too long for
+  # one machine runs in parts (PARTS in tools/e2e_shares.py; docs/CI.md).
   e2e:
     executor: vm
-    parallelism: 2
+    parallelism: << parameters.machines >>
     parameters:
+      machines:
+        type: integer
+        default: 2
       browser:
         type: enum
         enum: [chromium, firefox, webkit]
@@ -252,18 +407,46 @@ jobs:
           working_directory: web
           command: |
             chmod +x ../target/debug/alephgrid
-            npx playwright test --reporter=list,junit --shard="$((CIRCLE_NODE_INDEX + 1))/$CIRCLE_NODE_TOTAL"
+            python3 ../tools/e2e_shares.py list | circleci tests run --verbose --split-by=timings --timings-type=classname \
+              --command="python3 ../tools/e2e_shares.py run ../e2e-shares e2e-results npx playwright test --reporter=list,junit"
           no_output_timeout: 30m
           environment:
             E2E_BROWSER: << parameters.browser >>
             # Playwright's own Chromium build instead of Google Chrome.
             E2E_BROWSER_CHANNEL: chromium
-            PLAYWRIGHT_JUNIT_OUTPUT_NAME: e2e-results/junit.xml
+      # After failing tests too, so that a red run also shows whether every test ran.
+      - run:
+          name: This machine ran all of its tests, none failed, and the time of each file (tools/e2e_shares.py)
+          when: always
+          command: python3 tools/e2e_shares.py check e2e-shares web/e2e-results
+          environment:
+            E2E_BROWSER: << parameters.browser >>
+      - persist_to_workspace:
+          root: .
+          paths:
+            - e2e-shares
       - store_test_results:
           path: web/e2e-results
       - store_artifacts:
           path: web/test-results
           destination: playwright-<< parameters.browser >>
+
+  # After all machines: together they ran every spec file, and every test of a file run in parts, once.
+  e2e-shares:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: medium
+    parameters:
+      browsers:
+        type: string
+        default: chromium
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - run:
+          name: Every browser test ran exactly once (tools/e2e_shares.py)
+          command: python3 tools/e2e_shares.py compare e2e-shares << parameters.browsers >>
 
   # The long runs, split in three jobs that run side by side so each stays well inside the
   # job time limit (together they need far more than one hour).
@@ -650,26 +833,103 @@ jobs:
               python3 -m twine upload --non-interactive "${upload[@]}"
 
 workflows:
+  # The PR tier, one workflow per scope (tools/ci.sh check works the scope out; docs/CI.md).
   pr:
     when:
       and:
         - << pipeline.parameters.run_check >>
+        - equal: [all, << pipeline.parameters.scope >>]
         - not: << pipeline.parameters.run_nightly >>
         - not: << pipeline.parameters.run_full >>
         - not:
             equal: [scheduled_pipeline, << pipeline.trigger_source >>]
     jobs:
       - web
+      - repo-checks
+      - server-binary:
+          requires: [web]
       - rust-build:
           requires: [web]
       - rust-test:
           requires: [rust-build]
       - clippy:
-          requires: [rust-build]
+          requires: [web]
       - e2e:
           name: e2e-chromium
           browser: chromium
+          machines: 6
+          requires: [server-binary]
+      - e2e-shares:
+          requires: [e2e-chromium]
+
+  # Only crates/alephgrid-server (and web/ or documents) changed: all but the engine's own tests.
+  pr-server:
+    when:
+      and:
+        - << pipeline.parameters.run_check >>
+        - equal: [server, << pipeline.parameters.scope >>]
+        - not: << pipeline.parameters.run_nightly >>
+        - not: << pipeline.parameters.run_full >>
+        - not:
+            equal: [scheduled_pipeline, << pipeline.trigger_source >>]
+    jobs:
+      - web
+      - repo-checks:
+          scope: server
+      - server-binary:
+          requires: [web]
+      - rust-build:
+          filter: not package(alephgrid-core)
+          requires: [web]
+      - rust-test:
           requires: [rust-build]
+      - clippy:
+          requires: [web]
+      - e2e:
+          name: e2e-chromium
+          browser: chromium
+          machines: 6
+          requires: [server-binary]
+      - e2e-shares:
+          requires: [e2e-chromium]
+
+  # Only web/ (and documents) changed. The server is built from this run's bundle.
+  pr-web:
+    when:
+      and:
+        - << pipeline.parameters.run_check >>
+        - equal: [web, << pipeline.parameters.scope >>]
+        - not: << pipeline.parameters.run_nightly >>
+        - not: << pipeline.parameters.run_full >>
+        - not:
+            equal: [scheduled_pipeline, << pipeline.trigger_source >>]
+    jobs:
+      - web
+      - repo-checks:
+          scope: web
+      - server-binary:
+          requires: [web]
+      - e2e:
+          name: e2e-chromium
+          browser: chromium
+          machines: 6
+          requires: [server-binary]
+      - e2e-shares:
+          requires: [e2e-chromium]
+
+  # Only documents changed.
+  pr-docs:
+    when:
+      and:
+        - << pipeline.parameters.run_check >>
+        - equal: [docs, << pipeline.parameters.scope >>]
+        - not: << pipeline.parameters.run_nightly >>
+        - not: << pipeline.parameters.run_full >>
+        - not:
+            equal: [scheduled_pipeline, << pipeline.trigger_source >>]
+    jobs:
+      - repo-checks:
+          scope: docs
 
   # Started by a CircleCI schedule (set run_nightly = true in it; docs/CI.md) or by hand.
   nightly:
@@ -680,20 +940,26 @@ workflows:
         - equal: [scheduled_pipeline, << pipeline.trigger_source >>]
     jobs:
       - web
+      - repo-checks
+      - server-binary:
+          requires: [web]
       - rust-build:
           requires: [web]
       - rust-test:
           requires: [rust-build]
       - clippy:
-          requires: [rust-build]
+          requires: [web]
       - e2e:
           name: e2e-<< matrix.browser >>
           matrix:
             parameters:
               browser: [chromium, firefox, webkit]
-          requires: [rust-build]
+          requires: [server-binary]
+      - e2e-shares:
+          browsers: chromium firefox webkit
+          requires: [e2e-chromium, e2e-firefox, e2e-webkit]
       - install-check:
-          requires: [rust-build]
+          requires: [server-binary]
       - long-props:
           requires: [rust-build]
       - long-fuzz:
@@ -717,6 +983,11 @@ workflows:
               ignore: /.*/
       - web:
           filters: *on-tags
+      - repo-checks:
+          filters: *on-tags
+      - server-binary:
+          requires: [web]
+          filters: *on-tags
       - rust-build:
           requires: [web]
           filters: *on-tags
@@ -731,10 +1002,14 @@ workflows:
           matrix:
             parameters:
               browser: [chromium, firefox, webkit]
-          requires: [rust-build]
+          requires: [server-binary]
+          filters: *on-tags
+      - e2e-shares:
+          browsers: chromium firefox webkit
+          requires: [e2e-chromium, e2e-firefox, e2e-webkit]
           filters: *on-tags
       - install-check:
-          requires: [rust-build]
+          requires: [server-binary]
           filters: *on-tags
       - long-props:
           requires: [rust-build]
@@ -777,9 +1052,11 @@ workflows:
             - release-verify
             - rust-test
             - clippy
+            - repo-checks
             - e2e-chromium
             - e2e-firefox
             - e2e-webkit
+            - e2e-shares
             - install-check
             - long-props
             - long-fuzz

@@ -37,6 +37,22 @@ below, and [GUARANTEES.md](GUARANTEES.md)).
    }
    ```
 
+### The plugin for Claude Code
+
+The repository offers a plugin that sets up three things at once: your own Alephgrid, the public
+documentation server at `https://alephgrid.dev/mcp`, and a skill that teaches the agent to work in a
+workbook. In Claude Code:
+
+```text
+/plugin marketplace add alephgrid/alephgrid
+/plugin install alephgrid@alephgrid
+```
+
+It asks for the address and the key. [plugins/alephgrid](../plugins/alephgrid/README.md) has the details,
+and an `.mcp.json` example for other clients.
+
+### After connecting
+
 Revoking a connection ends its access at once, results included. **Activity** lists the tool
 calls (the latest 2,000 per connection): what the agent asked for, how many rows it got, the result handle, or the error.
 

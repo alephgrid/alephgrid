@@ -6,8 +6,96 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 
 ## Unreleased
 
+### Security
+
+- **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
+  secrets, and every user of the server could read it. Now only root can. Run the script again to close
+  an existing file. If other people use that server, change the secrets that were in it.
+
 ### Fixed
 
+- **A copy made while a change was running could be incomplete or empty** (#166). This could happen to a
+  duplicated workbook, a named version and a backup, scheduled backups too, in 0.6.0 and earlier.
+  The change could also report "commit failed" although it was saved. A copy is now complete before
+  anything uses it, and a change that runs meanwhile does not touch it. Open the duplicates and versions
+  that matter to you, and make a new backup. `alephgrid backup verify DIR --deep` finds such a copy in
+  an old backup. The check without `--deep` does not.
+- Two copies of one workbook that start in the same millisecond no longer fail.
+- **Running the install script again keeps your settings on Linux** (#248). It wrote the settings file new
+  from the options of that run, and lines added by hand were lost. Now it changes only the settings you
+  name with an option, and says which.
+- **Upgrading with the install script restarts the service on Linux** (#251). A service that was already
+  running kept the old version until someone restarted it by hand.
+- **The log says why a sign-in behind an HTTPS proxy is refused** (#250). Without `--public-url`, or with
+  `http://` in it, people saw only "Requests from other sites are refused". The log now has a warning
+  with the address that came, the addresses the server accepts, and the option. A refused host name
+  gets one too. The message in the browser points to the log and names no address.
+- **A total over a filtered Table is right after an edit made under another filter** (#281). A sheet
+  formula over a Table could show a wrong total, with no warning: after a cell was changed while another
+  filter or sort was on, or none, going back to the first filter showed its earlier total moved by that
+  change, or not moved when it should have been (201 where the rows add up to 200). Now each total goes
+  by its own rows, and is read again when that cannot be told.
+- **After one cell edit, the totals your formulas show are updated without reading the Table again**
+  (#278). With 100 `SUMIFS` that depend on an input cell, totals of earlier inputs could take their
+  places, and with more than 150 formulas the rest was always read again. On a Table of 20 million rows
+  that took about two seconds after every edit. This is for sums, counts and averages of whole columns.
+  `MIN`, `MAX`, lookups, ranges of some rows and totals of calculated columns are still read again.
+- The same holds for Tables with capital letters in their names. Their totals were read again after every
+  edit.
+- **Totals follow a row that left the filter but is still shown.** Such a row stays in the grid until the
+  filter is set again or the workbook is opened again. A change of its amount did not reach the totals, and
+  after the filter was set again a total could still count the row.
+- **A total is right after a very large number is corrected** (#285). Next to a number such as
+  5,000,000,000,000,000 the last digits of a total are lost. After that number was changed to 50, a total
+  could show 1285 for 1284.56. Now a total that may have lost digits is added up from the rows again.
+- **A total of a column that looks up another Table follows a change in that Table and back** (#286). When
+  a Table's column looks up a Table whose own columns read the first one, directly or through more Tables,
+  an edit could leave the total at its earlier value.
+- **Totals go by the rows the grid shows, also when the grid is built again** (#287). A row that left the
+  filter stays in the grid until the filter is set again. It also went when the Table was not looked at for
+  a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
+  again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
+  address. In the other two cases they go, and those formulas are marked as waiting until they are worked
+  out again.
+- **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
+  an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
+  until then. Later opens calculate nothing new. The second open can work a few of these formulas out
+  once more, with the same results (#308).
+  This is not done again when a file that this version has opened is changed by an earlier version and then
+  opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
+  up is changed. A total by address is also put right when the filter is cleared, or changed to another one
+  and back. Opening the file again, waiting, changing another column or a plain cell, "Calculate now" and
+  setting the same filter again do not put it right.
+- One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
+  as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
+  beside thousands of formulas takes less time.
+- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30` is stored as
+  09:00:00, its UTC time, when it is typed into a Table's column of dates with times, or written
+  there by an agent as a cell or in an added row. Before, the offset was dropped and 14:30:00 was
+  stored. An offset that cannot be read is refused. `GMT`, `UT` and `Etc/UTC` mean UTC, as `UTC` and
+  `Z` do; midnight with one of these names, `2027-01-04 00:00 UTC`, can now be typed into a column of
+  days and is that day. **SQL changes** (`UPDATE ... SET moment = '2027-01-04T14:30:00+05:30'`) **still drop the
+  offset for now.** Values that are already stored are not repaired (#162).
+- **A filter reads a date as a cell does.** `4/1/27` in a filter on a Table's date column is 1 April
+  2027, or 4 January where the column is shown day first. Before, it was a day in the year 4. **A
+  saved filter on such text now selects the rows of the intended day.** So do the charts, reports,
+  pivot tables and formulas that go by it, and they follow when the column's language changes.
+  Formulas and pivot tables that 0.6.0 saved are worked out again when the workbook is opened. Until
+  then they are marked as out of date, and so stays a pivot table over more than a million rows
+  until someone refreshes it. This is done again each time 0.6.0 changed the file in between, so a
+  total by address over a Table with such a filter does not stay wrong as described above. Text that
+  begins with a year of four digits is read as before (#163).
+- **An offset in a filter counts.** `moment equals 2027-01-04T14:30:00+05:30` now means 09:00:00
+  UTC. It no longer matches cells where an earlier version stored 14:30:00 without the offset
+  (#163).
+- **A new filter of a Table or a view on text that is no date is refused**, with the words that refuse
+  it in a cell: `13/1/27` in a column shown month first, or a time with a named zone such as
+  `Asia/Kolkata`. Filters in reports and charts, and an agent's read of a Table with masked columns,
+  are not refused yet: with such text they can come back empty without a message. A filter that a Table
+  or a saved view already has still opens, and a download with such a filter has the same rows. With
+  `not equals` it keeps every row, the blank ones too.
+  With `equals` and the four that ask for less or more it keeps none, so the download is empty, where
+  an earlier version could read `13/1/27` as a day in the year 13 (#163).
 - **A cell with the format Text keeps what is typed or pasted** (#145). `007` became 7, `15%` became 0.15,
   `4/1/27` became a date, and long numbers lost digits. They now stay as they are, and so do `TRUE` and
   phone numbers that begin with `+`. Text that begins with `=` is still a formula, and a checkbox is still
@@ -59,6 +147,13 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
   the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
   dates as before. The preview shows them all as the cells will. A part such as `+A1` is no longer a formula.
+
+### New: a plugin for agents
+
+- **A plugin for Claude Code** connects your own Alephgrid and the public documentation server, and adds
+  a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
+  change waits for you. You set the address and the key in Claude Code, not in a file. See
+  plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
 
 ## 0.6.0 - 2026-12-27
 

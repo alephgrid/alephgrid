@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "alephgrid": {
+      "type": "http",
+      "url": "${user_config.url}/mcp",
+      "headers": {
+        "Authorization": "Bearer ${user_config.agent_key}"
+      }
+    },
+    "alephgrid-docs": {
+      "type": "http",
+      "url": "https://alephgrid.dev/mcp"
+    }
+  }
+}
