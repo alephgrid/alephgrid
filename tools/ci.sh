@@ -146,7 +146,7 @@ case "${1:-}" in
   release)
     need
     tag=${2:?usage: tools/ci.sh release vX.Y.Z}
-    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "a release tag looks like v0.1.0" >&2; exit 2; }
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || { echo "a release tag looks like v0.1.0, or v0.1.0-rc.1 for a pre-release" >&2; exit 2; }
     # Release exactly the commit this checkout tagged: the tag on origin must name the same
     # commit as the local tag, and that commit must be on main. CircleCI builds (and runs
     # the release config of) whatever the remote tag names when it starts.

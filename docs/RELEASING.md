@@ -70,8 +70,8 @@ The job `release-npm` publishes in one of two ways. Its output says which.
 If there is no `NPM_TOKEN` and CircleCI gives no identity token, the job stops before it publishes
 anything.
 
-A version with a hyphen, such as `X.Y.Z-rc.1`, is published under the dist-tag `next`. Every other
-version gets `latest`, which is what `npx alephgrid` installs.
+A pre-release goes under the dist-tag `next`. Every other version gets `latest`, which is what
+`npx alephgrid` installs. See [Pre-releases](#pre-releases).
 
 ### Set it up on npm
 
@@ -103,8 +103,7 @@ Only a real publish proves the setup. Use a pre-release.
    keep a copy in a password manager, or be ready to create a new token.
 2. Add the trusted publisher to all five packages.
 3. Within 2 days, release a pre-release version `X.Y.Z-rc.N` as in [Each release](#each-release).
-   It is a full release: approval also publishes it on GitHub, Docker and PyPI. As the jobs are
-   today, GitHub then shows it as the latest release and the image tag `latest` moves to it.
+   Approval also publishes it on GitHub, Docker and PyPI, as [Pre-releases](#pre-releases) says.
 4. Check that the output of `release-npm` says "trusted publishing". Check that
    `npm view alephgrid dist-tags` shows the new version under `next` and the old one under `latest`.
    Run `npx alephgrid@next --version`.
@@ -188,9 +187,10 @@ mistakes; it is read from the tag, so it does not replace the settings.
    * stops at **`approve-publish`**.
 5. Check the draft on GitHub → Releases: notes, files, sizes. Download one archive and run it.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
-   image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64, and
-   the npm packages are published (see [npm: trusted publishing](#npm-trusted-publishing); the platform packages first; then the job waits, up to 15
-   minutes, until npm serves all of them; then `alephgrid`; already published versions are
+   image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 (a
+   [pre-release](#pre-releases) leaves `:latest` alone), and
+   the npm packages are published (see [npm: trusted publishing](#npm-trusted-publishing); the
+   platform packages first; then the job waits, up to 15 minutes, until npm serves all of them; then `alephgrid`; already published versions are
    skipped, so the step can be re-run), and the four wheels are
    uploaded to PyPI (a wheel already there with the same bytes is skipped; any other file under
    that name stops the job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N`
@@ -201,6 +201,31 @@ mistakes; it is read from the tag, so it does not replace the settings.
 If a build fails before approval, fix it on `main`, move the tag only if nothing was published
 (`git tag -d vX.Y.Z && git push --delete origin vX.Y.Z`, then tag again), and re-run step 4: the
 draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
+
+## Pre-releases
+
+A version with a hyphen is a pre-release. Use the form `X.Y.Z-rc.N`; `tools/ci.sh release` takes no
+other. The steps are those of [Each release](#each-release), with this version in `Cargo.toml`, the
+changelog heading and the tag. The jobs see the hyphen, so there is nothing else to set. Each
+version is public and cannot be replaced, but nobody gets it without asking for it:
+
+| Channel | What a pre-release publishes | What stays as it was |
+|---|---|---|
+| GitHub | a release marked "Pre-release" | the latest release |
+| Docker | the image tag `X.Y.Z-rc.N` | the image tag `latest` |
+| npm | all five packages under the dist-tag `next` | the dist-tag `latest` |
+| PyPI | the wheels as `X.Y.ZrcN` | what pip, pipx and uv install by default: the newest stable version |
+| Homebrew | nothing: `tools/release/homebrew.sh` refuses it | the formula and the tap |
+
+The website and the MCP registry listing are updated by hand. Leave both alone for a pre-release,
+and the version numbers in `deploy/` and the documents too.
+
+To try one: `npx alephgrid@next`, `uvx alephgrid@X.Y.ZrcN`,
+`docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z-rc.N --version`, or
+`sh tools/install.sh --version X.Y.Z-rc.N`.
+
+For the stable release afterwards, put its own `## X.Y.Z - YYYY-MM-DD` section above the one of the
+pre-release. The release notes are the first section whose heading starts with the version.
 
 ## Homebrew
 

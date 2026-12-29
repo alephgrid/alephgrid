@@ -333,6 +333,8 @@ In the repository:
   `alephgrid` package is published, so it can never depend on a package someone else uploaded.
   Reserve the platform package names before the first release. The main package is published only
   once npm serves every platform package (`tools/release/npm_wait.mjs`).
+* `release-npm` installs its own npm, pinned by version and with install scripts off. Update the
+  version in its own pull request.
 * PyPI: `release-pypi` installs `twine` and everything it depends on from
   `tools/release/pypi-requirements.txt`, by version and hash (`--require-hashes`), and runs `twine check --strict` before uploading. A wheel already on PyPI is skipped
   only when its sha256 equals this build's (a re-run; `SOURCE_DATE_EPOCH` from the tagged commit
