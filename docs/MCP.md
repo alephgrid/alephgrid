@@ -99,7 +99,8 @@ those among the rows shown. Each page of `fetch_result` lists the cells among it
 entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
 
 `exact` is true when no cell waited, the result was not cut short (`truncated`), and no Table in it was
-sorted or filtered by formula results that are still being worked out.
+sorted or filtered by formula results that are out of date. In that last case `details.outdated` says why,
+and whether reading again helps; the pages and `verify_result` say `"exact": false` too.
 
 ## Changing a workbook
 

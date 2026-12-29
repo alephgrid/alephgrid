@@ -808,17 +808,38 @@ async fn table_rows_in_the_order_of_earlier_results_are_not_exact() {
     // Made in the engine directly, and the new results are marked as queued without anyone
     // working them out: reads go by the earlier ones for as long as the test wants.
     let h = server.state.controller.handle(&wb).unwrap();
-    h.with_engine(move |wb| {
+    let ticket = h.with_engine(move |wb| {
         wb.edit(customers, &[alephgrid_core::CellEdit { row: 999, column: "name".into(), value: Some("a999".into()), record: None, base: None }])?;
         assert_eq!(wb.stale_results()?, ["orders"]);
-        wb.shared().results_queued("orders");
+        Ok(wb.shared().results_queued("orders"))
+    })
+    .unwrap();
+    for (tool, args) in &reads {
+        let v = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!((&v["truncated"], &v["exact"]), (&json!(false), &json!(false)), "{tool}: {}", v["rows"][1]);
+        let why = v["details"]["outdated"].as_str().expect("a reason");
+        assert!(why.contains("\"orders\"") && why.contains("Read again in a moment"), "{tool}: {why}");
+        // What is read later without this answer says it too. No sheet cell waited.
+        let page = mcp.tool("fetch_result", json!({ "handle": v["handle"] })).await;
+        let checked = mcp.read(&mut None, "verify_result", json!({ "handle": v["handle"] })).await;
+        assert_eq!(checked["verified"], true, "{tool}: {checked}");
+        for later in [&v["receipt"], &page, &checked] {
+            assert_eq!((&later["exact"], later.get("waiting_cells"), later.get("stale")), (&json!(false), None, None), "{tool}");
+        }
+    }
+    // The recalculation fails: reading again gives the same rows, and the agent is told. The text of
+    // the failure can hold values, so it is not repeated.
+    h.with_engine(move |wb| {
+        wb.shared().results_failed("orders", ticket, "cannot read 'a private value'");
         Ok(())
     })
     .unwrap();
     drop(h);
     for (tool, args) in &reads {
         let v = mcp.read(&mut None, tool, args.clone()).await;
-        assert_eq!((&v["truncated"], &v["exact"]), (&json!(false), &json!(false)), "{tool}: {}", v["rows"][1]);
+        let why = v["details"]["outdated"].as_str().expect("a reason");
+        assert_eq!(v["exact"], false, "{tool}: {why}");
+        assert!(why.contains("Reading again does not help") && !why.contains("private"), "{tool}: {why}");
     }
     server.stop().await;
 }

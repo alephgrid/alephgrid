@@ -114,7 +114,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - A proposal made while cells it rests on still wait holds until their new results arrive. The review
   says how many cells waited when it was checked. (#292)
 - `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
-  results that are still being worked out. (#292)
+  results that are out of date. `details.outdated` says why, and whether reading again helps. (#292)
 - An area read lists the cells that still wait for a new result, as the grid does (`cells.stale` in
   `area_read`). The picture of a workbook on the home screen leaves such a cell empty. Before, both
   gave the earlier value and said nothing. Copying in the browser is unchanged: it still takes the
