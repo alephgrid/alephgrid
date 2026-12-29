@@ -12,7 +12,8 @@
 # kept). It prints the address to open.
 #
 # On Linux, run it again to upgrade: it keeps /etc/alephgrid/alephgrid.env and changes only the
-# settings you name with an option. Only root can read that file.
+# settings you name with an option. Only root can read that file. It stops when somebody else could
+# have written it. Data and backup folders that exist keep their owner and mode.
 #
 # Release artifacts it expects under --base-url (default
 # https://github.com/alephgrid/alephgrid/releases/download/vVERSION), as
@@ -115,16 +116,35 @@ settings_awk() {
 }
 
 # Write stdin to FILE so that only root can read it. 600 is enough: systemd reads the file as
-# root before it starts the service as its own user. The new file is made with that mode and
-# then takes the place of the old one, so it is never open to others and never half written.
+# root before it starts the service as its own user. mktemp makes the new file with that mode and
+# a name that nobody can prepare (it refuses a name that exists). Then it takes the place of the
+# old one, so it is never open to others and never half written.
 settings_write() {
   settings_to="$1"
   # A link stays a link: the file behind it is replaced. (</dev/null: stdin is for cat alone.)
   if $sudo test -L "$1" </dev/null; then settings_to=$($sudo readlink -f "$1" </dev/null) || return 1; fi
   $sudo mkdir -p "$(dirname "$settings_to")" </dev/null &&
-    $sudo rm -f "$settings_to.new" </dev/null &&
-    $sudo sh -c 'umask 077; cat > "$1"' sh "$settings_to.new" &&
-    $sudo mv -f "$settings_to.new" "$settings_to"
+    settings_tmp=$($sudo mktemp "$settings_to.XXXXXX" </dev/null) || return 1
+  $sudo sh -c 'cat > "$1"' sh "$settings_tmp" && $sudo mv -f "$settings_tmp" "$settings_to" && return 0
+  $sudo rm -f "$settings_tmp" </dev/null
+  return 1
+}
+
+# Stop when somebody other than root could have written FILE: root makes folders where it says and
+# lets the service write there. Read access for others is not a reason to stop; settings_close
+# takes that away.
+settings_check() {
+  settings_ls=$($sudo ls -lnLd "$1") || die "could not read the owner and mode of $1"
+  settings_mode=$(echo "$settings_ls" | cut -c1-10)
+  settings_uid=$(echo "$settings_ls" | awk '{ print $3 }')
+  settings_why=""
+  case "$settings_mode" in ?????w*|????????w*) settings_why="other users can write to it" ;; esac
+  [ "$settings_uid" = "${settings_owner%:*}" ] || settings_why="it does not belong to root"
+  [ -n "$settings_why" ] || return 0
+  die "$1 is not safe to use: $settings_why (it is $settings_mode, owner $settings_uid). Nothing was changed.
+    Read the file first, above all ALEPHGRID_DATA_DIR and ALEPHGRID_BACKUP_DIR, and correct what is not yours. Then:
+      sudo chown root:root '$1' && sudo chmod 600 '$1'
+    and run this script again."
 }
 
 # Take FILE from other users, when they could read it or it is not root's.
@@ -203,8 +223,12 @@ settings_load() {
   done
 }
 
-# tools/test-install-settings.sh reads the functions above and stops here.
-if [ -n "${ALEPHGRID_INSTALL_FUNCTIONS_ONLY:-}" ]; then return 0 2>/dev/null || exit 0; fi
+# tools/test-install-settings.sh reads the functions above and stops here. The line is for a real
+# run that has the variable by accident.
+if [ -n "${ALEPHGRID_INSTALL_FUNCTIONS_ONLY:-}" ]; then
+  echo "install.sh: ALEPHGRID_INSTALL_FUNCTIONS_ONLY is set (it is for tests), so nothing was installed" >&2
+  return 0 2>/dev/null || exit 0
+fi
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -302,6 +326,7 @@ if [ "$kind" = linux ] && [ $service -eq 1 ]; then
   fi
 fi
 if [ $keep = yes ]; then
+  settings_check "$settings"   # before anything in it is used
   settings_load "$settings" || die "could not read $settings"
   # A new --auth or --host must also fit the one that is kept.
   case "$named" in *ALEPHGRID_AUTH*|*ALEPHGRID_HOST*) check_auth ;; esac
@@ -386,9 +411,16 @@ if [ "$kind" = linux ]; then
     say "creating the system user $service_user"
     run $sudo useradd --system --home-dir "$data_dir" --no-create-home --shell /usr/sbin/nologin "$service_user"
   fi
-  run $sudo mkdir -p "$data_dir" "$backup_dir"
-  run $sudo chown "$service_user:" "$data_dir" "$backup_dir"
-  run $sudo chmod 750 "$data_dir" "$backup_dir"
+  for folder in "$data_dir" "$backup_dir"; do
+    # With kept settings, a folder that exists is the administrator's: it may be a shared mount.
+    if [ $keep != no ] && { if [ $dry_run -eq 1 ]; then test -d "$folder"; else $sudo test -d "$folder"; fi; }; then
+      say "${dry:-}left the owner and mode of $folder as they are ($service_user must be able to write there)"
+      continue
+    fi
+    run $sudo mkdir -p "$folder"
+    run $sudo chown "$service_user:" "$folder"
+    run $sudo chmod 750 "$folder"
+  done
   if [ $keep = yes ]; then
     settings_update "$settings" || die "could not update $settings"
   elif [ $keep = unreadable ]; then

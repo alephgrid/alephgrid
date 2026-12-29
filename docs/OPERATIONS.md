@@ -205,14 +205,19 @@ Options: `--auth`, `--host`, `--port`, `--public-url`, `--data-dir`, `--backup-d
 - **Linux:** it keeps `/etc/alephgrid/alephgrid.env`, with your comments and the lines you added. An
   option you give changes only its own setting, or adds it if it is missing. `--backup-every off`
   and `--public-url ""` remove theirs. The script says which settings it changed. The unit file is
-  written new, so give `--user` and `--prefix` again if you used them. The service is restarted.
+  written new, so give `--user` and `--prefix` again if you used them. Data and backup folders that
+  exist keep their owner and mode, and the script says so. The service is restarted.
 - **macOS:** the settings are in the plist, which is written new from the options of this run. Give
   all your options again. The service is restarted.
 
 **The settings file** on Linux can hold secrets, so only root can read it (owner root, mode 600).
-systemd reads it as root before it starts the service as `alephgrid`. If the file was open to other
-users, as versions up to 0.6.0 left it, running the script again closes it and says so. If other
-people use that server, change the secrets that were in it. Edit it with
+systemd reads it as root before it starts the service as `alephgrid`. If other users could read the
+file, as versions up to 0.6.0 left it, running the script again closes it and says so. If other
+people use that server, change the secrets that were in it. If the file does not belong to root, or
+other users can write to it, the script stops before it changes anything: somebody else could have
+chosen the folders in it. Read the file, correct what is not yours, then
+`sudo chown root:root /etc/alephgrid/alephgrid.env && sudo chmod 600 /etc/alephgrid/alephgrid.env`,
+and run the script again. Edit it with
 `sudoedit /etc/alephgrid/alephgrid.env`, one setting on each line, and restart the service.
 
 The script refuses a download whose SHA-256 does not match, or a binary that reports another

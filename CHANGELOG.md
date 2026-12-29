@@ -11,6 +11,14 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **The install script closes the settings file on Linux** (#249). `/etc/alephgrid/alephgrid.env` can hold
   secrets, and every user of the server could read it. Now only root can. Run the script again to close
   an existing file. If other people use that server, change the secrets that were in it.
+- **The install script no longer trusts a settings file that somebody else could have written** (#314).
+  When you ran it again on Linux, it made the folders named in `/etc/alephgrid/alephgrid.env` and changed
+  their owner and mode as root, before it checked the file. Now it stops, and changes nothing, when the
+  file does not belong to root or other users can write to it. This is so only if somebody changed the
+  owner or mode by hand. Then read the file, correct what is not yours, and run the two commands that the
+  script shows. Look also at the owner and mode of the folders that were named in it. The script also
+  leaves the owner and mode of data and backup folders that exist when it keeps your settings, and
+  writes the settings through a temporary file whose name cannot be prepared by others.
 
 ### Fixed
 
