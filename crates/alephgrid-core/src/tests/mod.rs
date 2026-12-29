@@ -50,6 +50,8 @@ mod insertthings;
 mod labelfollow;
 mod carried;
 mod typed;
+mod datetext;
+mod datetotals;
 mod carrylabels;
 mod tablekeep;
 mod everyday;

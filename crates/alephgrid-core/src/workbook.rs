@@ -67,6 +67,9 @@ pub struct Workbook {
     pub(crate) deriving: bool,
     /// Table cells that show an earlier result, with their tickets (see `recalc.rs`).
     pub(crate) waiting: crate::recalc::Waiting,
+    /// Whether a Table has a filter whose date is read otherwise than up to 0.6.0, as of the last
+    /// time the links were brought up to date (see `links.rs`).
+    pub(crate) dates_anew: bool,
     /// See [`Workbook::put_off_results`].
     pub(crate) put_off_above: Option<u64>,
     /// See [`Workbook::plan_sums_plainly`] and [`Workbook::remember_formulas`].
@@ -244,7 +247,7 @@ impl Workbook {
         conn.set_query_progress_tracking(true)?;
         crate::functions::check_runtime(&conn, &crate::functions::list(&conn)?)?;
         let sheets = stored_sheets(&conn)?;
-        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
+        let mut wb = Workbook { conn, shared: Arc::new(Shared::new(sheets)), txn_depth: 0, sheet_epoch: 0, pivots_epoch: 0, pivots: Default::default(), after_commit: vec![], linked: Default::default(), derived_sheets: false, settled: Default::default(), routed: None, searched: None, synced: None, typing: false, deriving: false, waiting: Default::default(), dates_anew: false, put_off_above: None, plainly: true, remembers: true, chained: 0, replacing: false, revisions_before: Default::default(), carried: Default::default(), rows_read: Default::default(), shown_rows: Default::default(), doubted: Default::default(), unsaved: Default::default(), report, actor: None, txn_actor: None, txn_revision: 0, function_runtime: None, scope_hook: None, sample_hook: None, txn_writer: None, overwrites: None, writeback_hook: None, read_scope: None, step: Default::default(), step_label: None, agent: None, role: None, guard_sources: false, txn_summary: None, stop: None };
         // Worker functions: unavailable until the server registers a runtime, but their
         // cached results show at once.
         wb.set_function_runtime(None, None)?;
@@ -455,6 +458,7 @@ impl Workbook {
         self.note_routes()?;
         self.revisions_before = storage::data_revisions(&self.conn)?;
         let calculating = m.op == crate::recalc::OP;
+        let marking = m.op == crate::recalc::MARK;
         self.chained = match calculating {
             // New rows for a grid are nobody's result, and can come as often as there are Tables.
             true if self.replacing => self.chained,
@@ -492,20 +496,23 @@ impl Workbook {
         });
         let ran = ran.and_then(|out| self.expect_tabs(kept_tabs?).map(|_| out));
         // Table cells follow whatever the change did to the tables they read.
+        let follow = |wb: &mut Self| if marking { Ok(()) } else { wb.sync_links().and_then(|_| wb.sync_pivots()) };
         let result = ran
             .and_then(|out| match &before { Some(b) => crate::tools::refuse_new_violations(&self.conn, b).map(|_| out), None => Ok(out) })
-            .and_then(|out| self.sync_links().map(|_| out)).and_then(|out| self.sync_pivots().map(|_| out)).and_then(|out| {
+            .and_then(|out| follow(self).map(|_| out)).and_then(|out| {
             if self.sheet_epoch != epoch {
                 self.settle_data_tables()?;
             }
             self.check_table_locks(m.op)?;
             self.finish_step(m.op)?;
             // Results that no Table reads change no input: not a revision.
-            if calculating && storage::changing_tables(&self.conn)?.is_empty() {
+            if (calculating || marking) && storage::changing_tables(&self.conn)?.is_empty() {
+                self.note_dates_read(self.txn_revision - 1)?;
                 return Ok((self.txn_revision - 1, out));
             }
             let encoded = encode(&out);
             let rev = storage::record(&self.conn, m.id, m.op, m.actor, self.txn_summary.as_deref().unwrap_or(&m.summary), encoded.as_deref().unwrap_or(""))?;
+            self.note_dates_read(rev)?;
             let changed = storage::data_revisions(&self.conn)?;
             self.shared.data_changed(changed.into_iter().filter(|(_, r)| *r == rev).map(|(t, _)| t), rev);
             faults::check("commit")?;
@@ -522,7 +529,10 @@ impl Workbook {
         match result {
             Ok(out) => {
                 self.apply_after_commit();
-                self.doubts_settled();
+                // Marking follows no formula: what waits in memory only is for the next change.
+                if !marking {
+                    self.doubts_settled();
+                }
                 self.shared.set_rows_read(Some(self.rows_read.clone()));
                 let carried = std::mem::take(&mut self.carried);
                 self.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).keep_carried(&carried, out.0);
@@ -2391,6 +2401,11 @@ impl Workbook {
 
 fn open_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     db.validate_spec(&spec)?;
+    db.expect_dates(&spec, &[])?;
+    register_view(db, spec)
+}
+
+fn register_view(db: &Db, spec: ViewSpec) -> Result<ViewInfo> {
     let entry = db.shared.register_view(spec)?;
     match db.view_info(entry.id) {
         Ok(info) => Ok(info),
@@ -2407,6 +2422,8 @@ fn update_view(db: &Db, id: u64, spec: ViewSpec) -> Result<ViewInfo> {
         bail!("this is the view everyone sees the table with; change it with table_view_set");
     }
     db.validate_spec(&spec)?;
+    let had = entry.spec.lock().unwrap_or_else(|e| e.into_inner()).filters.clone();
+    db.expect_dates(&spec, &had)?;
     *entry.spec.lock().unwrap_or_else(|e| e.into_inner()) = spec;
     db.view_info(id)
 }
@@ -2477,6 +2494,13 @@ impl Reader {
 
     pub fn open_view(&self, spec: ViewSpec) -> Result<ViewInfo> {
         open_view(&self.db(), spec)
+    }
+
+    /// [`Self::open_view`] for a view that was open before, to download it: a filter on text that
+    /// is no date any more, because the column is shown otherwise now, is not refused.
+    pub fn open_view_again(&self, spec: ViewSpec) -> Result<ViewInfo> {
+        self.db().validate_spec(&spec)?;
+        register_view(&self.db(), spec)
     }
 
     pub fn update_view(&self, id: u64, spec: ViewSpec) -> Result<ViewInfo> {

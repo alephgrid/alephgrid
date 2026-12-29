@@ -182,6 +182,9 @@ pub struct Materialized {
     pub gen: i64,
     /// Spec the materialization was built for; a spec change makes it stale too.
     pub spec: ViewSpec,
+    /// Which of its filters were read day first (`reads::days_first`); another reading makes it
+    /// stale too.
+    pub(crate) days_first: Vec<bool>,
     /// The columns shown, in display order.
     pub columns: Vec<Column>,
     pub row_count: u64,

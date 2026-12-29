@@ -29,7 +29,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Result};
 
 use crate::catalog::{Materialized, Scratch};
-use crate::reads::{filter_sql, Db, ERROR_PREFIX};
+use crate::reads::{condition_sql, Db, ERROR_PREFIX};
 use crate::sheets::MAX_ROWS;
 use crate::sheettables::PlacedTable;
 use crate::sql::{ident, lit};
@@ -528,6 +528,8 @@ struct Rows {
     digest: String,
     sort: Vec<SortKey>,
     filters: Vec<Filter>,
+    /// Which of the filters were read day first (`reads::days_first`).
+    days_first: Vec<bool>,
     /// The scratch table of the rows the grid shows, when those may be others than the filters
     /// and sort give now: a row edited out of a filter stays shown until the view is built again.
     shown: Option<String>,
@@ -799,9 +801,9 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             return Ok(Change::Moved);
         }
         let mut conditions = Vec::new();
-        for f in &rows.filters {
+        for (f, day_first) in rows.filters.iter().zip(&rows.days_first) {
             let Some(c) = all.iter().find(|c| c.name == f.column) else { return Ok(Change::Moved) };
-            conditions.push(filter_sql(c, f)?);
+            conditions.push(condition_sql(c, f, *day_first)?);
         }
         // The copies hold stored columns only.
         let told = !rows.filters.iter().any(|f| computed.contains(f.column.as_str()));
@@ -2119,18 +2121,18 @@ impl<'a, 'b> Router<'a, 'b> {
         };
         let columns = self.db.columns(&s.table)?;
         let mut filters = Vec::new();
-        for f in &t.view.filters {
+        for (f, day_first) in t.view.filters.iter().zip(&t.days_first) {
             let c = columns.iter().find(|c| c.name == f.column).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filters.push(filter_sql(c, f)?);
+            filters.push(condition_sql(c, f, *day_first)?);
         }
         let order = t.view.sort.iter().map(|k| format!("{} {} NULLS LAST", ident(&k.column), if k.desc { "DESC" } else { "ASC" })).collect();
-        let mut digest = serde_json::to_string(&(&t.view.sort, &t.view.filters))?;
+        let mut digest = serde_json::to_string(&(&t.view.sort, &t.view.filters, &t.days_first))?;
         let grid = self.shown_order(t)?;
         let other = grid.as_ref().filter(|(.., same)| !same).map(|(p, ..)| p.name.clone());
         if let Some(name) = &other {
             digest.push_str(&format!("|{name}"));
         }
-        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), shown: other };
+        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), days_first: t.days_first.clone(), shown: other };
         Ok(ViewSql { order, filters, rows: Arc::new(rows), shown: grid.map(|(p, n, _)| (p, n)) })
     }
 
@@ -2142,7 +2144,7 @@ impl<'a, 'b> Router<'a, 'b> {
         let Some(m) = entry.mat.try_lock().ok().and_then(|m| m.clone()) else { return Ok(None) };
         let gen = storage::table_meta(self.db.conn, &t.table)?.gen;
         match &m.perm {
-            Some(p) if m.gen == gen && m.spec == t.view && self.db.scratch_visible(p)? => {
+            Some(p) if m.gen == gen && m.spec == t.view && m.days_first == t.days_first && self.db.scratch_visible(p)? => {
                 self.db.keep.borrow_mut().push(p.clone());
                 // Revision 0 is a table this very change is writing.
                 let now = storage::data_revisions(self.db.conn)?.get(&t.table).copied().filter(|r| *r > 0);

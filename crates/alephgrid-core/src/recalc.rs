@@ -38,6 +38,9 @@ const WAITING: &str = "waiting_cells";
 const SHOWN_ROWS: &str = "shown_rows";
 /// The operation storing results is recorded as, when it changed what a Table shows.
 pub(crate) const OP: &str = "calculate";
+/// Only marks results as out of date (see [`Workbook::renew_filter_dates`]): nothing is worked out
+/// within it, and it is no revision.
+pub(crate) const MARK: &str = "mark_results";
 
 pub(crate) type Waiting = BTreeMap<u32, u64>;
 
@@ -180,6 +183,12 @@ impl Workbook {
         })
     }
 
+    /// Work out the pivots that [`Workbook::renew_filter_dates`] marked. Not a step of the undo log,
+    /// and a revision only when Tables read their cells.
+    pub fn calculate_pivots(&mut self) -> Result<StoredCells> {
+        self.calculated(|_| Ok(false))
+    }
+
     /// Give up on waiting cells: they show an error that says `why`.
     pub fn fail_results(&mut self, tickets: &[(u32, u64)], why: &str) -> Result<StoredCells> {
         self.calculated(|wb| {
@@ -229,6 +238,9 @@ impl Workbook {
             return Ok(());
         }
         storage::meta_set(&self.conn, WAITING, &serde_json::to_string(&waiting.iter().collect::<Vec<_>>())?)?;
+        if !waiting.is_empty() {
+            self.forget_dates_read()?;
+        }
         self.show_waiting(waiting);
         // The marks changed, whether or not a value did.
         self.derived_sheets = true;

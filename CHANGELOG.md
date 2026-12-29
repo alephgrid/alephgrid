@@ -56,10 +56,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
   again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
-  out again. Opening a workbook without such rows changes and calculates nothing.
+  out again.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
   an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
-  until then. Later opens calculate nothing.
+  until then. Later opens calculate nothing new. The second open can work a few of these formulas out
+  once more, with the same results (#308).
   This is not done again when a file that this version has opened is changed by an earlier version and then
   opened here. A total left wrong that way has no mark and stays wrong until a value in the column it adds
   up is changed. A total by address is also put right when the filter is cleared, or changed to another one
@@ -68,6 +69,40 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - One edit adjusts at most about 1,000 totals while others wait to write. The cells of the rest are marked
   as waiting, and are worked out in the background. A change reads each formula's text once, so an edit
   beside thousands of formulas takes less time.
+- **A time with an offset from UTC keeps its moment.** `2027-01-04T14:30:00+05:30` is stored as
+  09:00:00, its UTC time, when it is typed into a Table's column of dates with times, or written
+  there by an agent as a cell or in an added row. Before, the offset was dropped and 14:30:00 was
+  stored. An offset that cannot be read is refused. `GMT`, `UT` and `Etc/UTC` mean UTC, as `UTC` and
+  `Z` do; midnight with one of these names, `2027-01-04 00:00 UTC`, can now be typed into a column of
+  days and is that day. **SQL changes** (`UPDATE ... SET moment = '2027-01-04T14:30:00+05:30'`) **still drop the
+  offset for now.** Values that are already stored are not repaired (#162).
+- **A filter reads a date as a cell does.** `4/1/27` in a filter on a Table's date column is 1 April
+  2027, or 4 January where the column is shown day first. Before, it was a day in the year 4. **A
+  saved filter on such text now selects the rows of the intended day.** So do the charts, reports,
+  pivot tables and formulas that go by it, and they follow when the column's language changes.
+  Formulas and pivot tables that 0.6.0 saved are worked out again when the workbook is opened. Until
+  then they are marked as out of date, and so stays a pivot table over more than a million rows
+  until someone refreshes it. This is done again each time 0.6.0 changed the file in between, so a
+  total by address over a Table with such a filter does not stay wrong as described above. Text that
+  begins with a year of four digits is read as before (#163).
+- **An offset in a filter counts.** `moment equals 2027-01-04T14:30:00+05:30` now means 09:00:00
+  UTC. It no longer matches cells where an earlier version stored 14:30:00 without the offset
+  (#163).
+- **A new filter of a Table or a view on text that is no date is refused**, with the words that refuse
+  it in a cell: `13/1/27` in a column shown month first, or a time with a named zone such as
+  `Asia/Kolkata`. Filters in reports and charts, and an agent's read of a Table with masked columns,
+  are not refused yet: with such text they can come back empty without a message. A filter that a Table
+  or a saved view already has still opens, and a download with such a filter has the same rows. With
+  `not equals` it keeps every row, the blank ones too.
+  With `equals` and the four that ask for less or more it keeps none, so the download is empty, where
+  an earlier version could read `13/1/27` as a day in the year 13 (#163).
+
+### New: a plugin for agents
+
+- **A plugin for Claude Code** connects your own Alephgrid and the public documentation server, and adds
+  a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
+  change waits for you. You set the address and the key in Claude Code, not in a file. See
+  plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
 
 ### New: a plugin for agents
 

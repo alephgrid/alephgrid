@@ -14,7 +14,18 @@ use crate::reads::Db;
 use crate::sheets::{Anchor, SlotCell, LINK_SHEET};
 use crate::storage::{self, Link};
 use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Reference};
-use crate::workbook::Workbook;
+use crate::workbook::{Mutation, Workbook};
+
+/// The revision whose saved values go by the dates of filters as they are read since 0.6.0. A
+/// change by an older version makes a later revision and leaves this. Empty while cells wait for
+/// results: an older version may work those out with its own reading and make no revision, so the
+/// next open reads the dates of filters again.
+const DATES_READ: &str = "filter_dates_read";
+
+/// Go by the dates of filters as 0.6.0 read them: values that it saved belong to another view.
+fn read_otherwise(places: &mut Places) {
+    places.tables.iter_mut().filter(|t| t.read_anew).for_each(|t| t.state = !t.state);
+}
 
 /// The sheet cells a table formula reads, as written.
 pub(crate) fn cells_read(formula: &str) -> Vec<CellRef> {
@@ -154,6 +165,7 @@ impl Workbook {
     /// computed.
     pub(crate) fn sync_links(&mut self) -> Result<()> {
         let places = Places::load(&self.db())?;
+        self.dates_anew = places.tables.iter().any(|t| t.read_anew);
         let digest = places.digest();
         // A change of the sheets syncs as part of it and again at the end of the transaction:
         // with nothing changed in between there is nothing to do.
@@ -241,14 +253,86 @@ impl Workbook {
         let cells = storage::table_cells(&self.conn)?;
         let mut routed = HashMap::new();
         if !cells.is_empty() {
-            let places = Places::load(&self.db())?;
-            let placed: HashMap<u32, CellRef> = self.sheets().slot_cells().into_iter().map(|p| (p.slot, p.cell)).collect();
-            for c in cells.iter().filter(|c| c.value.is_some()) {
-                routed.insert(c.slot, places.reads(&c.formula, placed.get(&c.slot)).view);
+            let mut places = Places::load(&self.db())?;
+            if places.tables.iter().any(|t| t.read_anew) && !self.dates_read()? {
+                read_otherwise(&mut places);
             }
+            routed = self.views_of(&places, &cells);
         }
         self.routed = Some(routed);
         Ok(())
+    }
+
+    /// The view that the value of each table cell belongs to, by slot.
+    fn views_of(&self, places: &Places, cells: &[storage::TableCell]) -> HashMap<u32, u64> {
+        let placed: HashMap<u32, CellRef> = self.sheets().slot_cells().into_iter().map(|p| (p.slot, p.cell)).collect();
+        cells.iter().filter(|c| c.value.is_some()).map(|c| (c.slot, places.reads(&c.formula, placed.get(&c.slot)).view)).collect()
+    }
+
+    fn dates_read(&self) -> Result<bool> {
+        Ok(storage::meta_get(&self.conn, DATES_READ)?.is_some_and(|r| storage::revision(&self.conn).is_ok_and(|now| r == now.to_string())))
+    }
+
+    /// At the end of a change: its values go by the dates of filters as they are read now.
+    pub(crate) fn note_dates_read(&self, revision: u64) -> Result<()> {
+        if self.dates_anew && self.waiting.is_empty() {
+            storage::meta_set(&self.conn, DATES_READ, &revision.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Cells wait from here on, perhaps without a new revision. Should 0.6.0 open the file before
+    /// they are worked out, it does that by its own reading of dates, and makes no revision either.
+    pub(crate) fn forget_dates_read(&self) -> Result<()> {
+        if storage::meta_get(&self.conn, DATES_READ)?.is_some_and(|r| !r.is_empty()) {
+            storage::meta_set(&self.conn, DATES_READ, "")?;
+        }
+        Ok(())
+    }
+
+    /// After opening: results that 0.6.0 or older saved for a Table with a filter such as `4/1/27`,
+    /// which it read as a day in the year 4, are marked as out of date, and the cells among them
+    /// wait for [`crate::Reader::waiting_results`]. Reads no rows, and writes nothing where there
+    /// is no such filter. True when pivots are to follow with [`Workbook::calculate_pivots`].
+    pub fn renew_filter_dates(&mut self) -> Result<bool> {
+        if self.in_txn() {
+            bail!("a change is in progress");
+        }
+        let tables = crate::sheettables::tables_read_anew(&self.db())?;
+        if tables.is_empty() {
+            return Ok(false);
+        }
+        // Set by the change itself, with the places it loads.
+        self.routed = Some(HashMap::new());
+        let m = Mutation { id: None, op: crate::recalc::MARK, actor: None, summary: "Marked results as out of date".into() };
+        let done = self.run_mutation(&m, None, |wb| wb.mark_dates(&tables), |_| None);
+        if done.is_err() {
+            // The next change goes by the file: what was not marked is worked out then.
+            self.routed = None;
+        }
+        Ok(done?.1)
+    }
+
+    fn mark_dates(&mut self, tables: &[String]) -> Result<bool> {
+        let cells = storage::table_cells(&self.conn)?;
+        if !cells.is_empty() {
+            let mut places = Places::load(&self.db())?;
+            let views = self.views_of(&places, &cells);
+            if !self.dates_read()? {
+                read_otherwise(&mut places);
+                let old = self.views_of(&places, &cells);
+                let revision = storage::revision(&self.conn)?;
+                let mut waiting = self.waiting.clone();
+                let placed = self.sheets().slot_cells();
+                for p in placed.iter().filter(|p| views.get(&p.slot) != old.get(&p.slot)) {
+                    waiting.entry(p.slot).or_insert(revision);
+                }
+                self.set_waiting(waiting)?;
+            }
+            self.routed = Some(views);
+        }
+        crate::faults::check("mark_dates")?;
+        self.mark_pivots(tables)
     }
 
     /// See [`Self::sync_links`].

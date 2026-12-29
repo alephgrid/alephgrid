@@ -236,3 +236,59 @@ async fn a_summary_is_placed_in_one_step() {
     ws.ok("step_undo", json!({})).await;
     assert_eq!(ws.ok("sheets", json!({})).await.as_array().unwrap().len(), sheets.as_array().unwrap().len(), "the sheet goes with it");
 }
+
+/// A workbook that 0.6.0 saved with a filter on `4/1/27`, which it read as a day in the year 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn results_that_an_older_version_saved_are_renewed_for_someone_who_only_looks() {
+    use std::hash::{Hash, Hasher};
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("older").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT * FROM (VALUES (DATE '2027-04-01', 'b', 200), (DATE '0004-01-27', 'c', 300)) v(day, who, n)" })).await;
+    let (sheet, _) = placed(&mut ws).await;
+    ws.ok("sheet_slicer_add", json!({ "sheet": sheet, "table": "t", "column": "day", "place": { "row": 0, "column": 12, "width": 200, "height": 200 } })).await;
+    let filter = |day: &str| json!([{ "column": "day", "op": "eq", "value": day }]);
+    ws.ok("table_view_set", json!({ "table": "t", "sort": [], "filters": filter("0004-01-27"), "base_view_rev": 0 })).await;
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": [{ "row": 0, "column": 6, "value": "=SUM(C2:C9)" }] })).await;
+    let spec = json!({ "source": { "from": "table", "table": "t" }, "rows": [{ "column": "who" }], "columns": [], "values": [{ "aggregate": "sum", "column": "n" }], "slicers": true });
+    ws.ok("pivot_create", json!({ "sheet": sheet, "row": 20, "column": 6, "spec": spec })).await;
+    let cell = |row: u64, column: u64| json!({ "sheet": sheet, "row_start": row, "row_count": 1, "column_start": column, "column_count": 1 });
+    assert_eq!(ws.ok("sheet_fetch", cell(0, 6)).await["rows"][0][0][0], "300");
+    ws.close().await;
+    server.stop().await;
+
+    // As 0.6.0 leaves it.
+    let file = files_under(dir.path()).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(&wb)).unwrap();
+    let old = duckdb::Connection::open(&file).unwrap();
+    let mark = |day: &str| {
+        let filters: Vec<alephgrid_core::Filter> = serde_json::from_value(filter(day)).unwrap();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        serde_json::to_string(&(filters, vec![None::<String>])).unwrap().hash(&mut h);
+        format!("#{:x}", h.finish())
+    };
+    assert_eq!(old.execute("UPDATE _rf_meta SET value = replace(value, ?, ?) WHERE key = 'pivot_written' AND contains(value, ?)", [mark("0004-01-27"), mark("4/1/27"), mark("0004-01-27")]).unwrap(), 1);
+    assert_eq!(old.execute("UPDATE _rf_sheet_tables SET view = replace(view, '0004-01-27', '4/1/27')", []).unwrap(), 1);
+    drop(old);
+
+    let server = TestServer::start(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let pivot = ws.ok("sheet_pivots", json!({ "sheet": sheet })).await[0].clone();
+        let last = pivot["area"]["row"].as_u64().unwrap() + pivot["area"]["rows"].as_u64().unwrap() - 1;
+        let sum = ws.ok("sheet_fetch", cell(0, 6)).await;
+        let total = ws.ok("sheet_fetch", cell(last, 7)).await["rows"][0][0][0].clone();
+        if sum["rows"][0][0][0] == "200" && total == "200" && pivot["stale"] == false && sum["stale"].is_null() {
+            break;
+        }
+        assert!(std::time::Instant::now() < limit, "still old: {sum} {total} {pivot}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // A download of a view that this server would not open anew is not refused.
+    let own = json!({ "table": "t", "sort": [], "filters": [{ "column": "day", "op": "neq", "value": "13/1/27" }], "hidden": [] });
+    assert!(ws.call("open_view", json!({ "spec": own })).await.unwrap_err().contains("is not a date"));
+    let (status, _, bytes) = server.download(&format!("/api/workbooks/{wb}/export?spec={}&format=csv", urlencode(&own.to_string()))).await;
+    assert_eq!((status, parse_csv(&String::from_utf8(bytes).unwrap()).len()), (200, 3));
+    server.stop().await;
+}

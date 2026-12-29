@@ -28,6 +28,22 @@ fn job(class: Class) -> Job {
     Job { key: (0, N.fetch_add(1, Ordering::Relaxed)), class, deadline: Instant::now() + LIMIT }
 }
 
+/// Background work: until this is dropped, by a panic too, the workbook is not idle.
+struct Busy(Arc<WorkbookHandle>);
+
+impl Busy {
+    fn new(h: &Arc<WorkbookHandle>) -> Busy {
+        h.keep_open(true);
+        Busy(h.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.keep_open(false);
+    }
+}
+
 /// The one replacement of grids a workbook has queued. The next can be queued once this is
 /// dropped: with its job, whether that ran, failed or was refused.
 struct Replacing(Arc<WorkbookHandle>);
@@ -46,11 +62,23 @@ impl WorkbookHandle {
         let waiting = self.waiting.subscribe();
         runtime.spawn(calculate(Arc::downgrade(self), waiting));
         // Also notes what was waiting when the workbook was closed.
-        if let Err(e) = self.with_engine(|wb| {
+        // Results that an older version saved wait too, where it read a filter's date otherwise.
+        match self.with_engine(|wb| {
             wb.put_off_results(Some(READ_WITHIN_CHANGE));
-            Ok(())
+            wb.renew_filter_dates()
         }) {
-            tracing::warn!(workbook = self.id.as_str(), "calculating formulas in the background: {e:#}");
+            Ok(true) => {
+                let handle = Arc::downgrade(self);
+                runtime.spawn(async move {
+                    let Some(h) = handle.upgrade() else { return };
+                    let _busy = Busy::new(&h);
+                    if let Err(e) = h.calculate_pivots().await {
+                        tracing::warn!(workbook = h.id.as_str(), "calculating pivot tables after opening: {e:#}");
+                    }
+                });
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(workbook = self.id.as_str(), "calculating formulas in the background: {e:#}"),
         }
     }
 
@@ -69,6 +97,14 @@ impl WorkbookHandle {
             }
             true
         });
+    }
+
+    async fn calculate_pivots(self: &Arc<Self>) -> anyhow::Result<()> {
+        self.store(|wb| wb.calculate_pivots()).await?;
+        // Someone may have the sheet open already: where its pivots are can have changed.
+        let revision = self.with_reader(|r| r.revision())?;
+        let _ = self.events.send(Event::SheetChanged { sheet: None, origin: 0, revision });
+        Ok(())
     }
 
     /// Have the writer replace grids that newer results outdated (see
@@ -137,7 +173,7 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
         if asked.is_empty() {
             continue;
         }
-        h.keep_open(true);
+        let _busy = Busy::new(&h);
         let (stop, stopped) = watch::channel(false);
         let read = h.run(job(Class::Bulk), Some(stopped), None, Work::Read(Box::new(|r: &Reader| r.waiting_results())));
         tokio::pin!(read);
@@ -165,7 +201,6 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
         if let Err(e) = done {
             let why = e.downcast_ref::<JobError>();
             if h.is_closing() {
-                h.keep_open(false);
                 return;
             }
             match why {
@@ -182,6 +217,5 @@ async fn calculate(handle: Weak<WorkbookHandle>, mut waiting: watch::Receiver<Ti
                 }
             }
         }
-        h.keep_open(false);
     }
 }
