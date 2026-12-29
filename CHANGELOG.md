@@ -107,10 +107,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - After the upgrade, evidence from an earlier wide read that came back with empty rows (#294) counts as
   changed. A proposal that rests on it goes stale; the agent can read again and propose again.
 - An agent that reads a formula cell while its new result is worked out is told so. `read_sheet` and
-  `read_range` list such cells in `stale`, as `[row, column]` counted from 0, and say
-  `"exact": false`. The pages of `fetch_result` carry the list too. The receipt, the ledger entry and
-  `verify_result` say how many cells waited (`waiting_cells`). Before, the answer gave the earlier
-  value and called itself exact. A read with no waiting cell is answered as before. (#292)
+  `read_range` say `"exact": false` and how many cells waited (`waiting_cells`), and list those among
+  the rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists
+  its own. The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave
+  the earlier value and called itself exact. A read with no waiting cell is answered as before. (#292)
 - A proposal made while cells it rests on still wait holds until their new results arrive. The review
   says how many cells waited when it was checked. (#292)
 - `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula

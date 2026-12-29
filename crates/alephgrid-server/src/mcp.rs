@@ -954,6 +954,8 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
         c.truncated = true;
         bytes = artifact(&c.columns, &c.rows);
     }
+    // Only the cells the result kept: the agent has no others to read again.
+    c.stale = waiting_among(req, &c.stale, 0, c.rows.len());
     let dir = results_dir(state);
     std::fs::create_dir_all(&dir)?;
     sweep(&dir);
@@ -1121,6 +1123,18 @@ fn count_waiting(v: &mut Value, waiting: usize) {
     }
 }
 
+/// The waiting cells of a sheet read (`stale`, by their place in the sheet) that are in its rows
+/// `from` to `to` (not included), counted from the first row asked for.
+fn waiting_among(req: &Request, stale: &[(u32, u32)], from: usize, to: usize) -> Vec<(u32, u32)> {
+    let first = match req {
+        Request::Sheet { range, .. } | Request::Range { range, .. } => range_of(range).map_or(0, |(row, ..)| row as usize),
+        _ => 0,
+    };
+    // An agent chooses the offset of a page: it can be any number.
+    let asked = first.saturating_add(from)..first.saturating_add(to);
+    stale.iter().copied().filter(|(row, _)| asked.contains(&(*row as usize))).collect()
+}
+
 /// Name the cells that waited for a new result; nothing is added when none did.
 fn mark_stale(v: &mut Value, stale: &[(u32, u32)]) {
     if !stale.is_empty() {
@@ -1141,7 +1155,9 @@ fn reply(r: &Receipt, c: &Computed) -> Value {
         "handle": r.handle,
         "receipt": receipt_json(r),
     });
-    mark_stale(&mut out, &c.stale);
+    // The cells of the rows shown here, and how many there are in all: thousands can wait.
+    mark_stale(&mut out, &waiting_among(&r.request, &c.stale, 0, preview.len()));
+    count_waiting(&mut out, c.stale.len());
     if let Some(t) = c.total {
         out["total_rows"] = json!(t);
     }
@@ -1283,16 +1299,16 @@ fn tools() -> Vec<Value> {
                 "filters": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "op": { "type": "string", "enum": ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "not_contains", "starts_with", "is_empty", "not_empty"] }, "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }, { "type": "null" }], "description": "Compared with the cell value; not needed for is_empty and not_empty" } }, "required": ["column", "op"] } },
                 "sort": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "desc": { "type": "boolean" } }, "required": ["column"] } },
                 "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["workbook", "table"])),
-        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it lists such cells in stale, as [row, column] in the sheet counted from 0, and says exact: false. Read them again for the new values. exact: true means that nothing was cut short and no cell waited. exact is also false when a Table is sorted or filtered by formula results that are still being worked out.",
+        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it says exact: false, gives the number of such cells in the range as waiting_cells, and lists those among the rows it shows in stale, as [row, column] in the sheet counted from 0; each page of fetch_result lists its own. Read them again for the new values. exact: true means that nothing was cut short and no cell waited. exact is also false when a Table is sorted or filtered by formula results that are still being worked out.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
-        tool("read_sheet", "Read sheet cells", "Shown values of the ordinary cells of a sheet range (at most 5,000 cells; read_range also reads Tables), with the formulas of its formula cells. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it lists such cells in stale, as [row, column] in the sheet counted from 0, and says exact: false. Read them again for the new values. exact: true means that nothing was cut short and no cell waited.",
+        tool("read_sheet", "Read sheet cells", "Shown values of the ordinary cells of a sheet range (at most 5,000 cells; read_range also reads Tables), with the formulas of its formula cells. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it says exact: false, gives the number of such cells in the range as waiting_cells, and lists those among the rows it shows in stale, as [row, column] in the sheet counted from 0; each page of fetch_result lists its own. Read them again for the new values. exact: true means that nothing was cut short and no cell waited.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
         tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time. The read becomes evidence (a premise) of what this run proposes next.",
             obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "wait_seconds": wait, "tolerance": tolerance.clone() }), &["workbook", "sql"])),
         tool("explain_query", "Explain a query", "The engine's plan for a read-only SQL query, without running it.", obj(json!({ "workbook": wb, "sql": { "type": "string" } }), &["workbook", "sql"])),
         tool("run_saved_query", "Run a saved query", "Run a query saved in the workbook, by name or id. The read becomes evidence (a premise) of what this run proposes next.", obj(json!({ "workbook": wb, "query": { "type": "string" }, "wait_seconds": wait, "tolerance": tolerance }), &["workbook", "query"])),
         tool("run_analysis", "Run a saved analysis", "Run an analysis saved in the workbook (a pivot, summary or join), by name or id.", obj(json!({ "workbook": wb, "analysis": { "type": "string" }, "wait_seconds": wait }), &["workbook", "analysis"])),
-        tool("fetch_result", "Fetch result rows", "Rows of a result from its handle, from an offset (at most 500).", obj(json!({ "handle": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["handle"])),
+        tool("fetch_result", "Fetch result rows", "Rows of a result from its handle, from an offset (at most 500). For cells of a sheet, stale lists the cells among these rows that waited for a new result when they were read; exact: false says that the whole result is not exact, also when this page lists none.", obj(json!({ "handle": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["handle"])),
         tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash. exact: false with waiting_cells says that so many sheet cells still waited for a new result when it was read.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
         tool("job_status", "Job status", "The status, or the result, of a request that returned a job id.", obj(json!({ "job": { "type": "string" } }), &["job"])),
         json!({ "name": "propose_saved_query", "title": "Propose a saved query",
@@ -1755,10 +1771,10 @@ async fn call_tool(state: &Shared, agent: &Agent, name: &str, args: &Value) -> s
                 }
                 let end = offset + rows.len();
                 let mut page = json!({ "columns": data["columns"], "offset": offset, "rows": rows, "rows_in_result": receipt.rows, "more": (end as u64) < receipt.rows, "truncated": receipt.truncated, "receipt": receipt_json(&receipt) });
-                // A page is read without the first answer beside it.
+                // A page is read without the first answer beside it. It names its own cells.
                 if !receipt.stale.is_empty() {
                     page["exact"] = json!(false);
-                    mark_stale(&mut page, &receipt.stale);
+                    mark_stale(&mut page, &waiting_among(&receipt.request, &receipt.stale, offset, end));
                 }
                 Ok(page)
             }))

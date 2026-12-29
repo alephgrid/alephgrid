@@ -89,15 +89,17 @@ nothing if it is new. `read_sheet` and `read_range` do not wait for it. They ans
 such cells of the range in `stale`, and say `"exact": false`:
 
 ```json
-{ "rows": [["Largest", "96"], ["Plain", "7"]], "exact": false, "stale": [[0, 1]], "truncated": false }
+{ "rows": [["Largest", "96"], ["Plain", "7"]], "exact": false, "waiting_cells": 1, "stale": [[0, 1]], "truncated": false }
 ```
 
 Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
-get the new values. `stale` is absent when no cell waited. Each page of `fetch_result` carries the same
-`stale` and `"exact": false`. The receipt, the ledger entry and `verify_result` give the number of such
-cells instead: `"exact": false, "waiting_cells": 1`. `exact` is true when no cell waited, the result
-was not cut short (`truncated`), and no Table in it was sorted or filtered by formula results that are
-still being worked out.
+get the new values. `waiting_cells` is the number of such cells in the whole result, and `stale` lists
+those among the rows shown. Each page of `fetch_result` lists the cells among its own rows, and says
+`"exact": false` even if it has none. Both are absent when no cell waited. The receipt, the ledger
+entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
+
+`exact` is true when no cell waited, the result was not cut short (`truncated`), and no Table in it was
+sorted or filtered by formula results that are still being worked out.
 
 ## Changing a workbook
 

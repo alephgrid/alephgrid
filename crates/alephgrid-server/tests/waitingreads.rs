@@ -664,7 +664,7 @@ async fn the_waiting_cells_are_listed_as_sheet_fetch_lists_them() {
             let answer = mcp.tool(tool, json!({ "workbook": wb, "sheet": "Report", "range": range })).await;
             assert_eq!((&answer["stale"], &answer["exact"], &answer["truncated"]), (&cells, &json!(false), &json!(false)), "{tool} {range}: {answer}");
             let waiting = json!(cells.as_array().unwrap().len());
-            assert_eq!(answer["receipt"]["waiting_cells"], waiting, "{tool} {range}: {answer}");
+            assert_eq!((&answer["waiting_cells"], &answer["receipt"]["waiting_cells"]), (&waiting, &waiting), "{tool} {range}: {answer}");
             let page = mcp.tool("fetch_result", json!({ "handle": answer["handle"] })).await;
             assert_eq!((&page["stale"], &page["exact"], &page["receipt"]), (&cells, &json!(false), &answer["receipt"]), "{tool} {range}: {page}");
             let kept = read_receipts(&server, &wb).pop().unwrap();
@@ -673,6 +673,36 @@ async fn the_waiting_cells_are_listed_as_sheet_fetch_lists_them() {
     }
     let answer = ws.ok("area_read", area(p.report, 0, 0, 4, 4)).await;
     assert_eq!(answer["cells"]["stale"], json!([[0, 1], [2, 1]]), "{answer}");
+    drop(held);
+    server.stop().await;
+}
+
+/// Thousands of cells can wait at once. An answer names those among the rows it shows and says how
+/// many there are; each page names its own, and together the pages name all of them once.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_page_names_the_waiting_cells_among_its_own_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    // In column L, rows counted from 0. The read starts at row 2 and shows rows 2 to 101 first.
+    let rows = [2, 101, 102, 300, 601];
+    let inputs: Vec<Value> = rows.iter().map(|r| json!({ "row": r, "column": 11, "value": "=B1+1" })).collect();
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": inputs })).await;
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for tool in ["read_sheet", "read_range"] {
+        let answer = mcp.tool(tool, json!({ "workbook": wb, "sheet": "Report", "range": "L3:L602" })).await;
+        assert_eq!((&answer["rows_shown"], &answer["rows_in_result"]), (&json!(100), &json!(600)), "{tool}");
+        assert_eq!((&answer["stale"], &answer["waiting_cells"], &answer["exact"]), (&json!([[2, 11], [101, 11]]), &json!(5), &json!(false)), "{tool}");
+        let mut listed = 0;
+        for (offset, own) in [(0, json!([[2, 11], [101, 11]])), (100, json!([[102, 11]])), (200, json!([[300, 11]])), (300, Value::Null), (400, Value::Null), (500, json!([[601, 11]]))] {
+            let page = mcp.tool("fetch_result", json!({ "handle": answer["handle"], "offset": offset, "limit": 100 })).await;
+            assert_eq!(page["rows"].as_array().unwrap().len(), 100, "{tool}, from {offset}");
+            assert_eq!((&page["stale"], &page["exact"]), (&own, &json!(false)), "{tool}, from {offset}");
+            assert_eq!(page["receipt"], answer["receipt"], "{tool}, from {offset}");
+            listed += own.as_array().map_or(0, Vec::len);
+        }
+        assert_eq!(json!(listed), answer["waiting_cells"], "{tool}: the pages name every cell once");
+    }
     drop(held);
     server.stop().await;
 }
