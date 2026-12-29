@@ -17,7 +17,9 @@ use crate::table_formula::{references, rewrite_cells, CellRef, CellValue, Refere
 use crate::workbook::{Mutation, Workbook};
 
 /// The revision whose saved values go by the dates of filters as they are read since 0.6.0. A
-/// change by an older version makes a later revision and leaves this.
+/// change by an older version makes a later revision and leaves this. Empty while cells wait for
+/// results: an older version may work those out with its own reading and make no revision, so the
+/// next open reads the dates of filters again.
 const DATES_READ: &str = "filter_dates_read";
 
 /// Go by the dates of filters as 0.6.0 read them: values that it saved belong to another view.

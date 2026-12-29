@@ -56,7 +56,7 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a while, when the workbook was opened again, or when a calculated column of a large Table was worked out
   again, and the totals still counted it. Now an idle grid keeps such rows while a formula reads them by
   address. In the other two cases they go, and those formulas are marked as waiting until they are worked
-  out again. Opening a workbook without such rows changes and calculates nothing.
+  out again.
 - **Totals that 0.6.0 or earlier saved wrong are put right once.** The first open of a file last changed by
   an earlier version works out every formula over a Table again, from the rows. They are marked as waiting
   until then. Later opens calculate nothing.
