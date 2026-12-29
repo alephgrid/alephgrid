@@ -77,9 +77,11 @@ such cells of the range in `stale`, and say `"exact": false`:
 ```
 
 Each entry is `[row, column]` in the sheet, counted from 0: `[0, 1]` is B1. Read the range again to
-get the new values. `stale` is absent when no cell waited. It is also in the receipt and in each page
-of `fetch_result`; a page then says `"exact": false` too. `exact` is true when no cell waited and the
-result was not cut short (`truncated`).
+get the new values. `stale` is absent when no cell waited. Each page of `fetch_result` carries the same
+`stale` and `"exact": false`. The receipt, the ledger entry and `verify_result` give the number of such
+cells instead: `"exact": false, "waiting_cells": 1`. `exact` is true when no cell waited, the result
+was not cut short (`truncated`), and no Table in it was sorted or filtered by formula results that are
+still being worked out.
 
 ## Changing a workbook
 
@@ -349,7 +351,11 @@ and `propose` for every tool that changes something or asks to. Proposal tools p
   revisions, the row count and a keyed digest of what came back, never the values. A changeset
   carries its run's premises for that workbook (the newest 25) in `premises`. If a premise's
   data moves before a person approves, the changeset goes `stale` and `reason` names the read,
-  the table and the revision that moved it; a proposal whose evidence already moved is refused. Read
+  the table and the revision that moved it; a proposal whose evidence already moved is refused. Sheet
+  cells are read again and compared. A `read_range` that holds a Table's rows goes by the Table's data
+  alone: sorting or filtering the Table does not move it, and an ordinary cell in the same range is not
+  checked. While cells wait for a new result, their earlier values are compared, and `check.reason`
+  says how many cells wait. Read
   again (a new read of the same request replaces the old one) and propose again with
   `supersedes`. Give `run_query` or `run_saved_query` a `tolerance` (a fraction: 0.02 is 2%)
   when a one-row numeric result may move a little without changing the proposal. Runs live in
