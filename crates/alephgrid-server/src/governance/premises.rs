@@ -231,7 +231,7 @@ pub fn evaluate(state: &Shared, workbook: &str, r: &alephgrid_core::Reader, prem
             }
             let changes = r.table_changes(&moved, p.revision, 5).unwrap_or_default();
             if p.coarse && moved.is_empty() {
-                return check("moved", "the read held more than is kept, so it cannot be compared with the cells as they are now".into(), None, None, changes);
+                return check("moved", "the read held more than is kept, so it cannot be compared with the cells as they are now; read a smaller range".into(), None, None, changes);
             }
             if p.coarse {
                 return check("moved", format!("{} changed since revision {}, and the read matched more rows than it kept, so any change to its tables counts", moved.join(", "), p.revision), None, None, changes);
