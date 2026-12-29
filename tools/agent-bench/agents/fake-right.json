@@ -1,0 +1,13 @@
+{
+  "name": "scripted agent, always right (no AI)",
+  "command": {
+    "file": "node {kit}/agents/fake.mjs right --data-dir {data_dir}",
+    "alephgrid": "node {kit}/agents/fake.mjs right --data-dir {data_dir} --mcp-config {mcp_config}"
+  },
+  "output": {
+    "format": "jsonl",
+    "answer": { "where": { "type": "end" }, "path": "text" },
+    "usage": { "where": { "type": "end" }, "input": "usage.input", "output": "usage.output" },
+    "live": { "where": { "type": "step" }, "id": "id", "input": "usage.input", "output": "usage.output" }
+  }
+}

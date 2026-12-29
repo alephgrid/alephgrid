@@ -158,7 +158,7 @@ pub(crate) fn compile_report(db: &Db, table: &str, groups: &[String], measures: 
     let mut conditions = Vec::new();
     for f in filters {
         let c = all.iter().find(|c| c.name == f.column).ok_or_else(|| anyhow!("unknown column {:?} in {table}", f.column))?;
-        conditions.push(filter_sql(c, f)?);
+        conditions.push(filter_sql(db.conn, table, c, f)?);
     }
     for s in slicers.iter().filter(|s| s.table.eq_ignore_ascii_case(table)) {
         column(db, table, &s.column)?;

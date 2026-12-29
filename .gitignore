@@ -27,3 +27,6 @@ deploy/**/.env
 /mcp-registry-key.pem
 /*.pem
 /server.json
+
+# Scratch folders of the timing harness
+/tools/bench/.work/

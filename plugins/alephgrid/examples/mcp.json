@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "alephgrid": {
+      "type": "http",
+      "url": "http://127.0.0.1:7878/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_KEY"
+      }
+    },
+    "alephgrid-docs": {
+      "type": "http",
+      "url": "https://alephgrid.dev/mcp"
+    }
+  }
+}

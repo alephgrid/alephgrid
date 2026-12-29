@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -17,6 +18,7 @@ use serde_json::Value;
 use crate::catalog::{Materialized, PosIndex, Shared, ViewEntry};
 use crate::limits;
 use crate::model::*;
+use crate::sheets::times::{date_in, filter_date};
 use crate::sql::{formula_to_sql, id_list, ident, lit};
 use crate::sqlpolicy::{self, CheckedSelect, NotAllowed, QueryParam};
 use crate::storage::{self, ID, ORD};
@@ -866,7 +868,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         for f in &spec.filters {
             let col = by_name.get(f.column.as_str()).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filter_sql(col, f)?;
+            filter_sql(self.conn, &spec.table, col, f)?;
         }
         for k in &spec.sort {
             if !by_name.contains_key(k.column.as_str()) {
@@ -874,6 +876,37 @@ impl Db<'_> {
             }
         }
         Ok(all)
+    }
+
+    /// Refuse a filter of `spec` that compares dates with text that is no date, as typing it is
+    /// refused. One that the Table has already, in the view everyone sees, in a saved view or in
+    /// `had`, stays: it was set before this was asked.
+    pub(crate) fn expect_dates(&self, spec: &ViewSpec, had: &[Filter]) -> Result<()> {
+        let mut known: Option<Vec<Filter>> = None;
+        let columns = if spec.filters.is_empty() { vec![] } else { self.columns(&spec.table)? };
+        for f in spec.filters.iter().filter(|f| !had.contains(f)) {
+            let Some(col) = columns.iter().find(|c| c.name == f.column) else { continue };
+            let Some(text) = date_asked(col.kind, f) else { continue };
+            let day_first = days_first(self.conn, &spec.table, std::slice::from_ref(f))?[0];
+            let ty = if col.kind == Kind::Date { "DATE" } else { "TIMESTAMP" };
+            if let Some(date) = filter_date(&text, day_first, col.kind == Kind::Datetime) {
+                if self.conn.query_row(&format!("SELECT TRY_CAST({} AS {ty}) IS NOT NULL", lit(&date)), [], |r| r.get(0))? {
+                    continue;
+                }
+            }
+            let known = match &mut known {
+                Some(known) => known,
+                none => {
+                    let shared = crate::sheettables::home_of(self.conn, &spec.table)?.map(|h| h.view.filters);
+                    let saved = self.saved_views(Some(&spec.table))?.into_iter().flat_map(|v| v.spec.filters);
+                    none.insert(shared.into_iter().flatten().chain(saved).collect())
+                }
+            };
+            if !known.contains(f) {
+                bail!("{text:?} is not {}, which {:?} holds", wire::type_words(&col.sql_type), col.name);
+            }
+        }
+        Ok(())
     }
 
     /// A SELECT over the rows `spec` shows, with its columns and in its order (U.05): the SQL
@@ -885,7 +918,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let columns: Vec<String> = all.iter().filter(|c| !spec.hidden.contains(&c.name)).map(|c| ident(&c.name)).collect();
         let mut sql = format!("SELECT {}\nFROM {}", columns.join(", "), ident(&spec.table));
-        let conditions = spec.filters.iter().map(|f| filter_sql(by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
+        let conditions = spec.filters.iter().map(|f| filter_sql(self.conn, &spec.table, by_name[f.column.as_str()], f)).collect::<Result<Vec<_>>>()?;
         if !conditions.is_empty() {
             sql.push_str(&format!("\nWHERE {}", conditions.join("\n  AND ")));
         }
@@ -916,19 +949,28 @@ impl Db<'_> {
     pub fn materialize(&self, entry: &ViewEntry) -> Result<Arc<Materialized>> {
         let (spec, order) = self.current_spec(entry)?;
         let gen = storage::table_meta(self.conn, &spec.table)?.gen;
+        let days_first = days_first(self.conn, &spec.table, &spec.filters)?;
         let mut slot = entry.mat.lock().unwrap_or_else(|e| e.into_inner());
         // A view built on stored results is rebuilt once newer results are installed.
         let current = |m: &Materialized| match &m.results {
             None => true,
             Some(r) => self.shared.committed_results(&spec.table).is_none_or(|c| c.id == r.id),
         };
-        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && current(m)) {
+        // Not under formulas that read the rows shown: the writer does that, and marks them.
+        let held = |m: &Materialized| {
+            let held = entry.of_table && m.perm.is_some() && self.shared.rows_are_read(m);
+            if held {
+                self.shared.outdated.lock().unwrap_or_else(|e| e.into_inner()).insert(spec.table.clone());
+            }
+            held
+        };
+        if let Some(m) = slot.as_ref().filter(|m| m.gen == gen && m.spec == spec && m.days_first == days_first && (current(m) || held(m))) {
             if in_order(&m.columns, &order) {
                 return Ok(m.clone());
             }
             // Only the order of the columns changed: the rows keep their places.
             let columns = ordered(m.columns.clone(), &order);
-            let m = Arc::new(Materialized { gen, spec, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone() });
+            let m = Arc::new(Materialized { gen, spec, days_first, columns, row_count: m.row_count, perm: m.perm.clone(), results: m.results.clone(), rows_at: m.rows_at.load(Ordering::SeqCst).into(), built_at: m.built_at });
             if !self.in_txn {
                 *slot = Some(m.clone());
             }
@@ -938,15 +980,15 @@ impl Db<'_> {
         let columns = ordered(all.iter().filter(|c| !spec.hidden.contains(&c.name)).cloned().collect(), &order);
         let built = if spec.is_identity() {
             let row_count = self.count_rows(&spec.table)?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: None, results: None }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: None, results: None, rows_at: 0.into(), built_at: 0 }
         } else {
             if self.in_txn {
                 bail!("view {} changed during this operation; try again", entry.id);
             }
             let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
             let mut conditions = Vec::new();
-            for f in &spec.filters {
-                conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+            for (f, day_first) in spec.filters.iter().zip(&days_first) {
+                conditions.push(condition_sql(by_name[f.column.as_str()], f, *day_first)?);
             }
             let mut order: Vec<String> = spec
                 .sort
@@ -964,8 +1006,10 @@ impl Db<'_> {
             let results = if stored_only { None } else { self.results_for_view(&spec.table)? };
             let perm = self.shared.new_scratch(&format!("v{}", entry.id));
             // Build from one snapshot and stamp it with that snapshot's generation.
-            let (row_count, gen) = self.snapshot(|| {
+            let (row_count, gen, rows_at, built_at) = self.snapshot(|| {
                 let gen = storage::table_meta(self.conn, &spec.table)?.gen;
+                // Formula columns may come from older results, or change with other tables.
+                let rows_at = if stored_only { storage::data_revisions(self.conn)?.get(&spec.table).copied().unwrap_or(0) } else { 0 };
                 let source = match &results {
                     _ if stored_only => format!("SELECT * FROM main.{}", ident(&spec.table)),
                     // Fresh results holding every column used: the table itself is not read.
@@ -981,9 +1025,14 @@ impl Db<'_> {
                     order.join(", ")
                 ))?;
                 let n: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {}", perm.qualified()), [], |r| r.get(0))?;
-                Ok((n as u64, gen))
+                let built_at = match &results {
+                    None => storage::revision(self.conn)?,
+                    Some((r, None)) => r.revision,
+                    Some(_) => 0,
+                };
+                Ok((n as u64, gen, rows_at, built_at))
             })?;
-            Materialized { gen, spec: spec.clone(), columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r) }
+            Materialized { gen, spec: spec.clone(), days_first, columns, row_count, perm: Some(Arc::new(perm)), results: results.map(|(r, _)| r), rows_at: rows_at.into(), built_at }
         };
         let built = Arc::new(built);
         if !self.in_txn {
@@ -1011,7 +1060,7 @@ impl Db<'_> {
             let m = self.materialize(&entry)?;
             let out = self.snapshot(|| {
                 let (spec, order) = self.current_spec(&entry)?;
-                if storage::table_meta(self.conn, &spec.table)?.gen != m.gen || spec != m.spec || !in_order(&m.columns, &order) {
+                if storage::table_meta(self.conn, &spec.table)?.gen != m.gen || spec != m.spec || days_first(self.conn, &spec.table, &spec.filters)? != m.days_first || !in_order(&m.columns, &order) {
                     return Ok(None);
                 }
                 f(&m).map(Some)
@@ -1182,7 +1231,7 @@ impl Db<'_> {
         let by_name: HashMap<&str, &Column> = all.iter().map(|c| (c.name.as_str(), c)).collect();
         let mut conditions = Vec::new();
         for f in spec.filters.iter().filter(|f| f.column != column) {
-            conditions.push(filter_sql(by_name[f.column.as_str()], f)?);
+            conditions.push(filter_sql(self.conn, &spec.table, by_name[f.column.as_str()], f)?);
         }
         let limit = limit.clamp(1, crate::limits::MAX_COLUMN_VALUES);
         let c = ident(column);
@@ -1735,25 +1784,68 @@ pub(crate) fn value_text(col: &Column) -> String {
     }
 }
 
-pub(crate) fn filter_sql(col: &Column, f: &Filter) -> Result<String> {
-    let c = ident(&col.name);
-    let text = || match &f.value {
+/// Which of the filters on columns of `table` are read day first, as `4/1/27` is where the column
+/// is shown so. A filter that reads the same either way is `false`. What is kept of filtered rows
+/// is kept for these too: they change with how the column is shown, and not with the filter.
+pub(crate) fn days_first(conn: &Connection, table: &str, filters: &[Filter]) -> Result<Vec<bool>> {
+    filters
+        .iter()
+        .map(|f| match &f.value {
+            Value::String(s) if filter_date(s, false, true) != filter_date(s, true, true) => crate::analysis::shows_day_first(conn, table, &f.column),
+            _ => Ok(false),
+        })
+        .collect()
+}
+
+/// The text of the date that a filter on a column of this kind compares with; `None` when it compares with none.
+fn date_asked(kind: Kind, f: &Filter) -> Option<String> {
+    use FilterOp::*;
+    if !matches!(kind, Kind::Date | Kind::Datetime) || !matches!(f.op, Eq | Neq | Gt | Gte | Lt | Lte) {
+        return None;
+    }
+    Some(value_asked(f)).filter(|text| !text.trim().is_empty())
+}
+
+fn value_asked(f: &Filter) -> String {
+    match &f.value {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
-    };
+    }
+}
+
+/// Whether the filter's date is read in another way than the database reads its text, as it did
+/// up to 0.6.0. What a file keeps of the filtered rows may be from then. "Not equals" hid blank rows
+/// where the database read no date: also true for some dates it did read, such as those before 1900.
+pub(crate) fn read_anew(kind: Kind, f: &Filter, day_first: bool) -> bool {
+    date_asked(kind, f).is_some_and(|text| filter_date(&text, day_first, kind == Kind::Datetime).is_none_or(|d| d.trim() != text.trim() || f.op == FilterOp::Neq && date_in(d.trim(), "general").is_none()))
+}
+
+/// The SQL condition of a filter on the column `col` of `table`.
+pub(crate) fn filter_sql(conn: &Connection, table: &str, col: &Column, f: &Filter) -> Result<String> {
+    condition_sql(col, f, days_first(conn, table, std::slice::from_ref(f))?[0])
+}
+
+/// [`filter_sql`] where it is known whether the filter is read day first ([`days_first`]).
+pub(crate) fn condition_sql(col: &Column, f: &Filter, day_first: bool) -> Result<String> {
+    let c = ident(&col.name);
+    let text = || value_asked(f);
+    // What is no date is none here; `expect_dates` refuses it where a filter is set.
+    let date = |time: bool| filter_date(&text(), day_first, time).map_or("NULL".into(), |d| lit(&d));
     let rhs = || -> String {
         match col.kind {
             Kind::Int | Kind::Number => format!("TRY_CAST({} AS DOUBLE)", lit(&text())),
             Kind::Bool => format!("TRY_CAST({} AS BOOLEAN)", lit(&text())),
-            Kind::Date => format!("TRY_CAST({} AS DATE)", lit(&text())),
-            Kind::Datetime => format!("TRY_CAST({} AS TIMESTAMP)", lit(&text())),
+            Kind::Date => format!("TRY_CAST({} AS DATE)", date(false)),
+            Kind::Datetime => format!("TRY_CAST({} AS TIMESTAMP)", date(true)),
             _ => lit(&text()),
         }
     };
     let lhs = if col.kind == Kind::Text { format!("CAST({c} AS VARCHAR)") } else { c.clone() };
     Ok(match f.op {
         FilterOp::Eq => format!("{lhs} = {}", rhs()),
+        // No row holds what is no date, so all are kept, the blank ones too.
+        FilterOp::Neq if date_asked(col.kind, f).is_some() => format!("({lhs} IS DISTINCT FROM {0} OR {0} IS NULL)", rhs()),
         FilterOp::Neq => format!("({lhs} IS DISTINCT FROM {})", rhs()),
         FilterOp::Gt => format!("{lhs} > {}", rhs()),
         FilterOp::Gte => format!("{lhs} >= {}", rhs()),

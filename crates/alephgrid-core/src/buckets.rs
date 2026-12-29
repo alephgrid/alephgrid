@@ -96,7 +96,7 @@ pub(crate) fn numbers_sql(db: &Db, table: &str, column: &str, filters: &[Filter]
     if !c.kind.is_numeric() {
         bail!("a histogram counts numbers; {column:?} is {}", c.sql_type);
     }
-    let conditions = filters.iter().map(|f| filter_sql(find(&f.column)?, f)).collect::<Result<Vec<_>>>()?;
+    let conditions = filters.iter().map(|f| filter_sql(db.conn, table, find(&f.column)?, f)).collect::<Result<Vec<_>>>()?;
     let rows = if conditions.is_empty() { String::new() } else { format!(" WHERE {}", conditions.join(" AND ")) };
     Ok(format!("SELECT v FROM (SELECT CAST({} AS DOUBLE) AS v FROM ({}) t{rows}) WHERE v IS NOT NULL AND isfinite(v)", ident(column), db.relation(table)?))
 }
