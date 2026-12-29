@@ -34,6 +34,7 @@ if (config) {
   if (!/^orders\.(csv|parquet)(,orders\.parquet)?$/.test(here)) throw new Error(`the folder should hold the data files alone, but holds ${here}`);
   if (process.env.ALEPHGRID_AGENT_TOKEN) throw new Error("the file mode should have no token");
 }
+say({ type: "env", names: Object.keys(process.env).sort() }); // the names alone: test.mjs looks at them
 step("one", 900, 10);
 step("one", 1000, 50); // the same step again: counted once
 

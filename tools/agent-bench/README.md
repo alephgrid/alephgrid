@@ -25,13 +25,14 @@ node tools/agent-bench/bench.mjs prepare --rows 200000 --data /big/disk/bench
 node tools/agent-bench/bench.mjs selftest --data /big/disk/bench
 
 # 3. Run the agent: 20 questions, 3 times, in both modes. THIS COSTS MONEY.
+#    It stops before the runs together pass 20 USD, so perhaps before all 120 are done.
 BENCH_MODEL=... node tools/agent-bench/bench.mjs run --data /big/disk/bench \
-  --agent tools/agent-bench/agents/claude-code.json --repeats 3 --max-cost 1
+  --agent tools/agent-bench/agents/claude-code.json --repeats 3 --max-cost 1 --max-total-cost 20
 ```
 
 Give `--bin FILE` when `alephgrid` is not on the path. `--help` lists every option. Try one
-question first: `--questions q04 --repeats 1`. `probe` runs only the table of MCP calls, and
-`node --test tools/agent-bench/test.mjs` tests the scorer without a server.
+question first: `--questions q04 --repeats 1 --max-total-cost 2`. `probe` runs only the table of MCP calls, and
+`node --test tools/agent-bench/test.mjs` tests the kit without a server.
 
 A run writes to its own folder: `results.md`, `results.json`, `runs.jsonl` (one line per run),
 `run.json` (the settings) and `raw/` (all that the agent printed). The connection's token is
@@ -95,18 +96,44 @@ run.** Check its options against your version first.
   `{max_tokens}`, `{max_cost_usd}`, `{time_limit}`. The connection's token is also in
   `ALEPHGRID_AGENT_TOKEN`. `{data_dir}` and `{kit}` are for the scripted agents only: they lead to the
   right answers.
+- `env`: the names of the variables that this agent needs from your environment, such as the one with
+  the model's key or the place of the sign-in. See below.
+- `price`: USD for a million tokens of each kind that the agent reports: `input`, `cache_write`,
+  `cache_read`, `output`. Needed when the agent does not report its cost.
 - `output.format`: `text`, `json` (one object) or `jsonl` (one object per line).
 - `output.answer`: which object holds the reply, and where in it.
 - `output.usage`: where the final counts are: `input`, `cache_write`, `cache_read`, `output`, `cost_usd`.
 - `output.live`: the same for each step. With it, the kit can stop a run at its cap.
 
+**What the agent can see of your computer.** It gets only these variables of your environment: `PATH`,
+`HOME`, `TMPDIR`, `LANG`, `LC_*`, `TERM`, and those that `env` names. All others are left out, in both
+modes. If your agent needs one more, such as a proxy, add its name. This does not protect your files: in
+the `file` mode the agent has a shell, and can read every file that the user who runs it can read, and
+the variables above. Run it as a user of the computer who has nothing to hide.
+
 ## Limits
 
-`--time-limit` (300 seconds), `--max-tokens` (2,000,000, with what is read from a cache) and
-`--max-cost` (1 USD) hold for each run. The kit stops a run at its time limit. It can stop a run at
+**For the whole benchmark:** `--max-total-cost USD`. There is no default, and only the scripted agents
+of this kit run without it. Before each run, the kit adds the cost so far and `--max-cost`. If the sum
+would pass the limit, it stops, scores the runs that were made, and marks the results as not complete.
+It prints the total after each run and at the end. The limit is for one `run` command, not for several.
+
+A run counts with the cost that the agent reports, or else with its tokens at the `price` in the agent
+file. If the agent reports no cost and the file has no price, the benchmark does not start. A run that
+was stopped before it reported its whole use counts as `--max-cost` at least. The limit is as good as
+these numbers: set a spending limit at the provider too.
+
+**For each run:** `--time-limit` (300 seconds), `--max-tokens` (250,000, with what is read from a cache)
+and `--max-cost` (1 USD). The kit stops a run at its time limit. It can stop a run at
 its token cap only when the agent reports tokens step by step. A cost is often known only at the end,
-so pass `{max_cost_usd}` to the agent too. A run over a cap counts as no answer. The first line that
-`run` prints is the number of runs times the cost cap. It is a bound only if the agent keeps to it.
+so pass `{max_cost_usd}` to the agent too. A run over a cap counts as no answer.
+
+Why 250,000 tokens: that many cost 1 USD at 4 USD for a million tokens of new input, a list price
+in December 2026 of a large model that `agents/claude-code.json` can run. Written to a cache or as
+output, tokens cost more, and `--max-cost` ends the run first. Read from a cache they cost much
+less, so a long run can reach 250,000 tokens well below 1 USD. If runs end "over the cap" at a low
+cost, raise `--max-tokens`, for both modes. For a model with another price, divide `--max-cost` by the
+price of one token.
 
 ## How answers are scored
 
