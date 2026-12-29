@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::sheetfollow::{area_after, follow_areas, line_after, SheetThing};
-use crate::sheets::{column_name, is_truth_value, CellArea, PasteMode, PasteShape, PastedCell, SheetInput, Sheets};
+use crate::sheets::{column_name, is_truth_value, CellArea, PasteMode, PasteShape, PastedCell, SheetInput, Sheets, TEXT_FORMAT};
 use crate::sql::ident;
 use crate::workbook::Workbook;
 use crate::Reader;
@@ -657,10 +657,13 @@ impl Sheets {
         style.is_some_and(|s| ironcalc::base::formatter::format::is_day_first_date_format(&s.num_fmt))
     }
 
-    /// How its cell reads an input: a time of more than 24 hours is a number in some.
+    /// How its cell reads an input: a time is a number in cells that are not for text, and one of
+    /// more than 24 hours in some.
     pub(crate) fn read_as(&self, sheet: u32, i: &SheetInput) -> ReadAs {
-        let number = self.model().ok().and_then(|m| crate::sheets::times::counted_time(m, sheet, i.row, i.column, &i.value));
-        ReadAs { number, day_first: self.day_first(sheet, i.row, i.column) }
+        let day_first = self.day_first(sheet, i.row, i.column);
+        let counted = self.model().ok().and_then(|m| crate::sheets::times::counted_time(m, sheet, i.row, i.column, &i.value));
+        let typed = || crate::sheets::times::typed_time(&i.value, day_first).filter(|_| self.number_format(sheet, i.row, i.column).is_ok_and(|f| f != TEXT_FORMAT));
+        ReadAs { number: counted.or_else(|| typed().map(|(n, _)| n)), day_first }
     }
 
     /// Which cells break the rules by formula. `typed` are values not entered yet: they are put

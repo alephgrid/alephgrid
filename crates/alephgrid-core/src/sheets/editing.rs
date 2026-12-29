@@ -818,13 +818,9 @@ impl Sheets {
                     Pasted::Formula(_) => {}
                     Pasted::Text => (input.value, read.number) = (format!("'{}", p.value), None),
                     Pasted::Number(n) => read.number = Some(n),
-                    Pasted::Typed if read.number.is_none() && !p.value.is_empty() => {
-                        let text = self.number_format(index, row, column)? == super::TEXT_FORMAT;
-                        read.number = super::times::typed_time(&p.value, read.day_first).filter(|_| !text).map(|(n, _)| n);
-                        // Not typed, so no formula.
-                        if p.value.starts_with(['+', '-']) && read.number.is_none() && crate::sheetrules::typed_number(&p.value, read.day_first).is_none() {
-                            input.value = format!("'{}", p.value);
-                        }
+                    // Not typed, so no formula.
+                    Pasted::Typed if p.value.starts_with(['+', '-']) && read.number.is_none() && crate::sheetrules::typed_number(&p.value, read.day_first).is_none() => {
+                        input.value = format!("'{}", p.value);
                     }
                     Pasted::Typed => {}
                 }

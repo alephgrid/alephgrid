@@ -27,7 +27,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     percentages, money, and numbers without a constant step. Before, these counted on.
   - A rule now checks a pasted value as the paste writes it: a cell pasted as text is checked as text,
     `14:30` as a time, and a date in the format it is pasted with. The apostrophe of a pasted `'007` is a
-    character of the text in a cell with the format Text, so that text has four characters.
+    character of the text in a cell with the format Text, so that text has four characters. A rule by formula
+    reads a typed `14:30` as a time too.
   - A number that an agent writes into such a cell is text too. One that it sends as a number, not as a text,
     is kept as it is usually written: `0.10` becomes `0.1`.
   - A number that was in the cell before it got the format Text becomes the text in its editor when it is

@@ -758,3 +758,25 @@ fn a_change_of_values_that_look_alike_is_counted() {
     assert_eq!(holds(&wb, 4), "#1.1");
     assert_eq!(effect(&mut wb).cells, 0);
 }
+
+/// Typed or pasted, a time is what its cell will hold: a number, and text in a cell for text.
+#[test]
+fn a_rule_by_formula_reads_a_typed_time_as_a_pasted_one() {
+    for (code, number) in [("general", true), ("hh:mm", true), ("@", false)] {
+        for value in ["14:30", "2:30 pm", "2027-01-04 14:30"] {
+            for (formula, taken) in [("=ISNUMBER(A1)", number), ("=ISTEXT(A1)", !number)] {
+                let mut wb = sheet(&[code]);
+                let cell = PastedCell { value: value.into(), text: false, style: None, formula: None };
+                let pasted = pasted_under(&mut wb, code, formula, cell, PasteMode::Values);
+                assert_eq!((pasted.0, pasted.1), (taken, taken), "{value} pasted into {code}, {formula}");
+                type_in(&mut wb, 0, 0, "");
+                format(&mut wb, one(0), code);
+                assert_eq!(wb.check_sheet_inputs(0, &[sheet_input(0, 0, value)]).is_ok(), taken, "{value} typed into {code}, {formula}");
+                assert_eq!(wb.reader().unwrap().sheet_rule_check(0, 0, 0, value).unwrap().is_none(), taken, "{value} asked for {code}, {formula}");
+                type_in(&mut wb, 0, 0, value);
+                assert_eq!(wb.reader().unwrap().sheet_rule_problems(0, one(0)).unwrap().is_empty(), taken, "{value} in {code}, {formula}");
+                assert_eq!(holds(&wb, 0), pasted.2, "{value} in {code}");
+            }
+        }
+    }
+}
