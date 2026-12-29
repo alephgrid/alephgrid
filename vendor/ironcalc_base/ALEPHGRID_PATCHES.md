@@ -433,3 +433,14 @@ sheet without meaning to; that case has its own test now).
 Cargo takes this directory for a part of the workspace, so run the suite from a copy: a new folder
 with `Cargo.toml` and `Cargo.lock` copied and `src`, `build.rs`, `examples` and `README.md` linked,
 then `cargo test --manifest-path <folder>/Cargo.toml --lib` in the repository root.
+
+
+## Undo of typed inputs restores the empty cell's format (issue #149; 29 December 2026)
+
+`user_model/undo_redo.rs`: when undoing a `SetCellValue` whose old cell was absent
+(`old_value` is `None`), remove the cell again instead of clearing its contents.
+`cell_clear_contents` keeps the current style, so a format parsed from the undone
+input (for example `15%`, a date, or `[h]:mm` copied by Fill) stayed on the empty
+cell. Removing the cell restores default, row or column formatting. Redo still
+parses the input and reapplies its format. Regression: alephgrid-core
+`tests::steps::undo_restores_the_format_of_empty_cells`.
