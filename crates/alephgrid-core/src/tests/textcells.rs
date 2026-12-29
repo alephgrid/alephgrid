@@ -634,6 +634,21 @@ fn text_cells_without_one_step_repeat() {
     assert_eq!(dragged("@", &["1", "2", "4"]), ["text:1", "text:2", "text:4"]);
 }
 
+#[test]
+fn text_cells_are_dragged_to_the_left_too() {
+    for (typed, wanted) in [(vec!["007", "008"], ["003", "004", "005", "006"]), (vec!["15%"], ["15%"; 4]), (vec!["ID-007"], ["ID-003", "ID-004", "ID-005", "ID-006"])] {
+        let mut wb = sheet(&["@"]);
+        let n = typed.len() as u32;
+        let row = |column: u32, columns: u32| CellArea { row: 0, column, rows: 1, columns };
+        format(&mut wb, row(0, 6), "@");
+        for (k, value) in typed.iter().enumerate() {
+            type_in(&mut wb, 0, 4 + k as u32, value);
+        }
+        wb.with_sheets(|s| s.drag_fill(0, row(4, n), row(0, 4 + n))).unwrap();
+        assert_eq!([0, 1, 2, 3].map(|c| held(&wb, 0, 0, c)), wanted.map(|t| format!("text:{t}")), "{typed:?}");
+    }
+}
+
 /// Cells of other formats are dragged as they were, also ones that hold text.
 #[test]
 fn dragging_cells_of_other_formats_gives_what_it_gave() {

@@ -267,6 +267,9 @@ fn pasted_with(code: &str, was: &str, text: &str, brought: &str) -> Result<f64, 
     let now = number(&wb, 0).ok_or_else(|| shows(&wb));
     assert!(wb.undo_sheet_step(false).unwrap().changed);
     assert_eq!((number(&wb, 0), shows(&wb), wb.sheets().number_format(0, 0, 0).unwrap()), (before.0, before.1, code.to_string()), "one step back");
+    assert!(wb.undo_sheet_step(true).unwrap().changed);
+    assert_eq!(number(&wb, 0).ok_or_else(|| shows(&wb)), now, "{text} with {brought} into {code}: done again");
+    assert!(wb.sheets().number_format(0, 0, 0).unwrap().eq_ignore_ascii_case(brought), "{text} with {brought} into {code}: done again");
     now
 }
 
