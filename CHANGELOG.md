@@ -161,6 +161,31 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
   the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and
   dates as before. The preview shows them all as the cells will. A part such as `+A1` is no longer a formula.
+- An agent that reads a narrow range far to the right of a sheet, such as `CV1:CV5000`, gets every
+  cell. Before, the rows past a point came back empty and the answer still called itself exact. This
+  applies to `read_sheet` and `read_range`. (#294)
+- Sheet cells an agent read with `read_range` count as evidence of what it proposes, as with
+  `read_sheet`. If they change, the proposal is refused or goes stale, and nothing is written. Before,
+  the reviewer was told that the evidence held. The reviewer now sees which range was read. An ordinary
+  cell read together with a Table's rows in one range is not checked yet; read it on its own if a
+  proposal rests on it. (#295)
+- After the upgrade, evidence from an earlier wide read that came back with empty rows (#294) counts as
+  changed. A proposal that rests on it goes stale; the agent can read again and propose again.
+- An agent that reads a formula cell while its new result is worked out is told so. `read_sheet` and
+  `read_range` say `"exact": false` and how many cells waited (`waiting_cells`), and list those among
+  the rows they show in `stale`, as `[row, column]` counted from 0. Each page of `fetch_result` lists
+  its own. The receipt, the ledger entry and `verify_result` give the number. Before, the answer gave
+  the earlier value and called itself exact. A read with no waiting cell is answered as before. (#292)
+- A proposal made while cells it rests on still wait holds until their new results arrive. The review
+  says how many cells waited when it was checked. (#292)
+- `read_range` and `preview_table` say `"exact": false` when a Table is sorted or filtered by formula
+  results that are out of date. `details.outdated` says why, and whether reading again helps. A Table
+  column whose formula reads a sheet cell that still waits is not marked yet (#321). (#292)
+- An area read lists the cells that still wait for a new result, as the grid does (`cells.stale` in
+  `area_read`). The picture of a workbook on the home screen leaves such a cell empty. A
+  workbook that was closed while cells waited shows no picture until it is opened again. Before, both
+  gave the earlier value and said nothing. Copying in the browser is unchanged: it still takes the
+  earlier value and says nothing. (#291)
 
 ### New: a plugin for agents
 
