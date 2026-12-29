@@ -714,6 +714,12 @@ async fn records_of_a_read_say_how_many_cells_waited() {
     server.stop().await;
 }
 
+/// A page asked for while the test holds the write slot. One that waits for the slot fails here
+/// instead of waiting for ever.
+async fn get_while_held(server: &TestServer, path: &str) -> (u16, Value) {
+    tokio::time::timeout(Duration::from_secs(30), server.get(path)).await.unwrap_or_else(|_| panic!("{path} waits for the write slot"))
+}
+
 /// While a cell a proposal rests on waits, its earlier value is all there is to compare with. The
 /// person who reviews the proposal is told so.
 #[tokio::test(flavor = "multi_thread")]
@@ -787,3 +793,26 @@ async fn table_rows_in_the_order_of_earlier_results_are_not_exact() {
     server.stop().await;
 }
 
+/// A picture with cells left out is not kept: nothing would fill them in once the workbook is
+/// closed. The picture kept before stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_with_waiting_cells_left_out_is_not_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("Sales").await;
+    let mut ws = server.ws(&wb).await;
+    let p = fill(&mut ws).await;
+    let (path, file) = (format!("/api/workbooks/{wb}/thumbnail"), server.state.workbook_dir(&wb).join("preview.json"));
+    assert_eq!(server.get(&path).await.0, 200);
+    let kept = std::fs::read(&file).expect("a whole picture is kept");
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let (status, now) = get_while_held(&server, &path).await;
+    assert_eq!((status, &now["rows"][1][3]), (200, &Value::Null), "{now}");
+    assert_eq!(std::fs::read(&file).unwrap(), kept, "the copy is the one kept before");
+    drop(held);
+    settled(&mut ws, p.sales).await;
+    let (_, after) = server.get(&path).await;
+    assert_eq!(after["rows"][1][3]["value"], "500", "{after}");
+    assert_ne!(std::fs::read(&file).unwrap(), kept, "a whole picture is kept again");
+    server.stop().await;
+}
