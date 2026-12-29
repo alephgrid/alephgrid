@@ -130,7 +130,7 @@ def check_required():
 
 
 FORGIVING = re.compile(r"\|\|\s*(true|:|exit 0)\b|;\s*true\s*$")
-TEST_COMMAND = re.compile(r"cargo (test|clippy)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
+TEST_COMMAND = re.compile(r"cargo (test|clippy|build)|nextest (run|list|archive)|playwright test|mutants\.py|test_gate\.py|test_shares\.py|"
                           r"e2e_shares\.py|circleci tests|licenses\.py|smoke\.sh|verify\.sh|test-ci-scope\.sh|test-install-settings\.sh|verify-scope")
 RETRIES = re.compile(r"--retries\b|\bNEXTEST_RETRIES\b")
 PICKING = re.compile(r"--(pass-with-no-tests|grep|grep-invert|last-failed|only-changed|test-list|test-list-invert)\b")

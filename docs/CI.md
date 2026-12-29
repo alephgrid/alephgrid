@@ -34,13 +34,20 @@ The configuration is [.circleci/config.yml](../.circleci/config.yml). Rust jobs 
 |---|---|---|
 | `web` | | type check and bundle |
 | `repo-checks` | | the checks that compile nothing: test gate, scope rule, install script, licence notices |
-| `rust-build` | `web` | compiles the server binary and all test programs, once |
+| `server-binary` | `web` | compiles the server binary for the browser tests and the install check |
+| `rust-build` | `web` | compiles all test programs, once, and saves the cargo cache |
 | `rust-test` | `rust-build` | runs the tests on four machines |
 | `clippy` | `web` (in a release: `rust-build`) | clippy |
-| `e2e` | `rust-build` | browser journeys against the server binary, on several machines |
+| `e2e` | `server-binary` | browser journeys against the server binary, on several machines |
 | `e2e-shares` | `e2e` | checks that every browser test ran exactly once |
 
 The jobs run side by side, so one failure does not hide the others.
+
+**Server binary.** The browser tests need only the server, which compiles much faster than the test
+programs. So it has a job of its own, and the browser tests start as soon as it is done. They also
+do not have to fetch the large archive of test programs. `rust-build` hands the Rust tests the
+server that was built with them, as `ci-tests/alephgrid`. The two jobs must not hand on the same
+path: a later job that comes after both could not attach the workspace.
 
 **Rust tests.** `rust-build` packs the test programs into one archive with
 [cargo-nextest](https://nexte.st) and hands it on. The four `rust-test` machines unpack it and
@@ -88,6 +95,11 @@ only some of the files, so these checks fail.
 crates are left out of the cache and compiled in every run. Clippy has its own cache, because it
 keeps other files than a build does. CircleCI never overwrites a cache, so only the first run
 after a dependency change saves one.
+
+`server-binary` and `rust-build` read the same cargo cache, and only `rust-build` saves it. The
+server alone can need its dependencies with other features than the whole workspace does. So
+before it saves, `rust-build` also builds the server alone. It skips that when the cache already
+holds both, which the file `target/cached-for` in the cache says.
 
 **Results.** Test results show per test in CircleCI's *Tests* tab. Playwright traces and
 screenshots of failing browser tests are kept as artifacts. Shrunk failing inputs of the property
@@ -191,31 +203,39 @@ Without a `scope` parameter everything runs.
 
 Each run uses credits: a VM with 4 CPUs for the Rust and browser jobs. The first run, and the
 first after `Cargo.lock` changes, compiles DuckDB and takes longest; later runs restore it from
-the cache. In that first run DuckDB compiles twice: in `rust-build` and in `clippy`.
+the cache. In that first run DuckDB compiles three times, side by side: in `server-binary`,
+`rust-build` and `clippy`. A release starts without a cache, so there it compiles twice for the
+tests (`clippy` waits for the cache of `rust-build`).
 
 More machines make a run shorter, not cheaper: each one also has to start, fetch its files and
 install its tools. The savings come from compiling the tests once, from smaller caches, and from
-the scope. The archive of the test programs is large, and every job after `rust-build` fetches it
-with the server binary.
+the scope. The archive of the test programs is large, and every job after `rust-build` fetches it.
 
-| Scope | Time, warm cache |
-|---|---|
-| before these changes (everything) | 50 minutes |
-| `all` | to be measured |
-| `server` | to be measured |
-| `web` | to be measured |
-| `docs` | to be measured |
+Measured on 29 December 2026, one run each, with the scope `all` and warm caches unless said.
+Minutes; a job on several machines counts from its start to the end of its last machine.
+
+| Layout | Pipeline | Whole run | `rust-build` | `rust-test` | `clippy` | `e2e-chromium` |
+|---|---|---|---|---|---|---|
+| before: one machine for the Rust tests, two for the browser | 350 | 50 | 12.0 | 37.2 | 21.4 | 33.6 |
+| tests compiled once, four machines each; cold caches | 366 | 56 | 23.0 | 7.9 | 14.4 | 32.2 |
+| browser files split by time over six machines | 370 | 29.3 | 8.1 | 8.7 | 1.9 | 19.9 |
+| the longest browser file in four parts | 372 | 22.4 | 7.9 | 8.1 | 1.8 | 13.1 |
+| the server binary in a job of its own | | to be measured | | | | |
+
+In the cold run DuckDB took 16.4 of the 23.0 minutes of `rust-build`. The scopes `server`, `web`
+and `docs` are still to be measured.
 
 Use **check** for pull requests, and **nightly** (or the schedule) after changes to storage,
 collaboration or recovery. The release tier repeats the nightly checks on the tagged commit.
 
 ## What has actually run
 
-Implemented is not the same as executed. As of 7 November 2026:
+Implemented is not the same as executed. As of 7 November 2026, and 29 December 2026 for the pr
+tier:
 
 | Tier | Implemented | Executed on CircleCI |
 |---|---|---|
-| pr (`check`) | yes | yes, the earlier `check` workflow on several PRs (9.16); not yet with the test gate and the fuzz targets added on 7 Nov |
+| pr (`check`) | yes | yes: the scope `all` passed on 29 Dec with the test gate and the fuzz targets (pipelines 366, 370 and 372, 824 browser tests in Chromium); not yet with the job `server-binary`, nor with the scopes `server`, `web` and `docs` |
 | nightly | yes (7 Nov) | not yet: no schedule set up and not started by hand since these jobs were added |
 | release | yes (test jobs and artifact check added 7 Nov) | never (needs the `release` context and a tag) |
 

@@ -195,19 +195,11 @@ jobs:
           paths:
             - web/dist
 
-  # Compiles everything once: the server binary for the browser tests, and the test programs, as
-  # one archive that the rust-test machines unpack.
-  rust-build:
+  # The server binary, for the browser tests and the install check. It is a job of its own so that
+  # they need not wait for the test programs. It never saves the cargo cache: it has only a part of
+  # the dependencies, and a cache is never overwritten.
+  server-binary:
     executor: vm
-    parameters:
-      # false: only the server binary (a change to web/ alone runs no Rust tests).
-      tests:
-        type: boolean
-        default: true
-      # Which tests rust-test runs, in cargo-nextest's filter language.
-      filter:
-        type: string
-        default: all()
     environment:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -221,41 +213,66 @@ jobs:
           name: Server binary (DuckDB compiles here on a cold cache)
           command: cargo build -p alephgrid-server --locked
           no_output_timeout: 40m
-      - when:
-          condition: << parameters.tests >>
-          steps:
-            - nextest-setup
-            - run:
-                name: The test programs, as one archive
-                command: |
-                  mkdir -p ci-tests
-                  cargo nextest archive --workspace --locked --archive-file ci-tests/tests.tar.zst
-                  ls -lh ci-tests
-                no_output_timeout: 40m
-            - run:
-                name: Share the tests out over the test machines (each test on exactly one)
-                command: python3 tools/test_shares.py plan ci-tests "$TEST_MACHINES" "$TEST_FILTER"
-                environment:
-                  TEST_MACHINES: &test-machines 4
-                  TEST_FILTER: << parameters.filter >>
-            - persist_to_workspace:
-                root: .
-                paths:
-                  - ci-tests
       - persist_to_workspace:
           root: .
           paths:
             - target/debug/alephgrid
-      # Only after a build with the tests: a cache is never overwritten, and one without the
-      # dependencies of the tests would stay.
-      - when:
-          condition: << parameters.tests >>
-          steps:
-            - rust-save
+
+  # Compiles the test programs once, as one archive that the rust-test machines unpack, and saves
+  # the cargo cache for every job that builds.
+  rust-build:
+    executor: vm
+    parameters:
+      # Which tests rust-test runs, in cargo-nextest's filter language.
+      filter:
+        type: string
+        default: all()
+    environment:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_TERM_COLOR: always
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+      - rust-setup
+      - nextest-setup
+      - run:
+          name: The test programs, as one archive (DuckDB compiles here on a cold cache)
+          command: |
+            mkdir -p ci-tests
+            cargo nextest archive --workspace --locked --archive-file ci-tests/tests.tar.zst
+            # The server that the tests start was built with them. It travels under another name than
+            # the one of server-binary: a job that comes after both could not attach the workspace.
+            cp target/debug/alephgrid ci-tests/alephgrid
+            ls -lh ci-tests
+          no_output_timeout: 40m
+      - run:
+          name: Share the tests out over the test machines (each test on exactly one)
+          command: python3 tools/test_shares.py plan ci-tests "$TEST_MACHINES" "$TEST_FILTER"
+          environment:
+            TEST_MACHINES: &test-machines 4
+            TEST_FILTER: << parameters.filter >>
+      - persist_to_workspace:
+          root: .
+          paths:
+            - ci-tests
+      # server-binary builds one package, which can need its dependencies with other features than the
+      # whole workspace does. The cache must hold both. target/cached-for names the lock file and
+      # toolchain of a cache that does; it is only written here, after both builds.
+      - run:
+          name: The dependencies of server-binary too, unless the cache has them
+          command: |
+            now="$(cat rust-toolchain.toml Cargo.lock | sha256sum)"
+            if [ "$(cat target/cached-for 2>/dev/null)" = "$now" ]; then echo "the cache has them"; exit 0; fi
+            cargo build -p alephgrid-server --locked
+            echo "$now" > target/cached-for
+          no_output_timeout: 40m
+      - rust-save
 
   # Runs the archive of rust-build on several machines, each test on one of them. No Rust toolchain
-  # and no cargo cache here. The checkout and the server binary are at the same path as in
-  # rust-build, so the paths compiled into the tests are right.
+  # and no cargo cache here. The checkout is at the same path as in rust-build, and the server binary
+  # is put back where it was built, so the paths compiled into the tests are right.
   rust-test:
     executor: vm
     parallelism: *test-machines
@@ -274,7 +291,7 @@ jobs:
       - run:
           name: Tests, this machine's share (includes the protocol drift check)
           command: |
-            chmod +x target/debug/alephgrid
+            install -D -m 755 ci-tests/alephgrid target/debug/alephgrid
             cargo-nextest nextest run --profile ci --archive-file ci-tests/tests.tar.zst \
               -E "$(cat ci-tests/filter)" --partition "slice:$((CIRCLE_NODE_INDEX + 1))/$CIRCLE_NODE_TOTAL" --no-fail-fast
           no_output_timeout: 40m
@@ -821,6 +838,8 @@ workflows:
     jobs:
       - web
       - repo-checks
+      - server-binary:
+          requires: [web]
       - rust-build:
           requires: [web]
       - rust-test:
@@ -831,7 +850,7 @@ workflows:
           name: e2e-chromium
           browser: chromium
           machines: 6
-          requires: [rust-build]
+          requires: [server-binary]
       - e2e-shares:
           requires: [e2e-chromium]
 
@@ -849,6 +868,8 @@ workflows:
       - web
       - repo-checks:
           scope: server
+      - server-binary:
+          requires: [web]
       - rust-build:
           filter: not package(alephgrid-core)
           requires: [web]
@@ -860,7 +881,7 @@ workflows:
           name: e2e-chromium
           browser: chromium
           machines: 6
-          requires: [rust-build]
+          requires: [server-binary]
       - e2e-shares:
           requires: [e2e-chromium]
 
@@ -878,14 +899,13 @@ workflows:
       - web
       - repo-checks:
           scope: web
-      - rust-build:
-          tests: false
+      - server-binary:
           requires: [web]
       - e2e:
           name: e2e-chromium
           browser: chromium
           machines: 6
-          requires: [rust-build]
+          requires: [server-binary]
       - e2e-shares:
           requires: [e2e-chromium]
 
@@ -913,6 +933,8 @@ workflows:
     jobs:
       - web
       - repo-checks
+      - server-binary:
+          requires: [web]
       - rust-build:
           requires: [web]
       - rust-test:
@@ -924,12 +946,12 @@ workflows:
           matrix:
             parameters:
               browser: [chromium, firefox, webkit]
-          requires: [rust-build]
+          requires: [server-binary]
       - e2e-shares:
           browsers: chromium firefox webkit
           requires: [e2e-chromium, e2e-firefox, e2e-webkit]
       - install-check:
-          requires: [rust-build]
+          requires: [server-binary]
       - long-props:
           requires: [rust-build]
       - long-fuzz:
@@ -955,6 +977,9 @@ workflows:
           filters: *on-tags
       - repo-checks:
           filters: *on-tags
+      - server-binary:
+          requires: [web]
+          filters: *on-tags
       - rust-build:
           requires: [web]
           filters: *on-tags
@@ -969,14 +994,14 @@ workflows:
           matrix:
             parameters:
               browser: [chromium, firefox, webkit]
-          requires: [rust-build]
+          requires: [server-binary]
           filters: *on-tags
       - e2e-shares:
           browsers: chromium firefox webkit
           requires: [e2e-chromium, e2e-firefox, e2e-webkit]
           filters: *on-tags
       - install-check:
-          requires: [rust-build]
+          requires: [server-binary]
           filters: *on-tags
       - long-props:
           requires: [rust-build]
