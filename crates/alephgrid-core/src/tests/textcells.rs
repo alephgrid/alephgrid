@@ -309,3 +309,45 @@ fn replacing_leaves_numbers_formulas_and_other_formats_as_they_were() {
         assert_eq!(holds(&wb, 0), wanted, "{left}");
     }
 }
+
+fn agent_writes(value: &str) -> ChangeOp {
+    ChangeOp::Batch { ops: vec![SheetOp::WriteCells { sheet: "S".into(), cells: vec![CellWrite { row: 0, column: 0, value: value.into() }] }] }
+}
+
+/// A waiting change writes exactly what was measured, or nothing. What an earlier version measured
+/// for `007` in a Text cell is what is measured in a General cell: 7.
+#[test]
+fn a_waiting_change_writes_what_was_measured_or_nothing() {
+    for (value, before, now, wanted) in [("007", "@", "@", Some("text:007")), ("7", "@", "@", Some("text:7")), ("007", "general", "@", None), ("007", "@", "general", None), ("007", "general", "general", Some("#7"))] {
+        let mut wb = sheet(&[before]);
+        let op = agent_writes(value);
+        let effect = wb.preview_change("agent:a", &op, 5).unwrap();
+        let n = NewChangeset { op: &op, title: "codes", rationale: "", proposer: "agent:a", run: None, taint: &[], supersedes: None, operation_id: None };
+        let id = wb.create_changeset(n, &effect).unwrap().id;
+        if now != before {
+            format(&mut wb, one(0), now);
+        }
+        let ran = wb.apply_changeset(&id, "a person").unwrap();
+        let state = wb.changeset(&id).unwrap().unwrap().state;
+        match wanted {
+            Some(w) => assert_eq!((ran.is_ok(), state.as_str(), holds(&wb, 0).as_str()), (true, "applied", w), "{value}: {before}, then {now}"),
+            None => assert_eq!((ran.is_ok(), state.as_str(), holds(&wb, 0).as_str()), (false, "stale", ""), "{value}: {before}, then {now}"),
+        }
+    }
+}
+
+/// A write across a Table's edge: the cells beside the Table, C2 a Text cell and D2 a General one.
+#[test]
+fn a_write_across_a_tables_edge_keeps_text_in_a_text_cell() {
+    let mut t = TempWb::new();
+    t.wb.create_table_from_query("t", "SELECT * FROM (VALUES (1, 'a'), (2, 'b')) v(n, s)").unwrap();
+    let index = t.wb.sheet_table("t").unwrap().unwrap().sheet;
+    t.wb.with_sheets(|s| s.set_style(index, CellArea { row: 1, column: 2, rows: 1, columns: 1 }, &StylePatch { num_fmt: Some("@".into()), ..Default::default() })).unwrap();
+    let view = t.wb.shared.table_view("t").id;
+    let id = t.wb.reader().unwrap().view_records(view, 0, 2).unwrap().ids[0];
+    for value in ["007", "7"] {
+        let edits = [CellEdit { record: Some(id), ..edit(0, "n", "5") }];
+        t.wb.area_write(index, view, &edits, &[sheet_input(1, 2, value), sheet_input(1, 3, value)]).unwrap();
+        assert_eq!((held(&t.wb, index, 1, 2), held(&t.wb, index, 1, 3)), (format!("text:{value}"), "#7".into()));
+    }
+}

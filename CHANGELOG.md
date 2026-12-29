@@ -15,6 +15,10 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   types in the cell. Typing a number again in such a cell makes it text. A rule for numbers or dates now
   refuses what is typed there, because it would be text.
   - Replace leaves text in such a cell text: `ID-007` without `ID-` is `007`, as the preview shows.
+  - Dragging a cell of digits such as `007` there repeats it. It does not count on.
+  - A number that an agent writes into such a cell is text too.
+  - A change by an agent that has waited since before this version, and puts such values into cells with the
+    format Text, is not applied. It has to be proposed again.
 - **A time over 24 hours stays a time when you edit it** (#152). In a cell with a format such as `[h]:mm`,
   `26:24` turned into text at Enter, and sums left it out. It is now read as the same number. You can also
   type or paste such times there: `25:00`, `100:00`, or `36:30:15` with seconds. A time that you enter
