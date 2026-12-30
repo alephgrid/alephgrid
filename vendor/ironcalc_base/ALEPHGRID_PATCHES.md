@@ -423,6 +423,17 @@ order of the locale. Alephgrid does not use them.
 
 Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules), `tests::carried`.
 
+## Undo of a typed input takes its format away (#149; 30 December 2026)
+
+- `user_model/undo_redo.rs`: undoing a `SetCellValue` over a cell that did not exist removes the cell. It only
+  cleared the contents, so a format that came with the input (`15%`, a date, `[h]:mm` through a formula) stayed
+  on the empty cell. Without the cell, the format of the row or column counts again.
+- `user_model/common.rs`, `user_model/links.rs`: a typed input over a cell that a formula fills records an empty
+  cell with the format of that cell, as deleting rows does. It recorded no cell, and undo would lose the format.
+  The shape of the stored steps is the same.
+
+Regression: alephgrid-core `tests::steps`.
+
 ## The engine's own suite (25 December 2026)
 
 Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
@@ -433,14 +444,3 @@ sheet without meaning to; that case has its own test now).
 Cargo takes this directory for a part of the workspace, so run the suite from a copy: a new folder
 with `Cargo.toml` and `Cargo.lock` copied and `src`, `build.rs`, `examples` and `README.md` linked,
 then `cargo test --manifest-path <folder>/Cargo.toml --lib` in the repository root.
-
-
-## Undo of typed inputs restores the empty cell's format (issue #149; 29 December 2026)
-
-`user_model/undo_redo.rs`: when undoing a `SetCellValue` whose old cell was absent
-(`old_value` is `None`), remove the cell again instead of clearing its contents.
-`cell_clear_contents` keeps the current style, so a format parsed from the undone
-input (for example `15%`, a date, or `[h]:mm` copied by Fill) stayed on the empty
-cell. Removing the cell restores default, row or column formatting. Redo still
-parses the input and reapplies its format. Regression: alephgrid-core
-`tests::steps::undo_restores_the_format_of_empty_cells`.

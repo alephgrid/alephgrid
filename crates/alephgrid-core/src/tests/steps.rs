@@ -462,3 +462,152 @@ fn undo_restores_the_format_of_empty_cells() {
     t.wb.set_sheet_cells(0, &[sheet_input(0, 4, "7")]).unwrap();
     assert_eq!(cell_text(&t.wb, 0, 0, 4).as_deref(), Some("7"));
 }
+
+/// What a cell shows and its number format.
+fn seen(wb: &Workbook, row: u32, column: u32) -> (Option<String>, String) {
+    (cell_text(wb, 0, row, column).filter(|t| !t.is_empty()), wb.sheets().number_format(0, row, column).unwrap())
+}
+
+fn cell_area(row: u32, column: u32, rows: u32, columns: u32) -> crate::sheets::CellArea {
+    crate::sheets::CellArea { row, column, rows, columns }
+}
+
+/// Typed inputs that bring a format, one after another, in empty cells and in cells with a format:
+/// undone to the start and redone to the end (#149).
+#[test]
+fn typed_formats_undo_to_the_start_and_redo_to_the_end() {
+    use crate::sheets::StylePatch;
+    let mut t = TempWb::new();
+    let code = |code: &str| StylePatch { num_fmt: Some(code.into()), ..Default::default() };
+    t.wb.with_sheets(|s| {
+        s.create("S")?;
+        s.set_style(0, cell_area(0, 2, 1, 1), &code("0.00"))?;
+        s.set_style(0, cell_area(1, 2, 1, 1), &StylePatch { b: Some(true), ..Default::default() })
+    })
+    .unwrap();
+    let inputs = [
+        (0, 0, "15%"), (1, 0, "1/4/2027"), (2, 0, "$5.50"), (3, 0, "14:30"), (4, 0, "=A2+1"), (5, 0, "text"), (6, 0, "'007"),
+        // Over what was typed before.
+        (0, 0, "1/4/2027"), (0, 0, "7"), (1, 0, "14:30"),
+        // Over a format that a person chose.
+        (0, 2, "15%"), (0, 2, "1/4/2027"), (1, 2, "15%"),
+        // A formula that fills three cells.
+        (0, 6, "=A1:A3"),
+    ];
+    let all = |wb: &Workbook| -> Vec<_> { (0..8).flat_map(|r| (0..7).map(move |c| (r, c))).map(|(r, c)| (seen(wb, r, c), wb.sheets().cell_style(0, r, c).unwrap())).collect() };
+    let mut states = vec![all(&t.wb)];
+    for (row, column, value) in inputs {
+        t.wb.set_sheet_cells(0, &[sheet_input(row, column, value)]).unwrap();
+        states.push(all(&t.wb));
+    }
+    for round in 0..2 {
+        for (i, want) in states.iter().enumerate().rev().skip(1) {
+            assert!(t.wb.undo_step(None, false).unwrap().is_some());
+            assert_eq!(&all(&t.wb), want, "round {round}, undo of {:?}", inputs[i]);
+            if i == 8 {
+                t.reopen();
+            }
+        }
+        for (i, want) in states.iter().enumerate().skip(1) {
+            assert!(t.wb.undo_step(None, true).unwrap().is_some());
+            assert_eq!(&all(&t.wb), want, "round {round}, redo of {:?}", inputs[i - 1]);
+        }
+    }
+}
+
+/// An empty cell in a column or row with a format has that one again, and follows it when it changes.
+/// Only a file that was imported has such columns, so this asks the engine itself.
+#[test]
+fn an_empty_cell_follows_its_column_again_after_undo() {
+    use ironcalc::base::{expressions::types::Area, UserModel};
+    let mut m = UserModel::new_empty("m", "en", "UTC", "en").unwrap();
+    let column = Area { sheet: 0, row: 1, column: 5, width: 1, height: 1_048_576 };
+    let row = Area { sheet: 0, row: 3, column: 1, width: 16_384, height: 1 };
+    m.update_range_style(&column, "num_fmt", "0.000").unwrap();
+    m.update_range_style(&row, "num_fmt", "0.0").unwrap();
+    let code = |m: &UserModel, row: i32, column: i32| m.get_cell_style(0, row, column).unwrap().num_fmt;
+    for (row, column, own) in [(1, 5, "0.000"), (3, 2, "0.0")] {
+        m.set_user_input(0, row, column, "15%").unwrap();
+        let typed = code(&m, row, column);
+        assert_ne!(typed, own);
+        m.undo().unwrap();
+        assert_eq!(code(&m, row, column), own);
+        m.redo().unwrap();
+        assert_eq!(code(&m, row, column), typed);
+        m.undo().unwrap();
+    }
+    m.update_range_style(&column, "num_fmt", "0").unwrap();
+    assert_eq!(code(&m, 1, 5), "0");
+}
+
+/// `15%` typed in A1, with the bytes that the code of 0.6.0 stores for it. It can be read, and is still
+/// written the same.
+#[test]
+fn a_step_stored_by_0_6_0_can_be_undone() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "15%")]).unwrap();
+    let (stored, marks) = ("1500000000000000010100040004010401033135250001040101040100", "779C506A4AA97FB8");
+    let kept = t.wb.raw_query("SELECT hex(cells), hex(marks) FROM _rf_steps ORDER BY step DESC LIMIT 1").unwrap().remove(0);
+    assert_eq!(kept, [stored, marks].map(|h| duckdb::types::Value::Text(h.into())));
+    t.reopen();
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!(seen(&t.wb, 0, 0), (None, "general".into()));
+    t.wb.undo_step(None, true).unwrap();
+    assert_eq!(seen(&t.wb, 0, 0).0.as_deref(), Some("15%"));
+}
+
+/// A cell that a formula beside it fills can have a format of its own. Typing there and undoing
+/// that keeps it, and the steps before can still be undone.
+#[test]
+fn undo_keeps_the_format_of_a_cell_that_a_formula_fills() {
+    use crate::sheets::StylePatch;
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "=SEQUENCE(3)")]).unwrap();
+    t.wb.with_sheets(|s| s.set_style(0, cell_area(1, 0, 1, 1), &StylePatch { num_fmt: Some("0.00".into()), b: Some(true), ..Default::default() })).unwrap();
+    let (cell, style) = (seen(&t.wb, 1, 0), t.wb.sheets().cell_style(0, 1, 0).unwrap());
+    assert_eq!(cell, (Some("2.00".into()), "0.00".into()));
+
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 0, "15%")]).unwrap();
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!((seen(&t.wb, 1, 0), t.wb.sheets().cell_style(0, 1, 0).unwrap()), (cell, style));
+    assert_eq!(cell_text(&t.wb, 0, 2, 0).as_deref(), Some("3"));
+
+    // The format goes, and then the formula.
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!(seen(&t.wb, 1, 0), (Some("2".into()), "general".into()));
+    t.wb.undo_step(None, false).unwrap();
+    for row in 0..3 {
+        assert_eq!(seen(&t.wb, row, 0), (None, "general".into()));
+    }
+}
+
+/// A paste over several cells, some empty and one with a format.
+#[test]
+fn undo_of_a_paste_restores_each_format() {
+    use crate::sheets::{PasteMode, PastedCell, StylePatch};
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| {
+        s.create("S")?;
+        s.set_style(0, cell_area(1, 1, 1, 1), &StylePatch { num_fmt: Some("0.00".into()), ..Default::default() })
+    })
+    .unwrap();
+    let cell = |value: &str| PastedCell { value: value.into(), text: false, style: None, formula: None };
+    let rows = [vec![cell("15%"), cell("1/4/2027")], vec![cell("$5"), cell("15%")]];
+    let all = |wb: &Workbook| [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(r, c)| seen(wb, r, c));
+    // The first keeps the format each input brings, the second replaces the formats.
+    for mode in [PasteMode::Values, PasteMode::All] {
+        let before = all(&t.wb);
+        t.wb.paste_cells(0, (0, 0), &rows, mode, &Default::default()).unwrap();
+        let after = all(&t.wb);
+        assert_eq!(after[0].1 == "general", mode == PasteMode::All, "{after:?}");
+        for _ in 0..2 {
+            t.wb.undo_step(None, false).unwrap();
+            assert_eq!(all(&t.wb), before);
+            t.wb.undo_step(None, true).unwrap();
+            assert_eq!(all(&t.wb), after);
+        }
+        t.wb.undo_step(None, false).unwrap();
+    }
+}
