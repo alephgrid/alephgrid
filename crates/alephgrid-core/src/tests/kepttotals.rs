@@ -3066,6 +3066,68 @@ fn issue_290_undo_right_after_opening_a_file_with_an_old_calculation_last() {
     undo_all_and_redo(&mut b, &states, "opened").unwrap();
 }
 
+/// The numbers of the calculations in the log: those an old program wrote, and those of the program
+/// of now, which gives them another label.
+fn calculations(t: &TempWb) -> (Vec<i64>, Vec<i64>) {
+    let labelled = |label: &str| -> Vec<i64> {
+        let mut s = t.wb.conn.prepare("SELECT step FROM _rf_steps WHERE op = 'calculate' AND label = ? ORDER BY step").unwrap();
+        let all = s.query_map([label], |r| r.get(0)).unwrap();
+        all.collect::<std::result::Result<_, _>>().unwrap()
+    };
+    (labelled("calculate"), labelled("calculation"))
+}
+
+/// Calculate now came last in the old program, and comes first in the program of now, which would
+/// give its own step the number of the old one. The old step goes and the new one stays, so Undo
+/// has nothing left to tell apart.
+#[test]
+fn issue_290_a_calculation_after_an_old_one_keeps_its_step() {
+    for times in [1, 3] {
+        let mut b = with_a_total();
+        ada_edits(&mut b, 0);
+        for _ in 0..times {
+            old_calculation_last(&b.t);
+        }
+        let old = b.t.wb.revision().unwrap() as i64 + 1;
+        opened(&mut b, "opened");
+        assert_eq!(calculations(&b.t), (vec![old; times], vec![]), "opening the file takes nothing out");
+        let before = seen(&mut b, "opened");
+        server_calculates(&mut b.t, None).unwrap();
+        assert_eq!(b.t.wb.revision().unwrap() as i64, old, "the calculation of now is a revision, with the number of the old step");
+        assert_eq!(seen(&mut b, "calculated"), before);
+        ada_edits(&mut b, 1);
+        let edited = seen(&mut b, "edited");
+        assert_ne!(edited, before);
+        ada_undoes(&mut b).unwrap();
+        assert_eq!(seen(&mut b, "undone"), before);
+        assert_eq!(calculations(&b.t), (vec![], vec![old]), "undone, {times} old: the old steps are gone, and the new one is there");
+        ada_redoes(&mut b).unwrap();
+        assert_eq!(seen(&mut b, "redone"), edited);
+        assert_eq!(calculations(&b.t), (vec![], vec![old]), "redone");
+    }
+}
+
+/// The first change in such a file is a revision without a step: a view is saved. The old step may
+/// keep that number to itself; the edits after it, and the one before, can all be undone.
+#[test]
+fn issue_290_edits_after_a_change_without_a_step_can_be_undone() {
+    let mut b = with_a_total();
+    let mut states = vec![seen(&mut b, "before")];
+    ada_edits(&mut b, 0);
+    states.push(seen(&mut b, "edited"));
+    old_calculation_last(&b.t);
+    opened(&mut b, "opened");
+    let (revision, _, steps) = recorded(&b.t);
+    by_ada(&mut b.t, "save_view", |wb| wb.save_view(None, "Mine", spec("sales"), Default::default()).map(|_| ())).unwrap();
+    let now = recorded(&b.t);
+    assert_eq!((now.0, now.2), (revision + 1, steps), "a revision, and no step");
+    for n in 1..=2 {
+        ada_edits(&mut b, n);
+        states.push(seen(&mut b, "edited"));
+    }
+    undo_all_and_redo(&mut b, &states, "after a saved view").unwrap();
+}
+
 /// A file without such steps keeps every one of its steps as it is, the calculations of the
 /// program of now among them, and the next edit adds one.
 #[test]
