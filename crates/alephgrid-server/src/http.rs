@@ -1184,10 +1184,9 @@ pub(crate) fn http_job(class: Class, state: &Shared) -> crate::state::Job {
 
 /// The name of an uploaded file as the person sent it. [`receive`] decides what it is on disk.
 fn upload_name(filename: &str) -> ApiResult<String> {
-    let name = std::path::Path::new(filename)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
+    let name = crate::names::sent_name(filename, cfg!(windows))
         .filter(|s| !s.starts_with('.'))
+        .map(str::to_string)
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid filename"))?;
     if crate::names::is_too_long(&name) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, crate::names::TOO_LONG));

@@ -615,47 +615,84 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
     Format::from_path(path).label()
 }
 
-/// What `text` starts with, if that is the name on disk of the file at `path` or of its copy in
-/// Parquet, is `said` instead; and what comes after it.
-fn renamed(text: &str, path: &Path, said: &str) -> Option<String> {
-    let disk = path.file_name()?;
-    let rest = text.strip_prefix(&*disk.to_string_lossy()).or_else(|| text.strip_prefix(&*crate::arrowio::copy_stem(disk)))?;
-    Some(format!("{said}{rest}"))
+/// Between the folders of a path. Windows takes both, and the rule here is the same everywhere.
+const BETWEEN: [char; 2] = ['/', '\\'];
+
+/// What comes after the name on disk of a file, or of its copy in Parquet, at the start of `text`.
+fn after_name<'a>(text: &'a str, disk: &str) -> Option<&'a str> {
+    text.strip_prefix(disk).or_else(|| text.strip_prefix(&*crate::arrowio::copy_stem(disk.as_ref()))).filter(|_| !disk.is_empty())
+}
+
+/// Whether `path` starts at a drive of Windows, as in `C:\data`.
+fn has_drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic())
+}
+
+/// What comes after `\\?\` or `\\?\UNC\`, which a resolved path of Windows starts with. Text that
+/// does not start so stays, without the separators at its start.
+fn plain_start(text: &str) -> &str {
+    let bare = text.trim_start_matches(BETWEEN);
+    let Some(rest) = bare.strip_prefix('?').filter(|r| bare.len() < text.len() && r.starts_with(BETWEEN)) else { return bare };
+    let rest = rest.trim_start_matches(BETWEEN);
+    rest.strip_prefix("UNC").filter(|r| r.starts_with(BETWEEN)).map_or(rest, |r| r.trim_start_matches(BETWEEN))
+}
+
+/// What comes after `folder` at the start of `text`, when something in the folder is named there.
+/// An error can write other separators than the folder was made with, or double them, and with
+/// or without `\\?\`; on Windows also other capitals, such as those of the drive.
+fn after_folder<'a>(text: &'a str, folder: &str) -> Option<&'a str> {
+    let any_capitals = folder.starts_with(r"\\") || has_drive(folder);
+    if folder.starts_with(BETWEEN) && !text.starts_with(BETWEEN) && !has_drive(plain_start(folder)) {
+        return None;
+    }
+    let mut rest = plain_start(text);
+    let mut parts = plain_start(folder).split(BETWEEN).filter(|p| !p.is_empty()).peekable();
+    parts.peek()?;
+    for part in parts {
+        let found = rest.get(..part.len()).filter(|t| *t == part || any_capitals && t.eq_ignore_ascii_case(part))?;
+        let after = &rest[found.len()..];
+        rest = after.trim_start_matches(BETWEEN);
+        if rest.len() == after.len() {
+            return None;
+        }
+    }
+    Some(rest)
+}
+
+/// `text` without the `folders` that lead to the file called `disk`, which people call `said`.
+/// Only looks at its arguments, so that the paths of every system can be tested on each.
+fn without_folders(text: &str, folders: &[String], disk: &str, said: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // A relative folder is not the end of a word or of a longer path.
+        let inside = out.ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.' || BETWEEN.contains(&c));
+        let found = folders.iter().filter(|f| f.starts_with(BETWEEN) || has_drive(f) || !inside).find_map(|f| after_folder(rest, f));
+        rest = match found {
+            Some(file) => match after_name(file, disk) {
+                Some(after) => {
+                    out.push_str(said);
+                    after
+                }
+                None => file,
+            },
+            None => {
+                out.push(c);
+                &rest[c.len_utf8()..]
+            }
+        };
+    }
+    out
 }
 
 /// `text` without the folder of the file at `path`, which people call `said`. The folder is looked
 /// for as it is, and not by the marks around it: errors put paths in `"`, in `'` or in nothing,
 /// and each of these can stand in a name too.
 pub fn without_folder(text: &str, path: &Path, said: &str) -> String {
-    let folder = path.parent().unwrap_or(Path::new("")).to_string_lossy();
-    let folder = folder.trim_end_matches(['/', '\\']);
-    if folder.is_empty() {
-        return text.to_string();
-    }
-    // On Windows a resolved path starts with `\\?\`, the engine writes some paths with `/`, and a
-    // message that quotes one can double its backslashes.
-    let mut spellings: Vec<String> = [folder, folder.trim_start_matches(r"\\?\")].iter().flat_map(|f| [f.to_string(), f.replace('\\', "/"), f.replace('\\', r"\\")]).collect();
-    spellings.sort_by_key(|f| std::cmp::Reverse(f.len()));
-    spellings.dedup();
-    let mut out = text.to_string();
-    for folder in &spellings {
-        let mut parts = out.split(folder.as_str());
-        let mut next = parts.next().unwrap_or_default().to_string();
-        for part in parts {
-            let file = part.trim_start_matches(['/', '\\']);
-            // Not another folder whose name only starts like this one's, nor the end of a word or
-            // of a longer path, which a relative one can be.
-            let ends_another = !Path::new(folder).has_root() && next.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\'));
-            if file.len() == part.len() || ends_another {
-                next.push_str(folder);
-                next.push_str(part);
-                continue;
-            }
-            next.push_str(&renamed(file, path, said).unwrap_or_else(|| file.to_string()));
-        }
-        out = next;
-    }
-    out
+    let Some(folder) = path.parent().filter(|f| !f.as_os_str().is_empty()) else { return text.to_string() };
+    // Resolved too: that is another path where a link or a short name (`RUNNER~1`) leads to it.
+    let folders: Vec<String> = [Some(folder.to_path_buf()), folder.canonicalize().ok()].iter().flatten().map(|f| f.to_string_lossy().to_string()).collect();
+    without_folders(text, &folders, &path.file_name().unwrap_or_default().to_string_lossy(), said)
 }
 
 /// The text with only the names of the files it tells: where the server keeps them is not told.
@@ -663,9 +700,12 @@ pub fn without_folder(text: &str, path: &Path, said: &str) -> String {
 /// after it.
 fn without_paths(text: &str, kept: Option<(&Path, &str)>) -> String {
     let text = kept.map_or_else(|| text.to_string(), |(path, said)| without_folder(text, path, said));
+    let kept = kept.map(|(path, said)| (path.file_name().unwrap_or_default().to_string_lossy(), said));
     // Any other file that is quoted, wherever it is.
-    let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
-        Some(name) if i % 2 == 1 && Path::new(part).has_root() => kept.and_then(|(path, said)| renamed(name, path, said)).unwrap_or_else(|| name.to_string()),
+    let name = |(i, part): (usize, &str)| match part.rsplit(BETWEEN).next() {
+        Some(name) if i % 2 == 1 && (part.starts_with('/') || part.starts_with(r"\\") || has_drive(part)) => {
+            kept.as_ref().and_then(|(disk, said)| Some(format!("{said}{}", after_name(name, disk)?))).unwrap_or_else(|| name.to_string())
+        }
         _ => part.to_string(),
     };
     text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
@@ -793,6 +833,38 @@ mod tests {
         let long = Path::new("/data").join(format!("{}.arrow", "x".repeat(200)));
         let copy = crate::arrowio::sidecar(&long);
         assert_eq!(without_folder(&format!("in '{}'", copy.display()), &long, "long.arrow"), "in 'long.arrow.parquet'");
+    }
+
+    /// Windows paths as text, on every system.
+    #[test]
+    fn issue_357_the_ways_a_windows_path_is_written() {
+        let told = |text: &str, folders: &[&str]| without_folders(text, &folders.iter().map(|f| f.to_string()).collect::<Vec<_>>(), "q_4.parquet", "q?4.parquet");
+        let ways = |folder: &str| [format!("{folder}\\q_4.parquet"), format!("{folder}\\q_4.parquet").replace('\\', "/"), format!("{folder}\\q_4.parquet").replace('\\', r"\\"), format!("{folder}/q_4.parquet")];
+        let plain = r"C:\Users\Ada's PC\data\.uploads\5f00\c9bd";
+        let verbatim = format!(r"\\?\{plain}");
+        let mixed = r"C:/Users/Ada's PC/data\.uploads\5f00\c9bd";
+        for folder in [plain, &verbatim, mixed] {
+            for written in [plain, &verbatim, mixed, r"c:\Users\Ada's PC\data\.uploads\5f00\c9bd"].iter().flat_map(|f| ways(f)) {
+                for (before, after) in [("Footer length error in file '", "'"), ("Input is not a GZIP stream: ", ""), ("Cannot open \"", ".parquet.part\": Access is denied."), ("{\"error\":\"File '", "' too small\"}")] {
+                    assert_eq!(told(&format!("{before}{written}{after}"), &[folder]), format!("{before}q?4.parquet{after}"), "{written} in {folder}");
+                }
+            }
+        }
+        // A share, and a short name beside the long one it stands for.
+        let share = r"\\server\share\data\c9bd";
+        for written in [share, r"\\?\UNC\server\share\data\c9bd"].iter().flat_map(|f| ways(f)) {
+            assert_eq!(told(&format!("in '{written}'"), &[share]), "in 'q?4.parquet'", "{written}");
+            assert_eq!(told(&format!("in '{written}'"), &[r"\\?\UNC\server\share\data\c9bd"]), "in 'q?4.parquet'", "{written}");
+        }
+        let both = [r"C:\Users\RUNNER~1\AppData\Local\Temp\c9bd", r"\\?\C:\Users\runneradmin\AppData\Local\Temp\c9bd"];
+        for written in both.iter().flat_map(|f| ways(f)) {
+            assert_eq!(told(&format!("in '{written}'"), &both), "in 'q?4.parquet'", "{written}");
+        }
+        for other in [r"in 'C:\Users\Ada's PC\data\.uploads\5f00\c9bd2\q_4.parquet'", r"in 'D:\Users\Ada's PC\data\.uploads\5f00\c9bd\q_4.parquet'", r#"the value "\N""#, "a:b 'x'.csv.gz"] {
+            assert_eq!(told(other, &[plain]), other);
+        }
+        // Quoted files that are not the one that is read.
+        assert_eq!(without_paths(r#"in "C:\data\x\a.csv" and "\\?\C:\data\b.csv": the value "\N" is odd"#, None), r#"in "a.csv" and "b.csv": the value "\N" is odd"#);
     }
 
     /// The ways a Windows path is written: resolved, plain, with `/`, and quoted.

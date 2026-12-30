@@ -15,6 +15,13 @@ const MAX_STORED: usize = 240;
 /// What a person is told about a name for which [`is_too_long`] holds.
 pub const TOO_LONG: &str = "the file's name is too long; give it one of at most 255 characters (an emoji counts as two)";
 
+/// The name in what a program sends as a file's name: the last part, if it sends a path. A `\\`
+/// parts folders only on Windows. A colon never does: `a:b.csv` can be a file's name on the
+/// computer it comes from, and is not a file on a drive `a:` here.
+pub fn sent_name(sent: &str, windows: bool) -> Option<&str> {
+    sent.rsplit(|c| c == '/' || windows && c == '\\').find(|part| !part.is_empty() && *part != ".").filter(|part| *part != "..")
+}
+
 /// Whether `sent` is longer than a file's name can be on any system: Windows and macOS hold 255
 /// UTF-16 units.
 pub fn is_too_long(sent: &str) -> bool {
@@ -130,6 +137,24 @@ mod tests {
         let longest = format!("{}.csv", "x".repeat(251));
         for same in ["sales.csv", "COM10.csv", "Q3 (final) [2].csv", "São Paulo.csv", ".con", "no extension", &longest] {
             assert_eq!(stored_name(same), same);
+        }
+    }
+
+    #[test]
+    fn issue_357_the_name_in_what_was_sent() {
+        for (sent, on_windows, elsewhere) in [
+            ("sales.csv", "sales.csv", "sales.csv"),
+            ("a:b 'x'.csv.gz", "a:b 'x'.csv.gz", "a:b 'x'.csv.gz"),
+            ("C:/data/sales.csv", "sales.csv", "sales.csv"),
+            (r"C:\data\a:b.csv", "a:b.csv", r"C:\data\a:b.csv"),
+            (r"a\con.csv", "con.csv", r"a\con.csv"),
+            ("dir/sales.csv/", "sales.csv", "sales.csv"),
+        ] {
+            assert_eq!((sent_name(sent, true), sent_name(sent, false)), (Some(on_windows), Some(elsewhere)), "{sent:?}");
+            assert!(!stored_name(on_windows).contains([':', '/', '\\']));
+        }
+        for none in ["", "/", "a/.."] {
+            assert_eq!((sent_name(none, true), sent_name(none, false)), (None, None), "{none:?}");
         }
     }
 
