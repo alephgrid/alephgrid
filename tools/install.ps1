@@ -29,8 +29,11 @@ $ProgressPreference = "SilentlyContinue"   # the progress bar makes downloads ve
 
 if (-not $InstallDir) { $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Alephgrid" }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd("\")
-# All the script ever puts in the folder, and all it ever removes from it.
+# All the script ever puts in the folder, and all it ever removes from it. While it installs, the
+# new files have ".new" at the end of their names, and the old program is alephgrid.exe.old.
 $files = "alephgrid.exe", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md", "README.md", "CHANGELOG.md"
+$exe = Join-Path $InstallDir "alephgrid.exe"
+$aside = "$exe.old"
 
 # The user's PATH as it is stored: variables such as %USERPROFILE% stay as written.
 function Update-UserPath([scriptblock]$Change) {
@@ -50,17 +53,21 @@ function Test-SameFolder([string]$Entry) {
     [Environment]::ExpandEnvironmentVariables($Entry).Trim('"').TrimEnd("\") -eq $InstallDir
 }
 
-function Remove-Program {
-    $exe = Join-Path $InstallDir "alephgrid.exe"
-    if (Test-Path -LiteralPath $exe) {
-        try { [IO.File]::Delete($exe) } catch { throw "Could not remove $exe. Stop Alephgrid first, then try again. ($($_.Exception.Message))" }
-    }
+# The old program goes once a new one is in its place. Without a new one it gets its name back,
+# also when an earlier install was stopped halfway.
+function Clear-Aside {
+    if (-not (Test-Path -LiteralPath $aside)) { return }
+    try {
+        if (Test-Path -LiteralPath $exe) { [IO.File]::Delete($aside) } else { [IO.File]::Move($aside, $exe) }
+    } catch { Write-Warning "The old program is still there as $aside. ($($_.Exception.Message))" }
 }
 
 if ($Uninstall) {
-    Remove-Program
-    foreach ($f in $files) {
-        $path = Join-Path $InstallDir $f
+    if (Test-Path -LiteralPath $exe) {
+        try { [IO.File]::Delete($exe) } catch { throw "Could not remove $exe. Stop Alephgrid first, then try again. ($($_.Exception.Message))" }
+    }
+    # The other names are left when an install was stopped halfway.
+    foreach ($path in @($files | ForEach-Object { Join-Path $InstallDir $_; Join-Path $InstallDir "$_.new" }) + $aside) {
         if (Test-Path -LiteralPath $path) { [IO.File]::Delete($path) }
     }
     if ((Test-Path -LiteralPath $InstallDir) -and -not (Get-ChildItem -LiteralPath $InstallDir -Force)) { [IO.Directory]::Delete($InstallDir) }
@@ -113,13 +120,19 @@ try {
     # All new files are in the folder, under other names, before anything old goes.
     [void][IO.Directory]::CreateDirectory($InstallDir)
     foreach ($f in $files) { [IO.File]::Copy((Join-Path $new $f), (Join-Path $InstallDir "$f.new"), $true) }
-    Remove-Program   # an older version; fails, with nothing changed, while it runs
-    foreach ($f in $files) {
+    Clear-Aside
+    if (Test-Path -LiteralPath $exe) {
+        # Windows lets a running program be renamed, but not opened for writing.
+        try { [IO.File]::Open($exe, "Open", "ReadWrite", "ReadWrite").Dispose() } catch { throw "Could not replace $exe. Stop Alephgrid first, then try again. ($($_.Exception.Message))" }
+        [IO.File]::Move($exe, $aside)
+    }
+    foreach ($f in $files) {   # the program first
         $path = Join-Path $InstallDir $f
         [IO.File]::Delete($path)
         [IO.File]::Move("$path.new", $path)
     }
 } finally {
+    Clear-Aside
     foreach ($f in $files) { Remove-Item -LiteralPath (Join-Path $InstallDir "$f.new") -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }

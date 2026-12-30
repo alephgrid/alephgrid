@@ -265,6 +265,8 @@ on Windows Server 2022. Nothing else has to be installed first: the C++ runtime 
 does not match. It unpacks the program into `%LOCALAPPDATA%\Programs\Alephgrid` and adds that folder
 to your own `PATH`. It needs no administrator rights and does not change the execution policy.
 To read it first, open the address in a browser. Options: `-InstallDir`, `-NoPath`, `-BaseUrl`.
+On an older Windows the line may stop because it "could not create SSL/TLS secure channel". Then type
+`[Net.ServicePointManager]::SecurityProtocol = "Tls12"` in the same window and run the line again.
 
 - **Run it:** `alephgrid --data-dir "$HOME\alephgrid-data"`. Ctrl-C stops it.
 - **Upgrade:** stop Alephgrid, then run the line again with the new version.

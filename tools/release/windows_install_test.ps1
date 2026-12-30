@@ -58,9 +58,16 @@ try {
     $key.SetValue("Path", "$before;", [Microsoft.Win32.RegistryValueKind]::ExpandString)
     Run-Installer "-Version $version -BaseUrl $site"
     Check (($code -eq 0) -and ((Stored-Path) -ceq "$before;$dir;")) "a PATH that ends in ; still does"
-    Check (-not (Get-ChildItem $dir -Filter *.new)) "no half-copied files are left"
+    Check (-not (Get-ChildItem $dir | Where-Object { $_.Name -match "\.(new|old)$" })) "no half-copied files are left"
+
+    # An install that was stopped between its two renames.
+    Move-Item $exe "$exe.old"
+    Run-Installer "-Version $version -BaseUrl $site/bad"
+    Check (($code -ne 0) -and (Test-Path $exe) -and -not (Test-Path "$exe.old")) "the old program comes back when there is no new one"
+    Copy-Item $exe "$exe.old"; Copy-Item $exe "$exe.new"; Set-Content (Join-Path $dir "LICENSE.new") "x"
     Run-Installer "-Uninstall"
     Check (($code -eq 0) -and ((Stored-Path) -ceq "$before;")) "and is as it was after uninstalling"
+    Check (-not (Test-Path $dir)) "files of a stopped install go too"
 } finally {
     if ($original) { $key.SetValue("Path", $original, [Microsoft.Win32.RegistryValueKind]::ExpandString) } else { $key.DeleteValue("Path", $false) }
     $key.Close()
