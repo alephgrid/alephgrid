@@ -490,3 +490,35 @@ fn text_that_a_formula_spills_stays_text_when_it_is_sorted() {
     now.sort();
     assert_eq!(now, ["00123", "1/4/27"]);
 }
+
+/// The web client pastes the dates, times and decimals of a Table in this form (#226).
+#[test]
+fn the_values_of_a_table_are_read_as_what_they_were() {
+    let mut wrong = Vec::new();
+    for (value, code, held) in [
+        ("2027-01-04", Some("yyyy-mm-dd"), "46391"),
+        ("1899-12-31", Some("yyyy-mm-dd"), "1"),
+        ("9999-12-31", Some("yyyy-mm-dd"), "2958465"),
+        ("2027-01-04 12:00:00", Some("yyyy-mm-dd hh:mm:ss"), "46391.5"),
+        ("2027-01-04 00:00:00", Some("yyyy-mm-dd hh:mm:ss"), "46391"),
+        ("18:00:00", Some("hh:mm:ss"), "0.75"),
+        ("1.10", None, "1.1"),
+        ("-1234.50", None, "-1234.5"),
+    ] {
+        for mode in [PasteMode::All, PasteMode::Values] {
+            for to in ["", "d/m/yy", "@"] {
+                let mut wb = sheet(&[(to, "")]);
+                let style = code.map(|c| StylePatch { num_fmt: Some(c.into()), ..Default::default() });
+                let cell = PastedCell { value: value.into(), text: false, style, formula: None };
+                wb.with_sheets(|s| s.paste_cells(0, (0, 0), &[vec![cell]], mode).map(|_| ())).unwrap();
+                let as_text = to == "@" && mode == PasteMode::Values;
+                let wanted = if as_text { value.to_string() } else { format!("#{held}") };
+                let shown = shows(&wb, 0, 0, 0);
+                if holds(&wb, 0, 0, 0) != wanted || code.is_some() && to.is_empty() && shown != value {
+                    wrong.push(format!("{value} into {to:?}, {mode:?}: {} shown as {shown}", holds(&wb, 0, 0, 0)));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

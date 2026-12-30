@@ -7,6 +7,7 @@ use super::series::{civil_from_serial, serial_from_civil};
 
 use ironcalc::base::formatter::dates::{date_to_serial_number, from_excel_date};
 use ironcalc::base::formatter::format;
+use ironcalc::base::formatter::lexer::is_likely_date_number_format;
 use ironcalc::base::formatter::parser::{ParsePart, Parser, TextToken};
 use ironcalc::base::{cell::CellValue, UserModel};
 
@@ -76,16 +77,17 @@ pub(crate) fn typed_time(text: &str, day_first: bool) -> Option<(f64, String)> {
 }
 
 /// The number that `text` makes in a cell that counts hours past 24, as `[h]:mm` does; `None` when
-/// [`typed_time`] reads it, or nothing does. The text that the cell's editor shows is the number it
-/// holds: seconds that are not shown stay, and so does the sign. The editor of a formula shows the
-/// formula, which is no time however often it is entered.
+/// [`typed_time`] reads it, or nothing does. In every cell with a date format, the text that its
+/// editor shows is the number it holds: parts of a second and, where hours are counted, seconds that
+/// are not shown stay, and so does the sign. The editor of a formula shows the formula, which is no
+/// time however often it is entered.
 pub(crate) fn counted_time(m: &UserModel, index: u32, row: u32, column: u32, text: &str) -> Option<f64> {
     if text.starts_with('=') || !text.contains(':') {
         return None;
     }
     let (row, column) = (row as i32 + 1, column as i32 + 1);
     let code = m.get_cell_style(index, row, column).ok()?.num_fmt;
-    if !counts_hours(&code) {
+    if !is_likely_date_number_format(&code) {
         return None;
     }
     if let Ok(CellValue::Number(n)) = m.get_model().get_cell_value_by_index(index, row, column) {
