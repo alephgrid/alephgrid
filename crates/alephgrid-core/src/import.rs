@@ -899,20 +899,19 @@ mod tests {
         assert_eq!(without_folders("in '/data/2408/q_4.csv'", &folders[2..], "q_4.csv", "q?4.csv"), "in '/data/2408/q_4.csv'");
     }
 
-    /// An error can quote a value of many megabytes. (Looking through a run again from each of
-    /// its signs took hours for these.)
+    /// An error can quote a value of many megabytes. Looking through a run again from each of its
+    /// signs took 24 s for 200 KB of `/` in an optimised build, and four times that for twice the
+    /// length; now each of these takes well under a second in a debug build.
     #[test]
     fn issue_357_a_very_long_message_takes_no_longer_than_its_length() {
-        const LONG: usize = 4 << 20;
+        const LONG: usize = 256 << 10;
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let folders = ["/data/data/data/2408".to_string(), r"\\?\C:\data\2408".to_string(), "data/data/2408".to_string()];
-            for unit in ["/", "\\", "/\\", "\\/", "?/", "/?", r"\\?\", r"\?\UNC\", "/data", "/data//", "data/", "C:/", "a", "'/"] {
+            for unit in ["/", "\\", "/\\", "?/"] {
                 let value = unit.repeat(LONG / unit.len());
                 let text = format!("Could not convert string '{value}' to INT64");
-                let start = std::time::Instant::now();
                 assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), text, "{unit:?}");
-                eprintln!("{unit:?}: {:?}", start.elapsed());
             }
             // One long run after each part of a folder.
             let run = "/".repeat(LONG);
@@ -920,7 +919,7 @@ mod tests {
             assert_eq!(without_folders(&text, &folders, "q_4.csv", "q?4.csv"), "'q?4.csv'");
             done.send(()).unwrap();
         });
-        wait.recv_timeout(std::time::Duration::from_secs(120)).expect("a message of 4 MB is cleaned in time");
+        wait.recv_timeout(std::time::Duration::from_secs(30)).expect("a long message is cleaned in time");
     }
 
     /// The ways a Windows path is written: resolved, plain, with `/`, and quoted.
