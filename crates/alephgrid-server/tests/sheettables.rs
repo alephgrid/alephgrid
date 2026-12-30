@@ -292,3 +292,54 @@ async fn results_that_an_older_version_saved_are_renewed_for_someone_who_only_lo
     assert_eq!((status, parse_csv(&String::from_utf8(bytes).unwrap()).len()), (200, 3));
     server.stop().await;
 }
+
+/// The totals of issue #290, wrong in the file: Calculate now works them out from the rows, and
+/// they are right after a restart too.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_290_calculate_works_wrong_totals_in_the_file_out_from_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("totals").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "t", "sql": "SELECT * FROM (VALUES ('open', 1000.5::DOUBLE), ('open', 200.06), ('lost', 34.0), ('open', 50.44)) v(status, amount)" })).await;
+    let (sheet, _) = placed(&mut ws).await;
+    let formulas = ["=SUM(t[amount])", "=SUMIFS(t[amount],t[status],\"open\")", "=SUM(B2:B3000)"];
+    let inputs: Vec<Value> = formulas.iter().enumerate().map(|(row, f)| json!({ "row": row, "column": 6, "value": f })).collect();
+    ws.ok("sheet_set", json!({ "sheet": sheet, "inputs": inputs })).await;
+    let cells = json!({ "sheet": sheet, "row_start": 0, "row_count": 3, "column_start": 6, "column_count": 1 });
+    let shown = |block: &Value| -> Vec<String> { (0..3).map(|r| block["rows"][r][0][0].as_str().unwrap_or_default().to_string()).collect() };
+    assert_eq!(shown(&ws.ok("sheet_fetch", cells.clone()).await), ["1285", "1251", "1285"]);
+    ws.close().await;
+    server.stop().await;
+
+    // The last amount is 50, and the totals in the file do not know: 1285 for 1284.56.
+    let file = files_under(dir.path()).into_iter().find(|p| p.extension().is_some_and(|e| e == "duckdb") && p.to_string_lossy().contains(&wb)).unwrap();
+    let rows = duckdb::Connection::open(&file).unwrap();
+    assert_eq!(rows.execute("UPDATE main.t SET amount = 50 WHERE amount = 50.44", []).unwrap(), 1);
+    drop(rows);
+
+    let right = ["1284.56", "1250.56", "1284.56"];
+    let server = TestServer::start(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("calculate", json!({})).await;
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        // A result may come a little later, but then the cell says that it waits.
+        let block = ws.ok("sheet_fetch", cells.clone()).await;
+        if block["stale"].is_null() {
+            assert_eq!(shown(&block), right, "after calculate, and no cell waits");
+            break;
+        }
+        assert!(std::time::Instant::now() < limit, "still waiting: {block}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    ws.close().await;
+    server.stop().await;
+
+    let server = TestServer::start(dir.path()).await;
+    let mut ws = server.ws(&wb).await;
+    let block = ws.ok("sheet_fetch", cells).await;
+    assert_eq!((shown(&block), block["stale"].is_null()), (right.map(String::from).to_vec(), true), "after a restart");
+    ws.close().await;
+    server.stop().await;
+}

@@ -2361,3 +2361,201 @@ fn a_total_worked_out_during_a_read_goes_by_the_rows_shown() {
     let want = b.shown_sum();
     right_or_waiting(&mut b.t, b.sheet, COLUMN, &[want], "a shown row left the filter during a look");
 }
+
+// ------------------------------------------------------- #290: Calculate now goes by the rows
+//
+// Two ways to a wrong total, both without a mark that says so:
+// - `save_wrong` writes the number that a cell holds, as a version with a fault left it. Opening
+//   the file repairs that only when the note `shown_rows` is missing. These files have the note,
+//   as one does that this version opened first and 0.6.0 changed after it.
+// - `behind_the_totals` changes the rows and nothing else. Every total is then of earlier rows:
+//   the saved one, and the one kept in memory for the next formula that asks.
+
+/// Change rows of a Table so that no total can know of it.
+fn behind_the_totals(t: &TempWb, sql: &str) {
+    assert!(t.wb.conn.execute(sql, []).unwrap() > 0, "{sql}");
+}
+
+/// The numbers saved in the file for formulas over Tables, by slot.
+fn results_saved(t: &TempWb) -> Vec<(u32, Option<crate::table_formula::CellValue>)> {
+    crate::storage::table_cells(&t.wb.conn).unwrap().into_iter().map(|c| (c.slot, c.value)).collect()
+}
+
+/// The steps of the report, from the wrong totals on: right after Calculate now, and after the
+/// file is opened again. Within the change and put off, with formulas calculated by hand and not.
+#[test]
+fn issue_290_calculate_now_puts_saved_totals_right() {
+    let formulas = ["=SUM(sales[amount])", "=SUMIFS(sales[amount],sales[kind],\"open\")", "=SUM(B2:B3000)", "=AVERAGE(B2:B3000)", "=MAX(sales[amount])", "=XLOOKUP(\"lost\",A2:A5,B2:B5)", "=MEDIAN(B2:B5)"];
+    let wants = [1284.56, 1250.56, 1284.56, 321.14, 1000.5, 34.0, 125.03];
+    for (put_off, manual) in [(None, false), (Some(0), false), (None, true)] {
+        let when = format!("Calculate now, put off {put_off:?}, by hand {manual}");
+        let mut b = Book::new("SELECT * FROM (VALUES ('open', 1000.5::DOUBLE), ('open', 200.06), ('lost', 34.0), ('open', 50.0)) v(kind, amount)");
+        b.enter(&formulas);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants, "entered");
+        if manual {
+            b.t.wb.set_calculation(crate::CalculationOptions { manual, ..Default::default() }).unwrap();
+        }
+        for row in 0..formulas.len() as u32 {
+            save_wrong(&mut b.t, COLUMN, row, 1285.0);
+        }
+        assert_eq!((b.text(0), b.text(6)), ("1285".into(), "1285".into()));
+        // As the report has it: nothing is kept in memory.
+        b.rebuild(Rebuilt::Opened);
+        b.t.wb.put_off_results(put_off);
+        b.t.wb.calculate(None).unwrap();
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants, &when);
+        b.rebuild(Rebuilt::Opened);
+        assert_eq!(b.t.wb.waiting_cells(), 0, "{when}: nothing is left to do");
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &wants, &format!("{when}, opened again"));
+    }
+}
+
+/// Formulas by address go by the filter and the sort, those by name do not; each is put right.
+#[test]
+fn issue_290_calculate_now_puts_totals_of_a_filtered_or_sorted_table_right() {
+    for view in [kind("b"), largest_first()] {
+        let mut b = Book::with_formulas(ROWS);
+        b.show(view.clone());
+        b.check("before");
+        for row in 0..FORMULAS.len() as u32 {
+            save_wrong(&mut b.t, COLUMN, row, 987654.0);
+        }
+        assert_eq!(b.text(0), "987654");
+        b.rebuild(Rebuilt::Opened);
+        b.t.wb.calculate(None).unwrap();
+        settle(&mut b.t);
+        let when = format!("filters {:?}, sort {:?}", view.filters, view.sort);
+        b.check(&format!("Calculate now, {when}"));
+        b.rebuild(Rebuilt::Opened);
+        b.check(&format!("opened again, {when}"));
+        b.check_each(&[all_of(), kind("a"), view], "afterwards");
+    }
+}
+
+/// Totals over a column whose formula looks up another Table (#286).
+#[test]
+fn issue_290_calculate_now_puts_totals_of_a_looked_up_column_right() {
+    let formulas = ["=SUM(orders[ctotal])", "=SUM(orders[twice])", "=SUMIFS(orders[ctotal],orders[region],\"N\")", "=SUM(E2:E50)"];
+    for put_off in [None, Some(0)] {
+        let (mut t, s) = three_tables(&formulas, put_off);
+        settle(&mut t);
+        right_or_waiting(&mut t, s, 12, &[334.0, 668.0, 302.0, 334.0], "entered");
+        for row in 0..formulas.len() as u32 {
+            save_wrong(&mut t, 12, row, 344.0);
+        }
+        t.reopen();
+        t.wb.put_off_results(put_off);
+        t.wb.calculate(None).unwrap();
+        right_or_waiting(&mut t, s, 12, &[334.0, 668.0, 302.0, 334.0], &format!("Calculate now, put off {put_off:?}"));
+        // The orders of customer 1 are 100 less than any total knows of: 51, 51 and 32.
+        behind_the_totals(&t, "UPDATE main.orders SET amount = 0 WHERE amount = 100");
+        // Opened again, so that the column itself is worked out anew: only the totals are old.
+        t.reopen();
+        t.wb.put_off_results(put_off);
+        t.wb.calculate(None).unwrap();
+        right_or_waiting(&mut t, s, 12, &[134.0, 268.0, 102.0, 134.0], &format!("Calculate now after the rows changed, put off {put_off:?}"));
+        t.reopen();
+        assert_eq!(t.wb.waiting_cells(), 0);
+        right_or_waiting(&mut t, s, 12, &[134.0, 268.0, 102.0, 134.0], "opened again");
+    }
+}
+
+/// Totals kept in memory are no better than the saved ones: Calculate now goes by neither.
+#[test]
+fn issue_290_calculate_now_does_not_go_by_totals_kept_in_memory() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::with_formulas(ROWS);
+        b.t.wb.set_sheet_cells(b.sheet, &[sheet_input(0, COLUMN + 1, "=MEDIAN(B2:B7)")]).unwrap();
+        b.t.wb.put_off_results(put_off);
+        // Totals of both are kept, and the filter is on.
+        b.check_each(&[all_of(), kind("b")], "before");
+        behind_the_totals(&b.t, "UPDATE main.sales SET amount = amount + 1000, qty = qty + 10, note = 'x'");
+        assert_eq!(b.text(0), "200", "the total is of the earlier rows");
+        b.t.wb.calculate(None).unwrap();
+        settle(&mut b.t);
+        b.check(&format!("Calculate now, put off {put_off:?}"));
+        // Of 1080 and 1120: this formula gets the values of the rows, not a total.
+        right_or_waiting(&mut b.t, b.sheet, COLUMN + 1, &[1100.0], "Calculate now, values of the rows");
+        b.check_each(&[all_of(), kind("b"), largest_first()], "afterwards");
+        b.rebuild(Rebuilt::Opened);
+        b.check("opened again");
+    }
+}
+
+/// An ordinary formula, a column of another Table and a total of that column read the total.
+#[test]
+fn issue_290_what_reads_a_corrected_total_follows() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::new(ROWS);
+        b.enter(&["=SUM(sales[amount])", "=I1*2"]);
+        b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+        let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+        b.t.wb.add_formula_column_as("rates", "y", &format!("=[@x]*'{home}'!I1"), FormulaLanguage::Sheet).unwrap();
+        b.t.wb.set_sheet_cells(b.sheet, &[sheet_input(2, COLUMN, "=SUM(rates[y])")]).unwrap();
+        settle(&mut b.t);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[522.0, 1044.0, 1566.0], "before");
+        b.t.wb.put_off_results(put_off);
+        behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+        b.t.wb.calculate(None).unwrap();
+        settle(&mut b.t);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1522.0, 3044.0, 4566.0], &format!("Calculate now, put off {put_off:?}"));
+        b.rebuild(Rebuilt::Opened);
+        right_or_waiting(&mut b.t, b.sheet, COLUMN, &[1522.0, 3044.0, 4566.0], "opened again");
+    }
+}
+
+/// Calculate sheet does the same for the formulas of that sheet, wherever their Table is.
+#[test]
+fn issue_290_calculate_sheet_puts_the_totals_of_that_sheet_right() {
+    let mut b = Book::new(ROWS);
+    let other = b.t.wb.with_sheets(|s| s.create("Report")).unwrap().index;
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    let range = format!("=SUM('{home}'!B2:B50)");
+    b.t.wb.set_sheet_cells(other, &[sheet_input(0, COLUMN, "=SUM(sales[amount])"), sheet_input(1, COLUMN, &range)]).unwrap();
+    settle(&mut b.t);
+    for row in 0..2 {
+        save_wrong(&mut b.t, COLUMN, row, 1285.0);
+    }
+    assert_eq!(numbers_shown(&b.t, other, COLUMN, 2), [(Some(1285.0), false); 2]);
+    b.t.wb.calculate(Some(other)).unwrap();
+    right_or_waiting(&mut b.t, other, COLUMN, &[522.0; 2], "Calculate sheet");
+    b.rebuild(Rebuilt::Opened);
+    right_or_waiting(&mut b.t, other, COLUMN, &[522.0; 2], "opened again");
+}
+
+/// Where nothing is wrong, Calculate now changes no value: also not of a total that counts a row
+/// that left the filter and is still shown. Undo then takes back the change before it.
+#[test]
+fn issue_290_calculate_now_leaves_right_totals_as_they_are() {
+    for put_off in [None, Some(0)] {
+        let mut b = Book::with_formulas(ROWS);
+        b.t.wb.put_off_results(put_off);
+        b.show(kind("b"));
+        b.set(1, "kind", "c");
+        assert_eq!(b.shown_sum(), 200.0, "the row that left is still shown");
+        b.check("before");
+        let had = results_saved(&b.t);
+        for _ in 0..2 {
+            b.t.wb.calculate(None).unwrap();
+            settle(&mut b.t);
+            b.check(&format!("Calculate now, put off {put_off:?}"));
+            assert_eq!(results_saved(&b.t), had);
+        }
+        b.set(2, "amount", "85");
+        assert_eq!(b.shown_sum(), 205.0);
+        b.check("edited");
+        b.t.wb.calculate(None).unwrap();
+        b.t.wb.undo_step(None, false).unwrap().unwrap();
+        settle(&mut b.t);
+        assert_eq!(b.shown_sum(), 200.0, "undo takes the edit back, not the calculation");
+        b.check("undone");
+        // Built again, the grid and the totals lose the row together.
+        b.rebuild(Rebuilt::Opened);
+        settle(&mut b.t);
+        assert_eq!(b.shown_sum(), 80.0);
+        b.check("opened again");
+        b.t.wb.calculate(None).unwrap();
+        settle(&mut b.t);
+        b.check("opened again, Calculate now");
+    }
+}
