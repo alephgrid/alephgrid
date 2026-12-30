@@ -56,7 +56,7 @@ import { staysInside } from "./clipboardshape";
 import { FormulaChecks } from "./formulachecks";
 import { PointMode } from "./pointmode";
 import { clipboardHtml, readClipboard, writeClipboard, type OutCell } from "./clipboardout";
-import { sheetCell, tableClip, valueOut, type ClipCell } from "./tablevalues";
+import { tableCell, valueOut } from "./tablevalues";
 import { store, stored } from "./storage";
 import { refused, SheetRuleView } from "./sheetrules";
 import { CellCard } from "./cellcard";
@@ -202,9 +202,9 @@ const dayText = (v: CellValue | undefined): string => (v === null || v === undef
 
 /** What a copied cell pastes as in a Table: its value; a date (a number with a date format) in the one
  *  order that is read the same everywhere, with its format, and a time without a day as shown. */
-function pastedValue(c: OutCell): ClipCell {
+function pastedValue(c: OutCell): PastedCell {
   if (c.kind === "text") return { value: c.display, text: true };
-  if (c.from) return tableClip(c);
+  if (c.from) return tableCell(c);
   const code = c.style?.num_fmt;
   if (c.kind !== "number") return { value: c.display };
   if (!dateFormat(code)) return { value: String(c.number) };
@@ -338,7 +338,7 @@ export class WorkbookScreen {
   private clip: { sheet: number; range: Range; text: string; cut: boolean; layout?: number } | null = null;
   /** Cells last copied from a Table, with their types, so pasting them elsewhere keeps
    *  text as text (leading zeros) and numbers as numbers; kept only up to the edit limit. */
-  private valueClip: { text: string; cells: ClipCell[][]; sheet: number; rows: { row: number; rows: number }; columns: number[] } | null = null;
+  private valueClip: { text: string; cells: PastedCell[][]; sheet: number; rows: { row: number; rows: number }; columns: number[] } | null = null;
   /** Sheet changes run one after another in the order the user made them: a formula's parse
    *  check must not let a later edit (or undo) reach the server first. */
   private inSheetOrder = serialQueue();
@@ -4971,7 +4971,7 @@ export class WorkbookScreen {
     const typed = ours ? null : copied, from = copied ? this.copiedFrom() : undefined;
     const tooMany = `Nothing was pasted: that is more than ${formatCount(this.maxEditCells)} cells.`;
     if (parsed?.tooMany) { this.refuse(tooMany); return; }
-    const plain = (): ClipCell[][] => {
+    const plain = (): PastedCell[][] => {
       const rows = parseTsv(text.replace(/\n$/, ""));
       const width = rows.reduce((n, r) => Math.max(n, r.length), 0);
       return rows.map((r) => Array.from({ length: width }, (_, j) => ({ value: r[j] ?? "" })));
@@ -5038,18 +5038,16 @@ export class WorkbookScreen {
   /** Paste where a Table is under some of the cells: raw values (1234.5, not $1,234.50), into
    *  its records and the cells beside them, as one step. One value that does not fit its
    *  column, or a computed column, and nothing is pasted. `typed`: formulas are taken. */
-  private async pasteValues(at: Cell, cells: ClipCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
+  private async pasteValues(at: Cell, cells: PastedCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
     const edits: GridEdit[] = [];
     let r1 = at.r, c1 = at.c;
-    cells.forEach((row, i) => row.forEach((copied, j) => {
+    cells.forEach((row, i) => row.forEach((cell, j) => {
       const r = at.r + (transpose ? j : i), c = at.c + (transpose ? i : j);
       r1 = Math.max(r1, r);
       c1 = Math.max(c1, c);
-      // A Table reads the exact text. Beside it no format goes along.
-      const inTable = !!this.model.at(c), cell = inTable ? { ...copied, value: copied.exact ?? copied.value } : sheetCell(copied, "values");
       let value = cell.value === "" ? null : cell.value;
       // Text stays text in an ordinary cell too: no formula, and no number made of "007".
-      if (value !== null && !typed && !inTable && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
+      if (value !== null && !typed && !this.model.at(c) && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
       edits.push({ r, c, value, ...(from.length && value !== null ? { from: transpose ? from : [from[j]] } : {}) });
     }));
     if (at.r === 0 && edits.length > 1 && edits.some((e) => this.model.at(e.c))) { this.refuse("Nothing was pasted: row 1 holds the column names. Paste from row 2 down."); return; }
@@ -5064,10 +5062,9 @@ export class WorkbookScreen {
    *  `mode` says; one undo step. `transpose` swaps rows and columns (formulas from other
    *  apps are not transposed: their values are). `formulasLeft`: the clipboard had formulas
    *  this paste took as values. `shape`: its merged cells, borders and column widths. */
-  private async pasteForeign(at: Cell, from: ClipCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
+  private async pasteForeign(at: Cell, cells: PastedCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
     if (!this.active) return;
     const sheet = this.active.index;
-    let cells: PastedCell[][] = from.map((r) => r.map((c) => sheetCell(c, mode)));
     if (transpose) {
       const width = cells.reduce((n, r) => Math.max(n, r.length), 0);
       cells = Array.from({ length: width }, (_, j) => cells.map((r) => {

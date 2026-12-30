@@ -6,8 +6,8 @@
 // `data-sheets-value` / `data-sheets-numberformat` JSON attributes.
 
 import { expect, test, type Page } from "@playwright/test";
-import { sheetCell, sheetTime, tableClip, valueOut } from "../src/tablevalues";
-import type { Kind, PasteMode } from "../src/protocol";
+import { sheetTime, tableCell, valueOut } from "../src/tablevalues";
+import type { Kind, PastedCell } from "../src/protocol";
 import { Server, filterBy, goToCell, type WsClient } from "./server";
 
 const server = new Server();
@@ -1364,20 +1364,19 @@ test("issue_226: a decimal from a Table of another workbook keeps its last zero 
   ws.close();
 });
 
-/** What a sheet is sent for a value of a Table's column that is copied in the same workbook. */
-function intoSheet(text: string, kind: Kind, mode: PasteMode) {
+/** What a sheet is sent for a value of a Table's column, in every way of pasting. */
+function intoSheet(text: string, kind: Kind): PastedCell {
   const c = valueOut(text, kind);
-  return sheetCell(c.from ? tableClip(c) : { value: c.display, ...(c.kind === "text" ? { text: true } : {}) }, mode);
+  return c.from ? tableCell(c) : { value: c.display, ...(c.kind === "text" ? { text: true } : {}) };
 }
 
 // The rules for a sheet, without a page.
-test("issue_226: what a sheet cannot show exactly is sent to it as text: parts of a second, and more than 15 digits", () => {
-  for (const mode of ["all", "values"] as const) {
-    for (const [text, kind] of [
-      ["2026-12-01 23:59:59.999999", "datetime"], ["2026-12-01 14:30:15.5", "datetime"], ["2026-12-01 14:30:15.25", "datetime"], ["2026-12-01 14:30:15.999+00", "datetime"],
-      ["23:59:59.999", "time"], ["10000000000000000000", "int"], ["12345678901234567890", "int"],
-    ] as const) expect.soft(intoSheet(text, kind, mode), `${text}, ${mode}`).toMatchObject({ value: text, text: true });
-  }
+test("issue_226: parts of a second, time zones and numbers that a sheet cannot hold are sent to it as text", () => {
+  for (const [text, kind] of [
+    ["2026-12-01 23:59:59.999999", "datetime"], ["2026-12-01 14:30:15.5", "datetime"], ["2026-12-01 14:30:15.25", "datetime"], ["2026-12-01 14:30:15.999+00", "datetime"],
+    ["2026-12-01 14:30:15+00", "datetime"], ["2026-12-01 14:30:15+00:00", "datetime"], ["09:15:42+00", "time"],
+    ["23:59:59.999", "time"], ["10000000000000000000", "int"], ["12345678901234567890", "int"],
+  ] as const) expect.soft(intoSheet(text, kind), text).toEqual({ value: text, text: true });
 });
 
 // Right today, and has to stay (no page needed).
@@ -1386,7 +1385,7 @@ test("whole seconds, days and decimals of a Table are numbers for a sheet, and t
   expect(seconds("2026-12-01 14:30:15", "datetime")).toBe("52215.000");
   expect(seconds("09:15:42", "time")).toBe("33342.000");
   expect(sheetTime("2026-12-01")?.number).toBe(46357);
-  for (const [text, kind] of [["2026-12-01 14:30:15", "datetime"], ["09:15:42", "time"], ["2026-12-01", "date"], ["1.10", "number"]] as const) expect(intoSheet(text, kind, "all").text, text).toBeUndefined();
+  for (const [text, kind] of [["2026-12-01 14:30:15", "datetime"], ["09:15:42", "time"], ["2026-12-01", "date"], ["1.10", "number"]] as const) expect(intoSheet(text, kind).text, text).toBeUndefined();
   for (const text of ["2026-12-01", "09:15:42", "1.10", "007"]) expect(valueOut(text, "text")).toEqual({ display: text, kind: "text" });
   expect(valueOut("1.10", "number")).toMatchObject({ display: "1.10", kind: "number", number: 1.1 });
 });
@@ -1472,15 +1471,22 @@ test("issue_226: half a second of a Table never becomes the next second, whereve
   ws.close();
 });
 
-/** A workbook with a moment that has a time zone in a Table, pasted into a sheet in both ways and beside a Table. */
-async function pasteZoned(page: Page, moment: string) {
+/** A workbook with a moment that has a time zone in a Table, pasted into a sheet in both ways and beside a
+ *  Table. `shown`: a time zone for the column, and the time of day it shows then. */
+async function pasteZoned(page: Page, moment: string, shown?: { timezone: string; clock: string }) {
   await recordClipboard(page);
   const wb = await server.createWorkbook("Moments with a zone"), ws = await server.connect(wb);
   await ws.call("sheet_create", { name: "Data" });
   await ws.call("create_table_from_query", { name: "visits", sql: `SELECT DATE '2026-12-01' AS day, TIMESTAMPTZ '${moment}' AS moment, 'x' AS who` });
   await ws.call("create_table_from_query", { name: "log", sql: "SELECT DATE '2020-01-01' AS day" });
   const log = (await ws.call<{ index: number; name: string }[]>("sheets")).find((s) => s.name === "log")!.index;
+  if (shown) await ws.call("save_presentation", { table: "visits", presentation: { ...await ws.call("presentation", { table: "visits" }), formats: { moment: { kind: "datetime", decimals: 0, locale: "en-US", timezone: shown.timezone } } } });
   await page.goto(`${server.url}/w/${wb}`);
+  if (shown) {
+    await openTable(page, "visits");
+    await go(page, "B2");
+    await expect(page.getByRole("gridcell")).toContainText(shown.clock);
+  }
   await copyFromTable(page, "visits", "A2:C2", moment);
   for (const [row, way] of (["Mod+V", "Values only"] as const).entries()) {
     await page.getByRole("tab", { name: /^Data/ }).click();
@@ -1502,12 +1508,15 @@ test("issue_226: a moment with a time zone and parts of a second is its exact te
   expect(await pasteZoned(page, "2026-12-01 14:30:15.999+00")).toEqual({ modV: exact, valuesOnly: exact, besideTable: exact });
 });
 
-// A Table shows such moments in UTC, always. Without the zone it is the same time of day, and formulas can use it.
-test("a moment with a time zone and whole seconds is a date and time in a sheet, with the same time of day everywhere", async ({ page }) => {
-  const got = await pasteZoned(page, "2026-12-01 14:30:15+00");
-  expect(got.modV).toMatchObject({ shows: "2026-12-01 14:30:15", text: false });
-  // The exact text, or the same date and time without its zone; never a bare number.
-  for (const cell of [got.valuesOnly, got.besideTable]) expect(cell.shows).toMatch(/^2026-12-01 14:30:15(\+00(:00)?)?$/);
+// A sheet has no time zone, and the column can show the moment in another one: a time without its zone would mislead.
+test("issue_226: a moment with a time zone and whole seconds is its exact text in a sheet and beside a Table", async ({ page }) => {
+  const exact = textCell("2026-12-01 14:30:15+00");
+  expect(await pasteZoned(page, "2026-12-01 14:30:15+00")).toEqual({ modV: exact, valuesOnly: exact, besideTable: exact });
+});
+
+test("issue_226: a moment that its column shows in another time zone is its exact text, with its zone, in a sheet", async ({ page }) => {
+  const exact = textCell("2026-12-01 14:30:15+00");
+  expect(await pasteZoned(page, "2026-12-01 14:30:15+00", { timezone: "Asia/Kolkata", clock: "20:00:15" })).toEqual({ modV: exact, valuesOnly: exact, besideTable: exact });
 });
 
 for (const way of ["Mod+V", "Values only"] as const) {

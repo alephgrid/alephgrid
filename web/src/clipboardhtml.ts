@@ -15,8 +15,8 @@
 
 import { borderSides, columnWidths, copiedFrom, pixels, toR1C1, type Declarations, type Sides } from "./clipboardshape";
 import { FROM_TABLE } from "./clipboardout";
-import type { CellArea, Kind, PastedBorder, StylePatch } from "./protocol";
-import { tableClip, valueOut, type ClipCell } from "./tablevalues";
+import type { CellArea, Kind, PastedBorder, PastedCell, StylePatch } from "./protocol";
+import { tableCell, valueOut } from "./tablevalues";
 
 /** Clipboard HTML larger than this is not read; the plain text is pasted instead. A copy from here has at
  *  most 100,000 cells, of about 300 characters and what they say. */
@@ -25,7 +25,7 @@ const MAX_FORMAT = 255;
 const MAX_FORMULA = 8192;
 
 export type HtmlCells = {
-  cells: ClipCell[][]; tooMany: boolean;
+  cells: PastedCell[][]; tooMany: boolean;
   /** Merged cells and borders, counted from the first cell; widths of the columns in pixels. */
   merged: CellArea[]; borders: PastedBorder[]; widths: (number | null)[];
 };
@@ -43,13 +43,13 @@ export function parseClipboardHtml(html: string, maxCells: number): HtmlCells | 
   const classes = classRules([...doc.querySelectorAll("style")].map((s) => s.textContent ?? "").join("\n"));
   const source: Source = { classes, size: points(declarations(table.getAttribute("style") ?? "").get("font-size") ?? classes.get("")?.get("font-size")) ?? 11, from: copiedFrom(html) };
   const merged: CellArea[] = [], lines = new Map<string, PastedBorder>();
-  const grid: ClipCell[][] = [];
+  const grid: PastedCell[][] = [];
   // Cells still covered by a rowspan from above: row → columns taken.
   const taken = new Map<number, Set<number>>();
   let count = 0;
   const rows = [...table.querySelectorAll("tr")].filter((tr) => tr.closest("table") === table);
   for (let r = 0; r < rows.length; r++) {
-    const line: ClipCell[] = grid[r] ?? (grid[r] = []);
+    const line: PastedCell[] = grid[r] ?? (grid[r] = []);
     let c = 0;
     for (const td of [...rows[r].children].filter((e) => e.tagName === "TD" || e.tagName === "TH")) {
       while (taken.get(r)?.has(c)) c++;
@@ -80,7 +80,7 @@ export function parseClipboardHtml(html: string, maxCells: number): HtmlCells | 
   for (const [r, s] of taken) { height = Math.max(height, r + 1); for (const c of s) width = Math.max(width, c + 1); }
   if (!width || !height) return null;
   if (width * height > maxCells) return { cells: [], tooMany: true, merged, borders: [], widths: [] };
-  const cells: ClipCell[][] = [];
+  const cells: PastedCell[][] = [];
   for (let r = 0; r < height; r++) cells.push(Array.from({ length: width }, (_, c) => grid[r]?.[c] ?? { value: "" }));
   return { cells, tooMany: false, merged, borders: [...lines.values()], widths: columnWidths(table, width, (e) => declarations(e.getAttribute("style") ?? "")) };
 }
@@ -115,11 +115,11 @@ function clamp(n: number, lo: number, hi: number): number {
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : lo;
 }
 
-function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): ClipCell {
+function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): PastedCell {
   const shown = cellText(td);
   // Copied from a Table here: the text is the value, and its kind says how to read it.
   const own = valueOut(shown, (td.getAttribute(FROM_TABLE) ?? undefined) as Kind | undefined);
-  if (own.from) return tableClip(own);
+  if (own.from) return tableCell(own);
   let value = shown;
   let text = false;
   let isNumber = false;
@@ -173,7 +173,7 @@ function readCell(td: Element, decls: Declarations, source: Source, row: number,
   // The size its table has is nobody's choice; another one is.
   const size = points(decls.get("font-size"));
   if (size !== null && size !== source.size && size >= 6 && size <= 96) style.size = size;
-  const cell: ClipCell = { value };
+  const cell: PastedCell = { value };
   if (text) cell.text = true;
   const a1 = td.getAttribute("x:fmla")?.trim();
   const formula = td.getAttribute("data-sheets-formula")?.trim()

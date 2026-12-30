@@ -4,16 +4,12 @@
 
 import { rawText } from "./format";
 import type { OutCell } from "./clipboardout";
-import type { CellValue, Kind, PastedCell, PasteMode } from "./protocol";
-
-/** A copied cell for a paste in this browser. `exact`: the text of a Table's date, time or decimal, as
- *  the Table has it. `value` is what a sheet reads: the same text, but for a time zone. */
-export type ClipCell = PastedCell & { exact?: string };
+import type { CellValue, Kind, PastedCell } from "./protocol";
 
 const DAY = 86_400;
-/** `2027-01-04`, `09:15:42`, or both; a zone only when it is UTC. No parts of a second: a sheet shows
- *  whole seconds and rounds, so 23:59:59.999 would be the next day there. */
-const TIME = /^(?:(\d{4})-(\d\d)-(\d\d))?(?:(^| )(\d\d):(\d\d):(\d\d)(?:\+00(?::00)?)?)?$/;
+/** `2027-01-04`, `09:15:42`, or both. No parts of a second: a sheet shows whole seconds and rounds, so
+ *  23:59:59.999 would be the next day there. No zone: a sheet has none, and the column may show another. */
+const TIME = /^(?:(\d{4})-(\d\d)-(\d\d))?(?:(^| )(\d\d):(\d\d):(\d\d))?$/;
 
 /** `text` as a date or time of a sheet: its number and its format. Undefined for other text, and for
  *  what a sheet has no number for: days before 31 December 1899 or after 9999, `24:00:00`. */
@@ -53,13 +49,6 @@ export function valueOut(v: CellValue, kind: Kind | undefined): OutCell {
   return { display, kind: "text" };
 }
 
-/** The clipboard cell of a value that came `from` a Table's column, for a paste. */
-export function tableClip(c: OutCell): ClipCell {
-  return { value: c.display.replace(/\+00(:00)?$/, ""), ...(c.style ? { style: c.style } : {}), exact: c.display };
-}
-
-/** What a sheet gets of a copied cell. Values alone may go into a cell for text, so there a time with a
- *  zone stays its exact text. */
-export function sheetCell({ exact, ...cell }: ClipCell, mode: PasteMode): PastedCell {
-  return exact === undefined || exact === cell.value || mode === "all" || mode === "formats" ? cell : { value: exact, text: true };
-}
+/** The cell to paste for a value that came `from` a Table's column: the text of the database, which a
+ *  sheet reads by the format and a Table by its column. */
+export const tableCell = (c: OutCell): PastedCell => ({ value: c.display, ...(c.style ? { style: c.style } : {}) });
