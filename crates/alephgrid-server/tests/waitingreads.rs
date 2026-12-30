@@ -868,3 +868,402 @@ async fn a_preview_with_waiting_cells_left_out_is_not_kept() {
     assert_ne!(std::fs::read(&file).unwrap(), kept, "a whole picture is kept again");
     server.stop().await;
 }
+
+// ------------------------------------------------------------------ #321: rows of a Table whose columns read a waiting cell
+
+/// Beside what `fill` makes, the Table `offers`: `id` 1 to 5, and two calculated columns.
+/// `fixed` adds B2 of `Report`, a plain 7. `price` adds B1, the largest amount: 96, which waits
+/// after a change of an amount. Gives the name of its sheet and its shared view.
+async fn add_offers(ws: &mut Ws) -> (String, u64) {
+    ws.ok("create_table_from_query", json!({ "name": "offers", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    for (name, formula) in [("fixed", "=[@id]+Report!$B$2"), ("price", "=[@id]+Report!$B$1")] {
+        ws.ok("add_formula_column", json!({ "table": "offers", "name": name, "formula": formula, "language": "sheet" })).await;
+    }
+    placed(ws, "offers").await
+}
+
+/// The sheet a Table is on, by name, and the view of it that everyone shares.
+async fn placed(ws: &mut Ws, table: &str) -> (String, u64) {
+    let sheets = ws.ok("sheets", json!({})).await;
+    sheets
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|s| s["tables"].as_array().into_iter().flatten().find(|t| t["name"] == table).map(|t| (s["name"].as_str().unwrap().to_string(), t["view_id"].as_u64().unwrap())))
+        .expect("the Table is on a sheet")
+}
+
+/// Rows of numbers of an answer; `None` where a value is none.
+fn numbers(answer: &Value) -> Vec<Vec<Option<f64>>> {
+    answer["rows"].as_array().unwrap().iter().map(|r| r.as_array().unwrap().iter().map(|v| text_of(v).parse().ok()).collect()).collect()
+}
+
+/// `id` 1 to 5 with, for each of `add`, a column of `id` and that number.
+fn offers(add: &[f64]) -> Vec<Vec<Option<f64>>> {
+    (1..=5).map(|id| std::iter::once(id as f64).chain(add.iter().map(|a| id as f64 + a)).map(Some).collect()).collect()
+}
+
+/// Whether an answer says that its rows are not final, and gives the agent a reason: cells named
+/// or counted as waiting, or `details.outdated`. Which of them is a choice of the fix.
+fn says_not_final(answer: &Value) -> bool {
+    answer["exact"] == false && (!named(answer).is_empty() || answer["waiting_cells"].as_u64().is_some_and(|n| n > 0) || answer["details"]["outdated"].as_str().is_some_and(|w| !w.is_empty()))
+}
+
+/// What is wrong with an answer that must hold the rows `right`, or say that it is not final.
+fn silent(what: &str, answer: &Value, right: &[Vec<Option<f64>>]) -> Option<String> {
+    let got = numbers(answer);
+    (got != right && !says_not_final(answer)).then(|| {
+        format!("{what}: gives {got:?}, the right rows are {right:?}, and nothing says that they are not final: exact {}, waiting_cells {}, stale {}, details {}", answer["exact"], answer["waiting_cells"], answer["stale"], answer["details"])
+    })
+}
+
+/// The case of the issue. The rows shown, and also the rows chosen, go by the earlier value of the
+/// cell: 97 to 101 where 501 to 505 is right.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_rows_of_a_column_that_reads_a_waiting_cell_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let (sheet, _) = add_offers(&mut ws).await;
+    let table = |rest: Value| {
+        let mut args = json!({ "workbook": wb, "table": "offers", "limit": 100 });
+        args.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+        args
+    };
+    let backwards: Vec<_> = offers(&[500.0]).into_iter().rev().collect();
+    let ids: Vec<_> = offers(&[]);
+    let two = json!(["id", "price"]);
+    let reads = [
+        ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A2:C6" }), offers(&[7.0, 500.0])),
+        ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "C4:C4" }), vec![vec![Some(503.0)]]),
+        ("preview_table", table(json!({})), offers(&[7.0, 500.0])),
+        ("preview_table", table(json!({ "columns": two, "filters": [{ "column": "id", "op": "eq", "value": 3 }] })), vec![vec![Some(3.0), Some(503.0)]]),
+        ("preview_table", table(json!({ "columns": two, "sort": [{ "column": "price", "desc": true }] })), backwards),
+        // The rows are chosen by the earlier results: none passes, and all should.
+        ("preview_table", table(json!({ "columns": two, "filters": [{ "column": "price", "op": "gte", "value": 500 }] })), offers(&[500.0])),
+        ("preview_table", table(json!({ "columns": ["id"], "filters": [{ "column": "price", "op": "gte", "value": 500 }] })), ids),
+    ];
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut failed = Vec::new();
+    for (tool, args, right) in &reads {
+        let answer = mcp.read(&mut held, tool, args.clone()).await;
+        failed.extend(silent(&format!("{tool} {args}"), &answer, right));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+
+    // Once the result is there the same reads are exact and right.
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    for (tool, args, right) in &reads {
+        let answer = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!((&numbers(&answer), &answer["exact"], says_not_final(&answer)), (right, &json!(true), false), "{tool} {args}: {answer}");
+    }
+    server.stop().await;
+}
+
+/// SQL and saved analyses read the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_queries_and_analyses_over_such_rows_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let spec = json!({ "kind": "summary", "table": "offers", "groups": ["id"], "aggregate": "sum", "value": "price", "pivot": null });
+    ws.ok("save_analysis", json!({ "saved": null, "name": "Prices", "spec": spec, "chart": false })).await;
+    let reads = [
+        ("run_query", json!({ "workbook": wb, "sql": "SELECT id, price FROM offers ORDER BY id" }), offers(&[500.0])),
+        ("run_query", json!({ "workbook": wb, "sql": "SELECT sum(price) AS total FROM offers" }), vec![vec![Some(2515.0)]]),
+        ("run_analysis", json!({ "workbook": wb, "analysis": "Prices" }), offers(&[500.0])),
+    ];
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut failed = Vec::new();
+    let sorted = |mut v: Value| {
+        v["rows"].as_array_mut().unwrap().sort_by_key(|r| text_of(&r[0]));
+        v
+    };
+    for (tool, args, right) in &reads {
+        let answer = sorted(mcp.read(&mut held, tool, args.clone()).await);
+        failed.extend(silent(&format!("{tool} {args}"), &answer, right));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    for (tool, args, right) in &reads {
+        let answer = sorted(mcp.read(&mut None, tool, args.clone()).await);
+        assert_eq!((&numbers(&answer), &answer["exact"]), (right, &json!(true)), "{tool} {args}: {answer}");
+    }
+    server.stop().await;
+}
+
+/// A Table with a masked column is read another way (`masked_table_rows`).
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_rows_of_a_table_with_a_masked_column_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let (status, labels) = server.send(reqwest::Method::PUT, &format!("/api/workbooks/{wb}/labels"), Some(json!([{ "table": "offers", "column": "fixed", "label": "restricted" }]))).await;
+    assert_eq!(status, 200, "{labels}");
+    let args = json!({ "workbook": wb, "table": "offers" });
+    let right: Vec<_> = offers(&[0.0, 500.0]).into_iter().map(|r| vec![r[0], None, r[2]]).collect();
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "preview_table", args).await;
+    assert!(numbers(&answer).iter().all(|r| r[1].is_none()), "the column is masked: {answer}");
+    let failed = silent("preview_table", &answer, &right);
+    assert!(failed.is_none(), "{}", failed.unwrap());
+    drop(held);
+    server.stop().await;
+}
+
+/// The cell can be further away: behind another column of the same Table, or in a Table that a
+/// column looks up.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_rows_that_follow_through_another_column_or_table_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    ws.ok("add_formula_column", json!({ "table": "offers", "name": "twice", "formula": "=[@price]*2", "language": "sheet" })).await;
+    ws.ok("create_table_from_query", json!({ "name": "carts", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "carts", "name": "pays", "formula": "=XLOOKUP([@id],offers[id],offers[price])", "language": "sheet" })).await;
+    let twice: Vec<_> = (1..=5).map(|id| vec![Some(id as f64), Some((id as f64 + 500.0) * 2.0)]).collect();
+    let reads = [
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", "twice"] }), twice),
+        ("preview_table", json!({ "workbook": wb, "table": "carts" }), offers(&[500.0])),
+    ];
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let mut failed = Vec::new();
+    for (tool, args, right) in &reads {
+        let answer = mcp.read(&mut held, tool, args.clone()).await;
+        failed.extend(silent(&format!("{tool} {args}"), &answer, right));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    for (tool, args, right) in &reads {
+        let answer = mcp.read(&mut None, tool, args.clone()).await;
+        assert_eq!((&numbers(&answer), &answer["exact"]), (right, &json!(true)), "{tool} {args}: {answer}");
+    }
+    server.stop().await;
+}
+
+/// The pages, the receipt and the check of such a read say it too. After the results arrived the
+/// check does not confirm it.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_what_is_left_of_such_a_read_says_that_it_was_not_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let args = json!({ "workbook": wb, "table": "offers", "columns": ["id", "price"] });
+    let earlier = mcp.tool("preview_table", args.clone()).await;
+    assert_eq!((numbers(&earlier), &earlier["exact"]), (offers(&[96.0]), &json!(true)), "{earlier}");
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    // Read before the change: it is not what the workbook holds now.
+    let v = mcp.read(&mut held, "verify_result", json!({ "handle": earlier["handle"] })).await;
+    assert_eq!((&v["verified"], &v["reason"]), (&json!(false), &json!("stale")), "{v}");
+
+    let answer = mcp.read(&mut held, "preview_table", args.clone()).await;
+    let page = mcp.read(&mut held, "fetch_result", json!({ "handle": answer["handle"] })).await;
+    let checked = mcp.read(&mut held, "verify_result", json!({ "handle": answer["handle"] })).await;
+    if numbers(&answer) != offers(&[500.0]) {
+        let silent: Vec<&str> = [("the answer", &answer), ("its receipt", &answer["receipt"]), ("a page of it", &page), ("the check of it", &checked)].into_iter().filter(|(_, v)| v["exact"] != false).map(|(what, _)| what).collect();
+        assert!(silent.is_empty(), "the read gave earlier values, and these do not say so: {silent:?}. The check says {checked}");
+    }
+    drop(held.take());
+    settled(&mut ws, p.report).await;
+    if numbers(&answer) != offers(&[500.0]) {
+        let v = mcp.tool("verify_result", json!({ "handle": answer["handle"] })).await;
+        assert_eq!(v["verified"], false, "earlier values are not confirmed once the new ones are there: {v}");
+    }
+    let after = mcp.tool("preview_table", args).await;
+    let v = mcp.tool("verify_result", json!({ "handle": after["handle"] })).await;
+    assert_eq!((numbers(&after), &after["exact"], &v["verified"], v.get("exact")), (offers(&[500.0]), &json!(true), &json!(true), None), "{after} {v}");
+    server.stop().await;
+}
+
+/// The server's own limits: 200 formulas over 40,000 records take too long for one change. The
+/// calculation is held open where its results would be stored. F1 adds the 200 results up.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_rows_read_while_a_large_calculation_runs_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let wb = server.create_workbook("Many").await;
+    let mut ws = server.ws(&wb).await;
+    ws.ok("create_table_from_query", json!({ "name": "sales", "sql": "SELECT i AS n, 1 AS amount FROM range(40000) r(i)" })).await;
+    ws.ok("sheet_create", json!({ "name": "Report" })).await;
+    let p = places(&mut ws).await;
+    // As in `an_agent_reads_no_earlier_value_as_exact_beside_many_formulas`: K + 1 for K = 1000 to 1199.
+    let mut inputs: Vec<Value> = (0..200u32).map(|i| json!({ "row": i / 4, "column": i % 4, "value": format!("={0}+MAXIFS(sales[amount],sales[n],\"<={0}\")", 1000 + i) })).collect();
+    inputs.push(json!({ "row": 0, "column": 5, "value": "=SUM(A1:D50)" }));
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": inputs })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("create_table_from_query", json!({ "name": "offers", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "offers", "name": "price", "formula": "=[@id]+Report!$F$1", "language": "sheet" })).await;
+    let mut mcp = agent(&server, &wb).await;
+    let args = json!({ "workbook": wb, "table": "offers" });
+    let before = mcp.tool("preview_table", args.clone()).await;
+    assert_eq!((numbers(&before), &before["exact"]), (offers(&[220_100.0]), &json!(true)), "{before}");
+    // The amount of n = 0 goes from 1 to 1001: each of the 200 results grows by 1000.
+    let mut held = Some(change_and_hold(&server, &wb, p.view, "amount", "1001", false).await);
+    assert!(stale(&mut ws, p.report, 1, 6).await.contains(&(0, 5)), "F1 waits");
+    let answer = mcp.read(&mut held, "preview_table", args.clone()).await;
+    let failed = silent("preview_table", &answer, &offers(&[420_100.0]));
+    assert!(failed.is_none(), "{}", failed.unwrap());
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let after = mcp.tool("preview_table", args).await;
+    assert_eq!((numbers(&after), &after["exact"]), (offers(&[420_100.0]), &json!(true)), "{after}");
+    server.stop().await;
+}
+
+/// With calculation by hand, formulas over Tables still follow their data, and wait like others.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_with_calculation_by_hand_such_rows_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    ws.ok("set_calculation", json!({ "options": { "manual": true } })).await;
+    let args = json!({ "workbook": wb, "table": "offers", "columns": ["id", "price"] });
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "preview_table", args.clone()).await;
+    let failed = silent("preview_table", &answer, &offers(&[500.0]));
+    assert!(failed.is_none(), "{}", failed.unwrap());
+    // B3 reads B1 and is calculated only when someone asks, so only B1 is looked at.
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let after = mcp.tool("preview_table", args).await;
+    assert_eq!((numbers(&after), &after["exact"]), (offers(&[500.0]), &json!(true)), "{after}");
+    server.stop().await;
+}
+
+/// The mark does not spread through a total over the Table (#361). A total over `offers` is read by
+/// a column of `far`: while the largest amount waits, neither that total nor `far` is marked.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "#361: the waiting mark does not spread through totals over Tables"]
+async fn issue_361_rows_behind_a_total_over_such_rows_are_not_passed_off_as_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 5, "column": 5, "value": "=SUM(offers[price])" }] })).await;
+    settled(&mut ws, p.report).await;
+    ws.ok("create_table_from_query", json!({ "name": "far", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "far", "name": "all", "formula": "=[@id]+Report!$F$6", "language": "sheet" })).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let answer = mcp.read(&mut held, "preview_table", json!({ "workbook": wb, "table": "far" })).await;
+    let failed = silent("preview_table", &answer, &offers(&[2515.0]));
+    assert!(failed.is_none(), "{}", failed.unwrap());
+    drop(held);
+    server.stop().await;
+}
+
+// ------------------------------------------------------------------ #321: what stays as it is
+
+/// While cells wait, a Table that reads none of them is answered as before: one without
+/// formulas, one with a formula of its own columns, and one that reads a cell which does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_read_no_waiting_cell_stay_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let (offers_sheet, _) = add_offers(&mut ws).await;
+    for (table, column, formula) in [("plain", None, ""), ("own", Some("twice"), "=[@id]*2"), ("still", Some("fixed"), "=[@id]+Report!$B$2")] {
+        ws.ok("create_table_from_query", json!({ "name": table, "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+        if let Some(name) = column {
+            ws.ok("add_formula_column", json!({ "table": table, "name": name, "formula": formula, "language": "sheet" })).await;
+        }
+    }
+    let mut asked = vec![("read_range", json!({ "workbook": wb, "sheet": offers_sheet, "range": "A2:A6" }))];
+    for table in ["plain", "own", "still"] {
+        let (sheet, _) = placed(&mut ws, table).await;
+        asked.push(("preview_table", json!({ "workbook": wb, "table": table })));
+        asked.push(("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A1:B6" })));
+        asked.push(("run_query", json!({ "workbook": wb, "sql": format!("SELECT * FROM {table} ORDER BY id") })));
+    }
+    let mut before = Vec::new();
+    for (tool, args) in &asked {
+        before.push(mcp.read(&mut None, tool, args.clone()).await);
+    }
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for ((tool, args), before) in asked.iter().zip(&before) {
+        let now = mcp.read(&mut held, tool, args.clone()).await;
+        assert_eq!(now["exact"], true, "{tool} {args}: {now}");
+        assert_eq!(lasting(&now), lasting(before), "{tool} {args}");
+    }
+    assert!(held.is_some(), "none of these reads waited for the results");
+    drop(held);
+    server.stop().await;
+}
+
+/// Two columns read two cells and one of those waits. A read that shows, filters and sorts by the
+/// other column alone is final: to call it not exact would send the agent back for nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_that_reads_another_cell_stays_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    let (sheet, _) = add_offers(&mut ws).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for (tool, args) in [
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", "fixed"] })),
+        ("preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", "fixed"], "sort": [{ "column": "fixed" }], "filters": [{ "column": "fixed", "op": "gte", "value": 8 }] })),
+        ("read_range", json!({ "workbook": wb, "sheet": sheet, "range": "A2:B6" })),
+    ] {
+        let answer = mcp.read(&mut held, tool, args.clone()).await;
+        assert_eq!((numbers(&answer), &answer["exact"]), (offers(&[7.0]), &json!(true)), "{tool} {args}: {answer}");
+    }
+    drop(held);
+    server.stop().await;
+}
+
+/// A person's grid keeps its form: the earlier rows, with the fields it had before. The cell itself
+/// is marked where it stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grid_of_such_a_table_shows_what_it_showed_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, _mcp) = start(&server).await;
+    let (_, view) = add_offers(&mut ws).await;
+    let fetch = json!({ "view_id": view, "row_start": 0, "row_count": 5 });
+    let before = ws.ok("fetch", fetch.clone()).await;
+    assert_eq!(numbers(&before), offers(&[7.0, 96.0]), "{before}");
+    let held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    let now = ws.ok("fetch", fetch.clone()).await;
+    assert_eq!((numbers(&now), keys(&now)), (offers(&[7.0, 96.0]), keys(&before)), "{now}");
+    drop(held);
+    settled(&mut ws, p.report).await;
+    let after = ws.ok("fetch", fetch).await;
+    assert_eq!((numbers(&after), keys(&after)), (offers(&[7.0, 500.0]), keys(&before)), "{after}");
+    server.stop().await;
+}
+
+/// `RAND()` gives another number at each calculation, but its cell waits for nothing. Rows that
+/// read it belong to the number the sheet shows at that revision, and they are exact: were they
+/// marked, they would be marked for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_read_a_cell_with_a_random_number_are_exact() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    ws.ok("sheet_set", json!({ "sheet": p.report, "inputs": [{ "row": 7, "column": 6, "value": "=RAND()" }] })).await;
+    ws.ok("create_table_from_query", json!({ "name": "lots", "sql": "SELECT i AS id FROM range(1, 6) t(i)" })).await;
+    ws.ok("add_formula_column", json!({ "table": "lots", "name": "drawn", "formula": "=[@id]+Report!$G$8", "language": "sheet" })).await;
+    let mut held = None;
+    for when in ["nothing waits", "other cells wait"] {
+        if when == "other cells wait" {
+            held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+        }
+        let cell = mcp.read(&mut held, "read_sheet", json!({ "workbook": wb, "sheet": "Report", "range": "G8:G8" })).await;
+        let rows = mcp.read(&mut held, "preview_table", json!({ "workbook": wb, "table": "lots" })).await;
+        assert_eq!((&cell["exact"], &rows["exact"]), (&json!(true), &json!(true)), "{when}: {rows}");
+        assert_eq!(cell["receipt"]["revision"], rows["receipt"]["revision"], "{when}");
+        let shown = numbers(&cell)[0][0].unwrap();
+        for (row, id) in numbers(&rows).iter().zip(1..) {
+            assert!((row[1].unwrap() - id as f64 - shown).abs() < 1e-6, "{when}: the cell shows {shown}, the row {row:?}");
+        }
+    }
+    drop(held);
+    server.stop().await;
+}

@@ -180,3 +180,35 @@ fn names_of_let_and_lambda_are_no_tables() {
     }).unwrap();
     assert_eq!(shown(&t, s, 30, 2), "#NAME?");
 }
+
+/// What #321 rests on. A column that reads a waiting cell goes by its earlier result, which is what
+/// `_rf_links` holds, until the new one is stored. The rows themselves say nothing: only the cell
+/// is marked. Storing the result is a revision, so a read can tell that its rows were replaced.
+#[test]
+fn issue_321_rows_go_by_the_earlier_result_of_a_waiting_cell_until_it_is_stored() {
+    let (mut t, s) = report();
+    set(&mut t, s, &[(0, 1, "=MAX(sales[amount])"), (1, 1, "=B1+1")]);
+    calculate(&mut t);
+    t.wb.create_table_from_query("offers", "SELECT i AS id FROM range(1, 4) t(i)").unwrap();
+    t.wb.add_formula_column_as("offers", "price", "=[@id]+Report!$B$1", FormulaLanguage::Sheet).unwrap();
+    t.wb.add_formula_column_as("offers", "next", "=[@id]+Report!$B$2", FormulaLanguage::Sheet).unwrap();
+    let view = t.wb.open_view(spec("offers")).unwrap().view_id;
+    let prices = |t: &TempWb| {
+        let r = t.wb.reader().unwrap();
+        let block = r.fetch(view, 0, 10, 1, None).unwrap();
+        (block.rows.iter().map(|r| [r[0].as_f64().unwrap(), r[1].as_f64().unwrap()]).collect::<Vec<_>>(), block.stale)
+    };
+    assert_eq!(prices(&t), (vec![[97.0, 98.0], [98.0, 99.0], [99.0, 100.0]], None));
+
+    edit_record(&mut t, 0, "amount", "500");
+    let edited = t.wb.revision().unwrap();
+    assert_eq!(stale(&t, s), [(0, 1), (1, 1)], "the cell waits, and the one that reads it");
+    assert_eq!(prices(&t), (vec![[97.0, 98.0], [98.0, 99.0], [99.0, 100.0]], None), "the rows are the earlier ones");
+
+    calculate(&mut t);
+    assert!(stale(&t, s).is_empty());
+    assert_eq!(prices(&t), (vec![[501.0, 502.0], [502.0, 503.0], [503.0, 504.0]], None));
+    let stored = t.wb.revision().unwrap();
+    assert!(stored > edited, "storing it is a revision");
+    assert_eq!(t.wb.changed_tables(stored).unwrap(), [("offers".to_string(), false)]);
+}
