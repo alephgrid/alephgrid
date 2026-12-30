@@ -6,7 +6,7 @@ release is 0.6.0.
 
 | Channel | What users run | Built by |
 |---|---|---|
-| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz` (+ `SHA256SUMS`, SBOMs) | `release-linux-*`, `release-macos`, `release-sbom` |
+| GitHub Releases | download `alephgrid-VERSION-TARGET.tar.gz`, `.zip` for Windows (+ `SHA256SUMS`, SBOMs), or run `tools/install.sh` or `tools/install.ps1` | `release-linux-*`, `release-macos`, `release-windows`, `release-sbom` |
 | Docker | `docker run -p 7878:7878 ghcr.io/alephgrid/alephgrid` | `release-docker` (`Dockerfile.release`, from the tested binaries) |
 | npm (also pnpm, yarn, bun) | `npx alephgrid` · `npm i -g alephgrid` | `release-npm` (`tools/release/npm.mjs`) |
 | PyPI (also pipx, uv) | `uvx alephgrid` · `pipx install alephgrid` · `pip install alephgrid` | `release-pypi` (`tools/release/pypi.py`) |
@@ -18,27 +18,35 @@ Every archive, image, npm package and wheel holding the binary carries `LICENSE`
 signatures (for example Sigstore/cosign for the image and the archives) are deferred.
 
 Targets: Linux x86_64 and arm64 (built on Debian 11, so they need glibc 2.31 or newer: Debian
-11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+). Windows: Docker or WSL
-until a native build exists. macOS binaries are not yet signed or notarized: the first run
+11+, Ubuntu 20.04+, RHEL 9), macOS Apple silicon and Intel (macOS 11+), Windows x86_64 (tested
+on Windows Server 2022). macOS binaries are not yet signed or notarized: the first run
 needs right-click → Open (or `xattr -d com.apple.quarantine alephgrid`).
+The Windows program is not code-signed either; what people see is in
+[OPERATIONS.md](OPERATIONS.md#windows).
+
+The Windows program holds the C++ runtime (`-C target-feature=+crt-static`, set in the
+`release-windows` job), because many machines do not have it. `tools/release/pypi.py` refuses a program
+that would need it.
 
 PyPI gets wheels only, no source distribution: building from source needs Rust, Node and
 several minutes of DuckDB compilation, which an installer should not start. Each wheel holds the
 binary as an installed script, so pip, pipx and uv put `alephgrid` on the PATH.
 `tools/release/pypi.py` tags each wheel from its binary, never below the build baseline:
 `manylinux_2_31_x86_64` / `manylinux_2_31_aarch64` (pip 20.3 or newer) and `macosx_11_0_arm64` /
-`macosx_11_0_x86_64`, and refuses a Linux binary that links a library outside the manylinux set.
+`macosx_11_0_x86_64`, `win_amd64`, and refuses a Linux binary that links a library outside the manylinux set.
 PyPI accepts files up to 100 MB by default; a larger wheel needs a limit increase from PyPI first.
 
 ## Once: accounts and secrets
 
-1. **npm:** the packages are unscoped, so no npm organization is needed: `alephgrid` (the
-   launcher) and one binary package per platform, `alephgrid-linux-x64`, `alephgrid-linux-arm64`,
-   `alephgrid-darwin-arm64` and `alephgrid-darwin-x64`. They are owned by a maintainer's npm
-   account (two-factor authentication is required to publish) and can be shared with the
-   `alephgridhq` organization's teams. The names were claimed on 7 November 2026 with `0.0.0`
-   placeholders. CircleCI publishes them with npm trusted publishing, so no npm token has to be
-   stored. Each package needs one setting on npm: see
+1. **npm:** there are six packages: `alephgrid` (the launcher) and one binary package per platform,
+   `alephgrid-linux-x64`, `alephgrid-linux-arm64`, `alephgrid-darwin-arm64`, `alephgrid-darwin-x64`
+   and `@alephgridhq/win32-x64`. The first five are owned by a maintainer's npm account (two-factor
+   authentication is required to publish) and can be shared with the `alephgridhq` organization's
+   teams. The Windows package belongs to that organization, because npm refuses the name
+   `alephgrid-win32-x64`. The names were claimed with `0.0.0` placeholders: the first five on
+   7 November 2026, the Windows one later. `@alephgridhq/win32-arm64` is claimed too, but no release
+   publishes it yet. CircleCI publishes the six packages with npm trusted publishing, so no npm token
+   has to be stored. Each package needs one setting on npm: see
    [npm: trusted publishing](#npm-trusted-publishing).
 2. **GitHub:** a token for the release and the image: a classic personal access token with
    `repo` and `write:packages` (GitHub Container Registry does not take fine-grained tokens).
@@ -64,6 +72,7 @@ The job `release-npm` publishes in one of two ways. Its output says which.
   token, and npm accepts it because the package names this project as its trusted publisher.
 - **`NPM_TOKEN` is set in the `release` context:** the job publishes with that token and does not
   try trusted publishing. This is the way back until trusted publishing has worked once. The token
+  must be allowed to publish all six packages, the one of the `alephgridhq` organization too. It
   bypasses two-factor authentication, and npm stops direct publishing with such tokens in January
   2027.
 
@@ -79,8 +88,8 @@ release for an older line therefore fails in this job and must be published
 
 ### Set it up on npm
 
-Do this for each of the five packages, on the website or on the command line. On the website:
-npmjs.com → the package → Settings → Trusted publisher → CircleCI. Fill in:
+Do this for each of the six packages, `@alephgridhq/win32-x64` too, on the website or on the command
+line. On the website: npmjs.com → the package → Settings → Trusted publisher → CircleCI. Fill in:
 
 | Field | Where to find it |
 |---|---|
@@ -119,7 +128,7 @@ Only a real publish proves the setup. Use a pre-release.
    show a stored value again), or a maintainer who can [publish by hand](#publish-by-hand). Then
    remove `NPM_TOKEN` from the `release` context. While it is there, the job does not use trusted
    publishing. Do not revoke the token on npm yet.
-2. Add the trusted publisher to all five packages.
+2. Add the trusted publisher to all six packages.
 3. Within 2 days, release a pre-release version `X.Y.Z-rc.N` as in [Each release](#each-release).
    Approval also publishes it on GitHub, Docker and PyPI, as [Pre-releases](#pre-releases) says.
 4. Check that the output of `release-npm` says "trusted publishing". Check that
@@ -166,17 +175,18 @@ First decide the tag, and give it to every `npm publish` below:
 
 Then, in a clean checkout of the tag:
 
-1. Download the four archives and `SHA256SUMS` of the release from GitHub into `dist/`, and compare
-   the checksums of the four archives. The file also lists other files of the release, which are
-   not needed here.
-2. Build the packages: `node tools/release/npm.mjs X.Y.Z dist npm-out`.
-3. In each of the four folders `npm-out/cli-*`, run `npm publish --access public` with the tag.
-   Leave out a package that already has this version.
-4. Wait until npm serves all four:
+1. Download the five archives (four `.tar.gz` and the Windows `.zip`) and `SHA256SUMS` of the release
+   from GitHub into `dist/`, and compare the checksums of the five archives. The file also lists other
+   files of the release, which are not needed here.
+2. Build the packages: `node tools/release/npm.mjs X.Y.Z dist npm-out`. It needs `unzip`.
+3. In each of the five folders `npm-out/cli-*`, run `npm publish --access public` with the tag.
+   Start with the Windows package, in `npm-out/cli-win32-x64`. Leave out a package that already has this
+   version.
+4. Wait until npm serves all five:
 
    ```bash
    node tools/release/npm_wait.mjs X.Y.Z alephgrid-linux-x64 alephgrid-linux-arm64 \
-     alephgrid-darwin-arm64 alephgrid-darwin-x64
+     alephgrid-darwin-arm64 alephgrid-darwin-x64 @alephgridhq/win32-x64
    ```
 
 5. Last, in `npm-out/alephgrid`, run `npm publish --access public` with the tag.
@@ -234,9 +244,19 @@ mistakes; it is read from the tag, so it does not replace the settings.
 4. Start the release: `tools/ci.sh release vX.Y.Z`. CircleCI:
    * checks that the tag, `Cargo.toml` and the changelog agree, and that the tagged commit is on
      `main`;
-   * builds the four binaries (about 30 minutes; DuckDB is compiled from source), runs a smoke
+   * builds the five binaries (DuckDB is compiled from source), runs a smoke
      test on each native build (start, version, embedded UI, create a workbook, import a CSV)
      and packages them with checksums;
+   * builds for Windows in two jobs, because an uncached build takes longer than the hour a job may
+     last: `release-windows-duckdb` compiles DuckDB and hands it on in the workspace,
+     `release-windows` checks its SHA-256 and builds the rest (measured without a cache on
+     25 December 2026: 40 and 35 minutes);
+   * on Windows, also runs every Rust suite: `windows-build` builds the program, `windows-compile`
+     the tests, and `windows` runs them on three machines. Each of the first two stops after about
+     50 minutes and keeps what it compiled. If one runs out of time, re-run the workflow from the
+     failed job: it goes on from there. Only DuckDB, when it was cut off in the middle, starts
+     again. Another machine installs the npm package, the wheel and the zip (with
+     `tools/install.ps1`) from the built files (`release-windows-install`);
    * writes CycloneDX SBOMs (`release-sbom`): `alephgrid-VERSION-TARGET.cdx.json` for the Rust
      crates linked into each binary (cargo-cyclonedx, pinned) and `alephgrid-VERSION-web.cdx.json`
      for the web bundle (`npm sbom` production dependencies, none today, plus vite's
@@ -250,17 +270,32 @@ mistakes; it is read from the tag, so it does not replace the settings.
 6. In CircleCI, approve `approve-publish`. Then, in parallel: the release is published, the
    image `ghcr.io/alephgrid/alephgrid:X.Y.Z` and `:latest` is pushed for amd64 and arm64 (a
    [pre-release](#pre-releases) leaves `:latest` alone), the npm packages are published (see
-   [npm: trusted publishing](#npm-trusted-publishing); the platform packages first; then the job
-   waits, up to 15 minutes, until npm serves all of them; then `alephgrid`; already published
-   versions are skipped, so the step can be re-run), and the four wheels are uploaded to PyPI (a
+   [npm: trusted publishing](#npm-trusted-publishing); the platform packages first, Windows before
+   the others, so that a mistake in its setup on npm stops the job at once; then the job waits,
+   up to 15 minutes, until npm serves all of them; then `alephgrid`; already published
+   versions are skipped, so the step can be re-run), and the five wheels are uploaded to PyPI (a
    wheel already there with the same bytes is skipped; any other file under that name stops the
    job). PyPI versions follow PEP 440: `X.Y.Z` stays `X.Y.Z`, `X.Y.Z-rc.N` becomes `X.Y.ZrcN`.
 7. Check: `npx alephgrid@X.Y.Z --version`, `uvx alephgrid@X.Y.Z --version`,
-   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`.
+   `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z --version`. On Windows, also the
+   `tools/install.ps1` line from [OPERATIONS.md](OPERATIONS.md#windows).
 
 If a build fails before approval, fix it on `main`, move the tag only if nothing was published
 (`git tag -d vX.Y.Z && git push --delete origin vX.Y.Z`, then tag again), and re-run step 4: the
 draft is replaced. Once published, a version is never replaced: release X.Y.Z+1.
+
+## The Windows part alone
+
+`tools/ci.sh windows-release my-branch` runs the Windows part of a release on a branch: release build,
+smoke tests, zip, SBOM, the artifact check, installing each package from the built files, and the
+Windows tests as a release runs them, compiled without a cache. It publishes nothing and uses no
+secrets. Run it after a change to the packaging or to the dependencies.
+Unlike a release, it keeps a cache of the compiled DuckDB for the program, and starts from it next time.
+
+To try that build, open the job `release-windows` in CircleCI and choose *Artifacts*. The zip is
+`windows-zip/alephgrid-VERSION-x86_64-pc-windows-msvc.zip`, and its checksum is beside it. It is there
+once that job is green, also when a later job fails. CircleCI deletes artifacts after a time.
+This zip is for trying only. Do not pass it on: it can be built from a cache that any branch can write.
 
 ## Pre-releases
 
@@ -273,7 +308,7 @@ version is public and cannot be replaced, but nobody gets it without asking for 
 |---|---|---|
 | GitHub | a release marked "Pre-release" | the latest release |
 | Docker | the image tag `X.Y.Z-rc.N` | the image tag `latest` |
-| npm | all five packages under the dist-tag `next` | the dist-tag `latest` |
+| npm | all six packages under the dist-tag `next` | the dist-tag `latest` |
 | PyPI | the wheels as `X.Y.ZrcN` | what pip, pipx and uv install by default: the newest stable version |
 | Homebrew | nothing: `tools/release/homebrew.sh` refuses it | the formula and the tap |
 
@@ -282,7 +317,8 @@ and the version numbers in `deploy/` and the documents too.
 
 To try one: `npx alephgrid@next`, `uvx alephgrid@X.Y.ZrcN`,
 `docker run --rm ghcr.io/alephgrid/alephgrid:X.Y.Z-rc.N --version`, or
-`sh tools/install.sh --version X.Y.Z-rc.N`.
+`sh tools/install.sh --version X.Y.Z-rc.N`. On Windows, the `tools/install.ps1` line from
+[OPERATIONS.md](OPERATIONS.md#windows) takes `X.Y.Z-rc.N` too.
 
 The stable release afterwards needs its own section `## X.Y.Z - YYYY-MM-DD` in the changelog. The
 one of the pre-release does not count for it. On npm the dist-tag `next` still names the old
@@ -327,8 +363,8 @@ The packaging scripts run anywhere, with a binary standing in for a release buil
 ```bash
 tools/release/smoke.sh target/debug/alephgrid 0.6.0
 tools/release/package.sh 0.6.0 aarch64-apple-darwin target/debug/alephgrid dist
-node tools/release/npm.mjs 0.6.0 dist npm-out      # needs all four archives in dist
-python3 tools/release/pypi.py 0.6.0 dist wheels --target aarch64-apple-darwin   # default: all four
+node tools/release/npm.mjs 0.6.0 dist npm-out      # needs all five archives in dist, or name targets after npm-out
+python3 tools/release/pypi.py 0.6.0 dist wheels --target aarch64-apple-darwin   # default: all five
 tools/release/homebrew.sh 0.6.0 dist/SHA256SUMS /tmp/alephgrid.rb   # needs the four checksums
 python3 -m venv /tmp/ag && /tmp/ag/bin/pip install wheels/*.whl && /tmp/ag/bin/alephgrid --version
 ```
