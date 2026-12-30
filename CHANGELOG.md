@@ -219,6 +219,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   Linux when a folder already had the name that the restore wanted to work in. An empty data folder that
   was closed to other users now stays closed when you restore into it. In the coming Windows version the
   restored folder is private to the user who restores, like one that the server makes. (#336)
+- **A time below zero shows the right hours and minutes where hours, minutes or seconds are counted**, as
+  in `[h]:mm` (#299). Minus 2 hours 30 minutes showed as `-3:30`. It now shows as `-2:30`, and minus 10
+  minutes as `-0:10`. Less than the format shows is `0:00`, without a sign. The number in the cell was
+  always right. Formats without the brackets, such as `h:mm`, are not corrected yet: they still show
+  `-3:30`.
 
 ### New: a plugin for agents
 

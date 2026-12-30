@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 
 use bitcode::{Decode, Encode};
 
+use crate::formatter::{format::format_number_for_mark, lexer::is_likely_date_number_format};
 use crate::types::Cell;
 use crate::UserModel;
 
@@ -487,6 +488,17 @@ impl<'a> UserModel<'a> {
         result
     }
 
+    /// What a number below zero in a cell with a date format showed in 0.6.0. Marks are stored, so
+    /// a better text in the cell must not change them: undo would take the cell for changed.
+    fn date_mark(&self, value: f64, style: i32) -> Option<String> {
+        let style = self.model.workbook.styles.get_style(style).ok()?;
+        if style.quote_prefix || !is_likely_date_number_format(&style.num_fmt) {
+            return None;
+        }
+        let text = format_number_for_mark(value, &style.num_fmt, self.model.locale);
+        text.error.is_none().then_some(text.text)
+    }
+
     /// One mark per cell: its content and format as they are now (`content` false: the format
     /// alone). A cell of a sheet that is not there has mark 0. `same` gives inputs that the
     /// host treats as equal one spelling.
@@ -510,6 +522,9 @@ impl<'a> UserModel<'a> {
                     None | Some(Cell::EmptyCell { .. }) => String::new(),
                     // What a formula beside it put there is not the cell's own content.
                     Some(Cell::SpillCell { .. }) => String::new(),
+                    Some(Cell::NumberCell { v, s }) if *v < 0.0 => same(self.date_mark(*v, *s).unwrap_or_else(|| {
+                        self.model.cell_content(sheet, cell.row, cell.column, crate::model::DateText::Shown).unwrap_or_default()
+                    })),
                     Some(_) => same(self.model.cell_content(sheet, cell.row, cell.column, crate::model::DateText::Shown).unwrap_or_default()),
                 };
                 fnv(&[&style.to_le_bytes(), text.as_bytes()])

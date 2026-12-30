@@ -440,6 +440,22 @@ Not changed: formats that the lexer does not take for a date, such as `[mm]:ss` 
 Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`. Only the tests of alephgrid-core and the
 server suites `api` and `sheettables` were run with this patch, not the engine's own suite.
 
+## Counted times below zero (#299; 30 December 2026)
+
+- `formatter/format.rs`: a format that counts hours, minutes or seconds (`[h]`, `[m]`, `[s]`) splits the size of
+  a number below zero into its units and puts the sign in front. Ten minutes below zero showed `-1:50` in
+  `[h]:mm` and shows `-0:10`. A section of the format for numbers below zero still has its own sign.
+- What shows as zero has no sign: ten seconds below zero are `0:00` in `[h]:mm`. A day beside counted hours is
+  still an error below zero.
+
+- `user_model/steps.rs`: the marks of cells use the text that 0.6.0 showed (`format_number_for_mark`). Marks are
+  stored, and undo compares them: with the new text it would refuse the steps that 0.6.0 stored, and 0.6.0 those
+  of this version.
+
+Not changed: `h:mm` without brackets still shows a number below zero with the wrong hour: `-3:30` for minus 2:30.
+
+Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` (`issue_299_...`), `tests::carried`.
+
 ## The engine's own suite (25 December 2026)
 
 Last rerun on 27 December 2026, before "The editor shows all of a time" and with every other patch above:
