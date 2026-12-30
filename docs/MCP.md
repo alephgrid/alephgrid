@@ -307,11 +307,13 @@ means no limit.
 - A tool call that needs a scope the connection lacks (`propose` on a read-only connection) is
   refused with HTTP 403 and `WWW-Authenticate: Bearer error="insufficient_scope",
   scope="read propose"`, so an OAuth client can ask the person for more.
-- `tools/list` depends on how the client signed in. A connection with a static token (`agc_`) is
-  listed only the tools its scopes open: with `read` alone, the tools that read. A client signed in
-  through OAuth is listed every tool the server shows, so that it can ask for more. A call without
-  the scope is refused as above in both cases. A static connection with `read` alone is also told
-  that it only reads, in the instructions of `initialize` and in the resource `alephgrid://guide`.
+- `tools/list` depends on how the client signed in. A connection used with its own key (`agc_`)
+  sees only the tools its scopes open: with `read` alone, the tools that read. It is also told that
+  it only reads, in the instructions of `initialize` and in the resource `alephgrid://guide`. A
+  request with an OAuth access token sees every tool the server shows: a client that signed in
+  through the browser can then ask the person for more. An agent that signed in with a client key
+  or an exchanged identity cannot ask, and still sees every tool (#329). A call without the scope
+  is refused as above in every case.
 
 ## Tested clients
 
