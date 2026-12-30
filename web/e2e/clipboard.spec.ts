@@ -6,7 +6,8 @@
 // `data-sheets-value` / `data-sheets-numberformat` JSON attributes.
 
 import { expect, test, type Page } from "@playwright/test";
-import { sheetTime, valueOut } from "../src/tablevalues";
+import { sheetCell, sheetTime, tableClip, valueOut } from "../src/tablevalues";
+import type { Kind, PasteMode } from "../src/protocol";
 import { Server, filterBy, goToCell, type WsClient } from "./server";
 
 const server = new Server();
@@ -74,8 +75,13 @@ async function cells(ws: WsClient, sheet: number, rows: number, columns: number)
   const content = (r: number, c: number) => { const x = block.rows[r]?.[c]; return x ? x[2] ?? x[0] : ""; };
   const display = (r: number, c: number) => block.rows[r]?.[c]?.[0] ?? "";
   const style = (r: number, c: number) => (block.styles ?? []).find((s: { row: number; column: number }) => s.row === r && s.column === c)?.style ?? {};
-  return { content, display, style };
+  /** What a cell shows, what it holds (without the quote before text) and whether that is text. */
+  const held = (r: number, c: number) => ({ shows: display(r, c), holds: content(r, c).replace(/^'/, ""), text: block.rows[r]?.[c]?.[1] === "left" });
+  return { content, display, style, held };
 }
+
+/** A cell that holds exactly this text. */
+const textCell = (text: string) => ({ shows: text, holds: text, text: true });
 
 /** Go to `cell` with Mod+G, leaving the grid focused there. */
 async function go(page: Page, cell: string) {
@@ -1004,7 +1010,7 @@ test("issue_226: times, moments with parts of a second, decimals and long number
   await recordClipboard(page);
   const wb = await server.createWorkbook("Times from a table"), ws = await server.connect(wb);
   await ws.call("sheet_create", { name: "Data" });
-  await ws.call("sheet_set", { sheet: 0, inputs: ['=TEXT(B1,"hh:mm:ss")', "=ISNUMBER(B1)", '=TEXT(C1,"yyyy-mm-dd hh:mm:ss")', "=ISNUMBER(C1)", "=D1*2", "=ISTEXT(E1)", "=ISNUMBER(D1)"].map((value, i) => ({ row: 0, column: 6 + i, value })) });
+  await ws.call("sheet_set", { sheet: 0, inputs: ['=TEXT(B1,"hh:mm:ss")', "=ISNUMBER(B1)", "=ISTEXT(C1)", "=ISNUMBER(C1)", "=D1*2", "=ISTEXT(E1)", "=ISNUMBER(D1)"].map((value, i) => ({ row: 0, column: 6 + i, value })) });
   await ws.call("create_table_from_query", { name: "log", sql: "SELECT 'x' AS who, TIME '09:15:42' AS clock, TIMESTAMP '2026-12-01 14:30:15.25' AS moment, 1.50::DECIMAL(10,2) AS price, 12345678901234567890::HUGEINT AS code" });
   await page.goto(`${server.url}/w/${wb}`);
   await copyFromTable(page, "log", "A2:E2", "09:15:42");
@@ -1014,7 +1020,8 @@ test("issue_226: times, moments with parts of a second, decimals and long number
   await expect.poll(async () => (await cells(ws, 0, 1, 1)).display(0, 0)).toBe("x");
   const got = await cells(ws, 0, 1, 13);
   // Twice the price is 3 for the text 1.50 too: the last one tells that it is a number.
-  expect([6, 7, 8, 9, 10, 11, 12].map((c) => got.display(0, c))).toEqual(["09:15:42", "TRUE", "2026-12-01 14:30:15", "TRUE", "3", "TRUE", "TRUE"]);
+  expect([6, 7, 8, 9, 10, 11, 12].map((c) => got.display(0, c))).toEqual(["09:15:42", "TRUE", "TRUE", "FALSE", "3", "TRUE", "TRUE"]);
+  expect(got.held(0, 2), "a sheet shows whole seconds only: the exact text").toEqual(textCell("2026-12-01 14:30:15.25"));
   expect(got.display(0, 4), "every digit").toBe("12345678901234567890");
   ws.close();
 });
@@ -1124,10 +1131,6 @@ for (const way of ["Mod+V", "Values only"] as const) {
 // Values that a paste must not change without a word: parts of a second, days of early 1900, and
 // dates where they do not fit.
 
-/** Seconds since midnight in `cell` to a thousandth, when it holds a number; its text when it holds text. */
-const secondsIn = (cell: string) => `=IF(ISNUMBER(${cell}),TEXT((${cell}-INT(${cell}))*86400,"0.000"),${cell})`;
-/** 14:30:15.999 in one of the two ways that keep all of it. */
-const ALL_OF_IT = /^(52215\.999|2026-12-01 14:30:15\.999)$/;
 const ONE_MOMENT = "SELECT TIMESTAMP '2026-12-01 14:30:15.999' AS moment, TIME '09:15:42.125' AS clock, 'x' AS who";
 
 /** Copy these cells of a Table in the workbook `from`, and open the workbook `to` with the copy on the clipboard. */
@@ -1170,11 +1173,10 @@ for (const [column, cell] of [["whole numbers", "A2"], ["numbers", "B2"], ["deci
   });
 }
 
-test("issue_226: a moment and a time of a Table keep their parts of a second in a sheet", async ({ page }) => {
+test("issue_226: a moment and a time of a Table with parts of a second are their exact text in a sheet", async ({ page }) => {
   await recordClipboard(page);
   const wb = await server.createWorkbook("Parts of a second"), ws = await server.connect(wb);
   await ws.call("sheet_create", { name: "Data" });
-  await ws.call("sheet_set", { sheet: 0, inputs: ["=ISNUMBER(A1)", secondsIn("A1"), "=ISNUMBER(B1)", secondsIn("B1")].map((value, i) => ({ row: 0, column: 6 + i, value })) });
   await ws.call("create_table_from_query", { name: "log", sql: ONE_MOMENT });
   await page.goto(`${server.url}/w/${wb}`);
   await copyFromTable(page, "log", "A2:C2", "14:30:15.999");
@@ -1182,19 +1184,17 @@ test("issue_226: a moment and a time of a Table keep their parts of a second in 
   await go(page, "A1");
   await pasteBy(page, "Mod+V");
   await expect.poll(async () => (await cells(ws, 0, 1, 3)).display(0, 2)).toBe("x");
-  const got = await cells(ws, 0, 1, 10);
-  expect([6, 7, 8, 9].map((c) => got.display(0, c))).toEqual(["TRUE", "52215.999", "TRUE", "33342.125"]);
-  expect(got.display(0, 0), "shown as a date, and not as its number").toMatch(/^2026-12-01/);
+  const got = await cells(ws, 0, 1, 3);
+  expect([got.held(0, 0), got.held(0, 1)]).toEqual([textCell("2026-12-01 14:30:15.999"), textCell("09:15:42.125")]);
   ws.close();
 });
 
-test("issue_226: with Values only, a moment of a Table is its exact text in a cell for text, and loses nothing in another cell", async ({ page }) => {
+test("issue_226: with Values only, a moment of a Table is its exact text, in a cell for text and in another one", async ({ page }) => {
   await recordClipboard(page);
   const wb = await server.createWorkbook("Exact text"), ws = await server.connect(wb);
   await ws.call("sheet_create", { name: "Data" });
   // The first row is for text, the second one has no format.
   await ws.call("sheet_style", { sheet: 0, area: { row: 0, column: 0, rows: 1, columns: 2 }, style: { num_fmt: "@" } });
-  await ws.call("sheet_set", { sheet: 0, inputs: [{ row: 1, column: 6, value: secondsIn("A2") }] });
   await ws.call("create_table_from_query", { name: "log", sql: ONE_MOMENT });
   await page.goto(`${server.url}/w/${wb}`);
   await copyFromTable(page, "log", "A2:C2", "14:30:15.999");
@@ -1204,10 +1204,8 @@ test("issue_226: with Values only, a moment of a Table is its exact text in a ce
     await pasteBy(page, "Values only");
     await expect.poll(async () => (await cells(ws, 0, 2, 3)).display(row, 2)).toBe("x");
   }
-  const got = await cells(ws, 0, 2, 7);
-  expect([got.display(0, 0), got.display(0, 1)], "text, every digit").toEqual(["2026-12-01 14:30:15.999", "09:15:42.125"]);
-  expect(got.display(1, 6)).toMatch(ALL_OF_IT);
-  expect(got.display(1, 0), "no bare number").not.toMatch(/^46357/);
+  const got = await cells(ws, 0, 2, 3);
+  for (const row of [0, 1]) expect([got.held(row, 0), got.held(row, 1)]).toEqual([textCell("2026-12-01 14:30:15.999"), textCell("09:15:42.125")]);
   ws.close();
 });
 
@@ -1245,16 +1243,13 @@ test("issue_226: a moment of a Table keeps its parts of a second in the cells be
   await ws.call("create_table_from_query", { name: "visits", sql: "SELECT DATE '2026-12-01' AS day, TIMESTAMP '2026-12-01 14:30:15.999' AS moment" });
   await ws.call("create_table_from_query", { name: "log", sql: "SELECT DATE '2020-01-01' AS day" });
   const sheet = (await ws.call<{ index: number; name: string }[]>("sheets")).find((s) => s.name === "log")!.index;
-  await ws.call("sheet_set", { sheet, inputs: [{ row: 0, column: 5, value: secondsIn("B2") }] });
   await page.goto(`${server.url}/w/${wb}`);
   await copyFromTable(page, "visits", "A2:B2", "14:30:15.999");
   await openTable(page, "log");
   await go(page, "A2");
   await pasteBy(page, "Mod+V");
   await expect.poll(async () => (await ws.call("query", { sql: "SELECT day FROM log" })).rows).toEqual([["2026-12-01"]]);
-  const got = await cells(ws, sheet, 2, 6);
-  expect(got.display(0, 5)).toMatch(ALL_OF_IT);
-  expect(got.display(1, 1), "no bare number").not.toMatch(/^46357/);
+  expect((await cells(ws, sheet, 2, 2)).held(1, 1)).toEqual(textCell("2026-12-01 14:30:15.999"));
   ws.close();
 });
 
@@ -1276,7 +1271,7 @@ test("issue_226: with Values only, a date from a Table of another workbook is a 
   const got = await cells(ws, 0, 2, 9);
   expect({ shown: got.display(0, 0), isDate: [got.display(0, 6), got.display(0, 7)], text: [got.display(1, 0), got.display(1, 1)], textIsNumber: got.display(0, 8) })
     .toEqual({ shown: "2026-12-01", isDate: ["TRUE", "2026-12-01"], text: ["2026-12-01", "2026-12-01 14:30:15.999"], textIsNumber: "FALSE" });
-  expect(got.display(0, 1), "no bare number").not.toMatch(/^46357/);
+  expect(got.held(0, 1)).toEqual(textCell("2026-12-01 14:30:15.999"));
   source.close();
   ws.close();
 });
@@ -1312,12 +1307,15 @@ test("days of early 1900 from a Table are the same days in another workbook, in 
   await source.call("create_table_from_query", { name: "early", sql: EARLY_DAYS });
   const to = await server.createWorkbook("Early days to there"), ws = await server.connect(to);
   await ws.call("sheet_create", { name: "Data" });
+  await ws.call("sheet_set", { sheet: 0, inputs: [1, 2, 3].flatMap((n) => [`=ISNUMBER(A${n})`, `=TEXT(A${n},"0")`].map((value, i) => ({ row: n - 1, column: 6 + i, value }))) });
   await ws.call("create_table_from_query", { name: "log", sql: "SELECT DATE '2020-01-01' AS day FROM range(3)" });
   await carryFromTable(page, from, to, "early", "A2:A4", "1900-03-01");
   await page.getByRole("tab", { name: /^Data/ }).click();
   await go(page, "A1");
   await pasteBy(page, "Mod+V");
   await expect.poll(async () => { const got = await cells(ws, 0, 3, 1); return [0, 1, 2].map((r) => got.display(r, 0)); }).toEqual(days);
+  const got = await cells(ws, 0, 3, 8);
+  expect([0, 1, 2].map((r) => [got.display(r, 6), got.display(r, 7)]), "dates, and not text").toEqual([["TRUE", "2"], ["TRUE", "60"], ["TRUE", "61"]]);
   await openTable(page, "log");
   await go(page, "A2");
   await pasteBy(page, "Mod+V");
@@ -1366,12 +1364,193 @@ test("issue_226: a decimal from a Table of another workbook keeps its last zero 
   ws.close();
 });
 
+/** What a sheet is sent for a value of a Table's column that is copied in the same workbook. */
+function intoSheet(text: string, kind: Kind, mode: PasteMode) {
+  const c = valueOut(text, kind);
+  return sheetCell(c.from ? tableClip(c) : { value: c.display, ...(c.kind === "text" ? { text: true } : {}) }, mode);
+}
+
+// The rules for a sheet, without a page.
+test("issue_226: what a sheet cannot show exactly is sent to it as text: parts of a second, and more than 15 digits", () => {
+  for (const mode of ["all", "values"] as const) {
+    for (const [text, kind] of [
+      ["2026-12-01 23:59:59.999999", "datetime"], ["2026-12-01 14:30:15.5", "datetime"], ["2026-12-01 14:30:15.25", "datetime"], ["2026-12-01 14:30:15.999+00", "datetime"],
+      ["23:59:59.999", "time"], ["10000000000000000000", "int"], ["12345678901234567890", "int"],
+    ] as const) expect.soft(intoSheet(text, kind, mode), `${text}, ${mode}`).toMatchObject({ value: text, text: true });
+  }
+});
+
 // Right today, and has to stay (no page needed).
-test("the number of a Table's date or time has all of its parts of a second, and text columns stay text", () => {
+test("whole seconds, days and decimals of a Table are numbers for a sheet, and text columns stay text", () => {
   const seconds = (text: string, kind: "datetime" | "time") => { const n = valueOut(text, kind).number!; return ((n - Math.floor(n)) * 86_400).toFixed(3); };
-  expect(seconds("2026-12-01 14:30:15.999", "datetime")).toBe("52215.999");
-  expect(seconds("09:15:42.125", "time")).toBe("33342.125");
+  expect(seconds("2026-12-01 14:30:15", "datetime")).toBe("52215.000");
+  expect(seconds("09:15:42", "time")).toBe("33342.000");
   expect(sheetTime("2026-12-01")?.number).toBe(46357);
+  for (const [text, kind] of [["2026-12-01 14:30:15", "datetime"], ["09:15:42", "time"], ["2026-12-01", "date"], ["1.10", "number"]] as const) expect(intoSheet(text, kind, "all").text, text).toBeUndefined();
   for (const text of ["2026-12-01", "09:15:42", "1.10", "007"]) expect(valueOut(text, "text")).toEqual({ display: text, kind: "text" });
   expect(valueOut("1.10", "number")).toMatchObject({ display: "1.10", kind: "number", number: 1.1 });
+});
+
+for (const way of ["Mod+V", "Values only"] as const) {
+  test(`issue_226: the last moment of a day stays on its day in a sheet, and in a Table it is copied to from there (${way})`, async ({ page }) => {
+    await recordClipboard(page);
+    const last = "2026-12-01 23:59:59.999999", clock = "23:59:59.999";
+    const wb = await server.createWorkbook("End of a day"), ws = await server.connect(wb);
+    await ws.call("sheet_create", { name: "Data" });
+    await ws.call("create_table_from_query", { name: "log", sql: `SELECT TIMESTAMP '${last}' AS moment, TIME '${clock}' AS clock, 'x' AS who` });
+    await ws.call("create_table_from_query", { name: "kept", sql: `SELECT 'a' AS note, 'b' AS hour, TIMESTAMP '2020-01-01 00:00:00' AS moment` });
+    const stored = async () => (await ws.call("query", { sql: "SELECT note, hour, moment FROM kept" })).rows[0] as string[];
+    const start = (await stored())[2];
+    await page.goto(`${server.url}/w/${wb}`);
+    await copyFromTable(page, "log", "A2:C2", last);
+    await page.getByRole("tab", { name: /^Data/ }).click();
+    await go(page, "A1");
+    await pasteBy(page, way);
+    await expect.poll(async () => (await cells(ws, 0, 1, 3)).display(0, 2)).toBe("x");
+    const got = await cells(ws, 0, 1, 3);
+    // Soft: what is stored further on is told too.
+    expect.soft([got.held(0, 0), got.held(0, 1)]).toEqual([textCell(last), textCell(clock)]);
+    // From the sheet into the text columns of another Table, and the moment into its column of moments.
+    const carry = async (range: string, to: string) => {
+      await page.getByRole("tab", { name: /^Data/ }).click();
+      await go(page, range);
+      await setClipboard(page, "");
+      await page.keyboard.press("ControlOrMeta+c");
+      await expect.poll(() => copied(page)).not.toBe("");
+      await openTable(page, "kept");
+      await go(page, to);
+      await pasteBy(page, "Mod+V");
+    };
+    await carry("A1:B1", "A2");
+    await expect.poll(async () => (await stored())[0]).not.toBe("a");
+    expect.soft((await stored()).slice(0, 2)).toEqual([last, clock]);
+    await carry("A1", "C2");
+    // It is stored as it is, or refused.
+    await expect.poll(async () => (await stored())[2] !== start || await page.locator(".grid-note").count() > 0).toBe(true);
+    expect([last, start]).toContain((await stored())[2]);
+    ws.close();
+  });
+}
+
+test("issue_226: half a second of a Table never becomes the next second, wherever it is pasted", async ({ page }) => {
+  await recordClipboard(page);
+  const half = "2026-12-01 14:30:15.5", query = `SELECT DATE '2026-12-01' AS day, TIMESTAMP '${half}' AS moment, 'x' AS who`;
+  const wb = await server.createWorkbook("Half a second"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("create_table_from_query", { name: "visits", sql: query });
+  await ws.call("create_table_from_query", { name: "log", sql: "SELECT DATE '2020-01-01' AS day" });
+  const log = (await ws.call<{ index: number; name: string }[]>("sheets")).find((s) => s.name === "log")!.index;
+  const other = await server.createWorkbook("Half a second there"), there = await server.connect(other);
+  await there.call("sheet_create", { name: "Data" });
+  await page.goto(`${server.url}/w/${wb}`);
+  await copyFromTable(page, "visits", "A2:C2", half);
+  const text = await copied(page), html = await copiedHtml(page);
+  const ways = ["Mod+V", "Values only"] as const;
+  for (const [row, way] of ways.entries()) {
+    await page.getByRole("tab", { name: /^Data/ }).click();
+    await go(page, `A${row + 1}`);
+    await pasteBy(page, way);
+    await expect.poll(async () => (await cells(ws, 0, 2, 3)).display(row, 2)).toBe("x");
+    expect.soft((await cells(ws, 0, 2, 3)).held(row, 1), way).toEqual(textCell(half));
+  }
+  // The day goes into the Table and the moment beside it.
+  await openTable(page, "log");
+  await go(page, "A2");
+  await pasteBy(page, "Mod+V");
+  await expect.poll(async () => (await cells(ws, log, 2, 3)).display(1, 2)).toBe("x");
+  expect.soft((await cells(ws, log, 2, 3)).held(1, 1), "beside a Table").toEqual(textCell(half));
+  await page.goto(`${server.url}/w/${other}`);
+  await expect(page.locator(".cell-ref")).toHaveText("A1");
+  await setClipboard(page, text, html);
+  for (const [row, way] of ways.entries()) {
+    await go(page, `A${row + 1}`);
+    await pasteBy(page, way);
+    await expect.poll(async () => (await cells(there, 0, 2, 3)).display(row, 2)).toBe("x");
+    expect.soft((await cells(there, 0, 2, 3)).held(row, 1), `another workbook, ${way}`).toEqual(textCell(half));
+  }
+  there.close();
+  ws.close();
+});
+
+/** A workbook with a moment that has a time zone in a Table, pasted into a sheet in both ways and beside a Table. */
+async function pasteZoned(page: Page, moment: string) {
+  await recordClipboard(page);
+  const wb = await server.createWorkbook("Moments with a zone"), ws = await server.connect(wb);
+  await ws.call("sheet_create", { name: "Data" });
+  await ws.call("create_table_from_query", { name: "visits", sql: `SELECT DATE '2026-12-01' AS day, TIMESTAMPTZ '${moment}' AS moment, 'x' AS who` });
+  await ws.call("create_table_from_query", { name: "log", sql: "SELECT DATE '2020-01-01' AS day" });
+  const log = (await ws.call<{ index: number; name: string }[]>("sheets")).find((s) => s.name === "log")!.index;
+  await page.goto(`${server.url}/w/${wb}`);
+  await copyFromTable(page, "visits", "A2:C2", moment);
+  for (const [row, way] of (["Mod+V", "Values only"] as const).entries()) {
+    await page.getByRole("tab", { name: /^Data/ }).click();
+    await go(page, `A${row + 1}`);
+    await pasteBy(page, way);
+    await expect.poll(async () => (await cells(ws, 0, 2, 3)).display(row, 2)).toBe("x");
+  }
+  await openTable(page, "log");
+  await go(page, "A2");
+  await pasteBy(page, "Mod+V");
+  await expect.poll(async () => (await cells(ws, log, 2, 3)).display(1, 2)).toBe("x");
+  const data = await cells(ws, 0, 2, 3), beside = await cells(ws, log, 2, 3);
+  ws.close();
+  return { modV: data.held(0, 1), valuesOnly: data.held(1, 1), besideTable: beside.held(1, 1) };
+}
+
+test("issue_226: a moment with a time zone and parts of a second is its exact text in a sheet and beside a Table", async ({ page }) => {
+  const exact = textCell("2026-12-01 14:30:15.999+00");
+  expect(await pasteZoned(page, "2026-12-01 14:30:15.999+00")).toEqual({ modV: exact, valuesOnly: exact, besideTable: exact });
+});
+
+// A Table shows such moments in UTC, always. Without the zone it is the same time of day, and formulas can use it.
+test("a moment with a time zone and whole seconds is a date and time in a sheet, with the same time of day everywhere", async ({ page }) => {
+  const got = await pasteZoned(page, "2026-12-01 14:30:15+00");
+  expect(got.modV).toMatchObject({ shows: "2026-12-01 14:30:15", text: false });
+  // The exact text, or the same date and time without its zone; never a bare number.
+  for (const cell of [got.valuesOnly, got.besideTable]) expect(cell.shows).toMatch(/^2026-12-01 14:30:15(\+00(:00)?)?$/);
+});
+
+for (const way of ["Mod+V", "Values only"] as const) {
+  test(`issue_226: a whole number of 20 digits that ends in zeros stays text in a sheet (${way})`, async ({ page }) => {
+    await recordClipboard(page);
+    const wb = await server.createWorkbook("Long numbers"), ws = await server.connect(wb);
+    await ws.call("sheet_create", { name: "Data" });
+    await ws.call("create_table_from_query", { name: "codes", sql: "SELECT 10000000000000000000::HUGEINT AS code, 'x' AS who" });
+    await page.goto(`${server.url}/w/${wb}`);
+    await copyFromTable(page, "codes", "A2:B2", "10000000000000000000");
+    await page.getByRole("tab", { name: /^Data/ }).click();
+    await go(page, "A1");
+    await pasteBy(page, way);
+    await expect.poll(async () => (await cells(ws, 0, 1, 2)).display(0, 1)).toBe("x");
+    expect((await cells(ws, 0, 1, 2)).held(0, 0)).toEqual(textCell("10000000000000000000"));
+    ws.close();
+  });
+}
+
+// One row is copied, and its HTML is made as long as that of 33,333 such rows, 99,999 cells, by a comment
+// after the table: what counts is the length that is read, and so many rows would take long.
+test("issue_226: codes keep their zeros in another workbook when a full copy has moments and long notes", async ({ page }) => {
+  await recordClipboard(page);
+  const from = await server.createWorkbook("A full copy from here"), source = await server.connect(from);
+  await source.call("create_table_from_query", { name: "log", sql: "SELECT TIMESTAMP '2026-12-01 14:30:15' AS moment, '007' AS code, repeat('n', 250) AS note" });
+  const to = await server.createWorkbook("A full copy to there"), ws = await server.connect(to);
+  await ws.call("sheet_create", { name: "Data" });
+  await carryFromTable(page, from, to, "log", "A2:C2", "007");
+  await go(page, "A1");
+  await page.evaluate(() => {
+    const w = window as unknown as { __copied: string; __copiedHtml: string };
+    const html = w.__copiedHtml, row = html.slice(html.indexOf("<tr"), html.lastIndexOf("</tr>") + 5);
+    const data = new DataTransfer();
+    data.setData("text/plain", w.__copied);
+    data.setData("text/html", `${html}<!--${" ".repeat(row.length * 33_332)}-->`);
+    const event = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: data });
+    document.querySelector(".grid-host")!.dispatchEvent(event);
+  });
+  await expect.poll(async () => (await cells(ws, 0, 1, 3)).display(0, 2)).toMatch(/^n{250}$/);
+  const got = await cells(ws, 0, 1, 3);
+  expect(got.held(0, 1)).toEqual(textCell("007"));
+  expect(got.display(0, 0)).toBe("2026-12-01 14:30:15");
+  source.close();
+  ws.close();
 });
