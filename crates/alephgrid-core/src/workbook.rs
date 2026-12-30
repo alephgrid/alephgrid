@@ -464,7 +464,7 @@ impl Workbook {
 
     /// A DuckDB error from reading `path`, as an [`import::ImportProblem`].
     fn import_error(&self, path: &Path, e: impl std::fmt::Display) -> anyhow::Error {
-        anyhow!(import::explain_error_in(&e.to_string(), Some((&name_on_disk(path), &self.name_of_file(path)))))
+        anyhow!(import::explain_error_in(&e.to_string(), Some((path, &self.name_of_file(path)))))
     }
 
     pub(crate) fn run_mutation<T>(
@@ -644,10 +644,19 @@ impl Workbook {
     }
 
     pub(crate) fn unique_table_name(&self, raw: &str) -> Result<String> {
+        self.free_table_name(raw, None)
+    }
+
+    /// A name made from `raw` that no table has. The catalog takes `Orders` and `orders` for one
+    /// name, but regards the capitals of other alphabets, so only those of ASCII are ignored here.
+    /// A table being `renamed` is not in the way of its own name in other capitals.
+    fn free_table_name(&self, raw: &str, renamed: Option<&str>) -> Result<String> {
+        let tables = storage::user_tables(&self.conn)?;
+        let taken = |name: &str| tables.iter().any(|t| t == name || t.eq_ignore_ascii_case(name) && renamed != Some(t.as_str()));
         let base = sanitize_table_name(raw);
         let mut name = base.clone();
         let mut i = 2;
-        while self.table_exists(&name)? {
+        while taken(&name) {
             name = format!("{base}_{i}");
             i += 1;
         }
@@ -940,7 +949,7 @@ impl Workbook {
         if !self.table_exists(table)? {
             bail!("unknown table {table:?}");
         }
-        let new_name = self.unique_table_name(new_name)?;
+        let new_name = self.free_table_name(new_name, Some(table))?;
         let mut rewritten = Vec::new();
         for (t, name, f) in self.all_sheet_formulas()? {
             if let Some(updated) = crate::table_formula::rename_table(&f, table, &new_name).map_err(|e| anyhow!("formula error: {e}"))? {

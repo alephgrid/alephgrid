@@ -615,15 +615,57 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
     Format::from_path(path).label()
 }
 
-/// The text with only the names of the files it quotes: where the server keeps them is not told.
-/// `kept` is the name of the file on disk and the name to say instead; the copy of an Arrow file
-/// has more after it.
-fn without_paths(text: &str, kept: Option<(&str, &str)>) -> String {
+/// What `text` starts with, if that is the name on disk of the file at `path` or of its copy in
+/// Parquet, is `said` instead; and what comes after it.
+fn renamed(text: &str, path: &Path, said: &str) -> Option<String> {
+    let disk = path.file_name()?;
+    let rest = text.strip_prefix(&*disk.to_string_lossy()).or_else(|| text.strip_prefix(&*crate::arrowio::copy_stem(disk)))?;
+    Some(format!("{said}{rest}"))
+}
+
+/// `text` without the folder of the file at `path`, which people call `said`. The folder is looked
+/// for as it is, and not by the marks around it: errors put paths in `"`, in `'` or in nothing,
+/// and each of these can stand in a name too.
+pub fn without_folder(text: &str, path: &Path, said: &str) -> String {
+    let folder = path.parent().unwrap_or(Path::new("")).to_string_lossy();
+    let folder = folder.trim_end_matches(['/', '\\']);
+    if folder.is_empty() {
+        return text.to_string();
+    }
+    // On Windows a resolved path starts with `\\?\`, the engine writes some paths with `/`, and a
+    // message that quotes one can double its backslashes.
+    let mut spellings: Vec<String> = [folder, folder.trim_start_matches(r"\\?\")].iter().flat_map(|f| [f.to_string(), f.replace('\\', "/"), f.replace('\\', r"\\")]).collect();
+    spellings.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    spellings.dedup();
+    let mut out = text.to_string();
+    for folder in &spellings {
+        let mut parts = out.split(folder.as_str());
+        let mut next = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let file = part.trim_start_matches(['/', '\\']);
+            // Not another folder whose name only starts like this one's, nor the end of a word or
+            // of a longer path, which a relative one can be.
+            let ends_another = !Path::new(folder).has_root() && next.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\'));
+            if file.len() == part.len() || ends_another {
+                next.push_str(folder);
+                next.push_str(part);
+                continue;
+            }
+            next.push_str(&renamed(file, path, said).unwrap_or_else(|| file.to_string()));
+        }
+        out = next;
+    }
+    out
+}
+
+/// The text with only the names of the files it tells: where the server keeps them is not told.
+/// `kept` is the file on disk and the name to say instead; the copy of an Arrow file has more
+/// after it.
+fn without_paths(text: &str, kept: Option<(&Path, &str)>) -> String {
+    let text = kept.map_or_else(|| text.to_string(), |(path, said)| without_folder(text, path, said));
+    // Any other file that is quoted, wherever it is.
     let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
-        Some(name) if i % 2 == 1 && Path::new(part).has_root() => match kept.and_then(|(disk, said)| Some((said, name.strip_prefix(disk)?))) {
-            Some((said, rest)) => format!("{said}{rest}"),
-            None => name.to_string(),
-        },
+        Some(name) if i % 2 == 1 && Path::new(part).has_root() => kept.and_then(|(path, said)| renamed(name, path, said)).unwrap_or_else(|| name.to_string()),
         _ => part.to_string(),
     };
     text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
@@ -631,11 +673,12 @@ fn without_paths(text: &str, kept: Option<(&str, &str)>) -> String {
 
 /// Turn a DuckDB import error into a message that says what to change.
 pub fn explain_error(raw: &str) -> ImportProblem {
-    explain_error_in(raw, None)
+    explain_error_in::<Path>(raw, None)
 }
 
-/// [`explain_error`], with the name on disk of the file it is about and the name to say instead.
-pub(crate) fn explain_error_in(raw: &str, kept: Option<(&str, &str)>) -> ImportProblem {
+/// [`explain_error`], with the file on disk that it is about and the name to say instead.
+pub(crate) fn explain_error_in<P: AsRef<Path> + ?Sized>(raw: &str, kept: Option<(&P, &str)>) -> ImportProblem {
+    let kept = kept.map(|(path, said)| (path.as_ref(), said));
     let line = raw.split("CSV Error on Line: ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok());
     let conversion = raw
         .split("Error when converting column \"")
@@ -729,6 +772,37 @@ mod tests {
         assert_eq!(explain_error(raw).message, "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.");
         let raw = "IO Error: Could not read \"/data/.uploads/2408/a b.csv\": the value \"x/y\" is odd";
         assert_eq!(explain_error(raw).message, "IO Error: Could not read \"a b.csv\": the value \"x/y\" is odd");
+    }
+
+    #[test]
+    fn issue_357_no_mark_around_a_path_is_needed_to_find_it() {
+        let (disk, said) = (Path::new("/data/it's/2408/q_4.csv.gz"), "q?'4.csv.gz");
+        for (raw, told) in [
+            ("Footer length error in file '/data/it's/2408/q_4.csv.gz'", "Footer length error in file 'q?'4.csv.gz'"),
+            ("Input is not a GZIP stream: /data/it's/2408/q_4.csv.gz", "Input is not a GZIP stream: q?'4.csv.gz"),
+            ("Cannot open \"/data/it's/2408/q_4.csv.gz.parquet.part\"", "Cannot open \"q?'4.csv.gz.parquet.part\""),
+            ("two: /data/it's/2408/other.csv and /data/it's/2408/q_4.csv.gz", "two: other.csv and q?'4.csv.gz"),
+            ("another folder: /data/it's/24081/q_4.csv.gz", "another folder: /data/it's/24081/q_4.csv.gz"),
+            ("no path: q_4.csv.gz", "no path: q_4.csv.gz"),
+        ] {
+            assert_eq!(without_folder(raw, disk, said), told);
+        }
+        for (raw, told) in [("in 'data/a.csv'", "in 'b.csv'"), ("in 'metadata/a.csv'", "in 'metadata/a.csv'"), ("in '/x/data/a.csv'", "in '/x/data/a.csv'")] {
+            assert_eq!(without_folder(raw, Path::new("data/a.csv"), "b.csv"), told);
+        }
+        let long = Path::new("/data").join(format!("{}.arrow", "x".repeat(200)));
+        let copy = crate::arrowio::sidecar(&long);
+        assert_eq!(without_folder(&format!("in '{}'", copy.display()), &long, "long.arrow"), "in 'long.arrow.parquet'");
+    }
+
+    /// The ways a Windows path is written: resolved, plain, with `/`, and quoted.
+    #[cfg(windows)]
+    #[test]
+    fn issue_357_a_windows_path_is_found_in_every_spelling() {
+        let disk = Path::new(r"\\?\C:\data\2408\q_4.parquet");
+        for path in [r"\\?\C:\data\2408\q_4.parquet", r"C:\data\2408\q_4.parquet", "C:/data/2408/q_4.parquet", r"C:\\data\\2408\\q_4.parquet", r"C:/data/2408\q_4.parquet"] {
+            assert_eq!(without_folder(&format!("error in file '{path}'"), disk, "q?4.parquet"), "error in file 'q?4.parquet'");
+        }
     }
 
     #[test]

@@ -8,8 +8,8 @@ use std::borrow::Cow;
 
 /// The most bytes of a name on disk that every system can hold.
 const MAX_BYTES: usize = 255;
-/// Where a name that is changed here is cut: `_` can still stand before it, and the copy of an
-/// Arrow file can add `.parquet.part`. (A name that is kept as it was sent can be longer.)
+/// Where a name that is changed here is cut: `_` can still stand before it, and a reader can add
+/// an ending. (A name that is kept as it was sent can be longer.)
 const MAX_STORED: usize = 240;
 
 /// What a person is told about a name for which [`is_too_long`] holds.
@@ -57,6 +57,17 @@ pub fn stored_name(sent: &str) -> Cow<'_, str> {
         name.insert(0, '_');
     }
     Cow::Owned(name)
+}
+
+/// The name that a file is offered under when it is downloaded: that of its workbook or Table, and
+/// `extension`. `_` stands before a device's name; the extension does not make it another one.
+pub fn download_name(called: &str, extension: &str) -> String {
+    let mut name = format!("{}.{extension}", called.replace(['"', '/', '\\', '\r', '\n'], ""));
+    // A browser can leave out the spaces at the start.
+    if is_device(name.trim_start()) {
+        name.insert(0, '_');
+    }
+    name
 }
 
 /// The last two extensions of `name`, as in `.csv.gz`; a long one is not an extension.
@@ -119,6 +130,24 @@ mod tests {
         let longest = format!("{}.csv", "x".repeat(251));
         for same in ["sales.csv", "COM10.csv", "Q3 (final) [2].csv", "São Paulo.csv", ".con", "no extension", &longest] {
             assert_eq!(stored_name(same), same);
+        }
+    }
+
+    #[test]
+    fn issue_354_the_name_of_a_download() {
+        for (called, offered) in [
+            ("CON", "_CON.xlsx"),
+            ("CON.backup", "_CON.backup.xlsx"),
+            ("nul ", "_nul .xlsx"),
+            (" prn", "_ prn.xlsx"),
+            ("com¹", "_com¹.xlsx"),
+            ("aux:x", "_aux:x.xlsx"),
+            ("C\"O/N", "_CON.xlsx"),
+            ("CONFIG", "CONFIG.xlsx"),
+            ("Q3 / Q4", "Q3  Q4.xlsx"),
+            ("日本語", "日本語.xlsx"),
+        ] {
+            assert_eq!(download_name(called, "xlsx"), offered);
         }
     }
 
