@@ -3200,3 +3200,298 @@ fn issue_290_a_panic_while_results_are_stored_leaves_no_mark() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+// ------------------------------------------ #290: Calculate now by hand, with results put off
+//
+// With calculation by hand, a Calculate now ends when the results it put off are there and all that
+// reads them has been worked out from them, on every sheet and through other Tables. Until then a
+// cell that is not right yet says so.
+
+/// A cell that must show a number: sheet, row, column, the number, and its formula for messages.
+type Wanted = (u32, u32, u32, f64, &'static str);
+
+/// Totals of `sales`, formulas that read them one after the other, and two on another sheet. By
+/// hand, every result over a Table put off.
+fn by_hand(rows: &str) -> (Book, u32) {
+    let mut b = Book::new(rows);
+    b.enter(&["=SUM(sales[amount])", "=I1*2", "=I2+1", "=MAX(sales[amount])", "=I4+1"]);
+    let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+    let far = b.t.wb.with_sheets(|s| s.create("Far")).unwrap().index;
+    b.t.wb.set_sheet_cells(far, &[sheet_input(0, 0, &format!("='{home}'!I1+1")), sheet_input(0, 1, "=A1*10")]).unwrap();
+    manually(&mut b.t, true);
+    b.t.wb.put_off_results(Some(0));
+    (b, far)
+}
+
+fn manually(t: &mut TempWb, manual: bool) {
+    t.wb.set_calculation(crate::CalculationOptions { manual, ..Default::default() }).unwrap();
+}
+
+/// What the formulas of [`by_hand`] must show for these totals: those beside the Table, and those
+/// on the other sheet.
+fn by_hand_wants(near: u32, far: u32, sum: f64, max: f64) -> Vec<Wanted> {
+    vec![
+        (near, 0, COLUMN, sum, "the sum"),
+        (near, 1, COLUMN, sum * 2.0, "the sum, twice"),
+        (near, 2, COLUMN, sum * 2.0 + 1.0, "twice the sum and 1"),
+        (near, 3, COLUMN, max, "the largest"),
+        (near, 4, COLUMN, max + 1.0, "the largest and 1"),
+        (far, 0, 0, sum + 1.0, "the sum and 1, on the other sheet"),
+        (far, 0, 1, (sum + 1.0) * 10.0, "ten times that, on the other sheet"),
+    ]
+}
+
+/// The number a cell shows, and whether it says that it waits.
+fn shows(t: &TempWb, sheet: u32, row: u32, column: u32) -> (Option<f64>, bool) {
+    let b = t.wb.sheets().fetch_from(sheet, row, 1, column, 1).unwrap();
+    let full = b.numbers.iter().find(|(r, c, _)| (*r, *c) == (row, column)).map(|(.., n)| *n);
+    let text = b.rows[0].first().cloned().flatten().and_then(|c| c.0.parse::<f64>().ok());
+    (full.or(text), b.stale.contains(&(row, column)))
+}
+
+/// The cells that show another number than they must and do not say that they wait.
+fn wrong_and_silent(t: &TempWb, wants: &[Wanted], when: &str) -> Vec<String> {
+    wants.iter().filter_map(|(sheet, row, column, want, what)| {
+        let (got, waits) = shows(t, *sheet, *row, *column);
+        (!waits && !same(got, *want)).then(|| format!("{when}: {what} shows {got:?} and does not wait, the rows say {want}"))
+    }).collect()
+}
+
+/// Let the results arrive, one store after the other as the server does, and look at the cells
+/// before each. At the end all must be right, none waits, and nothing is left to calculate.
+fn finishes(t: &mut TempWb, wants: &[Wanted], when: &str) -> Vec<String> {
+    let mut failed = Vec::new();
+    let mut stores = 0;
+    while t.wb.waiting_cells() > 0 {
+        failed.extend(wrong_and_silent(t, wants, &format!("{when}, while results wait, after {stores} stores")));
+        let read = t.wb.reader().unwrap().waiting_results().unwrap().unwrap();
+        t.wb.store_results(read).unwrap();
+        stores += 1;
+        assert!(stores < 20, "{when}: results keep waiting");
+    }
+    failed.extend(wrong_and_silent(t, wants, &format!("{when}, at rest")));
+    failed.extend(wants.iter().filter(|(s, r, c, ..)| shows(t, *s, *r, *c).1).map(|w| format!("{when}, at rest: {} still waits", w.4)));
+    if t.wb.sheets().calculation().pending {
+        failed.push(format!("{when}, at rest: still says that something is to be calculated"));
+    }
+    failed
+}
+
+/// (a) A wrong total in the file. One Calculate now puts it right with all that reads it, and
+/// further ones change nothing.
+#[test]
+fn issue_290_by_hand_one_calculate_now_finishes_what_reads_a_total_that_arrives_later() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    let wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+    let mut failed = Vec::new();
+    for time in 1..=3 {
+        server_calculates(&mut b.t, None).unwrap();
+        assert_eq!(b.t.wb.waiting_cells(), 2, "Calculate now put both totals off");
+        failed.extend(finishes(&mut b.t, &wants, &format!("Calculate now {time}")));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// While the results of that Calculate now wait, each total and each cell that reads one, on both
+/// sheets, says that it waits.
+#[test]
+fn issue_290_by_hand_what_reads_a_total_says_that_it_waits() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    for (sheet, row, column, _, what) in by_hand_wants(b.sheet, far, 0.0, 0.0) {
+        assert!(shows(&b.t, sheet, row, column).1, "{what}");
+    }
+}
+
+/// (b) Nothing is wrong, and the rows are read in another order each time, so the last digits of
+/// the sum differ. With 2,000,000 rows the threads do that. Here the records change places in the
+/// file, each with its number and its place in the grid, so the Table is the same.
+#[test]
+fn issue_290_by_hand_a_sum_with_other_last_digits_leaves_nothing_to_calculate() {
+    let (mut b, far) = by_hand("SELECT * FROM (VALUES ('a', 0.1::DOUBLE), ('b', 0.2), ('c', 0.3)) v(kind, amount)");
+    let wants = by_hand_wants(b.sheet, far, 0.6, 0.3);
+    let add_up = |t: &TempWb| -> f64 { t.wb.conn.query_row("SELECT sum(amount) FROM main.sales", [], |r| r.get(0)).unwrap() };
+    let mut failed = Vec::new();
+    for time in 1..=4 {
+        let (before, order) = (add_up(&b.t), if time % 2 == 1 { "DESC" } else { "ASC" });
+        b.t.wb.conn.execute_batch(&format!(
+            "CREATE TEMP TABLE turned AS SELECT * FROM main.sales ORDER BY _rf_id {order};
+             DELETE FROM main.sales; INSERT INTO main.sales SELECT * FROM temp.turned ORDER BY _rf_id {order}; DROP TABLE temp.turned;"
+        )).unwrap();
+        let after = add_up(&b.t);
+        assert!(before != after && (before - after).abs() < 1e-12, "the last digits differ: {before:?} and {after:?}");
+        server_calculates(&mut b.t, None).unwrap();
+        failed.extend(finishes(&mut b.t, &wants, &format!("Calculate now {time}")));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Nothing is wrong, and each result is the one that was there: nothing is left to calculate.
+#[test]
+fn issue_290_by_hand_calculate_now_where_nothing_is_wrong_leaves_nothing_to_calculate() {
+    let (mut b, far) = by_hand(ROWS);
+    let wants = by_hand_wants(b.sheet, far, 522.0, 300.0);
+    for time in 1..=3 {
+        server_calculates(&mut b.t, None).unwrap();
+        let failed = finishes(&mut b.t, &wants, &format!("Calculate now {time}"));
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+}
+
+/// (c) A row is changed and Calculate now follows at once, before the totals of the change arrive.
+/// Three times, as what reads a total was one step behind each time.
+#[test]
+fn issue_290_by_hand_calculate_now_right_after_an_edit_finishes() {
+    let (mut b, far) = by_hand(ROWS);
+    let mut failed = Vec::new();
+    for amount in [1300.0, 2300.0, 3300.0] {
+        // No total is kept in memory that the edit could move, as after a large change.
+        *b.t.wb.shared().routed.lock().unwrap() = Default::default();
+        ada_sets(&mut b, 5, "amount", &amount.to_string());
+        assert!(b.t.wb.waiting_cells() > 0, "the edit put results off");
+        server_calculates(&mut b.t, None).unwrap();
+        let wants = by_hand_wants(b.sheet, far, 222.0 + amount, amount);
+        failed.extend(finishes(&mut b.t, &wants, &format!("the amount is {amount}")));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// What reads the total is a Table, and a total of that Table is read again: first straight, then
+/// with an ordinary formula in between, which nothing but the calculation works out.
+#[test]
+fn issue_290_by_hand_calculate_now_finishes_through_another_table() {
+    let mut failed = Vec::new();
+    for (cell, factor) in [("I1", 1.0), ("I2", 2.0)] {
+        let (mut b, far) = by_hand(ROWS);
+        manually(&mut b.t, false);
+        let home = b.t.wb.sheets().name_of(b.sheet).unwrap();
+        b.t.wb.create_table_from_query("rates", "SELECT * FROM (VALUES (1), (2)) v(x)").unwrap();
+        b.t.wb.add_formula_column_as("rates", "y", &format!("=[@x]*'{home}'!{cell}"), FormulaLanguage::Sheet).unwrap();
+        b.t.wb.set_sheet_cells(far, &[sheet_input(3, 0, "=SUM(rates[y])"), sheet_input(3, 1, "=A4+1")]).unwrap();
+        settle(&mut b.t);
+        manually(&mut b.t, true);
+        let through = |sum: f64| [(far, 3, 0, sum * factor * 3.0, "the sum of the other Table"), (far, 3, 1, sum * factor * 3.0 + 1.0, "what reads that sum")];
+        let ready = finishes(&mut b.t, &through(522.0), "before");
+        assert!(ready.is_empty(), "{ready:#?}");
+        behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+        server_calculates(&mut b.t, None).unwrap();
+        let mut wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+        wants.extend(through(1522.0));
+        failed.extend(finishes(&mut b.t, &wants, &format!("the column reads {cell}")));
+        let shown = scalar(&b.t.wb, "SELECT sum(y) FROM rates").as_f64();
+        if !same(shown, 1522.0 * factor * 3.0) {
+            failed.push(format!("the column reads {cell}, at rest: the other Table adds up to {shown:?}, not {}", 1522.0 * factor * 3.0));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The workbook is closed while the results wait: after opening it the same Calculate now ends as
+/// it would have.
+#[test]
+fn issue_290_by_hand_a_calculate_now_goes_on_after_the_workbook_was_closed() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    b.rebuild(Rebuilt::Opened);
+    b.t.wb.put_off_results(Some(0));
+    assert_eq!(b.t.wb.waiting_cells(), 2);
+    let failed = finishes(&mut b.t, &by_hand_wants(b.sheet, far, 1522.0, 1300.0), "opened");
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// Calculate sheet finishes the formulas of that sheet. Those of the other sheet are not asked
+/// for: they keep their numbers, and the workbook says that something is to be calculated.
+#[test]
+fn issue_290_by_hand_calculate_sheet_finishes_that_sheet() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    let sheet = b.sheet;
+    server_calculates(&mut b.t, Some(sheet)).unwrap();
+    let wants: Vec<Wanted> = by_hand_wants(b.sheet, far, 1522.0, 1300.0).into_iter().filter(|w| w.0 == sheet).collect();
+    settle(&mut b.t);
+    let failed = wrong_and_silent(&b.t, &wants, "at rest");
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The other half, as it is today: what is on the other sheet stays, without a mark once the
+/// totals are there, and the workbook says that something is to be calculated. Calculating that
+/// sheet then takes the total that is there.
+#[test]
+fn issue_290_by_hand_calculate_sheet_leaves_the_other_sheets() {
+    let (mut b, far) = by_hand(ROWS);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    let sheet = b.sheet;
+    server_calculates(&mut b.t, Some(sheet)).unwrap();
+    assert!(shows(&b.t, far, 0, 0).1, "it reads a total that waits");
+    settle(&mut b.t);
+    assert_eq!((shows(&b.t, far, 0, 0), shows(&b.t, far, 0, 1)), ((Some(523.0), false), (Some(5230.0), false)));
+    assert!(b.t.wb.sheets().calculation().pending);
+    server_calculates(&mut b.t, Some(far)).unwrap();
+    settle(&mut b.t);
+    assert_eq!((shows(&b.t, far, 0, 0), shows(&b.t, far, 0, 1)), ((Some(1523.0), false), (Some(15230.0), false)));
+}
+
+/// By hand, an edit without Calculate now: the totals follow, what reads them keeps its number,
+/// and the workbook says that something is to be calculated. So it is before any Calculate now,
+/// and after one that has ended.
+#[test]
+fn issue_290_by_hand_an_edit_alone_calculates_nothing_that_reads_a_total() {
+    for calculated in [false, true] {
+        let (mut b, far) = by_hand(ROWS);
+        if calculated {
+            server_calculates(&mut b.t, None).unwrap();
+            let failed = finishes(&mut b.t, &by_hand_wants(b.sheet, far, 522.0, 300.0), "Calculate now");
+            assert!(failed.is_empty(), "{failed:#?}");
+        }
+        ada_sets(&mut b, 5, "amount", "1300");
+        settle(&mut b.t);
+        let (old, new) = (by_hand_wants(b.sheet, far, 522.0, 300.0), by_hand_wants(b.sheet, far, 1522.0, 1300.0));
+        for (n, (old, new)) in old.iter().zip(&new).enumerate() {
+            let want = if n == 0 || n == 3 { new } else { old };
+            let (got, waits) = shows(&b.t, want.0, want.1, want.2);
+            assert!(!waits && same(got, want.3), "calculated before {calculated}: {} shows {got:?}, waits {waits}, not {}", want.4, want.3);
+        }
+        assert!(b.t.wb.sheets().calculation().pending, "calculated before {calculated}");
+    }
+}
+
+/// Another cell is typed while the results of Calculate now wait. Whatever is worked out of it, at
+/// rest no number is old while the workbook says that nothing is to be calculated.
+#[test]
+fn issue_290_by_hand_an_edit_while_results_wait_is_not_lost() {
+    let (mut b, far) = by_hand(ROWS);
+    b.t.wb.set_sheet_cells(far, &[sheet_input(5, 0, "1"), sheet_input(5, 1, "=A6*2")]).unwrap();
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    b.t.wb.set_sheet_cells(far, &[sheet_input(5, 0, "7")]).unwrap();
+    settle(&mut b.t);
+    let mut wants = by_hand_wants(b.sheet, far, 1522.0, 1300.0);
+    wants.push((far, 5, 1, 14.0, "twice the typed cell"));
+    let old = wrong_and_silent(&b.t, &wants, "at rest");
+    assert!(old.is_empty() || b.t.wb.sheets().calculation().pending, "{old:#?}");
+    server_calculates(&mut b.t, None).unwrap();
+    settle(&mut b.t);
+    let old = wrong_and_silent(&b.t, &wants, "calculated again");
+    assert!(old.is_empty(), "{old:#?}");
+}
+
+/// Calculated with every change, as before: a wrong total, other last digits or an edit, all that
+/// reads a total follows as soon as it is there.
+#[test]
+fn issue_290_calculated_with_every_change_all_follows_as_before() {
+    let (mut b, far) = by_hand(ROWS);
+    manually(&mut b.t, false);
+    settle(&mut b.t);
+    behind_the_totals(&b.t, "UPDATE main.sales SET amount = 1300 WHERE amount = 300");
+    server_calculates(&mut b.t, None).unwrap();
+    let mut failed = finishes(&mut b.t, &by_hand_wants(b.sheet, far, 1522.0, 1300.0), "a wrong total");
+    ada_sets(&mut b, 5, "amount", "2300.5");
+    failed.extend(finishes(&mut b.t, &by_hand_wants(b.sheet, far, 2522.5, 2300.5), "an edit"));
+    ada_sets(&mut b, 5, "amount", "3300.25");
+    server_calculates(&mut b.t, None).unwrap();
+    failed.extend(finishes(&mut b.t, &by_hand_wants(b.sheet, far, 3522.25, 3300.25), "an edit and Calculate now"));
+    assert!(failed.is_empty(), "{failed:#?}");
+}
