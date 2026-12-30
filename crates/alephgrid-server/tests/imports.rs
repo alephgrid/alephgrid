@@ -541,8 +541,12 @@ async fn issue_335_ordinary_names_are_kept_as_they_were_sent() {
         assert_eq!(body["filename"], name);
         assert_eq!(body["preview"]["preview"]["suggested_name"], name.split('.').next().unwrap());
         assert_eq!(body["preview"]["preview"]["rows"], json!([["Pune", 7]]), "{name:?}");
-        let kept = names_under(&dir.path().join(".uploads"));
-        assert!(kept.iter().any(|n| n == name), "{name:?} is not among {kept:?}");
+        let kept = files_under(&dir.path().join(".uploads"));
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        // Some file systems write an accent in their own way in a listing, and still find the
+        // file under the name it was given.
+        let same = kept[0].file_name().unwrap() == name || !name.is_ascii() && kept[0].with_file_name(name).is_file();
+        assert!(same, "{name:?} was stored as {kept:?}");
         let (status, _) = server.send(Method::DELETE, &format!("/api/workbooks/{wb}/uploads/{}", body["upload_id"].as_str().unwrap()), None).await;
         assert_eq!(status, 204);
     }
@@ -564,6 +568,9 @@ async fn issue_335_very_long_names() {
     let server = TestServer::start(dir.path()).await;
     let wb = server.create_workbook("long").await;
     let of = |start: &str, len: usize| format!("{start}{}.csv", "x".repeat(len - start.len() - 4));
+    let probe = dir.path().join(of("probe", 255));
+    std::fs::write(&probe, b"x").expect("this test needs a folder for temporary files that holds names of 255 bytes");
+    std::fs::remove_file(&probe).unwrap();
     let mut wrong = Vec::new();
     for name in [of("sales", 255), of("con.", 255), of("sales?", 255)] {
         let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
@@ -651,7 +658,7 @@ async fn issue_335_a_direct_import_named_like_a_device_is_kept_under_another_nam
     let headers: String = local.iter().map(|(k, v)| format!("{k}: {}\r\n", v.to_str().unwrap())).collect();
     let body = "city,people\nPune,7\nOslo,3\n";
     let mut wrong = Vec::new();
-    for (name, table) in [("con.csv", "con"), ("COM1", "COM1"), ("lpt9.old.csv", "lpt9"), ("a.csv:x", "a"), ("q?4.csv", "q_4"), ("sales.csv ", "sales"), ("plain.csv", "plain")] {
+    for (name, table) in [("con.csv", "con"), ("COM1", "COM1"), ("lpt9.old.csv", "lpt9"), ("a.csv:x", "a"), ("q?4.csv", "q_4"), ("q\n4.csv", "q_4"), ("q\04.csv", "q_4"), ("sales.csv ", "sales"), ("plain.csv", "plain")] {
         let wb = server.create_workbook("direct").await;
         let mut c = tokio::net::TcpStream::connect(server.addr).await.unwrap();
         let path = format!("/api/workbooks/{wb}/import?filename={}", urlencode(name));
@@ -804,7 +811,20 @@ async fn issue_335_the_program_opens_a_file_named_like_a_device_and_shows_its_na
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     let file = dir.path().join("con.csv");
-    std::fs::write(&file, "city,people\nPune,7\n").unwrap();
+    // Large enough to be seen in the data folder while it is read: it is gone afterwards.
+    std::fs::write(&file, format!("city,people\n{}", "Pune,7\n".repeat(2_000_000))).unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watching = {
+        let (uploads, done) = (data.join(".uploads"), done.clone());
+        std::thread::spawn(move || {
+            let mut seen = std::collections::BTreeSet::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                seen.extend(names_under(&uploads));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            seen
+        })
+    };
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_alephgrid"))
         .args(["--data-dir", data.to_str().unwrap(), "--threads", "2", "--memory-budget", "1GB", "--port", "0", "--no-browser", "--unsafe-trust-loopback"])
         .arg(&file)
@@ -823,7 +843,12 @@ async fn issue_335_the_program_opens_a_file_named_like_a_device_and_shows_its_na
         }
     });
     // `127.0.0.1:PORT/w/WORKBOOK`
-    let at = tokio::time::timeout(Duration::from_secs(60), rx).await.expect("the server starts").expect("the server says its address");
+    let at = tokio::time::timeout(Duration::from_secs(120), rx).await.expect("the server starts").expect("the server says its address");
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = watching.join().unwrap();
+    assert!(seen.iter().any(|n| n.ends_with(".csv")), "the file was never seen in the data folder: {seen:?}");
+    let wrong: Vec<_> = seen.iter().filter_map(|n| unsafe_on_windows(n).map(|why| format!("{n:?} ({why})"))).collect();
+    assert!(wrong.is_empty(), "con.csv was stored as {}", wrong.join(", "));
     let (addr, wb) = at.split_once("/w/").unwrap();
     let mut ws = Ws::connect(addr.parse().unwrap(), wb).await;
     let sheets = ws.ok("sheets", json!({})).await;
@@ -863,6 +888,159 @@ async fn issue_335_a_name_that_is_too_long_is_refused_in_plain_words() {
         let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
         assert_eq!(status, 400, "{body}");
         assert!(body["error"].as_str().unwrap().contains("at most 255 bytes"), "{body}");
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    server.stop().await;
+}
+
+/// Names that are longer in bytes than in letters: three bytes for a Chinese or Devanagari one,
+/// two for a Cyrillic one, four for an emoji, which Windows and macOS count as two units.
+fn long_names() -> Vec<String> {
+    let of = |letters: &str, n: usize, end: &str| format!("{}{end}", letters.chars().cycle().take(n).collect::<String>());
+    let mut names = Vec::new();
+    for letters in ["数据表格销售", "बिक्रीकासार", "продажи"] {
+        names.extend([of(letters, 100, ".csv"), of(letters, 250, ".csv")]);
+    }
+    names.extend([of("📈", 50, ".csv"), of("📈📊", 125, ".csv"), of("数据表格销售", 248, ".csv.gz")]);
+    assert!(names.iter().all(|n| n.encode_utf16().count() <= 255));
+    names
+}
+
+/// What is wrong with the one file kept under `dir` for `sent`, if anything is.
+fn kept_wrongly(dir: &std::path::Path, sent: &str) -> Option<String> {
+    let kept = names_of_files(dir);
+    let end = if sent.ends_with(".csv.gz") { ".csv.gz" } else { ".csv" };
+    let fits = |n: &String| n.len() <= 255 && n.ends_with(end) && n.len() > end.len() && unsafe_on_windows(n).is_none();
+    (kept.len() != 1 || !kept.iter().all(fits)).then(|| format!("stored as {:?}", kept.iter().map(|n| (n.len(), n)).collect::<Vec<_>>()))
+}
+
+fn names_of_files(dir: &std::path::Path) -> Vec<String> {
+    files_under(dir).iter().map(|f| f.file_name().unwrap().to_string_lossy().to_string()).collect()
+}
+
+/// A name of up to 255 UTF-16 units is accepted on every system, also where a file's name holds
+/// 255 bytes: it is cut on disk and shown whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_long_names_in_any_script_are_accepted_and_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let uploads = dir.path().join(".uploads");
+    let mut wrong = Vec::new();
+    for name in long_names() {
+        let what = format!("{}... ({} letters, {} units, {} bytes)", name.chars().take(6).collect::<String>(), name.chars().count(), name.encode_utf16().count(), name.len());
+        let table = b"city,people\nPune,7\n".to_vec();
+        let table = if name.ends_with(".gz") { gzip(&table) } else { table };
+        let wb = server.create_workbook("staged").await;
+        let (status, body) = stage(&server, &wb, &name, table.clone()).await;
+        if status == 200 {
+            wrong.extend(kept_wrongly(&uploads, &name).map(|w| format!("{what}: {w}")));
+            assert_eq!(body["filename"], name.as_str());
+            assert_eq!(body["preview"]["preview"]["suggested_name"], name.split('.').next().unwrap());
+            let (status, imported) = server.send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", body["upload_id"].as_str().unwrap()), Some(json!({}))).await;
+            assert_eq!((status, &imported["table"]["row_count"]), (200, &json!(1)), "{what}: {imported}");
+            let shown = shown_after_import(&server, &wb, imported["table"]["name"].as_str().unwrap()).await;
+            assert_eq!(shown, (json!(name), vec![json!(name)]), "{what}");
+        } else {
+            wrong.push(format!("{what}, staged: {status} {body}"));
+        }
+        let wb = server.create_workbook("direct").await;
+        let (status, imported) = server.upload(&wb, &name, table).await;
+        if status == 200 {
+            let shown = shown_after_import(&server, &wb, imported["table"]["name"].as_str().unwrap()).await;
+            assert_eq!(shown, (json!(name), vec![json!(name)]), "{what}");
+        } else {
+            wrong.push(format!("{what}, imported directly: {status} {imported}"));
+        }
+        assert!(files_under(&uploads).is_empty(), "{what}");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// One unit more than any system's file names hold, in any script.
+fn too_long_names() -> Vec<String> {
+    let names = vec![format!("{}.csv", "x".repeat(252)), format!("{}.csv", "表".repeat(252)), format!("{}.csv", "📈".repeat(126)), format!("con.{}.csv", "д".repeat(248))];
+    assert!(names.iter().all(|n| n.encode_utf16().count() == 256));
+    names
+}
+
+/// The refusal says the limit, and not in bytes: a name of more bytes than that is accepted.
+fn says_the_limit(error: &str) -> bool {
+    error.contains("255") && !error.contains("bytes")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_name_of_256_units_is_refused_with_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    let wb = server.create_workbook("too long").await;
+    let mut wrong = Vec::new();
+    for name in too_long_names() {
+        for (how, (status, body)) in [("staged", stage(&server, &wb, &name, b"a\n1\n".to_vec()).await), ("direct", server.upload(&wb, &name, b"a\n1\n".to_vec()).await)] {
+            assert_eq!(status, 400, "{how}: {body}");
+            if !says_the_limit(body["error"].as_str().unwrap()) {
+                wrong.push(format!("{how}, {} bytes: {}", name.len(), body["error"]));
+            }
+        }
+    }
+    assert!(files_under(&dir.path().join(".uploads")).is_empty());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    server.stop().await;
+}
+
+/// `alephgrid FILE` answers the same. A file system that holds 255 bytes a name cannot have the
+/// long ones to begin with; there only the shorter ones are tried.
+#[cfg(unix)]
+#[test]
+fn issue_335_long_names_of_local_files_get_the_same_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (i, name) in long_names().into_iter().enumerate() {
+        let from = dir.path().join(&name);
+        if let Err(e) = std::fs::write(&from, "a\n1\n") {
+            assert!(name.len() > 255 && !cfg!(target_os = "macos"), "{} bytes: {e}", name.len());
+            continue;
+        }
+        tried += 1;
+        let scratch = dir.path().join("scratch").join(i.to_string());
+        std::fs::create_dir_all(&scratch).unwrap();
+        match alephgrid_server::state::stage_file(&scratch, &from) {
+            Ok(_) => wrong.extend(kept_wrongly(&scratch, &name).map(|w| format!("{} bytes: {w}", name.len()))),
+            Err(e) => wrong.push(format!("{} bytes: {e:#}", name.len())),
+        }
+    }
+    assert!(tried >= 2, "{tried}");
+    // No file can have these names here; the answer is about the name all the same.
+    for name in too_long_names() {
+        let scratch = dir.path().join("scratch").join("too-long");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let error = format!("{:#}", alephgrid_server::state::stage_file(&scratch, std::path::Path::new(&name)).unwrap_err());
+        if !says_the_limit(&error.replace(&name, "NAME")) {
+            wrong.push(format!("256 units: {}", error.replace(&name, "NAME")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Control characters go no further than the person's own words: the source label, the audit
+/// record and the name offered for the table have them as they were sent, the table's name has `_`.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_335_a_file_whose_name_holds_a_control_character_is_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TestServer::start(dir.path()).await;
+    for c in ['\0', '\u{1}', '\t', '\n', '\r', '\u{1b}', '\u{7f}'] {
+        let name = format!("q{c}4.csv");
+        let wb = server.create_workbook("control").await;
+        let (status, body) = stage(&server, &wb, &name, b"city,people\nPune,7\n".to_vec()).await;
+        assert_eq!(status, 200, "{name:?}: {body}");
+        assert_eq!((&body["filename"], &body["preview"]["preview"]["suggested_name"]), (&json!(name), &json!(format!("q{c}4"))));
+        assert_eq!(unsafe_names(dir.path(), &name), Vec::<String>::new());
+        let (status, imported) = server.send(Method::POST, &format!("/api/workbooks/{wb}/uploads/{}/import", body["upload_id"].as_str().unwrap()), Some(json!({}))).await;
+        assert_eq!(status, 200, "{name:?}: {imported}");
+        assert_eq!((&imported["table"]["name"], &imported["table"]["row_count"]), (&json!("q_4"), &json!(1)), "{name:?}");
+        assert_eq!(shown_after_import(&server, &wb, "q_4").await, (json!(name), vec![json!(name)]), "{name:?}");
+        assert_eq!(unsafe_names(dir.path(), &name), Vec::<String>::new());
     }
     assert!(files_under(&dir.path().join(".uploads")).is_empty());
     server.stop().await;

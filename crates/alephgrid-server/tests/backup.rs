@@ -341,25 +341,61 @@ async fn issue_336_a_restored_data_folder_has_the_modes_of_one_the_server_makes(
     server.stop().await;
 }
 
+/// Restore `backup` where every folder that the restore could work in is there already, made by
+/// `make`. The folder's name holds the time, so the names of a stretch of time to come are taken
+/// first, and the restore starts when it begins. A machine that is too slow for one stretch gets
+/// a longer one that is further off. Returns the folder it all is in, the names taken, and what
+/// the restore said.
+async fn restore_with_every_name_taken(backup: &std::path::Path, make: impl Fn(&std::path::Path)) -> (tempfile::TempDir, Vec<std::path::PathBuf>, anyhow::Error) {
+    use alephgrid_core::storage::now_ms;
+    for (ahead, names) in [(5_000, 2_000), (30_000, 10_000), (120_000, 30_000)] {
+        let target = tempfile::tempdir().unwrap();
+        let start = now_ms() + ahead;
+        let taken: Vec<_> = (start..start + names).map(|ms| target.path().join(format!(".alephgrid-restore-{ms}"))).collect();
+        taken.iter().for_each(|dir| make(dir));
+        if now_ms() > start {
+            continue;
+        }
+        while now_ms() < start {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        match alephgrid_server::backup::restore(backup, &target.path().join("data")) {
+            Err(e) => return (target, taken, e),
+            // It chose its name after the last one that was taken.
+            Ok(_) if now_ms() >= start + names => continue,
+            Ok(_) => panic!("the restore worked in a folder that was there already"),
+        }
+    }
+    panic!("this machine is too slow for the test");
+}
+
 /// SEC.14: the folder that a restore works in is always a new one. The function that makes a
 /// private folder leaves one that exists as it is, so this has to be kept on purpose.
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_336_a_restore_does_not_work_in_a_folder_that_was_there() {
     let parent = tempfile::tempdir().unwrap();
     let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
-    let target = tempfile::tempdir().unwrap();
-    // Its name holds the time: take every name of the next 20 seconds.
-    let now = alephgrid_core::storage::now_ms();
-    for ms in now..now + 20_000 {
-        std::fs::create_dir(target.path().join(format!(".alephgrid-restore-{ms}"))).unwrap();
-    }
-    let data = target.path().join("data");
-    let done = alephgrid_server::backup::restore(&path, &data);
-    let after = alephgrid_core::storage::now_ms();
-    assert!(after < now + 20_000, "this machine was too slow for the test: {} ms", after - now);
-    let err = format!("{:#}", done.expect_err("the folder was there already"));
-    assert!(err.contains("staging directory"), "{err}");
-    assert!(!data.exists());
+    let (target, _, err) = restore_with_every_name_taken(&path, |dir| std::fs::create_dir(dir).unwrap()).await;
+    assert!(format!("{err:#}").contains("staging directory"), "{err:#}");
+    assert!(!target.path().join("data").exists());
+}
+
+/// The same with folders whose access list names the current user alone, as the restore's own
+/// would: the list does not say who made a folder, and its owner can change the list again.
+/// (A folder made between a check and the making is out of reach here; for that see
+/// `issue_336_a_new_private_directory_is_never_one_that_was_there` in alephgrid-auth.)
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_336_a_private_folder_that_was_there_is_not_used_on_windows() {
+    let parent = tempfile::tempdir().unwrap();
+    let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
+    let (target, taken, err) = restore_with_every_name_taken(&path, |dir| alephgrid_auth::private::create_dir(&std::fs::DirBuilder::new(), dir).unwrap()).await;
+    let list = access_list(&taken[0]);
+    assert!(list.len() == 1 && alephgrid_auth::private::is_private(&taken[0]).unwrap(), "the test's folders are the current user's alone: {list:?}");
+    assert!(format!("{err:#}").contains("staging directory"), "{err:#}");
+    assert!(!target.path().join("data").exists());
+    let used: Vec<_> = taken.iter().filter(|dir| std::fs::read_dir(dir).map_or(true, |mut inside| inside.next().is_some())).collect();
+    assert!(used.is_empty(), "removed or written into: {used:?}");
 }
 
 /// The entries of `path`'s access list, as `icacls` prints them: a user and what they may do.

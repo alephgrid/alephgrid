@@ -279,6 +279,28 @@ mod windows {
             assert!(is_private(&dir.join("inside")).unwrap());
         }
 
+        /// `create_dir` takes a directory that exists; `create_new_dir` must not, whoever made
+        /// it and whatever its access list says: the system refuses it while making it, so
+        /// nobody can put one there in between.
+        #[test]
+        fn issue_336_a_new_private_directory_is_never_one_that_was_there() {
+            let root = tempfile::tempdir().unwrap();
+            let new = root.path().join("new");
+            create_new_dir(&DirBuilder::new(), &new).unwrap();
+            assert!(is_private(&new).unwrap());
+            let private = root.path().join("private");
+            create_dir(&DirBuilder::new(), &private).unwrap();
+            let ordinary = root.path().join("ordinary");
+            std::fs::create_dir(&ordinary).unwrap();
+            let file = root.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            for there in [&new, &private, &ordinary, &file] {
+                let e = create_new_dir(&DirBuilder::new(), there).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{}: {e}", there.display());
+                assert!(there.exists(), "{} is left alone", there.display());
+            }
+        }
+
         #[test]
         fn a_list_that_names_others_is_not_private() {
             // The Windows folder is readable by every user.
