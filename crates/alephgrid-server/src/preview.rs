@@ -71,11 +71,13 @@ fn short(v: Value) -> Value {
     }
 }
 
-/// Read the preview; `None` when the workbook has no sheet yet.
-fn read(r: &Reader) -> Result<Option<WorkbookPreview>> {
+/// Read the preview, and whether it is whole: a cell that waits for a new result is left out.
+/// `None` when the workbook has no sheet yet.
+fn read(r: &Reader) -> Result<Option<(WorkbookPreview, bool)>> {
     let Some(sheet) = r.sheets().list().into_iter().next() else { return Ok(None) };
     let area = r.area_read(sheet.index, GridRange { row: 0, column: 0, rows: ROWS, columns: COLUMNS })?;
     let mut rows: Vec<Vec<Option<PreviewCell>>> = vec![vec![None; COLUMNS as usize]; ROWS as usize];
+    let mut whole = true;
     let mut put = |row: u64, column: u32, cell: PreviewCell| {
         if let Some(at) = rows.get_mut(row as usize).and_then(|r| r.get_mut(column as usize)) {
             *at = Some(cell);
@@ -85,6 +87,12 @@ fn read(r: &Reader) -> Result<Option<WorkbookPreview>> {
         for (j, cell) in row.into_iter().enumerate() {
             let Some(cell) = cell else { continue };
             let (row, column) = (area.cells.row_start as u64 + i as u64, area.cells.column_start + j as u32);
+            // The picture has no mark for a cell that waits for a new result: rather than its
+            // earlier value it shows nothing.
+            if area.cells.stale.iter().any(|(r, c)| *r as u64 == row && *c == column) {
+                whole = false;
+                continue;
+            }
             let style = area.cells.styles.iter().find(|s| s.row as u64 == row && s.column == column).map(|s| s.style.clone());
             put(row, column, PreviewCell { value: short(Value::String(cell.0)), kind: None, head: false, align: Some(cell.1), style });
         }
@@ -104,7 +112,7 @@ fn read(r: &Reader) -> Result<Option<WorkbookPreview>> {
             }
         }
     }
-    Ok(Some(WorkbookPreview { sheet: sheet.name, rows }))
+    Ok(Some((WorkbookPreview { sheet: sheet.name, rows }, whole)))
 }
 
 /// The kept copy, if the workbook did not change since it was read.
@@ -133,18 +141,20 @@ pub(crate) fn copy(from: &Path, from_updated_at: u64, to: &Path, updated_at: u64
     }
 }
 
-/// Read an open workbook's preview through its scheduler, like any small read, and keep a copy.
+/// Read an open workbook's preview through its scheduler, like any small read, and keep a copy
+/// when it is whole.
 pub(crate) async fn refresh(state: &Shared, handle: &Arc<WorkbookHandle>) -> Result<Option<WorkbookPreview>> {
     // Taken before the read: a change made meanwhile leaves the copy out of date, never wrong.
     let updated_at = handle.meta.lock().unwrap().updated_at;
     let mut job = crate::http::http_job(Class::Interactive, state);
     job.deadline = Instant::now() + DEADLINE;
     let preview = handle.run(job, None, None, Work::Read(Box::new(read))).await?;
-    if let Some(p) = preview.clone() {
+    // With cells left out it is good for now, not for later: nothing would fill them in.
+    if let Some((p, true)) = preview.clone() {
         let dir = state.workbook_dir(&handle.id);
         let _ = tokio::task::spawn_blocking(move || keep(&dir, updated_at, p)).await;
     }
-    Ok(preview)
+    Ok(preview.map(|(p, _)| p))
 }
 
 /// The preview of a workbook the caller may view, or `None`. It does not open the workbook.

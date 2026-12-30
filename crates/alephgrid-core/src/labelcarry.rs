@@ -187,7 +187,7 @@ impl Workbook {
         check_reads(reads)?;
         let label = self.label_of_reads(reads)?;
         self.mutating("sheets", None, |wb| {
-            wb.set_sheet_cells_with(sheet, inputs, heights)?;
+            wb.set_sheet_results(sheet, inputs, heights)?;
             for area in blocks(inputs) {
                 wb.carry_label(label, sheet, &area, "worked out from masked cells")?;
             }

@@ -536,6 +536,8 @@ async fn browser_and_proxy_protections() {
     let body = json!({ "name": "x", "space": t.alpha });
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Origin", "http://evil.example").json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
+    let said = r.text().await.unwrap();
+    assert!(said.contains("other sites") && !said.contains("127.0.0.1"), "another site is not told this server's address: {said}");
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).json(&body).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 403);
     let r = http.post(url("/api/workbooks")).header("Cookie", &cookie).header("Sec-Fetch-Site", "same-origin").json(&body).send().await.unwrap();
@@ -548,6 +550,8 @@ async fn browser_and_proxy_protections() {
     // Another host name (DNS rebinding to a loopback server).
     let r = http.get(url("/api/config")).header("Host", "evil.example").send().await.unwrap();
     assert_eq!(r.status().as_u16(), 421);
+    let said = r.text().await.unwrap();
+    assert!(said.contains("host name") && !said.contains("127.0.0.1"), "nor which names it answers to: {said}");
     // The session cookie's attributes.
     let r = http.post(url("/api/auth/login")).header("Origin", t.server.origin()).json(&json!({ "email": ADMIN_EMAIL, "password": ADMIN_PASSWORD })).send().await.unwrap();
     let set = r.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();

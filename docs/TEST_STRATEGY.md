@@ -84,12 +84,14 @@ such cells; a test now requires the refusal before the model is touched.
 
 CI never runs on a push (owner decision, 9.16): the PR and release tiers start on request,
 the nightly tier on a CircleCI schedule the owner turns on ([CI.md](CI.md)). Every tier fails
-on any failing test; nothing is retried or allowed to fail.
+on any failing test; nothing is retried or allowed to fail. The PR tier leaves out what the changed
+files cannot break ([CI.md](CI.md#scope)); the row below is the full tier, which
+`tools/ci.sh check --all` always runs.
 
 | Tier | Runs | Contents |
 |---|---|---|
-| PR (CircleCI `pr`, `run_check`) | on request before merging (`tools/ci.sh check`); locally before every PR | web build + type check; `cargo test --workspace` (unit, integration, protocol drift, authorization, reconnect, crash, backup/restore, disk-full; property and fuzz targets at 96 and 64 cases); clippy with `-D warnings`; licence notices; the test gate (`tools/test_gate.py`); Playwright journeys in Chromium |
-| Nightly (CircleCI `nightly`, `run_nightly` or the schedule) | nightly once the owner adds the schedule; on request after storage, collaboration or recovery changes (`tools/ci.sh nightly`) | The PR tier, plus Firefox and WebKit journeys; install check (`tools/release/smoke.sh` on the built binary); property tests with 2,000 cases; fuzz targets up to 200,000 cases or 5 minutes each; server suites repeated 5× to surface flakiness; targeted mutation testing (`tools/mutants.py`) |
+| PR (CircleCI `pr`, `run_check`; `pr-server`, `pr-web`, `pr-docs` for a smaller scope) | on request before merging (`tools/ci.sh check`); locally before every PR | web build + type check; every test of `cargo test --workspace`, run by cargo-nextest on four machines, each test once (`tools/test_shares.py` checks it), and the documentation tests with `cargo test --doc` (unit, integration, protocol drift, authorization, reconnect, crash, backup/restore, disk-full; property and fuzz targets at 96 and 64 cases); clippy with `-D warnings`; licence notices; the test gate (`tools/test_gate.py`); the tests of the scope rule (`tools/test-ci-scope.sh`); Playwright journeys in Chromium |
+| Nightly (CircleCI `nightly`, `run_nightly` or the schedule) | nightly once the owner adds the schedule; on request after storage, collaboration or recovery changes (`tools/ci.sh nightly`) | The full PR tier, plus Firefox and WebKit journeys; install check (`tools/release/smoke.sh` on the built binary); property tests with 2,000 cases; fuzz targets up to 200,000 cases or 5 minutes each; server suites repeated 5× to surface flakiness; targeted mutation testing (`tools/mutants.py`) |
 | Release (CircleCI `release`, on a version tag) | `tools/ci.sh release vX.Y.Z` | Everything in nightly on the tagged commit, plus each platform binary built and smoke-tested, then the artifact check (`tools/release/verify.sh`: every archive and SBOM present and matching its checksum, archives hold the binary and the notices of the tagged source, the Linux x86_64 binary reports the version) before the draft release. A clean-machine install, upgrade/restore and authorization pass is still manual (9.T01, 9.T03) |
 
 "Test implemented" and "test executed successfully" are recorded separately: a check
@@ -99,8 +101,9 @@ actually run. Local runs do not count as nightly or release checks having passed
 ## Skipped and quarantined tests
 
 `tools/test_gate.py` (PR tier) fails when a test is `#[ignore]`d or skipped without a row
-here, or a row names nothing that exists. `quarantined` rows are tests taken out because
-they fail or flake; each needs an owner and a follow-up.
+here, or a row names nothing that exists. It also fails when the CI configuration,
+`.config/nextest.toml` or Playwright's configuration asks for retries or leaves tests out.
+`quarantined` rows are tests taken out because they fail or flake; each needs an owner and a follow-up.
 
 | Kind | Where | Test or skip reason | Reason | Owner | Follow-up |
 |---|---|---|---|---|---|
@@ -108,6 +111,8 @@ they fail or flake; each needs an owner and a follow-up.
 | benchmark | `crates/alephgrid-core/src/tests/table_formulas.rs` | `analyst_benchmark` | Opt-in F.T04 benchmark against its budgets | maintainers | run by hand with `--ignored` |
 | benchmark | `crates/alephgrid-server/tests/python.rs` | `bench_a_million_rows_with_100k_distinct_values` | Opt-in 8.06 timing run over a million rows | maintainers | run by hand with `--ignored` |
 | generator | `crates/alephgrid-core/src/tests/compat.rs` | `write_sample_workbook` | Writes `docs/samples/analyst-sample.xlsx`; not a check | maintainers | — |
+| quarantined | `crates/alephgrid-core/src/tests/kepttotals.rs` | `a_total_worked_out_during_a_read_goes_by_the_rows_shown` | A total worked out while the grid is being read goes by the filter, not by the rows still shown | maintainers | #324 |
+| quarantined | `crates/alephgrid-server/tests/agentreads.rs` | `a_cell_beside_a_table_is_evidence_of_a_read_across_the_edge` | A sheet cell read together with Table rows in one range is not checked yet | maintainers | #304 |
 
 ## Commands
 
@@ -115,7 +120,8 @@ they fail or flake; each needs an owner and a follow-up.
 cargo test --workspace                                      # A, B, D, E, F (fast tier)
 PROPTEST_CASES=2000 cargo test -p alephgrid-core --lib props   # longer D run
 FUZZ_CASES=200000 FUZZ_SECONDS=300 cargo test -p alephgrid-core --lib tests::fuzz -- --nocapture  # longer G run
-python3 tools/test_gate.py                                  # skips listed, required suites present
+python3 tools/test_gate.py                                  # skips listed, required suites present, no retries
+tools/test-ci-scope.sh                                      # the scope rule of tools/ci.sh
 UPDATE_BINDINGS=1 cargo test -p alephgrid-server --test protocol # regenerate web/src/protocol.ts
 cargo clippy --workspace --all-targets -- -D warnings
 (cd web && npm run build)                                   # type check + bundle

@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Prints every statement with its plan and times, for tools/bench. Never in a release.
+sql-profile = []
+
 [dependencies]
 anyhow.workspace = true
 duckdb.workspace = true

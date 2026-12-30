@@ -23,12 +23,13 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 
-use crate::catalog::Scratch;
-use crate::reads::{filter_sql, Db, ERROR_PREFIX};
+use crate::catalog::{Materialized, Scratch, Shared, Still};
+use crate::reads::{condition_sql, Db, ERROR_PREFIX};
 use crate::sheets::MAX_ROWS;
 use crate::sheettables::PlacedTable;
 use crate::sql::{ident, lit};
@@ -36,15 +37,58 @@ use crate::storage::{self, ID, ORD};
 use crate::table_formula::{
     column_type, compile_ast, constant_match, exact_match, parse_cell, CellRef, CellValue, ErrorCode, Expr, ExprKind, FormulaError, RangeForm, RangeRef, Reference, Relation, Relations, Span, Ty,
 };
-use crate::table_formula::{BinaryOp, UnaryOp, THIS_ROW, TOTALS};
-use crate::TotalKind;
+use crate::table_formula::{parsed, BinaryOp, UnaryOp, THIS_ROW, TOTALS};
+use crate::{Filter, SortKey, TotalKind};
 
 /// Most Table cells one formula may hand to the sheet engine as values.
 pub const MAX_BLOCK_CELLS: u64 = 100_000;
 /// Most values asked of one Table in one statement.
 const MAX_ASKED: usize = 300;
-/// Most totals moved by the difference an edit made.
+/// Most totals moved in one statement by the difference an edit made, and most that are moved
+/// though no formula uses them now.
 const MAX_MOVED: usize = 150;
+/// Most values looked up for formulas in use within a change whose other results are put off:
+/// about a second's work is too long for everyone who waits to write.
+const MAX_MOVED_AT_ONCE: usize = 1000;
+/// Most sets of rows (views) whose unused totals are moved: each takes a statement.
+const MAX_MOVED_VIEWS: usize = 4;
+/// Most changed rows whose sums are planned without the optimizer.
+const PLAINLY_ADDED: i64 = 100;
+
+/// While it is held, statements of a connection are planned without the optimizer.
+pub(crate) struct Plainly<'a>(&'a duckdb::Connection);
+
+impl Plainly<'_> {
+    pub(crate) fn begin(conn: &duckdb::Connection) -> Result<Plainly<'_>> {
+        // Held first: a stop can hit the statement after it did its work.
+        let held = Plainly(conn);
+        conn.execute_batch("PRAGMA disable_optimizer")?;
+        Ok(held)
+    }
+}
+
+impl Drop for Plainly<'_> {
+    fn drop(&mut self) {
+        // In a transaction that failed this fails too; taking it back does it then (see
+        // `workbook::take_back`).
+        optimize(self.0);
+    }
+}
+
+/// Plan with the optimizer, as a connection does as a rule. A stop can hit this statement too.
+pub(crate) fn optimize(conn: &duckdb::Connection) -> bool {
+    (0..20).any(|_| conn.execute_batch("PRAGMA enable_optimizer").is_ok())
+}
+#[cfg(test)]
+thread_local! {
+    static PLANS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
+}
+/// For each statement that moved totals on this thread since the last call: whether it goes by
+/// the rows of a grid, and whether it was planned without the optimizer.
+#[cfg(test)]
+pub(crate) fn plans_taken() -> Vec<(bool, bool)> {
+    PLANS.with(|p| std::mem::take(&mut *p.borrow_mut()))
+}
 /// Results kept between changes, until the Table or its view changes.
 const MAX_CACHED: usize = 20_000;
 
@@ -276,7 +320,7 @@ fn of_this_row(formula: &str) -> bool {
             _ => false,
         }
     }
-    (formula.contains('@') || formula.to_uppercase().contains("#THIS ROW")) && parse_cell(formula, None).is_ok_and(|e| walk(&e))
+    (formula.contains('@') || formula.to_uppercase().contains("#THIS ROW")) && parsed(formula).is_ok_and(|p| walk(&p.ast))
 }
 
 /// See [`Places::reads`].
@@ -459,7 +503,7 @@ pub(crate) struct Found {
 }
 
 /// Values read earlier, valid while the data revisions of the Tables behind them hold. The
-/// key names the view, so another sort or filter is another entry.
+/// key names the rows (see [`Rows`]), so another sort or filter is another entry.
 #[derive(Default)]
 pub(crate) struct RouteCache {
     entries: HashMap<String, Kept>,
@@ -470,6 +514,25 @@ struct Kept {
     revisions: Vec<(String, u64)>,
     found: Found,
     what: What,
+    rows: Arc<Rows>,
+    /// What rounding left out of `found.num` as it was moved, and the largest number it is known
+    /// to have been added up with (see [`moved_by`]).
+    low: f64,
+    peak: f64,
+}
+
+/// Which records of a Table a value was read from, and in which order.
+#[derive(Debug, Default)]
+struct Rows {
+    /// Names them in a key; empty for every record in the stored order.
+    digest: String,
+    sort: Vec<SortKey>,
+    filters: Vec<Filter>,
+    /// Which of the filters were read day first (`reads::days_first`).
+    days_first: Vec<bool>,
+    /// The scratch table of the rows the grid shows, when those may be others than the filters
+    /// and sort give now: a row edited out of a filter stays shown until the view is built again.
+    shown: Option<String>,
 }
 
 /// What a value was read with, to tell whether a change of the Table reaches it.
@@ -494,8 +557,8 @@ impl RouteCache {
 
     /// Keep what a committed change worked out from earlier values, at the revision it made.
     pub(crate) fn keep_carried(&mut self, carried: &Carried, revision: u64) {
-        for (key, table, found, what) in &carried.values {
-            self.put(key.clone(), Kept { revisions: vec![(table.clone(), revision)], found: found.clone(), what: what.clone() });
+        for c in &carried.values {
+            self.put(c.key.clone(), Kept { revisions: vec![(carried.table.clone(), revision)], ..c.kept.clone() });
         }
     }
 }
@@ -504,9 +567,37 @@ impl RouteCache {
 /// counts moved by the difference. Known before the change commits (see [`carry`]).
 #[derive(Default)]
 pub(crate) struct Carried {
-    values: Vec<(String, String, Found, What)>,
+    /// In lower case, as in the revisions of what is kept.
+    table: String,
+    values: Vec<Earlier>,
+    /// Sums and counts the change reaches, until [`Carried::adjust`] moves them.
+    moving: Vec<Moving>,
+    /// The keys of those that formulas use, as far as this change found out.
+    pub used: BTreeSet<String>,
+    /// The copies of the changed rows before and after the change.
+    copies: (String, String),
+    /// The numbers `moving` adds up or goes by, as SQL over those copies.
+    numbers: Vec<String>,
+    /// Which rows of a grid are still those of its filters and sort. Its revisions are the one
+    /// before the change until that commits.
+    still: Option<Still>,
     /// What the change reached, when it only set cells of one Table's records.
     reached: Option<Reached>,
+}
+
+struct Earlier {
+    key: String,
+    kept: Kept,
+}
+
+struct Moving {
+    earlier: Earlier,
+    /// Its number, as SQL over the changed rows.
+    num: String,
+    /// Which of the changed rows are among its rows; `None` for all of them.
+    among: Option<String>,
+    /// It counts, or adds up columns that hold only whole numbers.
+    whole: bool,
 }
 
 struct Reached {
@@ -525,6 +616,107 @@ impl Carried {
             x.table == table && !(x.moved && r.addressed) && r.columns.iter().any(|(t, _)| t == table) && r.columns.iter().filter(|(t, _)| t == table).all(|(_, c)| c.as_ref().is_some_and(|c| !x.columns.contains(c)))
         })
     }
+
+    /// Whether the change leaves the rows of the grid those of its filters and sort.
+    pub(crate) fn stands(&self, m: &Materialized) -> bool {
+        self.still.as_ref().is_some_and(|s| s.holds(m))
+    }
+
+    /// The change was committed as `revision`: what [`Carried::stands`] stays so.
+    pub(crate) fn keep_rows(&mut self, shared: &Shared, revision: u64) {
+        if let Some(s) = self.still.take() {
+            shared.table_view(&s.table).stayed(Still { to: revision, ..s });
+        }
+    }
+
+    /// Whether [`Carried::adjust`] has anything to do.
+    pub(crate) fn adjusts(&self) -> bool {
+        !self.moving.is_empty()
+    }
+
+    /// Move sums and counts by the difference between the changed rows before and after. Those
+    /// [`Carried::used`] by formulas now (see [`Router::needs`]) all are; what no formula uses
+    /// gets the places left of [`MAX_MOVED`], and is read again if it is ever asked for.
+    /// `plainly`: sums of a few changed rows are planned without the optimizer.
+    pub(crate) fn adjust(&mut self, db: &Db, plainly: bool) -> Result<()> {
+        let (now, mut old): (Vec<Moving>, Vec<Moving>) = std::mem::take(&mut self.moving).into_iter().partition(|m| self.used.contains(&m.earlier.key));
+        let mut left = MAX_MOVED.saturating_sub(now.len());
+        // By the rows they are of: each needs a statement of its own.
+        let mut lists: BTreeMap<String, Vec<Moving>> = BTreeMap::new();
+        for m in now {
+            lists.entry(m.earlier.kept.rows.digest.clone()).or_default().push(m);
+        }
+        // Plain totals first. Preparing very many costs more than the scan put off for them.
+        old.sort_by_cached_key(|m| (!lists.contains_key(&m.earlier.kept.rows.digest), m.num.len(), m.earlier.key.clone()));
+        for m in old {
+            let digest = &m.earlier.kept.rows.digest;
+            if left > 0 && (lists.contains_key(digest) || lists.len() < MAX_MOVED_VIEWS) {
+                left -= 1;
+                lists.entry(digest.clone()).or_default().push(m);
+            }
+        }
+        if lists.is_empty() {
+            return Ok(());
+        }
+        let (before, _) = &self.copies;
+        let rows = storage::one::<i64>(db.conn, &format!("SELECT count(*) FROM main.{}", ident(before)), [], |r| r.get(0))?;
+        let rough = if rows > 1 { self.roughness(db)? } else { 0.0 };
+        // Improving the plan of so many sums takes longer than adding up a few rows.
+        let plainly = plainly && rows <= PLAINLY_ADDED;
+        for list in lists.into_values() {
+            // Whether a row is among those the grid shows is a join with all of them, for which
+            // the optimizer finds the short way.
+            let of_grid = list.iter().any(|m| m.among.is_some() && m.earlier.kept.rows.shown.is_some());
+            let plain = plainly && !of_grid;
+            let _held = plain.then(|| Plainly::begin(db.conn)).transpose()?;
+            let mut list = list.into_iter().peekable();
+            while list.peek().is_some() {
+                #[cfg(test)]
+                PLANS.with(|p| p.borrow_mut().push((of_grid, plain)));
+                self.move_some(db, list.by_ref().take(MAX_MOVED).collect(), rough)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How much is added up for the parts of totals that changed. (When one row changed, its part
+    /// is a number as it stands.)
+    fn roughness(&self, db: &Db) -> Result<f64> {
+        let (before, after) = &self.copies;
+        if self.numbers.is_empty() {
+            return Ok(0.0);
+        }
+        let sizes: Vec<String> = self.numbers.iter().map(|n| format!("coalesce(sum(abs({n})), 0)")).collect();
+        let sql = format!("SELECT CAST({} AS DOUBLE) FROM (SELECT * FROM main.{} UNION ALL BY NAME SELECT * FROM main.{}) s", sizes.join(" + "), ident(before), ident(after));
+        let n: f64 = db.conn.query_row(&sql, [], |r| r.get(0))?;
+        Ok(if n.is_nan() { f64::INFINITY } else { n })
+    }
+
+    /// Totals of the same rows, in one statement over the changed ones.
+    fn move_some(&mut self, db: &Db, list: Vec<Moving>, rough: f64) -> Result<()> {
+        let asks: Vec<String> = list.iter().map(|m| format!("CAST({} AS DOUBLE)", m.num)).collect();
+        let among = list.first().and_then(|m| m.among.as_ref()).map(|c| format!(" WHERE {c}")).unwrap_or_default();
+        crate::faults::check("move_totals")?;
+        let (before, after) = &self.copies;
+        let sql = format!(
+            "SELECT s._rf_side, {} FROM (SELECT * FROM (SELECT 0 AS _rf_side, * FROM main.{} UNION ALL BY NAME SELECT 1 AS _rf_side, * FROM main.{}){among}) s GROUP BY 1",
+            asks.join(", "), ident(before), ident(after)
+        );
+        let mut sides = [vec![None; list.len()], vec![None; list.len()]];
+        let mut stmt = db.conn.prepare(&sql)?;
+        let mut found = stmt.query([])?;
+        while let Some(r) = found.next()? {
+            sides[r.get::<_, i32>(0)? as usize & 1] = (0..list.len()).map(|i| r.get(i + 1)).collect::<std::result::Result<Vec<Option<f64>>, _>>()?;
+        }
+        let [was, is] = sides;
+        for ((m, was), is) in list.into_iter().zip(was).zip(is) {
+            let Earlier { key, kept } = m.earlier;
+            if let Some(kept) = moved_by(&kept, was, is, rough, m.whole) {
+                self.values.push(Earlier { key, kept });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A change of cells of one Table that kept its records: the copies the undo log holds of the
@@ -538,16 +730,34 @@ pub(crate) struct CellsSet {
     pub revision: u64,
 }
 
-/// What earlier values say about the Table after `change`, without reading it again.
+/// What the change means for the rows some kept values are of.
+enum Change {
+    /// They may be others now, or in another order.
+    Moved,
+    /// They are the same records. `among` tells which of the changed rows are some of them
+    /// (`None`: all), unless the copies cannot (`told` is false).
+    Same { among: Option<String>, told: bool },
+}
+
+/// What earlier values say about the Table after `change`, without reading it again. Each is
+/// judged by the rows it is of, whatever the Table is filtered or sorted by now.
 pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carried> {
     let table = &change.table;
-    let old = [(table.clone(), change.revision)];
+    // As relations name the tables they read (see `Db::base_select_tracked`).
+    let old = [(table.to_lowercase(), change.revision)];
     let kept: Vec<(String, Kept)> = {
         let cache = db.shared.routed.lock().unwrap_or_else(|e| e.into_inner());
         cache.entries.iter().filter(|(_, k)| k.revisions == old).map(|(key, k)| (key.clone(), k.clone())).collect()
     };
     let all = db.columns(table)?;
     let computed: BTreeSet<&str> = all.iter().filter(|c| c.is_computed()).map(|c| c.name.as_str()).collect();
+    // The Tables that look this one up, directly or through others: what a column looks up there
+    // may be another value now. A Table can be among its own.
+    let readers = db.table_readers()?;
+    let (mut lookups, mut next) = (BTreeSet::from([table.to_lowercase()]), vec![table.to_lowercase()]);
+    while let Some(t) = next.pop() {
+        next.extend(readers.get(&t).into_iter().flatten().filter(|r| lookups.insert(r.to_string())).cloned());
+    }
     // Calculated columns that may show another value now, one step at a time.
     let mut reached: BTreeSet<String> = change.columns.iter().cloned().collect();
     loop {
@@ -555,7 +765,7 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
             match crate::table_formula::references(f) {
                 Ok(refs) if c.formula_language == Some(crate::FormulaLanguage::Sheet) => refs.iter().any(|r| match r {
                     Reference::Own { column, .. } => reached.iter().any(|x| x.eq_ignore_ascii_case(column)),
-                    Reference::Column { table: t, .. } | Reference::Columns { table: t, .. } | Reference::Table { table: t, .. } => t.eq_ignore_ascii_case(table),
+                    Reference::Column { table: t, .. } | Reference::Columns { table: t, .. } | Reference::Table { table: t, .. } => lookups.contains(&t.to_lowercase()),
                     _ => false,
                 }),
                 _ => reached.iter().any(|x| f.to_lowercase().contains(&x.to_lowercase())),
@@ -566,89 +776,116 @@ pub(crate) fn carry(db: &Db, places: &Places, change: &CellsSet) -> Result<Carri
         }
         reached.extend(more);
     }
-    let shown = places.tables.iter().find(|t| t.table == *table);
-    let of_view = |names: &dyn Fn(&str) -> bool| shown.is_some_and(|t| t.view.sort.iter().any(|k| names(&k.column)) || t.view.filters.iter().any(|f| names(&f.column)));
+    let goes_by = |sort: &[SortKey], filters: &[Filter]| sort.iter().map(|k| &k.column).chain(filters.iter().map(|f| &f.column)).any(|c| reached.contains(c));
     // The shown rows, or their order, may be others now.
-    let moved = of_view(&|c| reached.contains(c));
-    let filters: Vec<String> = match shown {
-        Some(t) => t.view.filters.iter().filter_map(|f| all.iter().find(|c| c.name == f.column).map(|c| filter_sql(c, f))).collect::<Result<_>>()?,
-        None => Vec::new(),
-    };
-    let filtered_by_formula = shown.is_some_and(|t| t.view.filters.iter().any(|f| computed.contains(f.column.as_str())));
-    let names = |sql: &str, column: &str| sql.contains(&format!("s.{}", ident(column))) || sql.contains(&format!("s.{}", ident(&format!("{ERROR_PREFIX}{column}"))));
-    let followed = Reached { table: table.to_lowercase(), columns: reached.iter().map(|c| c.to_lowercase()).collect(), moved };
-    let mut out = Carried { reached: Some(followed), ..Default::default() };
+    let moved = places.tables.iter().find(|t| t.table == *table).is_some_and(|t| goes_by(&t.view.sort, &t.view.filters));
+    let gen = storage::table_meta(db.conn, table)?.gen;
+    let grid = db.shared.table_view(table).rows().filter(|m| m.gen == gen && m.perm.is_some());
+    // How each column stands in SQL, with its errors.
+    let spelled: HashMap<&str, [String; 2]> = all.iter().map(|c| (c.name.as_str(), [format!("s.{}", ident(&c.name)), format!("s.{}", ident(&format!("{ERROR_PREFIX}{}", c.name)))])).collect();
+    let names = |sql: &str, column: &str| spelled.get(column).is_none_or(|s| s.iter().any(|x| sql.contains(x.as_str())));
+    let columns: BTreeSet<String> = reached.iter().map(|c| c.to_lowercase()).collect();
+    let still = Still { table: table.clone(), gen, from: change.revision, to: change.revision, columns: columns.clone() };
+    let followed = Reached { table: table.to_lowercase(), columns, moved };
+    let mut out = Carried { table: table.to_lowercase(), copies: (change.before.clone(), change.after.clone()), still: Some(still), reached: Some(followed), ..Default::default() };
     if kept.is_empty() {
         return Ok(out);
     }
-    let rows = db.count_rows(table)?;
-    let mut moving: BTreeMap<bool, Vec<(String, Kept, Ask)>> = BTreeMap::new();
-    for (key, k) in kept {
-        let (source, sqls): (&Source, Vec<&str>) = match &k.what {
-            What::Cell(s, column) => {
-                if !(reached.contains(column) || (moved && !s.all)) {
-                    out.values.push((key, table.clone(), k.found, k.what));
+    let judge = |rows: &Rows| -> Result<Change> {
+        if let Some(name) = &rows.shown {
+            // The grid's rows stay as they are, whatever the change did.
+            let Some(p) = grid.as_ref().and_then(|m| m.perm.as_ref()).filter(|p| p.name == *name) else { return Ok(Change::Moved) };
+            return Ok(match db.scratch_visible(p)? {
+                // Without filters every record is shown.
+                true if rows.filters.is_empty() => Change::Same { among: None, told: true },
+                true => Change::Same { among: Some(format!("{ID} IN (SELECT {ID} FROM {})", p.qualified())), told: true },
+                false => Change::Moved,
+            });
+        }
+        if goes_by(&rows.sort, &rows.filters) {
+            return Ok(Change::Moved);
+        }
+        let mut conditions = Vec::new();
+        for (f, day_first) in rows.filters.iter().zip(&rows.days_first) {
+            let Some(c) = all.iter().find(|c| c.name == f.column) else { return Ok(Change::Moved) };
+            conditions.push(condition_sql(c, f, *day_first)?);
+        }
+        // The copies hold stored columns only.
+        let told = !rows.filters.iter().any(|f| computed.contains(f.column.as_str()));
+        Ok(Change::Same { among: (!conditions.is_empty()).then(|| conditions.join(" AND ")), told })
+    };
+    let mut judged: HashMap<String, Change> = HashMap::new();
+    let count = db.count_rows(table)?;
+    for (key, kept) in kept {
+        if !judged.contains_key(&kept.rows.digest) {
+            judged.insert(kept.rows.digest.clone(), judge(&kept.rows)?);
+        }
+        let Some(Change::Same { among, told }) = judged.get(&kept.rows.digest) else { continue };
+        let (source, ask) = match &kept.what {
+            What::Cell(_, column) => {
+                if !reached.contains(column) {
+                    out.values.push(Earlier { key, kept });
                 }
                 continue;
             }
-            What::Ask(s, a) => (s, vec![&a.num, &a.text, &a.error]),
+            What::Ask(s, a) => (s, a),
         };
-        if moved && !source.all {
-            continue;
-        }
-        let mentions = |column: &str| sqls.iter().any(|q| names(q, column));
+        let mentions = |column: &str| [&ask.num, &ask.text, &ask.error].iter().any(|q| names(q, column));
         if !reached.iter().any(|c| mentions(c)) {
-            out.values.push((key, table.clone(), k.found, k.what));
+            out.values.push(Earlier { key, kept });
             continue;
         }
-        let What::Ask(_, ask) = &k.what else { continue };
-        // The copies hold stored columns only.
-        let plain = !computed.iter().any(|c| mentions(c)) && (source.all || !filtered_by_formula);
-        let whole = source.start == 0 && source.end.is_none_or(|e| e >= rows);
-        if ask.adds && ask.error == NO_TEXT && plain && whole && k.found.error.is_none() {
-            let ask = ask.clone();
-            moving.entry(source.all).or_default().push((key, k, ask));
+        let plain = *told && !computed.iter().any(|c| mentions(c));
+        let whole = source.start == 0 && source.end.is_none_or(|e| e >= count);
+        if ask.adds && ask.error == NO_TEXT && plain && whole && kept.found.error.is_none() {
+            let whole = !ask.num.contains("sum(") || all.iter().filter(|c| names(&ask.num, &c.name)).all(|c| holds_whole(&c.sql_type));
+            let (num, among) = (ask.num.clone(), among.clone());
+            out.moving.push(Moving { earlier: Earlier { key, kept }, num, among, whole });
         }
     }
-    for (all_rows, mut list) in moving {
-        // Plain totals first. Preparing very many costs more than the scan put off for them.
-        list.sort_by_key(|(_, _, a)| a.num.len());
-        list.truncate(MAX_MOVED);
-        let asks: Vec<String> = list.iter().map(|(_, _, a)| format!("CAST({} AS DOUBLE)", a.num)).collect();
-        let kept = if all_rows || filters.is_empty() { String::new() } else { format!(" WHERE {}", filters.join(" AND ")) };
-        let sql = format!(
-            "SELECT s._rf_side, {} FROM (SELECT * FROM (SELECT 0 AS _rf_side, * FROM main.{} UNION ALL BY NAME SELECT 1 AS _rf_side, * FROM main.{}){kept}) s GROUP BY 1",
-            asks.join(", "), ident(&change.before), ident(&change.after)
-        );
-        let mut sides = [vec![None; list.len()], vec![None; list.len()]];
-        let mut stmt = db.conn.prepare(&sql)?;
-        let mut found = stmt.query([])?;
-        while let Some(r) = found.next()? {
-            sides[r.get::<_, i32>(0)? as usize & 1] = (0..list.len()).map(|i| r.get(i + 1)).collect::<std::result::Result<Vec<Option<f64>>, _>>()?;
-        }
-        let [was, is] = sides;
-        for (((key, k, _), was), is) in list.into_iter().zip(was).zip(is) {
-            if let Some(num) = moved_by(k.found.num, was, is) {
-                out.values.push((key, table.clone(), Found { num, ..k.found }, k.what));
-            }
-        }
-    }
+    // All of them, set by the change or not: a row that leaves a sum takes its numbers along.
+    out.numbers = all.iter().filter(|c| !c.is_computed() && out.moving.iter().any(|m| names(&m.num, &c.name))).filter_map(|c| {
+        let (x, ty) = as_cell(&format!("s.{}", ident(&c.name)), &c.sql_type);
+        matches!(ty, Ty::Number | Ty::Date).then(|| ColumnSql { x, error: None, ty }.num())
+    }).collect();
     Ok(out)
 }
 
-/// A total after the part `was` of it became `is`; `None` when it has to be added up again:
-/// next to a much larger number, the digits of the others are gone.
-fn moved_by(total: Option<f64>, was: Option<f64>, is: Option<f64>) -> Option<Option<f64>> {
-    if was == is {
-        return Some(total);
+/// The sum of two numbers, and exactly what rounding it left out.
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let t = s - a;
+    (s, (a - (s - t)) + (b - t))
+}
+
+/// A total after the part `was` of it became `is`; `None` when it has to be added up again.
+///
+/// Moving it loses no digits: what each step rounds off is kept in `low`. Adding it up from the
+/// rows did, next to a number much larger than the total is now, and nothing brings those back.
+/// `peak` is the largest number known to have been among them. `rough` is how much was added up
+/// to get `was` and `is` when that took several rows. `whole`: only whole numbers are added, which
+/// are exact up to 2^53.
+fn moved_by(kept: &Kept, was: Option<f64>, is: Option<f64>, rough: f64, whole: bool) -> Option<Kept> {
+    if was == is && (was.is_none() || rough == 0.0) {
+        return Some(kept.clone());
     }
     // The only number may have gone, which leaves no total rather than 0.
-    let old = total?;
-    let new = old - was.unwrap_or(0.0) + is.unwrap_or(0.0);
-    let whole = |n: f64| n.fract() == 0.0 && n.abs() < 9e15;
-    let exact = [old, was.unwrap_or(0.0), is.unwrap_or(0.0), new].into_iter().all(whole);
-    let near = was.unwrap_or(0.0).abs().max(old.abs()) <= new.abs().max(1.0) * 1e3;
-    (new.is_finite() && (exact || near)).then_some(Some(new))
+    let old = kept.found.num?;
+    let (was, is) = (was.unwrap_or(0.0), is.unwrap_or(0.0));
+    let peak = kept.peak.max(was.abs()) + rough;
+    let (less, lost) = two_sum(old, -was);
+    let (more, lost_too) = two_sum(less, is);
+    let (num, low) = two_sum(more, kept.low + lost + lost_too);
+    if ![num, low, peak].into_iter().all(f64::is_finite) {
+        return None;
+    }
+    let exact = whole && [old, is, num, peak].into_iter().all(|n| n.abs() < 9e15);
+    // A number holds 15 to 17 digits. All 15 that can be shown are there while the total is not
+    // much smaller than what it was added up with. When nothing was left beside the changed part,
+    // there are no digits of others to lose, but for amounts under 1e-12.
+    let alone = less == 0.0 && kept.low + lost == 0.0 && peak <= 8192.0 && (num == 0.0 || num.abs() * 1e3 >= peak);
+    let holds = num.abs() * 16.0 >= peak || alone;
+    (exact || holds).then(|| Kept { found: Found { num: Some(num), ..kept.found.clone() }, low, peak, ..kept.clone() })
 }
 
 /// One value to read from a source: SQL for its number, text and error. Conditions are
@@ -767,7 +1004,14 @@ struct Around {
 }
 
 /// See [`Router::view`].
-type ViewSql = (Vec<String>, Vec<String>, String);
+struct ViewSql {
+    /// Empty for the stored order.
+    order: Vec<String>,
+    filters: Vec<String>,
+    rows: Arc<Rows>,
+    /// The rows as already built for the grid, and how many they are.
+    shown: Option<(Arc<Scratch>, u64)>,
+}
 
 /// Computes slot formulas for one round: ask for everything with [`Router::collect`], then
 /// [`Router::flush`], then [`Router::route`] each formula.
@@ -788,6 +1032,8 @@ pub(crate) struct Router<'a, 'b> {
     counts: RefCell<HashMap<Source, u64>>,
     /// Views by table, and whether every record is asked for.
     views: RefCell<HashMap<(String, bool), Rc<ViewSql>>>,
+    /// See [`Carried::stands`].
+    still: RefCell<Option<Still>>,
     generations: RefCell<HashMap<String, String>>,
     /// Block labels by first column, those on the hidden sheet and new ones, with widths.
     layout: RefCell<BTreeMap<u32, (String, u32)>>,
@@ -811,7 +1057,7 @@ impl<'a, 'b> Router<'a, 'b> {
             collecting: Cell::new(false),
             cheap: Cell::new(false),
             shared_only: Cell::new(false),
-            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), generations: Default::default(),
+            memo: Default::default(), asked: Default::default(), points: Default::default(), infos: Default::default(), counts: Default::default(), views: Default::default(), still: Default::default(), generations: Default::default(),
             layout: RefCell::new(layout), made: Default::default(), scans: Cell::new(0), links: Default::default(), checks: crate::reads::Build::new(),
         }
     }
@@ -835,7 +1081,27 @@ impl<'a, 'b> Router<'a, 'b> {
 
     /// Start from values known already (see [`carry`]).
     pub(crate) fn know(&self, carried: &Carried) {
-        self.memo.borrow_mut().extend(carried.values.iter().map(|(key, _, found, _)| (key.clone(), found.clone())));
+        self.memo.borrow_mut().extend(carried.values.iter().map(|c| (c.key.clone(), c.kept.found.clone())));
+        *self.still.borrow_mut() = carried.still.clone();
+    }
+
+    /// The keys of the values these formulas need that are not known yet. When `brief`, those of
+    /// the first formulas, up to about [`MAX_MOVED_AT_ONCE`].
+    pub(crate) fn needs(&self, formulas: &[(&str, Option<&CellRef>)], brief: bool) -> Result<BTreeSet<String>> {
+        for (f, at) in formulas {
+            if brief && self.asked.borrow().values().map(BTreeSet::len).sum::<usize>() >= MAX_MOVED_AT_ONCE {
+                break;
+            }
+            self.collect(f, *at)?;
+        }
+        self.points.borrow_mut().clear();
+        let mut out = BTreeSet::new();
+        for ((s, positions), asks) in std::mem::take(&mut *self.asked.borrow_mut()) {
+            for a in &asks {
+                out.insert(self.ask_key(&s, positions, a)?);
+            }
+        }
+        Ok(out)
     }
 
     /// The value of a slot's formula when it takes no scan: from values read earlier and
@@ -868,14 +1134,24 @@ impl<'a, 'b> Router<'a, 'b> {
     }
 
     /// Before [`Router::cheaply`]: read the single cells formulas name in Tables shown in
-    /// their stored order, together.
-    pub(crate) fn gather_cells(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<()> {
+    /// their stored order, together. Which formulas need rows read whatever those cells hold:
+    /// they ask for rows and for no such cell.
+    pub(crate) fn gather_cells(&self, formulas: &[(&str, Option<&CellRef>)]) -> Result<Vec<bool>> {
+        let mut rows = Vec::new();
+        let mut points = std::mem::take(&mut *self.points.borrow_mut());
         for (f, at) in formulas {
             self.collect(f, *at)?;
+            let asked = !std::mem::take(&mut *self.asked.borrow_mut()).is_empty();
+            let cells = std::mem::take(&mut *self.points.borrow_mut());
+            rows.push(asked && cells.is_empty());
+            for (of, cells) in cells {
+                points.entry(of).or_default().extend(cells);
+            }
         }
-        self.asked.borrow_mut().clear();
+        *self.points.borrow_mut() = points;
         self.points.borrow_mut().retain(|(table, all), _| *all || self.places.tables.iter().any(|t| t.table == *table && t.view.is_identity()));
-        self.flush().map(|_| ())
+        self.flush()?;
+        Ok(rows)
     }
 
     fn scan(&self) -> Result<()> {
@@ -889,10 +1165,10 @@ impl<'a, 'b> Router<'a, 'b> {
     /// The value of a formula over whole columns when everything it needs is part of the scan
     /// all formulas share, and only arithmetic is left; `None` otherwise.
     fn batched(&self, formula: &str, slot: u32, at: Option<&CellRef>) -> Result<Option<CellValue>> {
-        let Ok(ast) = parse_cell(formula, None) else { return Ok(None) };
+        let Ok(known) = parsed(formula) else { return Ok(None) };
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
         self.shared_only.set(true);
-        let out = self.reduce(&f, &ast, &Around::default());
+        let out = self.reduce(&f, &known.ast, &Around::default());
         self.shared_only.set(false);
         match out {
             Err(Stop::Fail(e)) => Err(e),
@@ -945,9 +1221,9 @@ impl<'a, 'b> Router<'a, 'b> {
     }
 
     fn run(&self, formula: &str, slot: u32, at: Option<&CellRef>) -> Step<(CellValue, Inputs)> {
-        let ast = parse_cell(formula, None).map_err(|error| Stop::Refuse(Refusal { error, large: false }))?;
+        let known = parsed(formula).map_err(|error| Stop::Refuse(Refusal { error, large: false }))?;
         let f = Formula { chars: formula.chars().collect(), slot, at, points: Default::default(), blocks: Default::default(), cells: Cell::new(0) };
-        let out = self.reduce(&f, &ast, &Around::default())?;
+        let out = self.reduce(&f, &known.ast, &Around::default())?;
         if let Some(v) = out.value {
             return Ok((v, Inputs::default()));
         }
@@ -1832,8 +2108,8 @@ impl<'a, 'b> Router<'a, 'b> {
         Ok(ColumnSql { x, error, ty })
     }
 
-    /// The sort order (`None` for the stored order), the filters and a digest of a source's
-    /// view.
+    /// The sort order, the filters and the rows of a source's view, decided once: keys name the
+    /// rows that are read, so both must go by the same.
     fn view(&self, s: &Source) -> Result<Rc<ViewSql>> {
         let key = (s.table.clone(), s.all);
         if let Some(v) = self.views.borrow().get(&key) {
@@ -1845,31 +2121,40 @@ impl<'a, 'b> Router<'a, 'b> {
     }
 
     fn read_view(&self, s: &Source) -> Result<ViewSql> {
-        let Some(t) = self.places.tables.iter().find(|t| t.table == s.table && !s.all) else { return Ok((vec![], vec![], String::new())) };
-        if t.view.is_identity() {
-            return Ok((vec![], vec![], String::new()));
-        }
+        let Some(t) = self.places.tables.iter().find(|t| t.table == s.table && !s.all && !t.view.is_identity()) else {
+            return Ok(ViewSql { order: vec![], filters: vec![], rows: Default::default(), shown: None });
+        };
         let columns = self.db.columns(&s.table)?;
         let mut filters = Vec::new();
-        for f in &t.view.filters {
+        for (f, day_first) in t.view.filters.iter().zip(&t.days_first) {
             let c = columns.iter().find(|c| c.name == f.column).ok_or_else(|| anyhow!("unknown column {:?}", f.column))?;
-            filters.push(filter_sql(c, f)?);
+            filters.push(condition_sql(c, f, *day_first)?);
         }
         let order = t.view.sort.iter().map(|k| format!("{} {} NULLS LAST", ident(&k.column), if k.desc { "DESC" } else { "ASC" })).collect();
-        Ok((order, filters, serde_json::to_string(&(&t.view.sort, &t.view.filters))?))
+        let mut digest = serde_json::to_string(&(&t.view.sort, &t.view.filters, &t.days_first))?;
+        let grid = self.shown_order(t)?;
+        let other = grid.as_ref().filter(|(.., same)| !same).map(|(p, ..)| p.name.clone());
+        if let Some(name) = &other {
+            digest.push_str(&format!("|{name}"));
+        }
+        let rows = Rows { digest, sort: t.view.sort.clone(), filters: t.view.filters.clone(), days_first: t.days_first.clone(), shown: other };
+        Ok(ViewSql { order, filters, rows: Arc::new(rows), shown: grid.map(|(p, n, _)| (p, n)) })
     }
 
     /// The Table's shown order as already built for the grid, when it is current and this
-    /// connection can see it.
-    fn shown_order(&self, table: &str) -> Result<Option<(std::sync::Arc<Scratch>, u64)>> {
-        let Some(t) = self.places.tables.iter().find(|t| t.table == table) else { return Ok(None) };
-        let entry = self.db.shared.table_view(table);
-        let Some(m) = entry.mat.try_lock().ok().and_then(|m| m.clone()) else { return Ok(None) };
-        let gen = storage::table_meta(self.db.conn, table)?.gen;
+    /// connection can see it: its rows, how many, and whether they are the ones the filters
+    /// and sort give now.
+    fn shown_order(&self, t: &PlacedTable) -> Result<Option<(Arc<Scratch>, u64, bool)>> {
+        let entry = self.db.shared.table_view(&t.table);
+        let Some(m) = entry.try_slot().and_then(|m| m.clone()) else { return Ok(None) };
+        let gen = storage::table_meta(self.db.conn, &t.table)?.gen;
         match &m.perm {
-            Some(p) if m.gen == gen && m.spec == t.view && self.db.scratch_visible(p)? => {
+            Some(p) if m.gen == gen && m.spec == t.view && m.days_first == t.days_first && self.db.scratch_visible(p)? => {
                 self.db.keep.borrow_mut().push(p.clone());
-                Ok(Some((p.clone(), m.row_count)))
+                // Revision 0 is a table this very change is writing.
+                let now = storage::data_revisions(self.db.conn)?.get(&t.table).copied().filter(|r| *r > 0);
+                let same = now == Some(m.rows_at.load(Ordering::SeqCst)) || self.still.borrow().as_ref().is_some_and(|s| s.holds(&m));
+                Ok(Some((p.clone(), m.row_count, same)))
             }
             _ => Ok(None),
         }
@@ -1880,7 +2165,7 @@ impl<'a, 'b> Router<'a, 'b> {
     fn source_sql(&self, s: &Source, positions: bool) -> Result<String> {
         let base = &self.info(&s.table)?.base;
         let view = self.view(s)?;
-        let (order, filters) = (&view.0, &view.1);
+        let (order, filters) = (&view.order, &view.filters);
         let bounded = s.start > 0 || s.end.is_some();
         if order.is_empty() && filters.is_empty() {
             let total = self.db.count_rows(&s.table)?;
@@ -1894,7 +2179,7 @@ impl<'a, 'b> Router<'a, 'b> {
             Some(e) => format!("{c} >= {} AND {c} < {e}", s.start),
             None => format!("{c} >= {}", s.start),
         };
-        if let Some((p, _)) = self.shown_order(&s.table)? {
+        if let Some((p, _)) = &view.shown {
             return Ok(format!("SELECT b.* EXCLUDE ({ORD}), p._rf_pos AS {ORD} FROM ({base}) b JOIN {} p USING ({ID}) WHERE {}", p.qualified(), bounds("p._rf_pos")));
         }
         let kept = if filters.is_empty() { base.clone() } else { format!("SELECT * FROM ({base}) WHERE {}", filters.join(" AND ")) };
@@ -1911,11 +2196,11 @@ impl<'a, 'b> Router<'a, 'b> {
             return Ok(*n);
         }
         let view = self.view(s)?;
-        let filters = &view.1;
+        let filters = &view.filters;
         let total = if filters.is_empty() {
             self.db.count_rows(&s.table)?
-        } else if let Some((_, n)) = self.shown_order(&s.table)? {
-            n
+        } else if let Some((_, n)) = &view.shown {
+            *n
         } else {
             self.scan()?;
             let base = &self.info(&s.table)?.base;
@@ -1946,7 +2231,11 @@ impl<'a, 'b> Router<'a, 'b> {
                 g
             }
         };
-        Ok(format!("{s:?}|{gen}|{}|{rest}", self.view(s)?.2))
+        Ok(format!("{s:?}|{gen}|{}|{rest}", self.view(s)?.rows.digest))
+    }
+
+    fn ask_key(&self, s: &Source, positions: bool, ask: &Ask) -> Result<String> {
+        self.cache_key(s, &format!("{positions}|{}|{}|{}", ask.num, ask.text, ask.error))
     }
 
     fn cached(&self, table: &str, key: &str) -> Result<Option<Found>> {
@@ -1955,9 +2244,10 @@ impl<'a, 'b> Router<'a, 'b> {
         Ok(self.db.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).get(key, revisions))
     }
 
-    fn keep(&self, table: &str, key: String, found: Found, what: What) -> Result<()> {
-        if let Some(revisions) = self.info(table)?.revisions.clone() {
-            self.db.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).put(key.clone(), Kept { revisions, found: found.clone(), what });
+    fn keep(&self, s: &Source, key: String, found: Found, what: What) -> Result<()> {
+        if let Some(revisions) = self.info(&s.table)?.revisions.clone() {
+            let rows = self.view(s)?.rows.clone();
+            self.db.shared.routed.lock().unwrap_or_else(|e| e.into_inner()).put(key.clone(), Kept { revisions, peak: found.num.unwrap_or(0.0).abs(), low: 0.0, found: found.clone(), what, rows });
         }
         self.memo.borrow_mut().insert(key, found);
         Ok(())
@@ -1967,8 +2257,8 @@ impl<'a, 'b> Router<'a, 'b> {
     /// position asked for with `positions` comes back counted from 0.
     fn get(&self, s: &Source, positions: bool, ask: Ask) -> Result<Option<Found>> {
         // The stored order needs no numbering, so everything can share one scan.
-        let positions = positions && !self.view(s)?.2.is_empty();
-        let key = self.cache_key(s, &format!("{positions}|{}|{}|{}", ask.num, ask.text, ask.error))?;
+        let positions = positions && !self.view(s)?.rows.digest.is_empty();
+        let key = self.ask_key(s, positions, &ask)?;
         let have = match self.memo.borrow().get(&key).cloned() { Some(f) => Some(f), None => self.cached(&s.table, &key)? };
         let found = match have {
             Some(f) => f,
@@ -1993,7 +2283,7 @@ impl<'a, 'b> Router<'a, 'b> {
             (0..asks.len()).map(|i| Ok(Found { num: r.get(i * 3)?, text: r.get(i * 3 + 1)?, error: r.get(i * 3 + 2)? })).collect()
         })?;
         let view = self.view(s)?;
-        let (order, filters) = (&view.0, &view.1);
+        let (order, filters) = (&view.order, &view.filters);
         for (a, f) in asks.iter().zip(&mut found) {
             // In a Table shown in its stored order `_rf_ord` is a key, not a position.
             if order.is_empty() && filters.is_empty() && a.position {
@@ -2002,8 +2292,8 @@ impl<'a, 'b> Router<'a, 'b> {
                     f.num = Some(before as f64);
                 }
             }
-            let key = self.cache_key(s, &format!("{positions}|{}|{}|{}", a.num, a.text, a.error))?;
-            self.keep(&s.table, key, f.clone(), What::Ask(s.clone(), a.clone()))?;
+            let key = self.ask_key(s, positions, a)?;
+            self.keep(s, key, f.clone(), What::Ask(s.clone(), a.clone()))?;
         }
         Ok(())
     }
@@ -2030,7 +2320,7 @@ impl<'a, 'b> Router<'a, 'b> {
         let positions: BTreeSet<u64> = cells.iter().map(|(p, _)| *p).collect();
         let columns: Vec<String> = cells.iter().map(|(_, c)| c.clone()).collect::<BTreeSet<_>>().into_iter().collect();
         let view = self.view(s)?;
-        let (order, filters) = (&view.0, &view.1);
+        let (order, filters) = (&view.order, &view.filters);
         if !(order.is_empty() && filters.is_empty()) {
             self.scan()?;
         }
@@ -2071,7 +2361,7 @@ impl<'a, 'b> Router<'a, 'b> {
         }
         for (p, c) in cells {
             let key = self.cache_key(s, &format!("{p}|{c}"))?;
-            self.keep(&s.table, key, found.get(&(*p, c.clone())).cloned().unwrap_or_default(), What::Cell(s.clone(), c.clone()))?;
+            self.keep(s, key, found.get(&(*p, c.clone())).cloned().unwrap_or_default(), What::Cell(s.clone(), c.clone()))?;
         }
         Ok(())
     }
@@ -2180,6 +2470,15 @@ fn as_cell(x: &str, sql_type: &str) -> (String, Ty) {
         return (format!("(epoch({x}) / 86400.0 + 25569)"), Ty::Number);
     }
     (format!("CAST({x} AS VARCHAR)"), Ty::Text)
+}
+
+/// Whether no value of a column adds a fraction to a total.
+fn holds_whole(sql_type: &str) -> bool {
+    match column_type(sql_type) {
+        Some(Ty::Number) => sql_type.to_ascii_uppercase().contains("INT"),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Whether a cell counts as filled. Empty text shows nothing in the grid, so by address it

@@ -210,7 +210,9 @@ pub struct Presentation {
 /// Whether a Table's column shows its dates with the day before the month: its language does.
 pub(crate) fn shows_day_first(conn: &duckdb::Connection, table: &str, column: &str) -> Result<bool> {
     let all: BTreeMap<String, Presentation> = read_meta(conn, PRESENTATIONS)?;
-    Ok(all.get(table).and_then(|p| p.formats.get(column)).is_some_and(|f| {
+    // A report may name the Table in other letters than it was made with.
+    let look = all.iter().find(|(name, _)| name.eq_ignore_ascii_case(table)).map(|(_, p)| p);
+    Ok(look.and_then(|p| p.formats.get(column)).is_some_and(|f| {
         matches!(f.kind, DisplayKind::Date | DisplayKind::Datetime) && ["en-GB", "de-DE", "fr-FR", "hi-IN"].contains(&f.locale.as_str())
     }))
 }

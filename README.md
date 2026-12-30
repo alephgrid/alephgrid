@@ -84,6 +84,7 @@ One command, on macOS and Linux (on Windows, use Docker or WSL). Nothing to buil
 
 ```sh
 npx alephgrid        # or: uvx alephgrid
+brew install alephgrid/tap/alephgrid   # Homebrew, then run: alephgrid
 ```
 
 It opens http://127.0.0.1:7878. Choose **Sample: US flights** for 10 million rows to try. With Docker:
@@ -123,7 +124,8 @@ More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## What works today
 
-- **Big tables:** scroll, sort, filter with counts, find and edit. Used with 20 million rows on a laptop with 8 GB of memory.
+- **Big tables:** scroll, sort, filter with counts, find and edit. Measured at 100 million rows on a 16 GB machine and at
+  1 billion rows on a 128 GB server: a page of rows shows in under 0.1 s at every size. [All numbers and limits](https://alephgrid.dev/performance/).
 - **Sheets:** formats, charts, merged cells, frozen panes, comments, XLSX and ODS in and out.
 - **Formulas:** 561 functions, checked by [2,510 test cases](docs/FORMULA_SCOREBOARD.md), and [your own](docs/FUNCTIONS.md) in formulas, SQL or Python.
 - **Analysis:** summaries, pivots and charts without SQL, and a SQL workspace when you want one.

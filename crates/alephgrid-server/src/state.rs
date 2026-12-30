@@ -207,6 +207,8 @@ pub struct WorkbookHandle {
     fn_job: Mutex<FnJob>,
     /// Sheet cells whose results are out of date, with their tickets (see `calculate.rs`).
     pub(crate) waiting: tokio::sync::watch::Sender<Vec<(u32, u64)>>,
+    /// A replacement of outdated grids is queued or runs (see `calculate.rs`).
+    pub(crate) replacing: AtomicBool,
     /// Whether any session has connected to this allocation.
     had_session: AtomicBool,
     last_activity_ms: AtomicU64,
@@ -338,6 +340,7 @@ impl WorkbookHandle {
             functions,
             fn_job: Mutex::new(FnJob::default()),
             waiting: tokio::sync::watch::channel(Vec::new()).0,
+            replacing: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             last_activity_ms: AtomicU64::new(alephgrid_core::storage::now_ms()),
             events,
@@ -761,16 +764,20 @@ impl WorkbookHandle {
             match work {
                 Work::Write(f) => h.with_engine(f),
                 Work::Read(f) => {
-                    let mut overtaken = Vec::new();
+                    let (mut overtaken, mut outdated) = (Vec::new(), false);
                     let out = h.with_reader_slot(slot, |r| {
                         let out = f(r);
                         overtaken = r.shared().take_overtaken();
+                        outdated = r.shared().grids_are_outdated();
                         out
                     });
                     // Results this read built that a change overtook meanwhile: that change
                     // did not see them, so nobody else recalculates them.
                     if !overtaken.is_empty() {
                         h.recalculate_later(overtaken, 0, h.job_timeout.get().copied().unwrap_or(DEFAULT_JOB_TIMEOUT));
+                    }
+                    if outdated {
+                        h.replace_grids_later();
                     }
                     out
                 }

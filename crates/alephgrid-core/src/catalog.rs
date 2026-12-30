@@ -17,7 +17,7 @@
 //! is a binary search over chunk counts plus one `LIMIT 1 OFFSET k` query inside one
 //! chunk. Inserts and deletes update chunk counts; nothing renumbers the table.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -70,9 +70,19 @@ pub struct Shared {
     /// sheet change that may still be taken back.
     sheets_base: AtomicU64,
     sheets_settled: Condvar,
+    /// The revision that last changed each Table's data since the workbook was opened.
+    data_at: Mutex<HashMap<String, u64>>,
+    /// The sorted or filtered Tables whose shown rows formulas in use read, as of the last
+    /// change; `None` while one is being made.
+    rows_read: Mutex<Option<RowsRead>>,
+    /// Tables whose grid waits for [`crate::Workbook::replace_grids`].
+    pub(crate) outdated: Mutex<BTreeSet<String>>,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
+
+/// Tables by name, each with the generation and the view that say which rows are shown.
+pub(crate) type RowsRead = HashMap<String, (i64, ViewSpec)>;
 
 /// Marks the writer's transaction open for [`Shared::committed_sheets`]; dropping it (after
 /// the commit, or after the rollback has reloaded the model) lets waiting readers go on.
@@ -162,9 +172,59 @@ pub struct ViewEntry {
     /// snapshot of each use; only the table's name in `spec` is used.
     pub(crate) of_table: bool,
     pub(crate) spec: Mutex<ViewSpec>,
-    /// Built on demand, rebuilt when stale or expired. Locked while building.
-    pub(crate) mat: Mutex<Option<Arc<Materialized>>>,
+    /// Built on demand, rebuilt when stale or expired. Locked while building. Others get at it
+    /// through [`Slot`], which changes it only with [`Slot::put`].
+    mat: Mutex<Option<Arc<Materialized>>>,
+    /// What is in `mat`, for a change, which must not wait for a build. Locked for a moment only,
+    /// and no other lock is taken meanwhile; `mat` may be held by the one who takes it.
+    known: Mutex<Known>,
     last_used_ms: AtomicU64,
+}
+
+/// The rows of a view, locked: to read, and to replace with [`Slot::put`].
+pub(crate) struct Slot<'a> {
+    entry: &'a ViewEntry,
+    rows: MutexGuard<'a, Option<Arc<Materialized>>>,
+}
+
+impl std::ops::Deref for Slot<'_> {
+    type Target = Option<Arc<Materialized>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+#[derive(Default)]
+struct Known {
+    rows: Option<Arc<Materialized>>,
+    /// The latest changes in a row that left rows where they are. Rows read before them and put
+    /// in place after them hold for the data after them too.
+    still: Option<Still>,
+}
+
+/// Changes of cells of one Table that kept its records: rows sorted and filtered by other columns
+/// are the same, in the same order, at each data revision of the Table in `from..=to`.
+#[derive(Debug, Clone)]
+pub(crate) struct Still {
+    pub table: String,
+    pub gen: i64,
+    pub from: u64,
+    pub to: u64,
+    /// In lower case: the columns set, and those calculated from them.
+    pub columns: BTreeSet<String>,
+}
+
+impl Still {
+    /// Whether `m` holds the rows, in the order, that its filters and sort give at `to`.
+    pub(crate) fn holds(&self, m: &Materialized) -> bool {
+        let mut goes_by = m.spec.sort.iter().map(|k| &k.column).chain(m.spec.filters.iter().map(|f| &f.column));
+        m.perm.is_some()
+            && m.gen == self.gen
+            && m.spec.table == self.table
+            && (self.from.max(1)..=self.to).contains(&m.rows_at.load(Ordering::SeqCst))
+            && !goes_by.any(|c| self.columns.contains(&c.to_lowercase()))
+    }
 }
 
 /// A view as of one table generation.
@@ -172,6 +232,9 @@ pub struct Materialized {
     pub gen: i64,
     /// Spec the materialization was built for; a spec change makes it stale too.
     pub spec: ViewSpec,
+    /// Which of its filters were read day first (`reads::days_first`); another reading makes it
+    /// stale too.
+    pub(crate) days_first: Vec<bool>,
     /// The columns shown, in display order.
     pub columns: Vec<Column>,
     pub row_count: u64,
@@ -180,6 +243,13 @@ pub struct Materialized {
     /// The stored formula results the permutation was built from; its pages read them too,
     /// so order and values agree (flagged when stale).
     pub results: Option<Arc<crate::results::StoredResults>>,
+    /// The Table's data revision at which `perm` holds the rows, in the order, that its filters
+    /// and sort give. Later the two can differ: a row edited out of a filter stays shown. 0 when
+    /// that is not known.
+    pub(crate) rows_at: AtomicU64,
+    /// The revision of the workbook whose data `perm` was built from; 0 when it was built from
+    /// calculated results that were out of date.
+    pub(crate) built_at: u64,
 }
 
 /// A scratch table, dropped (by [`Shared::sweep`]) when its last reference goes.
@@ -231,6 +301,9 @@ impl Shared {
             checked_formulas: Mutex::new(Default::default()),
             sheets_base: AtomicU64::new(NO_TRANSACTION),
             sheets_settled: Condvar::new(),
+            data_at: Mutex::default(),
+            rows_read: Mutex::new(Some(Default::default())),
+            outdated: Mutex::default(),
         }
     }
 
@@ -286,6 +359,7 @@ impl Shared {
             of_table: false,
             spec: Mutex::new(spec),
             mat: Mutex::new(None),
+            known: Mutex::default(),
             last_used_ms: AtomicU64::new(storage::now_ms()),
         });
         c.views.insert(id, entry.clone());
@@ -307,6 +381,7 @@ impl Shared {
             of_table: true,
             spec: Mutex::new(ViewSpec { table: table.to_string(), ..Default::default() }),
             mat: Mutex::new(None),
+            known: Mutex::default(),
             last_used_ms: AtomicU64::new(storage::now_ms()),
         });
         c.views.insert(id, entry.clone());
@@ -332,15 +407,54 @@ impl Shared {
         self.catalog().views.values().cloned().collect()
     }
 
+    /// Revision `revision` changed the data of `tables`. Said before it commits: too early keeps
+    /// rows a little longer (see [`Shared::expire_views`]), too late could drop them.
+    pub(crate) fn data_changed(&self, tables: impl Iterator<Item = String>, revision: u64) {
+        self.data_at.lock().unwrap_or_else(|e| e.into_inner()).extend(tables.map(|t| (t, revision)));
+    }
+
+    pub(crate) fn set_rows_read(&self, tables: Option<RowsRead>) {
+        *self.rows_read.lock().unwrap_or_else(|e| e.into_inner()) = tables;
+    }
+
+    /// Whether a formula in use reads the rows shown as `m` has them. They cannot be shown again
+    /// once the Table or its view has changed.
+    pub(crate) fn rows_are_read(&self, m: &Materialized) -> bool {
+        let read = self.rows_read.lock().unwrap_or_else(|e| e.into_inner());
+        read.as_ref().is_none_or(|r| r.get(&m.spec.table).is_some_and(|(gen, view)| *gen == m.gen && *view == m.spec))
+    }
+
+    /// Whether the grid of a Table was built from calculated results that newer ones replaced,
+    /// and formulas read its rows. Whoever runs reads must ask after each one, and have the
+    /// writer call [`crate::Workbook::replace_grids`]: nothing else builds those rows again.
+    pub fn grids_are_outdated(&self) -> bool {
+        !self.outdated.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether the rows built for a Table's own view may be others than its filters and sort
+    /// give now.
+    fn may_differ(&self, m: &Materialized) -> bool {
+        match m.rows_at.load(Ordering::SeqCst) {
+            // By a calculated column, which can change with other Tables.
+            0 => true,
+            at => self.data_at.lock().unwrap_or_else(|e| e.into_inner()).get(&m.spec.table).is_some_and(|r| *r > at),
+        }
+    }
+
     /// Drop the materializations of views not used for `idle_ms`; they are rebuilt from
-    /// their spec on next use. Returns how many were dropped.
+    /// their spec on next use. Returns how many were dropped. A Table's own view stays while
+    /// a formula on a sheet reads the rows it shows and building it again could show others:
+    /// nothing would tell the formula.
     pub fn expire_views(&self, idle_ms: u64) -> usize {
         let now = storage::now_ms();
         let mut n = 0;
         for v in self.views() {
             if now.saturating_sub(v.last_used_ms.load(Ordering::Relaxed)) >= idle_ms {
-                if let Ok(mut m) = v.mat.try_lock() {
-                    if m.take().is_some() {
+                if let Some(mut m) = v.try_slot() {
+                    if v.of_table && m.as_ref().is_some_and(|m| m.perm.is_some() && self.rows_are_read(m) && self.may_differ(m)) {
+                        continue;
+                    }
+                    if m.put(None).is_some() {
                         n += 1;
                     }
                 }
@@ -390,6 +504,59 @@ impl Shared {
 impl ViewEntry {
     pub fn spec(&self) -> ViewSpec {
         self.spec.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
+        self.known.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The rows in place now. While others are being built these are still the ones before.
+    pub(crate) fn rows(&self) -> Option<Arc<Materialized>> {
+        self.known().rows.clone()
+    }
+
+    /// Lock the rows. Waits while others are being built.
+    pub(crate) fn slot(&self) -> Slot<'_> {
+        Slot { entry: self, rows: self.mat.lock().unwrap_or_else(|e| e.into_inner()) }
+    }
+
+    /// Lock the rows, unless someone else has.
+    pub(crate) fn try_slot(&self) -> Option<Slot<'_>> {
+        Some(Slot { entry: self, rows: self.mat.try_lock().ok()? })
+    }
+
+    /// A change that left rows alone was committed: note it for the rows in place, and for those
+    /// that are being built from the data before it.
+    pub(crate) fn stayed(&self, mut s: Still) {
+        let mut known = self.known();
+        if let Some(m) = known.rows.as_ref().filter(|m| s.holds(m)) {
+            m.rows_at.store(s.to, Ordering::SeqCst);
+        }
+        if let Some(before) = known.still.take().filter(|b| b.gen == s.gen && b.table == s.table && b.to == s.from) {
+            s.from = before.from;
+            s.columns.extend(before.columns);
+        }
+        known.still = Some(s);
+    }
+}
+
+impl Slot<'_> {
+    /// Put rows in place, or none. Gives the ones before.
+    pub(crate) fn put(&mut self, rows: Option<Arc<Materialized>>) -> Option<Arc<Materialized>> {
+        let mut known = self.entry.known();
+        if let (Some(m), Some(s)) = (&rows, &known.still) {
+            if s.holds(m) {
+                m.rows_at.store(s.to, Ordering::SeqCst);
+            }
+        }
+        known.rows = rows.clone();
+        std::mem::replace(&mut *self.rows, rows)
+    }
+
+    /// Rows are about to be read, from the data as it is now or later: what earlier changes left
+    /// alone says nothing about them.
+    pub(crate) fn reads_anew(&mut self) {
+        self.entry.known().still = None;
     }
 }
 

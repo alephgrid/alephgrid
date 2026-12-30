@@ -18,7 +18,7 @@ app = "grid-example"
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/alephgrid/alephgrid:0.5.1"
+  image = "ghcr.io/alephgrid/alephgrid:0.6.0"
 
 [env]
   ALEPHGRID_AUTH = "accounts"

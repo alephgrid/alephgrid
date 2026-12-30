@@ -1,0 +1,27 @@
+{
+  "name": "alephgrid",
+  "version": "0.1.0",
+  "description": "Work in Alephgrid workbooks: open big tables, analyse them, and make changes a person can undo or approve. Connects your own Alephgrid and its public documentation, and adds a skill.",
+  "author": {
+    "name": "Alephgrid",
+    "url": "https://alephgrid.dev"
+  },
+  "homepage": "https://alephgrid.dev/docs/agents-mcp/",
+  "repository": "https://github.com/alephgrid/alephgrid",
+  "license": "Apache-2.0",
+  "keywords": ["spreadsheet", "mcp", "csv", "parquet", "xlsx", "data"],
+  "userConfig": {
+    "url": {
+      "type": "string",
+      "title": "Alephgrid address",
+      "description": "Where your Alephgrid runs, without /mcp and without a slash at the end.",
+      "default": "http://127.0.0.1:7878"
+    },
+    "agent_key": {
+      "type": "string",
+      "title": "Agent key",
+      "description": "In Alephgrid, open a workbook, choose Connect agent, then Create key. The key starts with agc_ and is shown once. Leave this empty if you have no key yet.",
+      "sensitive": true
+    }
+  }
+}

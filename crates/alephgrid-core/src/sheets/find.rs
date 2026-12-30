@@ -65,13 +65,26 @@ impl Finder<'_> {
         if s.whole { c == t } else { c.contains(&t) }
     }
 
-    /// What a matching cell would hold after a replacement; `None` when it stays as it is.
-    fn changed(&self, input: &str, with: &str) -> Option<String> {
-        // A formula is changed only when formulas were searched; otherwise its value is.
-        if input.starts_with('=') && !self.search.formulas {
-            return None;
+    /// What a matching cell would hold after a replacement, and whether it is entered with the
+    /// quote mark of text; `None` when it stays as it is.
+    fn changed(&self, hit: &Hit, with: &str) -> Option<(String, bool)> {
+        let next = self.replace(&hit.text, with);
+        match hit.holds {
+            // A formula is changed only when formulas were searched; otherwise its value is.
+            Holds::Other if hit.text.starts_with('=') && !self.search.formulas => None,
+            Holds::Other => Some((next, false)).filter(|(next, _)| *next != hit.text),
+            Holds::Text { marked } => {
+                let marked = marked || next.starts_with(['=', '\'']);
+                Some((next, marked)).filter(|(next, _)| *next != hit.text)
+            }
+            // The mark goes when it is replaced together with the text after it.
+            Holds::Marked => {
+                let before = format!("'{}", hit.text);
+                let input = self.replace(&before, with);
+                let marked = input.starts_with('\'') && input != next;
+                Some((next, marked)).filter(|(next, marked)| *next != if *marked { &hit.text } else { &before }.as_str())
+            }
         }
-        Some(self.replace(input, with)).filter(|next| next != input)
     }
 
     /// The cell's text with what was found replaced.
@@ -163,11 +176,24 @@ fn cut(text: String) -> String {
     }
 }
 
+/// What a replacement in a cell is written as.
+#[derive(Clone, Copy, PartialEq)]
+enum Holds {
+    /// The cell has the format Text and holds a text: the result is text. `marked`: with a quote mark.
+    Text { marked: bool },
+    /// Another format, and a text with the quote mark that keeps it one.
+    Marked,
+    /// The result is entered as a person would type it.
+    Other,
+}
+
 /// A cell that matches a search.
 struct Hit {
     row: u32,
     column: u32,
-    /// What a replacement changes: the text of the editor, or what a date shows.
+    holds: Holds,
+    /// What a replacement changes: the text that the cell holds, without its quote mark; what a
+    /// date shows; else the text of the editor.
     text: String,
     /// The cell holds a date or time.
     date: bool,
@@ -217,14 +243,28 @@ impl Sheets {
         let ws = m.get_model().workbook.worksheet(index).map_err(|e| anyhow!(e))?;
         let mut out = Vec::new();
         for (row, col, cell) in ws.sheet_data.cells() {
-            let input = self.seen_content(index, row, col);
             let shown = m.get_formatted_cell_value(index, row, col).unwrap_or_default();
-            let probe = if search.formulas { &input } else { &shown };
-            if finder.hits(probe) {
+            if !search.formulas && !finder.hits(&shown) {
+                continue;
+            }
+            let mut input = self.seen_content(index, row, col);
+            let mut holds = Holds::Other;
+            if cell.get_formula().is_none() {
+                if let super::whatif::Held::Text(text) = self.held(index, (row - 1) as u32, (col - 1) as u32)? {
+                    let style = m.get_cell_style(index, row, col).map_err(|e| anyhow!(e))?;
+                    if style.num_fmt == super::TEXT_FORMAT {
+                        (holds, input) = (Holds::Text { marked: style.quote_prefix }, text);
+                    } else if style.quote_prefix && (!search.whole || search.regex) && (!search.formulas || finder.hits(&text) || !finder.hits(&input)) {
+                        // (Where formulas are searched, the mark itself can be what is looked for.)
+                        (holds, input) = (Holds::Marked, text);
+                    }
+                }
+            }
+            if !search.formulas || finder.hits(&input) {
                 // A date is searched as it is shown, so its shown text is what is replaced.
                 let date = matches!(*cell, ironcalc::base::types::Cell::NumberCell { .. })
                     && ironcalc::base::formatter::lexer::is_likely_date_number_format(&m.get_cell_style(index, row, col).map_err(|e| anyhow!(e))?.num_fmt);
-                out.push(Hit { row: (row - 1) as u32, column: (col - 1) as u32, text: if date && !search.formulas { shown } else { input }, date });
+                out.push(Hit { row: (row - 1) as u32, column: (col - 1) as u32, holds, text: if date && !search.formulas { shown } else { input }, date });
             }
         }
         out.sort_by_key(|h| (h.row, h.column));
@@ -244,7 +284,13 @@ impl Sheets {
     /// it when that is known without entering it. A part of a date or time that is replaced gives
     /// another one, entered as its number, and only when the cell then shows exactly `after`;
     /// `None` leaves the cell as it is. A whole cell is entered as a person would type it.
-    fn entered(&self, index: u32, hit: &Hit, after: String, search: &SheetSearch) -> Result<Option<(String, Option<String>)>> {
+    fn entered(&self, index: u32, hit: &Hit, (after, marked): (String, bool), search: &SheetSearch) -> Result<Option<(String, Option<String>)>> {
+        if hit.holds != Holds::Other {
+            let value = if marked && !after.is_empty() { format!("'{after}") } else { after.clone() };
+            let input = SheetInput { row: hit.row, column: hit.column, value, base: None };
+            // (Text in a cell with the format Text stays text; no other cell is changed by this.)
+            return Ok(Some((self.kept_as_text(index, &[input]).into_owned().remove(0).value, Some(after))));
+        }
         if !hit.date {
             return Ok(Some((after.clone(), Some(after))));
         }
@@ -281,7 +327,7 @@ impl Sheets {
         for s in self.list().into_iter().filter(|s| index.is_none_or(|i| i == s.index)) {
             for hit in self.matches_in(s.index, search, area)? {
                 out.matches += 1;
-                match finder.changed(&hit.text, replacement) {
+                match finder.changed(&hit, replacement) {
                     Some(after) => {
                         let Some((value, after)) = self.entered(s.index, &hit, after, search)? else { continue };
                         out.cells += 1;
@@ -303,7 +349,7 @@ impl Sheets {
                             out.sample.push(SheetReplaced { sheet: s.name.clone(), row: hit.row, column: hit.column, before: cut(hit.text), after: cut(after) });
                         }
                     }
-                    None if hit.text.starts_with('=') && !search.formulas => out.formulas += 1,
+                    None if hit.holds == Holds::Other && hit.text.starts_with('=') && !search.formulas => out.formulas += 1,
                     None => {}
                 }
             }
@@ -355,7 +401,7 @@ impl Sheets {
         let finder = search.finder()?;
         let mut inputs = Vec::new();
         for hit in all {
-            if let Some(next) = finder.changed(&hit.text, replacement) {
+            if let Some(next) = finder.changed(&hit, replacement) {
                 if let Some((value, _)) = self.entered(index, &hit, next, search)? {
                     inputs.push(SheetInput { row: hit.row, column: hit.column, value, base: None });
                 }
