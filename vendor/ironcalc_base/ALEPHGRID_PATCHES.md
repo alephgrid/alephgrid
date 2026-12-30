@@ -431,8 +431,11 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 - `user_model/common.rs`, `user_model/links.rs`: a typed input over a cell that a formula fills records an empty
   cell with the format of that cell, as deleting rows does. It recorded no cell, and undo would lose the format.
   The shape of the stored steps is the same.
+- `user_model/steps.rs`: the steps that 0.6.0 stored say "no cell" there. `replay_step` notes the style of each cell
+  that such an undo removes. When a formula fills the cell again, the style goes back on it, or the step before
+  would be refused. The same while a formula waits, in manual calculation. An empty cell stays without a format.
 
-Regression: alephgrid-core `tests::steps`.
+Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
 ## The engine's own suite (25 December 2026)
 

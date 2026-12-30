@@ -611,3 +611,94 @@ fn undo_of_a_paste_restores_each_format() {
         t.wb.undo_step(None, false).unwrap();
     }
 }
+
+/// `=SEQUENCE(3)` in A1 and a bold A2, which the formula fills.
+fn with_a_bold_filled_cell() -> TempWb {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "=SEQUENCE(3)")]).unwrap();
+    t.wb.with_sheets(|s| s.set_style(0, cell_area(1, 0, 1, 1), &crate::sheets::StylePatch { b: Some(true), ..Default::default() })).unwrap();
+    t
+}
+
+/// What A2 shows, and whether it is bold.
+fn a2(wb: &Workbook) -> (String, bool) {
+    (cell_text(wb, 0, 1, 0).unwrap_or_default(), wb.sheets().cell_style(0, 1, 0).unwrap().b)
+}
+
+/// The diffs and the marks of the latest step, in hex.
+fn last_step(wb: &Workbook) -> [String; 2] {
+    let row = wb.raw_query("SELECT hex(cells), hex(marks) FROM _rf_steps ORDER BY step DESC LIMIT 1").unwrap().remove(0);
+    [0, 1].map(|i| match &row[i] {
+        duckdb::types::Value::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    })
+}
+
+/// The step that the code of 0.6.0 stored for `hello` typed in A2: it says that there was no cell.
+const HELLO_0_6_0: [&str; 2] = ["17000000000000000101000400040204010568656C6C6F0001040101040100", "29A98EA5E2A34500"];
+
+#[test]
+fn a_step_of_0_6_0_over_a_filled_cell_keeps_its_format_when_undone() {
+    let mut t = with_a_bold_filled_cell();
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 0, "hello")]).unwrap();
+    let [cells, marks] = HELLO_0_6_0;
+    t.wb.conn.execute_batch(&format!("UPDATE _rf_steps SET cells = unhex('{cells}'), marks = unhex('{marks}') WHERE step = (SELECT max(step) FROM _rf_steps)")).unwrap();
+    t.reopen();
+    assert_eq!(a2(&t.wb), ("hello".into(), true));
+    for _ in 0..2 {
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(a2(&t.wb), ("2".into(), true));
+        // The steps before are not out of reach.
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(a2(&t.wb), ("2".into(), false));
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(a2(&t.wb), (String::new(), false));
+        for after in [("2", false), ("2", true), ("hello", true)] {
+            t.wb.undo_step(None, true).unwrap();
+            assert_eq!(a2(&t.wb), (after.0.into(), after.1));
+        }
+    }
+}
+
+/// The same while formulas wait for the person: undo leaves `#SPILL!` in A1, and A2 is empty.
+#[test]
+fn a_step_of_0_6_0_over_a_filled_cell_keeps_its_format_when_formulas_wait() {
+    let mut t = with_a_bold_filled_cell();
+    t.wb.set_calculation(crate::CalculationOptions { manual: true, ..Default::default() }).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 0, "hello")]).unwrap();
+    let [cells, marks] = HELLO_0_6_0;
+    t.wb.conn.execute_batch(&format!("UPDATE _rf_steps SET cells = unhex('{cells}'), marks = unhex('{marks}') WHERE step = (SELECT max(step) FROM _rf_steps)")).unwrap();
+    t.reopen();
+    t.wb.undo_step(None, false).unwrap();
+    assert_eq!(a2(&t.wb), (String::new(), true));
+    t.wb.undo_step(None, true).unwrap();
+    assert_eq!(a2(&t.wb), ("hello".into(), true));
+}
+
+/// What this version stores for the same input: an empty cell with the format, not "no cell".
+#[test]
+fn a_step_over_a_filled_cell_stores_its_format() {
+    let mut t = with_a_bold_filled_cell();
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 0, "hello")]).unwrap();
+    assert_eq!(last_step(&t.wb), ["1A000000000000000101000400040204010568656C6C6F0100040101040101040100", HELLO_0_6_0[1]]);
+}
+
+/// A link with a text of its own types that text in the cell.
+#[test]
+fn undo_of_a_link_keeps_the_format_of_a_cell_that_a_formula_fills() {
+    let mut t = with_a_bold_filled_cell();
+    let before = t.wb.sheets().cell_style(0, 1, 0).unwrap();
+    t.wb.with_sheets(|s| s.set_cell_link(0, 1, 0, "https://example.com", Some("site"))).unwrap();
+    assert_eq!(last_step(&t.wb)[0], "880000000000000001032C000504000402040104736974650100040104000402040101000767656E6572616C0200000100040C0205496E7465720402000000000000000000000767656E6572616C0200010100040C01040A060005496E74657204020000000000000000000400040204010001001368747470733A2F2F6578616D706C652E636F6D0001040101040100");
+    t.reopen();
+    for _ in 0..2 {
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!((a2(&t.wb), t.wb.sheets().cell_style(0, 1, 0).unwrap()), (("2".into(), true), before.clone()));
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(a2(&t.wb), ("2".into(), false));
+        t.wb.undo_step(None, true).unwrap();
+        t.wb.undo_step(None, true).unwrap();
+        assert_eq!(a2(&t.wb).0, "site");
+    }
+}
