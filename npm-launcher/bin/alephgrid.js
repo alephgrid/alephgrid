@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Runs the Alephgrid binary for this platform, installed by npm as an optional dependency
-// (alephgrid-<platform>-<arch>). Arguments, input/output and the exit code pass through.
+// (alephgrid-<platform>-<arch>, for Windows @alephgridhq/win32-<arch>; tools/release/npm.mjs
+// writes them). Arguments, input/output and the exit code pass through.
 "use strict";
 const { spawn } = require("node:child_process");
 
 const windows = process.platform === "win32";
-const pkg = `alephgrid-${process.platform}-${process.arch}`;
+const pkg = `${windows ? "@alephgridhq/" : "alephgrid-"}${process.platform}-${process.arch}`;
 let bin;
 try {
   bin = require.resolve(`${pkg}/bin/alephgrid${windows ? ".exe" : ""}`);

@@ -4,8 +4,9 @@
 //
 // With TARGETs only those platform packages are built, for a test; a release needs them all.
 // DIST holds alephgrid-VERSION-<target>.tar.gz (.zip for Windows, which needs unzip); OUT receives one folder per package:
-//   cli-<platform>-<arch>/  alephgrid-<platform>-<arch>: the binary, for that os/cpu only
-//                           (unscoped: no npm organization is needed)
+//   cli-<platform>-<arch>/  the binary, for that os/cpu only: alephgrid-<platform>-<arch>, but
+//                           @alephgridhq/win32-<arch> for Windows (npm refuses alephgrid-win32-x64).
+//                           npm-launcher/bin/alephgrid.js looks for the same names
 //   alephgrid/              alephgrid: the `alephgrid` command, depending on all of them as
 //                           optional dependencies, so npm installs only the matching one.
 // One package serves npm, pnpm, yarn and bun. Publish the platform packages first.
@@ -44,10 +45,10 @@ rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
 const optional = {};
 for (const p of PLATFORMS) {
-  const name = `alephgrid-${p.os}-${p.cpu}`;
+  const windows = p.os === "win32";
+  const name = `${windows ? "@alephgridhq/" : "alephgrid-"}${p.os}-${p.cpu}`;
   optional[name] = version;
   if (only.length > 0 && !only.includes(p.target)) continue;
-  const windows = p.os === "win32";
   const exe = windows ? "alephgrid.exe" : "alephgrid";
   const archive = join(dist, `alephgrid-${version}-${p.target}.${windows ? "zip" : "tar.gz"}`);
   if (!existsSync(archive)) throw new Error(`missing ${archive}`);

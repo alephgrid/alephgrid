@@ -21,8 +21,8 @@ const pause = Number(process.env.NPM_WAIT_EVERY_SECONDS ?? 10) * 1000;
 async function missing(name) {
   try {
     const signal = () => AbortSignal.timeout(20_000);
-    // The listing `npm install` reads.
-    const listing = await fetch(`${registry}/${name}`, { headers: { accept: "application/vnd.npm.install-v1+json" }, signal: signal() });
+    // The listing `npm install` reads. In a scoped name (@scope/name) npm writes the slash as %2f.
+    const listing = await fetch(`${registry}/${name.replace("/", "%2f")}`, { headers: { accept: "application/vnd.npm.install-v1+json" }, signal: signal() });
     if (!listing.ok) return `the listing answers ${listing.status}`;
     const tarball = (await listing.json()).versions?.[version]?.dist?.tarball;
     if (!tarball) return "the version is not listed yet";

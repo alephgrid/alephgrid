@@ -24,7 +24,7 @@ mkdir "$work/project"
 (
   cd "$work/project"
   npm init -y >/dev/null
-  npm install --no-audit --no-fund "../npm/alephgrid-win32-x64-$version.tgz" "../npm/alephgrid-$version.tgz"
+  npm install --no-audit --no-fund "../npm/alephgridhq-win32-x64-$version.tgz" "../npm/alephgrid-$version.tgz"
   says npx --no-install alephgrid
   # The launcher itself, not npx: Ctrl-Break would make cmd.exe ask a question.
   python "$repo/tools/windows_smoke.py" node node_modules/alephgrid/bin/alephgrid.js
