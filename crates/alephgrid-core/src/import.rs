@@ -606,9 +606,9 @@ fn field_counts(text: &str, delim: char, truncated: bool) -> Option<Vec<usize>> 
     Some(counts)
 }
 
-pub(crate) fn suggested_name(path: &Path) -> String {
-    let stem = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "table".into());
-    stem.split('.').next().unwrap_or("table").to_string()
+/// The name of a new table for a file called `file`.
+pub(crate) fn suggested_name(file: &str) -> String {
+    file.split('.').next().unwrap_or("table").to_string()
 }
 
 pub(crate) fn format_label(path: &Path) -> &'static str {
@@ -616,9 +616,14 @@ pub(crate) fn format_label(path: &Path) -> &'static str {
 }
 
 /// The text with only the names of the files it quotes: where the server keeps them is not told.
-fn without_paths(text: &str) -> String {
+/// `kept` is the name of the file on disk and the name to say instead; the copy of an Arrow file
+/// has more after it.
+fn without_paths(text: &str, kept: Option<(&str, &str)>) -> String {
     let name = |(i, part): (usize, &str)| match part.rsplit(['/', '\\']).next() {
-        Some(name) if i % 2 == 1 && Path::new(part).has_root() => name.to_string(),
+        Some(name) if i % 2 == 1 && Path::new(part).has_root() => match kept.and_then(|(disk, said)| Some((said, name.strip_prefix(disk)?))) {
+            Some((said, rest)) => format!("{said}{rest}"),
+            None => name.to_string(),
+        },
         _ => part.to_string(),
     };
     text.split('"').enumerate().map(name).collect::<Vec<_>>().join("\"")
@@ -626,6 +631,11 @@ fn without_paths(text: &str) -> String {
 
 /// Turn a DuckDB import error into a message that says what to change.
 pub fn explain_error(raw: &str) -> ImportProblem {
+    explain_error_in(raw, None)
+}
+
+/// [`explain_error`], with the name on disk of the file it is about and the name to say instead.
+pub(crate) fn explain_error_in(raw: &str, kept: Option<(&str, &str)>) -> ImportProblem {
     let line = raw.split("CSV Error on Line: ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse().ok());
     let conversion = raw
         .split("Error when converting column \"")
@@ -650,7 +660,7 @@ pub fn explain_error(raw: &str) -> ImportProblem {
             misfits: None,
         },
         None => {
-            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim());
+            let first = &without_paths(raw.lines().next().unwrap_or(raw).trim(), kept);
             let message = if first.starts_with("INTERRUPT") {
                 "Cancelled.".to_string()
             } else if first.contains("No files found") || first.contains("No such file") {
@@ -706,12 +716,7 @@ impl ImportStop {
 
 /// What a stopped import says.
 pub fn cancelled() -> anyhow::Error {
-    import_error("INTERRUPT")
-}
-
-/// Wrap a DuckDB error from reading `path` as an [`ImportProblem`].
-pub(crate) fn import_error(e: impl std::fmt::Display) -> anyhow::Error {
-    anyhow!(explain_error(&e.to_string()))
+    anyhow!(explain_error("INTERRUPT"))
 }
 
 #[cfg(test)]
@@ -724,6 +729,14 @@ mod tests {
         assert_eq!(explain_error(raw).message, "This is not a table that Alephgrid can read. Choose a CSV, Excel, Parquet, JSON or Arrow file.");
         let raw = "IO Error: Could not read \"/data/.uploads/2408/a b.csv\": the value \"x/y\" is odd";
         assert_eq!(explain_error(raw).message, "IO Error: Could not read \"a b.csv\": the value \"x/y\" is odd");
+    }
+
+    #[test]
+    fn issue_335_an_error_says_the_name_that_was_sent() {
+        let raw = "Invalid Input Error: Malformed JSON in file \"/data/.uploads/2408/_con.json\", at byte 3";
+        assert_eq!(explain_error_in(raw, Some(("_con.json", "con.json"))).message, "The JSON could not be read: Invalid Input Error: Malformed JSON in file \"con.json\", at byte 3");
+        let raw = "IO Error: Could not read \"/data/.uploads/2408/q_4.arrow.parquet\": the value \"q_4.arrow\" is odd";
+        assert_eq!(explain_error_in(raw, Some(("q_4.arrow", "q\n4.arrow"))).message, "IO Error: Could not read \"q\n4.arrow.parquet\": the value \"q_4.arrow\" is odd");
     }
 
     #[test]

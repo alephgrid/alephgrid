@@ -434,7 +434,10 @@ On the same host or a clean one:
 3. Restore into an empty or missing directory, with no server using it:
    `alephgrid --data-dir /srv/alephgrid --restore-from /backups/backup-YYYYMMDD`.
    Every checksum is verified and each workbook is opened and checked before anything is put
-   in place; a directory that is not empty is refused. With Docker, restore into a new volume:
+   in place; a directory that is not empty is refused. On Windows the restored directory is open
+   only to the user who restores it, so restore as the user who runs the server. On Linux and
+   macOS an empty directory that is closed to others stays closed. With Docker, restore into a
+   new volume:
 
    ```bash
    docker run --rm -v alephgrid-data:/data -v /backups/backup-YYYYMMDD:/restore:ro \

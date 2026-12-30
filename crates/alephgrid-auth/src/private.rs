@@ -24,8 +24,15 @@ pub fn create_dir(builder: &DirBuilder, dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Create the directory `dir` itself with `builder` (not recursive; the mode on Unix). Anything
+/// that is already there is an error (`AlreadyExists`), so the directory is always one made here.
+#[cfg(not(windows))]
+pub fn create_new_dir(builder: &DirBuilder, dir: &Path) -> io::Result<()> {
+    builder.create(dir)
+}
+
 #[cfg(windows)]
-pub use windows::{create_dir, is_private, open_new};
+pub use windows::{create_dir, create_new_dir, is_private, open_new};
 
 #[cfg(windows)]
 mod windows {
@@ -183,20 +190,30 @@ mod windows {
         if let Some(parent) = dir.parent() {
             create_dir(builder, parent)?;
         }
+        match create_new_dir(builder, dir) {
+            // Another process made it first.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            made => made,
+        }
+    }
+
+    /// Create the directory `dir` itself, open to the current user only. Anything that is already
+    /// there is an error (`AlreadyExists`): the system refuses it while it makes the directory.
+    pub fn create_new_dir(_builder: &DirBuilder, dir: &Path) -> io::Result<()> {
         let sd = only_me("OICI")?;
         let sa = attributes(&sd);
         let name = wide(dir)?;
         // SAFETY: as in `open_new`.
         if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
-            let e = io::Error::last_os_error();
-            // Another process made it first.
-            return if dir.is_dir() { Ok(()) } else { Err(e) };
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: as in `open_new`; a directory is opened with backup semantics.
         let made = unsafe {
             let h = CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null_mut());
             if h == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                let _ = std::fs::remove_dir(dir);
+                return Err(e);
             }
             File::from_raw_handle(h as _)
         };
@@ -277,6 +294,28 @@ mod windows {
             assert!(is_private(&target).unwrap());
             std::fs::write(dir.join("inside"), b"x").unwrap();
             assert!(is_private(&dir.join("inside")).unwrap());
+        }
+
+        /// `create_dir` takes a directory that exists; `create_new_dir` must not, whoever made
+        /// it and whatever its access list says: the system refuses it while making it, so
+        /// nobody can put one there in between.
+        #[test]
+        fn issue_336_a_new_private_directory_is_never_one_that_was_there() {
+            let root = tempfile::tempdir().unwrap();
+            let new = root.path().join("new");
+            create_new_dir(&DirBuilder::new(), &new).unwrap();
+            assert!(is_private(&new).unwrap());
+            let private = root.path().join("private");
+            create_dir(&DirBuilder::new(), &private).unwrap();
+            let ordinary = root.path().join("ordinary");
+            std::fs::create_dir(&ordinary).unwrap();
+            let file = root.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            for there in [&new, &private, &ordinary, &file] {
+                let e = create_new_dir(&DirBuilder::new(), there).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::AlreadyExists, "{}: {e}", there.display());
+                assert!(there.exists(), "{} is left alone", there.display());
+            }
         }
 
         #[test]

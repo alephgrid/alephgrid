@@ -70,8 +70,7 @@ pub struct TableSource {
 }
 
 impl TableSource {
-    pub(crate) fn file(path: &std::path::Path) -> TableSource {
-        let label = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    pub(crate) fn file(label: String) -> TableSource {
         TableSource { kind: TableSourceKind::File, label, read_only: false, write_back: false, refreshed_at: Some(storage::now_ms()) }
     }
 
