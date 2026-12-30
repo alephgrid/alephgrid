@@ -88,6 +88,16 @@ fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str)
 }
 
 pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Formatted {
+    format_as(value_original, format, locale, false)
+}
+
+/// Alephgrid patch: the text that 0.6.0 showed, where a counted time below zero had wrong hours
+/// and minutes (#299). Only for the stored marks of undo steps, see `user_model/steps.rs`.
+pub(crate) fn format_number_for_mark(value: f64, format: &str, locale: &Locale) -> Formatted {
+    format_as(value, format, locale, true)
+}
+
+fn format_as(value_original: f64, format: &str, locale: &Locale, for_mark: bool) -> Formatted {
     let mut parser = Parser::new(format);
     parser.parse();
     let parts = parser.parts;
@@ -208,7 +218,8 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             // Split an elapsed time into units by magnitude. Flooring a negative
             // hour would turn -0:10 into -1:50. A separate negative section
             // already receives the magnitude and supplies its own sign.
-            let below_zero = value < 0.0
+            let below_zero = !for_mark
+                && value < 0.0
                 && tokens.iter().any(|t| {
                     matches!(
                         t,

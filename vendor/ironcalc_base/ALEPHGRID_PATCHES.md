@@ -431,13 +431,17 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 - What shows as zero has no sign: ten seconds below zero are `0:00` in `[h]:mm`. A day beside counted hours is
   still an error below zero.
 
-Not changed: `h:mm` without brackets shows a number below zero as before.
+- `user_model/steps.rs`: the marks of cells use the text that 0.6.0 showed (`format_number_for_mark`). Marks are
+  stored, and undo compares them: with the new text it would refuse the steps that 0.6.0 stored, and 0.6.0 those
+  of this version.
+
+Not changed: `h:mm` without brackets still shows a number below zero with the wrong hour: `-3:30` for minus 2:30.
 
 Regression: `formatter/test/test_time.rs`; alephgrid-core `tests::elapsedtimes` (`issue_299_...`), `tests::carried`.
 
 ## The engine's own suite (25 December 2026)
 
-Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
+Rerun with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).

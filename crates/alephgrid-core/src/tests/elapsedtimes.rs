@@ -392,11 +392,73 @@ fn issue_299_times_below_zero_at_the_edges() {
 
 #[test]
 fn issue_299_a_time_below_zero_is_the_same_after_enter() {
-    for seconds in [-9000.0, -600.0, -615.0, -10.0] {
-        opened_and_entered("[h]:mm", seconds / 86_400.0);
-        opened_and_entered("[h]:mm:ss", seconds / 86_400.0);
+    for (seconds, minutes, full) in [(-9000.0, "-2:30", "-2:30:00"), (-600.0, "-0:10", "-0:10:00"), (-615.0, "-0:10", "-0:10:15"), (-10.0, "0:00", "-0:00:10")] {
+        for (code, text) in [("[h]:mm", minutes), ("[h]:mm:ss", full)] {
+            let value: f64 = seconds / 86_400.0;
+            let wb = sheet(code, &value.to_string());
+            assert_eq!((shows(&wb).as_str(), opens(&wb).as_str()), (text, text), "{seconds} seconds in {code}");
+            opened_and_entered(code, value);
+        }
     }
     let text = |formula: &str| shows(&sheet("general", formula));
     assert_eq!(text("=TEXT(-2.5/24,\"[h]:mm\")"), "-2:30");
     assert_eq!(text("=TEXT(-10/86400,\"[h]:mm\")"), "0:00");
+}
+
+/// A person gives A1 the format `[h]:mm`, types 5 in B1 and minus two and a half hours in A1. The
+/// last step is the one that the code of 0.6.0 stored for it, which showed `-3:30`.
+fn with_a_step_of_0_6_0() -> TempWb {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    let a1 = CellArea { row: 0, column: 0, rows: 1, columns: 1 };
+    t.wb.with_sheets(|s| s.set_style(0, a1, &StylePatch { num_fmt: Some("[h]:mm".into()), ..Default::default() })).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 1, "5")]).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "-0.1041666667")]).unwrap();
+    assert_eq!(last_step(&t.wb).0, STEP_0_6_0);
+    t.wb.conn.execute_batch(&format!("UPDATE _rf_steps SET marks = unhex('{MARK_0_6_0}') WHERE step = (SELECT max(step) FROM _rf_steps)")).unwrap();
+    t.reopen();
+    t
+}
+
+const STEP_0_6_0: &str = "22000000000000000101000400040104010D2D302E313034313636363636370100040101040101040100";
+const MARK_0_6_0: &str = "99ED3176348E5E52";
+
+/// The diffs and the marks of the latest step, in hex.
+fn last_step(wb: &Workbook) -> (String, String) {
+    let row = wb.raw_query("SELECT hex(cells), hex(marks) FROM _rf_steps ORDER BY step DESC LIMIT 1").unwrap().remove(0);
+    let text = |v: &duckdb::types::Value| match v {
+        duckdb::types::Value::Text(t) => t.clone(),
+        other => panic!("{other:?}"),
+    };
+    (text(&row[0]), text(&row[1]))
+}
+
+#[test]
+fn issue_299_a_step_of_0_6_0_with_a_time_below_zero_is_undone_and_redone() {
+    let mut t = with_a_step_of_0_6_0();
+    assert_eq!(shows(&t.wb), "-2:30");
+    for _ in 0..2 {
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!((number(&t.wb, 0), number(&t.wb, 1)), (None, Some(5.0)));
+        // The step before is not out of reach.
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!((number(&t.wb, 0), number(&t.wb, 1)), (None, None));
+        t.wb.undo_step(None, true).unwrap();
+        t.wb.undo_step(None, true).unwrap();
+        assert_eq!((shows(&t.wb).as_str(), number(&t.wb, 1)), ("-2:30", Some(5.0)));
+        // As 0.6.0 would store it, so that version can undo it too.
+        assert_eq!(last_step(&t.wb).1, MARK_0_6_0);
+    }
+}
+
+/// The marks that this version writes are those of 0.6.0, for one cell and for a paste.
+#[test]
+fn issue_299_the_marks_of_steps_are_those_of_0_6_0() {
+    use crate::sheets::{PasteMode, PastedCell};
+    let mut wb = sheet("[h]:mm", "5");
+    type_in(&mut wb, "-0.1041666667");
+    assert_eq!((shows(&wb).as_str(), last_step(&wb).1.as_str()), ("-2:30", MARK_0_6_0));
+    let cell = |v: &str| PastedCell { value: v.into(), text: false, style: None, formula: None };
+    wb.paste_cells(0, (0, 0), &[vec![cell("-0.1041666667"), cell("6")]], PasteMode::Values, &Default::default()).unwrap();
+    assert_eq!(last_step(&wb).1, format!("{MARK_0_6_0}D0F599A5F91EEA51"));
 }
