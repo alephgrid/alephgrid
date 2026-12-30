@@ -192,6 +192,8 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   earlier value and says nothing. (#291)
 - An agent connection that only reads, used with its own key, sees only the tools it can call. Its tool
   list is about 60% smaller. (#326)
+- THIRD-PARTY-NOTICES.md now lists the libraries that only the macOS and Windows programs hold. Before,
+  only those of the Linux x86_64 program were listed.
 
 ### New: a plugin for agents
 
@@ -199,6 +201,16 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   a skill that teaches the agent to work in a workbook: describe it first, read little, and say when a
   change waits for you. You set the address and the key in Claude Code, not in a file. See
   plugins/alephgrid/README.md, which also has an `.mcp.json` example for other clients.
+
+### New: Windows
+
+- Alephgrid runs on 64-bit Windows (Intel and AMD) without Docker or WSL: `npx alephgrid`,
+  `uvx alephgrid`, or a zip from the release page. `tools/install.ps1` installs the zip for your user
+  account, checks its SHA-256 and can remove it again. It was tested on Windows Server 2022.
+- Python functions, and the master key in the system's credential store, are not available on Windows.
+  The data folder must be on a drive that keeps access lists, such as NTFS.
+- The Windows program is not code-signed yet. Windows may show "Windows protected your PC", and Smart
+  App Control may block it. docs/OPERATIONS.md, "Windows", says how to check a download.
 
 ## 0.6.0 - 2026-12-27
 
@@ -375,16 +387,6 @@ security review. docs/SHEET_TOOLS.md describes each tool with its limits.
 - Also new: `IMTANH`, `IMCOTH`, `IMLOG`, `PERCENTIF`, `DAYSINMONTH`, `DAYSINYEAR`, `WEEKSINYEAR`,
   `ISLEAPYEAR`, `EASTERSUNDAY`, `WEEKS`, `MONTHS`, `YEARS` and `ROT13`.
 
-### New: Windows
-
-- Alephgrid runs on 64-bit Windows (Intel and AMD) without Docker or WSL: `npx alephgrid`,
-  `uvx alephgrid`, or a zip from the release page. `tools/install.ps1` installs the zip for your user
-  account, checks its SHA-256 and can remove it again. It was tested on Windows Server 2022.
-- Python functions, and the master key in the system's credential store, are not available on Windows.
-  The data folder must be on a drive that keeps access lists, such as NTFS.
-- The Windows program is not code-signed yet. Windows may show "Windows protected your PC", and Smart
-  App Control may block it. docs/OPERATIONS.md, "Windows", says how to check a download.
-
 ### Faster
 
 - Sheets with many formulas over ranges are much faster to fill and edit. One edit on a sheet with
@@ -444,8 +446,6 @@ review did not cover the whole code.
 
 ### Fixed
 
-- THIRD-PARTY-NOTICES.md now lists the libraries that only the macOS and Windows programs hold. Before,
-  only those of the Linux x86_64 program were listed.
 - Tables come back when an export is imported into an empty workbook.
 - Rules and charts on hidden sheets are exported, and no longer move to other sheets.
 - Renaming a sheet no longer points broken references at it.

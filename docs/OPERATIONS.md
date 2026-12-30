@@ -248,8 +248,8 @@ plist and the binary. The data and backups stay until you delete them.
 
 ## Windows
 
-There is a native build for 64-bit Windows on Intel and AMD processors. It is tested on Windows
-Server 2022. Nothing else has to be installed first: the C++ runtime is part of the program.
+Versions after 0.6.0 have a native build for 64-bit Windows on Intel and AMD processors. It is tested
+on Windows Server 2022. Nothing else has to be installed first: the C++ runtime is part of the program.
 
 | You have | Type |
 | --- | --- |

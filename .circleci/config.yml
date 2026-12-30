@@ -903,8 +903,10 @@ jobs:
           root: .
           paths:
             - dist/*-x86_64-pc-windows-msvc.zip*
+      # For people who want to try it: the zip and its .sha256, on the job's Artifacts tab.
       - store_artifacts:
           path: dist
+          destination: windows-zip
 
   # The npm package, the wheel and tools/install.ps1, each installed from the built files on a
   # machine that did not build them.
