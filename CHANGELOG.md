@@ -166,6 +166,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   the date and the seconds. The editor and the formula bar now open with `2027-01-04 14:30:15`. A cell that
   holds only `14:30` opens with that, as before. The same is true of a time with words, such as
   `26h 24` (#297). `[h]:mm` is unchanged.
+- **Dates and times copied from a Table stay dates and times in a sheet** (#226). They became text, so
+  `MAX`, `COUNTIFS` and other formulas passed over them. They now arrive as dates and times, to the
+  second, also in another workbook. Decimal numbers were text too, and are numbers now. Text that looks like
+  a date stays text. So does what a sheet cannot hold: a day before 31 December 1899, and a number with more
+  than 15 digits.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
   14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
   the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and

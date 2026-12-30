@@ -49,13 +49,14 @@ import { describeFilter, TableColumns } from "./tablecolumns";
 import { confirmTableDelete } from "./tabledelete";
 import { SavedViews } from "./savedviews";
 import { UndoLog, undoneText } from "./undolog";
-import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, rawText, shortStamp, shortStat } from "./format";
+import { columnLetter, counted, exportSays, formatCompact, formatCount, formatStat, isNumericKind, newSheetName, shortStamp, shortStat } from "./format";
 import { parseTsv, tsvCell } from "./tsv";
 import { parseClipboardHtml } from "./clipboardhtml";
 import { staysInside } from "./clipboardshape";
 import { FormulaChecks } from "./formulachecks";
 import { PointMode } from "./pointmode";
 import { clipboardHtml, readClipboard, writeClipboard, type OutCell } from "./clipboardout";
+import { sheetTime, valueOut, type ClipCell } from "./tablevalues";
 import { store, stored } from "./storage";
 import { refused, SheetRuleView } from "./sheetrules";
 import { CellCard } from "./cellcard";
@@ -82,7 +83,7 @@ import type {
   ColumnLabel, ServerEvent, SheetCopy, SheetInfo, ViewSpec, WorkbookMeta,
 } from "./types";
 import { labelApi, labelOf, labelTag } from "./labels";
-import type { ExportNotes, LinkedTable, SheetsExported } from "./protocol";
+import type { ExportNotes, Kind, LinkedTable, SheetsExported } from "./protocol";
 import { quoteIdent } from "./sqltext";
 import { SqlWorkspace } from "./sqlworkspace";
 import { choiceDialog, clause, closeMenu, submenu, confirmDialog, disabledFor, edges, el, formDialog, markInvalid, openModal, refusal, sentence, showMenu, toast, toastError, unwatch, type MenuItem, type ToastAction, wrong } from "./ui";
@@ -176,14 +177,6 @@ const chartHead = (title: string, v: ChartValues): { title?: string; options?: {
 
 const gridRange = (r: Range): GridRange => ({ row: r.r0, column: r.c0, rows: r.r1 - r.r0 + 1, columns: r.c1 - r.c0 + 1 });
 
-/** A Table's value as a clipboard cell. */
-function valueOut(v: CellValue): OutCell {
-  if (v === null) return { display: "", kind: "empty" };
-  const display = rawText(v);
-  if (typeof v === "boolean") return { display: display.toUpperCase(), kind: "boolean" };
-  return typeof v === "number" ? { display, kind: "number", number: v } : { display, kind: "text" };
-}
-
 /** Whether a number format writes a number as a date or a time. */
 /** A number written the way a cell of the sheet writes its own: `shown` is what that cell says. */
 const writtenLike = (shown: string, n: number): string => {
@@ -207,15 +200,30 @@ const serialDay = (v: CellValue | undefined): string | undefined => {
 /** A date from the server, short: midnight goes without its time. */
 const dayText = (v: CellValue | undefined): string => (v === null || v === undefined ? "–" : String(v).replace("T", " ").replace(/\.\d+$/, "").replace(/ 00:00:00$/, ""));
 
-/** What a copied cell pastes as in a Table: its value; a date (a number with a date format) in the one
- *  order that is read the same everywhere, with its format, and a time without a day as shown. */
-function pastedValue(c: OutCell): PastedCell {
+/** What a copied cell pastes as: its value; a date (a number with a date format) in the one order that
+ *  is read the same everywhere, with its format, and a time without a day as shown. */
+function pastedValue(c: OutCell): ClipCell {
   if (c.kind === "text") return { value: c.display, text: true };
   const code = c.style?.num_fmt;
+  if (c.typed !== undefined) return { value: c.typed, ...(code ? { style: { num_fmt: code } } : {}), ...(c.typed !== c.display ? { exact: c.display } : {}) };
   if (c.kind !== "number") return { value: c.display };
   if (!dateFormat(code)) return { value: String(c.number) };
   const day = c.number !== undefined && c.number >= 1 && /[yd]/i.test(bare(code)) ? serialDay(c.number) : undefined;
   return { value: day ? dayText(day) : c.display, style: { num_fmt: code } };
+}
+
+/** What a pasted cell is entered as where a Table is: its format does not go along, so a date or time that
+ *  comes as a number (from another workbook) is written out. `into`: the kind of the Table's column;
+ *  undefined for the cells beside it. */
+function enteredValue(c: ClipCell, into: Kind | undefined): string {
+  const code = c.style?.num_fmt, n = Number(c.value), isNumber = c.value.trim() !== "" && Number.isFinite(n);
+  if (c.text || (isNumber && into && isNumericKind(into))) return c.value;
+  if (c.exact !== undefined) return into ? c.exact : sheetTime(c.exact)?.typed ?? c.value;
+  // The name of a format, such as Currency, has these letters too.
+  if (!isNumber || !dateFormat(code) || !/^[ymdhsap0\s:/.,\-;@_*()]+$/i.test(bare(code))) return c.value;
+  const day = serialDay(n), shows = /[yd]/i.test(bare(code));
+  if (!day || shows !== n >= 1) return c.value;
+  return shows ? dayText(day) : day.slice(11);
 }
 
 /** What a dialog says about undo: the log keeps a step of up to 64 MB of cells. */
@@ -261,6 +269,9 @@ function isGone(e: unknown): boolean {
 
 /** Where a page of a saved version leaves word for its workbook that it was restored. */
 const RESTORED = "alephgrid.restored";
+
+/** What the Tables' columns hold, by sheet column. */
+type Kinds = Map<number, Kind>;
 
 /** What a paste special takes of the clipboard. */
 interface PasteSpecial { mode: PasteMode; transpose: boolean; /** Column widths too. */ widths?: boolean }
@@ -341,7 +352,7 @@ export class WorkbookScreen {
   private clip: { sheet: number; range: Range; text: string; cut: boolean; layout?: number } | null = null;
   /** Cells last copied from a Table, with their types, so pasting them elsewhere keeps
    *  text as text (leading zeros) and numbers as numbers; kept only up to the edit limit. */
-  private valueClip: { text: string; cells: PastedCell[][]; sheet: number; rows: { row: number; rows: number }; columns: number[] } | null = null;
+  private valueClip: { text: string; cells: ClipCell[][]; sheet: number; rows: { row: number; rows: number }; columns: number[] } | null = null;
   /** Sheet changes run one after another in the order the user made them: a formula's parse
    *  check must not let a later edit (or undo) reach the server first. */
   private inSheetOrder = serialQueue();
@@ -4820,6 +4831,8 @@ export class WorkbookScreen {
     const sheet = this.active.index;
     // Down to the last row with something in these columns; whole rows end at the last used column.
     const tables = this.model.tables.filter((a) => a.c0 <= range.c1 && a.c1 >= range.c0);
+    // Taken now: another sheet may be open when the values are here.
+    const kinds: Kinds = new Map(tables.flatMap((a) => a.info.columns.map((col, i) => [a.c0 + i, col.kind] as const)));
     const last = tables.reduce((n, a) => Math.max(n, a.lastRow), Math.max(0, (this.model.info?.rows ?? 1) - 1));
     const r1 = Math.max(range.r0, Math.min(range.r1, last));
     const c1 = range.c0 === 0 && range.c1 >= this.model.columns().length - 1 ? this.model.lastUsed().c : range.c1;
@@ -4838,7 +4851,7 @@ export class WorkbookScreen {
       if (!shownRows.length || !columns.length) { toast("Every selected cell is hidden: show the rows or columns first", "error"); return; }
       // The displayed values as text, and an HTML table with raw values and formats for other
       // spreadsheets.
-      const out = await this.readOut(sheet, range, shownRows, columns);
+      const out = await this.readOut(sheet, range, shownRows, columns, kinds);
       const cellCount = out.length * columns.length;
       const text = out.map((row) => row.map((c) => tsvCell(c.display)).join("\t")).join("\n");
       await writeClipboard(text, clipboardHtml(out));
@@ -4854,8 +4867,8 @@ export class WorkbookScreen {
 
   /** The shown rows and columns of `range` for the clipboard, a Table's records and ordinary
    *  cells alike, read as they were at one moment: displayed values, kinds, computed numbers
-   *  (formulas included) and formats. */
-  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[]): Promise<OutCell[][]> {
+   *  (formulas included) and formats. `kinds`: what the Tables' columns hold. */
+  private async readOut(sheet: number, range: Range, shownRows: number[], columns: number[], kinds: Kinds): Promise<OutCell[][]> {
     const area = await this.rpc.call("area_read", { sheet, range: gridRange(range) });
     const { cells, numbers } = area;
     const styles = new Map((cells.styles ?? []).map((st) => [cellKey(st.row, st.column), st.style]));
@@ -4881,7 +4894,7 @@ export class WorkbookScreen {
         shownRows.forEach((r, i) => {
           if (r === 0) { if (t.header) out[i][k] = { display: t.header[j], kind: "text" }; return; }
           const code = codes.get(cellKey(r - t.row_start, j));
-          out[i][k] = code ? { display: code, kind: "error" } : valueOut(rows[r - t.row_start]?.[j] ?? null);
+          out[i][k] = code ? { display: code, kind: "error" } : valueOut(rows[r - t.row_start]?.[j] ?? null, kinds.get(c));
         });
       });
     }
@@ -4972,7 +4985,7 @@ export class WorkbookScreen {
     const typed = ours ? null : copied, from = copied ? this.copiedFrom() : undefined;
     const tooMany = `Nothing was pasted: that is more than ${formatCount(this.maxEditCells)} cells.`;
     if (parsed?.tooMany) { this.refuse(tooMany); return; }
-    const plain = (): PastedCell[][] => {
+    const plain = (): ClipCell[][] => {
       const rows = parseTsv(text.replace(/\n$/, ""));
       const width = rows.reduce((n, r) => Math.max(n, r.length), 0);
       return rows.map((r) => Array.from({ length: width }, (_, j) => ({ value: r[j] ?? "" })));
@@ -5039,16 +5052,17 @@ export class WorkbookScreen {
   /** Paste where a Table is under some of the cells: raw values (1234.5, not $1,234.50), into
    *  its records and the cells beside them, as one step. One value that does not fit its
    *  column, or a computed column, and nothing is pasted. `typed`: formulas are taken. */
-  private async pasteValues(at: Cell, cells: PastedCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
+  private async pasteValues(at: Cell, cells: ClipCell[][], transpose: boolean, typed = false, from: SheetRange[] = []): Promise<void> {
     const edits: GridEdit[] = [];
     let r1 = at.r, c1 = at.c;
     cells.forEach((row, i) => row.forEach((cell, j) => {
       const r = at.r + (transpose ? j : i), c = at.c + (transpose ? i : j);
       r1 = Math.max(r1, r);
       c1 = Math.max(c1, c);
-      let value = cell.value === "" ? null : cell.value;
+      const area = this.model.at(c);
+      let value = enteredValue(cell, area && (area.column(c)?.kind ?? "text")) || null;
       // Text stays text in an ordinary cell too: no formula, and no number made of "007".
-      if (value !== null && !typed && !this.model.at(c) && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
+      if (value !== null && !typed && !area && (value.startsWith("=") || (cell.text && /^[\s+\-'(.$€£\d]|^(true|false)$/i.test(value)))) value = `'${value}`;
       edits.push({ r, c, value, ...(from.length && value !== null ? { from: transpose ? from : [from[j]] } : {}) });
     }));
     if (at.r === 0 && edits.length > 1 && edits.some((e) => this.model.at(e.c))) { this.refuse("Nothing was pasted: row 1 holds the column names. Paste from row 2 down."); return; }
@@ -5063,9 +5077,11 @@ export class WorkbookScreen {
    *  `mode` says; one undo step. `transpose` swaps rows and columns (formulas from other
    *  apps are not transposed: their values are). `formulasLeft`: the clipboard had formulas
    *  this paste took as values. `shape`: its merged cells, borders and column widths. */
-  private async pasteForeign(at: Cell, cells: PastedCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
+  private async pasteForeign(at: Cell, from: ClipCell[][], formats: boolean, mode: PasteMode = "all", transpose = false, formulasLeft = false, shape: PasteShape = {}, reads: SheetRange[] = []): Promise<void> {
     if (!this.active) return;
     const sheet = this.active.index;
+    // `exact` is for Tables, and there is none here.
+    let cells: PastedCell[][] = from.map((r) => r.map(({ exact: _, ...c }) => c));
     if (transpose) {
       const width = cells.reduce((n, r) => Math.max(n, r.length), 0);
       cells = Array.from({ length: width }, (_, j) => cells.map((r) => {

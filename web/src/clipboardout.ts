@@ -17,6 +17,8 @@ export type OutCell = {
   kind: "number" | "text" | "boolean" | "error" | "empty";
   number?: number;
   style?: CellStyle;
+  /** For a date, time or decimal of a Table: how it is typed in a cell of a sheet. */
+  typed?: string;
 };
 
 /** The clipboard HTML for `rows` (a rectangle of cells). */

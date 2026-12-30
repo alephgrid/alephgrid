@@ -14,7 +14,8 @@
 // carries no formulas at all: their values paste.
 
 import { borderSides, columnWidths, copiedFrom, pixels, toR1C1, type Declarations, type Sides } from "./clipboardshape";
-import type { CellArea, PastedBorder, PastedCell, StylePatch } from "./protocol";
+import type { CellArea, PastedBorder, StylePatch } from "./protocol";
+import { sheetTime, type ClipCell } from "./tablevalues";
 
 /** Clipboard HTML larger than this is not read; the plain text is pasted instead. */
 const MAX_HTML = 32 * 1024 * 1024;
@@ -22,7 +23,7 @@ const MAX_FORMAT = 255;
 const MAX_FORMULA = 8192;
 
 export type HtmlCells = {
-  cells: PastedCell[][]; tooMany: boolean;
+  cells: ClipCell[][]; tooMany: boolean;
   /** Merged cells and borders, counted from the first cell; widths of the columns in pixels. */
   merged: CellArea[]; borders: PastedBorder[]; widths: (number | null)[];
 };
@@ -40,13 +41,13 @@ export function parseClipboardHtml(html: string, maxCells: number): HtmlCells | 
   const classes = classRules([...doc.querySelectorAll("style")].map((s) => s.textContent ?? "").join("\n"));
   const source: Source = { classes, size: points(declarations(table.getAttribute("style") ?? "").get("font-size") ?? classes.get("")?.get("font-size")) ?? 11, from: copiedFrom(html) };
   const merged: CellArea[] = [], lines = new Map<string, PastedBorder>();
-  const grid: PastedCell[][] = [];
+  const grid: ClipCell[][] = [];
   // Cells still covered by a rowspan from above: row → columns taken.
   const taken = new Map<number, Set<number>>();
   let count = 0;
   const rows = [...table.querySelectorAll("tr")].filter((tr) => tr.closest("table") === table);
   for (let r = 0; r < rows.length; r++) {
-    const line: PastedCell[] = grid[r] ?? (grid[r] = []);
+    const line: ClipCell[] = grid[r] ?? (grid[r] = []);
     let c = 0;
     for (const td of [...rows[r].children].filter((e) => e.tagName === "TD" || e.tagName === "TH")) {
       while (taken.get(r)?.has(c)) c++;
@@ -77,7 +78,7 @@ export function parseClipboardHtml(html: string, maxCells: number): HtmlCells | 
   for (const [r, s] of taken) { height = Math.max(height, r + 1); for (const c of s) width = Math.max(width, c + 1); }
   if (!width || !height) return null;
   if (width * height > maxCells) return { cells: [], tooMany: true, merged, borders: [], widths: [] };
-  const cells: PastedCell[][] = [];
+  const cells: ClipCell[][] = [];
   for (let r = 0; r < height; r++) cells.push(Array.from({ length: width }, (_, c) => grid[r]?.[c] ?? { value: "" }));
   return { cells, tooMany: false, merged, borders: [...lines.values()], widths: columnWidths(table, width, (e) => declarations(e.getAttribute("style") ?? "")) };
 }
@@ -112,7 +113,7 @@ function clamp(n: number, lo: number, hi: number): number {
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.floor(n))) : lo;
 }
 
-function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): PastedCell {
+function readCell(td: Element, decls: Declarations, source: Source, row: number, column: number): ClipCell {
   const shown = cellText(td);
   let value = shown;
   let text = false;
@@ -167,13 +168,16 @@ function readCell(td: Element, decls: Declarations, source: Source, row: number,
   // The size its table has is nobody's choice; another one is.
   const size = points(decls.get("font-size"));
   if (size !== null && size !== source.size && size >= 6 && size <= 96) style.size = size;
-  const cell: PastedCell = { value };
+  const cell: ClipCell = { value };
   if (text) cell.text = true;
   const a1 = td.getAttribute("x:fmla")?.trim();
   const formula = td.getAttribute("data-sheets-formula")?.trim()
     ?? (a1?.startsWith("=") && a1.length <= MAX_FORMULA ? toR1C1(a1, source.from && { row: source.from.row + row, column: source.from.column + column }) : undefined);
   if (formula && formula.startsWith("=") && formula.length <= MAX_FORMULA) cell.formula = formula;
   if (Object.keys(style).length) cell.style = style;
+  // A date or time written out in full: a Table takes that, with all its digits.
+  const time = isNumber && style.num_fmt ? sheetTime(shown) : undefined;
+  if (time && Math.abs(time.number - Number(value)) < 1 / 86_400) cell.exact = shown;
   return cell;
 }
 
