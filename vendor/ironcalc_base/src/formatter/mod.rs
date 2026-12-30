@@ -2,6 +2,7 @@ pub mod dates;
 pub mod format;
 pub mod lexer;
 pub mod parser;
+pub(crate) mod time_text;
 
 #[cfg(test)]
 mod test;

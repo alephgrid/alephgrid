@@ -455,3 +455,68 @@ fn an_edited_time_keeps_what_a_format_with_a_day_does_not_show() {
         assert_eq!(unlike(&edited(code, FOURTH + clock(9, 15, 42), &[("09:15", "10:15")]), code, FOURTH + clock(10, 15, 42)), None);
     }
 }
+
+// Beside the report.
+
+#[test]
+fn the_editor_shows_all_of_a_time_that_its_cell_cannot_read_back() {
+    let quarter = clock(9, 15, 42);
+    let wrong: Vec<_> = [
+        ("hh:mm", FOURTH + quarter, "2027-01-04 09:15:42"),
+        ("hh:mm", FOURTH, "2027-01-04 00:00"),
+        ("hh:mm", quarter, "09:15:42"),
+        ("h:mm AM/PM", clock(21, 15, 0), "9:15 PM"),
+        ("h:mm AM/PM", clock(21, 15, 42), "21:15:42"),
+        // Without an hour before it, the engine takes `mm` for the month.
+        ("mm:ss", FOURTH + quarter, "2027-01-04 09:15:42"),
+        // The cell shows `9:5`, which is no time when it is typed.
+        ("h:m", clock(9, 5, 0), "09:05"),
+        ("d/m/yy h:m", FOURTH + clock(9, 5, 0), "2027-01-04 09:05"),
+        ("\"at \"hh:mm", quarter, "09:15:42"),
+        ("hh:mm", 1.0 + clock(2, 24, 15), "1899-12-31 02:24:15"),
+        ("hh:mm", -0.0625, "-0.0625"),
+        ("[h]\"h \"mm", 1.1, "26:24"),
+        ("[h]\"h \"mm", 1.0 + clock(2, 24, 15), "26:24:15"),
+        ("[h]\"h \"mm", clock(9, 15, 0), "09:15"),
+        ("[h]:mm", -1.1, "-27:36"),
+    ]
+    .into_iter()
+    .filter_map(|(code, held, wanted)| {
+        let text = opens(&sheet(code, &held.to_string()));
+        opened_and_entered(code, held);
+        // How `[h]:mm` writes a negative time is not what is asked here.
+        (text != wanted && !(code == "[h]:mm" && held < 0.0)).then(|| format!("{code} {held}: {text:?}, wanted {wanted:?}"))
+    })
+    .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The time now has parts of a second, which no editor shows.
+#[test]
+fn parts_of_a_second_stay_when_the_text_of_the_editor_is_entered_unchanged() {
+    for code in ["hh:mm", "hh:mm:ss", "yyyy-mm-dd hh:mm", "d/m/yy", "[h]:mm"] {
+        for held in [FOURTH + 0.385_763_123_456, 0.385_763_123_456] {
+            let mut wb = sheet(code, &held.to_string());
+            let (before, text) = (number(&wb, 0), opens(&wb));
+            type_in(&mut wb, &text);
+            assert_eq!(number(&wb, 0), before, "{code}: {text}");
+        }
+    }
+}
+
+#[test]
+fn replacing_in_the_editor_text_of_a_time_gives_a_time() {
+    use crate::sheets::SheetSearch;
+    for (held, search, with, wanted) in [
+        (clock(9, 15, 42), "09:", "10:", clock(10, 15, 42)),
+        (clock(9, 15, 42), "09:", "x:", clock(9, 15, 42)),
+        (FOURTH + clock(9, 15, 42), "09:", "10:", FOURTH + clock(10, 15, 42)),
+        // Without its date it would be another moment.
+        (FOURTH + clock(9, 15, 42), "2027-01-04 ", "", FOURTH + clock(9, 15, 42)),
+    ] {
+        let mut wb = sheet("hh:mm", &held.to_string());
+        let find = SheetSearch { text: search.into(), formulas: true, ..Default::default() };
+        wb.with_sheets(|s| s.replace_within(0, &find, with, Some(CellArea { row: 0, column: 0, rows: 1, columns: 1 }))).unwrap();
+        assert!(same(number(&wb, 0), wanted), "{held}: {search:?} to {with:?} gives {:?}", number(&wb, 0));
+    }
+}

@@ -161,6 +161,11 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
     text. The order of day and month in `4/1/27` follows the same rule.
   - Dragging one cell with `26:24` in the format `[h]:mm` goes on by days: `50:24`, `74:24`. Before, the cell
     held text, and dragging gave the texts `26:25`, `26:26`.
+- **Editing a time no longer removes the date or the seconds that the cell does not show** (#300). A cell
+  that holds 4 January 2027 14:30:15 and shows `14:30` opened with `14:30`, and a change of the time removed
+  the date and the seconds. The editor and the formula bar now open with `2027-01-04 14:30:15`. A cell that
+  holds only `14:30` opens with that, as before. The same is true of a time with words, such as
+  `26h 24` (#297). `[h]:mm` is unchanged.
 - **Split text to columns writes what its preview shows** (#190). The preview showed `014`, and the cell got
   14. A part with zeros at its start now stays text, in cells of any format. A part that lands in a cell with
   the format Text stays text too: `2026`, `15%`, `4/1/27`. In other cells the other parts become numbers and

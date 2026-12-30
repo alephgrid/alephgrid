@@ -423,6 +423,22 @@ order of the locale. Alephgrid does not use them.
 
 Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::tests`, `tests::comments` (rules), `tests::carried`.
 
+## The editor shows all of a time (30 December 2026)
+
+- `formatter/time_text.rs` (new) and `model.rs`: `get_localized_cell_content` checks a format with a time and
+  no day too. It gives what the cell shows if that is read back as the same number. If not, it gives the time
+  with its seconds, and with its date as `yyyy-mm-dd` if the number has one. Before, `hh:mm` gave `14:30` for a
+  moment in 2027, and entering it lost the date.
+- A format that counts hours (`[h]:mm`) still gives what the cell shows, also when that hides seconds: the
+  host keeps the number when the text comes back unchanged. With words in it (`[h]"h "mm`) it gives `26:24`.
+- A date with a time of one digit (`d/m/yy h:m`) is given as `yyyy-mm-dd hh:mm`, because hosts read minutes
+  only with two digits.
+- A negative number whose shown text would not be read back is given as the number.
+
+Not changed: formats that the lexer does not take for a date, such as `[mm]:ss` and `h AM/PM`, give the number.
+
+Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`.
+
 ## The engine's own suite (25 December 2026)
 
 Rerun with every patch above: 2787 pass, none fails, 8 ignored (as upstream).
