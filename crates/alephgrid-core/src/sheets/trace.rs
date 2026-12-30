@@ -4,6 +4,7 @@
 //! Read from the parsed formulas the sheet engine holds. References worked out while a formula
 //! runs (`INDIRECT`, `OFFSET`) are not seen.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -164,37 +165,49 @@ impl Sheets {
 
     /// The cells of all sheets that wait for a result, or read one that does (from 1).
     pub(crate) fn waiting_cells(&self) -> &HashSet<(u32, i32, i32)> {
-        self.waiting_cells.get_or_init(|| {
-            let mut out = HashSet::new();
-            if self.waiting.is_empty() {
-                return out;
+        self.waiting_cells.get_or_init(|| self.cells_behind(&self.waiting))
+    }
+
+    /// [`Self::waiting_cells`] when the file says that `slots` wait. A change that stores results
+    /// takes the marks off the sheets before it commits: until then both count.
+    pub(crate) fn waiting_cells_with(&self, slots: &HashSet<u32>) -> Cow<'_, HashSet<(u32, i32, i32)>> {
+        if slots.is_subset(&self.waiting) {
+            return Cow::Borrowed(self.waiting_cells());
+        }
+        Cow::Owned(self.cells_behind(&self.waiting.union(slots).copied().collect()))
+    }
+
+    /// The cells (from 1) that show the results `slots`, and those that read one of them.
+    fn cells_behind(&self, slots: &HashSet<u32>) -> HashSet<(u32, i32, i32)> {
+        let mut out = HashSet::new();
+        if slots.is_empty() {
+            return out;
+        }
+        let Some(m) = self.model.as_ref() else { return out };
+        let mut waiting = Waiting::default();
+        for c in self.slot_cells().iter().filter(|c| slots.contains(&c.slot)) {
+            if let Some((sheet, _)) = self.visible_sheet(&c.cell.sheet) {
+                waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
             }
-            let Some(m) = self.model.as_ref() else { return out };
-            let mut waiting = Waiting::default();
-            for c in self.slot_cells().iter().filter(|c| self.waiting.contains(&c.slot)) {
-                if let Some((sheet, _)) = self.visible_sheet(&c.cell.sheet) {
-                    waiting.add(sheet, c.cell.row as i32, c.cell.column as i32);
+        }
+        let formulas = self.formula_reads().unwrap_or_default();
+        for _ in 0..MAX_ROUNDS {
+            let mut spread = false;
+            for ((sheet, row, column), reads) in &formulas {
+                if !waiting.has(*sheet, *row, *column) && reads.iter().any(|b| waiting.any_in(b)) {
+                    // A cell a table answers by itself has its own word on this.
+                    let content = if self.table_cells.is_empty() { String::new() } else { m.get_cell_content(*sheet, *row, *column).unwrap_or_default() };
+                    spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
                 }
             }
-            let formulas = self.formula_reads().unwrap_or_default();
-            for _ in 0..MAX_ROUNDS {
-                let mut spread = false;
-                for ((sheet, row, column), reads) in &formulas {
-                    if !waiting.has(*sheet, *row, *column) && reads.iter().any(|b| waiting.any_in(b)) {
-                        // A cell a table answers by itself has its own word on this.
-                        let content = if self.table_cells.is_empty() { String::new() } else { m.get_cell_content(*sheet, *row, *column).unwrap_or_default() };
-                        spread |= slot_of(&content).is_none() && waiting.add(*sheet, *row, *column);
-                    }
-                }
-                if !spread {
-                    break;
-                }
+            if !spread {
+                break;
             }
-            for ((sheet, column), rows) in waiting.0 {
-                out.extend(rows.into_iter().map(|row| (sheet, row, column)));
-            }
-            out
-        })
+        }
+        for ((sheet, column), rows) in waiting.0 {
+            out.extend(rows.into_iter().map(|row| (sheet, row, column)));
+        }
+        out
     }
 
     /// What the formula of a cell reads (from 1), a table cell's by the formula it shows.

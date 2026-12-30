@@ -1082,6 +1082,26 @@ async fn issue_321_what_is_left_of_such_a_read_says_that_it_was_not_final() {
     server.stop().await;
 }
 
+/// The ledger keeps what an agent was given after the result itself is gone. No sheet cell was read,
+/// so it names no number of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_321_the_ledger_entry_of_such_a_read_says_that_it_was_not_final() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = governed(dir.path()).await;
+    let (wb, mut ws, p, mut mcp) = start(&server).await;
+    add_offers(&mut ws).await;
+    let mut held = largest_becomes_500(&server, &wb, &mut ws, &p).await;
+    for (column, exact) in [("price", Some(&json!(false))), ("fixed", None)] {
+        let answer = mcp.read(&mut held, "preview_table", json!({ "workbook": wb, "table": "offers", "columns": ["id", column] })).await;
+        let entries = read_receipts(&server, &wb);
+        let entry = entries.iter().find(|e| e["handle"] == answer["handle"]).unwrap_or_else(|| panic!("no entry for the read: {entries:?}"));
+        assert_eq!((entry.get("exact"), entry.get("waiting_cells")), (exact, None), "{column}: {entry}");
+    }
+    assert!(held.is_some(), "the cell waited all the time");
+    drop(held);
+    server.stop().await;
+}
+
 /// The server's own limits: 200 formulas over 40,000 records take too long for one change. The
 /// calculation is held open where its results would be stored. F1 adds the 200 results up.
 #[tokio::test(flavor = "multi_thread")]

@@ -99,9 +99,21 @@ those among the rows shown. Each page of `fetch_result` lists the cells among it
 `"exact": false` even if it has none. Both are absent when no cell waited. The receipt, the ledger
 entry and `verify_result` give only the number: `"exact": false, "waiting_cells": 1`.
 
-`exact` is true when no cell waited, the result was not cut short (`truncated`), and no Table in it was
-sorted or filtered by formula results that are out of date. In that last case `details.outdated` says why,
-and whether reading again helps; the pages and `verify_result` say `"exact": false` too.
+A Table can have a formula column that reads a sheet cell. While that cell waits, the rows hold values
+worked out from its earlier result. `preview_table`, `read_range`, `run_query`, `run_saved_query` and
+`run_analysis` then say `"exact": false`, and `details.outdated` says why. This counts the columns a read
+shows, sorts by or filters by, and the columns and Tables that those look up. A query or an analysis counts
+every column of the Tables it reads. When the workbook keeps changing during such a read, the answer is
+marked in the same way.
+
+`exact` is true when no cell waited, the result was not cut short (`truncated`), no Table in it was
+sorted or filtered by formula results that are out of date, and no column in it reads a cell that waits. In
+the last two cases `details.outdated` says why, and whether reading again helps; the pages, the receipt,
+the ledger entry and `verify_result` say `"exact": false` too.
+
+Two cases are not marked yet. A total over such a Table shows its earlier value without a mark while the
+first cell waits, and so do rows that read that total (#361). `describe_workbook` shows sample values
+without saying whether they wait.
 
 ## Changing a workbook
 

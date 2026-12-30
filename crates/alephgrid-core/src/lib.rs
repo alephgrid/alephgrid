@@ -113,6 +113,7 @@ pub use changeset::{AgentChange, CellSample, CellWrite, ChangeOp, Changeset, Cha
 pub use provenance::{Outcome, Overwritten};
 pub use checks::{Check, CheckResult};
 pub use figures::{FigureImpact, FigureSource, FigureValue, GroupValues, KeyAmount, KeyFigure, PeriodChange, RevertGroup, RevertRefusal, Valuation, ValuationResult, MAX_KEYS as MAX_VALUATION_KEYS};
+pub use recalc::CellsBehind;
 pub use premises::{Premise, PremiseCheck, PremiseTable, TableChange};
 pub use locks::{LockVerification, PeriodLock};
 pub use descriptions::Description;

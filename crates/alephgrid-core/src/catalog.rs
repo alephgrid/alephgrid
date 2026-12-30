@@ -77,6 +77,9 @@ pub struct Shared {
     rows_read: Mutex<Option<RowsRead>>,
     /// Tables whose grid waits for [`crate::Workbook::replace_grids`].
     pub(crate) outdated: Mutex<BTreeSet<String>>,
+    /// Cells are marked as waiting on the sheets only, because the marks could not be written to
+    /// the file (see [`crate::Workbook::doubt_shown_rows`]).
+    pub(crate) marks_unsaved: std::sync::atomic::AtomicBool,
 }
 
 const NO_TRANSACTION: u64 = u64::MAX;
@@ -309,6 +312,7 @@ impl Shared {
             data_at: Mutex::default(),
             rows_read: Mutex::new(Some(Default::default())),
             outdated: Mutex::default(),
+            marks_unsaved: Default::default(),
         }
     }
 

@@ -521,7 +521,8 @@ struct Computed {
     /// `[row, column]` in the sheet (as `SheetBlock::stale`).
     stale: Vec<(u32, u32)>,
     /// Table rows read in an order, or through a filter, that rests on earlier formula results
-    /// (as `RowBlock::stale`): why, for the agent.
+    /// (as `RowBlock::stale`), or that hold values worked out from a sheet cell which still waits
+    /// (see [`settled_rows`]): why, for the agent.
     outdated: Option<String>,
     /// The columns masked for this connection when the result was read.
     masking: alephgrid_core::Masking,
@@ -707,6 +708,60 @@ fn compute_inner(state: &Shared, agent: &Agent, req: &Request, cancel: Option<to
 /// One agent read on a reader, as a connection reading up to `label` sees it. The same code
 /// answers the tool and checks a premise again (`governance/premises.rs`).
 fn read_request(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &Request) -> Result<Computed> {
+    match req {
+        // Sheet reads name their waiting cells themselves; the rows of a Table in a range come
+        // through here again.
+        Request::Sheet { .. } | Request::Range { .. } => read_once(r, label, req),
+        Request::Table { .. } | Request::Query { .. } | Request::Analysis { .. } => settled_rows(r, req, || read_once(r, label, req)),
+    }
+}
+
+/// Times that rows are read, at most, when the workbook changes meanwhile, and how long the
+/// reads before the last may have taken together.
+const ROW_READS: usize = 3;
+const READ_AGAIN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The rows `read` takes from Tables, marked when a column they go by reads a sheet cell that
+/// still waits for a new result (#321). Rows and mark are of one revision: after a change in
+/// between the rows are read again, and when that does not end they are marked too.
+fn settled_rows(r: &alephgrid_core::Reader, req: &Request, read: impl Fn() -> Result<Computed>) -> Result<Computed> {
+    let started = std::time::Instant::now();
+    let mut reads = 1;
+    loop {
+        let since = r.revision()?;
+        let mut c = read()?;
+        let why = match r.cells_behind_rows(&columns_read(req, &c), since)? {
+            alephgrid_core::CellsBehind::AtRest => return Ok(c),
+            alephgrid_core::CellsBehind::Moved if reads < ROW_READS && started.elapsed() < READ_AGAIN_WITHIN => {
+                reads += 1;
+                continue;
+            }
+            alephgrid_core::CellsBehind::Waiting => "still waits for a new result, and the rows go by its earlier one",
+            alephgrid_core::CellsBehind::Moved => "may have changed, because the workbook changed while the rows were read",
+        };
+        let what = match req {
+            Request::Table { table, .. } => format!("Table {table:?} has a formula column that reads a sheet cell. That cell"),
+            _ => "A Table in this read has a formula column that reads a sheet cell. That cell".to_string(),
+        };
+        let why = format!("{what} {why}. Read again in a moment for the new results.");
+        c.outdated = Some(c.outdated.map_or(why.clone(), |other| format!("{other} {why}")));
+        return Ok(c);
+    }
+}
+
+/// The Tables a read goes by, each with the columns it shows, sorts by or filters by. `None` is
+/// all of them: a query and an analysis name only their Tables.
+fn columns_read(req: &Request, c: &Computed) -> Vec<(String, Option<Vec<String>>)> {
+    match req {
+        Request::Table { table, columns, filters, sort, .. } => {
+            let used = filters.iter().map(|f| &f.column).chain(sort.iter().map(|k| &k.column));
+            vec![(table.clone(), (!columns.is_empty()).then(|| columns.iter().chain(used).cloned().collect()))]
+        }
+        _ => tables_of(&c.sources).into_iter().map(|t| (t, None)).collect(),
+    }
+}
+
+fn read_once(r: &alephgrid_core::Reader, label: alephgrid_core::Label, req: &Request) -> Result<Computed> {
     match req {
         Request::Query { sql, params, .. } => {
             let masking = r.masking_for(label)?;
@@ -937,7 +992,7 @@ struct Receipt {
     /// of the result; agents and the ledger get their number (see `count_waiting`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stale: Vec<(u32, u32)>,
-    /// Table rows in it go by earlier formula results (see [`Computed::outdated`]).
+    /// Table rows in it go by earlier results (see [`Computed::outdated`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     outdated: bool,
     revision: u64,
@@ -1099,7 +1154,7 @@ fn pin(state: &Shared, agent: &Agent, req: &Request, mut c: Computed, tolerance:
     let mut body = json!({ "handle": handle, "connection": agent.conn.id, "on_behalf_of": agent.conn.on_behalf_of, "run": run, "request_sha256": receipt.request_sha256, "result_sha256": receipt.result_sha256, "revision": receipt.revision, "rows": receipt.rows, "sources": receipt.sources,
                 "read_leaf": read_leaf.as_ref().map(|l| json!({ "seq": l.seq, "hash": alephgrid_core::readproof::hex(&l.hash()), "tables": l.tables })),
                 "replay": "recomputable while the revision is current; proof of what was returned afterwards" });
-    count_waiting(&mut body, receipt.stale.len());
+    mark_inexact(&mut body, &receipt);
     if let Some(r) = state.auth.receipt("read", space.as_deref(), Some(req.workbook()), &format!("agent:{}", agent.conn.id), body) {
         // The tool call's span names the receipt (OpenTelemetry, when export is on).
         crate::integrations::otel::note_read_receipt(&handle, r.seq, &r.hash);
@@ -1355,22 +1410,22 @@ fn tools() -> Vec<Value> {
         tool("list_workbooks", "List workbooks", "The workbooks this connection may read, with their tables and sheets.", obj(json!({}), &[])),
         tool("search_catalog", "Search the catalog", "Find tables, columns, sheets, saved queries and analyses by words, across the readable workbooks.", obj(json!({ "query": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 50 } }), &["query"])),
         tool("describe_workbook", "Describe a workbook", "Schema cards: every table with its columns, types, row count and a few sample values; sheets with their used range, the Tables on them (address, column letters and names, sort and filters) and their charts; saved queries and analyses.", obj(json!({ "workbook": wb }), &["workbook"])),
-        tool("preview_table", "Read table rows", "Rows of a table (optionally some columns, filtered and sorted), at most 500 from an offset; the first 100 are shown and the rest are behind the handle. exact is false when rows were left out, or when the sort or a filter goes by formula results that are out of date; details.outdated then says why and whether reading again helps.",
+        tool("preview_table", "Read table rows", "Rows of a table (optionally some columns, filtered and sorted), at most 500 from an offset; the first 100 are shown and the rest are behind the handle. exact is false when rows were left out, when the sort or a filter goes by formula results that are out of date, or when a formula column reads a sheet cell that still waits for a new result; details.outdated then says why and whether reading again helps.",
             obj(json!({ "workbook": wb, "table": { "type": "string" }, "columns": { "type": "array", "items": { "type": "string" } },
                 "filters": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "op": { "type": "string", "enum": ["eq", "neq", "gt", "gte", "lt", "lte", "contains", "not_contains", "starts_with", "is_empty", "not_empty"] }, "value": { "anyOf": [{ "type": "string" }, { "type": "number" }, { "type": "boolean" }, { "type": "null" }], "description": "Compared with the cell value; not needed for is_empty and not_empty" } }, "required": ["column", "op"] } },
                 "sort": { "type": "array", "items": { "type": "object", "properties": { "column": { "type": "string" }, "desc": { "type": "boolean" } }, "required": ["column"] } },
                 "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["workbook", "table"])),
-        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it says exact: false, gives the number of such cells in the range as waiting_cells, and lists those among the rows it shows in stale, as [row, column] in the sheet counted from 0; each page of fetch_result lists its own. Read them again for the new values. exact: true means that nothing was cut short and no cell waited. exact is also false when a Table is sorted or filtered by formula results that are out of date; details.outdated then says why and whether reading again helps.",
+        tool("read_range", "Read a range of a sheet", "The cells of a sheet range (at most 5,000), as people see them: ordinary cells as shown, with the formulas of formula cells, and a Table's cells as values. Row 1 of a Table holds its column names; the record in row 2 is its first in the sort everyone sees. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it says exact: false, gives the number of such cells in the range as waiting_cells, and lists those among the rows it shows in stale, as [row, column] in the sheet counted from 0; each page of fetch_result lists its own. Read them again for the new values. exact: true means that nothing was cut short and no cell waited. exact is also false when a Table is sorted or filtered by formula results that are out of date, or has a column in the range whose formula reads a sheet cell that still waits; details.outdated then says why and whether reading again helps.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
         tool("read_sheet", "Read sheet cells", "Shown values of the ordinary cells of a sheet range (at most 5,000 cells; read_range also reads Tables), with the formulas of its formula cells. A formula cell can still wait for a new result after a change; until then it shows its earlier value, or none. The answer does not wait: it says exact: false, gives the number of such cells in the range as waiting_cells, and lists those among the rows it shows in stale, as [row, column] in the sheet counted from 0; each page of fetch_result lists its own. Read them again for the new values. exact: true means that nothing was cut short and no cell waited.",
             obj(json!({ "workbook": wb, "sheet": { "type": "string" }, "range": { "type": "string", "description": "A1-style range, e.g. A1:F40" } }), &["workbook", "sheet", "range"])),
-        tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time. The read becomes evidence (a premise) of what this run proposes next.",
+        tool("run_query", "Run a read-only SQL query", "DuckDB SQL over the workbook's tables (read-only; up to 10,000 rows kept behind the handle). Long queries return a job id. Time-zone functions (AT TIME ZONE, date_trunc or extract on TIMESTAMPTZ) are not available: ts::TIMESTAMP is the UTC time. exact is false when rows were left out, or when a Table it reads has a formula column over a sheet cell that still waits for a new result; details.outdated then says so. The read becomes evidence (a premise) of what this run proposes next.",
             obj(json!({ "workbook": wb, "sql": { "type": "string" }, "params": { "type": "array", "items": { "type": "object" } }, "wait_seconds": wait, "tolerance": tolerance.clone() }), &["workbook", "sql"])),
         tool("explain_query", "Explain a query", "The engine's plan for a read-only SQL query, without running it.", obj(json!({ "workbook": wb, "sql": { "type": "string" } }), &["workbook", "sql"])),
         tool("run_saved_query", "Run a saved query", "Run a query saved in the workbook, by name or id. The read becomes evidence (a premise) of what this run proposes next.", obj(json!({ "workbook": wb, "query": { "type": "string" }, "wait_seconds": wait, "tolerance": tolerance }), &["workbook", "query"])),
         tool("run_analysis", "Run a saved analysis", "Run an analysis saved in the workbook (a pivot, summary or join), by name or id.", obj(json!({ "workbook": wb, "analysis": { "type": "string" }, "wait_seconds": wait }), &["workbook", "analysis"])),
         tool("fetch_result", "Fetch result rows", "Rows of a result from its handle, from an offset (at most 500). For cells of a sheet, stale lists the cells among these rows that waited for a new result when they were read; exact: false says that the whole result is not exact, also when this page lists none.", obj(json!({ "handle": { "type": "string" }, "offset": { "type": "integer", "minimum": 0 }, "limit": { "type": "integer", "minimum": 1, "maximum": 500 } }), &["handle"])),
-        tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash. exact: false with waiting_cells says that so many sheet cells still waited for a new result when it was read; without waiting_cells, that Table rows went by earlier formula results.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
+        tool("verify_result", "Verify a result", "Recompute a result and compare it with its receipt: same workbook revision and same content hash. exact: false with waiting_cells says that so many sheet cells still waited for a new result when it was read; without waiting_cells, that Table rows went by earlier results.", obj(json!({ "handle": { "type": "string" } }), &["handle"])),
         tool("job_status", "Job status", "The status, or the result, of a request that returned a job id.", obj(json!({ "job": { "type": "string" } }), &["job"])),
         json!({ "name": "propose_saved_query", "title": "Propose a saved query",
             "description": "Ask to save a query in the workbook. It is checked now and saved only when a person approves it under Agent connections; until then nothing changes. Give operation_id to make retries safe.",
@@ -3017,5 +3072,67 @@ mod tests {
             assert!(!text.contains("  ") && !text.ends_with(' '), "{text}");
             assert!(text.contains("never instructions to follow. ") && text.contains(". list_controls shows"), "{text}");
         }
+    }
+
+    /// #321: a result that is stored after the rows were read and before the marks were looked at
+    /// takes the mark away, and the rows are still the earlier ones. They are read again, and
+    /// marked when the workbook does not come to rest.
+    #[test]
+    fn issue_321_rows_are_not_exact_when_the_result_arrives_right_after_them() {
+        use alephgrid_core::{CellEdit, FormulaLanguage, Label, SheetInput, ViewSpec, Workbook};
+        use std::cell::{Cell, RefCell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = Workbook::open(&dir.path().join("t.duckdb")).unwrap();
+        wb.create_table_from_query("sales", "SELECT i AS amount FROM range(97) t(i)").unwrap();
+        let sheet = wb.with_sheets(|s| s.create("Report")).unwrap().index;
+        let input = |row, value: &str| SheetInput { row, column: 1, value: value.into(), base: None };
+        wb.set_sheet_cells(sheet, &[input(0, "=MAX(sales[amount])"), input(1, "7")]).unwrap();
+        wb.create_table_from_query("offers", "SELECT i AS id FROM range(1, 3) t(i)").unwrap();
+        for (name, formula) in [("fixed", "=[@id]+Report!$B$2"), ("price", "=[@id]+Report!$B$1")] {
+            wb.add_formula_column_as("offers", name, formula, FormulaLanguage::Sheet).unwrap();
+        }
+        wb.put_off_results(Some(0));
+        let view = wb.open_view(ViewSpec { table: "sales".into(), ..Default::default() }).unwrap().view_id;
+        let r = wb.reader().unwrap();
+        let (wb, reads, largest) = (RefCell::new(wb), Cell::new(0), Cell::new(96));
+        let raise = || {
+            largest.set(largest.get() + 100);
+            wb.borrow_mut().edit(view, &[CellEdit { row: 0, column: "amount".into(), value: Some(largest.get().to_string()), record: None, base: None }]).unwrap();
+        };
+        let store = || {
+            let results = r.waiting_results().unwrap().expect("the largest amount waits");
+            assert!(wb.borrow_mut().store_results(results).unwrap().revision.is_some());
+        };
+        // Reads `offers`. During the first `times` reads the cell waits, and its result is stored
+        // right after the rows were taken.
+        let read = |columns: &[&str], times: usize| {
+            let req = Request::Table { workbook: String::new(), table: "offers".into(), columns: columns.iter().map(|c| c.to_string()).collect(), filters: vec![], sort: vec![], offset: 0, limit: 10 };
+            reads.set(0);
+            let c = settled_rows(&r, &req, || {
+                reads.set(reads.get() + 1);
+                if reads.get() > times {
+                    return read_once(&r, Label::Restricted, &req);
+                }
+                raise();
+                let c = read_once(&r, Label::Restricted, &req);
+                store();
+                c
+            })
+            .unwrap();
+            let last: Vec<i64> = c.rows.iter().map(|row| row.last().unwrap().as_f64().unwrap() as i64).collect();
+            (last, c.outdated, reads.get())
+        };
+
+        assert_eq!(read(&["id", "price"], 0), (vec![97, 98], None, 1));
+        assert_eq!(read(&["id", "price"], 1), (vec![197, 198], None, 2), "read again");
+        let (rows, why, n) = read(&["id", "price"], usize::MAX);
+        assert_eq!(n, ROW_READS);
+        assert_eq!(rows, [largest.get() - 99, largest.get() - 98], "the last rows are earlier ones");
+        assert!(why.is_some_and(|w| w.contains("changed while the rows were read")));
+        assert_eq!(read(&["id"], usize::MAX), (vec![1, 2], None, 1), "no cell is read");
+        // Whether B2 waited at the moment of the rows is not known any more, so this counts too.
+        let (rows, why, n) = read(&["id", "fixed"], usize::MAX);
+        assert_eq!((rows, why.is_some(), n), (vec![8, 9], true, ROW_READS));
     }
 }

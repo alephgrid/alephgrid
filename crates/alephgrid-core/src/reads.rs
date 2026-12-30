@@ -45,7 +45,7 @@ pub(crate) struct Graph {
 
 impl Graph {
     /// Nodes reachable from `from` (not including `from` unless a path leads back to it).
-    fn closure(&self, from: &[Node]) -> std::collections::HashSet<Node> {
+    pub(crate) fn closure(&self, from: &[Node]) -> std::collections::HashSet<Node> {
         let mut seen = std::collections::HashSet::new();
         let mut stack: Vec<Node> = from.iter().flat_map(|n| self.deps.get(n).cloned().unwrap_or_default()).collect();
         while let Some(n) = stack.pop() {
