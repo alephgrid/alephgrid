@@ -515,8 +515,8 @@ async fn issue_335_the_rarer_device_names_are_devices_too() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn issue_335_an_upload_name_that_windows_cannot_hold_is_kept_under_another_name() {
-    // Two letters before the colon: Windows takes one letter for a drive, `a:b.csv` for `b.csv` on it.
-    let mut names: Vec<String> = ["a.csv:x", "ab:c.csv", "sales.csv.", "sales.csv ", "sales.csv. .", "sales."].map(String::from).to_vec();
+    // `a:b.csv` is a name as well, and not `b.csv` on a drive `a:`.
+    let mut names: Vec<String> = ["a.csv:x", "a:b.csv", "ab:c.csv", "sales.csv.", "sales.csv ", "sales.csv. .", "sales."].map(String::from).to_vec();
     names.extend("<>\"|?*".chars().map(|c| format!("q{c}4.csv")));
     names.extend(["???.csv".to_string(), "*".to_string()]);
     names.extend(['\0', '\u{1}', '\t', '\n', '\r', '\u{1f}', '\u{7f}'].map(|c| format!("q{c}4.csv")));
