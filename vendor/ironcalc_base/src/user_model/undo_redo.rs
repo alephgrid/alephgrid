@@ -64,6 +64,13 @@ impl<'a> UserModel<'a> {
                                 .update_cell(*row, *column, value)?;
                         }
                         None => {
+                            // The cell did not exist before this input. Remove it
+                            // again rather than clearing its contents, because
+                            // clearing keeps the style parsed from the input (a
+                            // percent, date or copied formula format) on an empty
+                            // cell (issue #149). Removing it restores default or
+                            // inherited row/column formatting.
+                            let ws = self.model.workbook.worksheet_mut(*sheet)?;
                             if spill_dims.is_some() {
                                 // The spill cells were already cleared above; only
                                 // the anchor itself remains.  range_clear_all would
@@ -71,16 +78,9 @@ impl<'a> UserModel<'a> {
                                 // that were just restored by earlier diffs in this
                                 // same undo operation (e.g. the cut source that
                                 // overlaps the paste target's spill area).
-                                let _ = self
-                                    .model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .cell_clear_contents(*row, *column);
+                                let _ = ws.remove_cell(*row, *column);
                             } else {
-                                self.model
-                                    .workbook
-                                    .worksheet_mut(*sheet)?
-                                    .cell_clear_contents(*row, *column)?;
+                                ws.remove_cell(*row, *column)?;
                             }
                         }
                     }

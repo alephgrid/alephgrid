@@ -64,12 +64,11 @@ impl UserModel<'_> {
                     .worksheet(sheet)?
                     .cell(row, column)
                     .map(Cow::into_owned);
-                // If it is a spill cell we want to save the old value as None, because
-                // the value of a spill cell is determined by the anchor cell
-                let old_value = if matches!(old_value, Some(Cell::SpillCell { .. })) {
-                    None
-                } else {
-                    old_value
+                // The value of a spill cell comes from its anchor, so an empty cell with its style is
+                // saved: undo gives back the style, and evaluate() the spill (as in delete_rows).
+                let old_value = match old_value {
+                    Some(Cell::SpillCell { s, .. }) => Some(Cell::EmptyCell { s }),
+                    other => other,
                 };
                 self.model
                     .set_user_input(sheet, row, column, label.to_string())?;
