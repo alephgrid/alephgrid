@@ -1189,8 +1189,8 @@ fn upload_name(filename: &str) -> ApiResult<String> {
         .map(|s| s.to_string_lossy().to_string())
         .filter(|s| !s.starts_with('.'))
         .ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "invalid filename"))?;
-    if name.len() > 255 {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "the file's name is too long; give it one of at most 255 bytes"));
+    if crate::names::is_too_long(&name) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, crate::names::TOO_LONG));
     }
     Ok(name)
 }

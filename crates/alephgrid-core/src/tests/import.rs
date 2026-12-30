@@ -330,3 +330,33 @@ fn issue_335_the_name_a_person_gave_is_the_one_shown() {
     let t = wb.import_file(&path, None).unwrap();
     assert_eq!((t.name.as_str(), source(&wb, &t.name).as_str()), ("con_2", "_con.csv"));
 }
+
+/// The server goes on with the same workbook after a panic: the next person's import must not
+/// carry the name, the person or the stop of the one that ended so.
+#[test]
+fn issue_335_a_panic_in_an_import_leaves_no_name_behind() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "next.csv", "a\n1\n");
+    let mut wb = Workbook::open_in_memory().unwrap();
+    let stop = std::sync::Arc::new(crate::import::ImportStop::default());
+    let stopped = catch_unwind(AssertUnwindSafe(|| {
+        wb.acting_as("first", |wb| {
+            wb.stoppable(&stop, |wb| {
+                wb.reading_as("first.csv", |wb| {
+                    wb.preview_file(&path, &[])?;
+                    panic!("a bug that a file reaches");
+                    #[allow(unreachable_code)]
+                    Ok(())
+                })
+            })
+        })
+    }));
+    assert!(stopped.is_err());
+    assert!(stop.stop());
+    assert_eq!(wb.preview_file(&path, &[]).unwrap().suggested_name, "next");
+    let t = wb.import_file(&path, None).unwrap();
+    assert_eq!(t.name, "next");
+    assert_eq!(wb.sheet_tables(None).unwrap()[0].source.label, "next.csv");
+    assert_eq!(wb.actor, None);
+}

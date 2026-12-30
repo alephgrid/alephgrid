@@ -444,17 +444,12 @@ async fn issue_336_a_restored_data_folder_is_private_on_windows() {
 async fn issue_336_a_refused_restore_removes_no_folder_that_was_there() {
     let parent = tempfile::tempdir().unwrap();
     let (_, path) = made_and_backed_up(&parent.path().join("made")).await;
-    let target = tempfile::tempdir().unwrap();
-    let now = alephgrid_core::storage::now_ms();
-    let taken: Vec<_> = (now..now + 20_000).map(|ms| target.path().join(format!(".alephgrid-restore-{ms}"))).collect();
-    for dir in &taken {
+    let make = |dir: &std::path::Path| {
         std::fs::create_dir(dir).unwrap();
         std::fs::write(dir.join("mine"), b"x").unwrap();
-    }
-    let done = alephgrid_server::backup::restore(&path, &target.path().join("data"));
-    let after = alephgrid_core::storage::now_ms();
-    assert!(after < now + 20_000, "this machine was too slow for the test: {} ms", after - now);
-    assert!(format!("{:#}", done.unwrap_err()).contains("staging directory"));
+    };
+    let (_target, taken, err) = restore_with_every_name_taken(&path, make).await;
+    assert!(format!("{err:#}").contains("staging directory"), "{err:#}");
     let gone: Vec<_> = taken.iter().filter(|dir| !dir.join("mine").is_file()).collect();
     assert!(gone.is_empty(), "removed: {gone:?}");
 }
@@ -514,9 +509,9 @@ async fn issue_335_a_backup_cannot_make_a_folder_named_like_a_device() {
         std::fs::write(path.join("manifest.json"), manifest.replace(&wb, id)).unwrap();
         let target = tempfile::tempdir().unwrap();
         let err = alephgrid_server::backup::restore(&path, &target.path().join("data")).unwrap_err();
-        assert!(format!("{err:#}").contains("invalid workbook id"), "{err:#}");
+        assert!(format!("{err:#}").contains("Windows reserves this name"), "{err:#}");
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
         let problems = alephgrid_server::backup::verify(&path, false).unwrap().problems;
-        assert!(problems.iter().any(|p| p.contains("invalid workbook id")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.contains("invalid workbook id") && p.contains("Windows reserves this name")), "{problems:?}");
     }
 }

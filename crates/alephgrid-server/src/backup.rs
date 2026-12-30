@@ -314,8 +314,8 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
     }
     // 1. Every file is exactly what was backed up.
     for e in &manifest.workbooks {
-        if !crate::state::valid_new_id(&e.id) {
-            bail!("invalid workbook id {:?} in the manifest", e.id);
+        if let Some(problem) = id_problem(&e.id) {
+            bail!(problem);
         }
         let db = src.join(&e.id).join(DB_FILE);
         let sum = sha256_file(&db)?;
@@ -393,12 +393,8 @@ pub fn restore_keyed(src: &Path, data_dir: &Path, key: &alephgrid_auth::KeySourc
 
 /// Make the new directory `staging`, which becomes the restored `data_dir`: on Windows open to
 /// the current user only, on Unix with the ordinary mode, or a stricter one that `data_dir` has.
-/// It is an error if anything is already there (SEC.14).
-fn make_staging(staging: &Path, data_dir: &Path) -> Result<()> {
-    // On Windows the function below takes a directory that exists as it is.
-    if staging.symlink_metadata().is_ok() {
-        bail!("it is there already");
-    }
+/// The system refuses it if anything is already there, so it is always our own (SEC.14).
+fn make_staging(staging: &Path, data_dir: &Path) -> std::io::Result<()> {
     #[cfg_attr(windows, allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -408,13 +404,17 @@ fn make_staging(staging: &Path, data_dir: &Path) -> Result<()> {
     }
     #[cfg(windows)]
     let _ = data_dir;
-    alephgrid_auth::private::create_dir(&b, staging)?;
-    // And one that somebody made since the check is not ours.
-    #[cfg(windows)]
-    if !alephgrid_auth::private::is_private(staging)? {
-        bail!("another user made it");
+    alephgrid_auth::private::create_new_dir(&b, staging)
+}
+
+/// What is wrong with a workbook's id in a manifest, which names a directory; `None` when it
+/// can be used.
+fn id_problem(id: &str) -> Option<String> {
+    if crate::state::valid_new_id(id) {
+        return None;
     }
-    Ok(())
+    let why = if crate::names::is_device(id) { "Windows reserves this name for a device" } else { "an id has 1 to 64 letters, digits, - and _" };
+    Some(format!("invalid workbook id {id:?} in the manifest: {why}"))
 }
 
 /// Free bytes on the file system holding `dir`, when the platform says.
@@ -818,8 +818,8 @@ pub fn verify_with(src: &Path, deep: bool, evidence_key: Option<&serde_json::Val
         None
     };
     for e in &manifest.workbooks {
-        if !crate::state::valid_new_id(&e.id) {
-            problems.push(format!("invalid workbook id {:?} in the manifest", e.id));
+        if let Some(problem) = id_problem(&e.id) {
+            problems.push(problem);
             continue;
         }
         let db = src.join(&e.id).join(DB_FILE);

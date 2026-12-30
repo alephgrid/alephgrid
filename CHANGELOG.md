@@ -20,13 +20,6 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   were named in it. When it keeps your settings, the script also leaves the owner and mode of data and
   backup folders that exist, and warns when one belongs to another user than the service. It writes the
   settings through a temporary file whose name cannot be prepared by others.
-- **On Windows, a file you import can no longer be opened as a device.** `con.csv` or `com1.csv` is a device
-  there and not a file. On every system the server now keeps a file with such a name, or with characters
-  that Windows does not allow, under another name. You still see the name you sent. A new realm cannot
-  have such a name, and a backup with such a workbook id is not restored. (#335)
-- **On Windows, a restored data folder is private to the user who restored it**, like one the server makes.
-  On every system a restore that is refused no longer removes a folder that was there before, and a data
-  folder that was closed to other users stays closed. (#336)
 
 ### Fixed
 
@@ -199,6 +192,16 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
   earlier value and says nothing. (#291)
 - An agent connection that only reads, used with its own key, sees only the tools it can call. Its tool
   list is about 60% smaller. (#326)
+- **File names are ready for Windows**, for which there is no release yet. There `con.csv` is the console and
+  not a file. On every system the server now keeps a file with such a name, or with a character that
+  Windows does not allow, under another name while it reads it. You still see the name you sent. On macOS
+  and Linux too, a new realm cannot be named like a device, such as `con`, and a backup with such a
+  workbook id is not restored; the server never makes such ids. On Linux a long name in a script such as
+  Chinese or Hindi is no longer refused: a name can have 255 characters. (#335)
+- **A restore that is refused no longer removes a folder that was there before.** This was so on macOS and
+  Linux when a folder already had the name that the restore wanted to work in. An empty data folder that
+  was closed to other users now stays closed when you restore into it. In the coming Windows version the
+  restored folder is private to the user who restores, like one that the server makes. (#336)
 
 ### New: a plugin for agents
 

@@ -24,8 +24,15 @@ pub fn create_dir(builder: &DirBuilder, dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Create the directory `dir` itself with `builder` (not recursive; the mode on Unix). Anything
+/// that is already there is an error (`AlreadyExists`), so the directory is always one made here.
+#[cfg(not(windows))]
+pub fn create_new_dir(builder: &DirBuilder, dir: &Path) -> io::Result<()> {
+    builder.create(dir)
+}
+
 #[cfg(windows)]
-pub use windows::{create_dir, is_private, open_new};
+pub use windows::{create_dir, create_new_dir, is_private, open_new};
 
 #[cfg(windows)]
 mod windows {
@@ -183,20 +190,30 @@ mod windows {
         if let Some(parent) = dir.parent() {
             create_dir(builder, parent)?;
         }
+        match create_new_dir(builder, dir) {
+            // Another process made it first.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+            made => made,
+        }
+    }
+
+    /// Create the directory `dir` itself, open to the current user only. Anything that is already
+    /// there is an error (`AlreadyExists`): the system refuses it while it makes the directory.
+    pub fn create_new_dir(_builder: &DirBuilder, dir: &Path) -> io::Result<()> {
         let sd = only_me("OICI")?;
         let sa = attributes(&sd);
         let name = wide(dir)?;
         // SAFETY: as in `open_new`.
         if unsafe { CreateDirectoryW(name.as_ptr(), &sa) } == 0 {
-            let e = io::Error::last_os_error();
-            // Another process made it first.
-            return if dir.is_dir() { Ok(()) } else { Err(e) };
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: as in `open_new`; a directory is opened with backup semantics.
         let made = unsafe {
             let h = CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, null(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, null_mut());
             if h == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                let _ = std::fs::remove_dir(dir);
+                return Err(e);
             }
             File::from_raw_handle(h as _)
         };

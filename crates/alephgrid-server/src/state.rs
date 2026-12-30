@@ -1510,10 +1510,13 @@ pub fn allowed_dirs(data_dir: &Path, workbook: &str, temp: &Path) -> Result<Vec<
 /// `(staged file, dir)`.
 pub fn stage_file(dir: &Path, file: &Path) -> Result<(PathBuf, PathBuf)> {
     let name = file.file_name().ok_or_else(|| anyhow!("{} is not a file", file.display()))?;
+    let shown = name.to_string_lossy();
+    if crate::names::is_too_long(&shown) {
+        bail!(crate::names::TOO_LONG);
+    }
     if !file.is_file() {
         bail!("{} is not a file", file.display());
     }
-    let shown = name.to_string_lossy();
     let staged = match crate::names::stored_name(&shown) {
         std::borrow::Cow::Borrowed(_) => dir.join(name),
         std::borrow::Cow::Owned(other) => dir.join(other),

@@ -33,6 +33,19 @@ use crate::sqlpolicy::{self, QueryParam};
 use crate::steps::Part;
 use crate::storage::{self, HistoryEntry, OpenReport, ID, ORD, ORD_GAP};
 
+/// Runs `back` on the workbook when it goes, also when a panic passes: the server goes on with
+/// the same workbook after one.
+struct PutBack<'a, F: FnMut(&mut Workbook)> {
+    wb: &'a mut Workbook,
+    back: F,
+}
+
+impl<F: FnMut(&mut Workbook)> Drop for PutBack<'_, F> {
+    fn drop(&mut self) {
+        (self.back)(self.wb);
+    }
+}
+
 fn name_on_disk(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
@@ -420,10 +433,9 @@ impl Workbook {
     /// Run `f` with changes it makes without a [`Mutation`] (imports, say) attributed to
     /// `actor` in the history.
     pub fn acting_as<T>(&mut self, actor: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let before = self.actor.replace(actor.to_string());
-        let out = f(self);
-        self.actor = before;
-        out
+        let mut before = self.actor.replace(actor.to_string());
+        let held = PutBack { wb: self, back: |wb| std::mem::swap(&mut wb.actor, &mut before) };
+        f(held.wb)
     }
 
     /// Run the import `f`, which `stop` can stop until its first change commits. (An Excel file
@@ -432,19 +444,17 @@ impl Workbook {
         if stop.stopped() {
             return Err(import::cancelled());
         }
-        let before = self.stop.replace(stop.clone());
-        let out = f(self);
-        self.stop = before;
-        out
+        let mut before = self.stop.replace(stop.clone());
+        let held = PutBack { wb: self, back: |wb| std::mem::swap(&mut wb.stop, &mut before) };
+        f(held.wb)
     }
 
     /// Run `f`, which previews or imports a file that people call `name`: the server may keep it
     /// under another name on disk, and nobody is shown that one.
     pub fn reading_as<T>(&mut self, name: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let before = self.file_name.replace(name.to_string());
-        let out = f(self);
-        self.file_name = before;
-        out
+        let mut before = self.file_name.replace(name.to_string());
+        let held = PutBack { wb: self, back: |wb| std::mem::swap(&mut wb.file_name, &mut before) };
+        f(held.wb)
     }
 
     /// What people call the file at `path`.

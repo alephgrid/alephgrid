@@ -887,7 +887,7 @@ async fn issue_335_a_name_that_is_too_long_is_refused_in_plain_words() {
     for name in [format!("{}.csv", "x".repeat(252)), format!("con.{}.csv", "x".repeat(252))] {
         let (status, body) = stage(&server, &wb, &name, b"a\n1\n".to_vec()).await;
         assert_eq!(status, 400, "{body}");
-        assert!(body["error"].as_str().unwrap().contains("at most 255 bytes"), "{body}");
+        assert!(body["error"].as_str().unwrap().contains("at most 255 characters"), "{body}");
     }
     assert!(files_under(&dir.path().join(".uploads")).is_empty());
     server.stop().await;

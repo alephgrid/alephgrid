@@ -6,9 +6,20 @@
 
 use std::borrow::Cow;
 
-/// The most bytes of a name made here. A file system takes 255; the copy of an Arrow file adds
-/// `.parquet.part` to the name of the file it stands beside.
+/// The most bytes of a name on disk that every system can hold.
+const MAX_BYTES: usize = 255;
+/// Where a name that is changed here is cut: `_` can still stand before it, and the copy of an
+/// Arrow file can add `.parquet.part`. (A name that is kept as it was sent can be longer.)
 const MAX_STORED: usize = 240;
+
+/// What a person is told about a name for which [`is_too_long`] holds.
+pub const TOO_LONG: &str = "the file's name is too long; give it one of at most 255 characters (an emoji counts as two)";
+
+/// Whether `sent` is longer than a file's name can be on any system: Windows and macOS hold 255
+/// UTF-16 units.
+pub fn is_too_long(sent: &str) -> bool {
+    sent.encode_utf16().count() > 255
+}
 
 /// Whether Windows reads `name` as a device, in any folder: `CON`, `nul.csv`, `Com1 .txt`.
 pub fn is_device(name: &str) -> bool {
@@ -30,7 +41,7 @@ fn is_refused(c: char) -> bool {
 /// `_` stands before a device's name, and a long name is cut; its ending stays, because the
 /// reader is chosen by it.
 pub fn stored_name(sent: &str) -> Cow<'_, str> {
-    if !sent.is_empty() && !is_device(sent) && !sent.contains(is_refused) && !sent.ends_with(['.', ' ']) {
+    if !sent.is_empty() && sent.len() <= MAX_BYTES && !is_device(sent) && !sent.contains(is_refused) && !sent.ends_with(['.', ' ']) {
         return Cow::Borrowed(sent);
     }
     let mut name = sent.trim_end_matches(['.', ' ']).replace(is_refused, "_");
@@ -108,6 +119,17 @@ mod tests {
         let longest = format!("{}.csv", "x".repeat(251));
         for same in ["sales.csv", "COM10.csv", "Q3 (final) [2].csv", "São Paulo.csv", ".con", "no extension", &longest] {
             assert_eq!(stored_name(same), same);
+        }
+    }
+
+    #[test]
+    fn issue_335_the_limit_counts_units_and_the_disk_bytes() {
+        for (letter, most) in [("x", 251), ("д", 251), ("语", 251), ("📈", 125)] {
+            let (fits, not) = (format!("{}.csv", letter.repeat(most)), format!("{}.csv", letter.repeat(most + 1)));
+            assert!(!is_too_long(&fits) && is_too_long(&not), "{letter}");
+            let stored = stored_name(&fits);
+            assert!(stored.len() <= MAX_BYTES && stored.ends_with(".csv") && fits.starts_with(stored.trim_end_matches(".csv")), "{stored:?}");
+            assert_eq!(stored == fits, letter == "x", "only a name of more than 255 bytes is cut");
         }
     }
 
