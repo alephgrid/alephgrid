@@ -582,7 +582,9 @@ fn a_copy_made_during_a_change_is_complete_in_its_file() {
 }
 
 /// Lists skip a copy that is being made. A transaction that uses it all the same changes
-/// nothing: the copy was written out before it was detached.
+/// nothing: the copy was written out before it was detached. Not on Windows: there the engine keeps
+/// a file it uses to itself, so nobody can read or sync such a copy, and making it fails instead.
+#[cfg(not(windows))]
 #[test]
 fn a_copy_held_by_name_is_complete_and_not_written_later() {
     const ALIAS: &str = "copy_held_by_name";

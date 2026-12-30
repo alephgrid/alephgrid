@@ -2724,7 +2724,10 @@ pub(crate) fn backup_as(conn: &Connection, path: &Path, alias: &str) -> Result<u
     if Path::new(&wal).exists() {
         bail!("the copy {} is not complete: the engine left a part of it in its log", path.display());
     }
-    if let Ok(f) = std::fs::File::open(path) {
+    #[cfg(windows)]
+    crate::storage::sync_when_closed(path)?;
+    #[cfg(not(windows))]
+    if let Ok(f) = crate::storage::open_to_sync(path) {
         f.sync_all()?;
     }
     Ok(revision)

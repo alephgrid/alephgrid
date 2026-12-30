@@ -67,7 +67,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut f = options.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
+    let mut f = alephgrid_auth::private::open_new(&options, &tmp).with_context(|| format!("writing {}", tmp.display()))?;
     f.write_all(bytes)?;
     f.sync_all()?;
     std::fs::rename(&tmp, path)?;
@@ -82,7 +82,7 @@ fn private_dir(dir: &Path) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         b.mode(0o700);
     }
-    b.create(dir).with_context(|| format!("creating {}", dir.display()))
+    alephgrid_auth::private::create_dir(&b, dir).with_context(|| format!("creating {}", dir.display()))
 }
 
 impl LocalAuth {
@@ -253,5 +253,7 @@ mod tests {
             assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
             assert_eq!(std::fs::metadata(dir.path().join("run").join("local.key")).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        #[cfg(windows)]
+        assert!(alephgrid_auth::private::is_private(&f).unwrap() && alephgrid_auth::private::is_private(&dir.path().join("run").join("local.key")).unwrap());
     }
 }

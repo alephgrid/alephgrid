@@ -308,10 +308,11 @@ fn bound_memory() {
 /// Run `f` with a directory only this user can open, removed afterwards.
 fn in_scratch<T>(f: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     let dir = std::env::temp_dir().join(format!("alephgrid-reader-{}", crate::auth::random_id()));
+    #[cfg_attr(windows, allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-    b.create(&dir)?;
+    alephgrid_auth::private::create_dir(&b, &dir)?;
     let out = f(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     out
