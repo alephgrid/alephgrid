@@ -478,14 +478,18 @@ fn the_editor_shows_all_of_a_time_that_its_cell_cannot_read_back() {
         ("[h]\"h \"mm", 1.1, "26:24"),
         ("[h]\"h \"mm", 1.0 + clock(2, 24, 15), "26:24:15"),
         ("[h]\"h \"mm", clock(9, 15, 0), "09:15"),
-        ("[h]:mm", -1.1, "-27:36"),
+        ("[h]:mm", -1.1, "-26:24"),
+        // Ten seconds below zero: the seconds are not shown, and stay.
+        ("[h]:mm", -clock(0, 0, 10), "0:00"),
+        ("[h]:mm:ss", -clock(0, 0, 10), "-0:00:10"),
+        // With words in the format a time below zero is given as its number.
+        ("[h]\"h \"mm", -1.5, "-1.5"),
     ]
     .into_iter()
     .filter_map(|(code, held, wanted)| {
         let text = opens(&sheet(code, &held.to_string()));
         opened_and_entered(code, held);
-        // How `[h]:mm` writes a negative time is not what is asked here.
-        (text != wanted && !(code == "[h]:mm" && held < 0.0)).then(|| format!("{code} {held}: {text:?}, wanted {wanted:?}"))
+        (text != wanted).then(|| format!("{code} {held}: {text:?}, wanted {wanted:?}"))
     })
     .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -640,4 +644,57 @@ fn issue_299_the_marks_of_steps_are_those_of_0_6_0() {
     let cell = |v: &str| PastedCell { value: v.into(), text: false, style: None, formula: None };
     wb.paste_cells(0, (0, 0), &[vec![cell("-0.1041666667"), cell("6")]], PasteMode::Values, &Default::default()).unwrap();
     assert_eq!(last_step(&wb).1, format!("{MARK_0_6_0}D0F599A5F91EEA51"));
+}
+
+/// The editor of a time below zero opens with what the cell now shows. Entered unchanged it keeps
+/// the seconds. Another number typed over it is undone and redone.
+#[test]
+fn an_edited_time_below_zero_is_undone_and_redone() {
+    let held = -clock(2, 30, 15);
+    let mut wb = sheet("[h]:mm", &held.to_string());
+    assert_eq!((shows(&wb).as_str(), opens(&wb).as_str()), ("-2:30", "-2:30"));
+    let over = |wb: &mut Workbook, text: &str| {
+        let base = Some(opens(wb));
+        wb.set_sheet_cells(0, &[SheetInput { base, ..sheet_input(0, 0, text) }]).unwrap();
+    };
+    over(&mut wb, "-2:30");
+    assert!(same(number(&wb, 0), held), "{:?}", number(&wb, 0));
+    over(&mut wb, "-0.11458333333333333");
+    assert_eq!((shows(&wb).as_str(), opens(&wb).as_str()), ("-2:45", "-2:45"));
+    let changed = -clock(2, 45, 0);
+    assert!(same(number(&wb, 0), changed), "{:?}", number(&wb, 0));
+    for _ in 0..2 {
+        wb.undo_step(None, false).unwrap();
+        assert!(same(number(&wb, 0), held), "{:?}", number(&wb, 0));
+        assert_eq!(opens(&wb), "-2:30");
+        wb.undo_step(None, true).unwrap();
+        assert!(same(number(&wb, 0), changed), "{:?}", number(&wb, 0));
+    }
+}
+
+/// A2 is filled by the formula in A1 and has the format `[h]:mm`. In 0.6.0 a person typed
+/// `-0.1041666667` there: its mark has the old text, and its step says that there was no cell.
+#[test]
+fn a_step_of_0_6_0_with_a_time_below_zero_over_a_filled_cell_is_undone_and_redone() {
+    let mut t = TempWb::new();
+    t.wb.with_sheets(|s| s.create("S").map(|_| ())).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(0, 0, "=SEQUENCE(3,1,-3)")]).unwrap();
+    let a2 = CellArea { row: 1, column: 0, rows: 1, columns: 1 };
+    t.wb.with_sheets(|s| s.set_style(0, a2, &StylePatch { num_fmt: Some("[h]:mm".into()), ..Default::default() })).unwrap();
+    t.wb.set_sheet_cells(0, &[sheet_input(1, 0, "-0.1041666667")]).unwrap();
+    assert_eq!(last_step(&t.wb).1, MARK_0_6_0);
+    let stored = "1F000000000000000101000400040204010D2D302E313034313636363636370001040101040100";
+    t.wb.conn.execute_batch(&format!("UPDATE _rf_steps SET cells = unhex('{stored}') WHERE step = (SELECT max(step) FROM _rf_steps)")).unwrap();
+    t.reopen();
+    let seen = |wb: &Workbook| (cell_text(wb, 0, 1, 0).unwrap_or_default(), wb.sheets().number_format(0, 1, 0).unwrap());
+    let is = |text: &str, code: &str| (text.to_string(), code.to_string());
+    for _ in 0..2 {
+        assert_eq!(seen(&t.wb), is("-2:30", "[h]:mm"));
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(seen(&t.wb), is("-48:00", "[h]:mm"));
+        t.wb.undo_step(None, false).unwrap();
+        assert_eq!(seen(&t.wb), is("-2", "general"));
+        t.wb.undo_step(None, true).unwrap();
+        t.wb.undo_step(None, true).unwrap();
+    }
 }

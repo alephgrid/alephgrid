@@ -222,12 +222,15 @@ docs/OPERATIONS.md, Upgrades). Only the latest release receives fixes.
 - **A time below zero shows the right hours and minutes where hours, minutes or seconds are counted**, as
   in `[h]:mm` (#299). Minus 2 hours 30 minutes showed as `-3:30`. It now shows as `-2:30`, and minus 10
   minutes as `-0:10`. Less than the format shows is `0:00`, without a sign. The number in the cell was
-  always right. Formats without the brackets, such as `h:mm`, are not corrected yet: they still show
-  `-3:30`.
+  always right. Only formats with one of these in brackets are corrected: `[h]`, `[m]` or `[s]`. Plain
+  `h:mm` still shows a time below zero wrongly, as `-3:30`.
 - **Undo takes a number format away again** (#149). After Undo of a typed `15%`, of a date, of *Split text to
   columns* or of a fill, the empty cell kept the format, and a `7` typed there showed as `700%`. The cell is
   now as it was before, with the format of its row or column if that has one. Cells that kept such a format
-  from an earlier Undo keep it until you clear it.
+  from an earlier Undo keep it until you clear it. One kind of change made before the upgrade still
+  does not go back fully: `15%`, or another input that brings a format, typed over a cell that a formula
+  fills and that has a format of its own. Undo leaves the new format there, and Undo of the change that gave
+  the cell its own format is refused, as before the upgrade.
 
 ### New: a plugin for agents
 

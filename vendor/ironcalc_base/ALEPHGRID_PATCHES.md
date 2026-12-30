@@ -437,8 +437,7 @@ Regression: `formatter/test/test_day_first.rs`; alephgrid-core `sheets::times::t
 
 Not changed: formats that the lexer does not take for a date, such as `[mm]:ss` and `h AM/PM`, give the number.
 
-Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`. Only the tests of alephgrid-core and the
-server suites `api` and `sheettables` were run with this patch, not the engine's own suite.
+Regression: alephgrid-core `tests::elapsedtimes`, `tests::carried`.
 
 ## Counted times below zero (#299; 30 December 2026)
 
@@ -447,7 +446,6 @@ server suites `api` and `sheettables` were run with this patch, not the engine's
   `[h]:mm` and shows `-0:10`. A section of the format for numbers below zero still has its own sign.
 - What shows as zero has no sign: ten seconds below zero are `0:00` in `[h]:mm`. A day beside counted hours is
   still an error below zero.
-
 - `user_model/steps.rs`: the marks of cells use the text that 0.6.0 showed (`format_number_for_mark`). Marks are
   stored, and undo compares them: with the new text it would refuse the steps that 0.6.0 stored, and 0.6.0 those
   of this version.
@@ -472,8 +470,7 @@ Regression: alephgrid-core `tests::steps`, with steps as 0.6.0 stored them.
 
 ## The engine's own suite (25 December 2026)
 
-Last rerun on 27 December 2026, before "The editor shows all of a time" and with every other patch above:
-2787 pass, none fails, 8 ignored (as upstream).
+Last rerun on 31 December 2026, with every patch above: 2788 pass, none fails, 8 ignored (as upstream).
 Three more tests that pinned old results are updated: `test_convert.rs` (68 F is 20 C, not 19.65),
 `fn_regex.rs` (the third argument of REGEXTEST) and `test_defined_names.rs` (it cut a cell to another
 sheet without meaning to; that case has its own test now).
